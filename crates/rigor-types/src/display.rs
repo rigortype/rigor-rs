@@ -6,6 +6,8 @@
 //! (e.g. `bool` for `true | false`) but MUST NOT change type identity
 //! (normalization.md §"Interaction with display").
 
+use std::borrow::Cow;
+#[cfg(test)]
 use std::collections::{HashMap, HashSet};
 
 use crate::algebra::is_bool_pair;
@@ -33,13 +35,12 @@ pub fn describe_named(
     id: TypeId,
     resolve: &dyn Fn(ClassId) -> Option<String>,
 ) -> String {
-    render_postorder(i, id, named_children, |i, n, at| {
-        named_node(i, n, resolve, at)
-    })
+    render_stream(RenderKind::Named(resolve), i, id)
 }
 
 /// One node's `describe_named` string, given its children's rendered strings
 /// (`at(child)` — see [`render_postorder`]).
+#[cfg(test)]
 fn named_node<'m>(
     i: &Interner,
     id: TypeId,
@@ -137,6 +138,7 @@ fn named_node<'m>(
 
 /// The subterm ids a node's `describe_named` string depends on — the edges of
 /// the type DAG [`render_postorder`] walks for [`describe_named`].
+#[cfg(test)]
 fn named_children(ty: &Type, out: &mut Vec<TypeId>) {
     match ty {
         Type::Dynamic(f) | Type::Complement(f) => out.push(*f),
@@ -172,6 +174,7 @@ fn named_children(ty: &Type, out: &mut Vec<TypeId>) {
 /// when its last parent is combined. A DAG-shared child still renders once:
 /// the `seen` set suppresses its repeat `Enter`s while its string outlives
 /// every consumer.
+#[cfg(test)]
 fn render_postorder(
     i: &Interner,
     root: TypeId,
@@ -245,6 +248,613 @@ fn render_postorder(
     memo.remove(&root).expect("root renders last")
 }
 
+/// Which user-visible rendering [`render_stream`] is producing.
+#[derive(Clone, Copy)]
+enum RenderKind<'a> {
+    Named(&'a dyn Fn(ClassId) -> Option<String>),
+    Erase(&'a dyn Fn(ClassId) -> Option<String>),
+    Internal,
+}
+
+/// One instruction of the streaming renderer. `Text` appends to the current
+/// output sink; `Node` expands one carrier; `StartBuffer`/`EndBuffer` render
+/// one child aside when a combiner genuinely needs the child's whole string
+/// (union member ordering/deduplication, or an erased hash-value union).
+enum RenderTask {
+    Text(Cow<'static, str>),
+    Node(TypeId),
+    StartBuffer,
+    EndBuffer,
+    CombineNamedUnion { count: usize },
+    CombineNamedBoolRest { count: usize },
+    CombineEraseUnion { count: usize },
+    CombineEraseHashValues { key_type: String, count: usize },
+    CombineInternalUnion { count: usize },
+}
+
+/// Streaming post-order-free evaluation of a type renderer over the interned
+/// carrier DAG. Simple concatenation nodes write their prefix before
+/// descending and their suffix after the child, so a depth-D chain copies each
+/// output byte once rather than once per ancestor (rigor-rs#650). The explicit
+/// task stack keeps the call stack O(1) on the same deep carriers as
+/// rigor-rs#427.
+///
+/// A union whose members must be sorted (or an erased union/hash bound whose
+/// member strings must be deduplicated) still materialises those member
+/// strings in temporary sinks. That copy is confined to the construct whose
+/// semantics need the whole string; it does not re-copy the surrounding chain.
+fn render_stream(kind: RenderKind<'_>, i: &Interner, root: TypeId) -> String {
+    let mut sinks = vec![String::new()];
+    let mut rendered_values: Vec<String> = Vec::new();
+    let mut stack = vec![RenderTask::Node(root)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            RenderTask::Text(text) => {
+                current_sink(&mut sinks).push_str(&text);
+            }
+            RenderTask::Node(id) => expand_stream_node(kind, i, id, &mut stack),
+            RenderTask::StartBuffer => sinks.push(String::new()),
+            RenderTask::EndBuffer => {
+                let rendered = sinks.pop().expect("EndBuffer has a render sink");
+                rendered_values.push(rendered);
+            }
+            RenderTask::CombineNamedUnion { count }
+            | RenderTask::CombineInternalUnion { count } => {
+                let mut rendered = take_rendered(&mut rendered_values, count);
+                rendered.sort();
+                append_joined(current_sink(&mut sinks), &rendered, " | ");
+            }
+            RenderTask::CombineNamedBoolRest { count } => {
+                let mut rendered = take_rendered(&mut rendered_values, count);
+                rendered.sort();
+                let sink = current_sink(&mut sinks);
+                sink.push_str("bool");
+                for part in &rendered {
+                    sink.push_str(" | ");
+                    sink.push_str(part);
+                }
+            }
+            RenderTask::CombineEraseUnion { count } => {
+                let rendered = take_rendered(&mut rendered_values, count);
+                let sink = current_sink(&mut sinks);
+                if rendered.iter().any(|part| part == "untyped") {
+                    sink.push_str("untyped");
+                } else {
+                    sink.push_str(&uniq_join(rendered));
+                }
+            }
+            RenderTask::CombineEraseHashValues { key_type, count } => {
+                let rendered = take_rendered(&mut rendered_values, count);
+                let value_type = if rendered.iter().any(|part| part == "untyped") {
+                    "untyped".to_string()
+                } else {
+                    uniq_join(rendered)
+                };
+                let sink = current_sink(&mut sinks);
+                sink.push_str("Hash[");
+                sink.push_str(&key_type);
+                sink.push_str(", ");
+                sink.push_str(&value_type);
+                sink.push(']');
+            }
+        }
+    }
+
+    debug_assert_eq!(sinks.len(), 1, "every render buffer is closed");
+    debug_assert!(
+        rendered_values.is_empty(),
+        "every buffered child is combined"
+    );
+    sinks.pop().expect("the root render sink remains")
+}
+
+fn current_sink(sinks: &mut [String]) -> &mut String {
+    sinks.last_mut().expect("a render sink is active")
+}
+
+fn take_rendered(values: &mut Vec<String>, count: usize) -> Vec<String> {
+    let start = values
+        .len()
+        .checked_sub(count)
+        .expect("buffered render count matches the value stack");
+    values.drain(start..).collect()
+}
+
+fn append_joined(sink: &mut String, parts: &[String], separator: &str) {
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            sink.push_str(separator);
+        }
+        sink.push_str(part);
+    }
+}
+
+fn push_text(stack: &mut Vec<RenderTask>, text: &'static str) {
+    stack.push(RenderTask::Text(Cow::Borrowed(text)));
+}
+
+fn push_owned(stack: &mut Vec<RenderTask>, text: String) {
+    stack.push(RenderTask::Text(Cow::Owned(text)));
+}
+
+/// Push `prefix child0 separator child1 … suffix` in execution order.
+fn push_children_sequence(
+    stack: &mut Vec<RenderTask>,
+    prefix: Cow<'static, str>,
+    children: &[TypeId],
+    separator: &'static str,
+    suffix: &'static str,
+) {
+    push_text(stack, suffix);
+    for (index, &child) in children.iter().enumerate().rev() {
+        stack.push(RenderTask::Node(child));
+        if index > 0 {
+            push_text(stack, separator);
+        }
+    }
+    stack.push(RenderTask::Text(prefix));
+}
+
+/// Render each child into its own temporary sink, then run `combine`.
+fn push_buffered_children(stack: &mut Vec<RenderTask>, children: &[TypeId], combine: RenderTask) {
+    stack.push(combine);
+    for &child in children.iter().rev() {
+        stack.push(RenderTask::EndBuffer);
+        stack.push(RenderTask::Node(child));
+        stack.push(RenderTask::StartBuffer);
+    }
+}
+
+fn expand_stream_node(kind: RenderKind<'_>, i: &Interner, id: TypeId, stack: &mut Vec<RenderTask>) {
+    match kind {
+        RenderKind::Named(resolve) => expand_named_stream_node(i, id, resolve, stack),
+        RenderKind::Erase(resolve) => expand_erase_stream_node(i, id, resolve, stack),
+        RenderKind::Internal => expand_internal_stream_node(i, id, stack),
+    }
+}
+
+fn expand_named_stream_node(
+    i: &Interner,
+    id: TypeId,
+    resolve: &dyn Fn(ClassId) -> Option<String>,
+    stack: &mut Vec<RenderTask>,
+) {
+    match i.get(id) {
+        Type::Top => push_text(stack, "top"),
+        Type::Bottom => push_text(stack, "bot"),
+        Type::Dynamic(facet) => {
+            push_text(stack, "]");
+            stack.push(RenderTask::Node(*facet));
+            push_text(stack, "Dynamic[");
+        }
+        Type::Nominal { class, args } => {
+            let name = named_class(*class, resolve);
+            if args.is_empty() {
+                push_owned(stack, name);
+            } else {
+                push_children_sequence(stack, Cow::Owned(format!("{name}[")), args, ", ", "]");
+            }
+        }
+        Type::Singleton(class) => {
+            push_owned(
+                stack,
+                format!("singleton({})", named_class(*class, resolve)),
+            );
+        }
+        Type::Constant(scalar) => push_owned(stack, scalar_inspect(scalar)),
+        Type::Tuple(elements) => {
+            push_children_sequence(stack, Cow::Borrowed("["), elements, ", ", "]");
+        }
+        Type::HashShape(members) => push_named_hash_shape(stack, members),
+        Type::IntegerRange { min, max } => {
+            push_owned(stack, named_integer_range(*min, *max));
+        }
+        Type::Union(members) => expand_named_union_stream(i, members, stack),
+        Type::Difference { base, removed } => {
+            expand_named_difference_stream(i, *base, *removed, resolve, stack);
+        }
+        Type::Intersection(members) => {
+            push_children_sequence(stack, Cow::Borrowed(""), members, " & ", "");
+        }
+        Type::Complement(inner) => {
+            // `~` is a prefix-only wrapper.
+            stack.push(RenderTask::Node(*inner));
+            push_text(stack, "~");
+        }
+        Type::Refined { base, refinement } => {
+            let canonical = match i.get(*base) {
+                Type::Nominal { class, .. } => resolve(*class)
+                    .and_then(|name| RefinementId::canonical_name(&name, *refinement))
+                    .map(str::to_string),
+                _ => None,
+            };
+            if let Some(name) = canonical {
+                push_owned(stack, name);
+            } else {
+                stack.push(RenderTask::Node(*base));
+            }
+        }
+        Type::App { .. } => push_text(stack, "App"),
+        Type::DataInstance { class, members } => {
+            push_text(stack, ")");
+            for (index, (name, ty)) in members.iter().enumerate().rev() {
+                stack.push(RenderTask::Node(*ty));
+                push_owned(stack, format!("{name}: "));
+                if index > 0 {
+                    push_text(stack, ", ");
+                }
+            }
+            push_owned(stack, format!("{}(", named_class(*class, resolve)));
+        }
+        Type::Void => push_text(stack, "void"),
+        Type::SelfType => push_text(stack, "self"),
+        Type::Instance => push_text(stack, "instance"),
+        Type::ClassType => push_text(stack, "class"),
+    }
+}
+
+fn push_named_hash_shape(stack: &mut Vec<RenderTask>, members: &[ShapeMember]) {
+    if members.is_empty() {
+        push_text(stack, "{}");
+        return;
+    }
+    push_text(stack, " }");
+    for (index, member) in members.iter().enumerate().rev() {
+        stack.push(RenderTask::Node(member.value));
+        let optional = if member.optional { "?" } else { "" };
+        push_owned(
+            stack,
+            format!("{}{} ", optional, named_key_prefix(&member.key)),
+        );
+        if index > 0 {
+            push_text(stack, ", ");
+        }
+    }
+    push_text(stack, "{ ");
+}
+
+fn expand_named_union_stream(i: &Interner, members: &[TypeId], stack: &mut Vec<RenderTask>) {
+    let is_nil = |id: TypeId| matches!(i.get(id), Type::Constant(Scalar::Nil));
+    let is_bool_lit = |id: TypeId| matches!(i.get(id), Type::Constant(Scalar::Bool(_)));
+    let has_true = members
+        .iter()
+        .any(|&m| matches!(i.get(m), Type::Constant(Scalar::Bool(true))));
+    let has_false = members
+        .iter()
+        .any(|&m| matches!(i.get(m), Type::Constant(Scalar::Bool(false))));
+    let bool_pair = has_true && has_false;
+
+    let has_nil = members.iter().any(|&m| is_nil(m));
+    let significant = members.iter().filter(|&&m| !is_nil(m)).count();
+    let logical = significant as i64 - i64::from(bool_pair);
+
+    if has_nil && logical == 1 {
+        if bool_pair {
+            push_text(stack, "bool?");
+        } else {
+            let member = *members.iter().find(|&&m| !is_nil(m)).unwrap();
+            push_text(stack, "?");
+            stack.push(RenderTask::Node(member));
+        }
+        return;
+    }
+
+    if bool_pair {
+        let rest: Vec<TypeId> = members
+            .iter()
+            .copied()
+            .filter(|&m| !is_bool_lit(m))
+            .collect();
+        if rest.is_empty() {
+            push_text(stack, "bool");
+        } else {
+            let count = rest.len();
+            push_buffered_children(stack, &rest, RenderTask::CombineNamedBoolRest { count });
+        }
+        return;
+    }
+
+    if members.len() == 1 {
+        stack.push(RenderTask::Node(members[0]));
+    } else {
+        push_buffered_children(
+            stack,
+            members,
+            RenderTask::CombineNamedUnion {
+                count: members.len(),
+            },
+        );
+    }
+}
+
+fn expand_named_difference_stream(
+    i: &Interner,
+    base: TypeId,
+    removed: TypeId,
+    resolve: &dyn Fn(ClassId) -> Option<String>,
+    stack: &mut Vec<RenderTask>,
+) {
+    let mut rendered_canonical = false;
+    if let Type::Nominal { class, args } = i.get(base) {
+        if let Some(name) = resolve(*class) {
+            match name.as_str() {
+                "String" if matches!(i.get(removed), Type::Constant(Scalar::Str(s)) if s.is_empty()) =>
+                {
+                    push_text(stack, "non-empty-string");
+                    rendered_canonical = true;
+                }
+                "Integer" if matches!(i.get(removed), Type::Constant(Scalar::Int(0))) => {
+                    push_text(stack, "non-zero-int");
+                    rendered_canonical = true;
+                }
+                "Array" if matches!(i.get(removed), Type::Tuple(elements) if elements.is_empty()) =>
+                {
+                    if let Some(&element) = args.first() {
+                        push_text(stack, "]");
+                        stack.push(RenderTask::Node(element));
+                        push_text(stack, "non-empty-array[");
+                    } else {
+                        push_text(stack, "non-empty-array");
+                    }
+                    rendered_canonical = true;
+                }
+                "Hash" if matches!(i.get(removed), Type::HashShape(members) if members.is_empty()) =>
+                {
+                    match (args.first(), args.get(1)) {
+                        (Some(&key), Some(&value)) => {
+                            push_text(stack, "]");
+                            stack.push(RenderTask::Node(value));
+                            push_text(stack, ", ");
+                            stack.push(RenderTask::Node(key));
+                            push_text(stack, "non-empty-hash[");
+                        }
+                        _ => push_text(stack, "non-empty-hash"),
+                    }
+                    rendered_canonical = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !rendered_canonical {
+        stack.push(RenderTask::Node(removed));
+        push_text(stack, " - ");
+        stack.push(RenderTask::Node(base));
+    }
+}
+
+fn expand_erase_stream_node(
+    i: &Interner,
+    id: TypeId,
+    resolve: &dyn Fn(ClassId) -> Option<String>,
+    stack: &mut Vec<RenderTask>,
+) {
+    match i.get(id) {
+        Type::Top => push_text(stack, "top"),
+        Type::Bottom => push_text(stack, "bot"),
+        Type::Dynamic(_) | Type::Complement(_) | Type::App { .. } => {
+            push_text(stack, "untyped");
+        }
+        Type::Nominal { class, args } => {
+            let name = named_class(*class, resolve);
+            if args.is_empty() {
+                push_owned(stack, name);
+            } else {
+                push_children_sequence(stack, Cow::Owned(format!("{name}[")), args, ", ", "]");
+            }
+        }
+        Type::Singleton(class) => {
+            push_owned(
+                stack,
+                format!("singleton({})", named_class(*class, resolve)),
+            );
+        }
+        Type::Constant(scalar) => push_owned(stack, scalar_erase(scalar)),
+        Type::Tuple(elements) => {
+            push_children_sequence(stack, Cow::Borrowed("["), elements, ", ", "]");
+        }
+        Type::HashShape(members) => expand_erase_hash_shape_stream(i, members, resolve, stack),
+        Type::IntegerRange { .. } => push_text(stack, "Integer"),
+        Type::Union(members) => {
+            if members.len() == 1 {
+                stack.push(RenderTask::Node(members[0]));
+            } else {
+                push_buffered_children(
+                    stack,
+                    members,
+                    RenderTask::CombineEraseUnion {
+                        count: members.len(),
+                    },
+                );
+            }
+        }
+        Type::Difference { base, .. } | Type::Refined { base, .. } => {
+            stack.push(RenderTask::Node(*base));
+        }
+        Type::Intersection(members) => {
+            if let Some(&first) = members.first() {
+                stack.push(RenderTask::Node(first));
+            } else {
+                push_text(stack, "untyped");
+            }
+        }
+        Type::DataInstance { class, .. } => {
+            push_owned(stack, resolve(*class).unwrap_or_else(|| "Data".to_string()));
+        }
+        Type::Void => push_text(stack, "void"),
+        Type::SelfType => push_text(stack, "self"),
+        Type::Instance => push_text(stack, "instance"),
+        Type::ClassType => push_text(stack, "class"),
+    }
+}
+
+fn expand_erase_hash_shape_stream(
+    i: &Interner,
+    members: &[ShapeMember],
+    resolve: &dyn Fn(ClassId) -> Option<String>,
+    stack: &mut Vec<RenderTask>,
+) {
+    if members.is_empty() {
+        push_text(stack, "{}");
+        return;
+    }
+
+    if members.iter().all(|m| matches!(m.key, ShapeKey::Sym(_))) {
+        push_text(stack, " }");
+        for (index, member) in members.iter().enumerate().rev() {
+            stack.push(RenderTask::Node(member.value));
+            let ShapeKey::Sym(name) = &member.key else {
+                unreachable!()
+            };
+            let key = if member.optional {
+                format!("?{name}")
+            } else {
+                name.clone()
+            };
+            push_owned(stack, format!("{key}: "));
+            if index > 0 {
+                push_text(stack, ", ");
+            }
+        }
+        push_text(stack, "{ ");
+        return;
+    }
+
+    // The non-record erasure sorts the value types by their `describe(:short)`
+    // string before erasing them (reference `HashShape#hash_erasure`). Only
+    // this construct materialises display strings for ordering.
+    let mut key_strings: Vec<String> = members
+        .iter()
+        .map(|m| shape_key_class_name(&m.key))
+        .collect();
+    key_strings.sort();
+    let key_type = uniq_join(key_strings);
+
+    let mut values: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+    values.sort_by_key(|&value| describe_named(i, value, resolve));
+    push_buffered_children(
+        stack,
+        &values,
+        RenderTask::CombineEraseHashValues {
+            key_type,
+            count: values.len(),
+        },
+    );
+}
+
+fn expand_internal_stream_node(i: &Interner, id: TypeId, stack: &mut Vec<RenderTask>) {
+    match i.get(id) {
+        Type::Top => push_text(stack, "top"),
+        Type::Bottom => push_text(stack, "bot"),
+        Type::Dynamic(facet) => {
+            push_text(stack, "]");
+            stack.push(RenderTask::Node(*facet));
+            push_text(stack, "Dynamic[");
+        }
+        Type::Nominal { class, args } => {
+            if args.is_empty() {
+                push_owned(stack, format!("Class<{}>", class.0));
+            } else {
+                push_children_sequence(
+                    stack,
+                    Cow::Owned(format!("Class<{}>[", class.0)),
+                    args,
+                    ", ",
+                    "]",
+                );
+            }
+        }
+        Type::Singleton(class) => {
+            push_owned(stack, format!("singleton(Class<{}>)", class.0));
+        }
+        Type::Constant(Scalar::Nil) => push_text(stack, "nil"),
+        Type::Constant(value) => push_owned(stack, format!("Constant[{}]", scalar(value))),
+        Type::Tuple(elements) => {
+            push_children_sequence(stack, Cow::Borrowed("Tuple["), elements, ", ", "]");
+        }
+        Type::HashShape(members) => push_internal_hash_shape(stack, members),
+        Type::IntegerRange { min, max } => {
+            let lo = min.map(|v| v.to_string()).unwrap_or_default();
+            let hi = max.map(|v| v.to_string()).unwrap_or_default();
+            push_owned(stack, format!("({lo}..{hi})"));
+        }
+        Type::Refined { base, refinement } => {
+            push_owned(stack, format!("[refine #{}]", refinement.0));
+            stack.push(RenderTask::Node(*base));
+        }
+        Type::Difference { base, removed } => {
+            stack.push(RenderTask::Node(*removed));
+            push_text(stack, " - ");
+            stack.push(RenderTask::Node(*base));
+        }
+        Type::Intersection(members) => {
+            push_children_sequence(stack, Cow::Borrowed(""), members, " & ", "");
+        }
+        Type::Complement(inner) => {
+            stack.push(RenderTask::Node(*inner));
+            push_text(stack, "~");
+        }
+        Type::App { uri, args } => {
+            if args.is_empty() {
+                push_owned(stack, format!("App[{}]", uri.0));
+            } else {
+                push_children_sequence(
+                    stack,
+                    Cow::Owned(format!("App[{}, ", uri.0)),
+                    args,
+                    ", ",
+                    "]",
+                );
+            }
+        }
+        Type::DataInstance { class, members } => {
+            push_text(stack, ")");
+            for (index, (name, ty)) in members.iter().enumerate().rev() {
+                stack.push(RenderTask::Node(*ty));
+                push_owned(stack, format!("{name}: "));
+                if index > 0 {
+                    push_text(stack, ", ");
+                }
+            }
+            push_owned(stack, format!("Data<{}>(", class.0));
+        }
+        Type::Void => push_text(stack, "void"),
+        Type::SelfType => push_text(stack, "self"),
+        Type::Instance => push_text(stack, "instance"),
+        Type::ClassType => push_text(stack, "class"),
+        Type::Union(members) => {
+            if is_bool_pair(i, id) {
+                push_text(stack, "bool");
+            } else if members.len() == 1 {
+                stack.push(RenderTask::Node(members[0]));
+            } else {
+                push_buffered_children(
+                    stack,
+                    members,
+                    RenderTask::CombineInternalUnion {
+                        count: members.len(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn push_internal_hash_shape(stack: &mut Vec<RenderTask>, members: &[ShapeMember]) {
+    push_text(stack, "}");
+    for (index, member) in members.iter().enumerate().rev() {
+        stack.push(RenderTask::Node(member.value));
+        let optional = if member.optional { "?" } else { "" };
+        push_owned(stack, format!("{}{} => ", shape_key(&member.key), optional));
+        if index > 0 {
+            push_text(stack, ", ");
+        }
+    }
+    push_text(stack, "{");
+}
+
 /// A class id's name, or the `Class<id>` fallback when `resolve` cannot name it.
 fn named_class(class: ClassId, resolve: &dyn Fn(ClassId) -> Option<String>) -> String {
     resolve(class).unwrap_or_else(|| format!("Class<{}>", class.0))
@@ -270,13 +880,12 @@ pub fn erase_to_rbs_named(
     id: TypeId,
     resolve: &dyn Fn(ClassId) -> Option<String>,
 ) -> String {
-    render_postorder(i, id, erase_children, |i, n, at| {
-        erase_node(i, n, resolve, at)
-    })
+    render_stream(RenderKind::Erase(resolve), i, id)
 }
 
 /// One node's `erase_to_rbs_named` string, given its children's erased strings
 /// (`at(child)` — see [`render_postorder`]).
+#[cfg(test)]
 fn erase_node<'m>(
     i: &Interner,
     id: TypeId,
@@ -334,9 +943,7 @@ fn erase_node<'m>(
 
         // reference `DataInstance#erase_to_rbs` → the class name, or `Data` when
         // the class is anonymous / unresolved.
-        Type::DataInstance { class, .. } => {
-            resolve(*class).unwrap_or_else(|| "Data".to_string())
-        }
+        Type::DataInstance { class, .. } => resolve(*class).unwrap_or_else(|| "Data".to_string()),
 
         // Valid RBS keyword carriers render literally.
         Type::Void => "void".to_string(),
@@ -350,6 +957,7 @@ fn erase_node<'m>(
 /// than [`named_children`]: a `Dynamic` facet, a `Complement`/`App` payload,
 /// `DataInstance` members and a `removed` difference side all erase without
 /// being rendered, and an `Intersection` renders only its first member.
+#[cfg(test)]
 fn erase_children(ty: &Type, out: &mut Vec<TypeId>) {
     match ty {
         Type::Nominal { args, .. } => out.extend_from_slice(args),
@@ -382,6 +990,7 @@ fn scalar_erase(s: &Scalar) -> String {
 /// short-circuiting to `untyped` if any member is `untyped`, else the members
 /// deduped (first-occurrence order, Ruby `Array#uniq`) and joined with ` | `.
 /// No `bool` / `T?` collapse — those are display-only.
+#[cfg(test)]
 fn erase_union<'m>(members: &[TypeId], at: &'m dyn Fn(TypeId) -> &'m str) -> String {
     let erased: Vec<String> = members.iter().map(|&m| at(m).to_string()).collect();
     if erased.iter().any(|e| e == "untyped") {
@@ -396,6 +1005,7 @@ fn erase_union<'m>(members: &[TypeId], at: &'m dyn Fn(TypeId) -> &'m str) -> Str
 /// *closed*: an empty shape erases to `{}`; a shape with any non-symbol key
 /// generalizes to `Hash[K, V]` (RBS record keys must be symbols); an all-symbol
 /// shape keeps the record spelling `{ key: T, ?opt: T }`.
+#[cfg(test)]
 fn erase_hash_shape<'m>(
     i: &Interner,
     members: &[ShapeMember],
@@ -411,8 +1021,14 @@ fn erase_hash_shape<'m>(
     let rendered: Vec<String> = members
         .iter()
         .map(|m| {
-            let ShapeKey::Sym(name) = &m.key else { unreachable!() };
-            let key = if m.optional { format!("?{name}") } else { name.clone() };
+            let ShapeKey::Sym(name) = &m.key else {
+                unreachable!()
+            };
+            let key = if m.optional {
+                format!("?{name}")
+            } else {
+                name.clone()
+            };
             format!("{key}: {}", at(m.value))
         })
         .collect();
@@ -429,6 +1045,7 @@ fn erase_hash_shape<'m>(
 /// sorted by that display string before being erased — NOT by rigor-rs's own
 /// tag/ClassId canonical order. We reproduce that here so the erased bound is
 /// byte-identical to the oracle's (load-bearing for sig-gen output).
+#[cfg(test)]
 fn hash_erasure<'m>(
     i: &Interner,
     members: &[ShapeMember],
@@ -439,8 +1056,10 @@ fn hash_erasure<'m>(
     // nominal renders its name; the `true`/`false`/`nil` literals render
     // themselves), so sorting the erase strings reproduces the reference's
     // describe-sorted union member order; `uniq_join` then dedups.
-    let mut key_strs: Vec<String> =
-        members.iter().map(|m| shape_key_class_name(&m.key)).collect();
+    let mut key_strs: Vec<String> = members
+        .iter()
+        .map(|m| shape_key_class_name(&m.key))
+        .collect();
     key_strs.sort();
     let key_type = uniq_join(key_strs);
 
@@ -568,10 +1187,9 @@ fn ident_tail(name: &str, allow_sigil: bool) -> bool {
     let mut chars = name.chars();
     // First char: `_`, an ASCII letter, or — encoding-aware on the pinned
     // Ruby — any printable multi-byte char (`:é`, `:١` inspect bare).
-    if !chars
-        .next()
-        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && ruby_printable(c)))
-    {
+    if !chars.next().is_some_and(|c| {
+        c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && ruby_printable(c))
+    }) {
         return false;
     }
     if chars.all(identchar) {
@@ -583,9 +1201,7 @@ fn ident_tail(name: &str, allow_sigil: bool) -> bool {
     let Some(last) = name.chars().last() else {
         return false;
     };
-    matches!(last, '?' | '!' | '=') && name[..name.len() - last.len_utf8()]
-        .chars()
-        .all(identchar)
+    matches!(last, '?' | '!' | '=') && name[..name.len() - last.len_utf8()].chars().all(identchar)
 }
 
 /// The `rb_str_symname_p` half of [`symbol_inspect`]: whether `name` inspects
@@ -804,6 +1420,7 @@ fn named_integer_range(min: Option<i64>, max: Option<i64>) -> String {
 /// `non-zero-int`, `non-empty-array[T]`, `non-empty-hash[K, V]` — with the
 /// parameterised bases keeping their type-args in the canonical form.
 /// Anything else is `None` so the caller renders `base - removed`.
+#[cfg(test)]
 fn difference_canonical_name<'m>(
     i: &Interner,
     base: TypeId,
@@ -839,13 +1456,16 @@ fn difference_canonical_name<'m>(
 /// A union as the reference `Union#describe` renders it: an optional union
 /// (`T | nil`, one logical non-nil member) collapses to `T?`; a `true | false`
 /// pair collapses to `bool`; otherwise the members join with ` | `.
+#[cfg(test)]
 fn named_union<'m>(i: &Interner, members: &[TypeId], at: &'m dyn Fn(TypeId) -> &'m str) -> String {
     let is_nil = |id: TypeId| matches!(i.get(id), Type::Constant(Scalar::Nil));
     let is_bool_lit = |id: TypeId| matches!(i.get(id), Type::Constant(Scalar::Bool(_)));
-    let has_true =
-        members.iter().any(|&m| matches!(i.get(m), Type::Constant(Scalar::Bool(true))));
-    let has_false =
-        members.iter().any(|&m| matches!(i.get(m), Type::Constant(Scalar::Bool(false))));
+    let has_true = members
+        .iter()
+        .any(|&m| matches!(i.get(m), Type::Constant(Scalar::Bool(true))));
+    let has_false = members
+        .iter()
+        .any(|&m| matches!(i.get(m), Type::Constant(Scalar::Bool(false))));
     let bool_pair = has_true && has_false;
 
     let has_nil = members.iter().any(|&m| is_nil(m));
@@ -871,7 +1491,10 @@ fn named_union<'m>(i: &Interner, members: &[TypeId], at: &'m dyn Fn(TypeId) -> &
             .map(|&m| at(m).to_string())
             .collect();
         rest.sort();
-        return std::iter::once("bool".to_string()).chain(rest).collect::<Vec<_>>().join(" | ");
+        return std::iter::once("bool".to_string())
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join(" | ");
     }
 
     // `Combinator.sort_members` (combinator.rb) orders a union's members by
@@ -886,11 +1509,12 @@ fn named_union<'m>(i: &Interner, members: &[TypeId], at: &'m dyn Fn(TypeId) -> &
 
 /// Render `id` as a human-readable string.
 pub fn describe(i: &Interner, id: TypeId) -> String {
-    render_postorder(i, id, describe_children, |i, n, at| describe_node(i, n, at))
+    render_stream(RenderKind::Internal, i, id)
 }
 
 /// One node's `describe` string, given its children's rendered strings
 /// (`at(child)` — see [`render_postorder`]).
+#[cfg(test)]
 fn describe_node<'m>(i: &Interner, id: TypeId, at: &'m dyn Fn(TypeId) -> &'m str) -> String {
     match i.get(id) {
         Type::Top => "top".to_string(),
@@ -1001,6 +1625,7 @@ fn describe_node<'m>(i: &Interner, id: TypeId, at: &'m dyn Fn(TypeId) -> &'m str
 /// The subterm ids a node's `describe` string depends on — the same edges as
 /// [`named_children`] plus `App` args (the internal render spells `App[uri,
 /// args]` where the user-facing one prints `App`).
+#[cfg(test)]
 fn describe_children(ty: &Type, out: &mut Vec<TypeId>) {
     match ty {
         Type::App { args, .. } => out.extend_from_slice(args),
@@ -1054,7 +1679,10 @@ mod named_tests {
     }
 
     fn nominal(i: &mut Interner, id: u32, args: Vec<TypeId>) -> TypeId {
-        i.intern(Type::Nominal { class: ClassId(id), args })
+        i.intern(Type::Nominal {
+            class: ClassId(id),
+            args,
+        })
     }
 
     #[test]
@@ -1106,12 +1734,17 @@ mod named_tests {
             assert_eq!(describe_named(&i, sym, &resolver), want, ":{name}");
         }
         // A Bignum renders its exact decimal spelling — `Integer#inspect`.
-        let big = i.intern(Type::Constant(Scalar::BigInt("99999999999999999999".to_string())));
+        let big = i.intern(Type::Constant(Scalar::BigInt(
+            "99999999999999999999".to_string(),
+        )));
         assert_eq!(describe_named(&i, big, &resolver), "99999999999999999999");
         let tup = i.intern(Type::Tuple(vec![big]));
         assert_eq!(describe_named(&i, tup, &resolver), "[99999999999999999999]");
         // …and erases to the same literal RBS spelling, like `Int`.
-        assert_eq!(erase_to_rbs_named(&i, big, &resolver), "99999999999999999999");
+        assert_eq!(
+            erase_to_rbs_named(&i, big, &resolver),
+            "99999999999999999999"
+        );
     }
 
     #[test]
@@ -1226,11 +1859,20 @@ mod named_tests {
     #[test]
     fn integer_range_aliases_and_generic() {
         let mut i = Interner::new();
-        let pos = i.intern(Type::IntegerRange { min: Some(1), max: None });
+        let pos = i.intern(Type::IntegerRange {
+            min: Some(1),
+            max: None,
+        });
         assert_eq!(describe_named(&i, pos, &resolver), "positive-int");
-        let open = i.intern(Type::IntegerRange { min: Some(5), max: None });
+        let open = i.intern(Type::IntegerRange {
+            min: Some(5),
+            max: None,
+        });
         assert_eq!(describe_named(&i, open, &resolver), "int<5, max>");
-        let bounded = i.intern(Type::IntegerRange { min: Some(1), max: Some(10) });
+        let bounded = i.intern(Type::IntegerRange {
+            min: Some(1),
+            max: Some(10),
+        });
         assert_eq!(describe_named(&i, bounded, &resolver), "int<1, 10>");
     }
 
@@ -1239,10 +1881,21 @@ mod named_tests {
         let mut i = Interner::new();
         let int = nominal(&mut i, 1, vec![]);
         let shape = i.intern(Type::HashShape(vec![
-            ShapeMember { key: ShapeKey::Sym("name".to_string()), value: int, optional: false },
-            ShapeMember { key: ShapeKey::Sym("age".to_string()), value: int, optional: true },
+            ShapeMember {
+                key: ShapeKey::Sym("name".to_string()),
+                value: int,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Sym("age".to_string()),
+                value: int,
+                optional: true,
+            },
         ]));
-        assert_eq!(describe_named(&i, shape, &resolver), "{ name: Integer, ?age: Integer }");
+        assert_eq!(
+            describe_named(&i, shape, &resolver),
+            "{ name: Integer, ?age: Integer }"
+        );
     }
 
     #[test]
@@ -1255,18 +1908,46 @@ mod named_tests {
         let (one, two, three) = (i.int(1), i.int(2), i.int(3));
         let sym = i.intern(Type::Constant(Scalar::Sym("v".to_string())));
         let shape = i.intern(Type::HashShape(vec![
-            ShapeMember { key: ShapeKey::Sym("a".to_string()), value: one, optional: false },
-            ShapeMember { key: ShapeKey::Str("k".to_string()), value: two, optional: false },
-            ShapeMember { key: ShapeKey::Int(3), value: three, optional: false },
+            ShapeMember {
+                key: ShapeKey::Sym("a".to_string()),
+                value: one,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Str("k".to_string()),
+                value: two,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Int(3),
+                value: three,
+                optional: false,
+            },
             ShapeMember {
                 key: ShapeKey::Float(1.5f64.to_bits()),
                 value: sym,
                 optional: false,
             },
-            ShapeMember { key: ShapeKey::Bool(true), value: one, optional: false },
-            ShapeMember { key: ShapeKey::Nil, value: two, optional: false },
-            ShapeMember { key: ShapeKey::Sym("a-b".to_string()), value: one, optional: true },
-            ShapeMember { key: ShapeKey::Sym("ok?".to_string()), value: one, optional: false },
+            ShapeMember {
+                key: ShapeKey::Bool(true),
+                value: one,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Nil,
+                value: two,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Sym("a-b".to_string()),
+                value: one,
+                optional: true,
+            },
+            ShapeMember {
+                key: ShapeKey::Sym("ok?".to_string()),
+                value: one,
+                optional: false,
+            },
         ]));
         assert_eq!(
             describe_named(&i, shape, &resolver),
@@ -1295,7 +1976,10 @@ mod erase_tests {
     }
 
     fn nominal(i: &mut Interner, id: u32, args: Vec<TypeId>) -> TypeId {
-        i.intern(Type::Nominal { class: ClassId(id), args })
+        i.intern(Type::Nominal {
+            class: ClassId(id),
+            args,
+        })
     }
 
     #[test]
@@ -1331,9 +2015,15 @@ mod erase_tests {
         let dyn_top = i.untyped();
         assert_eq!(erase_to_rbs_named(&i, dyn_top, &resolver), "untyped");
         // An integer range has no `int<lo, hi>` RBS spelling → `Integer`.
-        let r = i.intern(Type::IntegerRange { min: Some(1), max: Some(10) });
+        let r = i.intern(Type::IntegerRange {
+            min: Some(1),
+            max: Some(10),
+        });
         assert_eq!(erase_to_rbs_named(&i, r, &resolver), "Integer");
-        let open = i.intern(Type::IntegerRange { min: Some(1), max: None });
+        let open = i.intern(Type::IntegerRange {
+            min: Some(1),
+            max: None,
+        });
         assert_eq!(erase_to_rbs_named(&i, open, &resolver), "Integer");
     }
 
@@ -1378,10 +2068,21 @@ mod erase_tests {
 
         let int = nominal(&mut i, 1, vec![]);
         let rec = i.intern(Type::HashShape(vec![
-            ShapeMember { key: ShapeKey::Sym("name".to_string()), value: int, optional: false },
-            ShapeMember { key: ShapeKey::Sym("age".to_string()), value: int, optional: true },
+            ShapeMember {
+                key: ShapeKey::Sym("name".to_string()),
+                value: int,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Sym("age".to_string()),
+                value: int,
+                optional: true,
+            },
         ]));
-        assert_eq!(erase_to_rbs_named(&i, rec, &resolver), "{ name: Integer, ?age: Integer }");
+        assert_eq!(
+            erase_to_rbs_named(&i, rec, &resolver),
+            "{ name: Integer, ?age: Integer }"
+        );
         let empty_hash = i.intern(Type::HashShape(vec![]));
         assert_eq!(erase_to_rbs_named(&i, empty_hash, &resolver), "{}");
     }
@@ -1396,7 +2097,10 @@ mod erase_tests {
             value: two,
             optional: false,
         }]));
-        assert_eq!(erase_to_rbs_named(&i, str_keyed, &resolver), "Hash[String, 2]");
+        assert_eq!(
+            erase_to_rbs_named(&i, str_keyed, &resolver),
+            "Hash[String, 2]"
+        );
     }
 
     #[test]
@@ -1409,9 +2113,21 @@ mod erase_tests {
         let mut i = Interner::new();
         let (one, two, three) = (i.int(1), i.int(2), i.int(3));
         let bool_nil = i.intern(Type::HashShape(vec![
-            ShapeMember { key: ShapeKey::Bool(true), value: one, optional: false },
-            ShapeMember { key: ShapeKey::Bool(false), value: two, optional: false },
-            ShapeMember { key: ShapeKey::Nil, value: three, optional: false },
+            ShapeMember {
+                key: ShapeKey::Bool(true),
+                value: one,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Bool(false),
+                value: two,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Nil,
+                value: three,
+                optional: false,
+            },
         ]));
         assert_eq!(
             erase_to_rbs_named(&i, bool_nil, &resolver),
@@ -1423,10 +2139,21 @@ mod erase_tests {
         let si = i.intern(Type::Constant(Scalar::Sym("i".to_string())));
         let sf = i.intern(Type::Constant(Scalar::Sym("f".to_string())));
         let int_float = i.intern(Type::HashShape(vec![
-            ShapeMember { key: ShapeKey::Int(1), value: si, optional: false },
-            ShapeMember { key: ShapeKey::Float(1.0f64.to_bits()), value: sf, optional: false },
+            ShapeMember {
+                key: ShapeKey::Int(1),
+                value: si,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Float(1.0f64.to_bits()),
+                value: sf,
+                optional: false,
+            },
         ]));
-        assert_eq!(erase_to_rbs_named(&i, int_float, &resolver), "Hash[Float | Integer, :f | :i]");
+        assert_eq!(
+            erase_to_rbs_named(&i, int_float, &resolver),
+            "Hash[Float | Integer, :f | :i]"
+        );
     }
 }
 
@@ -1527,6 +2254,7 @@ mod depth_tests {
             1 => Some("Integer".to_string()),
             2 => Some("String".to_string()),
             3 => Some("Array".to_string()),
+            4 => Some("Hash".to_string()),
             _ => None,
         }
     }
@@ -1557,8 +2285,16 @@ mod depth_tests {
         assert_eq!(describe(&i, arr), "Class<3>[Tuple[Tuple[Constant[1]]]]");
 
         let shape = i.intern(Type::HashShape(vec![
-            ShapeMember { key: ShapeKey::Sym("a".to_string()), value: arr, optional: false },
-            ShapeMember { key: ShapeKey::Sym("b?".to_string()), value: int, optional: true },
+            ShapeMember {
+                key: ShapeKey::Sym("a".to_string()),
+                value: arr,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::Sym("b?".to_string()),
+                value: int,
+                optional: true,
+            },
         ]));
         assert_eq!(
             describe_named(&i, shape, &resolver),
@@ -1570,12 +2306,18 @@ mod depth_tests {
         assert_eq!(describe_named(&i, opt_arr, &resolver), "Array[[[1]]]?");
 
         let dyn_arr = i.intern(Type::Dynamic(arr));
-        assert_eq!(describe_named(&i, dyn_arr, &resolver), "Dynamic[Array[[[1]]]]");
+        assert_eq!(
+            describe_named(&i, dyn_arr, &resolver),
+            "Dynamic[Array[[[1]]]]"
+        );
         assert_eq!(erase_to_rbs_named(&i, dyn_arr, &resolver), "untyped");
 
         let complement = i.intern(Type::Complement(arr));
         assert_eq!(describe_named(&i, complement, &resolver), "~Array[[[1]]]");
-        assert_eq!(describe(&i, complement), "~Class<3>[Tuple[Tuple[Constant[1]]]]");
+        assert_eq!(
+            describe(&i, complement),
+            "~Class<3>[Tuple[Tuple[Constant[1]]]]"
+        );
 
         let diff = i.intern(Type::Difference {
             base: arr,
@@ -1590,13 +2332,19 @@ mod depth_tests {
             refinement: crate::ty::RefinementId(4),
         });
         assert_eq!(describe_named(&i, refined, &resolver), "Array[[[1]]]");
-        assert_eq!(describe(&i, refined), "Class<3>[Tuple[Tuple[Constant[1]]]][refine #4]");
+        assert_eq!(
+            describe(&i, refined),
+            "Class<3>[Tuple[Tuple[Constant[1]]]][refine #4]"
+        );
 
         let data = i.intern(Type::DataInstance {
             class: ClassId(1),
             members: vec![("x".to_string(), int), ("ys".to_string(), arr)],
         });
-        assert_eq!(describe_named(&i, data, &resolver), "Integer(x: 1, ys: Array[[[1]]])");
+        assert_eq!(
+            describe_named(&i, data, &resolver),
+            "Integer(x: 1, ys: Array[[[1]]])"
+        );
         // A data instance erases to its class name.
         assert_eq!(erase_to_rbs_named(&i, data, &resolver), "Integer");
     }
@@ -1617,20 +2365,16 @@ mod depth_tests {
         let want_named = format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
         assert_eq!(describe_named(&i, t, &resolver), want_named);
         assert_eq!(erase_to_rbs_named(&i, t, &resolver), want_named);
-        let want_internal = format!(
-            "{}Constant[1]{}",
-            "Tuple[".repeat(DEPTH),
-            "]".repeat(DEPTH)
-        );
+        let want_internal = format!("{}Constant[1]{}", "Tuple[".repeat(DEPTH), "]".repeat(DEPTH));
         assert_eq!(describe(&i, t), want_internal);
     }
 
     #[test]
     fn deep_dag_shared_subterms_render_once() {
         // `x = [x, x]` repeated builds a DAG: each node shares the previous
-        // subterm twice. The render memoizes by TypeId, so node count — not
-        // expansion size — bounds the walk (the STRING is still exponential,
-        // as both engines' outputs are; keep the count tiny).
+        // subterm twice. Streaming expansion stays linear in the output (the
+        // STRING is still exponential, as both engines' outputs are; keep the
+        // count tiny).
         const WIDTH: usize = 14;
         let mut i = Interner::new();
         let mut t = i.int(1);
@@ -1641,5 +2385,193 @@ mod depth_tests {
         // Depth 14 ⇒ 2¹⁴ leaves of `1` — assert on structure, not the megabytes.
         assert_eq!(got.matches('1').count(), 1 << WIDTH);
         assert!(got.starts_with('[') && got.ends_with(']'));
+    }
+
+    /// The #427 post-order renderer, retained as the byte-for-byte oracle the
+    /// streaming renderer is differential-tested against on small carriers.
+    fn oracle_named(i: &Interner, id: TypeId) -> String {
+        render_postorder(i, id, named_children, |i, n, at| {
+            named_node(i, n, &resolver, at)
+        })
+    }
+
+    fn oracle_erase(i: &Interner, id: TypeId) -> String {
+        render_postorder(i, id, erase_children, |i, n, at| {
+            erase_node(i, n, &resolver, at)
+        })
+    }
+
+    fn oracle_internal(i: &Interner, id: TypeId) -> String {
+        render_postorder(i, id, describe_children, |i, n, at| describe_node(i, n, at))
+    }
+
+    #[test]
+    fn streaming_matches_the_postorder_oracle_on_generated_carriers() {
+        let mut i = Interner::new();
+        let int = i.intern(Type::Nominal {
+            class: ClassId(1),
+            args: vec![],
+        });
+        let string = i.intern(Type::Nominal {
+            class: ClassId(2),
+            args: vec![],
+        });
+        let empty_tuple = i.intern(Type::Tuple(vec![]));
+        let empty_shape = i.intern(Type::HashShape(vec![]));
+        let array = i.intern(Type::Nominal {
+            class: ClassId(3),
+            args: vec![int],
+        });
+        let hash = i.intern(Type::Nominal {
+            class: ClassId(4),
+            args: vec![string, int],
+        });
+        let mut pool = vec![
+            i.top(),
+            i.bottom(),
+            i.nil(),
+            i.true_(),
+            i.false_(),
+            i.int(1),
+            i.intern(Type::Constant(Scalar::Str("s".to_string()))),
+            i.intern(Type::Constant(Scalar::Sym("a b".to_string()))),
+            i.intern(Type::Constant(Scalar::Float(1.5))),
+            i.intern(Type::IntegerRange {
+                min: Some(1),
+                max: Some(9),
+            }),
+            int,
+            string,
+            empty_tuple,
+            empty_shape,
+            array,
+            hash,
+            i.intern(Type::Singleton(ClassId(2))),
+        ];
+
+        // The unparameterised canonical difference fits the post-order
+        // oracle's child-edge table. The parameterised Array/Hash forms are
+        // pinned separately below: the oracle itself exposed that they ask
+        // `at()` for a grandchild (the base nominal's type argument), which
+        // the post-order memo has already freed.
+        let empty_string = i.intern(Type::Constant(Scalar::Str(String::new())));
+        pool.push(i.intern(Type::Difference {
+            base: string,
+            removed: empty_string,
+        }));
+
+        let mut seed = 0x6500_2026_1130u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        let keys = [
+            ShapeKey::Sym("key".to_string()),
+            ShapeKey::Str("s".to_string()),
+            ShapeKey::Int(3),
+            ShapeKey::Bool(true),
+            ShapeKey::Nil,
+        ];
+
+        for step in 0..260 {
+            let pick = |pool: &[TypeId], n: usize| pool[n % pool.len()];
+            let ty = match next() % 13 {
+                0 => Type::Dynamic(pick(&pool, next())),
+                1 => {
+                    let a = pick(&pool, next());
+                    let b = pick(&pool, next());
+                    Type::Nominal {
+                        class: ClassId((next() % 5 + 1) as u32),
+                        args: if step % 3 == 0 { vec![a, b] } else { vec![a] },
+                    }
+                }
+                2 => {
+                    let a = pick(&pool, next());
+                    let b = pick(&pool, next());
+                    Type::Tuple(if step % 4 == 0 { vec![a, b] } else { vec![a] })
+                }
+                3 => Type::HashShape(vec![
+                    ShapeMember {
+                        key: keys[next() % keys.len()].clone(),
+                        value: pick(&pool, next()),
+                        optional: step % 2 == 0,
+                    },
+                    ShapeMember {
+                        key: keys[next() % keys.len()].clone(),
+                        value: pick(&pool, next()),
+                        optional: step % 3 == 0,
+                    },
+                ]),
+                4 => {
+                    let a = pick(&pool, next());
+                    let b = pick(&pool, next());
+                    let c = pick(&pool, next());
+                    Type::Union(if step % 5 == 0 {
+                        vec![a, b, c]
+                    } else {
+                        vec![a, b]
+                    })
+                }
+                5 => Type::Difference {
+                    base: pick(&pool, next()),
+                    removed: pick(&pool, next()),
+                },
+                6 => {
+                    let a = pick(&pool, next());
+                    let b = pick(&pool, next());
+                    Type::Intersection(vec![a, b])
+                }
+                7 => Type::Complement(pick(&pool, next())),
+                8 => Type::Refined {
+                    base: pick(&pool, next()),
+                    refinement: RefinementId((next() % 3) as u32),
+                },
+                9 => Type::App {
+                    uri: crate::ty::HktUri(format!("hkt{}", next() % 3)),
+                    args: vec![pick(&pool, next())],
+                },
+                10 => Type::DataInstance {
+                    class: ClassId((next() % 5 + 1) as u32),
+                    members: vec![
+                        ("x".to_string(), pick(&pool, next())),
+                        ("ys".to_string(), pick(&pool, next())),
+                    ],
+                },
+                11 => Type::Dynamic(pick(&pool, next())),
+                _ => Type::Union(vec![i.true_(), i.false_(), pick(&pool, next()), i.nil()]),
+            };
+            pool.push(i.intern(ty));
+        }
+
+        for &id in &pool {
+            assert_eq!(
+                describe_named(&i, id, &resolver),
+                oracle_named(&i, id),
+                "named {id:?}"
+            );
+            assert_eq!(
+                erase_to_rbs_named(&i, id, &resolver),
+                oracle_erase(&i, id),
+                "erase {id:?}"
+            );
+            assert_eq!(describe(&i, id), oracle_internal(&i, id), "internal {id:?}");
+        }
+
+        let non_empty_array = i.intern(Type::Difference {
+            base: array,
+            removed: empty_tuple,
+        });
+        assert_eq!(
+            describe_named(&i, non_empty_array, &resolver),
+            "non-empty-array[Integer]"
+        );
+        let non_empty_hash = i.intern(Type::Difference {
+            base: hash,
+            removed: empty_shape,
+        });
+        assert_eq!(
+            describe_named(&i, non_empty_hash, &resolver),
+            "non-empty-hash[String, Integer]"
+        );
     }
 }
