@@ -1437,26 +1437,52 @@ fn chunks_modmul(x: &[u64], y: &[u64], m: &[u64]) -> Vec<u64> {
     chunks_mod(&chunks_mul(x, y), m)
 }
 
-/// `|d| ** e` spelled in decimal — the `Scalar::BigInt` counterpart of
-/// [`decimal_pow`]. `e` is bounded by the caller's `power_blow_up` estimate
-/// (a lower bound, so an oversized result is still possible): the spelled
-/// result exits through [`big_scalar`]'s gate, and the loop stops once the
-/// spelling provably passes [`INTEGER_FOLD_BIT_LIMIT`] — 457 base-1e9 words
-/// hold at least `9*456` digits ≈ 13.6k bits — answering the boundary
-/// spelling the gate widens (rigor-rs#769).
-fn chunks_pow(d: &str, e: u64) -> String {
+/// `base ** e` on little-endian base-1e9 chunks — MSB-first
+/// square-and-multiply, exact while the magnitude stays within the word
+/// cap. Scanning the exponent's bits high-to-low makes every intermediate a
+/// PREFIX power `base**q` with `q <= e`, so no intermediate ever exceeds
+/// the final result in magnitude (a zero base collapses to empty chunks
+/// without tripping the cap; a unit base stays one word).
+///
+/// `None` once a spelling is provably past [`INTEGER_FOLD_BIT_LIMIT`] — 458
+/// base-1e9 words hold at least `9*457` digits ≈ 13.66k bits, strictly past
+/// the limit under the negative-magnitude gate too (which compares `>`, not
+/// `>=`). `e` is bounded by the caller's `power_blow_up` estimate, so a cap
+/// hit means the gate would have widened the exact spelling: only the
+/// oversized decision is ever read off it (rigor-rs#769, rigor-rs#827).
+fn chunks_pow_capped(base: &[u64], e: u64) -> Option<Vec<u64>> {
     const WORD_CAP: usize = 457;
-    let base = decimal_chunks(d);
+    if e == 0 {
+        return Some(vec![1]);
+    }
     let mut acc: Vec<u64> = vec![1];
-    for _ in 0..e {
-        acc = chunks_mul(&acc, &base);
+    for i in (0..64 - e.leading_zeros()).rev() {
+        acc = chunks_mul(&acc, &acc);
         if acc.len() > WORD_CAP {
-            // A spelling strictly past the limit — oversized under the
-            // negative-magnitude gate too (which compares `>`, not `>=`).
-            return decimal_shl(1, INTEGER_FOLD_BIT_LIMIT + 1);
+            return None;
+        }
+        if (e >> i) & 1 == 1 {
+            acc = chunks_mul(&acc, base);
+            if acc.len() > WORD_CAP {
+                return None;
+            }
         }
     }
-    chunks_to_decimal(false, &acc)
+    Some(acc)
+}
+
+/// `|d| ** e` spelled in decimal — the `Scalar::BigInt` counterpart of
+/// [`decimal_pow`], sharing its [`chunks_pow_capped`] core. `e` is bounded
+/// by the caller's `power_blow_up` estimate (a lower bound, so an oversized
+/// result is still possible): the spelled result exits through
+/// [`big_scalar`]'s gate, and the core stops once the spelling provably
+/// passes [`INTEGER_FOLD_BIT_LIMIT`], answering the boundary spelling the
+/// gate widens (rigor-rs#769).
+fn chunks_pow(d: &str, e: u64) -> String {
+    match chunks_pow_capped(&decimal_chunks(d), e) {
+        Some(acc) => chunks_to_decimal(false, &acc),
+        None => decimal_shl(1, INTEGER_FOLD_BIT_LIMIT + 1),
+    }
 }
 
 /// Ordering of two integer scalars at any width — `i64` pairs compare
@@ -3203,50 +3229,27 @@ fn fold_str_lookup(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
     }
 }
 
-/// `a ** b` as a decimal-spelled [`Scalar::BigInt`] operand — digit-vector
-/// long multiplication, sign carried separately. Used only for results past
-/// `i64` (the caller tries `checked_pow` first) and negative-exponent
-/// denominators. `a` is small (the foldable receivers are i64 literals) and
-/// `bits(|a|) * b <= INTEGER_FOLD_BIT_LIMIT`, so the loop is bounded by
-/// ~19*13606 digits worst-case.
+/// `a ** b` as a decimal-spelled [`Scalar::BigInt`], sign carried
+/// separately — the [`chunks_pow_capped`] core on the base's chunk
+/// magnitude. Used only for results past `i64` (the caller tries
+/// `checked_pow` first) and negative-exponent denominators. `a` is small
+/// (the foldable receivers are i64 literals) and `bits(|a|) * b <=
+/// INTEGER_FOLD_BIT_LIMIT`, so the exact spelling is bounded by the word
+/// cap — and a result past it answers the boundary spelling the
+/// `fold_result_gate` widens, like [`chunks_pow`] (rigor-rs#827).
 fn decimal_pow(a: i64, b: u64) -> String {
     if a == 0 {
         // `0 ** b` never overflows; unreachable in practice.
         return "0".to_string();
     }
     let negative = a < 0 && b % 2 == 1;
-    let base: u128 = u128::from(a.unsigned_abs());
-    // digits little-endian (digits[0] = ones place). The multiply runs in
-    // `u128`: `9 * i64::MAX` alone exceeds `u64` (the wrap the PR #693 review
-    // caught on `9223372036854775807 ** 2`).
-    let mut digits: Vec<u8> = vec![1];
-    for _ in 0..b {
-        let mut carry: u128 = 0;
-        for d in digits.iter_mut() {
-            let cur = u128::from(*d) * base + carry;
-            *d = (cur % 10) as u8;
-            carry = cur / 10;
-        }
-        while carry > 0 {
-            digits.push((carry % 10) as u8);
-            carry /= 10;
-        }
-        if digits.len() > 80_000 {
-            // Paranoia bound — unreachable inside the caller's `bits * b`
-            // bound — but a result this big certainly widens like a measured
-            // one: spell the bit-limit boundary for the `fold_result_gate`
-            // it exits through.
-            return POW2_BIT_LIMIT.clone();
-        }
+    let base = decimal_chunks(&a.unsigned_abs().to_string());
+    match chunks_pow_capped(&base, b) {
+        Some(acc) => chunks_to_decimal(negative, &acc),
+        // Past the limit in either sign's gate — the sign is irrelevant
+        // once the gate widens (rigor-rs#769's cap-spelling argument).
+        None => decimal_shl(1, INTEGER_FOLD_BIT_LIMIT + 1),
     }
-    let mut out = String::with_capacity(digits.len() + 1);
-    if negative {
-        out.push('-');
-    }
-    for d in digits.iter().rev() {
-        out.push((b'0' + d) as char);
-    }
-    out
 }
 
 #[cfg(test)]
