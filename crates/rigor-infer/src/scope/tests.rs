@@ -273,11 +273,12 @@ fn intersects_struct_fold_safety() {
         l.join(&r, &mut t).fields.struct_fold_safe_locals,
         hashset!["s".into()]
     );
-    assert!(l
-        .join(&l.clone(), &mut t)
-        .fields
-        .struct_fold_safe_locals
-        .ptr_eq(&l.fields.struct_fold_safe_locals));
+    assert!(
+        l.join(&l.clone(), &mut t)
+            .fields
+            .struct_fold_safe_locals
+            .ptr_eq(&l.fields.struct_fold_safe_locals)
+    );
 }
 
 // scope.rb:2853–2869 and ADR-0047 — OR the conservative flags.
@@ -568,4 +569,72 @@ fn nil_injection_runs_local_rebind_invalidations() {
     );
     assert_eq!(j.fact_store, vector![eq_fact("other", a)]);
     assert_eq!(l.fields.indexed_narrowings.len(), 3);
+}
+
+// scope.rb:577–611 — a single local write runs exactly the nil-injection
+// rebind invalidations, except that inferred-param taint is sticky.
+#[test]
+fn with_local_rebind_invalidates_what_depends_on_the_old_binding() {
+    let mut t = Interner::new();
+    let (old, new) = (t.int(1), t.int(2));
+    let local = Var::Local("x".into());
+    let key_expr = IndexedKey {
+        receiver: Var::Ivar("@h".into()),
+        index: Index::KeyExpr {
+            root: local.clone(),
+            readers: vector!["name".into()],
+        },
+    };
+    let (mut scope, _) = edges(&t);
+    scope.fields.locals.insert("x".into(), old);
+    scope.fields.fact_store = vector![eq_fact("x", old), eq_fact("other", old)];
+    scope.fields.indexed_narrowings =
+        hashmap![index("x", "k") => old, key_expr => old, index("other", "k") => old];
+    scope.fields.method_chain_narrowings =
+        hashmap![chain("x", "m") => old, chain("other", "m") => old];
+    scope.fields.declaration_sourced.sourced = hashset![local.clone()];
+    scope.fields.declaration_sourced.gradual_narrowings = hashset!["x".into()];
+    scope.fields.declaration_sourced.inferred_params = hashset!["x".into()];
+    scope.fields.declaration_sourced.global_copies = hashmap!["x".into() => vector!["$g".into()]];
+    scope.fields.published_constant_sourced = hashset![local];
+    scope.fields.construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Grown]];
+    scope.fields.local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
+    scope.fields.optimistic_locals = hashmap!["x".into() => OptimisticMark {
+        cause: OptimisticCause::ImplicitlyReturnsNil, miss: Some(old),
+    }];
+    scope.fields.bot_guard_classes =
+        hashmap![BotGuardKey::Local("x".into()) => vector!["A".into()]];
+
+    let rebound = scope.with_local("x", new);
+    assert_eq!(rebound.local("x"), Some(new));
+    assert_eq!(rebound.fields.fact_store, vector![eq_fact("other", old)]);
+    assert_eq!(
+        rebound.fields.indexed_narrowings,
+        hashmap![index("other", "k") => old]
+    );
+    assert_eq!(
+        rebound.fields.method_chain_narrowings,
+        hashmap![chain("other", "m") => old]
+    );
+    assert!(rebound.fields.declaration_sourced.sourced.is_empty());
+    assert!(
+        rebound
+            .fields
+            .declaration_sourced
+            .gradual_narrowings
+            .is_empty()
+    );
+    assert!(rebound.fields.declaration_sourced.global_copies.is_empty());
+    assert!(
+        rebound
+            .fields
+            .declaration_sourced
+            .inferred_params
+            .contains("x")
+    );
+    assert!(rebound.fields.published_constant_sourced.is_empty());
+    assert!(rebound.fields.construction_facts.is_empty());
+    assert!(rebound.fields.local_origins.is_empty());
+    assert!(rebound.fields.optimistic_locals.is_empty());
+    assert!(rebound.fields.bot_guard_classes.is_empty());
 }
