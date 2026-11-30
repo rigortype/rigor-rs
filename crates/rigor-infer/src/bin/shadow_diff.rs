@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, env, fs, process};
 
 use rigor_index::CoreIndex;
 use rigor_infer::{SourceIndex, Typer, evaluate_program, lexical_scopes};
-use rigor_parse::{LoweredAst, Node, NodeId, lower, parse};
+use rigor_parse::{LoweredAst, Node, NodeId, lower, parse_bounded};
 use rigor_types::{Interner, TypeId, describe_named};
 
 fn main() {
@@ -34,7 +34,8 @@ fn main() {
 
 fn emit_file(path: &str) -> Result<(), String> {
     let source = fs::read(path).map_err(|error| error.to_string())?;
-    let ast = lower(&parse(&source));
+    let parsed = parse_bounded(&source).map_err(|error| error.message())?;
+    let ast = lower(&parsed);
     let index = CoreIndex::new();
     let source_index = SourceIndex::build(&ast, &index);
     let scopes = lexical_scopes(&ast);
