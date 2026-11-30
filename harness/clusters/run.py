@@ -234,6 +234,7 @@ def run_cluster(cluster, selected, jobs):
             harness_errors.extend(r for r in rows if r["status"] == "harness-error")
         measured = [r for r in rows if r["status"] in ("match", "diverges")]
         matched = sum(1 for r in measured if r["status"] == "match")
+        row_file_skips = sum(1 for r in rows if r["status"] == "skipped")
         issue_reports.append({
             "issue": n,
             "subcluster": issues[n]["subcluster"],
@@ -241,7 +242,7 @@ def run_cluster(cluster, selected, jobs):
             "rows": len(rows),
             "measured_rows": len(measured),
             "rows_matching_oracle": matched,
-            "skipped_rows": sum(1 for r in rows if r["status"] == "skipped"),
+            "skipped_rows": row_file_skips + len(manifest_skips),
             "manifest_skipped": manifest_skips,
             "results": rows,
         })
