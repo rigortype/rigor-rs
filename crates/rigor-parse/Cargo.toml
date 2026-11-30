@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 ruby-prism = { workspace = true }
+num-bigint = { workspace = true }
