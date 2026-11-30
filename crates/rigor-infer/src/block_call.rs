@@ -10,6 +10,7 @@ use std::rc::Rc;
 use rigor_parse::{BlockParamKind, JumpKind, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
+use crate::reach_index::FoldWrite;
 use crate::{shape_key_to_scalar, TypeEnv, Typer};
 
 /// rigor-rs#140 (upstream rigor#1105): the `(owner, method)` catalogue of
@@ -614,7 +615,7 @@ impl<'i> Typer<'i> {
     ///   `x.attr = v`, `k[i] = v` — the element's own state changes between
     ///   write and tail read).
     ///
-    /// Nodes inside the span are scanned whole — a write inside a nested
+    /// Writes anywhere inside the span count — a write inside a nested
     /// `def`/`lambda` over-declines, which is the safe side. The one
     /// exemption is `Statements{Inert}` contents (`yield`/`super`/`defined?`/
     /// `BEGIN`/`END` operands): the reference's evaluator never enters them,
@@ -634,93 +635,19 @@ impl<'i> Typer<'i> {
             .last()
             .map(|&t| ast.get(t).span().1)
             .unwrap_or(usize::MAX);
-        // `Statements{Inert}` carriers (`yield`/`super`/`defined?`/`BEGIN`/`END`
-        // operands): the reference's statement evaluator never enters them, so
-        // a write or mutation inside cannot change what the tail reads —
-        // `yield (x = 9); x` folds to the entry element there. Exempt their
-        // contents rather than decline: declining is safe but costs parity.
-        let inert: Vec<rigor_parse::Span> = ast
-            .iter()
-            .filter(|(_, n)| {
-                matches!(n, Node::Statements { kind: StatementsKind::Inert, .. })
-                    && block_span.0 <= n.span().0
-                    && n.span().1 <= block_span.1
-            })
-            .map(|(_, n)| n.span())
-            .collect();
-        for (id, node) in ast.iter() {
-            let span = node.span();
-            if !(block_span.0 <= span.0 && span.1 <= block_span.1)
-                || inert.iter().any(|i| i.0 <= span.0 && span.1 <= i.1)
-            {
-                continue;
+        let index = self.reach_index(ast);
+        index.block_folds.writes(block_span).any(|(span, write)| match write {
+            FoldWrite::Local(id) => {
+                let Node::LocalVariableWrite { name, .. } = ast.get(id) else {
+                    unreachable!("local fold-write site is a plain local write");
+                };
+                captured(name) || !(block_body.contains(&id) && span.1 <= tail_end)
             }
-            match node {
-                Node::LocalVariableWrite { name, .. }
-                    if captured(name)
-                        || !(block_body.contains(&id) && span.1 <= tail_end) =>
-                {
-                    return true;
-                }
-                Node::LocalVariableOpWrite { .. }
-                | Node::MultiWrite { .. }
-                | Node::Loop { .. }
-                | Node::IndexWrite { .. }
-                | Node::AttrWrite { .. }
-                | Node::VariableWrite { .. }
-                | Node::InstanceVariableWrite { .. }
-                | Node::ConstantWrite { .. }
-                | Node::UnmodeledWrite { .. } => return true,
-                Node::BeginRescue { clauses, .. }
-                    if clauses.iter().any(|c| c.bound_name.is_some()) =>
-                {
-                    return true;
-                }
-                Node::Call { receiver: Some(r), method, .. }
-                    if (crate::is_shape_mutator(method) || Self::is_setter_call(method))
-                        && Self::receiver_reads_binding(ast, *r) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// Whether a mutator/setter call receiver reads a local, ivar/cvar/gvar,
-    /// or constant binding anywhere inside it. `x << 3` mutates `x`'s object;
-    /// `x.attr = v` and `x[i] = v` (`[]=`) the same; `x[i] << 3` mutates a
-    /// sub-object a later `x` read still reaches; `(x; y) << 3` mutates
-    /// whatever `y` binds. The flat overlay replays none of these, so any
-    /// binding read inside the receiver expression declines the fold. A pure
-    /// literal receiver (`[].push(x)`) or a computed one (`x.dup << 3` —
-    /// over-declined, but safe) carries none.
-    fn receiver_reads_binding(ast: &LoweredAst, receiver: NodeId) -> bool {
-        let rspan = ast.get(receiver).span();
-        ast.iter().any(|(_, n)| {
-            let s = n.span();
-            rspan.0 <= s.0
-                && s.1 <= rspan.1
-                && matches!(
-                    n,
-                    Node::LocalVariableRead { .. }
-                        | Node::VariableRead { .. }
-                        | Node::ConstantRead { .. }
-                )
+            FoldWrite::Unmodelled => true,
+            FoldWrite::Mutation(receiver) => index
+                .block_folds
+                .receiver_reads_binding(ast.get(receiver).span()),
         })
-    }
-
-    /// An attribute-writer call (`x.attr = v`) by method-name shape — `foo=`
-    /// but never a comparison or match operator (`==`, `!=`, `<=`, `>=`,
-    /// `=~`, `!~`, `<=>`, `===`). `[]=` qualifies too: `k[i] = v` mutates the
-    /// binding the same way a `push` does.
-    fn is_setter_call(method: &str) -> bool {
-        method.ends_with('=')
-            && !matches!(
-                method,
-                "==" | "!=" | "<=" | ">=" | "=~" | "!~" | "<=>" | "===" | "="
-            )
     }
 
     /// The rigor-rs#140 block-timing answer for `receiver.method { … }`, or
@@ -1281,52 +1208,25 @@ impl<'i> Typer<'i> {
     /// (`defined?` operand, `super`/`yield` args, `BEGIN`/`END` body) whose
     /// contents the reference's own tree-walks skip. This is the port of the
     /// reference's `block_level_jump_nodes` (`JUMP_BOUNDARY_NODES`): the
-    /// lowered arena has no parent links, so boundary spans are collected from
-    /// the arena instead of pruning a traversal.
+    /// lowered arena has no parent links, so the reach index ranges over
+    /// boundary and jump spans instead of pruning a traversal.
     fn block_level_jumps(&self, ast: &LoweredAst, block_span: rigor_parse::Span) -> Vec<BlockJump> {
-        let mut boundaries: Vec<rigor_parse::Span> = Vec::new();
-        for (_, node) in ast.iter() {
-            let span = match node {
-                Node::Call { block_span: Some(bs), .. } => *bs,
-                Node::Loop { span, .. }
-                | Node::Lambda { span, .. }
-                | Node::Definition { span, .. }
-                | Node::ClassDef { span, .. }
-                | Node::ModuleDef { span, .. } => *span,
-                _ => continue,
-            };
-            // Strict containment — a nested boundary sits strictly inside the
-            // outer block's span; the outer `block_span` itself is not a
-            // boundary of itself.
-            if span != block_span && block_span.0 <= span.0 && span.1 <= block_span.1 {
-                boundaries.push(span);
-            }
-        }
-        let mut jumps = Vec::new();
-        for (_, node) in ast.iter() {
-            let (span, kind, values) = match node {
-                Node::Other { span, jump: Some(kind) } => (*span, *kind, Vec::new()),
-                Node::Statements { span, kind: StatementsKind::Jump(kind), body, .. } => {
-                    (*span, *kind, body.clone())
-                }
-                _ => continue,
-            };
-            if !(block_span.0 <= span.0 && span.1 <= block_span.1) || span == block_span {
-                continue;
-            }
-            if boundaries
-                .iter()
-                .any(|b| b.0 <= span.0 && span.1 <= b.1)
-            {
-                continue;
-            }
-            if ast.in_inert_carrier(span) {
-                continue;
-            }
-            jumps.push(BlockJump { span, kind, values });
-        }
-        jumps.sort_by_key(|j| j.span.0);
-        jumps
+        let index = self.reach_index(ast);
+        index
+            .block_folds
+            .jumps(block_span)
+            .filter(|&(span, _)| !ast.in_inert_carrier(span))
+            .map(|(span, id)| {
+                let (kind, values) = match ast.get(id) {
+                    Node::Other { jump: Some(kind), .. } => (*kind, Vec::new()),
+                    Node::Statements { kind: StatementsKind::Jump(kind), body, .. } => {
+                        (*kind, body.clone())
+                    }
+                    _ => unreachable!("block jump site is a jump node"),
+                };
+                BlockJump { span, kind, values }
+            })
+            .collect()
     }
 
     /// Whether the literal block at `block_span` carries a block-level
@@ -2007,5 +1907,83 @@ impl<'i> Typer<'i> {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rigor_index::CoreIndex;
+    use rigor_parse::{lower, parse};
+
+    #[test]
+    fn block_jumps_keep_source_order_and_skip_retargeted_and_inert_jumps() {
+        let source = br#"1.tap do
+  [1].each { break :inner }
+  -> { next :lambda }
+  while unknown; break :loop; end
+  defined?(break :inert)
+  break 1, 2 if unknown
+  next if unknown
+  break :tail
+end
+1.tap { break :sibling }
+"#;
+        let ast = lower(&parse(source));
+        let span = ast
+            .iter()
+            .find_map(|(_, node)| match node {
+                Node::Call { method, block_span, .. } if method == "tap" => *block_span,
+                _ => None,
+            })
+            .unwrap();
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        let jumps = typer.block_level_jumps(&ast, span);
+        let got: Vec<_> = jumps
+            .iter()
+            .map(|jump| (jump.kind, &source[jump.span.0..jump.span.1], jump.values.len()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (JumpKind::Break, b"break 1, 2".as_slice(), 2),
+                (JumpKind::Next, b"next".as_slice(), 0),
+                (JumpKind::Break, b"break :tail".as_slice(), 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn fold_write_gate_keeps_block_relative_inertness_and_receiver_containment() {
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        for (source, declines) in [
+            ("[1].map { |x| defined?(x += 1); x }", false),
+            ("def f; yield([1].map { |x| x += 1; x }); end", true),
+            ("[1].map { |x| [].push(x); x }", false),
+            ("[1].map { |x| x[0].push(1); x }", true),
+            ("[1].map { |x| x.foo = 1; x }", true),
+            ("[1].map { |x| x == 1; x }", false),
+            ("[1].map { |x| def f; y = 1; end; x }", true),
+        ] {
+            let ast = lower(&parse(source.as_bytes()));
+            let (span, body, locals) = ast
+                .iter()
+                .find_map(|(_, node)| match node {
+                    Node::Call { method, block_span: Some(span), block_body, block_locals, .. }
+                        if method == "map" =>
+                    {
+                        Some((*span, block_body, block_locals))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no literal map block in {source}"));
+            assert_eq!(
+                typer.fold_body_has_unmodelled_write(&ast, body, span, locals, &TypeEnv::new()),
+                declines,
+                "{source}",
+            );
+        }
     }
 }
