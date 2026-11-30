@@ -3132,6 +3132,42 @@ fn block_chain_types_once_per_driver_visit() {
 }
 
 #[test]
+fn block_chain_over_large_env_types_receiver_once_per_level() {
+    // rigor-rs#731: `ENV_TYPE_MEMO_MAX` is 32, so this env keeps the
+    // env-sensitive chain unmemoized. Each driver visit may still re-type
+    // its receiver suffix (quadratic over the visits), but the receiver must
+    // be typed once per block-call level — not once for the literal-concat
+    // gate and again inside `type_block_call` (exponential).
+    const LINKS: usize = 8;
+    let ast = lower_src(&map_chain_src(LINKS, 2));
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let mut env = TypeEnv::new();
+    for n in 0..40 {
+        env.insert(format!("l{n}").into(), i.untyped());
+    }
+    let calls: Vec<_> = ast
+        .iter()
+        .filter(|(_, n)| matches!(n, Node::Call { .. }))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(calls.len(), LINKS + 1);
+    crate::block_call::reset_block_call_events();
+    for &id in &calls {
+        typer.type_of(&ast, id, &env, &mut i);
+    }
+    let events = crate::block_call::block_call_events();
+    // With the receiver threaded through, typing link k enters k block
+    // calls; the trailing `.foo` enters the outer link's suffix once more:
+    // sum(1..=8) + 8 = 44. The double-typed receiver instead cost 757.
+    assert!(
+        events <= 44,
+        "large-env chain must not double per link ({events} block-call events for {LINKS} links)"
+    );
+}
+
+#[test]
 fn bignum_literal_pins_its_exact_value() {
     // rigor-rs#194 — a Bignum types `Constant(BigInt)` carrying its decimal
     // spelling (the reference's `Constant[99999999999999999999]`), not a
