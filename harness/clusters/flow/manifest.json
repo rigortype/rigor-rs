@@ -635,5 +635,60 @@
       "subcluster": "F1a"
     }
   ],
-  "skipped": {}
+  "skipped": {
+    "300": [
+      {
+        "row": "receiver-expression predicate fence",
+        "reason": "the issue fence is an incomplete Ruby fragment (`if a[:k] == 1` has no `end`); completing it would invent source"
+      }
+    ],
+    "581": [
+      {
+        "row": "two cross-file a.rb/b.rb rows",
+        "reason": "requires a multi-file project and the issue compresses both files into one-line table cells, so the recorded line/column tuples cannot be reproduced faithfully"
+      }
+    ],
+    "627": [
+      {
+        "row": "ivar/gvar, for-index, element-link and compound []= selection fragments",
+        "reason": "the fenced fragments depend on f/h/c receiver initialisation that the issue never gives; probing them literally would measure unresolved method calls"
+      }
+    ],
+    "691": [
+      {
+        "row": "partial-dead-set loop example",
+        "reason": "the issue states this input is diagnostically invisible on both engines; it is an audit illustration, not an oracle-divergent repro row"
+      }
+    ],
+    "735": [
+      {
+        "row": "Refined/Difference narrowing table",
+        "reason": "table cells are suffixes such as `v.zzz if v`; the prose gives two alternate `v = x.to_s`/`x.to_s(16)` prefixes without mapping rows to them"
+      }
+    ],
+    "988": [
+      {
+        "row": "retry-edge residual bullets",
+        "reason": "rows are fragments around an elided begin/rescue template with top-level/def variants; instantiating the template would reconstruct rather than copy the measured input"
+      }
+    ],
+    "1009": [
+      {
+        "row": "nested non-derived retry-write bullets",
+        "reason": "rows are statement fragments for an elided begin/rescue template; the exact placement needed to reproduce the measured tuples is not in the issue"
+      }
+    ],
+    "1010": [
+      {
+        "row": "derived write in holder-element bullets",
+        "reason": "rows are statement fragments for an elided begin/rescue template; the exact holder program is not fully spelled out"
+      }
+    ],
+    "568": [
+      {
+        "row": "`case v = Object.new; when Integer then v.frob`",
+        "reason": "the inline row omits the closing `end`; completing it would invent source"
+      }
+    ]
+  }
 }
