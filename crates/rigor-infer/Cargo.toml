@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+imbl = "7"
 rigor-types = { path = "../rigor-types" }
 rigor-parse = { path = "../rigor-parse" }
 rigor-index = { path = "../rigor-index" }
