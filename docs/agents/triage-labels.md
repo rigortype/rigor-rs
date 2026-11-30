@@ -29,5 +29,19 @@ carries at most one. **No review-tier label means `review:full`.**
 | -------------- | ----------------------------------------------------------------------- |
 | `review:full`  | Default. Adversarial oracle re-probe; standing-set fp_audit before merge. |
 | `review:light` | Docs or comments only. Not for `harness/`, `docs_check.py`, `AGENTS.md`, or `docs/agents/review.md`. Short review; `docs.yml` green is enough. |
+| `review:neutral` | Cluster slice with zero diagnostic change (shadow code, new type, test harness, legacy deletion). Zero-diff evidence, reference mapping table, timing; no adversarial re-probe. |
 | `review:human` | Human-only path (or so labelled). Agents do not self-merge.             |
 
+
+## Clusters (issues)
+
+These labels carry the cluster workflow in `AGENTS.md` → Clusters. They sit
+beside the triage roles; an `absorbed` issue drops `ready-for-agent`.
+
+| Label            | Meaning                                                                 |
+| ---------------- | ----------------------------------------------------------------------- |
+| `epic`           | One per cluster: root cause, unified mechanism, slice list, absorbed list, Findings. |
+| `slice`          | A PR-sized child of an epic; its body states `Depends on:`, `Kind:`, acceptance and scope. |
+| `cluster:<name>` | The cluster an epic, slice or absorbed issue belongs to (`cluster:flow`, `cluster:const`, `cluster:dispatch`). |
+| `absorbed`       | Closed by its cluster's mechanism and row run, not fixed one by one.     |
+| `regression`     | A new FP on ordinary code introduced by a PR; fixed before the next slice. |
