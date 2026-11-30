@@ -95,6 +95,10 @@ pub enum DeferredKind {
     /// Local-write provenance marks (`rhs_origin`, construction facts,
     /// inferred-param and optimistic-copy bookkeeping).
     WriteProvenance,
+    /// `OptimisticOrigin` vetoes in `branch_certainty` / `right_operand_dead?`.
+    /// S4 does not propagate optimistic marks, so it cannot decide the veto;
+    /// recording the step keeps the missing judgment explicit (S11).
+    OptimisticOriginVeto,
     /// Loops, real `begin`/`rescue`, multi-write and compound-write control edges.
     ControlFlowEdges,
     /// Next/break/return sink collection and join consumers.
@@ -118,6 +122,7 @@ impl DeferredKind {
             Self::ScopeBarriers => "scope_barriers",
             Self::NonLocalWrites => "non_local_writes",
             Self::WriteProvenance => "write_provenance",
+            Self::OptimisticOriginVeto => "optimistic_origin_veto",
             Self::ControlFlowEdges => "control_flow_edges",
             Self::JumpSinks => "jump_sinks",
         }
@@ -154,6 +159,7 @@ pub fn evaluate_program(
         table: ScopeTable::default(),
         deferred: Vec::new(),
         dead: HashSet::new(),
+        declined_interiors: HashSet::new(),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -175,6 +181,11 @@ struct Evaluator<'a, 'i> {
     /// synthesize scopes for them: in the reference they are never evaluated
     /// or recorded (`live_branch_for_if`, :2379).
     dead: HashSet<NodeId>,
+    /// Nodes whose evaluation declines or whose operand writes S13 owns. Their
+    /// post-scope is already poisoned; propagation must poison their interior
+    /// too, because a read after an unevaluated operand write must not inherit
+    /// the pre-write entry scope as though it were exact.
+    declined_interiors: HashSet<NodeId>,
 }
 
 impl<'a, 'i> Evaluator<'a, 'i> {
@@ -359,8 +370,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let (pred_type, _post_pred, truthy_scope, falsey_scope) =
             self.eval_with_edges(predicate, scope);
 
-        let certainty = version_guard::guard_truthiness(self.ast, predicate)
-            .or_else(|| self.typer.predicate_certainty(pred_type, self.interner));
+        let guard = version_guard::guard_truthiness(self.ast, predicate);
+        let certainty = guard.or_else(|| self.typer.predicate_certainty(pred_type, self.interner));
+        if guard.is_none() {
+            // `branch_certainty` consults `optimistic_carrier?` before trusting
+            // the type. S11 owns the marks that decide that veto.
+            self.defer(node, DeferredKind::OptimisticOriginVeto);
+        }
         if let Some(truthy) = certainty {
             // `live_branch_for_if` / `live_branch_for_unless`. Without S5's
             // operand-aware edge scopes the live branch starts at post_pred,
@@ -719,7 +735,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // A dead RHS is still evaluated and its scope still joins; only its
         // value is omitted (`:4407-4410`).
         let mut result_type = skipped_type;
-        if !self.right_operand_dead(left_type, is_and) {
+        if !self.right_operand_dead(node, left_type, is_and) {
             result_type = combinator_union(self.interner, result_type, right_type);
         }
         self.defer(node, DeferredKind::UntypedRejoin);
@@ -757,11 +773,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
     /// `right_operand_dead?` (:4473) minus the optimistic-origin veto (a side
     /// table S11 owns). Only a genuine Constant left decides, not a Nominal.
-    fn right_operand_dead(&mut self, left_type: TypeId, is_and: bool) -> bool {
+    fn right_operand_dead(&mut self, node: NodeId, left_type: TypeId, is_and: bool) -> bool {
         let Type::Constant(scalar) = self.interner.get(left_type) else {
             return false;
         };
         let truthy = !matches!(scalar, Scalar::Nil | Scalar::Bool(false));
+        self.defer(node, DeferredKind::OptimisticOriginVeto);
         if is_and { !truthy } else { truthy }
     }
 
@@ -805,7 +822,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         {
             ty = self.interner.bottom();
         }
-        if self.unmodeled_construct(node) {
+        let unmodeled = self.unmodeled_construct(node);
+        if unmodeled {
+            self.declined_interiors.insert(node);
+        }
+        if unmodeled {
             (ty, scope.with_declined())
         } else {
             (ty, scope.clone())
@@ -894,8 +915,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .cloned()
             .unwrap_or_else(|| inherited.clone());
         self.table.propagate(node, &current);
+        // The entry scope of the declined node itself is still exact: it is
+        // what evaluation saw before the node ran. Its interior is different —
+        // an operand write may already have rebound a local a later operand
+        // reads, and S13 owns that ordering. Do not leave a confidently
+        // pre-write scope on those reads (review counterexample:
+        // `x = 1; arr = [(x = "s"), x]`).
+        let interior = if self.declined_interiors.contains(&node) && !current.declined() {
+            current.with_declined()
+        } else {
+            current.clone()
+        };
         for child in propagation_children_of(self.ast.get(node)) {
-            self.propagate(child, &current);
+            self.propagate(child, &interior);
         }
     }
 }
@@ -1377,5 +1409,34 @@ mod tests {
             "x -> {:?}",
             interner.get(x)
         );
+    }
+
+    /// Reads inside an operand whose writes S13 has not threaded are marked
+    /// declined. The entry scope may still hold the pre-write binding; the
+    /// decline bit is what keeps that shadow row from masquerading as exact.
+    #[test]
+    fn operand_write_interiors_propagate_the_decline_bit() {
+        let (interner, ast, evaluation) = evaluate_source("x = 1\narr = [(x = \"s\"), x]\n");
+        let read = *read_nodes(&ast, "x")
+            .last()
+            .expect("the second operand reads x");
+        let scope = evaluation.table.get(read).expect("operand read propagated");
+        assert!(scope.declined(), "operand interior was not declined");
+        let x = scope.local("x").expect("x visible at the operand read");
+        assert!(
+            has_constant_int(&interner, x, 1),
+            "the shadow row exposes the pre-write binding only under the decline bit: {:?}",
+            interner.get(x)
+        );
+
+        let (_interner, ast, evaluation) = evaluate_source("x = 1\nfoo((x = 2), x)\n");
+        let read = *read_nodes(&ast, "x")
+            .last()
+            .expect("the second call operand reads x");
+        let scope = evaluation
+            .table
+            .get(read)
+            .expect("call operand read propagated");
+        assert!(scope.declined(), "call operand interior was not declined");
     }
 }
