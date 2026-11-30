@@ -636,12 +636,6 @@
     }
   ],
   "skipped": {
-    "300": [
-      {
-        "row": "receiver-expression predicate fence",
-        "reason": "the issue fence is an incomplete Ruby fragment (`if a[:k] == 1` has no `end`); completing it would invent source"
-      }
-    ],
     "581": [
       {
         "row": "two cross-file a.rb/b.rb rows",
@@ -660,22 +654,10 @@
         "reason": "the issue states this input is diagnostically invisible on both engines; it is an audit illustration, not an oracle-divergent repro row"
       }
     ],
-    "735": [
-      {
-        "row": "Refined/Difference narrowing table",
-        "reason": "table cells are suffixes such as `v.zzz if v`; the prose gives two alternate `v = x.to_s`/`x.to_s(16)` prefixes without mapping rows to them"
-      }
-    ],
     "988": [
       {
         "row": "inside-def (D) variants and prose-only variants without a fully spelled receiver/template",
         "reason": "the complete top-level rows are row files; the remaining D variants and fragments such as `n += 1` need wrapping or initialisation the issue does not spell out"
-      }
-    ],
-    "568": [
-      {
-        "row": "`case v = Object.new; when Integer then v.frob`",
-        "reason": "the inline row omits the closing `end`; completing it would invent source"
       }
     ],
     "1065": [
