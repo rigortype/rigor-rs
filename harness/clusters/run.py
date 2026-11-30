@@ -159,12 +159,12 @@ def issue_status(row_results, manifest_skips):
         return "skipped" if manifest_skips else "no-row"
     if any(r["status"] == "harness-error" for r in row_results):
         return "harness-error"
-    measured = [r for r in row_results if r["status"] in ("match", "diverges")]
-    if not measured:
+    if any(r["status"] == "diverges" for r in row_results):
+        return "diverges"
+    # A match on only the measured subset is not evidence for issue closure.
+    if manifest_skips or any(r["status"] == "skipped" for r in row_results):
         return "skipped"
-    if all(r["status"] == "match" for r in measured):
-        return "all-match"
-    return "diverges"
+    return "all-match"
 
 
 def run_cluster(cluster, selected, jobs):

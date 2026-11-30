@@ -2,7 +2,8 @@
 # Subcluster: F1c
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   Port: `flow.unreachable-branch` at the branch arm instead — @2:3, @5:3, @10:16, @12:3 — and nothing for `if (1) then`. Without the parens both engines agree (`if false` → `flow.unreachable-branch` @2:3 on both; `while false` silent on both), so the divergence is specifically the parenthesized-literal combination: the reference types the parens group (a `StatementsNode` tai
+#   Reference: `flow.always-truthy-condition` at 1:4 and 4:4 (falsey), 10:5, 11:8 and 14:4 (truthy); while silent.
+#   Port: `flow.unreachable-branch` at 2:3, 5:3, 10:16 and 12:3; no diagnostic for `if (1) then`.
 
 if (false)
   1

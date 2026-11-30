@@ -642,10 +642,16 @@
         "reason": "the source is fully specified but harness/probe.py -f always makes the row itself a.rb, so the runner cannot reproduce the issue’s a.rb-support/b.rb-target layout without inventing a different file shape"
       }
     ],
+    "373": [
+      {
+        "row": "call-site argument mutation writeback",
+        "reason": "the issue and original PR give `m(a)` without the argument's initial value or the post-call read; that fragment cannot observe the claimed writeback diagnostic"
+      }
+    ],
     "627": [
       {
-        "row": "ivar/gvar, for-index, element-link and compound []= selection fragments",
-        "reason": "the fenced fragments depend on f/h/c receiver initialisation that the issue never gives; probing them literally would measure unresolved method calls"
+        "row": "remaining for-index, element-link and compound []= selection fragments",
+        "reason": "the first three alias rows explicitly name `f[0].nope` and its `for 1` tuple; the remaining fragments lack the exact initial carriers or diagnostic witness"
       }
     ],
     "691": [
@@ -662,14 +668,14 @@
     ],
     "1065": [
       {
-        "row": "break-arm chain table",
-        "reason": "the table cells are only the COLL fragment for a `for x in COLL` shape; the issue does not spell out the enclosing row, so probing the fragments literally would measure the wrong input"
+        "row": "`[1].map { break }.each`",
+        "reason": "the issue does not identify its diagnostic witness; the direct `x.w` element read in the stated `for x in COLL` template is silent in both engines and does not establish element parity"
       }
     ],
     "821": [
       {
-        "row": "case as call receiver/argument and join after an exiting arm",
-        "reason": "the indented snippets start from an already-typed `x` but do not say how x is bound; probing them literally makes x an unresolved method call and measures the wrong input"
+        "row": "prose-only while and else-return variants",
+        "reason": "the issue does not give the while predicate or clauses for the else-return variant; the supplied until, receiver, argument, return and raise shapes are measured"
       }
     ]
   }

@@ -155,7 +155,9 @@ divergence.
 `python3 harness/clusters/run.py flow`); it probes each row through
 `harness/probe.py -f`, so the comparison is the full diagnostic tuple including
 the message plus the exit code, then tables each issue as `all-match`,
-`diverges`, `no-row` or `skipped`. `--json` emits the epic-comment form. The
+`diverges`, `no-row` or `skipped`. `all-match` requires every row to be
+measured and match; if some rows were skipped and none diverged, the issue
+is `skipped`. `--json` emits the epic-comment form. The
 runner exits non-zero only for a harness error — oracle divergence is the data
 the cluster slices are meant to close. A row needing project layout records
 `# probe-project: <dir>` in its header, which the runner passes to probe.py as
