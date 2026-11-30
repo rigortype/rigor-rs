@@ -2,6 +2,7 @@
 # Subcluster: F1c
 # Row provenance: curated row in issue body
 # Recorded reference/port tuples from the issue:
+#   reference cell: `"a"`; port-after-#1060 cell: `"a" | "e"`; master cell: silent
 #   | `true && raise` | `"a"` | `"a" \| "e"` | silent |
 
 x = "a"; begin; raise; rescue; x = "e"; true && raise; end; x.w

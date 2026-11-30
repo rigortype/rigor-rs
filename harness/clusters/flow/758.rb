@@ -2,6 +2,7 @@
 # Subcluster: F1b
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
+#   reference: `flow.unreachable-branch@5:15`, `call.undefined-method@9:7`, `flow.always-truthy-condition@8:10`, `flow.dead-assignment@3:3`; port: same set minus `flow.always-truthy-condition@8:10`
 #   reference: `flow.unreachable-branch@5:15`, `call.undefined-method@9:7`, `flow.always-truthy-condition@8:10`, `flow.dead-assignment@3:3`.
 
 def f(c)

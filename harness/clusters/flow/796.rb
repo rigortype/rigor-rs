@@ -2,6 +2,7 @@
 # Subcluster: F1c
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
+#   reference: `flow.always-truthy-condition@2:11`; port: silent
 #   reference: `flow.always-truthy-condition@2:11 [warning] condition is always truthy (the surrounding flow proves it folds to a constant)`
 
 y = "s"

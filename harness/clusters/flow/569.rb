@@ -2,6 +2,7 @@
 # Subcluster: F1c
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
+#   reference: silent on `after1` (the first case raises) and `for "x"` on `after2`; port: fires `after1`
 #   REF: silent (dead — the case raised)
 #   REF: for "x" (this case CAN match; code continues)
 

@@ -2,6 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in comment 1
 # Recorded reference/port tuples from the issue:
+#   reference: silent on the k1/k2/k8 probes; port: fires `for Hash`/`for Array`/`for Hash` as the inline comments record
 #   port: undefined method `frob_k1' for Hash
 #   `insert` is not a content adder in the port
 #   port: … for Array

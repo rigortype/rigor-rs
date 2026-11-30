@@ -2,6 +2,7 @@
 # Subcluster: F1b
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
+#   reference: `for Float`; port after #351: silent (safe-side coverage loss)
 #   ref: for Float master(before #351): for Float after #351: SILENT
 
 v = STDIN.gets

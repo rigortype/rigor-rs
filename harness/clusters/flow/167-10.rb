@@ -2,6 +2,6 @@
 # Subcluster: F1a
 # Row provenance: curated row in issue body
 # Recorded reference/port tuples from the issue:
-#   #167 measured table row (reference / port-before-#154 / port-master columns in the issue)
+#   reference: `for 5`; port before #154: `for 5`; port master: silent
 
 w = 5; (w = 5) rescue nil; [w].first.frob
