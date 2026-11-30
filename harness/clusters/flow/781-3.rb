@@ -2,12 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   ref: `for Hash[Dynamic[top] | Symbol, Dynamic[top] | Integer]`
-#   port: `for Hash`
-#   ref: `for Array[1 | Dynamic[top] | Integer]`
-#   port: `for Array`
-#   ref: `for Array[1 | Dynamic[top] | Integer]` port: `for Array`
-#   ref: `for Hash[Dynamic[top] | Symbol, Dynamic[top] | Integer]` port: `for Hash`
+#   ref: `for Array[1 | Dynamic[top] | Integer]`; port: `for Array`
 
 def m
   c = [1]

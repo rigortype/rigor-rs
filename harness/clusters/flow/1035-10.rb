@@ -2,6 +2,6 @@
 # Subcluster: F1a
 # Row provenance: curated row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference silent / port fires (inventory row)
+#   reference silent; port fires
 
 c = [1]; begin; $g = c; $g.nope; rescue; $h = $g; $h << 2; retry; end

@@ -2,6 +2,6 @@
 # Subcluster: F1d
 # Row provenance: curated row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference silent; port adds foo_b (FP)
+#   reference: silent on both; port: adds `foo_b` (FP)
 
 x = nil; if x&.y.nil?; x.foo_a; else; x.foo_b; end

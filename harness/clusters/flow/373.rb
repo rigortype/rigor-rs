@@ -4,4 +4,5 @@
 # Recorded reference/port tuples from the issue:
 #   oracle propagates the parameter mutation: ref silent; port fires
 
+a = []
 def m(a); a << 1; end; m(a)

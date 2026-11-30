@@ -2,8 +2,8 @@
 # Subcluster: F1c
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   Reference:
-#   Port:
+#   reference: call.undefined-method@4:5 undefined method `foo' for 1; call.undefined-method@6:5 undefined method `foo' for nil; flow.always-truthy-condition@3:4
+#   port: call.undefined-method@6:5 undefined method `foo' for nil; flow.always-truthy-condition@3:4
 
 h = {}
 h[:a], z = 1

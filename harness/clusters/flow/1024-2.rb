@@ -2,8 +2,7 @@
 # Subcluster: F1c
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference: `undefined method 'w' for "s"`; port: silent (a coverage loss, the safe side)
-#   ref: for "s"
+#   reference: `undefined method 'w' for "s"`; port: silent
 
 def die; if rand > 0; raise; end; end
 x = "b"; if rand > 0; x = "s"; else; x = "t"; die; end; x.w             # ref: for "s"

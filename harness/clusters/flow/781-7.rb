@@ -2,7 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   ref: `for Hash[Dynamic[top] | Symbol, 1 | Dynamic[top]]` port: `for Hash`
+#   both: `for [1]` (control row)
 
 def m
   c = [1]

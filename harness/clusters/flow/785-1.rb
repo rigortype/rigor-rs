@@ -2,10 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   ref: exit=1, \`for Hash[Dynamic[top] | Symbol, Dynamic[top] | Integer]\`
-#   port: exit=0, silent
-#   ref: exit=1, \`for { a: 1 }\`
-#   port: exit=0, silent
+#   ref: exit=1, `for Hash[Dynamic[top] | Symbol, Dynamic[top] | Integer]`; port: exit=0, silent
 
 def m
   h = {a: 1}

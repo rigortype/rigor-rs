@@ -4,4 +4,5 @@
 # Recorded reference/port tuples from the issue:
 #   ref fires `frobnicate` for `"s" | 1`; port silent
 
+@h = {}
 @h[:a] ||= "s"; @h[:a].frobnicate

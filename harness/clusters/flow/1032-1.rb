@@ -2,9 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference: `call.undefined-method` `` `nope' for "x" | "y" `` — both arms re-establish the `h[:a]` slot record, and the scope join unions them.
-#   port: silent. `replay_statements`/`bind_statement` never mint `\u{1f}` records (they only inherit `entry`'s or drop them — the #1013 invariant), so the arm envs have nothing to join. Same family as #313 (the mint machinery), but for the arm-join replay path specifically.
-#   reference:
+#   reference: `call.undefined-method` `nope` for "x" | "y"; port: silent
 
 h = {}
 h[:a] ||= "s"

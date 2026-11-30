@@ -645,7 +645,7 @@
     "581": [
       {
         "row": "two cross-file a.rb/b.rb rows",
-        "reason": "requires a multi-file project and the issue compresses both files into one-line table cells, so the recorded line/column tuples cannot be reproduced faithfully"
+        "reason": "the source is fully specified but harness/probe.py -f always makes the row itself a.rb, so the runner cannot reproduce the issue’s a.rb-support/b.rb-target layout without inventing a different file shape"
       }
     ],
     "627": [
@@ -668,20 +668,8 @@
     ],
     "988": [
       {
-        "row": "retry-edge residual bullets",
-        "reason": "rows are fragments around an elided begin/rescue template with top-level/def variants; instantiating the template would reconstruct rather than copy the measured input"
-      }
-    ],
-    "1009": [
-      {
-        "row": "nested non-derived retry-write bullets",
-        "reason": "rows are statement fragments for an elided begin/rescue template; the exact placement needed to reproduce the measured tuples is not in the issue"
-      }
-    ],
-    "1010": [
-      {
-        "row": "derived write in holder-element bullets",
-        "reason": "rows are statement fragments for an elided begin/rescue template; the exact holder program is not fully spelled out"
+        "row": "inside-def (D) variants and prose-only variants without a fully spelled receiver/template",
+        "reason": "the complete top-level rows are row files; the remaining D variants and fragments such as `n += 1` need wrapping or initialisation the issue does not spell out"
       }
     ],
     "568": [

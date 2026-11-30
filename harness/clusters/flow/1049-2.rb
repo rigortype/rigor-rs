@@ -2,12 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference: fires `undefined method 'chomp' for nil`
-#   port: silent
-#   reference: fires `undefined method 'even?' for nil` in the false arm
-#   port: silent
-#   reference: `chomp` for `1` (plus the always-truthy warning)
-#   port: silent
+#   reference: fires `undefined method 'even?' for nil` in the false arm; port: silent
 
 $_ = 1
 gets ? $_.chomp : $_.even?

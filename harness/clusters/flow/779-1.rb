@@ -2,10 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   ref: exit=1, `for Set[Dynamic[top] | Integer]`
-#   port: exit=0, silent
-#   ref: silent
-#   port: silent (matches)
+#   ref: exit=1, `for Set[Dynamic[top] | Integer]`; port: exit=0, silent
 
 s = Set.new
 s << 1

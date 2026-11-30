@@ -159,7 +159,10 @@ the message plus the exit code, then tables each issue as `all-match`,
 runner exits non-zero only for a harness error — oracle divergence is the data
 the cluster slices are meant to close. A row needing project layout records
 `# probe-project: <dir>` in its header, which the runner passes to probe.py as
-`--dir` instead of hand-rolling either engine.
+`--dir` instead of hand-rolling either engine. Rows are copied from the issue;
+when the recorded tuple implies a receiver binding or metasyntactic literal the
+issue itself omits, the row adds only that minimum and says so in its header,
+otherwise the row is skipped rather than measuring the wrong input.
 
 ## Divergence registry
 

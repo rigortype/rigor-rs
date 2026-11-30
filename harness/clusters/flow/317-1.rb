@@ -4,5 +4,6 @@
 # Recorded reference/port tuples from the issue:
 #   show([1, 2].map { |o| o.f if o.is_a?(String) }) # ref: 'f' for String port: silent
 
+def show(x); end
 o = { x: 1 }
 show([1, 2].map { |o| o.f if o.is_a?(String) })   # ref: 'f' for String   port: silent

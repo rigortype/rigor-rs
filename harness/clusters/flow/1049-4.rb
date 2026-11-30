@@ -2,10 +2,7 @@
 # Subcluster: F1e
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference: `chomp` for `1` (plus the always-truthy warning)
-#   port: silent
-#   reference: `chomp` for `1`
-#   port: silent
+#   reference: `chomp` for `1`; port: silent
 
 $_ = 1
 -> { gets }

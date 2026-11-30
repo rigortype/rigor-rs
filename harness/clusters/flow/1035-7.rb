@@ -2,8 +2,7 @@
 # Subcluster: F1a
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   All are reference-fires / port-silent on the #1033 head:
-#   Reference silent / port fires:
+#   reference silent; port fires
 
   c = [1]; begin; d = c; c.nope; rescue; d << 2; retry; end
 

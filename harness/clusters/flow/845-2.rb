@@ -2,7 +2,7 @@
 # Subcluster: F1d
 # Row provenance: curated row in issue body
 # Recorded reference/port tuples from the issue:
-#   reference: `foo_a for 1` + `foo_b for 1`; port silent
+#   reference: `foo_a for 1` + `foo_b for 1`; port: silent
 
 x = [1, nil].sample
 if x&.nil?
