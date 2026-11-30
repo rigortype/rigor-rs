@@ -5,4 +5,3 @@
 #   reference silent; port fires
 
   c = [1]; begin; d = c; c.nope; rescue; d << 2; retry; end
-

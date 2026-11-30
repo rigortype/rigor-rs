@@ -5,4 +5,3 @@
 #   reference fires; port silent on the #1033 head
 
    c = [1]; begin; d = c; e = [d]; e.nope; rescue; d << 2; retry; end
-
