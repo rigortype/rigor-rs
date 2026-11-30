@@ -70,6 +70,7 @@ mod record_guards;
 mod reach_index;
 mod reach_memo;
 mod retry_edge;
+mod scope;
 mod typer;
 
 use std::collections::HashMap;
