@@ -16,16 +16,22 @@ veto on them:
   diff causes harm OUTSIDE any reasonable reading of the brief (a broad new-FP
   family on ordinary code — e.g. an env-model change firing on plain locals).
 - **Does not block**: new FPs in edge shapes adjacent to the fix, message
-  drift at the same key, coverage lost vs master, missing precision. These get
-  filed as issues, disclosed in the PR body, and the PR lands. When a finding
-  could be either, prefer filing + landing over another fix round — a `Needs
-  fix` round costs more than a filed issue and a small follow-up PR.
+  drift at the same key, coverage lost vs master, missing precision. These are
+  recorded, disclosed in the PR body, and the PR lands. Record a finding
+  whose cause lies in a mechanism an open cluster epic owns as a Finding
+  comment on that epic (AGENTS.md → Clusters); file an issue only in the
+  cases that section lists, after a duplicate search. When a finding could
+  be either, prefer recording + landing over another fix round — a `Needs
+  fix` round costs more than a recorded finding and a small follow-up PR.
 
-Cap review rounds at two per PR. After that, everything outstanding is filed
-and the PR lands or is abandoned; it does not loop. The cap binds the primary
+Cap review rounds at two per PR. After that, everything outstanding is
+recorded (epic Finding or issue, as above) and the PR lands or is abandoned;
+it does not loop. A `Kind: switch` slice with a landing-blocking item left
+after round two lands with its switch turned off (the flag the slice adds),
+as a neutral change; the blocking rows go on the epic. The cap binds the primary
 (style) pass too: each round must list ALL findings, and a fix-confirmation
 re-review checks only whether listed items landed — new non-blocking findings
-are filed, not bounced. A finding that removes a clone/allocation must name a
+are recorded, not bounced. A finding that removes a clone/allocation must name a
 compilable alternative — borrow constraints through `&mut` calls have made
 three such findings non-actionable. The full-parity review that produced the
 2026-09-27 abandoned stream is recorded as an anti-pattern in
@@ -63,6 +69,17 @@ A PR carries at most one of these labels. **No review-tier label means
   spend an Opus adversarial re-probe; a short read that the diff stays in
   this scope, plus green `docs.yml`, is enough. If the diff is out of scope
   for light, drop the label and review as `full` (or `human`).
+- **`review:neutral`**. A cluster slice whose contract is no diagnostic
+  change: a new type or evaluator running in shadow, a test-only harness, or
+  deleting a legacy path after its consumers switched. Required evidence in
+  the PR body: `run.rb` and the CI sweep subset with zero diagnostic diff,
+  the shadow-diff table if the slice adds one, and a `check` timing on the
+  standing large tree (no more than 10% slower than master). The reviewer
+  checks (1) the zero diff reproduces, (2) the code follows the cited
+  reference functions (a mapping table: reference method -> Rust fn), (3) no
+  consumer reads the new path yet, (4) the timing. No adversarial oracle
+  probing and no standing-set fp_audit: output is unchanged. Any diagnostic
+  diff re-tiers the PR to `review:full`.
 - **`review:human`**. The human-only paths in "Self-merge", and any PR so
   labelled. Agents do not self-merge these.
 
@@ -81,8 +98,8 @@ and counterexamples.
 `gh pr ready` and self-merge still wait until the **approved SHA** has green
 required CI (and, for `review:full`, a green standing-set fp_audit). A
 `Needs fix` sends the PR back to the implementer only for landing-blocking
-items; every other finding in it is filed as an issue and disclosed in the PR
-body, and the review does not re-run on them.
+items; every other finding in it is recorded (epic Finding or issue) and
+disclosed in the PR body, and the review does not re-run on them.
 
 Alongside each adversarial review, run a **Fable 5.1 design companion**
 (`claude -p … --model claude-fable-5-1`, or `opencode/claude-fable-5-1`), fed
@@ -91,7 +108,9 @@ repeated `Needs fix` family it proposes a root-cause remediation — the
 reference function to port wholesale rather than patch branch-by-branch — so
 the implementer gets a fix that closes the family, not the instance. Bounce
 the companion's proposal against the adversarial findings before it reaches
-the implementer.
+the implementer. It also names the open cluster epic each family belongs to,
+or says that none fits; a family that fits none and recurs across two PRs is
+proposed to the owner as a new cluster in the PR body.
 
 ## Self-merge
 
@@ -142,8 +161,9 @@ waits for a human:
 - **Human-only, whatever the verdict:** a `review:human` label; a pin bump
   or change under `reference/`, `.github/`, `harness/gate.sh` or
   `harness/docs_check.py`, an ADR, a change to `AGENTS.md` or
-  `docs/agents/review.md`, and a slice whose measured outcome is "0 gaps
-  closed" (AGENTS.md → Probing, "Measure before you build").
+  `docs/agents/review.md`, and a coverage slice whose measured outcome is
+  "0 gaps closed" (AGENTS.md → Probing, "Measure before you build"). A
+  `review:neutral` cluster slice is exempt: closing no gaps is its contract.
 
 After the merge: the fold step (AGENTS.md step 8), then release the PR's
 worktree (`git worktree remove`; `--force` for a populated submodule once
@@ -179,6 +199,14 @@ worktree (`git worktree remove`; `--force` for a populated submodule once
   same-key message change is the usual miss: the (rule, line, col) gates and
   the sweep diff both pass it.
 - **Scope.** The diff delivers the brief and nothing outside it.
+- **Switch slices.** A `Kind: switch` slice moves one consumer onto the
+  cluster's new mechanism behind a flag that defaults on. Review it as
+  `review:full`, with the cluster row run as the main artefact: the table of
+  absorbed issues before and after, plus old/new/oracle shadow diffs.
+  Blocks landing: a row that matched the oracle on master and diverges now
+  with a port-only diagnostic (a new FP), or a new FP family in the sweep.
+  Does not block: rows that were already wrong and stay wrong, coverage
+  lost vs master on rows the epic lists; record them as Findings.
 
 ## Output
 

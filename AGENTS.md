@@ -20,11 +20,17 @@ reference source AND probe the oracle; never reconstruct semantics from memory.
 Async agents share one GitHub account, so the claim protocol below is the only
 thing that stops two agents taking the same issue.
 
-1. **Pick.** An open `ready-for-agent` issue without `in-progress` and without
-   a linked open PR:
-   `gh issue list --label ready-for-agent --search '-label:in-progress'`, then
-   `gh issue view N --json closedByPullRequestsReferences`. The agent brief
-   comment on the issue is the contract; the body is context.
+1. **Pick.** Your thread's role (Clusters → Threads) says which queue to read.
+   - Critical-path thread: the lowest-numbered open `slice` issue of the
+     active cluster whose `Depends on:` issues are all closed:
+     `gh issue list --label slice --label cluster:<name> --search '-label:in-progress'`.
+   - Independent thread: an open `ready-for-agent` issue that is not
+     absorbed: `gh issue list --label ready-for-agent --search '-label:in-progress -label:absorbed'`.
+     Prefer `perf` issues, then the second cluster's parallel-safe slices.
+   Either way, skip an issue with a linked open PR
+   (`gh issue view N --json closedByPullRequestsReferences`). Never pick an
+   `absorbed` issue: its cluster closes it. The agent brief comment (for a
+   slice, the slice body) is the contract; the body is context.
 2. **Claim.** `gh issue edit N --add-label in-progress`, then comment
    `Claimed: branch claude/issue-N-<slug>`. Re-read the comments: if an earlier
    claim exists with no abandon comment after it, the earlier one wins. Remove
@@ -61,10 +67,60 @@ thing that stops two agents taking the same issue.
    `docs/CURRENT_WORK.md` — it is not a running log. Write there only
    non-obvious in-flight matters that cross issue boundaries, and prune
    entries that are done or captured elsewhere.
+   For a `slice`: tick its line in the epic, run
+   `python3 harness/clusters/run.py <name>` on the merged master, and post the
+   table on the epic. Close every absorbed issue whose rows all match the
+   oracle (Clusters → Closing). Move the epic's unassigned findings that this
+   slice now covers into the next slice's body.
 
 **Abandoning a claim:** remove `in-progress`, and comment on the issue with what
 you learned and the branch holding any work worth keeping. The ADR or issue text
 is the durable record; a branch alone is not.
+
+## Clusters
+
+A cluster is a family of issues with one root cause in one mechanism. It is
+worked as an epic plus a sequence of slices, not issue by issue.
+
+- **Epic.** One issue labelled `epic` + `cluster:<name>`: the root cause
+  (with reference and port locations), the unified mechanism, the slice list
+  (checkboxes, each linking a `slice` issue), the absorbed issue list, and a
+  Findings section. Opening a new cluster needs the owner's OK; agents may
+  propose one in a PR or issue comment.
+- **Slice.** A child issue labelled `slice` + `cluster:<name>`. One slice
+  is one PR. Its body states: `Depends on: #A, #B`; the reference functions it
+  ports (file:line); the Rust modules it touches; `Kind: neutral` or
+  `Kind: switch`; the acceptance commands; what is out of scope. Keep a
+  slice under about 800 changed non-test lines; split otherwise. The normal
+  claim protocol (Work loop steps 2-5) applies to slices unchanged.
+- **Absorbed issues.** Existing issues the mechanism should close carry
+  `absorbed` + `cluster:<name>` and no `ready-for-agent`. Nobody fixes them
+  one by one. Their repro rows live in `harness/clusters/<name>/<N>.rb`.
+- **Findings.** An adjacent gap found while working a slice whose cause is in
+  the cluster's mechanism is a comment on the epic, not a new issue:
+
+      Finding (PR #P, review round R)
+      Input: <ruby>
+      Reference: <tuple>   Port: <tuple>
+      Kind: FP | coverage loss | message drift
+      Covered by: <slice #> | unassigned
+
+  Also add the input as a row file under `harness/clusters/<name>/`.
+- **When a new issue is still right:** the cause is outside every open
+  cluster's mechanism; a new FP on ordinary code introduced by the PR
+  (label `regression`, fix before the next slice); a reference bug or oracle
+  exception; a performance regression; a CLI/config/output divergence.
+  Search for a duplicate first.
+- **Closing.** After a slice merges, `harness/clusters/run.py <name>` probes
+  every row file with `harness/probe.py` on master. An absorbed issue whose
+  rows all match closes with a comment naming the slice PR and pasting its
+  rows' result. One that still diverges stays open, absorbed, and its rows
+  go on the next slice. The epic closes when its last slice lands and the
+  run shows no absorbed issue left.
+- **Threads.** The critical-path thread takes slices of the active
+  cluster, in dependency order, one at a time; the independent thread takes
+  perf, then parallel-safe slices of the second cluster that touch none of
+  the first cluster's files, then unabsorbed `ready-for-agent` issues.
 
 ## Gates
 
@@ -157,6 +213,10 @@ What the gates cannot see, so probe it by hand:
   type, not text: a call chain dies at its first unresolved link, so the
   method named near a gap's column is often not the one to fix. Build the
   slice on a scratch branch and diff the gap set.
+  This applies to coverage slices. A `Kind: neutral` cluster slice closes no
+  gaps by contract; its measure is a zero diagnostic diff. A `Kind: switch`
+  slice predicts with the cluster row run instead: the absorbed issues it
+  expects to close.
 - A one-file probe is necessary, not sufficient, before crediting a gap row
   to a slice. Confirm the row on the real corpus file and in
   `gap_census.py`, and check that the port's witness path can see the class
