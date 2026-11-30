@@ -123,6 +123,17 @@ fn subsequent_unconditionally_exits(ast: &LoweredAst, subsequent: &[NodeId]) -> 
 
 /// `branch_terminates?` (`statement_evaluator.rb:9708`): syntactic exit OR
 /// the caller-supplied evaluated branch type is `Bot`.
+///
+/// The reference callers hand this predicate the branch NODE, not the
+/// branch's statement list. That distinction matters for `case`:
+/// `join_case_branch_scopes` passes each `WhenNode` / `InNode` / raw
+/// `ElseNode`, none of which `branch_unconditionally_exits?` recognises, so
+/// only the evaluated `Bot` half can terminate a case arm there. A consumer
+/// must not reach for [`branch_terminates_body`] on the arm's statements and
+/// thereby invent a syntactic answer the reference never computes. The
+/// lowered arena keeps a `case` else as a flat statement list rather than as
+/// an else-carrier node; its syntactic half at this call site is therefore
+/// always false.
 pub(crate) fn branch_terminates(
     ast: &LoweredAst,
     branch_node: NodeId,
@@ -351,6 +362,38 @@ mod tests {
     }
 
     #[test]
+    fn ternary_else_is_still_an_else_carrier() {
+        // Prism represents the ternary false arm as an `ElseNode` too, so it
+        // has the same surprising unconditional/strict split as `if/else`.
+        assert!(!unconditional_in_if("if c\n  c ? raise : raise\nend\n"));
+        assert!(certain_in_if("if c\n  c ? raise : raise\nend\n"));
+    }
+
+    #[test]
+    fn case_arm_nodes_are_not_syntactic_exits() {
+        let (_index, _source, ast) = fixture("case x\nwhen 1\n  raise\nelse\n  raise\nend\n");
+        let (when_id, when_body) = ast
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::When { body, .. } => Some((id, body.clone())),
+                _ => None,
+            })
+            .expect("case when");
+        let mut interner = Interner::new();
+        let nonbot = interner.untyped();
+        let bot = interner.bottom();
+
+        // `join_case_branch_scopes` passes the `WhenNode` itself. It is not
+        // in the syntactic predicate's case list, so only a caller-supplied
+        // `Bot` type terminates it — even though the arm's statement list
+        // answers true when fed to the body helper directly.
+        assert!(!branch_unconditionally_exits(&ast, when_id));
+        assert!(!branch_terminates(&ast, when_id, nonbot, &interner));
+        assert!(branch_terminates(&ast, when_id, bot, &interner));
+        assert!(branch_unconditionally_exits_body(&ast, &when_body));
+    }
+
+    #[test]
     fn missing_else_never_exits_syntactically() {
         let src = "if c\n  if d\n    raise\n  end\nend\n";
         assert!(!unconditional_in_if(src));
@@ -380,25 +423,53 @@ mod tests {
         assert!(!unconditional_in_if("if c\n  exit!\nend\n"));
     }
 
+    #[derive(Clone, Copy)]
+    enum ExitSubject {
+        /// The caller hands the predicate the statement list (the if/unless
+        /// and rescue-clause sites).
+        Body,
+        /// The caller hands this exact node (the `case` arm and
+        /// logical-right-operand sites).
+        Node(NodeId),
+        /// The reference caller hands a raw `ElseNode`, which the syntactic
+        /// predicate never recognises. The lowering keeps a `case` else as a
+        /// flat list, so this is the faithful constant.
+        Never,
+    }
+
     struct ArmContext {
         kind: &'static str,
         span: rigor_parse::Span,
         body: Vec<NodeId>,
+        subject: ExitSubject,
     }
 
-    /// The arm-shaped positions the legacy walkers hand their exit
-    /// predicates: `if`/`unless` arms, `case` arms and else, and rescue
-    /// clauses. The span is the tail statement's where one exists, else the
-    /// control node's.
+    /// The positions the legacy walkers hand their exit predicates, plus the
+    /// non-arm reference call sites that can be represented in the lowered
+    /// arena: `if`/`unless` arms, `case` arms and else, rescue clauses, and
+    /// the right operand of `and`/`or`. The span is the tail statement's
+    /// where one exists, else the control node's.
+    ///
+    /// A rescue-modifier fallback is deliberately absent: the rescue modifier
+    /// itself is recovered whole, so the arena has no node for the original
+    /// fallback expression in general (only its recoverable descendants).
+    /// S2b/S2c must choose that representation before the
+    /// `eval_rescue_modifier` / `rescues_through?` call sites can join this
+    /// table.
     fn arm_contexts(ast: &LoweredAst) -> Vec<ArmContext> {
         let mut out = Vec::new();
         for (_, node) in ast.iter() {
             let control_span = node.span();
-            let mut push = |kind: &'static str, body: Vec<NodeId>| {
+            let mut push = |kind: &'static str, body: Vec<NodeId>, subject: ExitSubject| {
                 let span = body
                     .last()
                     .map_or(control_span, |&tail| ast.get(tail).span());
-                out.push(ArmContext { kind, span, body });
+                out.push(ArmContext {
+                    kind,
+                    span,
+                    body,
+                    subject,
+                });
             };
             match node {
                 Node::If {
@@ -414,9 +485,13 @@ mod tests {
                         if *is_unless { "unless.body" } else { "if.then" };
                     let else_kind: &'static str =
                         if *is_unless { "unless.else" } else { "if.else" };
-                    push(then_kind, then_body.clone());
-                    if !else_body.is_empty() {
-                        push(else_kind, else_body.clone());
+                    push(then_kind, then_body.clone(), ExitSubject::Body);
+                    if let [subsequent] = else_body.as_slice() {
+                        // `eval_if`/`eval_unless` pass the raw subsequent
+                        // node (`node.subsequent` / `node.else_clause`) to
+                        // `branch_terminates?`: an `IfNode` for `elsif`, or
+                        // the raw `ElseNode` for a direct else.
+                        push(else_kind, else_body.clone(), ExitSubject::Node(*subsequent));
                     }
                 }
                 Node::Case {
@@ -426,21 +501,41 @@ mod tests {
                 } => {
                     for &branch in branches {
                         match ast.get(branch) {
-                            Node::When { body, .. } => push("case.when", body.clone()),
-                            Node::BeginRescue { body, clauses, .. } if clauses.is_empty() => {
-                                push("case.in", body.get(1..).unwrap_or(&[]).to_vec())
+                            // `join_case_branch_scopes` passes the arm node
+                            // itself to `branch_terminates?`, not the arm's
+                            // statements. `WhenNode`/`InNode` are absent from
+                            // the syntactic predicate, so only the evaluated
+                            // `Bot` half can terminate the arm. The certain
+                            // predicate, by contrast, does read
+                            // `arm.statements`, so `body` stays statement-shaped.
+                            Node::When { body, .. } => {
+                                push("case.when", body.clone(), ExitSubject::Node(branch))
                             }
+                            Node::BeginRescue { body, clauses, .. } if clauses.is_empty() => push(
+                                "case.in",
+                                body.get(1..).unwrap_or(&[]).to_vec(),
+                                ExitSubject::Node(branch),
+                            ),
                             _ => {}
                         }
                     }
                     if !else_body.is_empty() {
-                        push("case.else", else_body.clone());
+                        // The reference passes the raw `ElseNode`; the
+                        // lowering has only its flat statements. Since the
+                        // syntactic predicate has no `ElseNode` arm, the
+                        // node-level answer at that call site is always false.
+                        push("case.else", else_body.clone(), ExitSubject::Never);
                     }
                 }
                 Node::BeginRescue { clauses, .. } => {
                     for clause in clauses {
-                        push("rescue.clause", clause.body.clone());
+                        push("rescue.clause", clause.body.clone(), ExitSubject::Body);
                     }
+                }
+                Node::Logical { right, .. } => {
+                    // `and_or_with_edges` calls `branch_terminates?` on the
+                    // right operand NODE (`statement_evaluator.rb:4401`).
+                    push("logical.right", vec![*right], ExitSubject::Node(*right));
                 }
                 _ => {}
             }
@@ -479,7 +574,7 @@ mod tests {
         );
 
         println!(
-            "file\tline\tcol\tarm\tnew_uncond\tnew_term_nonbot\tnew_term_bot\tnew_certain\tcn_stmt\tcn_branch\tcn_certain\tdead_stmt\tdead_arm\tdead_bot\tcoll_arm\tflow_always"
+            "file\tline\tcol\tarm\tnew_uncond\tnew_term_nonbot\tnew_term_if_bot\tnew_certain\tcn_stmt\tcn_branch\tcn_certain\tdead_stmt\tdead_arm\ttail_bot\tcoll_arm\tflow_always"
         );
         let mut contexts = 0usize;
         let mut rows = 0usize;
@@ -497,9 +592,19 @@ mod tests {
                 contexts += 1;
                 let body = arm.body.as_slice();
                 let tail = body.last().copied();
-                let new_uncond = branch_unconditionally_exits_body(&ast, body);
-                let new_term_nonbot = branch_terminates_body(&ast, body, nonbot, &interner);
-                let new_term_bot = branch_terminates_body(&ast, body, bot, &interner);
+                let (new_uncond, new_term_nonbot, new_term_if_bot) = match arm.subject {
+                    ExitSubject::Body => (
+                        branch_unconditionally_exits_body(&ast, body),
+                        branch_terminates_body(&ast, body, nonbot, &interner),
+                        branch_terminates_body(&ast, body, bot, &interner),
+                    ),
+                    ExitSubject::Node(id) => (
+                        branch_unconditionally_exits(&ast, id),
+                        branch_terminates(&ast, id, nonbot, &interner),
+                        branch_terminates(&ast, id, bot, &interner),
+                    ),
+                    ExitSubject::Never => (false, false, true),
+                };
                 let new_certain = branch_certainly_exits_body(&typer, &ast, body);
                 // `branch_terminates` / `arm_exits` are exactly their tail
                 // statement walk at this arity, so run the expensive legacy
@@ -509,7 +614,7 @@ mod tests {
                 let cn_certain = crate::class_narrowing::branch_certainly_exits(&typer, &ast, body);
                 let dead_arm = typer.arm_exits(&ast, body, &mut Vec::new());
                 let dead_stmt = dead_arm;
-                let dead_bot = tail.is_some_and(|id| typer.stmt_bot(&ast, id, &mut Vec::new()));
+                let tail_bot = tail.is_some_and(|id| typer.stmt_bot(&ast, id, &mut Vec::new()));
                 let coll_arm = Typer::coll_arm_terminates(&ast, body);
                 let flow_always = tail.is_some_and(|id| typer.always_exits(&ast, id));
 
@@ -532,14 +637,14 @@ mod tests {
                         arm.kind,
                         bit(new_uncond),
                         bit(new_term_nonbot),
-                        bit(new_term_bot),
+                        bit(new_term_if_bot),
                         bit(new_certain),
                         bit(cn_stmt),
                         bit(cn_branch),
                         bit(cn_certain),
                         bit(dead_stmt),
                         bit(dead_arm),
-                        bit(dead_bot),
+                        bit(tail_bot),
                         bit(coll_arm),
                         bit(flow_always),
                     );
