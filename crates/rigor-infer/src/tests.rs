@@ -3031,8 +3031,8 @@ fn per_element_map_fold_declines_unmodelled_writes() {
 // STORE and a later driver visit answers from the entry; before that was
 // understood, the `type_is_interner_free` store gate dropped every such
 // answer, and each driver visit (the rules walk every `Call` node)
-// re-typed its whole receiver suffix — and since a block call types its
-// receiver TWICE (the #479 literal-concat gate, then `type_block_call`),
+// re-typed its whole receiver suffix — and since a block call then typed
+// its receiver TWICE (the #479 literal-concat gate, then `type_block_call`),
 // the work DOUBLED per link: exponential in the chain (2^k − 1 events for
 // the k-th link's visit), and the issue's `.map` repro (100 links ×
 // 9000-deep blocks, 2^100 typing work) never finished.
@@ -3125,9 +3125,45 @@ fn block_chain_types_once_per_driver_visit() {
     assert!(
         events <= LINKS as u64 + 2,
         "each link must type once ({events} block-call events for {LINKS} links; \
-         unmemoized, the literal-concat gate types the receiver once and \
-         `type_block_call` once more, so each visit DOUBLES — an 8-link \
-         chain already costs 757 events, 2^k - 1 per visit)"
+         before #731 the literal-concat gate typed the receiver once and \
+         `type_block_call` once more, so each visit DOUBLED — an 8-link \
+         chain already cost 757 events, 2^k - 1 per visit)"
+    );
+}
+
+#[test]
+fn block_chain_over_large_env_types_receiver_once_per_level() {
+    // rigor-rs#731: `ENV_TYPE_MEMO_MAX` is 32, so this env keeps the
+    // env-sensitive chain unmemoized. Each driver visit may still re-type
+    // its receiver suffix (quadratic over the visits), but the receiver must
+    // be typed once per block-call level — not once for the literal-concat
+    // gate and again inside `type_block_call` (exponential).
+    const LINKS: usize = 8;
+    let ast = lower_src(&map_chain_src(LINKS, 2));
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let mut env = TypeEnv::new();
+    for n in 0..40 {
+        env.insert(format!("l{n}").into(), i.untyped());
+    }
+    let calls: Vec<_> = ast
+        .iter()
+        .filter(|(_, n)| matches!(n, Node::Call { .. }))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(calls.len(), LINKS + 1);
+    crate::block_call::reset_block_call_events();
+    for &id in &calls {
+        typer.type_of(&ast, id, &env, &mut i);
+    }
+    let events = crate::block_call::block_call_events();
+    // With the receiver threaded through, typing link k enters k block
+    // calls; the trailing `.foo` enters the outer link's suffix once more:
+    // sum(1..=8) + 8 = 44. The double-typed receiver instead cost 757.
+    assert!(
+        events <= 44,
+        "large-env chain must not double per link ({events} block-call events for {LINKS} links)"
     );
 }
 
