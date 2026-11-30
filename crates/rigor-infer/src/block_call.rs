@@ -2009,3 +2009,81 @@ impl<'i> Typer<'i> {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rigor_index::CoreIndex;
+    use rigor_parse::{lower, parse};
+
+    #[test]
+    fn block_jumps_keep_source_order_and_skip_retargeted_and_inert_jumps() {
+        let source = br#"1.tap do
+  [1].each { break :inner }
+  -> { next :lambda }
+  while unknown; break :loop; end
+  defined?(break :inert)
+  break 1, 2 if unknown
+  next if unknown
+  break :tail
+end
+1.tap { break :sibling }
+"#;
+        let ast = lower(&parse(source));
+        let span = ast
+            .iter()
+            .find_map(|(_, node)| match node {
+                Node::Call { method, block_span, .. } if method == "tap" => *block_span,
+                _ => None,
+            })
+            .unwrap();
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        let jumps = typer.block_level_jumps(&ast, span);
+        let got: Vec<_> = jumps
+            .iter()
+            .map(|jump| (jump.kind, &source[jump.span.0..jump.span.1], jump.values.len()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (JumpKind::Break, b"break 1, 2".as_slice(), 2),
+                (JumpKind::Next, b"next".as_slice(), 0),
+                (JumpKind::Break, b"break :tail".as_slice(), 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn fold_write_gate_keeps_block_relative_inertness_and_receiver_containment() {
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        for (source, declines) in [
+            ("[1].map { |x| defined?(x += 1); x }", false),
+            ("def f; yield([1].map { |x| x += 1; x }); end", true),
+            ("[1].map { |x| [].push(x); x }", false),
+            ("[1].map { |x| x[0].push(1); x }", true),
+            ("[1].map { |x| x.foo = 1; x }", true),
+            ("[1].map { |x| x == 1; x }", false),
+            ("[1].map { |x| def f; y = 1; end; x }", true),
+        ] {
+            let ast = lower(&parse(source.as_bytes()));
+            let (span, body, locals) = ast
+                .iter()
+                .find_map(|(_, node)| match node {
+                    Node::Call { method, block_span: Some(span), block_body, block_locals, .. }
+                        if method == "map" =>
+                    {
+                        Some((*span, block_body, block_locals))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no literal map block in {source}"));
+            assert_eq!(
+                typer.fold_body_has_unmodelled_write(&ast, body, span, locals, &TypeEnv::new()),
+                declines,
+                "{source}",
+            );
+        }
+    }
+}
