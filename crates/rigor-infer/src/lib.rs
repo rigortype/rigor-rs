@@ -56,6 +56,7 @@ mod class_narrowing;
 mod collection_shape;
 mod dead;
 mod def_local_marks;
+mod evaluator;
 mod exits;
 mod expr_type;
 mod flow_eval;
@@ -93,6 +94,15 @@ pub use source_index::{
 };
 pub use def_local_marks::{body_span, literal_like, DefLocalMarks, ExitKind};
 pub use typer::Typer;
+
+// ADR-0047 S4 shadow surface. These types are exported only so the dev-only
+// `shadow_diff` binary can compare the evaluator against the legacy envs and
+// the oracle. They are not a production inference API and `check` must not
+// consume them before the S6 switch.
+#[doc(hidden)]
+pub use evaluator::{evaluate_program, DeferredKind, DeferredStep, Evaluation, ScopeTable};
+#[doc(hidden)]
+pub use scope::Scope;
 
 // Crate-internal names the sibling modules and `source_index.rs` reach as
 // `crate::NAME` (e.g. `crate::MUTATOR_METHODS`, `crate::shape_key_to_scalar`),

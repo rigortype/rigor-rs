@@ -199,7 +199,7 @@ struct ScopeFields {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Scope {
+pub struct Scope {
     interner_uid: u64,
     fields: ScopeFields,
 }
@@ -210,6 +210,76 @@ impl Scope {
             interner_uid: types.uid(),
             fields: ScopeFields::default(),
         }
+    }
+
+    /// `Scope#local` (scope.rb:566): the local binding, absent when the name
+    /// was never bound. TypeId identity is valid only inside this scope's
+    /// evaluation unit.
+    pub fn local(&self, name: &str) -> Option<TypeId> {
+        self.fields.locals.get(name).copied()
+    }
+
+    /// `Scope#global` — needed by the evaluator's `forget_last_line_first?`
+    /// gate. Like the reference, the key includes the sigil.
+    pub(crate) fn global(&self, name: &str) -> Option<TypeId> {
+        self.fields.globals.get(name).copied()
+    }
+
+    /// The flat env the legacy [`crate::Typer::type_of`] reads. The reference's
+    /// `Scope#type_of` reads one scope; the port's expression typer still takes
+    /// a legacy map, so the shadow evaluator materialises one at each pure
+    /// expression. Keys already carry their sigils for non-locals, exactly as
+    /// the legacy binder stores them.
+    pub fn type_env(&self) -> crate::TypeEnv {
+        let mut env = crate::TypeEnv::new();
+        for (name, &ty) in self.fields.locals.iter() {
+            env.insert(name.clone(), ty);
+        }
+        for (name, &ty) in self.fields.ivars.iter() {
+            env.insert(name.clone(), ty);
+        }
+        for (name, &ty) in self.fields.cvars.iter() {
+            env.insert(name.clone(), ty);
+        }
+        for (name, &ty) in self.fields.globals.iter() {
+            env.insert(name.clone(), ty);
+        }
+        env
+    }
+
+    /// `Scope#with_local` / `bind_local` (scope.rb:577–611): bind the local
+    /// and run every rebind invalidation. A write is not a mutation of the old
+    /// object, so provenance, facts and narrowings rooted at the old binding do
+    /// not survive it.
+    pub(crate) fn with_local(&self, name: &str, ty: TypeId) -> Self {
+        let name: Name = name.into();
+        let mut fields = self.fields.clone();
+        let names = vec![name.clone()];
+        ScopeFields::invalidate_rebound_locals(
+            &mut fields,
+            &|candidate| *candidate == name,
+            &names,
+        );
+        fields.locals.insert(name, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// ADR-0038's decline bit. S4 sets it when evaluation reaches a construct
+    /// outside the straight-line/branch core rather than inventing its edges.
+    pub(crate) fn with_declined(&self) -> Self {
+        let mut fields = self.fields.clone();
+        fields.declined = true;
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    pub fn declined(&self) -> bool {
+        self.fields.declined
     }
 
     /// `Scope#join` (scope.rb:2646). Only binding keys on both edges survive.
@@ -347,44 +417,62 @@ impl ScopeFields {
             return augmented;
         }
         let missing = |name: &Name| !self.locals.contains_key(name) && other.contains_key(name);
-        let missing_var = |var: &Var| matches!(var, Var::Local(name) if missing(name));
-        let mut names = other.keys().filter(|name| missing(name)).peekable();
-        if names.peek().is_none() {
+        let names: Vec<Name> = other.keys().filter(|name| missing(name)).cloned().collect();
+        if names.is_empty() {
             return augmented;
         }
         // with_local / bind_local (scope.rb:577–611). Batch the invalidations
-        // rather than scanning the facts and narrowings for each missing name.
-        augmented.fact_store.retain(|fact| {
+        // rather than scanning the facts and narrowings for each missing name,
+        // through the same helper a single local write uses.
+        Self::invalidate_rebound_locals(&mut augmented, &missing, &names);
+        for name in names {
+            augmented.locals.insert(name, nil);
+        }
+        augmented
+    }
+
+    /// The invalidating half of `bind_local` (scope.rb:577–611), shared by a
+    /// plain local write and nil-injection so the two cannot drift. `missing`
+    /// identifies the rebound names in the fact/address tables; `names` is the
+    /// same set in first-write order for the name-keyed side tables.
+    fn invalidate_rebound_locals(
+        fields: &mut Self,
+        missing: &dyn Fn(&Name) -> bool,
+        names: &[Name],
+    ) {
+        let missing_var = |var: &Var| matches!(var, Var::Local(name) if missing(name));
+        fields.fact_store.retain(|fact| {
             !fact
                 .targets
                 .iter()
                 .any(|target| matches!(target, FactTarget::Variable(var) if missing_var(var)))
         });
-        augmented.indexed_narrowings.retain(|key, _| {
+        fields.indexed_narrowings.retain(|key, _| {
             !missing_var(&key.receiver)
                 && !matches!(&key.index, Index::KeyExpr { root, .. } if missing_var(root))
         });
-        augmented
+        fields
             .method_chain_narrowings
             .retain(|key, _| !missing_var(&key.receiver));
         for name in names {
             let local = Var::Local(name.clone());
-            augmented.declaration_sourced.sourced.remove(&local);
-            augmented
-                .declaration_sourced
-                .gradual_narrowings
-                .remove(name);
-            augmented.declaration_sourced.global_copies.remove(name);
-            augmented.published_constant_sourced.remove(&local);
-            augmented.construction_facts.remove(name);
-            augmented.local_origins.remove(name);
-            augmented.optimistic_locals.remove(name);
-            augmented
+            let had_declaration_mark = fields.declaration_sourced.sourced.contains(&local)
+                || fields.declaration_sourced.gradual_narrowings.contains(name);
+            fields.declaration_sourced.sourced.remove(&local);
+            fields.declaration_sourced.gradual_narrowings.remove(name);
+            // scope.rb:3153 — `[:global_copy, name, …]` records sit beside a
+            // declaration mark, so they drop only when such a mark was there.
+            if had_declaration_mark {
+                fields.declaration_sourced.global_copies.remove(name);
+            }
+            fields.published_constant_sourced.remove(&local);
+            fields.construction_facts.remove(name);
+            fields.local_origins.remove(name);
+            fields.optimistic_locals.remove(name);
+            fields
                 .bot_guard_classes
                 .remove(&BotGuardKey::Local(name.clone()));
-            augmented.locals.insert(name.clone(), nil);
         }
-        augmented
     }
 }
 
@@ -552,6 +640,13 @@ fn join_construction_facts(
         }
         (!common.is_empty()).then_some(common)
     })
+}
+
+/// `Type::Combinator.union` as the evaluator needs it outside this module.
+/// Kept as a named wrapper so callers cannot accidentally reach for
+/// `Algebra::join`'s Dynamic-spreading semantics instead.
+pub(crate) fn combinator_union(types: &mut Interner, left: TypeId, right: TypeId) -> TypeId {
+    union(types, left, right)
 }
 
 /// combinator.rb:433,838,945. Normalize a member set rather than unifying
