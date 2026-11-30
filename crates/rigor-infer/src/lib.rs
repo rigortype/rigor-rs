@@ -56,6 +56,7 @@ mod class_narrowing;
 mod collection_shape;
 mod dead;
 mod def_local_marks;
+mod evaluator;
 mod exits;
 mod expr_type;
 mod flow_eval;
