@@ -314,18 +314,41 @@ impl SourceIndex {
         use_prefix: &[String],
         use_file: &FileKey,
     ) -> Option<&ConstLit> {
+        // Every prefix length is a valid nesting boundary under the flat
+        // reading — the historical 3-argument shape the per-file and
+        // probe-suite callers hold.
+        let flat: Vec<usize> = (0..=use_prefix.len()).collect();
+        self.literal_constant_bounded(name, use_prefix, &flat, use_file)
+    }
+
+    /// [`Self::literal_constant`] with the use site's HEADER BOUNDARIES
+    /// ([`Typer::enclosing_ns_boundaries`], 0 leading): an entry applies
+    /// only when its defining namespace joins to the use site's entries
+    /// cut at a boundary the site's `Module.nesting` actually holds — a
+    /// constant written in `module Foo` is visible from `module Foo` and
+    /// from a nested `module Foo; class Bar`, never from a COMPACT `class
+    /// Foo::Bar` whose one header covers both segments (rigor-rs#666,
+    /// #682's cref reading the reference's constant-value table resolves
+    /// by).
+    pub fn literal_constant_bounded(
+        &self,
+        name: &str,
+        use_prefix: &[String],
+        use_boundaries: &[usize],
+        use_file: &FileKey,
+    ) -> Option<&ConstLit> {
+        let visible =
+            |ns: &[String]| c5_namespace_visible_bounded(ns, use_prefix, use_boundaries);
         let entries = self.literal_constants.get(name)?;
         let depth = entries
             .iter()
-            .filter(|(ns, _, _)| c5_namespace_visible(ns, use_prefix))
+            .filter(|(ns, _, _)| visible(ns))
             .map(|(ns, _, _)| c5_namespace_depth(ns))
             .max()?;
         entries
             .iter()
             .find(|(ns, file, _)| {
-                file == use_file
-                    && c5_namespace_visible(ns, use_prefix)
-                    && c5_namespace_depth(ns) == depth
+                file == use_file && visible(ns) && c5_namespace_depth(ns) == depth
             })
             .map(|(_, _, lit)| lit)
     }
@@ -619,6 +642,64 @@ impl SourceIndex {
         }
     }
 
+    /// [`Self::constant_shadowed`] with one reopen carve-out (rigor-rs#666):
+    /// a TOPLEVEL `class`/`module` declaration of `name` IS `::name` — the
+    /// same object the bundled RBS describes — so it does not shadow the RBS
+    /// constant; `class Integer; extend W` keeps `Integer` the RBS class
+    /// object and `Integer.zzz` still witnesses `for singleton(Integer)`.
+    /// A NESTED declaration (`module M; class Integer; end`) still shadows a
+    /// lexically-visible read, and a project class the qualified walk did not
+    /// place (def-nested / walk gap) keeps the blanket suppression.
+    ///
+    /// A NESTED constant WRITE (`module Foo; Integer = "s"`) also shadows:
+    /// the reference resolves the read as the written VALUE (its
+    /// `in_source_constants`), so a literal folds in C5 before this gate and
+    /// a non-literal (`Class.new`, `Struct.new`, another class) leaves the
+    /// read `Dynamic[top]` — never the RBS class object. `use_boundaries`
+    /// ([`Typer::enclosing_ns_boundaries`]) keeps the match header-accurate:
+    /// a write in `module Foo` shadows reads in `module Foo` and in a nested
+    /// `module Foo; class Bar`, but NOT in a COMPACT `class Foo::Bar`,
+    /// whose single header covers both segments (`class Foo::Bar;
+    /// Integer.zzz` keeps firing, #682's cref reading). A toplevel write
+    /// shadows nothing: the reference keeps the RBS name there (`Integer =
+    /// 3` beside a reopen still fires `for singleton(Integer)`), and a memo
+    /// write (`||=`) assigns nothing when the name is defined.
+    ///
+    /// Used ONLY by the `ConstantRead` → `Type::Singleton` mint: a reopened
+    /// name reaches the same `singleton(X)` surface check the reference's
+    /// `resolve_constant_name` + `rbs_class_known?` perform, so typing it
+    /// `Dynamic[top]` was the coverage loss the issue files. The other
+    /// shadow-gate callers keep [`Self::constant_shadowed`]'s stricter
+    /// answer — their slices mint or narrow on their own evidence.
+    pub fn constant_shadowed_except_toplevel_reopen(
+        &self,
+        name: &str,
+        use_prefix: &[String],
+        use_boundaries: &[usize],
+    ) -> bool {
+        let declared = match self.nested_constant_namespaces.get(name) {
+            Some(namespaces) => namespaces.iter().any(|ns| {
+                ns.len() <= use_prefix.len() && use_prefix[..ns.len()] == ns[..]
+            }),
+            // A toplevel `class`/`module` decl is `::name` itself (a reopen,
+            // never a shadow), so it is subtracted from the fallback: a
+            // `class Integer` keeps `Integer` resolvable while a project
+            // class the qualified walk missed still suppresses.
+            None => {
+                self.classes.contains_key(name) && !self.toplevel_constants.contains(name)
+            }
+        };
+        declared
+            || self.ancestry.constant_write_namespaces.get(name).is_some_and(|nses| {
+                // The census chain is segment-split while the use site's
+                // entries stay atomic (rigor-rs#878), so match the JOINED
+                // paths at a header boundary — the C5 visibility rule.
+                nses.iter().any(|ns| {
+                    !ns.is_empty() && c5_namespace_visible_bounded(ns, use_prefix, use_boundaries)
+                })
+            })
+    }
+
     /// Whether the project defines a constant named `name` ANYWHERE (toplevel,
     /// nested, or as a discovered class/module) — the scope-INDEPENDENT
     /// companion to [`Self::constant_shadowed`]. Used by `type_dot_new`'s
@@ -657,6 +738,25 @@ fn c5_namespace_visible(ns: &[String], use_prefix: &[String]) -> bool {
         ns.iter()
             .flat_map(|s| s.split("::"))
             .eq(use_prefix[..i].iter().flat_map(|s| s.split("::")))
+    })
+}
+
+/// [`c5_namespace_visible`] restricted to the use site's header
+/// BOUNDARIES (rigor-rs#666): the initial entry run the write's chain joins
+/// to must end at a boundary [`Typer::enclosing_ns_boundaries`] reports.
+/// With every prefix length as a boundary this is exactly
+/// [`c5_namespace_visible`].
+fn c5_namespace_visible_bounded(
+    ns: &[String],
+    use_prefix: &[String],
+    use_boundaries: &[usize],
+) -> bool {
+    use_boundaries.iter().any(|&i| {
+        i <= use_prefix.len()
+            && ns
+                .iter()
+                .flat_map(|s| s.split("::"))
+                .eq(use_prefix[..i].iter().flat_map(|s| s.split("::")))
     })
 }
 
