@@ -2299,7 +2299,7 @@ impl<'i> Typer<'i> {
         }
     }
 
-    fn stmt_bot(&self, ast: &LoweredAst, id: NodeId, seen: &mut Vec<String>) -> bool {
+    pub(crate) fn stmt_bot(&self, ast: &LoweredAst, id: NodeId, seen: &mut Vec<String>) -> bool {
         match ast.get(id) {
             // `return e` yields `e`'s value — `return raise` produces none.
             Node::Return { values, .. } => match values.as_slice() {
