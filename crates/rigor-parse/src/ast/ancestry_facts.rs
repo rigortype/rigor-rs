@@ -1756,7 +1756,7 @@ impl<'pr> Census<'pr> {
             singleton: false,
             uncertain: false,
             eval_owner: None,
-            self_base: if declines { None } else { Some(qualified) },
+            self_base: if declines { None } else { Some(qualified.clone()) },
             opaque: false,
         });
         if let Some(b) = &body {
@@ -2750,57 +2750,6 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         self.hook_frames.truncate(saved_hook_frames);
     }
 
-    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        // `shadow_writes` (rigor-rs#666): a bare `X = v` writes the constant of
-        // the enclosing header chain — non-memo, def-nested writes out of scope
-        // exactly as C5's fold-discovery inclusion rule reads them.
-        if self.in_def == 0 {
-            let bare = constant_string(node.name().as_slice());
-            if !bare.is_empty() {
-                self.out.shadow_writes.push((self.prefix.clone(), bare));
-            }
-        }
-        ruby_prism::visit_constant_write_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        // A path-write (`Foo::X = v`, `::Foo::X = v`, `self::X = v`) writes
-        // the constant of its OWN namespace: the written path minus the
-        // last segment, rooted spellings anchored at the top level, a
-        // `self::`-anchored one at the ENCLOSING module (`self` there is
-        // the module, so `self::X` is `M::X`). A dynamic base renders
-        // nothing strict here and counts nowhere.
-        if self.in_def == 0 {
-            let target = node.target().as_node();
-            if self_anchored_constant_path(&target) {
-                if let Some(chain) = ConstPathChain::collect(&target) {
-                    let mut segs: Vec<String> = chain.segments().map(|(last, _)| last).collect();
-                    if let Some(bare) = segs.pop() {
-                        if !bare.is_empty() {
-                            self.out.shadow_writes.push((self.prefix.clone(), bare));
-                        }
-                    }
-                }
-            } else if let Some(written) = strict_constant_path_string(&target) {
-                let rooted = rooted_constant_path(&target);
-                let segs: Vec<&str> = written.split("::").collect();
-                if let Some((last, parents)) = segs.split_last() {
-                    if !last.is_empty() && parents.iter().all(|s| !s.is_empty()) {
-                        let ns = if rooted {
-                            parents.iter().map(|s| s.to_string()).collect::<Vec<_>>()
-                        } else {
-                            let mut ns = self.prefix.clone();
-                            ns.extend(parents.iter().map(|s| s.to_string()));
-                            ns
-                        };
-                        self.out.shadow_writes.push((ns, (*last).to_string()));
-                    }
-                }
-            }
-        }
-        ruby_prism::visit_constant_path_write_node(self, node);
-    }
-
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
         // A multiple assignment writes each CONSTANT target in the
         // enclosing namespace (`Integer, X = v`): non-memo, def-nested
@@ -3387,6 +3336,15 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
     // ([`Census::write_rvalue`]).
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        // `shadow_writes` (rigor-rs#666): a bare `X = v` writes the constant of
+        // the enclosing header chain — non-memo, def-nested writes out of scope
+        // exactly as C5's fold-discovery inclusion rule reads them.
+        if self.in_def == 0 {
+            let bare = constant_string(node.name().as_slice());
+            if !bare.is_empty() {
+                self.out.shadow_writes.push((self.prefix.clone(), bare));
+            }
+        }
         self.bare_write_visit(constant_string(node.name().as_slice()), true, &node.value());
     }
 
@@ -3409,6 +3367,40 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         &mut self,
         node: &ruby_prism::ConstantPathWriteNode<'pr>,
     ) {
+        // A path-write (`Foo::X = v`, `::Foo::X = v`, `self::X = v`) writes
+        // the constant of its OWN namespace: the written path minus the
+        // last segment, rooted spellings anchored at the top level, a
+        // `self::`-anchored one at the ENCLOSING module (`self` there is
+        // the module, so `self::X` is `M::X`). A dynamic base renders
+        // nothing strict here and counts nowhere.
+        if self.in_def == 0 {
+            let target = node.target().as_node();
+            if self_anchored_constant_path(&target) {
+                if let Some(chain) = ConstPathChain::collect(&target) {
+                    let mut segs: Vec<String> = chain.segments().map(|(last, _)| last).collect();
+                    if let Some(bare) = segs.pop() {
+                        if !bare.is_empty() {
+                            self.out.shadow_writes.push((self.prefix.clone(), bare));
+                        }
+                    }
+                }
+            } else if let Some(written) = strict_constant_path_string(&target) {
+                let rooted = rooted_constant_path(&target);
+                let segs: Vec<&str> = written.split("::").collect();
+                if let Some((last, parents)) = segs.split_last() {
+                    if !last.is_empty() && parents.iter().all(|s| !s.is_empty()) {
+                        let ns = if rooted {
+                            parents.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+                        } else {
+                            let mut ns = self.prefix.clone();
+                            ns.extend(parents.iter().map(|s| s.to_string()));
+                            ns
+                        };
+                        self.out.shadow_writes.push((ns, (*last).to_string()));
+                    }
+                }
+            }
+        }
         let target = node.target();
         self.path_write_visit(&target.as_node(), true, &node.value());
     }

@@ -361,10 +361,11 @@ impl<'i> Typer<'i> {
         best.map(|b| b.1.as_slice()).unwrap_or(&[])
     }
 
-    /// The NS BOUNDARIES of the use site at `span`: the cumulative segment
-    /// counts of every enclosing declaration header, outermost first —
-    /// `[1]` inside `module Foo; class Bar`, but `[2]` inside a COMPACT
-    /// `class Foo::Bar` (whose one header spans both segments, so a
+    /// The NS BOUNDARIES of the use site at `span`: the cumulative
+    /// [`Self::enclosing_prefix`] entry counts of every enclosing
+    /// declaration header, outermost first — `[0, 1, 2]` inside `module
+    /// Foo; class Bar`, but `[0, 1]` inside a COMPACT `class Foo::Bar`
+    /// (whose one atomic entry spans both segments, so a
     /// constant written in `module Foo` is NOT in its `Module.nesting`
     /// lookup — the reference's cref, #682's reading). A
     /// [`SourceIndex`] shadow gate matches a write's namespace against

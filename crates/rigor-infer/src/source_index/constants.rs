@@ -347,7 +347,9 @@ impl SourceIndex {
             .max()?;
         entries
             .iter()
-            .find(|(ns, file, _)| file == use_file && visible(ns) && c5_namespace_depth(ns) == depth)
+            .find(|(ns, file, _)| {
+                file == use_file && visible(ns) && c5_namespace_depth(ns) == depth
+            })
             .map(|(_, _, lit)| lit)
     }
 
@@ -689,11 +691,11 @@ impl SourceIndex {
         };
         declared
             || self.ancestry.constant_write_namespaces.get(name).is_some_and(|nses| {
+                // The census chain is segment-split while the use site's
+                // entries stay atomic (rigor-rs#878), so match the JOINED
+                // paths at a header boundary — the C5 visibility rule.
                 nses.iter().any(|ns| {
-                    !ns.is_empty()
-                        && ns.len() <= use_prefix.len()
-                        && use_prefix[..ns.len()] == ns[..]
-                        && use_boundaries.contains(&ns.len())
+                    !ns.is_empty() && c5_namespace_visible_bounded(ns, use_prefix, use_boundaries)
                 })
             })
     }
@@ -744,7 +746,11 @@ fn c5_namespace_visible(ns: &[String], use_prefix: &[String]) -> bool {
 /// to must end at a boundary [`Typer::enclosing_ns_boundaries`] reports.
 /// With every prefix length as a boundary this is exactly
 /// [`c5_namespace_visible`].
-fn c5_namespace_visible_bounded(ns: &[String], use_prefix: &[String], use_boundaries: &[usize]) -> bool {
+fn c5_namespace_visible_bounded(
+    ns: &[String],
+    use_prefix: &[String],
+    use_boundaries: &[usize],
+) -> bool {
     use_boundaries.iter().any(|&i| {
         i <= use_prefix.len()
             && ns
