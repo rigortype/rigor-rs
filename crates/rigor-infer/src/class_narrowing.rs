@@ -3242,7 +3242,7 @@ fn arm_terminates(t: &Typer<'_>, ast: &LoweredAst, body: &[NodeId], syntactic: b
 /// `syntactic` is set while the walk stands where the reference's
 /// `branch_unconditionally_exits?` itself recurses — the arm's statement
 /// list and a `(…)` body. Everywhere else only the `Bot` half speaks.
-fn stmt_terminates(t: &Typer<'_>, ast: &LoweredAst, id: NodeId, syntactic: bool) -> bool {
+pub(crate) fn stmt_terminates(t: &Typer<'_>, ast: &LoweredAst, id: NodeId, syntactic: bool) -> bool {
     match ast.get(id) {
         Node::Return { .. } => true,
         // An argument-less `next`/`break` (`Node::Other`'s `jump` tag). The

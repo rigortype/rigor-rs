@@ -948,7 +948,7 @@ impl<'i> Typer<'i> {
     /// An associated function rather than a method: it reads nothing but the
     /// arena, and clippy 1.88 flags a `self` only the recursion uses
     /// (`only_used_in_recursion`).
-    fn coll_arm_terminates(ast: &LoweredAst, body: &[NodeId]) -> bool {
+    pub(crate) fn coll_arm_terminates(ast: &LoweredAst, body: &[NodeId]) -> bool {
         let Some(&tail) = body.last() else {
             return false;
         };

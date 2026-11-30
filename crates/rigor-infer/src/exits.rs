@@ -1,0 +1,565 @@
+//! The reference's three branch-exit predicates, ported onto [`LoweredAst`].
+//!
+//! These functions are deliberately semantic twins, not a merger of the port's
+//! legacy approximations:
+//!
+//! - [`branch_unconditionally_exits`] is the syntactic
+//!   `branch_unconditionally_exits?` (`statement_evaluator.rb:9674`). In
+//!   particular it does NOT unwrap an `ElseNode` at this pin: an `if` whose
+//!   direct `else` arm exits therefore does not qualify through the `if` arm,
+//!   however surprising that looks. `branch_terminates?` usually catches the
+//!   same shape through its `Bot` half instead.
+//! - [`branch_terminates`] is only the reference's OR-composition
+//!   (`statement_evaluator.rb:9708`): syntactic exit, or the caller-supplied
+//!   branch type is `Bot`. It does no type inference itself.
+//! - [`branch_certainly_exits`] is the strict syntactic-only predicate
+//!   (`statement_evaluator.rb:9720`), including `CERTAIN_EXIT_NAMES` and the
+//!   project-method-name veto. It is not a stronger spelling of the first
+//!   predicate: it adds `exit!` and `case`, unwraps `ElseNode`, excludes the
+//!   `Bot` half, and vetoes names the project defines.
+//!
+//! No consumer reads this module yet (F1 S2a); S2b/S2c switch the legacy
+//! walkers one at a time.
+//!
+//! [`branch_terminates`]: crate::exits::branch_terminates
+
+use rigor_parse::{JumpKind, LoweredAst, Node, NodeId, StatementsKind};
+use rigor_types::{Interner, Type, TypeId};
+
+use crate::Typer;
+
+/// `EXIT_CALL_NAMES` (`statement_evaluator.rb:9671`): raise / throw / exit /
+/// abort / fail. Unlike `CERTAIN_EXIT_NAMES`, `exit!` is absent and there is
+/// no project-definition veto.
+fn exit_call_name(method: &str) -> bool {
+    matches!(method, "raise" | "throw" | "exit" | "abort" | "fail")
+}
+
+/// `CERTAIN_EXIT_NAMES` (`statement_evaluator.rb:9743`): raise / fail / exit /
+/// exit! / abort / throw. The caller applies the project-method-name veto.
+fn certain_exit_name(method: &str) -> bool {
+    matches!(
+        method,
+        "raise" | "fail" | "exit" | "exit!" | "abort" | "throw"
+    )
+}
+
+/// `branch_unconditionally_exits?` for one lowered node.
+///
+/// The reference dispatches on Prism nodes. Lowering loses no shape this
+/// predicate reads, with two deliberate encodings to know:
+///
+/// - argument-less `next`/`break` are `Node::Other`'s jump tag, while valued
+///   ones are `StatementsKind::Jump` carriers;
+/// - multi-statement parentheses and `else` clauses share the clause-less
+///   `BeginRescue` carrier, distinguished by [`LoweredAst::is_paren_carrier`]
+///   and [`LoweredAst::is_else_carrier`]. Only the parentheses carrier is in
+///   this predicate's Prism case list; `ElseNode` is intentionally absent at
+///   the pin.
+pub(crate) fn branch_unconditionally_exits(ast: &LoweredAst, node: NodeId) -> bool {
+    match ast.get(node) {
+        Node::Return { .. } => true,
+        Node::Other {
+            jump: Some(kind), ..
+        } => {
+            matches!(kind, JumpKind::Next | JumpKind::Break)
+        }
+        Node::Statements {
+            kind: StatementsKind::Jump(kind),
+            ..
+        } => {
+            matches!(kind, JumpKind::Next | JumpKind::Break)
+        }
+        Node::Call {
+            receiver: None,
+            method,
+            ..
+        } => exit_call_name(method),
+        Node::Statements {
+            body,
+            kind: StatementsKind::Sequence,
+            ..
+        } => branch_unconditionally_exits_body(ast, body),
+        Node::BeginRescue { body, clauses, .. }
+            if clauses.is_empty() && ast.is_paren_carrier(node) =>
+        {
+            branch_unconditionally_exits_body(ast, body)
+        }
+        Node::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            branch_unconditionally_exits_body(ast, then_body)
+                && subsequent_unconditionally_exits(ast, else_body)
+        }
+        _ => false,
+    }
+}
+
+/// [`branch_unconditionally_exits`] applied to a lowered statement-list body —
+/// the virtual `Prism::StatementsNode` whose last statement the reference
+/// recurses into. An absent or empty body is not an exit.
+pub(crate) fn branch_unconditionally_exits_body(ast: &LoweredAst, body: &[NodeId]) -> bool {
+    body.last()
+        .is_some_and(|&tail| branch_unconditionally_exits(ast, tail))
+}
+
+/// The `node_else_branch` half of an `if`/`unless`. Lowering keeps the
+/// subsequent node as the one element of `else_body`: an `elsif` is another
+/// [`Node::If`], while a direct `else` is the marked `BeginRescue` carrier.
+/// Keeping that node intact matters: the reference's predicate has no
+/// `ElseNode` arm, so unwrapping it here would over-answer.
+fn subsequent_unconditionally_exits(ast: &LoweredAst, subsequent: &[NodeId]) -> bool {
+    match subsequent {
+        [] => false,
+        [node] => branch_unconditionally_exits(ast, *node),
+        // The lowering currently always stores a subsequent as one node. An
+        // unexpected flattened shape is outside the mapping; decline rather
+        // than guess at a statement list the reference did not dispatch on.
+        _ => false,
+    }
+}
+
+/// `branch_terminates?` (`statement_evaluator.rb:9708`): syntactic exit OR
+/// the caller-supplied evaluated branch type is `Bot`.
+pub(crate) fn branch_terminates(
+    ast: &LoweredAst,
+    branch_node: NodeId,
+    branch_type: TypeId,
+    interner: &Interner,
+) -> bool {
+    branch_unconditionally_exits(ast, branch_node)
+        || matches!(interner.get(branch_type), Type::Bottom)
+}
+
+/// [`branch_terminates`] for a lowered statement-list body, with the type the
+/// caller evaluated for that branch.
+pub(crate) fn branch_terminates_body(
+    ast: &LoweredAst,
+    body: &[NodeId],
+    branch_type: TypeId,
+    interner: &Interner,
+) -> bool {
+    branch_unconditionally_exits_body(ast, body)
+        || matches!(interner.get(branch_type), Type::Bottom)
+}
+
+/// `branch_certainly_exits?` (`statement_evaluator.rb:9720`), the strict
+/// syntactic-only exit test. Unlike `branch_unconditionally_exits?`, this
+/// predicate DOES unwrap `ElseNode` and DOES handle `case`/`case in` through
+/// `case_certainly_exits?`; unlike `branch_terminates?`, it reads no type.
+pub(crate) fn branch_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, node: NodeId) -> bool {
+    match ast.get(node) {
+        Node::Return { .. } => true,
+        Node::Other {
+            jump: Some(kind), ..
+        } => {
+            matches!(kind, JumpKind::Next | JumpKind::Break)
+        }
+        Node::Statements {
+            kind: StatementsKind::Jump(kind),
+            ..
+        } => {
+            matches!(kind, JumpKind::Next | JumpKind::Break)
+        }
+        Node::Call {
+            receiver: None,
+            method,
+            ..
+        } => certain_exit_name(method) && !t.project_defines_anywhere(method),
+        Node::Statements {
+            body,
+            kind: StatementsKind::Sequence,
+            ..
+        } => branch_certainly_exits_body(t, ast, body),
+        Node::BeginRescue { body, clauses, .. }
+            if clauses.is_empty() && (ast.is_else_carrier(node) || ast.is_paren_carrier(node)) =>
+        {
+            branch_certainly_exits_body(t, ast, body)
+        }
+        Node::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            branch_certainly_exits_body(t, ast, then_body)
+                && subsequent_certainly_exits(t, ast, else_body)
+        }
+        Node::Case { .. } => case_certainly_exits(t, ast, node),
+        _ => false,
+    }
+}
+
+/// [`branch_certainly_exits`] applied to a lowered statement-list body.
+pub(crate) fn branch_certainly_exits_body(
+    t: &Typer<'_>,
+    ast: &LoweredAst,
+    body: &[NodeId],
+) -> bool {
+    body.last()
+        .is_some_and(|&tail| branch_certainly_exits(t, ast, tail))
+}
+
+/// The `node_else_branch` half for [`branch_certainly_exits`]. A direct
+/// `else` arrives as its marked carrier, which the strict predicate unwraps;
+/// an `elsif` arrives as the nested [`Node::If`].
+fn subsequent_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, subsequent: &[NodeId]) -> bool {
+    match subsequent {
+        [] => false,
+        [node] => branch_certainly_exits(t, ast, *node),
+        _ => false,
+    }
+}
+
+/// `case_certainly_exits?` (`statement_evaluator.rb:9738`): an else clause is
+/// present and certainly exits, and every `when`/`in` arm body certainly
+/// exits. The lowered representation cannot distinguish an absent else from a
+/// present empty one, but both answer false here: the empty else contributes
+/// the non-exiting `nil` path in the reference as well.
+fn case_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, node: NodeId) -> bool {
+    let Node::Case {
+        branches,
+        else_body,
+        ..
+    } = ast.get(node)
+    else {
+        return false;
+    };
+    !else_body.is_empty()
+        && branch_certainly_exits_body(t, ast, else_body)
+        && branches.iter().all(|&branch| match ast.get(branch) {
+            Node::When { body, .. } => branch_certainly_exits_body(t, ast, body),
+            // A `case/in` arm is a clause-less `BeginRescue` carrier whose
+            // leading node is the lowered pattern, followed by the arm body
+            // statements (ast/builder/control.rs). The reference reads
+            // `arm.statements`, so skip the pattern node rather than letting
+            // an empty arm inherit its tail.
+            Node::BeginRescue { body, clauses, .. } if clauses.is_empty() => {
+                branch_certainly_exits_body(t, ast, body.get(1..).unwrap_or(&[]))
+            }
+            _ => false,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceIndex;
+    use rigor_index::CoreIndex;
+    use rigor_parse::{lower, parse};
+
+    fn fixture(src: &str) -> (CoreIndex, SourceIndex, LoweredAst) {
+        let ast = lower(&parse(src.as_bytes()));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        (index, source, ast)
+    }
+
+    fn first_if(ast: &LoweredAst) -> (Vec<NodeId>, Vec<NodeId>) {
+        // Nested `if` nodes lower before their enclosing node. The test
+        // snippets wrap the shape under test in an outer `if c`, so pick the
+        // widest one rather than the first in arena order.
+        ast.iter()
+            .filter_map(|(_, n)| match n {
+                Node::If {
+                    then_body,
+                    else_body,
+                    span,
+                    ..
+                } => Some((span.1 - span.0, then_body.clone(), else_body.clone())),
+                _ => None,
+            })
+            .max_by_key(|(width, _, _)| *width)
+            .map(|(_, then_body, else_body)| (then_body, else_body))
+            .expect("an if node")
+    }
+
+    fn unconditional_in_if(src: &str) -> bool {
+        let (_index, _source, ast) = fixture(src);
+        let (then_body, _) = first_if(&ast);
+        branch_unconditionally_exits_body(&ast, &then_body)
+    }
+
+    fn certain_in_if(src: &str) -> bool {
+        let (index, source, ast) = fixture(src);
+        let typer = Typer::with_source(&index, &source);
+        let (then_body, _) = first_if(&ast);
+        branch_certainly_exits_body(&typer, &ast, &then_body)
+    }
+
+    #[test]
+    fn jumps_and_exit_calls_match_the_name_tables() {
+        for (tail, expected) in [
+            ("return", true),
+            ("return 1", true),
+            ("next", true),
+            ("next 1", true),
+            ("break", true),
+            ("break 1", true),
+            ("raise", true),
+            ("raise 'x'", true),
+            ("throw :x", true),
+            ("exit", true),
+            ("abort", true),
+            ("fail", true),
+            ("exit!", false),
+            ("Kernel.raise", false),
+            ("redo", false),
+            ("retry", false),
+        ] {
+            let src = format!("if c\n  {tail}\nend\n");
+            assert_eq!(
+                unconditional_in_if(&src),
+                expected,
+                "unconditional `{tail}`"
+            );
+            // `CERTAIN_EXIT_NAMES` adds `exit!` to the strict table. `retry`
+            // is syntax-invalid outside a rescue, so leave it out of the
+            // strict predicate's shared rows here; it is covered below.
+            if tail != "retry" {
+                let certain_expected = expected || tail == "exit!";
+                assert_eq!(certain_in_if(&src), certain_expected, "certain `{tail}`");
+            }
+        }
+    }
+
+    #[test]
+    fn redo_and_retry_are_not_certain_exits() {
+        assert!(!certain_in_if("if c\n  redo\nend\n"));
+        let src = "begin\n  1\nrescue\n  if c\n    retry\n  end\nend\n";
+        assert!(!certain_in_if(src));
+    }
+
+    #[test]
+    fn statement_lists_and_parentheses_recurse_to_the_tail() {
+        assert!(unconditional_in_if("if c\n  x = 1\n  raise\nend\n"));
+        assert!(unconditional_in_if("if c\n  (x = 1; raise)\nend\n"));
+        assert!(certain_in_if("if c\n  x = 1\n  raise\nend\n"));
+        assert!(certain_in_if("if c\n  (x = 1; raise)\nend\n"));
+        assert!(!unconditional_in_if("if c\n  (x = 1; nil)\nend\n"));
+    }
+
+    #[test]
+    fn direct_else_is_not_unwrapped_by_the_unconditional_predicate() {
+        // The pin's `branch_unconditionally_exits?` has no `ElseNode` arm.
+        // This surprising false is part of the parity contract; the strict
+        // predicate below does unwrap `ElseNode`.
+        let src = "if c\n  if d\n    raise\n  else\n    raise\n  end\nend\n";
+        assert!(!unconditional_in_if(src));
+        assert!(certain_in_if(src));
+    }
+
+    #[test]
+    fn missing_else_never_exits_syntactically() {
+        let src = "if c\n  if d\n    raise\n  end\nend\n";
+        assert!(!unconditional_in_if(src));
+        assert!(!certain_in_if(src));
+    }
+
+    #[test]
+    fn branch_terminates_is_syntax_or_caller_supplied_bot() {
+        let (_index, _source, ast) = fixture("if c\n  nil\nend\n");
+        let (then_body, _) = first_if(&ast);
+        let mut interner = Interner::new();
+        let nonbot = interner.untyped();
+        let bot = interner.bottom();
+        assert!(!branch_terminates_body(&ast, &then_body, nonbot, &interner));
+        assert!(branch_terminates_body(&ast, &then_body, bot, &interner));
+    }
+
+    #[test]
+    fn certain_exit_call_applies_the_project_method_veto() {
+        assert!(certain_in_if("if c\n  exit!\nend\n"));
+        assert!(!certain_in_if("def exit!; end\nif c\n  exit!\nend\n"));
+        assert!(!certain_in_if(
+            "class C\n  def exit!; end\nend\nif c\n  exit!\nend\n"
+        ));
+        // The veto is method-name-only, but `exit!` is absent from the looser
+        // unconditional table regardless of whether the project defines it.
+        assert!(!unconditional_in_if("if c\n  exit!\nend\n"));
+    }
+
+    struct ArmContext {
+        kind: &'static str,
+        span: rigor_parse::Span,
+        body: Vec<NodeId>,
+    }
+
+    /// The arm-shaped positions the legacy walkers hand their exit
+    /// predicates: `if`/`unless` arms, `case` arms and else, and rescue
+    /// clauses. The span is the tail statement's where one exists, else the
+    /// control node's.
+    fn arm_contexts(ast: &LoweredAst) -> Vec<ArmContext> {
+        let mut out = Vec::new();
+        for (_, node) in ast.iter() {
+            let control_span = node.span();
+            let mut push = |kind: &'static str, body: Vec<NodeId>| {
+                let span = body
+                    .last()
+                    .map_or(control_span, |&tail| ast.get(tail).span());
+                out.push(ArmContext { kind, span, body });
+            };
+            match node {
+                Node::If {
+                    then_body,
+                    else_body,
+                    is_unless,
+                    ..
+                } => {
+                    // `then_body` is a virtual StatementsNode. `else_body`
+                    // keeps the subsequent node (an elsif If or an else
+                    // carrier), which is what the reference recurses into.
+                    let then_kind: &'static str =
+                        if *is_unless { "unless.body" } else { "if.then" };
+                    let else_kind: &'static str =
+                        if *is_unless { "unless.else" } else { "if.else" };
+                    push(then_kind, then_body.clone());
+                    if !else_body.is_empty() {
+                        push(else_kind, else_body.clone());
+                    }
+                }
+                Node::Case {
+                    branches,
+                    else_body,
+                    ..
+                } => {
+                    for &branch in branches {
+                        match ast.get(branch) {
+                            Node::When { body, .. } => push("case.when", body.clone()),
+                            Node::BeginRescue { body, clauses, .. } if clauses.is_empty() => {
+                                push("case.in", body.get(1..).unwrap_or(&[]).to_vec())
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !else_body.is_empty() {
+                        push("case.else", else_body.clone());
+                    }
+                }
+                Node::BeginRescue { clauses, .. } => {
+                    for clause in clauses {
+                        push("rescue.clause", clause.body.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn ruby_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "rb") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// S2a's shadow worklist: run the new reference predicates and every
+    /// legacy predicate over the fixture corpus (and the flow cluster rows
+    /// once S0 lands), printing one TSV row per arm where any answer differs
+    /// from the new syntactic reference answer. The print is the test's
+    /// artifact: `cargo test -p rigor-infer exits_disagreement_table -- --nocapture`.
+    #[test]
+    fn exits_disagreement_table() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        ruby_files(&root.join("harness/corpus"), &mut files);
+        ruby_files(&root.join("harness/clusters/flow"), &mut files);
+        files.sort();
+        assert!(
+            files.len() >= 180,
+            "fixture corpus missing: {}",
+            files.len()
+        );
+
+        println!(
+            "file\tline\tcol\tarm\tnew_uncond\tnew_term_nonbot\tnew_term_bot\tnew_certain\tcn_stmt\tcn_branch\tcn_certain\tdead_stmt\tdead_arm\tdead_bot\tcoll_arm\tflow_always"
+        );
+        let mut contexts = 0usize;
+        let mut rows = 0usize;
+        for path in files {
+            let bytes = std::fs::read(&path).expect("read corpus row");
+            let ast = lower(&parse(&bytes));
+            let index = CoreIndex::new();
+            let source = SourceIndex::build(&ast, &index);
+            let scopes = crate::lexical_scopes(&ast);
+            let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+            let mut interner = Interner::new();
+            let nonbot = interner.untyped();
+            let bot = interner.bottom();
+            for arm in arm_contexts(&ast) {
+                contexts += 1;
+                let body = arm.body.as_slice();
+                let tail = body.last().copied();
+                let new_uncond = branch_unconditionally_exits_body(&ast, body);
+                let new_term_nonbot = branch_terminates_body(&ast, body, nonbot, &interner);
+                let new_term_bot = branch_terminates_body(&ast, body, bot, &interner);
+                let new_certain = branch_certainly_exits_body(&typer, &ast, body);
+                // `branch_terminates` / `arm_exits` are exactly their tail
+                // statement walk at this arity, so run the expensive legacy
+                // type walk once and report both columns from it.
+                let cn_branch = crate::class_narrowing::branch_terminates(&typer, &ast, body);
+                let cn_stmt = cn_branch;
+                let cn_certain = crate::class_narrowing::branch_certainly_exits(&typer, &ast, body);
+                let dead_arm = typer.arm_exits(&ast, body, &mut Vec::new());
+                let dead_stmt = dead_arm;
+                let dead_bot = tail.is_some_and(|id| typer.stmt_bot(&ast, id, &mut Vec::new()));
+                let coll_arm = Typer::coll_arm_terminates(&ast, body);
+                let flow_always = tail.is_some_and(|id| typer.always_exits(&ast, id));
+
+                let differs = new_uncond != cn_stmt
+                    || new_term_nonbot != cn_branch
+                    || new_certain != cn_certain
+                    || new_uncond != dead_stmt
+                    || new_term_nonbot != dead_arm
+                    || new_uncond != coll_arm
+                    || new_uncond != flow_always;
+                if differs {
+                    rows += 1;
+                    let (line, col) = ast.line_index().line_col(arm.span.0);
+                    let bit = |v: bool| if v { "1" } else { "0" };
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        path.strip_prefix(&root).unwrap_or(&path).display(),
+                        line,
+                        col,
+                        arm.kind,
+                        bit(new_uncond),
+                        bit(new_term_nonbot),
+                        bit(new_term_bot),
+                        bit(new_certain),
+                        bit(cn_stmt),
+                        bit(cn_branch),
+                        bit(cn_certain),
+                        bit(dead_stmt),
+                        bit(dead_arm),
+                        bit(dead_bot),
+                        bit(coll_arm),
+                        bit(flow_always),
+                    );
+                }
+            }
+        }
+        println!("summary\tcontexts={contexts}\tdisagreements={rows}");
+        assert!(contexts > 0);
+    }
+
+    #[test]
+    fn case_certainly_exits_requires_else_and_every_arm() {
+        let src = "if c\n  case x\n  when 1\n    raise\n  else\n    raise\n  end\nend\n";
+        assert!(certain_in_if(src));
+        let src = "if c\n  case x\n  when 1\n    raise\n  end\nend\n";
+        assert!(!certain_in_if(src));
+        let src = "if c\n  case x\n  when 1\n    nil\n  else\n    raise\n  end\nend\n";
+        assert!(!certain_in_if(src));
+        // `case` is not in `branch_unconditionally_exits?` at all.
+        let src = "if c\n  case x\n  when 1\n    raise\n  else\n    raise\n  end\nend\n";
+        assert!(!unconditional_in_if(src));
+    }
+}
