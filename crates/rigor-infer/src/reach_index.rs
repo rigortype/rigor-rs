@@ -15,6 +15,10 @@
 //! filters that depend on the READ (`dead.write_reaches`, the closure test
 //! and the own-RHS containment) still run per call, in the original order.
 
+mod block_fold;
+
+pub(crate) use block_fold::{BlockFoldSites, FoldWrite};
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -93,6 +97,8 @@ pub(crate) type ReachIndexCache = Option<((usize, usize), Rc<ReachIndex>)>;
 
 /// The per-AST tables. See the module docs.
 pub(crate) struct ReachIndex {
+    /// Span-sorted candidates for block jumps and per-element fold declines.
+    pub(crate) block_folds: BlockFoldSites,
     /// [`unevaluated_case_clause_spans`] — computed once instead of per call.
     pub(crate) case_clauses: Vec<Span>,
     /// Every `def` span, in arena order.
@@ -171,6 +177,7 @@ fn is_exact_guard_method(method: &str) -> bool {
 impl ReachIndex {
     /// One pass over the arena (plus [`unevaluated_case_clause_spans`]'s).
     fn build(ast: &LoweredAst) -> ReachIndex {
+        let mut block_folds = BlockFoldSites::default();
         let mut def_spans = Vec::new();
         let mut lambda_spans = Vec::new();
         let mut multi_nonlocal = Vec::new();
@@ -194,6 +201,7 @@ impl ReachIndex {
             _ => None,
         };
         for (id, n) in ast.iter() {
+            block_folds.record(id, n);
             match n {
                 Node::LocalVariableRead { span, .. }
                 | Node::VariableRead { span, .. }
@@ -333,7 +341,9 @@ impl ReachIndex {
             ast.iter().map(|(id, n)| (n.span().0, id)).collect();
         by_start.sort_unstable();
         env_sensitive_starts.sort_unstable();
+        block_folds.sort();
         ReachIndex {
+            block_folds,
             case_clauses: unevaluated_case_clause_spans(ast),
             by_start,
             sections: RefCell::new(HashMap::new()),
