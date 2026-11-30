@@ -1133,7 +1133,7 @@ impl<'i> Typer<'i> {
     /// same arena rather than translated across interners (rigor-rs#427:
     /// without this a block chain whose every answer is a deep `Tuple`
     /// (`[1].map { |y| [[…[y]…]] }.map { … }`) never stores — and with a
-    /// block call typing its receiver twice, every driver visit then
+    /// block call then typing its receiver twice, every driver visit
     /// DOUBLED the remaining suffix's work: exponential in the chain,
     /// 2^k − 1 `type_block_call` events for the k-th link).
     pub(crate) fn type_of_env_memo(

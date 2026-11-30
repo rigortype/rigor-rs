@@ -58,12 +58,12 @@ enum FoldMatch {
     At(Vec<usize>),
 }
 
-// `type_block_call` entries on THIS analysis thread — the rigor-rs#427
-// chain pin: a driver visit per chain node must not re-type the receiver
-// suffix, so a chain of N `.map` links costs N events. (A block call types
-// its receiver TWICE — the #479 literal-concat gate and `type_block_call`
-// — so unmemoized each visit DOUBLES: 2^k − 1 events for the k-th link,
-// 757 for an 8-link chain.)
+// `type_block_call` entries on THIS analysis thread — the rigor-rs#427/#731
+// chain pins: a memoized driver visit per chain node must not re-type the
+// receiver suffix, and even an unmemoized large-env visit types the receiver
+// once per level. (Before #731 the #479 literal-concat gate and
+// `type_block_call` typed it separately, so each visit DOUBLED: 2^k − 1
+// events for the k-th link, 757 for an 8-link chain.)
 // Thread-local because the analysis is single-threaded per file while the
 // test harness runs tests in parallel on one global binary. (A plain
 // comment: a doc comment on a macro item is `unused_doc_comment`, which
@@ -116,6 +116,7 @@ impl<'i> Typer<'i> {
         &self,
         ast: &LoweredAst,
         receiver: NodeId,
+        recv_ty: TypeId,
         method: &str,
         block_body: &[NodeId],
         block_span: Option<rigor_parse::Span>,
@@ -142,7 +143,6 @@ impl<'i> Typer<'i> {
                 return ty;
             }
         }
-        let recv_ty = self.type_of(ast, receiver, env, interner);
         if safe_nav {
             // `recv&.m { … }` — `safe_navigation_call_type`
             // (`expression_typer.rb:1673`): a LITERAL `nil&.m` is the
