@@ -1,9 +1,9 @@
-# frozen_string_literal: false
 # Issue: rigor-rs#195 (https://github.com/rigortype/rigor-rs/issues/195)
 # Subcluster: F1d
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   (no full tuple stated beside this concrete input; do not infer one here)
+#   reference: `undefined-method@3:5 … for [1 \| false]` + `always-truthy-condition@2:15` (always falsey)
+#   port: `undefined-method@3:5 … for [bool \| 1]` (message drift) and no flow warning
 
 c = rand > 0.5
 x = (c ? 1 : (c ? true : false))

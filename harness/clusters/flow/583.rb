@@ -1,4 +1,3 @@
-# frozen_string_literal: false
 # Issue: rigor-rs#583 (https://github.com/rigortype/rigor-rs/issues/583)
 # Subcluster: F1c
 # Row provenance: fence row in issue body

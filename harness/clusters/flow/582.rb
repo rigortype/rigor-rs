@@ -1,9 +1,9 @@
-# frozen_string_literal: false
 # Issue: rigor-rs#582 (https://github.com/rigortype/rigor-rs/issues/582)
 # Subcluster: F1c
 # Row provenance: fence row in issue body
 # Recorded reference/port tuples from the issue:
-#   (no full tuple stated beside this concrete input; do not infer one here)
+#   reference/master: fires `undefined method 'w' for Float`
+#   port PR head `c27e101`: silent
 
 class C
   def self.exit!(*) = nil

@@ -145,12 +145,12 @@ def probe_row(cluster_dir, path):
     if "(no JSON)" in r.stdout and result["status"] != "harness-error":
         result["status"] = "harness-error"
         result["error"] = "probe.py reported no parseable JSON"
-    if r.stderr.strip():
-        result["probe_stderr"] = r.stderr.strip()[-1000:]
-    if result["status"] != "match":
-        # Keep enough probe output for a reviewer to see the oracle/port rows without
-        # rerunning, but do not embed a whole multi-probe stream here (one row per run).
-        result["probe_output"] = r.stdout[-4000:]
+    if result["status"] == "harness-error":
+        # probe.py's ordinary resolution note is noise in the epic JSON; keep stderr
+        # and stdout only where they explain a harness failure.
+        if r.stderr.strip():
+            result["probe_stderr"] = r.stderr.strip()[-1000:]
+        result["probe_output"] = r.stdout[-2000:]
     return result
 
 

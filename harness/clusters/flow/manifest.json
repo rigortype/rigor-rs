@@ -689,6 +689,18 @@
         "row": "`case v = Object.new; when Integer then v.frob`",
         "reason": "the inline row omits the closing `end`; completing it would invent source"
       }
+    ],
+    "1065": [
+      {
+        "row": "break-arm chain table",
+        "reason": "the table cells are only the COLL fragment for a `for x in COLL` shape; the issue does not spell out the enclosing row, so probing the fragments literally would measure the wrong input"
+      }
+    ],
+    "821": [
+      {
+        "row": "case as call receiver/argument and join after an exiting arm",
+        "reason": "the indented snippets start from an already-typed `x` but do not say how x is bound; probing them literally makes x an unresolved method call and measures the wrong input"
+      }
     ]
   }
 }
