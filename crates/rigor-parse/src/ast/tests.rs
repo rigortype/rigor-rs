@@ -1165,6 +1165,158 @@ fn integer_literals_lower_across_i64_and_preserve_bignum_digits() {
     );
 }
 
+/// The exact decimal spellings below were computed with Python's arbitrary-
+/// precision `int` — an independent oracle for the canonical string the
+/// lowering must produce (rigor-rs#860).
+#[test]
+fn bignum_decimal_spelling_is_exact_across_bases_underscores_and_signs() {
+    let binary_120 = "1011".repeat(30);
+    let src = format!(
+        "[0d123456789012345678901234567890, 0xFFFFFFFFFFFFFFFFFFFFF, \
+         0o777777777777777777777777, 0b{binary_120}, \
+         1_000_000_000_000_000_000_000, 0xdead_beef_cafe_f00d_1234_5678_9abc, \
+         07777777777777777777777777, -0xFFFFFFFFFFFFFFFFFFFF, \
+         0x000FFFFFFFFFFFFFFFFFFFFF, 9_9_9_9_9]\n"
+    );
+    let ast = lower(&crate::parse(src.as_bytes()));
+    let lits: Vec<(Option<i64>, Option<String>)> = ast
+        .iter()
+        .filter_map(|(_, n)| match n {
+            Node::IntegerLit { value, digits, .. } => Some((*value, digits.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lits,
+        [
+            // `0d` explicit decimal.
+            (None, Some("123456789012345678901234567890".to_string())),
+            // Hex, 21 F digits.
+            (None, Some("19342813113834066795298815".to_string())),
+            // `0o` explicit octal, 24 sevens.
+            (None, Some("4722366482869645213695".to_string())),
+            // Binary, 120 bits of `1011`.
+            (None, Some("974767196908938306796125177538919355".to_string())),
+            // Underscored decimal, 10^21.
+            (None, Some("1000000000000000000000".to_string())),
+            // Underscored hex.
+            (None, Some("4516460496169396308015553709644476".to_string())),
+            // LEGACY octal (leading `0`), 25 sevens.
+            (None, Some("37778931862957161709567".to_string())),
+            // A negative hex Bignum keeps its sign in the spelling.
+            (None, Some("-1208925819614629174706175".to_string())),
+            // Leading zeros where legal (hex) contribute nothing.
+            (None, Some("19342813113834066795298815".to_string())),
+            // Underscored small value still fits `i64` — no Bignum digits.
+            (Some(99999), None),
+        ]
+    );
+}
+
+/// The pre-#860 conversion algorithm — repeated division of the whole limb
+/// vector by 10^9 — kept verbatim in the tests as an oracle over the SAME
+/// limbs prism produces, so the num-bigint conversion is validated against
+/// the implementation it replaced on arbitrarily generated inputs.
+#[cfg(test)]
+fn naive_limb_decimal(negative: bool, digits: &[u32]) -> String {
+    const CHUNK: u64 = 1_000_000_000;
+    let mut digits = digits.to_vec();
+    let mut chunks: Vec<u64> = Vec::new();
+    while !digits.is_empty() {
+        let mut rem: u64 = 0;
+        for d in digits.iter_mut().rev() {
+            let cur = (rem << 32) | u64::from(*d);
+            *d = (cur / CHUNK) as u32;
+            rem = cur % CHUNK;
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        chunks.push(rem);
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    match chunks.last() {
+        None => out.push('0'),
+        Some(&top) => {
+            out.push_str(&top.to_string());
+            for &chunk in chunks.iter().rev().skip(1) {
+                out.push_str(&format!("{chunk:09}"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn bignum_decimal_spelling_matches_chunk_division_oracle_on_generated_literals() {
+    use ruby_prism::Visit as _;
+
+    struct LimbInts(Vec<(bool, Vec<u32>)>);
+    impl<'pr> ruby_prism::Visit<'pr> for LimbInts {
+        fn visit_integer_node(&mut self, node: &ruby_prism::IntegerNode<'pr>) {
+            let value = node.value();
+            let (negative, digits) = value.to_u32_digits();
+            self.0.push((negative, digits.to_vec()));
+        }
+    }
+
+    // Deterministic xorshift64 stream — no rand dependency.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    // ~500-digit decimal (leading digit non-zero so it is not octal),
+    // ~640-digit hex with underscores, ~2048-bit binary. Each well past the
+    // Bignum threshold and exercising different limb alignments.
+    let mut decimal = String::from(char::from(b'1' + (next() % 9) as u8));
+    for _ in 0..499 {
+        decimal.push(char::from(b'0' + (next() % 10) as u8));
+    }
+    let mut hex = String::from("0x");
+    hex.push(char::from(b'1' + (next() % 9) as u8)); // digit-only leading nibble 1..=9 (valid hex, nonzero)
+    for i in 1..640u32 {
+        let nibble = (next() % 16) as u8;
+        hex.push(char::from(if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 }));
+        if i % 4 == 3 && i + 1 < 640 {
+            hex.push('_');
+        }
+    }
+    let mut binary = String::from("0b1");
+    for _ in 0..2047 {
+        binary.push(char::from(b'0' + (next() % 2) as u8));
+    }
+
+    for lit in [decimal, hex, binary] {
+        let src = format!("x = {lit}\n");
+        let result = crate::parse(src.as_bytes());
+        let mut ints = LimbInts(Vec::new());
+        ints.visit(&result.node());
+        assert_eq!(ints.0.len(), 1, "expected exactly one integer literal");
+        let (negative, limbs) = &ints.0[0];
+        let expected = naive_limb_decimal(*negative, limbs);
+
+        let ast = lower(&result);
+        let digits = ast
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::IntegerLit { digits, .. } => digits.clone(),
+                _ => None,
+            })
+            .expect("expected an IntegerLit");
+        assert_eq!(
+            digits, expected,
+            "decimal spelling diverged from the chunk-division oracle"
+        );
+    }
+}
+
 #[test]
 fn local_write_records_name_span() {
     // The name_span anchors on the NAME token only (`result`), not the whole
@@ -2206,3 +2358,4 @@ fn element_read_path_records_the_chain_steps() {
         assert_eq!(path(src), None, "{src}");
     }
 }
+
