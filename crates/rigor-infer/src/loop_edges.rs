@@ -20,7 +20,7 @@
 //! predicate that reads the local declines.
 
 use rigor_index::ClassOrdering;
-use rigor_parse::{LoopKind, LoweredAst, Node, NodeId, Span, StatementsKind};
+use rigor_parse::{ConstName, LoopKind, LoweredAst, Node, NodeId, Span, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use std::rc::Rc;
@@ -91,10 +91,18 @@ pub(crate) fn join(a: Edge, b: Edge) -> Edge {
 /// (upstream `1be2fd0b` keeps a constant's narrowing in a scope table keyed
 /// by spelling — `::File` and `File` are different keys there, probes
 /// g3 e/f) and whether it is rooted.
+///
+/// The constant key is the read's own [`ConstName`] (rigor-rs#662): the
+/// lenient render never carries a leading `::` (`::Foo` reads as `Foo`, so
+/// rootedness lives entirely in the bool), and cloning the prefix-shared
+/// `Arc` is O(1) where the `String` key paid a per-level copy — a depth-d
+/// constant path in a predicate made each chain level its own subject and
+/// `is_read` re-built that key per node per subject, O(d³) byte copies in
+/// one pass (27–29 s at 10k).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Subject {
     Local(String),
-    Const(String, bool),
+    Const(ConstName, bool),
 }
 
 impl Subject {
@@ -103,16 +111,24 @@ impl Subject {
         match ast.get(id) {
             Node::LocalVariableRead { name, .. } => Some(Subject::Local(name.clone())),
             Node::ConstantRead { name, dynamic_base: false, rooted, .. } if !name.is_empty() => {
-                let rooted = *rooted || name.starts_with("::");
-                Some(Subject::Const(name.trim_start_matches("::").to_string(), rooted))
+                Some(Subject::Const(name.clone(), *rooted))
             }
             _ => None,
         }
     }
 
-    /// Whether `id` is a read of this subject.
+    /// Whether `id` is a read of this subject. Compares the node's own
+    /// fields directly — building a `Subject` here re-paid the key's clone
+    /// per comparison (rigor-rs#662).
     pub(crate) fn is_read(&self, ast: &LoweredAst, id: NodeId) -> bool {
-        Subject::of(ast, id).as_ref() == Some(self)
+        match (self, ast.get(id)) {
+            (Subject::Local(n), Node::LocalVariableRead { name, .. }) => n == name,
+            (
+                Subject::Const(key, key_rooted),
+                Node::ConstantRead { name, dynamic_base: false, rooted, .. },
+            ) if !name.is_empty() => key.as_str() == name.as_str() && key_rooted == rooted,
+            _ => false,
+        }
     }
 }
 

@@ -36,7 +36,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rigor_parse::{LoopKind, LoweredAst, Node, NodeId, Span, StatementsKind};
+use rigor_parse::{ConstName, LoopKind, LoweredAst, Node, NodeId, Span, StatementsKind};
 use rigor_types::{Interner, Type, TypeId};
 
 use crate::loop_edges::{Edge, Subject};
@@ -367,7 +367,7 @@ impl Walk<'_, '_> {
                 sup
             }
             Node::ConstantWrite { name, value, .. } => {
-                let name = name.trim_start_matches("::").to_string();
+                let name = ConstName::from(name.trim_start_matches("::"));
                 let mut sup = self.node(*value, sup);
                 sup.kill(&Subject::Const(name.clone(), false));
                 sup.kill(&Subject::Const(name, true));
