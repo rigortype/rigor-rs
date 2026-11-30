@@ -6,4 +6,4 @@
 #   Reference silent / port fires:
 
    c = [1]; begin; d = c; d += [2]; d.nope; rescue; d << 2; retry; end
-   
+
