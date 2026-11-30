@@ -1,77 +1,584 @@
 //! The immutable flow scope from ADR-0047. No production reader yet.
 
-use imbl::HashMap;
-use rigor_types::{Algebra, Interner, TypeId};
-use std::hash::Hash;
+use std::{hash::Hash, rc::Rc};
 
-use crate::LocalKey;
+use imbl::{HashMap, HashSet, Vector};
+use rigor_parse::NodeId;
+use rigor_types::{Algebra, Interner, Scalar, Type, TypeId};
 
-type Bindings<K = LocalKey> = HashMap<K, TypeId>;
+use crate::LocalKey as Name;
 
-/// All type and node IDs in a scope belong to one file evaluation.
+type Bindings<K = Name> = HashMap<K, TypeId>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Var {
+    Local(Name),
+    Ivar(Name),
+    Cvar(Name),
+    Global(Name),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Index {
+    Literal(Rc<Scalar>),
+    // KeyPresenceGuard::KeyExpr (key_presence_guard.rb:34).
+    KeyExpr { root: Var, readers: Vector<Name> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IndexedKey {
+    receiver: Var,
+    index: Index,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ChainKey {
+    receiver: Var,
+    method: Name,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum GuardKey {
+    Ivar(Name),
+    Global(Name),
+    Constant(Name),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BotGuardKey {
+    Guard(GuardKey),
+    Local(Name),
+}
+
+// FactStore's ordered, unique rows retain only facts equal on both paths.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FactTarget {
+    Variable(Var),
+    Named { kind: Name, name: Name },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FactPayload {
+    Type(TypeId),
+    String(Name),
+    ClosureEscape { method: Name, classification: Name },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FactBucket {
+    LocalBinding,
+    CapturedLocal,
+    ObjectContent,
+    GlobalStorage,
+    DynamicOrigin,
+    Relational,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Fact {
+    bucket: FactBucket,
+    targets: Vector<FactTarget>,
+    predicate: Name,
+    payload: Option<FactPayload>,
+    positive: bool,
+    stability: Name,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DeclarationMarks {
+    sourced: HashSet<Var>,
+    gradual_narrowings: HashSet<Name>,
+    inferred_params: HashSet<Name>,
+    // Present alongside a sourced local; kept apart because the originating
+    // globals union only if *both* arms still have copy records for it.
+    global_copies: HashMap<Name, Vector<Name>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstructionFact {
+    Synthesised,
+    Defaulted,
+    Grown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DynamicOrigin {
+    ExternalGemWithoutRbs,
+    FrameworkDslBoundary,
+    AnalyzerBudgetCutoff,
+    ExplicitUntyped,
+    InferredReturnUntyped,
+    UnsupportedSyntax,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OptimisticMark {
+    cause: OptimisticCause,
+    // Actual Ruby nil is Some(types.nil()); None is UNKNOWN_MISS.
+    miss: Option<TypeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptimisticCause {
+    ImplicitlyReturnsNil,
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct Scope {
-    interner_uid: u64,
+struct VoidOrigin {
+    class: Name,
+    method: Name,
+    singleton: bool,
+}
+
+/// The reference shares these node-keyed advisory tables across branches.
+/// Only the receiver's handle is copied at join, not a union of the tables.
+#[derive(Debug, Default)]
+struct AdvisoryTables {
+    dynamic_origins: HashMap<NodeId, DynamicOrigin>,
+    void_origins: HashMap<NodeId, VoidOrigin>,
+    plugin_typed_calls: HashSet<NodeId>,
+    optimistic_origins: HashMap<NodeId, OptimisticCause>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BlockSelfUnknown {
+    #[default]
+    Known,
+    Refinement,
+    Preserved,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Refinement {
+    Module(Name),
+    Unknown,
+}
+
+#[derive(Debug)]
+struct MatchFrame {
+    body: Option<NodeId>,
+    parameters: Option<NodeId>,
+}
+
+/// All type and node IDs belong to the same file evaluation (ADR-0047).
+/// Cloning shares HAMT roots, ordered vectors and the two context handles.
+/// No live reader of this scope (or producer of its side tables) exists in S3.
+#[derive(Clone, Debug, Default)]
+struct ScopeFields {
     locals: Bindings,
     ivars: Bindings,
     cvars: Bindings,
     globals: Bindings,
+    fact_store: Vector<Rc<Fact>>,
+    self_type: Option<TypeId>,
+    indexed_narrowings: Bindings<IndexedKey>,
+    method_chain_narrowings: Bindings<ChainKey>,
+    declaration_sourced: DeclarationMarks,
+    published_constant_sourced: HashSet<Var>,
+    struct_fold_safe_locals: HashSet<Name>,
+    opaque_block_self: bool,
+    block_self_unknown: BlockSelfUnknown,
+    singleton_class_body: bool,
+    // None means no stamped nesting; Some(empty) means explicit top level.
+    lexical_nesting: Option<Vector<Name>>,
+    advisory: Rc<AdvisoryTables>,
+    local_origins: HashMap<Name, DynamicOrigin>,
+    ivar_origins: HashMap<Name, DynamicOrigin>,
+    optimistic_locals: HashMap<Name, OptimisticMark>,
+    optimistic_ivars: HashMap<Name, OptimisticMark>,
+    construction_facts: HashMap<Name, HashSet<ConstructionFact>>,
+    repeated_or_writes: HashSet<NodeId>,
+    match_frame: Option<Rc<MatchFrame>>,
+    declared_refinements: Vector<Refinement>,
+    constant_narrowings: Bindings,
+    guard_records: Bindings<GuardKey>,
+    bot_guard_classes: HashMap<BotGuardKey, Vector<Name>>,
+    // ADR-0038/0047: one unmodelled incoming edge poisons dependent evidence.
+    declined: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Scope {
+    interner_uid: u64,
+    fields: ScopeFields,
 }
 
 impl Scope {
     pub(crate) fn new(types: &Interner) -> Self {
         Self {
             interner_uid: types.uid(),
-            locals: Bindings::new(),
-            ivars: Bindings::new(),
-            cvars: Bindings::new(),
-            globals: Bindings::new(),
+            fields: ScopeFields::default(),
         }
     }
 
-    /// `Scope#join` (scope.rb:2646). Only keys on both edges survive.
+    /// `Scope#join` (scope.rb:2646). Only binding keys on both edges survive.
     pub(crate) fn join(&self, other: &Self, types: &mut Interner) -> Self {
-        assert_eq!(self.interner_uid, other.interner_uid);
-        assert_eq!(self.interner_uid, types.uid());
-        let mut globals = join_bindings(&self.globals, &other.globals, types);
-        // scope.rb:2684: disagreement on `$_` unbinds it, unlike other globals.
-        if self.globals.get("$_") != other.globals.get("$_") {
-            globals.remove("$_");
-        }
+        self.assert_same_unit(other, types);
         Self {
             interner_uid: self.interner_uid,
+            fields: self.fields.build_joined_scope(&other.fields, types),
+        }
+    }
+
+    /// `StatementEvaluator#join_with_nil_injection` (statement_evaluator.rb:9755).
+    /// Augment *only* locals, through the same invalidations as a local write.
+    pub(crate) fn join_with_nil_injection(&self, other: &Self, types: &mut Interner) -> Self {
+        self.assert_same_unit(other, types);
+        let left = self
+            .fields
+            .inject_missing_locals(&other.fields.locals, types.nil());
+        let right = other
+            .fields
+            .inject_missing_locals(&self.fields.locals, types.nil());
+        Self {
+            interner_uid: self.interner_uid,
+            fields: left.build_joined_scope(&right, types),
+        }
+    }
+
+    fn assert_same_unit(&self, other: &Self, types: &Interner) {
+        assert_eq!(
+            self.interner_uid, other.interner_uid,
+            "Scope join requires the same evaluation unit"
+        );
+        assert_eq!(
+            self.interner_uid,
+            types.uid(),
+            "Scope join requires its original interner"
+        );
+    }
+}
+
+impl ScopeFields {
+    /// scope.rb:2815. Each field is named explicitly so a new field must be
+    /// assigned a join rule, not silently inherited from one edge.
+    fn build_joined_scope(&self, other: &Self, types: &mut Interner) -> Self {
+        let ivars = join_bindings(&self.ivars, &other.ivars, types);
+        let mut globals = join_bindings(&self.globals, &other.globals, types);
+        // `unbind_split_last_line` (scope.rb:2684).
+        if globals.contains_key("$_") && self.globals.get("$_") != other.globals.get("$_") {
+            globals.remove("$_");
+        }
+        let constant_narrowings =
+            join_bindings(&self.constant_narrowings, &other.constant_narrowings, types);
+        let guard_records = join_guard_records(
+            &self.guard_records,
+            &other.guard_records,
+            types,
+            |key| match key {
+                GuardKey::Ivar(name) => ivars.contains_key(name),
+                GuardKey::Global(name) => globals.contains_key(name),
+                GuardKey::Constant(name) => constant_narrowings.contains_key(name),
+            },
+        );
+        Self {
             locals: join_bindings(&self.locals, &other.locals, types),
-            ivars: join_bindings(&self.ivars, &other.ivars, types),
+            ivars,
             cvars: join_bindings(&self.cvars, &other.cvars, types),
             globals,
+            fact_store: join_facts(&self.fact_store, &other.fact_store),
+            self_type: self.self_type.filter(|_| self.self_type == other.self_type),
+            indexed_narrowings: join_bindings(
+                &self.indexed_narrowings,
+                &other.indexed_narrowings,
+                types,
+            ),
+            method_chain_narrowings: join_bindings(
+                &self.method_chain_narrowings,
+                &other.method_chain_narrowings,
+                types,
+            ),
+            declaration_sourced: self.declaration_sourced.join(&other.declaration_sourced),
+            published_constant_sourced: union_set(
+                &self.published_constant_sourced,
+                &other.published_constant_sourced,
+            ),
+            struct_fold_safe_locals: intersect_set(
+                &self.struct_fold_safe_locals,
+                &other.struct_fold_safe_locals,
+            ),
+            opaque_block_self: self.opaque_block_self || other.opaque_block_self,
+            block_self_unknown: self.block_self_unknown.join(other.block_self_unknown),
+            singleton_class_body: self.singleton_class_body || other.singleton_class_body,
+            lexical_nesting: self.lexical_nesting.clone(),
+            advisory: Rc::clone(&self.advisory),
+            local_origins: self
+                .local_origins
+                .clone()
+                .union(other.local_origins.clone()),
+            ivar_origins: self.ivar_origins.clone().union(other.ivar_origins.clone()),
+            optimistic_locals: join_optimistic_marks(
+                &self.optimistic_locals,
+                &other.optimistic_locals,
+            ),
+            optimistic_ivars: join_optimistic_marks(
+                &self.optimistic_ivars,
+                &other.optimistic_ivars,
+            ),
+            construction_facts: join_construction_facts(
+                &self.construction_facts,
+                &other.construction_facts,
+            ),
+            repeated_or_writes: union_set(&self.repeated_or_writes, &other.repeated_or_writes),
+            match_frame: self
+                .match_frame
+                .as_ref()
+                .or(other.match_frame.as_ref())
+                .cloned(),
+            declared_refinements: ordered_union(
+                &self.declared_refinements,
+                &other.declared_refinements,
+            ),
+            constant_narrowings,
+            guard_records,
+            bot_guard_classes: intersect_map(
+                &self.bot_guard_classes,
+                &other.bot_guard_classes,
+                |a, b| Some(ordered_union(a, b)),
+            ),
+            declined: self.declined || other.declined,
+        }
+    }
+
+    fn inject_missing_locals(&self, other: &Bindings, nil: TypeId) -> Self {
+        let mut augmented = self.clone();
+        if self.locals.ptr_eq(other) {
+            return augmented;
+        }
+        let missing = |name: &Name| !self.locals.contains_key(name) && other.contains_key(name);
+        let missing_var = |var: &Var| matches!(var, Var::Local(name) if missing(name));
+        let mut names = other.keys().filter(|name| missing(name)).peekable();
+        if names.peek().is_none() {
+            return augmented;
+        }
+        // with_local / bind_local (scope.rb:577–611). Batch the invalidations
+        // rather than scanning the facts and narrowings for each missing name.
+        augmented.fact_store.retain(|fact| {
+            !fact
+                .targets
+                .iter()
+                .any(|target| matches!(target, FactTarget::Variable(var) if missing_var(var)))
+        });
+        augmented.indexed_narrowings.retain(|key, _| {
+            !missing_var(&key.receiver)
+                && !matches!(&key.index, Index::KeyExpr { root, .. } if missing_var(root))
+        });
+        augmented
+            .method_chain_narrowings
+            .retain(|key, _| !missing_var(&key.receiver));
+        for name in names {
+            let local = Var::Local(name.clone());
+            augmented.declaration_sourced.sourced.remove(&local);
+            augmented
+                .declaration_sourced
+                .gradual_narrowings
+                .remove(name);
+            augmented.declaration_sourced.global_copies.remove(name);
+            augmented.published_constant_sourced.remove(&local);
+            augmented.construction_facts.remove(name);
+            augmented.local_origins.remove(name);
+            augmented.optimistic_locals.remove(name);
+            augmented
+                .bot_guard_classes
+                .remove(&BotGuardKey::Local(name.clone()));
+            augmented.locals.insert(name.clone(), nil);
+        }
+        augmented
+    }
+}
+
+impl DeclarationMarks {
+    /// scope.rb:3028–3066. Inferred-param taint unions independently of
+    /// ordinary/gradual marks, which intersect. A global copy on only one
+    /// path revokes even an otherwise-shared local declaration mark.
+    fn join(&self, other: &Self) -> Self {
+        let mut sourced = intersect_set(&self.sourced, &other.sourced);
+        let mut global_copies = HashMap::new();
+        for (name, copies) in &self.global_copies {
+            let local = Var::Local(name.clone());
+            if let Some(theirs) = other.global_copies.get(name) {
+                if sourced.contains(&local) {
+                    global_copies.insert(name.clone(), ordered_union(copies, theirs));
+                }
+            } else {
+                sourced.remove(&local);
+            }
+        }
+        for name in other
+            .global_copies
+            .keys()
+            .filter(|name| !self.global_copies.contains_key(*name))
+        {
+            sourced.remove(&Var::Local(name.clone()));
+        }
+        Self {
+            sourced,
+            gradual_narrowings: intersect_set(&self.gradual_narrowings, &other.gradual_narrowings),
+            inferred_params: union_set(&self.inferred_params, &other.inferred_params),
+            global_copies,
         }
     }
 }
 
-// scope.rb:2798. Type::Combinator.union normalizes a member set; it does
-// not push an existing Dynamic wrapper through the other member.
+impl BlockSelfUnknown {
+    /// scope.rb:760. Literal `true` outranks either symbolic mark; otherwise
+    /// preserve the first truthy mark (not a global ordering of the symbols).
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Known, _) => other,
+            _ => self,
+        }
+    }
+}
+
+fn union_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> HashSet<T> {
+    if left.ptr_eq(right) {
+        left.clone()
+    } else {
+        left.clone().union(right.clone())
+    }
+}
+
+fn intersect_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> HashSet<T> {
+    if left.ptr_eq(right) {
+        left.clone()
+    } else {
+        left.clone().intersection(right.clone())
+    }
+}
+
+fn ordered_union<T: Clone + Eq + Hash>(left: &Vector<T>, right: &Vector<T>) -> Vector<T> {
+    if left.ptr_eq(right) || right.is_empty() {
+        return left.clone();
+    }
+    if left.is_empty() {
+        return right.clone();
+    }
+    let mut out = left.clone();
+    let mut seen: HashSet<&T> = left.iter().collect();
+    out.extend(
+        right
+            .iter()
+            .filter(|item| seen.insert(*item).is_none())
+            .cloned(),
+    );
+    out
+}
+
+fn intersect_map<K: Clone + Eq + Hash, V: Clone>(
+    left: &HashMap<K, V>,
+    right: &HashMap<K, V>,
+    mut on_both: impl FnMut(&V, &V) -> Option<V>,
+) -> HashMap<K, V> {
+    if left.ptr_eq(right) {
+        return left.clone();
+    }
+    if left.is_empty() || right.is_empty() {
+        return HashMap::new();
+    }
+    left.iter()
+        .filter_map(|(key, a)| Some((key.clone(), on_both(a, right.get(key)?)?)))
+        .collect()
+}
+
+/// scope.rb:2798. Only keys on both edges survive, but their types need not
+/// agree. `Type::Combinator.union` does not apply the port's Dynamic algebra.
 fn join_bindings<K: Clone + Eq + Hash>(
     left: &Bindings<K>,
     right: &Bindings<K>,
     types: &mut Interner,
 ) -> Bindings<K> {
+    intersect_map(left, right, |&a, &b| Some(union(types, a, b)))
+}
+
+/// fact_store.rb:113. Keep the left order as well as full fact equality.
+fn join_facts(left: &Vector<Rc<Fact>>, right: &Vector<Rc<Fact>>) -> Vector<Rc<Fact>> {
     if left.ptr_eq(right) {
         return left.clone();
     }
-    if left.is_empty() || right.is_empty() {
-        return Bindings::new();
-    }
     left.iter()
-        .filter_map(|(key, &a)| {
-            let &b = right.get(key)?;
-            Some((key.clone(), union(types, a, b)))
-        })
+        .filter(|fact| right.contains(fact))
+        .cloned()
         .collect()
 }
 
+/// scope.rb:2666. A missing record adds nothing to the restore type. Drop
+/// even a two-sided record when the corresponding joined binding is gone.
+fn join_guard_records(
+    left: &Bindings<GuardKey>,
+    right: &Bindings<GuardKey>,
+    types: &mut Interner,
+    kept: impl Fn(&GuardKey) -> bool,
+) -> Bindings<GuardKey> {
+    let mut joined = left.clone();
+    joined.retain(|key, _| kept(key));
+    if !left.ptr_eq(right) {
+        for (key, &rhs) in right.iter().filter(|(key, _)| kept(key)) {
+            let ty = joined.get(key).map_or(rhs, |&lhs| union(types, lhs, rhs));
+            joined.insert(key.clone(), ty);
+        }
+    }
+    joined
+}
+
+/// scope.rb:2974 and optimistic_origin.rb:85. A cause on either edge
+/// survives; a collision keeps the left cause but only an agreed miss.
+fn join_optimistic_marks(
+    left: &HashMap<Name, OptimisticMark>,
+    right: &HashMap<Name, OptimisticMark>,
+) -> HashMap<Name, OptimisticMark> {
+    if left.ptr_eq(right) {
+        return left.clone();
+    }
+    left.clone()
+        .union_with(right.clone(), |a, b| OptimisticMark {
+            cause: a.cause,
+            miss: a.miss.filter(|_| a.cause == b.cause && a.miss == b.miss),
+        })
+}
+
+/// scope.rb:2984–3005. Intersect names, then facts, except that `grown`
+/// survives if either edge reports it for a name both sides still track.
+fn join_construction_facts(
+    left: &HashMap<Name, HashSet<ConstructionFact>>,
+    right: &HashMap<Name, HashSet<ConstructionFact>>,
+) -> HashMap<Name, HashSet<ConstructionFact>> {
+    intersect_map(left, right, |a, b| {
+        let mut common = intersect_set(a, b);
+        if a.contains(&ConstructionFact::Grown) || b.contains(&ConstructionFact::Grown) {
+            common.insert(ConstructionFact::Grown);
+        }
+        (!common.is_empty()).then_some(common)
+    })
+}
+
+/// combinator.rb:433,838,945. Normalize a member set rather than unifying
+/// Dynamic facets. The port does not represent FloatRange, plugin Interface
+/// facets, or arithmetic sequences with the reference's private element type.
 fn union(types: &mut Interner, left: TypeId, right: TypeId) -> TypeId {
     if left == right {
         return left;
+    }
+    // Common case: no nesting; avoid copying a flattened set before Algebra::union.
+    if !matches!(
+        types.get(left),
+        Type::Union(_) | Type::Tuple(_) | Type::HashShape(_)
+    ) && !matches!(
+        types.get(right),
+        Type::Union(_) | Type::Tuple(_) | Type::HashShape(_)
+    ) {
+        if left == types.top() || right == types.top() {
+            return types.top();
+        }
+        if left == types.bottom() {
+            return right;
+        }
+        if right == types.bottom() {
+            return left;
+        }
+        return Algebra::union(types, &[left, right]);
     }
     let mut members = Vec::new();
     Algebra::flatten_union_members(types, &[left, right], &mut members);
@@ -79,27 +586,44 @@ fn union(types: &mut Interner, left: TypeId, right: TypeId) -> TypeId {
         return types.top();
     }
     members.retain(|&member| member != types.bottom());
-    Algebra::union(types, &members)
+    let kept: Vec<_> = members
+        .iter()
+        .copied()
+        .filter(|&member| {
+            !matches!(types.get(member), Type::Tuple(_) | Type::HashShape(_))
+                || !members
+                    .iter()
+                    .any(|&wider| absorbed(types, member, wider) && !absorbed(types, wider, member))
+        })
+        .collect();
+    Algebra::union(types, &kept)
+}
+
+fn absorbed(types: &Interner, narrow: TypeId, wide: TypeId) -> bool {
+    if narrow == wide || narrow == types.bottom() || wide == types.top() {
+        return true;
+    }
+    match (types.get(narrow), types.get(wide)) {
+        // A union's arms can be covered by different members of a wider union.
+        (Type::Union(arms), _) => arms.iter().all(|&arm| absorbed(types, arm, wide)),
+        (_, Type::Union(arms)) => arms.iter().any(|&arm| absorbed(types, narrow, arm)),
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| absorbed(types, x, y))
+        }
+        (Type::HashShape(a), Type::HashShape(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|x| {
+                    b.iter().any(|y| {
+                        x.key == y.key
+                            && x.optional == y.optional
+                            && absorbed(types, x.value, y.value)
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // scope.rb:2646,2798: shared names union; half-bound names drop.
-    #[test]
-    fn joins_shared_bindings() {
-        let mut types = Interner::new();
-        let one = types.int(1);
-        let two = types.int(2);
-        let mut left = Scope::new(&types);
-        left.locals.insert("x".into(), one);
-        left.locals.insert("left".into(), one);
-        let mut right = Scope::new(&types);
-        right.locals.insert("x".into(), two);
-        right.locals.insert("right".into(), two);
-        let joined = left.join(&right, &mut types);
-        assert_eq!(joined.locals.len(), 1);
-        assert_eq!(joined.locals["x"], Algebra::union(&mut types, &[one, two]));
-    }
-}
+#[path = "scope/tests.rs"]
+mod tests;
