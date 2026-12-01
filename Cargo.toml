@@ -21,3 +21,4 @@ license = "AGPL-3.0"
 
 [workspace.dependencies]
 ruby-prism = "1.9"
+num-bigint = "0.4"
