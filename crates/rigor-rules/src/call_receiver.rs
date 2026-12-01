@@ -102,8 +102,22 @@ fn unenumerable_receiver_class(index: &CoreIndex, class_name: &str) -> bool {
 /// i.e. `v.class.typo` where `v` is mixin-typed — needs no port: rigor-rs is already
 /// silent there on both engines (row c6), because `.class` on a Dynamic receiver
 /// yields no witnessable carrier.
+///
+/// rigor-rs#288: plus a SYNTHESIZED stub — a type name project `sig/` only
+/// references (`def t: () -> Arel::Table`) gets an empty placeholder entry,
+/// which the reference's `unbounded_receiver_surface?` declines
+/// (`synthesized_stub_receiver?`). It became reachable once the qualified
+/// arm admitted every `::` name: `Arel::Table.new(:x)[:y]` fired `for
+/// Arel::Table` on gitlab-foss where the oracle is silent. INSTANCE side
+/// only: the singleton path already witnessed qualified names on master and
+/// matches the oracle there (`build_quoted' for singleton(Arel::Nodes)`
+/// fires on both engines on gitlab-foss), and the port's stub set also
+/// names namespaces a loaded collection declares, so applying it there
+/// dropped 13 of those true positives.
 fn unenumerable_instance_receiver(index: &CoreIndex, class_name: &str) -> bool {
-    unenumerable_receiver_class(index, class_name) || index.is_qualified_module(class_name)
+    unenumerable_receiver_class(index, class_name)
+        || index.is_qualified_module(class_name)
+        || index.is_synthesized_stub(class_name.strip_prefix("::").unwrap_or(class_name))
 }
 
 /// Upstream v0.4.8 (#2991/#3006, `last_resort_surface_answers?`'s

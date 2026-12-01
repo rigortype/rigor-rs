@@ -1775,9 +1775,16 @@ impl SourceIndex {
     /// class `class_name` through one of its RBS ancestors: a `method_missing`
     /// on the ancestor, or a project mixin of it (`Integer.include(Ext)`
     /// wherever written, `module Comparable; include Ext`). A pure SILENCER.
+    ///
+    /// Upstream #2792 (`RbsReceiverSurface.rbs_missing_hook?`): a
+    /// `method_missing` the RBS itself declares on the class or an ancestor
+    /// answers too — `Nokogiri::XML::Builder`, `Delegator` — except the
+    /// universal one on `Object` / `Kernel` / `BasicObject`, which raises
+    /// `NoMethodError` and opens nothing.
     pub fn core_ancestor_may_answer(&self, core: &CoreIndex, class_name: &str, method: &str) -> bool {
         rbs_ancestors(core, class_name).iter().any(|a| {
             self.instance_records(a, MISSING_HOOK)
+                || (!OBJECT_ROOTS.contains(&a.as_str()) && core.instance_declared_own(a, MISSING_HOOK))
                 || self.mixin_closure_may_answer(core, a, method, !OBJECT_ROOTS.contains(&a.as_str()), false)
         })
     }

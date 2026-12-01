@@ -128,3 +128,53 @@ fn a_constant_receiver_define_method_files_the_name_on_the_receiver() {
         1
     );
 }
+
+/// rigor-rs#288 review round 1: a qualified name project `sig/` only
+/// REFERENCES (never declares) is a synthesized stub, `Dynamic[top]` on the
+/// reference (`synthesized_stub_receiver?`), so the qualified arm must not
+/// witness against its empty entry — `Arel::Table.new(:x)[:y]` fired on
+/// gitlab-foss. A real bundled class beside it still witnesses.
+#[test]
+fn a_synthesized_stub_receiver_is_not_witnessed() {
+    let dir = std::env::temp_dir().join(format!("rigor_i288_stub_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("foo.rbs"),
+        "class Foo\n  def t: () -> Zzz::Qqq\n  def v: () -> Arel::Table\n  def w: (Ppp::Rrr) -> void\nend\n",
+    )
+    .unwrap();
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let run_p = |src: &[u8]| analyze(&lower(&parse(src)), &mut Interner::new(), &index);
+    for src in [
+        &b"Zzz::Qqq.new.spni\n"[..],
+        b"Foo.new.t.spni\n",
+        b"Ppp::Rrr.new.spni\n",
+        b"Arel::Table.new(:x)[:y]\n",
+        b"x = rand > 0.5 ? Foo.new.t : 1\nx.spni\n",
+    ] {
+        let d = run_p(src);
+        assert!(d.is_empty(), "{}: {d:?}", String::from_utf8_lossy(src));
+    }
+    assert_eq!(run_p(b"require \"digest\"\nDigest::SHA256.new.spni\n").len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#288 review round 1 — upstream #2792 `rbs_missing_hook?`: a
+/// `method_missing` the RBS declares on the class or an ancestor (other than
+/// the universal `BasicObject` one) opens the surface. `Delegator` was a
+/// master FP; `Nokogiri::XML::Builder` became reachable with the qualified
+/// arm. A class with no such hook still witnesses.
+#[test]
+fn an_rbs_declared_method_missing_silences_the_witness() {
+    for src in [
+        &b"require \"nokogiri\"\nb = Nokogiri::XML::Builder.new(encoding: \"UTF-8\")\nb.root do\n  b.name \"x\"\nend\n"[..],
+        b"require \"nokogiri\"\nNokogiri::HTML::Builder.new.foo\n",
+        b"require \"delegate\"\nSimpleDelegator.new(1).spni\n",
+    ] {
+        let d = run(src);
+        assert!(d.is_empty(), "{}: {d:?}", String::from_utf8_lossy(src));
+    }
+    assert_eq!(run(b"require \"nokogiri\"\nNokogiri::XML::Document.new.spni\n").len(), 1);
+    assert_eq!(run(b"Object.new.spni\n").len(), 1, "the universal BasicObject hook opens nothing");
+}

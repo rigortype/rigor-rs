@@ -1981,6 +1981,18 @@ impl CoreData {
             .is_some_and(|entry| entry.methods.contains_key(method))
     }
 
+    /// rigor-rs#288: whether `class_name`'s OWN RBS entry — short-key or
+    /// qualified — declares the instance method `method` (its `methods`
+    /// table, any visibility), with NO ancestor-chain walk. The instance
+    /// twin of [`Self::singleton_declared_own`], read by the upstream #2792
+    /// `rbs_missing_hook?` port.
+    pub fn instance_declared_own(&self, class_name: &str, method: &str) -> bool {
+        self.classes
+            .get(class_name)
+            .is_some_and(|entry| entry.methods.contains_key(method))
+            || self.qualified_declares_instance(class_name, method)
+    }
+
     /// ADR-0042 Slice 2: the qualified-registry analogue of
     /// [`Self::class_has_singleton_method`] for a namespaced receiver
     /// (`ERB::Util.html_escape`, `Resolv::DNS::Resource::IN::A.bogus` —
