@@ -17,6 +17,8 @@ use super::{
 pub enum IndexTargetKey {
     Sym(String),
     Str(String),
+    /// A String key whose bytes are not valid UTF-8 (rigor-rs#280).
+    BrokenStr(Vec<u8>),
     Int(i64),
 }
 
@@ -453,7 +455,12 @@ fn stable_key_node(node: &PrismNode<'_>) -> Option<IndexTargetKey> {
         return Some(IndexTargetKey::Sym(constant_string(s.unescaped())));
     }
     if let Some(s) = node.as_string_node() {
-        return Some(IndexTargetKey::Str(constant_string(s.unescaped())));
+        // Invalid UTF-8 keeps its exact bytes: a lossy decode would merge
+        // distinct keys (rigor-rs#280).
+        return Some(match std::str::from_utf8(s.unescaped()) {
+            Ok(key) => IndexTargetKey::Str(key.to_owned()),
+            Err(_) => IndexTargetKey::BrokenStr(s.unescaped().to_vec()),
+        });
     }
     if let Some(i) = node.as_integer_node() {
         return integer_value(&i.value()).map(IndexTargetKey::Int);

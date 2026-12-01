@@ -981,6 +981,7 @@ fn scalar_erase(s: &Scalar) -> String {
         Scalar::Int(n) => n.to_string(),
         Scalar::BigInt(digits) => digits.clone(),
         Scalar::Str(v) => ruby_inspect_dq(v),
+        Scalar::BrokenStr(b) => ruby_inspect_bytes(b),
         Scalar::Sym(v) => symbol_inspect(v),
         Scalar::Float(_) => "Float".to_string(),
     }
@@ -1082,7 +1083,7 @@ fn hash_erasure<'m>(
 fn shape_key_class_name(k: &ShapeKey) -> String {
     match k {
         ShapeKey::Sym(_) => "Symbol".to_string(),
-        ShapeKey::Str(_) => "String".to_string(),
+        ShapeKey::Str(_) | ShapeKey::BrokenStr(_) => "String".to_string(),
         ShapeKey::Int(_) => "Integer".to_string(),
         ShapeKey::Float(_) => "Float".to_string(),
         // Reference `hash_erasure_key_type`: the `true` / `false` / `nil`
@@ -1116,6 +1117,7 @@ fn uniq_join(items: Vec<String>) -> String {
 pub fn scalar_inspect(s: &Scalar) -> String {
     match s {
         Scalar::Str(v) => ruby_inspect_dq(v),
+        Scalar::BrokenStr(b) => ruby_inspect_bytes(b),
         Scalar::Sym(v) => symbol_inspect(v),
         Scalar::Int(n) => n.to_string(),
         Scalar::BigInt(digits) => digits.clone(),
@@ -1231,10 +1233,46 @@ fn bare_symname(name: &str) -> bool {
 /// characters are emitted raw (`"é"`), matching the same documented bound as
 /// `rigor-parse`'s `ruby_inspect_string`.
 fn ruby_inspect_dq(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    ruby_inspect_units(s.chars().map(InspectUnit::Char), s.len())
+}
+
+/// Ruby `String#inspect` of a UTF-8 String whose bytes may be invalid
+/// ([`Scalar::BrokenStr`]): `rb_str_inspect` walks with
+/// `rb_enc_precise_mbclen`, prints each valid character as
+/// [`ruby_inspect_dq`] does and each byte it cannot decode as `\xHH`
+/// (uppercase hex, one per byte — a truncated `"\xE3\x81"` is two), so
+/// `"\xFFa\u00e9"` inspects `"\xFFaé"` (rigor-rs#280).
+pub fn ruby_inspect_bytes(b: &[u8]) -> String {
+    let units = b.utf8_chunks().flat_map(|chunk| {
+        chunk
+            .valid()
+            .chars()
+            .map(InspectUnit::Char)
+            .chain(chunk.invalid().iter().map(|&byte| InspectUnit::Byte(byte)))
+    });
+    ruby_inspect_units(units, b.len())
+}
+
+/// One step of `rb_str_inspect`'s walk: a decoded character, or a byte the
+/// encoding cannot decode there.
+#[derive(Clone, Copy)]
+enum InspectUnit {
+    Char(char),
+    Byte(u8),
+}
+
+fn ruby_inspect_units(units: impl Iterator<Item = InspectUnit>, len: usize) -> String {
+    let mut out = String::with_capacity(len + 2);
     out.push('"');
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut units = units.peekable();
+    while let Some(unit) = units.next() {
+        let c = match unit {
+            InspectUnit::Char(c) => c,
+            InspectUnit::Byte(byte) => {
+                out.push_str(&format!("\\x{byte:02X}"));
+                continue;
+            }
+        };
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -1247,7 +1285,10 @@ fn ruby_inspect_dq(s: &str) -> String {
             '\x0b' => out.push_str("\\v"),
             '\x1b' => out.push_str("\\e"),
             '#' => {
-                if matches!(chars.peek(), Some('{') | Some('@') | Some('$')) {
+                if matches!(
+                    units.peek(),
+                    Some(InspectUnit::Char('{' | '@' | '$'))
+                ) {
                     out.push('\\');
                 }
                 out.push('#');
@@ -1371,6 +1412,7 @@ fn named_key_prefix(k: &ShapeKey) -> String {
         ShapeKey::Sym(s) if is_bare_record_key(s) => format!("{s}:"),
         ShapeKey::Sym(s) => format!(":{} =>", ruby_inspect_dq(s)),
         ShapeKey::Str(s) => format!("{} =>", ruby_inspect_dq(s)),
+        ShapeKey::BrokenStr(b) => format!("{} =>", ruby_inspect_bytes(b)),
         ShapeKey::Int(v) => format!("{v} =>"),
         ShapeKey::Float(bits) => format!("{} =>", named_float(f64::from_bits(*bits))),
         ShapeKey::Bool(b) => format!("{b} =>"),
@@ -1642,6 +1684,7 @@ fn scalar(s: &Scalar) -> String {
         Scalar::Int(v) => v.to_string(),
         Scalar::BigInt(digits) => digits.clone(),
         Scalar::Str(v) => ruby_inspect_dq(v),
+        Scalar::BrokenStr(b) => ruby_inspect_bytes(b),
         Scalar::Sym(v) => symbol_inspect(v),
         Scalar::Bool(v) => v.to_string(),
         Scalar::Nil => "nil".to_string(),
@@ -1653,6 +1696,7 @@ fn shape_key(k: &ShapeKey) -> String {
     match k {
         ShapeKey::Sym(s) => symbol_inspect(s),
         ShapeKey::Str(s) => ruby_inspect_dq(s),
+        ShapeKey::BrokenStr(b) => ruby_inspect_bytes(b),
         ShapeKey::Int(v) => v.to_string(),
         ShapeKey::Float(bits) => named_float(f64::from_bits(*bits)),
         ShapeKey::Bool(b) => b.to_string(),
@@ -2573,5 +2617,28 @@ mod depth_tests {
             describe_named(&i, non_empty_hash, &resolver),
             "non-empty-hash[String, Integer]"
         );
+    }
+}
+
+#[cfg(test)]
+mod broken_string_tests {
+    //! rigor-rs#280: Ruby `String#inspect` of a broken-UTF-8 String.
+    use super::*;
+
+    #[test]
+    fn inspects_each_undecodable_byte_as_uppercase_hex() {
+        assert_eq!(ruby_inspect_bytes(&[0xFF]), "\"\\xFF\"");
+        // A truncated multi-byte sequence is one `\x` per byte.
+        assert_eq!(ruby_inspect_bytes(&[0xE3, 0x81]), "\"\\xE3\\x81\"");
+        // Valid characters between print as `inspect` prints them.
+        assert_eq!(ruby_inspect_bytes(&[0xFF, b'a', 0xC3, 0xA9, b'\n']), "\"\\xFFa\u{e9}\\n\"");
+        // `#` is escaped only before a decoded `{`/`@`/`$`.
+        assert_eq!(ruby_inspect_bytes(&[b'#', 0xFF, b'#', b'{']), "\"#\\xFF\\#{\"");
+        assert_eq!(
+            scalar_inspect(&Scalar::BrokenStr(vec![0xFF, 0xFE])),
+            "\"\\xFF\\xFE\""
+        );
+        // A valid String still renders as before.
+        assert_eq!(scalar_inspect(&Scalar::Str("e\u{301}".into())), "\"e\u{301}\"");
     }
 }

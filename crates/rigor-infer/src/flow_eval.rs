@@ -7127,6 +7127,9 @@ impl<'i> Typer<'i> {
         match key {
             ShapeKey::Sym(s) => interner.intern(Type::Constant(Scalar::Sym(s.clone()))),
             ShapeKey::Str(s) => interner.intern(Type::Constant(Scalar::Str(s.clone()))),
+            ShapeKey::BrokenStr(b) => {
+                interner.intern(Type::Constant(Scalar::BrokenStr(b.clone())))
+            }
             ShapeKey::Int(i) => interner.intern(Type::Constant(Scalar::Int(*i))),
             ShapeKey::Float(bits) => {
                 interner.intern(Type::Constant(Scalar::Float(f64::from_bits(*bits))))

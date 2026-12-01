@@ -1479,7 +1479,7 @@ impl<'i> Typer<'i> {
                     }
                     let key_class = match &m.key {
                         ShapeKey::Sym(_) => Some("Symbol"),
-                        ShapeKey::Str(_) => Some("String"),
+                        ShapeKey::Str(_) | ShapeKey::BrokenStr(_) => Some("String"),
                         ShapeKey::Int(_) => Some("Integer"),
                         ShapeKey::Float(_) => Some("Float"),
                         ShapeKey::Bool(_) | ShapeKey::Nil | ShapeKey::Other => None,

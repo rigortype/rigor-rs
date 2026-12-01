@@ -38,18 +38,20 @@ pub const STRING_FOLD_BYTE_LIMIT: usize = 4096;
 /// `Scalar` kind is a literal-carrier whose `to_s` is a deterministic pure
 /// function, so this is total over the scalar set (the reference restricts to
 /// `STRING_SAFE_CLASSES`; rigor-rs's scalar set is a subset of it). Floats reuse
-/// [`ruby_float_to_s`] so `String(3.0) == "3.0"`.
-pub fn ruby_string_of(s: &Scalar) -> String {
-    match s {
+/// [`ruby_float_to_s`] so `String(3.0) == "3.0"`. `None` for a broken-UTF-8
+/// String ([`Scalar::BrokenStr`]), whose value a Rust `String` cannot hold.
+pub fn ruby_string_of(s: &Scalar) -> Option<String> {
+    Some(match s {
         Scalar::Int(n) => n.to_string(),
         // `String(bignum)` / `bignum.to_s` is its decimal spelling verbatim.
         Scalar::BigInt(d) => d.clone(),
         Scalar::Str(v) => v.clone(),
+        Scalar::BrokenStr(_) => return None,
         Scalar::Sym(v) => v.clone(),
         Scalar::Bool(b) => b.to_string(),
         Scalar::Nil => String::new(),
         Scalar::Float(f) => ruby_float_to_s(*f),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +423,7 @@ pub fn sprintf(template: &str, args: &[Scalar]) -> Option<String> {
             's' => {
                 let arg = args.get(argi)?;
                 argi += 1;
-                fmt_string(&ruby_string_of(arg), flags, width, precision)?
+                fmt_string(&ruby_string_of(arg)?, flags, width, precision)?
             }
             'p' => {
                 let arg = args.get(argi)?;
@@ -853,13 +855,13 @@ mod tests {
     // ---- String() ----
     #[test]
     fn string_of_scalars() {
-        assert_eq!(ruby_string_of(&Scalar::Int(42)), "42");
-        assert_eq!(ruby_string_of(&Scalar::Nil), "");
-        assert_eq!(ruby_string_of(&Scalar::Sym("sym".into())), "sym");
-        assert_eq!(ruby_string_of(&Scalar::Bool(true)), "true");
-        assert_eq!(ruby_string_of(&Scalar::Bool(false)), "false");
-        assert_eq!(ruby_string_of(&Scalar::Float(3.0)), "3.0");
-        assert_eq!(ruby_string_of(&Scalar::Float(3.14)), "3.14");
-        assert_eq!(ruby_string_of(&s("hi")), "hi");
+        assert_eq!(ruby_string_of(&Scalar::Int(42)).as_deref(), Some("42"));
+        assert_eq!(ruby_string_of(&Scalar::Nil).as_deref(), Some(""));
+        assert_eq!(ruby_string_of(&Scalar::Sym("sym".into())).as_deref(), Some("sym"));
+        assert_eq!(ruby_string_of(&Scalar::Bool(true)).as_deref(), Some("true"));
+        assert_eq!(ruby_string_of(&Scalar::Bool(false)).as_deref(), Some("false"));
+        assert_eq!(ruby_string_of(&Scalar::Float(3.0)).as_deref(), Some("3.0"));
+        assert_eq!(ruby_string_of(&Scalar::Float(3.14)).as_deref(), Some("3.14"));
+        assert_eq!(ruby_string_of(&s("hi")).as_deref(), Some("hi"));
     }
 }

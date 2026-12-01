@@ -2282,7 +2282,7 @@ fn scalar_class_name(scalar: &rigor_types::Scalar) -> &'static str {
     use rigor_types::Scalar;
     match scalar {
         Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
-        Scalar::Str(_) => "String",
+        Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
         Scalar::Sym(_) => "Symbol",
         Scalar::Bool(true) => "TrueClass",
         Scalar::Bool(false) => "FalseClass",

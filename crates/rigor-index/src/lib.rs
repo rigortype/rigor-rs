@@ -894,7 +894,7 @@ fn scalar_class(scalar: &Scalar) -> &'static str {
     match scalar {
         Scalar::Int(_) => "Integer",
         Scalar::BigInt(_) => "Integer",
-        Scalar::Str(_) => "String",
+        Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
         Scalar::Sym(_) => "Symbol",
         Scalar::Bool(true) => "TrueClass",
         Scalar::Bool(false) => "FalseClass",

@@ -227,7 +227,7 @@ impl Typer<'_> {
                     .index
                     .class_id("Symbol")
                     .map(|class| interner.intern(Type::Nominal { class, args: vec![] })),
-                ShapeKey::Str(_) => self
+                ShapeKey::Str(_) | ShapeKey::BrokenStr(_) => self
                     .index
                     .class_id("String")
                     .map(|class| interner.intern(Type::Nominal { class, args: vec![] })),

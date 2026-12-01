@@ -518,7 +518,8 @@ impl ConstWriteLiteral {
             return Some(Self::Symbol(value));
         }
         if let Some(node) = value.as_string_node() {
-            return Some(Self::Str(String::from_utf8_lossy(node.unescaped()).into_owned()));
+            // Invalid UTF-8 declines: a lossy decode is not the value (rigor-rs#280).
+            return std::str::from_utf8(node.unescaped()).ok().map(|s| Self::Str(s.to_owned()));
         }
         if value.as_true_node().is_some() {
             return Some(Self::Bool(true));
@@ -569,7 +570,10 @@ fn const_write_hash_key(node: &PrismNode<'_>) -> Option<ConstWriteHashKey> {
         )));
     }
     if let Some(node) = node.as_string_node() {
-        return Some(ConstWriteHashKey::Str(String::from_utf8_lossy(node.unescaped()).into_owned()));
+        // Invalid UTF-8 declines: a lossy decode is not the key (rigor-rs#280).
+        return std::str::from_utf8(node.unescaped())
+            .ok()
+            .map(|s| ConstWriteHashKey::Str(s.to_owned()));
     }
     if let Some(node) = node.as_integer_node() {
         return super::builder::integer_value(&node.value()).map(ConstWriteHashKey::Integer);

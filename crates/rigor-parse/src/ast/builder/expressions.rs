@@ -140,9 +140,15 @@ impl<'src> Builder<'src> {
 
         if let Some(s) = node.as_string_node() {
             // `unescaped()` is the decoded contents (`"Hello"` -> Hello).
-            let value = String::from_utf8_lossy(s.unescaped()).into_owned();
+            // Invalid UTF-8 keeps its exact bytes in `broken` (rigor-rs#280).
+            let bytes = s.unescaped();
+            let (value, broken) = match std::str::from_utf8(bytes) {
+                Ok(text) => (text.to_owned(), None),
+                Err(_) => (String::from_utf8_lossy(bytes).into_owned(), Some(bytes.into())),
+            };
             return self.push(Node::StringLit {
                 value,
+                broken,
                 span: span_of(&s.location()),
             });
         }

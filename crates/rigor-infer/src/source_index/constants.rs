@@ -777,6 +777,7 @@ fn c5_namespace_depth(ns: &[String]) -> usize {
 fn const_shape_key_of(node: &Node) -> Option<ShapeKey> {
     match node {
         Node::SymbolLit { raw, .. } => Some(ShapeKey::Sym(raw.clone())),
+        Node::StringLit { broken: Some(bytes), .. } => Some(ShapeKey::BrokenStr(bytes.to_vec())),
         Node::StringLit { value, .. } => Some(ShapeKey::Str(value.clone())),
         Node::IntegerLit { value, .. } => value.map(ShapeKey::Int),
         Node::FloatLit { value, .. } => Some(ShapeKey::Float(value.to_bits())),
@@ -950,7 +951,9 @@ pub(crate) fn const_lit_of(ast: &LoweredAst, node: NodeId) -> Option<ConstLit> {
     match ast.get(node) {
         Node::IntegerLit { value, .. } => value.map(|v| ConstLit::Scalar(Scalar::Int(v))),
         Node::FloatLit { value, .. } => Some(ConstLit::Scalar(Scalar::Float(*value))),
-        Node::StringLit { value, .. } => Some(ConstLit::Scalar(Scalar::Str(value.clone()))),
+        Node::StringLit { value, broken, .. } => {
+            Some(ConstLit::Scalar(Scalar::string_lit(value, broken.as_deref())))
+        }
         Node::SymbolLit { raw, .. } => Some(ConstLit::Scalar(Scalar::Sym(raw.clone()))),
         Node::TrueLit { .. } => Some(ConstLit::Scalar(Scalar::Bool(true))),
         Node::FalseLit { .. } => Some(ConstLit::Scalar(Scalar::Bool(false))),

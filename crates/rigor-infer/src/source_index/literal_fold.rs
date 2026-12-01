@@ -1950,7 +1950,9 @@ fn capture_fold_tail(ast: &LoweredAst, node_id: NodeId, depth: usize) -> FoldTai
         return FoldTail::Decline;
     }
     let expr = match ast.get(node_id) {
-        Node::StringLit { value, .. } => FoldExpr::Scalar(Scalar::Str(value.clone())),
+        Node::StringLit { value, broken, .. } => {
+            FoldExpr::Scalar(Scalar::string_lit(value, broken.as_deref()))
+        }
         Node::IntegerLit { value: Some(value), .. } => FoldExpr::Scalar(Scalar::Int(*value)),
         Node::FloatLit { value, .. } => FoldExpr::Scalar(Scalar::Float(*value)),
         Node::SymbolLit { raw, .. } => FoldExpr::Scalar(Scalar::Sym(raw.clone())),

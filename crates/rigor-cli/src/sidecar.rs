@@ -139,6 +139,10 @@ impl Sidecar {
         if self.dead {
             return None;
         }
+        // A broken-UTF-8 String cannot cross as a JSON string (rigor-rs#280).
+        if std::iter::once(recv).chain(args).any(|s| matches!(s, Scalar::BrokenStr(_))) {
+            return None;
+        }
         let req = serde_json::json!({
             "op": "fold",
             "recv": scalar_to_json(recv),
@@ -294,6 +298,8 @@ fn scalar_to_json(s: &Scalar) -> serde_json::Value {
         Scalar::BigInt(d) => json!({ "t": "int", "v": d }),
         Scalar::Float(f) => json!({ "t": "float", "v": f }),
         Scalar::Str(s) => json!({ "t": "str", "v": s }),
+        // Unreachable: `fold` declines a broken-UTF-8 operand before encoding.
+        Scalar::BrokenStr(_) => json!(null),
         Scalar::Sym(s) => json!({ "t": "sym", "v": s }),
         Scalar::Bool(b) => json!({ "t": "bool", "v": b }),
         Scalar::Nil => json!({ "t": "nil" }),

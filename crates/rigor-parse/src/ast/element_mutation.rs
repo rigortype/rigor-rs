@@ -108,7 +108,12 @@ fn index_step(node: &PrismNode<'_>) -> ElementReadStep {
     } else if let Some(sym) = node.as_symbol_node() {
         ElementReadStep::Sym(String::from_utf8_lossy(sym.unescaped()).into_owned())
     } else if let Some(s) = node.as_string_node() {
-        ElementReadStep::Str(String::from_utf8_lossy(s.unescaped()).into_owned())
+        // Invalid UTF-8 is `:all`: a lossy decode would merge distinct keys
+        // (rigor-rs#280).
+        match std::str::from_utf8(s.unescaped()) {
+            Ok(key) => ElementReadStep::Str(key.to_owned()),
+            Err(_) => ElementReadStep::All,
+        }
     } else {
         ElementReadStep::All
     }

@@ -230,7 +230,12 @@ pub enum Node {
         span: Span,
     },
     /// A string literal (`"Hello"`); `value` is the unescaped contents.
-    StringLit { value: String, span: Span },
+    /// `broken` holds the exact unescaped bytes when they are NOT valid UTF-8
+    /// (`"\xFF"`, a truncated `"\xE3\x81"`); `value` is then a lossy
+    /// decode, fit only for name-shaped reads that cannot match it anyway.
+    /// Value reads (typing, folding, hash-key identity) must use the bytes:
+    /// the lossy text makes `"\xFF" == "\xFE"` (rigor-rs#280).
+    StringLit { value: String, broken: Option<Box<[u8]>>, span: Span },
     /// An interpolated string or heredoc (`"a#{x}b"`, `<<~SQL ... #{t} ... SQL`).
     /// Types as a `String` *instance* (a `Nominal { String }`): an interpolated
     /// string literal is always a `String` regardless of the interpolated
