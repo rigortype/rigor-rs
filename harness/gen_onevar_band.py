@@ -20,7 +20,8 @@ Usage: gen_onevar_band.py W [OUT]  (OUT defaults to stdout)
 Measure with `/usr/bin/time -l` (macOS) or `/usr/bin/time -v` (Linux)
 around `target/release/rigor check OUT`. With the #441 absorption a
 joined reach saturates to `(UNKNOWN, Some(None))` a few writes in, so
-any W under the 256 fan-out cap should check in well under a second.
+these rows check in well under a second even though #700 removed the
+old 256-write fan-out cap.
 """
 
 import sys
