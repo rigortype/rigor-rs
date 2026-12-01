@@ -1,0 +1,356 @@
+use super::*;
+
+/// A fresh scratch directory per test.
+fn scratch(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rigor_bundler_{label}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+fn env_at(cwd: &Path) -> BundlerEnv {
+    BundlerEnv { cwd: cwd.to_path_buf(), bundle_gemfile: None, spec_run: false, home: Some("/nonexistent-home".into()) }
+}
+
+/// One read gem: name, dir names, git-sourced, path source.
+type Row = (String, Vec<String>, bool, Option<PathBuf>);
+
+/// `name → (dir names, git, path)` for a parsed lockfile.
+fn read(text: &str, cwd: &Path) -> Option<Vec<Row>> {
+    match parse_lockfile(text, &cwd.join("Gemfile.lock"), &env_at(cwd)) {
+        Lock::Unmodelled => None,
+        Lock::Parsed(map) => Some(
+            map.into_values()
+                .map(|g| (g.name, g.dir_names.into_iter().collect(), g.git_source, g.path_source))
+                .collect(),
+        ),
+    }
+}
+
+fn names(rows: &[Row]) -> Vec<&str> {
+    rows.iter().map(|r| r.0.as_str()).collect()
+}
+
+/// `Gem::Platform.new(p).to_s`, recorded from Ruby 4.0.5's rubygems.
+#[test]
+fn gem_platform_matches_rubygems() {
+    for (arch, want) in [
+        ("x86_64-linux", "x86_64-linux"),
+        ("aarch64-linux-gnu", "aarch64-linux-gnu"),
+        ("arm64-darwin", "arm64-darwin"),
+        ("x86_64-darwin-19", "x86_64-darwin-19"),
+        ("java", "java"),
+        ("jruby", "java"),
+        ("x64-mingw-ucrt", "x64-mingw-ucrt"),
+        ("x64-mingw32", "x64-mingw32"),
+        ("universal-darwin-23", "universal-darwin-23"),
+        ("x86_64-linux-musl", "x86_64-linux-musl"),
+        ("arm-linux-gnueabihf", "arm-linux-gnueabihf"),
+        ("mswin32", "x86-mswin32"),
+        ("x86-mswin32-80", "x86-mswin32-80"),
+        ("i386-mingw32", "x86-mingw32"),
+        ("i686-linux", "x86-linux"),
+        ("foo", "unknown"),
+        ("bar-baz", "bar-unknown"),
+        ("powerpc-darwin8", "powerpc-darwin-8"),
+        ("x86_64-freebsd-14", "x86_64-freebsd-14"),
+        ("wasm32-wasi", "wasm32-wasi"),
+        ("java1.8", "java1.8"),
+        ("x86-java-1.6", "x86-java-1.6"),
+        ("dalvik", "dalvik"),
+        ("dalvik-5", "dalvik-unknown"),
+        ("dalvikx", "unknown"),
+        ("x86-dalvik5", "x86-dalvik-5"),
+        ("dotnet", "dotnet"),
+        ("dotnet-4.0", "dotnet-unknown"),
+        ("x86-cygwin", "x86-cygwin"),
+        ("aix5", "aix5"),
+        ("ppc-aix-7", "ppc-aix-7"),
+        ("sparc-solaris-2.10", "sparc-solaris-2.10"),
+        ("x86-openbsd-6.1", "x86-openbsd-6.1"),
+        ("x86-openbsd", "x86-openbsd"),
+        ("x86-netbsdelf", "x86-netbsdelf"),
+        ("macruby", "macruby"),
+        ("macruby-0.10", "macruby-unknown"),
+        ("x86-macruby-1.2", "x86-macruby-1.2"),
+        ("-a", "-unknown"),
+        ("a-", "unknown"),
+        ("my_platform", "my_platform"),
+        ("x86-my_platform-3", "x86-my_platform-3"),
+        ("x-foo_platform_platform-9", "x-foo_platform_platform-9"),
+        ("x86-mingw-ucrt", "x86-mingw-ucrt"),
+    ] {
+        assert_eq!(gem_platform(arch), want, "{arch}");
+    }
+}
+
+/// Bundler's `NAME_VERSION` captures (indent, name, version, platform,
+/// checksum), recorded from Ruby 4.0.5's bundler.
+#[test]
+fn name_version_matches_bundler() {
+    type Case = (&'static str, usize, &'static str, Option<&'static str>, Option<&'static str>, Option<&'static str>);
+    let rows: &[Case] = &[
+        ("    foo (1.0)", 4, "foo", Some("1.0"), None, None),
+        ("  foo", 2, "foo", None, None, None),
+        ("      dep (~> 1.0, >= 1.0.2)", 6, "dep", Some("~> 1.0, >= 1.0.2"), None, None),
+        ("    foo bar (1.0)", 4, "foo bar", Some("1.0"), None, None),
+        ("    baz (1.0-x86_64-linux)!", 4, "baz", Some("1.0"), Some("x86_64-linux"), None),
+        ("    q (2.0) sha256=ab", 4, "q", Some("2.0"), None, Some("sha256=ab")),
+        ("    nov", 4, "nov", None, None, None),
+        ("    a (1.0-b-c)", 4, "a", Some("1.0"), Some("b-c"), None),
+        ("    a (1.0) (2.0)", 4, "a", Some("1.0) (2.0"), None, None),
+        ("    a (1-2) x", 4, "a", Some("1"), Some("2"), Some("x")),
+        ("  b!", 2, "b", None, None, None),
+        ("  c (1.0)! sha", 2, "c", Some("1.0"), None, Some("sha")),
+        ("    x (1.0", 4, "x", None, None, Some("(1.0")),
+        ("    w ()", 4, "w", Some(""), None, None),
+        ("    u (1.0-)", 4, "u", Some("1.0"), Some(""), None),
+        ("    t (1.0)!!", 4, "t", None, None, Some("(1.0)!!")),
+        ("    s ( 1.0 )", 4, "s", Some(" 1.0 "), None, None),
+    ];
+    for &(line, spaces, name, version, platform, checksum) in rows {
+        assert_eq!(
+            name_version(line),
+            Some(NameVersion { spaces, name, version, platform, checksum }),
+            "{line:?}"
+        );
+    }
+    assert_eq!(name_version("   three (1.0)"), None);
+    assert_eq!(name_version("        eight (1.0)"), None);
+}
+
+#[test]
+fn reads_gem_git_and_path_sources() {
+    let dir = scratch("sources");
+    std::fs::write(dir.join("Gemfile"), "").unwrap();
+    let lock = "GIT\n  remote: https://github.com/rails/rails.git\n  revision: 0123\n  specs:\n    activesupport (8.0.1)\n      base64\n\n\
+                PATH\n  remote: vendor/../gems/foo\n  specs:\n    foo (0.1.0)\n\n\
+                GEM\n  remote: https://rubygems.org/\n  specs:\n    base64 (0.2.0)\n    ffi (1.17.4)\n    ffi (1.17.4-arm64-darwin)\n    ffi (1.17.4-i686-linux)\n\n\
+                PLATFORMS\n  ruby\n\nDEPENDENCIES\n  activesupport!\n  foo!\n  ffi (~> 1.17)\n\nBUNDLED WITH\n   2.6.2\n";
+    let rows = read(lock, &dir).unwrap();
+    assert_eq!(names(&rows), ["activesupport", "base64", "ffi", "foo"]);
+    assert!(rows[0].2, "GIT-sourced");
+    assert_eq!(rows[0].3, None);
+    assert_eq!(rows[2].1, ["ffi-1.17.4", "ffi-1.17.4-arm64-darwin", "ffi-1.17.4-x86-linux"]);
+    assert!(!rows[2].2);
+    assert_eq!(rows[3].3, Some(dir.join("gems/foo")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Every shape here reads as the reference's empty set (Bundler raises).
+#[test]
+fn bundler_errors_read_as_empty() {
+    let dir = scratch("errors");
+    for lock in [
+        "GEM\n  specs:\n      dep (1.0)\n    foo (1.0)\n",
+        "GEM\n  specs:\n    foo (1.0)\n      dep (~> x)\n",
+        "GEM\n  specs:\n    foo (1.0)\n\nDEPENDENCIES\n  foo (~> zz)\n",
+        "GEM\n  specs:\n    foo (1..0)\n",
+        "GEM\n\tspecs:\n    foo (1.0)\n",
+        "GEM\n  specs:\n    foo (1.0)\n<<<<<<< HEAD\n",
+        // A `PATH` stanza with no Gemfile / gems.rb / .bundle up the tree.
+        "PATH\n  remote: .\n  specs:\n    a (1.0)\n",
+    ] {
+        assert_eq!(read(lock, &dir), Some(Vec::new()), "{lock:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn bundler_quirks_match_the_reference() {
+    let dir = scratch("quirks");
+    // An unknown section is skipped and `GEM` resumes; a duplicate spec
+    // collapses; a 2-space line in `specs:` is inert.
+    let rows = read("GEM\n  specs:\n    foo (1.0)\n    foo (1.0)\n  x\nFOO\n    bar (1.0)\nGEM\n  specs:\n    baz (1.0)\n", &dir).unwrap();
+    assert_eq!(names(&rows), ["baz", "foo"]);
+    // CRLF, a version-less spec (`0`), an empty / `ruby` platform.
+    let rows = read("GEM\r\n  specs:\r\n    a\r\n    b (1.0-)\r\n    c (1.0-ruby)\r\n", &dir).unwrap();
+    assert_eq!(rows.iter().map(|r| r.1[0].as_str()).collect::<Vec<_>>(), ["a-0", "b-1.0", "c-1.0"]);
+    // Two `GEM` remotes are one source.
+    assert!(read("GEM\n  remote: https://a.org/\n  remote: https://b.org/\n  specs:\n    a (1.0)\n", &dir).is_some_and(|r| r.len() == 1));
+    // A well-formed checksum is accepted.
+    let sum = "a".repeat(64);
+    assert_eq!(read(&format!("GEM\n  specs:\n    a (1.0)\n\nCHECKSUMS\n  a (1.0) sha256={sum}\n"), &dir).unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Shapes whose Bundler reading depends on the host or is not modelled.
+#[test]
+fn unmodelled_shapes_decline() {
+    let dir = scratch("unmodelled");
+    std::fs::write(dir.join("Gemfile"), "").unwrap();
+    for lock in [
+        "PLUGIN SOURCE\n  remote: x\n  type: y\n  specs:\n    foo (1.0)\n",
+        "GEM\n  remote: foo\n  specs:\n    a (1.0)\n",
+        "GEM\n  specs:\n    a (1.0-current)\n",
+        "PATH\n  remote: ~/x\n  specs:\n    a (1.0)\n",
+        "PATH\n  specs:\n    a (1.0)\n",
+        "GEM\n  specs:\n    a (1.0)\n\nCHECKSUMS\n  a (1.0) sha256=zz\n",
+    ] {
+        assert_eq!(read(lock, &dir), None, "{lock:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn bundler_root_rules() {
+    let dir = scratch("root");
+    let nested = dir.join("a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+    let env = |cwd: &Path, home: &str| BundlerEnv {
+        cwd: cwd.to_path_buf(),
+        bundle_gemfile: None,
+        spec_run: false,
+        home: Some(home.to_string()),
+    };
+    assert_eq!(env(&nested, "/nope").root_found(), Ok(false));
+    // A `.bundle/` up the tree counts — unless it is the user-global one.
+    std::fs::create_dir_all(dir.join("a/.bundle")).unwrap();
+    assert_eq!(env(&nested, "/nope").root_found(), Ok(true));
+    assert_eq!(env(&nested, dir.join("a").to_str().unwrap()).root_found(), Ok(false));
+    // A `Gemfile` in an ancestor.
+    std::fs::write(dir.join("Gemfile"), "").unwrap();
+    assert_eq!(env(&nested, "/nope").root_found(), Ok(true));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn touch_sig(bundle: &Path, rel: &str) -> PathBuf {
+    let sig = bundle.join(rel).join("sig");
+    std::fs::create_dir_all(&sig).unwrap();
+    std::fs::write(sig.join("x.rbs"), "").unwrap();
+    sig
+}
+
+fn cfg(bundle_path: BundlerValue, auto_detect: bool) -> BundlerConfig {
+    BundlerConfig { auto_detect, bundle_path, lockfile: BundlerValue::Unset }
+}
+
+#[test]
+fn discovery_without_a_lockfile_skips_covered_gems() {
+    let root = scratch("disc_nolock");
+    let vb = root.join("vendor/bundle");
+    let foo = touch_sig(&vb, "ruby/4.0.0/gems/foo-1.0");
+    touch_sig(&vb, "ruby/4.0.0/gems/prism-1.5.0");
+    let git = touch_sig(&vb, "ruby/4.0.0/bundler/gems/bar-0123456789ab");
+    touch_sig(&vb, "ruby/4.0.0/gems/.hidden-1.0");
+    let lock = locked_gems(&cfg(BundlerValue::Unset, true), &root);
+    assert_eq!(lock, Lock::Parsed(BTreeMap::new()));
+    let found = discover(&cfg(BundlerValue::Unset, true), &root, &lock).unwrap();
+    assert_eq!(found.dirs, [foo, git]);
+    // auto_detect off and nothing configured: no walk.
+    assert!(discover(&cfg(BundlerValue::Unset, false), &root, &lock).unwrap().dirs.is_empty());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn discovery_with_a_lockfile_filters_by_variant_and_git_source() {
+    let root = scratch("disc_lock");
+    let vb = root.join("vendor/bundle");
+    let foo = touch_sig(&vb, "ruby/4.0.0/gems/foo-2fa-1.0");
+    touch_sig(&vb, "ruby/4.0.0/gems/foo-2fa-0.9"); // drifted version
+    let ffi = touch_sig(&vb, "ruby/4.0.0/gems/ffi-1.17.4-arm64-darwin");
+    let git = touch_sig(&vb, "ruby/4.0.0/bundler/gems/bar-0123456789ab");
+    touch_sig(&vb, "ruby/4.0.0/bundler/gems/old-0123456789ab"); // moved off git
+    std::fs::write(
+        root.join("Gemfile.lock"),
+        "GIT\n  remote: https://x/bar.git\n  specs:\n    bar (1.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    ffi (1.17.4)\n    ffi (1.17.4-arm64-darwin)\n    foo-2fa (1.0)\n    old (2.0)\n",
+    )
+    .unwrap();
+    let c = cfg(BundlerValue::Unset, true);
+    let lock = locked_gems(&c, &root);
+    let found = discover(&c, &root, &lock).unwrap();
+    assert_eq!(found.dirs, [ffi, foo, git]);
+    assert_eq!(found.names.iter().map(String::as_str).collect::<Vec<_>>(), ["bar", "ffi", "foo-2fa"]);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn bundle_root_precedence() {
+    let root = scratch("precedence");
+    let home = scratch("precedence_home");
+    let global = scratch("precedence_global");
+    let h = home.to_str().unwrap();
+    let c = cfg(BundlerValue::Unset, true);
+    // Nothing anywhere.
+    assert_eq!(resolve_bundle_path(&c, &root, Some(h)), Some(None));
+    // 3. The global config, only for an existing directory.
+    std::fs::create_dir_all(home.join(".bundle")).unwrap();
+    std::fs::write(home.join(".bundle/config"), "---\nBUNDLE_PATH: \"/does/not/exist\"\n").unwrap();
+    assert_eq!(resolve_bundle_path(&c, &root, Some(h)), Some(None));
+    std::fs::write(home.join(".bundle/config"), format!("---\nBUNDLE_PATH: \"{}\"\n", global.display())).unwrap();
+    assert_eq!(resolve_bundle_path(&c, &root, Some(h)), Some(Some(global.clone())));
+    // 2. `vendor/bundle/` wins over it.
+    std::fs::create_dir_all(root.join("vendor/bundle")).unwrap();
+    assert_eq!(resolve_bundle_path(&c, &root, Some(h)), Some(Some(root.join("vendor/bundle"))));
+    // 1. The project config wins, existing or not, relative to the root.
+    std::fs::create_dir_all(root.join(".bundle")).unwrap();
+    std::fs::write(root.join(".bundle/config"), "---\nBUNDLE_PATH: \"gone\"\n").unwrap();
+    assert_eq!(resolve_bundle_path(&c, &root, Some(h)), Some(Some(root.join("gone"))));
+    // A config that does not load (alias, syntax error) reads as none.
+    std::fs::write(root.join(".bundle/config"), "a: &x 1\nBUNDLE_PATH: *x\n").unwrap();
+    assert_eq!(resolve_bundle_path(&c, &root, Some(h)), Some(Some(root.join("vendor/bundle"))));
+    // An explicit `bundle_path:` replaces detection.
+    let explicit = cfg(BundlerValue::Set(global.to_string_lossy().into_owned()), false);
+    assert_eq!(resolve_bundle_path(&explicit, &root, Some(h)), Some(Some(global.clone())));
+    assert_eq!(resolve_bundle_path(&cfg(BundlerValue::Unmodelled, true), &root, Some(h)), None);
+    for d in [&root, &home, &global] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+#[test]
+fn overlay_requires_missing_coverage() {
+    let root = scratch("overlay");
+    let c = cfg(BundlerValue::Unset, true);
+    let mut locked = BTreeMap::new();
+    locked.insert(
+        "activesupport".to_string(),
+        LockedGem { name: "activesupport".into(), dir_names: BTreeSet::new(), git_source: true, path_source: None },
+    );
+    let lock = Lock::Parsed(locked);
+    let none = BundleSigs::default();
+    let empty = BTreeSet::new();
+    let want = vec!["activesupport-core-ext".to_string()];
+    assert_eq!(auto_detected_overlays(&c, &root, &lock, Some(&none), &[], &empty), want);
+    // Its own bundle `sig/`, a collection copy, or a project path gem.
+    let own = BundleSigs { dirs: Vec::new(), names: BTreeSet::from(["activesupport".to_string()]) };
+    assert!(auto_detected_overlays(&c, &root, &lock, Some(&own), &[], &empty).is_empty());
+    let coll = [PathBuf::from("/c/activesupport/7.0")];
+    assert!(auto_detected_overlays(&c, &root, &lock, Some(&none), &coll, &empty).is_empty());
+    let project = BTreeSet::from(["activesupport".to_string()]);
+    assert!(auto_detected_overlays(&c, &root, &lock, Some(&none), &[], &project).is_empty());
+    // An unmodelled lockfile keeps the GEM-section gate.
+    std::fs::write(root.join("Gemfile.lock"), "GEM\n  specs:\n    activesupport (7.1.3)\n").unwrap();
+    assert_eq!(auto_detected_overlays(&c, &root, &Lock::Unmodelled, Some(&none), &[], &empty), want);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn gem_section_fallback_reads_specs_not_dependencies() {
+    let gems = gem_section_names(
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    activesupport (7.1.3)\n      base64\n    base64 (0.2.0)\n\nDEPENDENCIES\n  activesupport\n",
+    );
+    assert_eq!(gems.into_iter().collect::<Vec<_>>(), ["activesupport", "base64"]);
+}
+
+/// `SKIPPED_GEMS_BY_DEFAULT` is a pin surface: it must list exactly the
+/// reference's set.
+#[test]
+fn skipped_gems_match_the_pin() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../reference/rigor/lib/rigor/environment/bundle_sig_discovery.rb");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return; // submodule not populated
+    };
+    let start = text.find("SKIPPED_GEMS_BY_DEFAULT = Set[").unwrap();
+    let end = start + text[start..].find("].freeze").unwrap();
+    let mut pinned: Vec<&str> = text[start..end]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(|l| l.split('"').skip(1).step_by(2))
+        .collect();
+    pinned.sort_unstable();
+    let mut ours = SKIPPED_GEMS_BY_DEFAULT.to_vec();
+    ours.sort_unstable();
+    assert_eq!(ours, pinned);
+}
