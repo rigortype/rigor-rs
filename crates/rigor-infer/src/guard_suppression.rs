@@ -188,9 +188,10 @@ impl Walk<'_, '_> {
             Node::FloatLit { value, .. } => {
                 self.literal_edge(ty, &rigor_types::Scalar::Float(*value))
             }
-            Node::StringLit { value, .. } => {
-                self.literal_edge(ty, &rigor_types::Scalar::Str(value.clone()))
-            }
+            Node::StringLit { value, broken, .. } => self.literal_edge(
+                ty,
+                &rigor_types::Scalar::string_lit(value, broken.as_deref()),
+            ),
             Node::SymbolLit { raw, .. } => {
                 self.literal_edge(ty, &rigor_types::Scalar::Sym(raw.clone()))
             }

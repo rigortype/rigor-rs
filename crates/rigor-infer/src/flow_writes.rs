@@ -98,6 +98,7 @@ pub(crate) fn index_target_drop_key(key: Option<IndexTargetKey>) -> Option<Shape
     key.map(|k| match k {
         IndexTargetKey::Sym(s) => ShapeKey::Sym(s),
         IndexTargetKey::Str(s) => ShapeKey::Str(s),
+        IndexTargetKey::BrokenStr(b) => ShapeKey::BrokenStr(b),
         IndexTargetKey::Int(i) => ShapeKey::Int(i),
     })
 }
@@ -2350,6 +2351,7 @@ pub fn drop_indexed_narrowings_for(env: &mut TypeEnv, names: &[&str]) {
 pub(crate) fn stable_index_key(node: &Node) -> Option<ShapeKey> {
     match node {
         Node::SymbolLit { value, .. } => Some(ShapeKey::Sym(value.clone())),
+        Node::StringLit { broken: Some(bytes), .. } => Some(ShapeKey::BrokenStr(bytes.to_vec())),
         Node::StringLit { value, .. } => Some(ShapeKey::Str(value.clone())),
         Node::IntegerLit {
             value: Some(v), ..

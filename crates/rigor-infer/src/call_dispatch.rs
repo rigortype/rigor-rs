@@ -1992,7 +1992,7 @@ impl<'i> Typer<'i> {
     /// a `Union` whose members all do.
     fn string_erased_carrier(&self, interner: &Interner, ty: TypeId) -> bool {
         match interner.get(ty).clone() {
-            Type::Constant(Scalar::Str(_)) => true,
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => true,
             Type::Nominal { class, .. } => self.index.class_name_for_id(class) == Some("String"),
             Type::Refined { base, .. } => match interner.get(base).clone() {
                 Type::Nominal { class, .. } => {
@@ -2071,6 +2071,8 @@ impl<'i> Typer<'i> {
             // guarantees the concatenation is non-empty
             // (`dispatch_string_binary_from_arg`, rigor-rs#774).
             Type::Constant(Scalar::Str(s)) => !s.is_empty(),
+            // A broken-UTF-8 String is never empty (rigor-rs#280).
+            Type::Constant(Scalar::BrokenStr(_)) => true,
             Type::Difference { base, removed } => {
                 self.empty_witness_base_class(interner, base, removed) == Some("String")
             }
@@ -2213,7 +2215,7 @@ impl<'i> Typer<'i> {
 /// one. (The `literal-string` refinement itself the port never mints.)
 fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
     match interner.get(ty) {
-        Type::Constant(rigor_types::Scalar::Str(_)) => true,
+        Type::Constant(rigor_types::Scalar::Str(_) | rigor_types::Scalar::BrokenStr(_)) => true,
         Type::Union(members) => {
             !members.is_empty() && members.iter().all(|&m| literal_string_compatible(m, interner))
         }
@@ -2282,7 +2284,7 @@ fn scalar_class_name(scalar: &rigor_types::Scalar) -> &'static str {
     use rigor_types::Scalar;
     match scalar {
         Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
-        Scalar::Str(_) => "String",
+        Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
         Scalar::Sym(_) => "Symbol",
         Scalar::Bool(true) => "TrueClass",
         Scalar::Bool(false) => "FalseClass",

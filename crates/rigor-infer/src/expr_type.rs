@@ -20,6 +20,7 @@ use crate::{kernel_fold, ConstLit, DefKind, TypeEnv, Typer};
 fn static_shape_key_of_node(node: &Node) -> Option<ShapeKey> {
     match node {
         Node::SymbolLit { raw, .. } => Some(ShapeKey::Sym(raw.clone())),
+        Node::StringLit { broken: Some(bytes), .. } => Some(ShapeKey::BrokenStr(bytes.to_vec())),
         Node::StringLit { value, .. } => Some(ShapeKey::Str(value.clone())),
         Node::IntegerLit { value, .. } => value.map(ShapeKey::Int),
         Node::FloatLit { value, .. } => Some(ShapeKey::Float(value.to_bits())),
@@ -39,6 +40,7 @@ fn scalar_to_shape_key(s: &Scalar) -> ShapeKey {
     match s {
         Scalar::Sym(v) => ShapeKey::Sym(v.clone()),
         Scalar::Str(v) => ShapeKey::Str(v.clone()),
+        Scalar::BrokenStr(v) => ShapeKey::BrokenStr(v.clone()),
         Scalar::Int(v) => ShapeKey::Int(*v),
         // A Bignum key is a real Ruby key but `ShapeKey::Int` holds `i64`;
         // `Other` keeps the shape honest — lookups keyed on it decline rather
@@ -58,6 +60,7 @@ pub(crate) fn shape_key_to_scalar(k: &ShapeKey) -> Option<Scalar> {
     Some(match k {
         ShapeKey::Sym(v) => Scalar::Sym(v.clone()),
         ShapeKey::Str(v) => Scalar::Str(v.clone()),
+        ShapeKey::BrokenStr(v) => Scalar::BrokenStr(v.clone()),
         ShapeKey::Int(v) => Scalar::Int(*v),
         ShapeKey::Float(bits) => Scalar::Float(f64::from_bits(*bits)),
         ShapeKey::Bool(b) => Scalar::Bool(*b),
@@ -200,8 +203,8 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
     ) -> TypeId {
         match ast.get(id) {
-            Node::StringLit { value, .. } => {
-                interner.intern(Type::Constant(Scalar::Str(value.clone())))
+            Node::StringLit { value, broken, .. } => {
+                interner.intern(Type::Constant(Scalar::string_lit(value, broken.as_deref())))
             }
             // An interpolated string / heredoc (`"a#{x}b"`) is always a `String`
             // instance regardless of the interpolated values, so type it as a
@@ -3048,7 +3051,9 @@ impl<'i> Typer<'i> {
                     })
                 }
                 "String" => match scalars.as_slice() {
-                    [only] => Some(Scalar::Str(kernel_fold::ruby_string_of(only))),
+                    // `String(s)` returns `s` itself, a broken-UTF-8 one included.
+                    [only @ Scalar::BrokenStr(_)] => Some(only.clone()),
+                    [only] => kernel_fold::ruby_string_of(only).map(Scalar::Str),
                     _ => None,
                 },
                 "Integer" => match scalars.as_slice() {

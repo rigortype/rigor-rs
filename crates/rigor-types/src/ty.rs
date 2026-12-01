@@ -71,6 +71,15 @@ pub enum Scalar {
     /// decimal-shifting folds do not (rigor-rs#194, rigor-rs#682).
     BigInt(String),
     Str(String),
+    /// A UTF-8 String literal whose bytes are NOT valid UTF-8 (`"\xFF"`,
+    /// `"\xE3\x81"`) — Ruby's broken-coderange String. The reference pins the
+    /// real Ruby value (`Constant["\xFF"]`), so the port carries the exact
+    /// bytes: a lossy decode would make `"\xFF" == "\xFE"` fold `true`
+    /// (rigor-rs#280). Invariant: the bytes are never valid UTF-8 — build one
+    /// through [`Scalar::string_from_bytes`], which yields `Str` otherwise.
+    /// Only byte-faithful folds (`==`, `+`, `length`, …) compute on it; every
+    /// other fold declines.
+    BrokenStr(Vec<u8>),
     Sym(String),
     Bool(bool),
     Nil,
@@ -88,6 +97,36 @@ impl Scalar {
             Scalar::Str(_) => 4,
             Scalar::Sym(_) => 5,
             Scalar::BigInt(_) => 6,
+            Scalar::BrokenStr(_) => 7,
+        }
+    }
+
+    /// The String constant whose content is exactly `bytes`: `Str` when they
+    /// are valid UTF-8, [`Scalar::BrokenStr`] otherwise.
+    pub fn string_from_bytes(bytes: Vec<u8>) -> Scalar {
+        match String::from_utf8(bytes) {
+            Ok(s) => Scalar::Str(s),
+            Err(e) => Scalar::BrokenStr(e.into_bytes()),
+        }
+    }
+
+    /// The String constant a lowered string literal denotes: `Str(value)`, or
+    /// [`Scalar::BrokenStr`] over `broken` (the exact bytes) when the literal
+    /// is not valid UTF-8 (rigor-rs#280).
+    pub fn string_lit(value: &str, broken: Option<&[u8]>) -> Scalar {
+        match broken {
+            Some(bytes) => Scalar::BrokenStr(bytes.to_vec()),
+            None => Scalar::Str(value.to_owned()),
+        }
+    }
+
+    /// A String constant's content bytes (`Str` or `BrokenStr`), `None` for
+    /// any other scalar.
+    pub fn string_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Scalar::Str(s) => Some(s.as_bytes()),
+            Scalar::BrokenStr(b) => Some(b),
+            _ => None,
         }
     }
 }
@@ -98,6 +137,7 @@ impl PartialEq for Scalar {
             (Scalar::Int(a), Scalar::Int(b)) => a == b,
             (Scalar::BigInt(a), Scalar::BigInt(b)) => a == b,
             (Scalar::Str(a), Scalar::Str(b)) => a == b,
+            (Scalar::BrokenStr(a), Scalar::BrokenStr(b)) => a == b,
             (Scalar::Sym(a), Scalar::Sym(b)) => a == b,
             (Scalar::Bool(a), Scalar::Bool(b)) => a == b,
             (Scalar::Nil, Scalar::Nil) => true,
@@ -118,6 +158,7 @@ impl std::hash::Hash for Scalar {
             Scalar::Int(v) => v.hash(state),
             Scalar::BigInt(v) => v.hash(state),
             Scalar::Str(v) => v.hash(state),
+            Scalar::BrokenStr(v) => v.hash(state),
             Scalar::Sym(v) => v.hash(state),
             Scalar::Bool(v) => v.hash(state),
             Scalar::Nil => {}
@@ -138,6 +179,7 @@ impl Ord for Scalar {
             (Scalar::Int(a), Scalar::Int(b)) => a.cmp(b),
             (Scalar::BigInt(a), Scalar::BigInt(b)) => a.cmp(b),
             (Scalar::Str(a), Scalar::Str(b)) => a.cmp(b),
+            (Scalar::BrokenStr(a), Scalar::BrokenStr(b)) => a.cmp(b),
             (Scalar::Sym(a), Scalar::Sym(b)) => a.cmp(b),
             (Scalar::Bool(a), Scalar::Bool(b)) => a.cmp(b),
             (Scalar::Nil, Scalar::Nil) => Ordering::Equal,
@@ -158,6 +200,9 @@ impl Ord for Scalar {
 pub enum ShapeKey {
     Sym(String),
     Str(String),
+    /// A String key whose bytes are not valid UTF-8 ([`Scalar::BrokenStr`]):
+    /// `{"\xFF" => 1, "\xFE" => 2}` keeps two keys (rigor-rs#280).
+    BrokenStr(Vec<u8>),
     Int(i64),
     /// A float key, stored by raw bits (see the type doc): `1.0` == `1.00`,
     /// distinct from the `Int(1)` key.

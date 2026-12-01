@@ -157,6 +157,8 @@ pub fn fold_outcome(receiver: &Scalar, method: &str, args: &[Scalar]) -> FoldOut
         Scalar::Nil => FoldOutcome::of(fold_nil(method, args)),
         Scalar::Sym(a) => FoldOutcome::of(fold_sym(a, method, args)),
         Scalar::Str(a) => FoldOutcome::of(fold_str(a, method, args)),
+        // A broken-UTF-8 String folds only on its bytes (rigor-rs#280).
+        Scalar::BrokenStr(a) => fold_broken_str(a, method, args),
     }
 }
 
@@ -210,7 +212,7 @@ pub fn scalar_class(s: &Scalar) -> &'static str {
     match s {
         Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
         Scalar::Float(_) => "Float",
-        Scalar::Str(_) => "String",
+        Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
         Scalar::Sym(_) => "Symbol",
         Scalar::Bool(true) => "TrueClass",
         Scalar::Bool(false) => "FalseClass",
@@ -265,7 +267,7 @@ pub fn sidecar_blows_up(method: &str, args: &[Scalar]) -> bool {
 /// `string_unary_blow_up?` (a String receiver already at the limit).
 pub fn string_fold_oversized(receiver: &Scalar, method: &str, args: &[Scalar]) -> bool {
     const LIMIT: usize = crate::kernel_fold::STRING_FOLD_BYTE_LIMIT;
-    let Scalar::Str(recv) = receiver else {
+    let Some(recv) = receiver.string_bytes() else {
         return false;
     };
     // `integer_operand`: an Integer, a finite Float's truncation; a Bignum is
@@ -284,8 +286,11 @@ pub fn string_fold_oversized(receiver: &Scalar, method: &str, args: &[Scalar]) -
             Some(None) => !recv.is_empty(),
             None => false,
         },
-        ("+", [Scalar::Str(b)]) => recv.len() + b.len() > LIMIT,
-        ("%", [arg]) => format_blows_up(recv, std::slice::from_ref(arg)),
+        ("+", [b]) => b.string_bytes().is_some_and(|b| recv.len() + b.len() > LIMIT),
+        ("%", [arg]) => match receiver {
+            Scalar::Str(recv) => format_blows_up(recv, std::slice::from_ref(arg)),
+            _ => false,
+        },
         ("center" | "ljust" | "rjust", [width, ..]) => match operand(width) {
             Some(Some(w)) => w > LIMIT as i128,
             Some(None) => true,
@@ -386,7 +391,9 @@ pub fn format_blows_up(format: &str, args: &[Scalar]) -> bool {
 
 /// `oversized_string?`: a String result past the byte limit.
 pub fn oversized_string_result(value: &Scalar) -> bool {
-    matches!(value, Scalar::Str(s) if s.len() > crate::kernel_fold::STRING_FOLD_BYTE_LIMIT)
+    value
+        .string_bytes()
+        .is_some_and(|s| s.len() > crate::kernel_fold::STRING_FOLD_BYTE_LIMIT)
 }
 
 /// Executes a purity-gated fold the Rust core declined, by running the real Ruby
@@ -456,8 +463,12 @@ fn fold_between(receiver: &Scalar, lo: &Scalar, hi: &Scalar) -> FoldOutcome {
             }
             numeric_ord
         }
-        Scalar::Str(a) => {
-            let (Scalar::Str(l), Scalar::Str(h)) = (lo, hi) else {
+        // `String#<=>` on two UTF-8 Strings is a byte comparison, a
+        // broken-UTF-8 operand included (rigor-rs#280).
+        Scalar::Str(_) | Scalar::BrokenStr(_) => {
+            let (Some(a), Some(l), Some(h)) =
+                (receiver.string_bytes(), lo.string_bytes(), hi.string_bytes())
+            else {
                 return FoldOutcome::Declined;
             };
             return FoldOutcome::Value(Scalar::Bool(l <= a && a <= h));
@@ -2972,7 +2983,9 @@ fn float_cmp(a: f64, args: &[Scalar]) -> Option<Scalar> {
                 std::cmp::Ordering::Equal
             })))
         }
-        [Scalar::Str(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil] => Some(Scalar::Nil),
+        [Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil] => {
+            Some(Scalar::Nil)
+        }
         _ => None,
     }
 }
@@ -3053,6 +3066,10 @@ fn fold_str(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
     }
     match (method, args) {
         ("+", [Scalar::Str(b)]) => Some(Scalar::Str(format!("{a}{b}"))),
+        // Valid + broken stays broken: `a` ends on a character boundary.
+        ("+", [Scalar::BrokenStr(b)]) => {
+            Some(Scalar::string_from_bytes([a.as_bytes(), b].concat()))
+        }
         ("*", [Scalar::Int(n)]) => {
             // Ruby raises on a negative count; decline. Cap repeats so a huge
             // literal can't blow memory in the analyzer.
@@ -3073,10 +3090,64 @@ fn fold_str(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
     }
 }
 
+/// String folds on a broken-UTF-8 literal ([`Scalar::BrokenStr`],
+/// rigor-rs#280). The reference runs the real method on the real String, so
+/// only an answer computed from the BYTES exactly as Ruby does is kept:
+///
+/// - `length`/`size` count what `rb_enc_strlen` counts on a broken String —
+///   one per valid character plus one per byte `rb_enc_precise_mbclen`
+///   rejects (`"\xE3\x81".length == 2`).
+/// - `==`, `+`, `*`, the identity readers and `empty?` are byte operations.
+/// - `getbyte` reads a byte.
+/// - The case maps `upcase` / `downcase` / `capitalize` / `swapcase` raise
+///   `ArgumentError` (invalid byte sequence). The reference's fold rescues
+///   that to an EMPTY result, so the call types to nothing and stays silent
+///   downstream (`"\xFF".upcase.zork` never fires): `Unrepresentable`
+///   (untyped), never the RBS `String` that would fire `for String`.
+///
+/// Everything else declines.
+fn fold_broken_str(a: &[u8], method: &str, args: &[Scalar]) -> FoldOutcome {
+    let value = match (method, args) {
+        ("length" | "size", []) => {
+            let units: usize =
+                a.utf8_chunks().map(|c| c.valid().chars().count() + c.invalid().len()).sum();
+            Scalar::Int(units as i64)
+        }
+        ("+@" | "-@" | "to_s" | "to_str", []) => Scalar::BrokenStr(a.to_vec()),
+        // A broken String is never empty: an empty one is valid UTF-8.
+        ("empty?", []) => Scalar::Bool(false),
+        ("upcase" | "downcase" | "capitalize" | "swapcase", []) => {
+            return FoldOutcome::Unrepresentable
+        }
+        ("+", [b @ (Scalar::Str(_) | Scalar::BrokenStr(_))]) => {
+            let b = b.string_bytes().unwrap_or_default();
+            Scalar::string_from_bytes([a, b].concat())
+        }
+        // Ruby raises on a negative count; decline. The cap matches
+        // `fold_str`'s.
+        ("*", [Scalar::Int(n)]) if (0..=4096).contains(n) => {
+            Scalar::string_from_bytes(a.repeat(*n as usize))
+        }
+        // Both operands are UTF-8 Strings, so `String#==` is byte equality;
+        // a valid `Str` never equals a broken one.
+        ("==", [b]) => Scalar::Bool(b.string_bytes() == Some(a)),
+        ("getbyte", [Scalar::Int(i)]) => {
+            let len = a.len() as i64;
+            let at = if *i < 0 { i + len } else { *i };
+            match usize::try_from(at).ok().and_then(|at| a.get(at)) {
+                Some(&byte) => Scalar::Int(i64::from(byte)),
+                None => Scalar::Nil,
+            }
+        }
+        _ => return FoldOutcome::Declined,
+    };
+    FoldOutcome::Value(value)
+}
+
 /// Whether `method` on `recv` is one of the String lookups, which can fold to
 /// `nil` and so change the receiver's class downstream.
 pub fn is_str_lookup(recv: &Scalar, method: &str) -> bool {
-    matches!(recv, Scalar::Str(_))
+    matches!(recv, Scalar::Str(_) | Scalar::BrokenStr(_))
         && matches!(
             method,
             "[]" | "slice"
@@ -3119,7 +3190,7 @@ pub fn declines_unfolded(recv: &Scalar, method: &str) -> bool {
 /// (`String | nil`), which the `[]` interception then hands to later
 /// reads. Declining it would erase the record to `Dynamic`.
 pub fn declines_str_index_family(recv: &Scalar, method: &str) -> bool {
-    matches!(recv, Scalar::Str(_))
+    matches!(recv, Scalar::Str(_) | Scalar::BrokenStr(_))
         && matches!(method, "[]" | "slice" | "byteslice" | "index")
 }
 
@@ -3255,6 +3326,55 @@ fn decimal_pow(a: i64, b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rigor-rs#280: a broken-UTF-8 String folds on its exact bytes.
+    #[test]
+    fn folds_broken_utf8_strings_on_their_bytes() {
+        let ff = Scalar::BrokenStr(vec![0xFF]);
+        let fe = Scalar::BrokenStr(vec![0xFE]);
+        let s = |v: &str| Scalar::Str(v.into());
+        // `"\xFF" == "\xFE"` is false (the lossy decode made it true).
+        assert_eq!(fold(&ff, "==", &[fe.clone()]), Some(Scalar::Bool(false)));
+        assert_eq!(fold(&ff, "!=", &[fe.clone()]), Some(Scalar::Bool(true)));
+        assert_eq!(fold(&ff, "==", &[ff.clone()]), Some(Scalar::Bool(true)));
+        // A valid String never equals a broken one, in either direction.
+        assert_eq!(fold(&ff, "==", &[s("\u{FFFD}")]), Some(Scalar::Bool(false)));
+        assert_eq!(fold(&s("\u{FFFD}"), "==", &[ff.clone()]), Some(Scalar::Bool(false)));
+        assert_eq!(fold(&ff, "==", &[Scalar::Int(1)]), Some(Scalar::Bool(false)));
+        // `length` counts each undecodable byte: a truncated 3-byte
+        // sequence is 2, `"\xFFa\u00e9"` is 3.
+        assert_eq!(fold(&Scalar::BrokenStr(vec![0xE3, 0x81]), "length", &[]), Some(Scalar::Int(2)));
+        let mixed = Scalar::BrokenStr(vec![0xFF, b'a', 0xC3, 0xA9]);
+        assert_eq!(fold(&mixed, "size", &[]), Some(Scalar::Int(3)));
+        assert_eq!(fold(&ff, "empty?", &[]), Some(Scalar::Bool(false)));
+        // Concatenation works on bytes and re-validates: completing the
+        // sequence gives a valid `Str`.
+        assert_eq!(fold(&ff, "+", &[s("a")]), Some(Scalar::BrokenStr(vec![0xFF, b'a'])));
+        assert_eq!(fold(&s("a"), "+", &[ff.clone()]), Some(Scalar::BrokenStr(vec![b'a', 0xFF])));
+        assert_eq!(
+            fold(&Scalar::BrokenStr(vec![0xE3, 0x81]), "+", &[Scalar::BrokenStr(vec![0x82])]),
+            Some(s("\u{3042}"))
+        );
+        assert_eq!(fold(&ff, "*", &[Scalar::Int(2)]), Some(Scalar::BrokenStr(vec![0xFF, 0xFF])));
+        assert_eq!(fold(&ff, "*", &[Scalar::Int(-1)]), None);
+        assert_eq!(fold(&ff, "getbyte", &[Scalar::Int(0)]), Some(Scalar::Int(255)));
+        assert_eq!(fold(&ff, "getbyte", &[Scalar::Int(-1)]), Some(Scalar::Int(255)));
+        assert_eq!(fold(&ff, "getbyte", &[Scalar::Int(1)]), Some(Scalar::Nil));
+        assert_eq!(fold(&ff, "to_s", &[]), Some(ff.clone()));
+        assert_eq!(
+            fold_between(&ff, &Scalar::BrokenStr(vec![0x00]), &ff),
+            FoldOutcome::Value(Scalar::Bool(true))
+        );
+        // The case maps raise on a broken String; the reference's fold
+        // rescues that to no result, silent downstream.
+        for m in ["upcase", "downcase", "capitalize", "swapcase"] {
+            assert_eq!(fold_outcome(&ff, m, &[]), FoldOutcome::Unrepresentable, "{m}");
+        }
+        // Anything else declines rather than answer from lossy text.
+        assert_eq!(fold_outcome(&ff, "reverse", &[]), FoldOutcome::Declined);
+        assert_eq!(fold_outcome(&ff, "index", &[s("a")]), FoldOutcome::Declined);
+        assert!(is_str_lookup(&ff, "index"));
+    }
 
     #[test]
     fn folds_integer_arithmetic() {

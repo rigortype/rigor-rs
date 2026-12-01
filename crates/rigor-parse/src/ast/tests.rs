@@ -2359,3 +2359,56 @@ fn element_read_path_records_the_chain_steps() {
     }
 }
 
+
+/// rigor-rs#280: an invalid-UTF-8 string literal keeps its exact bytes, so
+/// two different invalid literals stay distinct (the lossy decode made both
+/// `"\u{FFFD}"`); a valid literal carries none.
+#[test]
+fn string_literal_keeps_invalid_utf8_bytes() {
+    let src = b"a = \"\\xFF\"\nb = \"\\xE3\\x81\"\nc = \"ok\"\n";
+    let result = crate::parse(src);
+    let ast = lower(&result);
+    let lits: Vec<(String, Option<Vec<u8>>)> = ast
+        .iter()
+        .filter_map(|(_, n)| match n {
+            Node::StringLit { value, broken, .. } => {
+                Some((value.clone(), broken.as_deref().map(<[u8]>::to_vec)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lits,
+        vec![
+            ("\u{FFFD}".to_string(), Some(vec![0xFF])),
+            ("\u{FFFD}".to_string(), Some(vec![0xE3, 0x81])),
+            ("ok".to_string(), None),
+        ]
+    );
+}
+
+/// rigor-rs#280: `{"\xFF" => 1, "\xFE" => 2}` has two distinct keys for
+/// `flow.duplicate-hash-key`, each labelled as Ruby's `inspect` prints it.
+#[test]
+fn hash_literal_invalid_utf8_keys_stay_distinct() {
+    let src = b"h = {\"\\xFF\" => 1, \"\\xFE\" => 2, \"\\xFF\" => 3}\n";
+    let result = crate::parse(src);
+    let ast = lower(&result);
+    let keys: Vec<(HashKeyTag, String)> = ast
+        .iter()
+        .find_map(|(_, n)| match n {
+            Node::HashLit { dup_keys, .. } => {
+                Some(dup_keys.iter().map(|k| (k.tag.clone(), k.label.clone())).collect())
+            }
+            _ => None,
+        })
+        .expect("a hash literal");
+    assert_eq!(
+        keys,
+        vec![
+            (HashKeyTag::BrokenStr(vec![0xFF]), "\"\\xFF\"".to_string()),
+            (HashKeyTag::BrokenStr(vec![0xFE]), "\"\\xFE\"".to_string()),
+            (HashKeyTag::BrokenStr(vec![0xFF]), "\"\\xFF\"".to_string()),
+        ]
+    );
+}

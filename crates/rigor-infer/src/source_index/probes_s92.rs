@@ -1030,7 +1030,9 @@ fn legacy_fold_expr(
         return None;
     }
     match ast.get(node_id) {
-        Node::StringLit { value, .. } => Some(Scalar::Str(value.clone())),
+        Node::StringLit { value, broken, .. } => {
+            Some(Scalar::string_lit(value, broken.as_deref()))
+        }
         Node::IntegerLit { value, .. } => value.map(Scalar::Int),
         Node::FloatLit { value, .. } => Some(Scalar::Float(*value)),
         Node::SymbolLit { raw, .. } => Some(Scalar::Sym(raw.clone())),

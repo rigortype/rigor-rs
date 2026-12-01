@@ -1823,7 +1823,9 @@ pub(crate) fn literal_scalar(ast: &LoweredAst, id: NodeId) -> Option<Scalar> {
         Node::IntegerLit { value: Some(v), .. } => Some(Scalar::Int(*v)),
         Node::IntegerLit { digits: Some(d), .. } => Some(Scalar::BigInt(d.clone())),
         Node::FloatLit { value, .. } => Some(Scalar::Float(*value)),
-        Node::StringLit { value, .. } => Some(Scalar::Str(value.clone())),
+        Node::StringLit { value, broken, .. } => {
+            Some(Scalar::string_lit(value, broken.as_deref()))
+        }
         Node::SymbolLit { raw, .. } => Some(Scalar::Sym(raw.clone())),
         Node::TrueLit { .. } => Some(Scalar::Bool(true)),
         Node::FalseLit { .. } => Some(Scalar::Bool(false)),
