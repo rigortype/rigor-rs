@@ -1966,7 +1966,7 @@ impl<'i> Typer<'i> {
         let prefix = self.enclosing_prefix_in(ast, *span);
         if !self.index.knows_toplevel_class(name)
             || self.source.constant_shadowed(name, &prefix)
-            || self.toplevel_answer_preempted(name, &prefix)
+            || self.toplevel_answer_preempted(name, &prefix, &self.enclosing_ns_boundaries(*span))
         {
             return false;
         }

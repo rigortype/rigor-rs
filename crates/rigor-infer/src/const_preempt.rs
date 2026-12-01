@@ -34,34 +34,50 @@
 //! (`mixin_ancestry_stop?`, upstream #1698). `constant_scope_names` drops
 //! those entries, as the existing step-2 rung does.
 
-use crate::source_index::{qualify, ConstantScopeWorlds};
+use crate::source_index::ConstantScopeWorlds;
 use crate::Typer;
 
 impl Typer<'_> {
     /// Whether a rung above step 3 of the reference's ladder may answer an
     /// unrooted read of `name` (bare or `::`-qualified) at a use site whose
-    /// `Module.nesting` entries are `prefix`. `false` at the top level,
+    /// lexical prefix is `prefix` with header `boundaries`
+    /// ([`Typer::enclosing_ns_boundaries`]). `false` at the top level,
     /// where only step 3 exists. A `::`-rooted read never reaches here: it
     /// names the top level by construction.
-    pub(crate) fn toplevel_answer_preempted(&self, name: &str, prefix: &[String]) -> bool {
-        self.toplevel_preempted(name, prefix, false)
+    pub(crate) fn toplevel_answer_preempted(
+        &self,
+        name: &str,
+        prefix: &[String],
+        boundaries: &[usize],
+    ) -> bool {
+        self.toplevel_preempted(name, prefix, boundaries, false)
     }
 
     /// [`Self::toplevel_answer_preempted`] for a class-guard operand
     /// (`resolve_class_name_lexically`): step 1 accepts a known class only
     /// (`class_known_to_scope?`), and the whole-name ancestor rung does not
     /// exist. The step-2.5 walk is shared.
-    pub(crate) fn toplevel_class_guard_preempted(&self, name: &str, prefix: &[String]) -> bool {
-        self.toplevel_preempted(name, prefix, true)
+    pub(crate) fn toplevel_class_guard_preempted(
+        &self,
+        name: &str,
+        prefix: &[String],
+        boundaries: &[usize],
+    ) -> bool {
+        self.toplevel_preempted(name, prefix, boundaries, true)
     }
 
-    fn toplevel_preempted(&self, name: &str, prefix: &[String], guard: bool) -> bool {
+    fn toplevel_preempted(
+        &self,
+        name: &str,
+        prefix: &[String],
+        boundaries: &[usize],
+        guard: bool,
+    ) -> bool {
         if prefix.is_empty() || name.is_empty() {
             return false;
         }
-        // Step 1. Every initial entry run is a candidate. Atomic compact
-        // entries (`class A::B` → `["A::B"]`) only offer the whole header,
-        // as Ruby's cref does. A split prefix over-offers, which declines.
+        let nesting = nesting_entries(prefix, boundaries);
+        // Step 1, innermost first.
         let step_one = |candidate: &str| {
             if guard {
                 self.const_class_known(candidate)
@@ -69,10 +85,7 @@ impl Typer<'_> {
                 self.const_candidate_bound(candidate)
             }
         };
-        if (1..=prefix.len())
-            .rev()
-            .any(|i| step_one(&qualify(&prefix[..i], name)))
-        {
+        if nesting.iter().any(|entry| step_one(&format!("{entry}::{name}"))) {
             return true;
         }
         let innermost = prefix.join("::");
@@ -89,7 +102,7 @@ impl Typer<'_> {
         let Some((head, rest)) = name.split_once("::") else {
             return false;
         };
-        let Some(owner) = self.foreign_path_head_owner(head, prefix, &ancestors) else {
+        let Some(owner) = self.foreign_path_head_owner(head, &nesting, &ancestors) else {
             return false;
         };
         // The owner is not the top-level `head`, so any hit for the next
@@ -112,12 +125,12 @@ impl Typer<'_> {
     fn foreign_path_head_owner(
         &self,
         head: &str,
-        prefix: &[String],
+        nesting: &[String],
         ancestors: &[String],
     ) -> Option<String> {
-        (1..=prefix.len())
-            .rev()
-            .map(|i| qualify(&prefix[..i], head))
+        nesting
+            .iter()
+            .map(|entry| format!("{entry}::{head}"))
             .chain(ancestors.iter().map(|a| format!("{a}::{head}")))
             .find(|candidate| self.const_namespace_known(candidate))
     }
@@ -126,7 +139,7 @@ impl Typer<'_> {
     /// project-discovered class, an in-source value, an RBS constant, or
     /// a project `=` write (the census `WRITTEN_CANDIDATE` stop).
     fn const_candidate_bound(&self, candidate: &str) -> bool {
-        self.source.project_declares_constant(candidate)
+        self.source.project_declares_nested_constant(candidate)
             || self.source.knows_discovered_class(candidate)
             || self.source.constant_write_candidates_contains(candidate)
             || self.index.knows_qualified_class(candidate)
@@ -180,4 +193,19 @@ impl Typer<'_> {
             .insert(class.to_string(), out.clone());
         out
     }
+}
+
+/// `Module.nesting` from the use site's prefix and header boundaries,
+/// innermost first: one entry per declaration header, so a compact
+/// `class Foo::Bar` contributes `Foo::Bar` alone and never `Foo` (Ruby's
+/// cref; the #682 reading the C5 gates already use). Boundaries that do not
+/// describe `prefix` (a Typer without the driver's scopes) fall back to
+/// every initial run, which offers extra candidates and so only declines.
+fn nesting_entries(prefix: &[String], boundaries: &[usize]) -> Vec<String> {
+    let lengths: Vec<usize> = if boundaries.last() == Some(&prefix.len()) {
+        boundaries.iter().copied().filter(|&b| b >= 1 && b <= prefix.len()).collect()
+    } else {
+        (1..=prefix.len()).collect()
+    };
+    lengths.iter().rev().map(|&len| prefix[..len].join("::")).collect()
 }

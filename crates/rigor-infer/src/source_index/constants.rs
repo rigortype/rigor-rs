@@ -642,6 +642,27 @@ impl SourceIndex {
         }
     }
 
+    /// rigor-rs#817: [`Self::project_declares_constant`] for a NESTED
+    /// candidate, with [`Self::constant_shadowed_except_toplevel_reopen`]'s
+    /// carve-out on the walk-gap fallback. A leaf the qualified walk never
+    /// placed falls back to `classes` (a `def`-nested decl may be anywhere),
+    /// but a TOPLEVEL `class Integer` reopen is `::Integer` itself and
+    /// binds no `Foo::Integer`. Without the carve-out every reopened core
+    /// class read inside any namespace would decline.
+    pub(crate) fn project_declares_nested_constant(&self, candidate: &str) -> bool {
+        if self.knows_discovered_decl(candidate) {
+            return true;
+        }
+        let Some(pos) = candidate.rfind("::") else {
+            return self.project_declares_constant(candidate);
+        };
+        let (ns_part, leaf) = (&candidate[..pos], &candidate[pos + 2..]);
+        match self.nested_constant_namespaces.get(leaf) {
+            Some(nss) => nss.iter().any(|ns| ns.join("::") == ns_part),
+            None => self.classes.contains_key(leaf) && !self.toplevel_constants.contains(leaf),
+        }
+    }
+
     /// [`Self::constant_shadowed`] with one reopen carve-out (rigor-rs#666):
     /// a TOPLEVEL `class`/`module` declaration of `name` IS `::name` — the
     /// same object the bundled RBS describes — so it does not shadow the RBS

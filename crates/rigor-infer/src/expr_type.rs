@@ -573,7 +573,7 @@ impl<'i> Typer<'i> {
                             name,
                             prefix,
                             &ns_boundaries,
-                        ) && !self.toplevel_answer_preempted(name, prefix)))
+                        ) && !self.toplevel_answer_preempted(name, prefix, &ns_boundaries)))
                 {
                     if let Some(class) = self.source.class_id(name) {
                         return interner.intern(Type::Singleton(class));
@@ -609,7 +609,7 @@ impl<'i> Typer<'i> {
                 if name.contains("::")
                     && self.index.knows_qualified_class(name)
                     && !self.source.constant_shadowed(name, prefix)
-                    && (*rooted || !self.toplevel_answer_preempted(name, prefix))
+                    && (*rooted || !self.toplevel_answer_preempted(name, prefix, &ns_boundaries))
                 {
                     if let Some(class) = self.source.class_id(name) {
                         return interner.intern(Type::Singleton(class));
@@ -2330,7 +2330,7 @@ impl<'i> Typer<'i> {
             // follows the reference's ladder above its top-level rung. A
             // `::`-rooted read names the root and is never preempted.
             let rooted = matches!(ast.get(receiver), Node::ConstantRead { rooted: true, .. });
-            if !rooted && self.toplevel_answer_preempted(name, use_prefix) {
+            if !rooted && self.toplevel_answer_preempted(name, use_prefix, &use_boundaries) {
                 return None;
             }
         }

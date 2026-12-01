@@ -2509,7 +2509,13 @@ impl<'i> Typer<'i> {
         // with a project `Lib::Digest::SHA256`). The reference narrows to that
         // other class, so the bundled one is not this guard's class. A bare
         // name keeps the top level: the guard ladder has no ancestor rung.
-        if resolved == *name && self.toplevel_class_guard_preempted(name, prefix) {
+        if resolved == *name
+            && self.toplevel_class_guard_preempted(
+                name,
+                prefix,
+                &self.enclosing_ns_boundaries(use_span),
+            )
+        {
             return None;
         }
         Some(resolved)
@@ -2572,7 +2578,12 @@ impl<'i> Typer<'i> {
         // rigor-rs#817: the preempted top-level spelling is a shadow too (see
         // `resolved_static_constant`).
         let shadowed = self.source.constant_shadowed(name, prefix)
-            || (resolved == *name && self.toplevel_class_guard_preempted(name, prefix));
+            || (resolved == *name
+                && self.toplevel_class_guard_preempted(
+                    name,
+                    prefix,
+                    &self.enclosing_ns_boundaries(use_span),
+                ));
         Some((resolved, !shadowed))
     }
 

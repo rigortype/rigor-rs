@@ -943,7 +943,7 @@ impl<'i> Typer<'i> {
             // top-level `Error` as well.
             if self.source.knows_class(name)
                 || self.source.constant_shadowed(name, prefix)
-                || self.toplevel_answer_preempted(name, prefix)
+                || self.toplevel_answer_preempted(name, prefix, &self.enclosing_ns_boundaries(*span))
             {
                 return interner.untyped();
             }
