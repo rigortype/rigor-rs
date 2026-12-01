@@ -191,6 +191,10 @@ pub struct Config {
     /// `None` for a `Config` that did not come from a file.
     #[serde(skip)]
     base_dir: Option<std::path::PathBuf>,
+    /// The config path as given (`--config` argument or the discovered
+    /// candidate), for [`Self::config_display_path`]. `None` for defaults.
+    #[serde(skip)]
+    source_path: Option<std::path::PathBuf>,
     /// Issue #129: the file's text is a config the reference provably loads
     /// and reads as the port does ([`crate::conformance_gate::config_text_ok`]).
     /// `false` for the default (no file). Never (de)serialized.
@@ -301,6 +305,7 @@ impl Default for Config {
             target_ruby: serde_yaml::Value::Null,
             core_root: serde_yaml::Value::Null,
             base_dir: None,
+            source_path: None,
             parity_text_ok: false,
             severity_override_key_texts: Vec::new(),
         }
@@ -681,6 +686,7 @@ impl Config {
             .get("signature_paths")
             .is_some_and(serde_yaml::Value::is_null);
         cfg.base_dir = absolute.parent().map(Path::to_path_buf);
+        cfg.source_path = Some(path.to_path_buf());
         cfg.severity_override_key_texts = key_texts;
         cfg.parity_text_ok = crate::conformance_gate::config_text_ok(
             &std::fs::read_to_string(&absolute).unwrap_or_default(),
@@ -1170,6 +1176,33 @@ impl Config {
     #[must_use]
     pub fn parity_text_ok(&self) -> bool {
         self.parity_text_ok
+    }
+
+    /// `Configuration#config_display_path`: `.rigor.yml` (`DEFAULT_PATH`)
+    /// when no file was read, else the file's absolute path relative to the
+    /// cwd. Only a relative path without `..` is reconstructed exactly (the
+    /// reference relativizes `File.absolute_path` against `Dir.pwd`, which
+    /// may differ by symlinks); `None` means "not provably the same".
+    #[must_use]
+    pub fn config_display_path(&self) -> Option<String> {
+        let Some(path) = &self.source_path else {
+            return Some(".rigor.yml".to_string());
+        };
+        if path.is_absolute() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for c in path.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(n) => parts.push(n.to_str()?.to_string()),
+                _ => return None,
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(parts.join("/"))
     }
 
     /// The directory relative `signature_paths:` / `paths:` resolve against

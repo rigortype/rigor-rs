@@ -1842,6 +1842,8 @@ fn pre_eval_not_found_rows(
 fn definition_build_demanded_in_file(
     ast: &rigor_parse::LoweredAst,
     failing: &std::collections::HashSet<&'static str>,
+    index: &CoreIndex,
+    ruby_defined_leaves: &std::collections::HashSet<String>,
 ) -> std::collections::BTreeSet<&'static str> {
     use rigor_parse::Node;
 
@@ -1849,6 +1851,9 @@ fn definition_build_demanded_in_file(
         return std::collections::BTreeSet::new();
     }
     let scopes = rigor_infer::lexical_scopes(ast);
+    let rbs_knows = |name: &str| {
+        index.knows_qualified_class(name) || index.knows_class(name) || index.constant_type(name).is_some()
+    };
     let resolve_failing = |written: &str, prefix: &[String]| -> Option<&'static str> {
         // Innermost lexical scope outward, then the root spelling.
         // `lexical_scopes` entries are `Module.nesting` segments; a segment may
@@ -1859,11 +1864,28 @@ fn definition_build_demanded_in_file(
             } else {
                 format!("{}::{written}", prefix[..depth].join("::"))
             };
-            if let Some(&hit) = failing.get(candidate.as_str()) {
+            let Some(&hit) = failing.get(candidate.as_str()) else {
+                continue;
+            };
+            if depth == prefix.len() {
                 return Some(hit);
             }
+            // An OUTER-scope hit stands only when no nearer constant can
+            // shadow the head segment: `module M; class Sub; end; Sub.new; end`
+            // calls `M::Sub`, not the failing `::Sub`. Any Ruby definition of
+            // the head anywhere in the project, or a nearer RBS name, declines.
+            let head = written.split("::").next().unwrap_or(written);
+            if ruby_defined_leaves.contains(head) {
+                return None;
+            }
+            for nearer in depth + 1..=prefix.len() {
+                if rbs_knows(&format!("{}::{head}", prefix[..nearer].join("::"))) {
+                    return None;
+                }
+            }
+            return Some(hit);
         }
-        failing.get(written).copied()
+        None
     };
     let prefix_at = |span: rigor_parse::Span| -> &[String] {
         scopes
@@ -1910,7 +1932,7 @@ fn definition_build_demanded_in_file(
         }
         let member_demands = body.iter().any(|&child| match ast.get(child) {
             Node::Definition { .. } => true,
-            Node::Call { receiver: None, method, args, .. }
+            Node::Call { receiver: None, method, .. }
                 if matches!(method.as_str(), "attr_reader" | "attr_writer" | "attr_accessor") =>
             {
                 true
@@ -2517,6 +2539,29 @@ fn analyze_files(
         .keys()
         .copied()
         .collect();
+    // The last segment of every constant the project's Ruby defines (class /
+    // module headers and constant writes): a nearer definition can shadow a
+    // failing class's outer-scope resolution.
+    let ruby_defined_leaves: std::collections::HashSet<String> = if definition_failing.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        let leaf = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+        let mut leaves = std::collections::HashSet::new();
+        for p in &prepared {
+            for (_, node) in p.ast.iter() {
+                match node {
+                    rigor_parse::Node::ClassDef { name, .. } | rigor_parse::Node::ModuleDef { name, .. } => {
+                        leaves.insert(leaf(name));
+                    }
+                    _ => {}
+                }
+            }
+            for w in p.ast.const_writes() {
+                leaves.insert(leaf(&w.name));
+            }
+        }
+        leaves
+    };
     let stage3: Vec<Stage3> = prepared
         .par_iter()
         .map(|p| {
@@ -2556,7 +2601,12 @@ fn analyze_files(
                 // checked with, so a diagnostic there is a false positive.
                 // Applied AFTER every type/flow rule and BEFORE `suppression.*`
                 // joins the list (which stays reportable inside a dead arm).
-                let demanded = definition_build_demanded_in_file(&p.ast, &definition_failing);
+                let demanded = definition_build_demanded_in_file(
+                    &p.ast,
+                    &definition_failing,
+                    &index,
+                    &ruby_defined_leaves,
+                );
                 (
                     rigor_rules::filter_dead_version_guard_arms(diags, &p.ast),
                     demanded,
@@ -2799,13 +2849,14 @@ fn analyze_files(
             )
             && resolution_clean;
         if environment_exact && !possible_unwitnessed {
-            if let Some(row) = definition_build_row(
+            if let Some(row) = cfg.config_display_path().and_then(|display| definition_build_row(
                 &index,
+                display,
                 &definition_demanded,
                 profile,
                 &user_overrides,
                 &bleeding_overrides,
-            ) {
+            )) {
                 findings.push(row);
             }
         }
@@ -3027,6 +3078,7 @@ fn definition_build_advice(error_class: &str, member: Option<&str>) -> String {
 /// function owns only message assembly and severity stamping.
 fn definition_build_row(
     index: &CoreIndex,
+    config_display_path: String,
     demanded: &std::collections::BTreeSet<&'static str>,
     profile: severity::Profile,
     user_overrides: &[(String, severity::ResolvedSeverity)],
@@ -3090,7 +3142,7 @@ fn definition_build_row(
     };
     Some(Finding::run_level(
         usize::MAX,
-        ".rigor.yml".to_string(),
+        config_display_path,
         Diagnostic {
             rule_id: RULE,
             start_offset: 0,
