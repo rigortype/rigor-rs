@@ -102,6 +102,85 @@ pub struct DefLocalMarks {
     /// ([`Typer::typed_decision_reads`]).
     cg_reads: Vec<(usize, usize, String)>,
     cg_writes: Vec<usize>,
+    /// Each decision span's GATE — the smallest node span strictly
+    /// enclosing it — for the loop-cap walk ([`Self::decision_gate`]).
+    /// Built on first use: most files never reach the walk.
+    decision_gates: std::cell::OnceCell<std::collections::HashMap<Span, Option<Span>>>,
+}
+
+/// For each query span `d`, the smallest node span `s` of `ast` with
+/// `s.0 <= d.0 && d.1 <= s.1 && s != d`, ties broken by the lowest arena
+/// index — exactly `ast.iter().map(span).filter(..).min_by_key(len)`, whose
+/// `min_by_key` keeps the FIRST minimum. Spans need not nest.
+///
+/// "Encloses and differs" is the union of two dominance regions:
+/// `s.0 < d.0 && s.1 >= d.1` and `s.0 <= d.0 && s.1 > d.1`. Each is answered
+/// by sweeping nodes in `s.0` order into a prefix-min Fenwick tree over
+/// descending `s.1` ranks, keyed `(len, arena index)`.
+fn enclosing_gates(ast: &LoweredAst, queries: &[Span]) -> std::collections::HashMap<Span, Option<Span>> {
+    let nodes: Vec<Span> = ast.iter().map(|(_, n)| n.span()).collect();
+    let mut by_start: Vec<usize> = (0..nodes.len()).collect();
+    by_start.sort_by_key(|&i| nodes[i].0);
+    let mut ends: Vec<usize> = nodes.iter().map(|s| s.1).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let m = ends.len();
+    // Descending rank of an end: larger ends get smaller Fenwick slots, so a
+    // prefix covers every end >= a bound.
+    let slot_of_end = |e: usize| m - 1 - ends.partition_point(|&y| y < e);
+    const NONE: (usize, usize) = (usize::MAX, usize::MAX);
+
+    // One dominance query: min `(len, index)` over nodes with
+    // `s.0 <= max_start` and `s.1 >= min_end`.
+    struct Query {
+        max_start: usize,
+        min_end: usize,
+        target: Span,
+    }
+    let mut qs: Vec<Query> = Vec::new();
+    for &d in queries {
+        if d.0 > 0 {
+            qs.push(Query { max_start: d.0 - 1, min_end: d.1, target: d });
+        }
+        if let Some(e) = d.1.checked_add(1) {
+            qs.push(Query { max_start: d.0, min_end: e, target: d });
+        }
+    }
+    qs.sort_by_key(|q| q.max_start);
+
+    let mut tree: Vec<(usize, usize)> = vec![NONE; m + 1];
+    let mut best: std::collections::HashMap<Span, (usize, usize)> =
+        queries.iter().map(|&d| (d, NONE)).collect();
+    let mut next = 0;
+    for q in &qs {
+        while next < by_start.len() && nodes[by_start[next]].0 <= q.max_start {
+            let i = by_start[next];
+            let key = (nodes[i].1 - nodes[i].0, i);
+            let mut k = slot_of_end(nodes[i].1) + 1;
+            while k <= m {
+                if key < tree[k] {
+                    tree[k] = key;
+                }
+                k += k & k.wrapping_neg();
+            }
+            next += 1;
+        }
+        let lo = ends.partition_point(|&y| y < q.min_end);
+        if lo == m {
+            continue;
+        }
+        let mut k = m - lo; // slots 1..=m-lo hold ends >= min_end
+        let mut acc = NONE;
+        while k > 0 {
+            acc = acc.min(tree[k]);
+            k -= k & k.wrapping_neg();
+        }
+        let b = best.get_mut(&q.target).expect("query registered");
+        *b = (*b).min(acc);
+    }
+    best.into_iter()
+        .map(|(d, (_, i))| (d, (i != usize::MAX).then(|| nodes[i])))
+        .collect()
 }
 
 /// Whether `name` is an instance variable (`@x`, not `@@x` / `$x`).
@@ -563,6 +642,7 @@ impl DefLocalMarks {
             ivar_resets,
             cg_reads,
             cg_writes,
+            decision_gates: std::cell::OnceCell::new(),
         }
     }
 
@@ -633,6 +713,24 @@ impl DefLocalMarks {
             .filter(|d| d.1 <= span.1)
             .copied()
             .collect()
+    }
+
+    /// The GATE of decision span `d` (one of [`Self::decision_spans_within`]'s
+    /// spans): the smallest node span strictly enclosing `d` — the `if`,
+    /// `while`, `&&`/`||`, `case`/`when` construct the decision steers —
+    /// ties broken by arena order, `None` when no node encloses it.
+    ///
+    /// The answer is a pure function of `(ast, d)`. A per-decision arena scan
+    /// is O(nodes) per decision, which a 33k-line generated parser loop
+    /// turns into most of the file's runtime (rigor-rs#759), so the gates of
+    /// EVERY decision are answered at once, on first use, by an offline
+    /// dominance sweep: O((nodes + decisions) log nodes).
+    pub(crate) fn decision_gate(&self, ast: &LoweredAst, d: Span) -> Option<Span> {
+        self.decision_gates
+            .get_or_init(|| enclosing_gates(ast, &self.decisions))
+            .get(&d)
+            .copied()
+            .unwrap_or_else(|| enclosing_gates(ast, &[d]).get(&d).copied().flatten())
     }
 
     /// The nested `def`/`class`/`module` body spans inside `span` — writes
