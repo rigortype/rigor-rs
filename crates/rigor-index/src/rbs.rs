@@ -10167,6 +10167,11 @@ mod qualified_project_sig_tests;
 #[cfg(test)]
 mod overloading_reopen_tests;
 
+/// rigor-rs#1105: superclass-mismatch, duplicated-variable,
+/// type-application and unknown-alias definition-build failures.
+#[cfg(test)]
+mod structural_failure_tests;
+
 /// Issue #168: project `sig/` `use` directives, the `resolve-type-names`
 /// magic comment, and missing-referenced-type stubs — the acceptance rows a
 /// hand-built project probes.
