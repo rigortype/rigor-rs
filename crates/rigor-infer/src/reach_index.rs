@@ -31,6 +31,7 @@ use crate::reach::{
     edge_evaluates, has_non_local_target, proc_like_block, statement_sections,
     unevaluated_case_clause_spans, IvarScope,
 };
+use crate::span_index::SpanForest;
 use crate::Typer;
 
 /// `outer` contains `inner` — half-open byte spans, equal spans count.
@@ -118,6 +119,12 @@ pub(crate) struct ReachIndex {
     pub(crate) lambda_spans: Vec<Span>,
     /// The scope-shape nodes, in arena order.
     pub(crate) scopes: Vec<ScopeNode>,
+    /// Every span `local_reach` tests a `scopes` entry by for containing the
+    /// read (a def / lambda / loop span, a rescue clause span, a block body
+    /// extent), as a containment forest ...
+    scope_forest: SpanForest,
+    /// ... and, per forest entry, its `scopes` index (non-decreasing).
+    scope_forest_owner: Vec<u32>,
     /// Per bound name, the extents of the closures that bind it — the node
     /// set of `closure_bound_elsewhere` and of the `floored` test:
     /// `Node::Lambda { span, locals }` and `Node::Call { block_span:
@@ -239,6 +246,22 @@ fn build_scope_containers(
 }
 
 impl ReachIndex {
+    /// The `scopes` indices, ascending, of the entries one of whose tested
+    /// spans (see `scope_forest`) contains `use_span`. Every other entry's
+    /// arm in `local_reach`'s scope pass is a no-op for this read, so that
+    /// pass may visit only these, in the same order (rigor-rs#1107: a scan
+    /// of every scope per read was quadratic in a file of many methods).
+    pub(crate) fn scopes_around(&self, use_span: Span) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .scope_forest
+            .containing(use_span)
+            .into_iter()
+            .map(|i| self.scope_forest_owner[i as usize] as usize)
+            .collect();
+        out.dedup();
+        out
+    }
+
     /// One pass over the arena (plus [`unevaluated_case_clause_spans`]'s).
     fn build(ast: &LoweredAst) -> ReachIndex {
         let mut block_folds = BlockFoldSites::default();
@@ -463,6 +486,22 @@ impl ReachIndex {
                 (span.0, max_end)
             })
             .collect();
+        let mut scope_forest_spans: Vec<Span> = Vec::new();
+        let mut scope_forest_owner: Vec<u32> = Vec::new();
+        for (i, s) in scopes.iter().enumerate() {
+            let tested: &[Span] = match s {
+                ScopeNode::Def { span, .. }
+                | ScopeNode::Lambda { span }
+                | ScopeNode::Loop { span } => std::slice::from_ref(span),
+                ScopeNode::Rescue { clauses, .. } => clauses,
+                ScopeNode::Block { extent, .. } => std::slice::from_ref(extent),
+            };
+            for &t in tested {
+                scope_forest_spans.push(t);
+                scope_forest_owner.push(i as u32);
+            }
+        }
+        let scope_forest = SpanForest::new(scope_forest_spans);
         let mut by_start: Vec<(usize, NodeId)> =
             ast.iter().map(|(id, n)| (n.span().0, id)).collect();
         by_start.sort_unstable();
@@ -492,6 +531,8 @@ impl ReachIndex {
             def_spans,
             lambda_spans,
             scopes,
+            scope_forest,
+            scope_forest_owner,
             closures,
             closure_extents,
             closure_boundaries: RefCell::new(HashMap::new()),

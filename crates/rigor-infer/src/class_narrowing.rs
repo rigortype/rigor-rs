@@ -3641,19 +3641,21 @@ fn coarse_locals(ast: &LoweredAst, body: &[NodeId], index: &ReachIndex) -> HashS
     // to compute each method's empty coarse set (rigor-rs#980). The final
     // fixpoint is order-independent, so the range index's start order is
     // equivalent to the original arena walk here.
-    let nested: Vec<rigor_parse::Span> = index
-        .nodes_within(ast, (lo, hi))
-        .filter(|&id| {
-            matches!(
-                ast.get(id),
-                Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. }
-            )
-        })
-        .map(|id| ast.get(id).span())
-        .collect();
-    let inside = |sp: rigor_parse::Span| {
-        lo <= sp.0 && sp.1 <= hi && !nested.iter().any(|n| n.0 <= sp.0 && sp.1 <= n.1)
-    };
+    // A containment index, not a scan per node: the top-level body's range
+    // holds every method of the file (rigor-rs#1107).
+    let nested = crate::span_index::SpanCover::new(
+        index
+            .nodes_within(ast, (lo, hi))
+            .filter(|&id| {
+                matches!(
+                    ast.get(id),
+                    Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. }
+                )
+            })
+            .map(|id| ast.get(id).span())
+            .collect(),
+    );
+    let inside = |sp: rigor_parse::Span| lo <= sp.0 && sp.1 <= hi && !nested.covers(sp);
     // (name, Some(value)) — narrowable iff the value is; (name, None) —
     // unconditionally coarse.
     let mut bindings: Vec<(String, Option<NodeId>)> = Vec::new();
