@@ -2882,7 +2882,7 @@ pub(crate) struct IndexedFlow {
     /// depends on the AST and the links alone, never on the env, so a
     /// replayed mutation (`check_env_at` re-lands every in-span mutation
     /// per site) reuses the first walk's answer.
-    pub alias_reach_memo: std::cell::RefCell<HashMap<(rigor_parse::Span, String), Rc<[String]>>>,
+    pub alias_reach_memo: AliasReachMemo,
     /// Mutator calls the alias floor may trigger on (see
     /// [`AliasMutation`]), in every scope — the named `flow.mutations` /
     /// `slot_mutations` tables' filters do not apply to a mutation whose
@@ -3096,6 +3096,10 @@ pub(crate) fn collect_indexed_flow(ast: &LoweredAst) -> IndexedFlow {
     flow.alias_link_index = AliasLinkIndex::build(&flow.alias_links);
     flow
 }
+
+/// `(mutation span, name) -> reach` — see [`IndexedFlow::alias_reach_memo`].
+pub(crate) type AliasReachMemo =
+    std::cell::RefCell<HashMap<(rigor_parse::Span, String), Rc<[String]>>>;
 
 /// The copy links keyed by interned name — see
 /// [`IndexedFlow::alias_link_index`].
