@@ -2788,7 +2788,11 @@ fn analyze_files(
             && conformance_gate::lockfile_ok(root)
             && !root.join("rbs_collection.lock.yaml").exists()
             && cfg.collection_signature_dirs(root).is_empty()
-            && !["libraries", "bundler", "includes"].iter().any(|k| cfg.declares_key(k))
+            // Keys that feed the reference's RBS environment beyond `sig/`
+            // (`project_environment.rb`, `run_cache_key.rb`) decline the row.
+            && !["libraries", "bundler", "includes", "rbs_collection", "dependencies"]
+                .iter()
+                .any(|k| cfg.declares_key(k))
             && !conformance_gate::bundle_sources_present(
                 root,
                 std::env::var_os("HOME").as_deref(),
