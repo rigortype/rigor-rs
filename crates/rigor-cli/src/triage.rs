@@ -17,9 +17,12 @@
 //! project monkey-patch, H3 `gem-without-rbs`, H4 ActiveRecord relation): they key
 //! on ActiveSupport/ActiveRecord method tables, `:info` plugin-recognition
 //! notices, cross-file `project_definition_site` provenance, or `Array[…]`
-//! relation receivers that rigor-rs does not produce — so on a rigor-rs diagnostic
-//! set they never fire, and the reference (fed the same source) does not fire them
-//! either, so the ported subset is parity-faithful for rigor-rs-witnessable code.
+//! relation receivers. rigor-rs does not produce most of these, so on its
+//! diagnostic set they never fire. The exception is `project_definition_site`:
+//! `check` sets it since rigor-rs#185, so H2/H2K CAN fire on the reference for a
+//! cross-file project patch (`rigor triage a.rb calls.rb` prints
+//! `[likely project-monkey-patch-known]` there) while the port still files those
+//! diagnostics under `likely genuine-bugs` — an unported recogniser, not parity.
 //!
 //! ## Parity notes
 //!
