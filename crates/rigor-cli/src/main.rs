@@ -1849,6 +1849,30 @@ fn definition_build_demanded_in_file(
         return std::collections::BTreeSet::new();
     }
     let scopes = rigor_infer::lexical_scopes(ast);
+    let resolve_failing = |written: &str, prefix: &[String]| -> Option<&'static str> {
+        // Innermost lexical scope outward, then the root spelling.
+        // `lexical_scopes` entries are `Module.nesting` segments; a segment may
+        // itself contain `::` (`class A::B`), which joining preserves.
+        for depth in (0..=prefix.len()).rev() {
+            let candidate = if depth == 0 {
+                written.to_string()
+            } else {
+                format!("{}::{written}", prefix[..depth].join("::"))
+            };
+            if let Some(&hit) = failing.get(candidate.as_str()) {
+                return Some(hit);
+            }
+        }
+        failing.get(written).copied()
+    };
+    let prefix_at = |span: rigor_parse::Span| -> &[String] {
+        scopes
+            .iter()
+            .filter(|(s, _)| s.0 <= span.0 && span.1 <= s.1)
+            .min_by_key(|(s, _)| s.1 - s.0)
+            .map(|(_, prefix)| prefix.as_slice())
+            .unwrap_or(&[])
+    };
     let mut out = std::collections::BTreeSet::new();
     for (_, node) in ast.iter() {
         let Node::Call { receiver: Some(recv), span: call_span, .. } = node else {
@@ -1867,28 +1891,66 @@ fn definition_build_demanded_in_file(
             }
             continue;
         }
-        // Innermost lexical scope outward, then the root spelling. `lexical_scopes`
-        // entries are `Module.nesting` segments; a segment may itself contain
-        // `::` (`class A::B`), which joining preserves.
-        let prefix = scopes
-            .iter()
-            .filter(|(span, _)| span.0 <= call_span.0 && call_span.1 <= span.1)
-            .min_by_key(|(span, _)| span.1 - span.0)
-            .map(|(_, prefix)| prefix.as_slice())
-            .unwrap_or(&[]);
-        let mut matched = None;
-        for depth in (0..=prefix.len()).rev() {
-            let candidate = if depth == 0 {
-                written.to_string()
-            } else {
-                format!("{}::{written}", prefix[..depth].join("::"))
-            };
-            if let Some(&hit) = failing.get(candidate.as_str()) {
-                matched = Some(hit);
-                break;
-            }
+        if let Some(hit) = resolve_failing(written, prefix_at(*call_span)) {
+            out.insert(hit);
         }
-        if let Some(hit) = matched.or_else(|| failing.get(written).copied()) {
+    }
+
+    // A Ruby class body with a method-bearing member demands the class's
+    // instance definition upstream even without a `.new` call: typing the
+    // method/attribute definition binds `self`. A bare reopening does not.
+    // Only direct body members count; a nested class's methods are not the
+    // outer class's surface.
+    for (_, node) in ast.iter() {
+        let Node::ClassDef { name, rooted, self_anchored, body, span, .. } = node else {
+            continue;
+        };
+        if *self_anchored || name.is_empty() {
+            continue;
+        }
+        let member_demands = body.iter().any(|&child| match ast.get(child) {
+            Node::Definition { .. } => true,
+            Node::Call { receiver: None, method, args, .. }
+                if matches!(method.as_str(), "attr_reader" | "attr_writer" | "attr_accessor") =>
+            {
+                true
+            }
+            // `private def x` / `public def x` wrap the definition in one
+            // direct visibility call.
+            Node::Call { receiver: None, method, args, .. }
+                if matches!(method.as_str(), "private" | "public" | "protected" | "module_function") =>
+            {
+                args.iter().any(|&arg| matches!(ast.get(arg), Node::Definition { .. }))
+            }
+            _ => false,
+        });
+        if !member_demands {
+            continue;
+        }
+        let written = name.strip_prefix("::").unwrap_or(name);
+        if *rooted {
+            if let Some(&hit) = failing.get(written) {
+                out.insert(hit);
+            }
+            continue;
+        }
+        // `class Name` opens (or creates) the constant under the enclosing
+        // cref only; it never resolves lexically outward, so
+        // `module Outer; class Sub` is `Outer::Sub` even when `::Sub` fails.
+        // A compound header (`class A::B`) resolves `A` lexically; decline it.
+        if written.contains("::") {
+            continue;
+        }
+        // The class's own lexical scope includes the class itself; the cref
+        // is one nesting level outward.
+        let prefix = prefix_at(*span);
+        let outer = &prefix[..prefix.len().saturating_sub(1)];
+        let qualified = if outer.is_empty() {
+            written.to_string()
+        } else {
+            format!("{}::{written}", outer.join("::"))
+        };
+        if let Some(&hit) = failing.get(qualified.as_str()) {
             out.insert(hit);
         }
     }
@@ -2722,7 +2784,6 @@ fn analyze_files(
             && !definition_stage_panicked
             && cfg.pre_eval.is_empty()
             && core_root.is_none()
-            && (cfg.config_base_dir().is_none() || cfg.parity_text_ok())
             && cfg.target_ruby_supported()
             && conformance_gate::lockfile_ok(root)
             && !root.join("rbs_collection.lock.yaml").exists()
@@ -2942,6 +3003,11 @@ fn definition_build_advice(error_class: &str, member: Option<&str>) -> String {
             "Two declarations of the class name different superclasses; make them name the same \
              one, or leave the superclass off every declaration but one (a reopening needs none), \
              to restore type coverage."
+                .to_string()
+        }
+        ("RBS::GenericParameterMismatchError", _) => {
+            "Two signature sources declare the class with a different number of type parameters; \
+             make the declarations agree (`rbs validate`) to restore type coverage."
                 .to_string()
         }
         _ => {

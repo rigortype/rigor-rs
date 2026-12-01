@@ -2453,6 +2453,20 @@ impl CoreData {
     /// are loaded, and none of (a)/(b) defines `method`. If the class is unknown,
     /// its chain is incomplete, or any base class is missing ⇒ `true`.
     pub fn class_has_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        // A project-introduced class/module whose INSTANCE definition cannot
+        // build (a class mixed in, a module superclass, an undeclared module
+        // self-type on the chain …) reads `Dynamic[top]` on the reference for
+        // singleton calls too (`C.zzz` stays silent beside the
+        // `rbs.coverage.definition-build-failed` row), so absence is
+        // inconclusive here. The reconstructed failure facts also cover the
+        // singleton-only links (`extend M` with an undeclared self-type).
+        if self.qualified_project_sig_classes.contains(class_name)
+            && (!self.project_sig_chain_ok(class_name)
+                || self.definition_build_facts.failures.contains_key(class_name)
+                || self.definition_build_facts.unclassified.contains(class_name))
+        {
+            return true;
+        }
         // ADR-0042 Slice 2: a QUALIFIED name (`ERB::Util`) is absent from the
         // short-key `classes` map but present in the qualified registry — route
         // it to the qualified singleton resolution. A top-level name (its own
@@ -3479,6 +3493,20 @@ impl CoreData {
             *ok = false;
             return;
         }
+        // A project module whose self-type clause cannot build collapses the
+        // definition on the reference (`RBS::NoSelfTypeFoundError` and kin),
+        // so its surface — and every includer's — is inconclusive rather than
+        // proven-empty. Restricted to project-introduced entries: the bundled
+        // surface uses self-type shapes this slice does not fully elaborate.
+        if self.qualified_project_sig_classes.contains(key)
+            && entry
+                .self_types_written
+                .iter()
+                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
+        {
+            *ok = false;
+            return;
+        }
         if !seen.insert(key) {
             return;
         }
@@ -3499,7 +3527,13 @@ impl CoreData {
         // See `collect`: a PREPENDED module precedes the prepending class.
         for (w, ctx) in &entry.prepends_written {
             match self.resolve_written_ref(w, ctx) {
-                Some(m) => self.collect_qualified(m, order, seen, on_stack, ok, false),
+                Some(m) => {
+                    if self.qualified.get(m).is_some_and(|e| !e.is_module) {
+                        *ok = false;
+                        return;
+                    }
+                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                }
                 None => {
                     *ok = false;
                     return;
@@ -3512,7 +3546,13 @@ impl CoreData {
         order.push(key);
         for (w, ctx) in &entry.includes_written {
             match self.resolve_written_ref(w, ctx) {
-                Some(m) => self.collect_qualified(m, order, seen, on_stack, ok, false),
+                Some(m) => {
+                    if self.qualified.get(m).is_some_and(|e| !e.is_module) {
+                        *ok = false;
+                        return;
+                    }
+                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                }
                 None => {
                     *ok = false;
                     return;
