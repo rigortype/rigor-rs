@@ -1139,7 +1139,12 @@ impl Config {
         // collection copy; issue #170: so do the libraries and vendored gems
         // the run already loads (`collection_skip_gem_names`).
         let mut skip = self.project_path_gems(project_root, lock);
-        skip.extend(crate::rbs_collection::skipped_gem_names());
+        skip.extend(crate::rbs_collection::skipped_gem_names(
+            &self.libraries,
+            self.rbs_collection.lockfile.as_deref().map(Path::new),
+            project_root,
+            self.rbs_collection.auto_detect,
+        ));
         crate::rbs_collection::discover_skipping(
             self.rbs_collection.lockfile.as_deref().map(Path::new),
             project_root,

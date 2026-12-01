@@ -32,6 +32,10 @@ pub struct BundledPlugin {
     /// reference then still types these calls, so the port must not read
     /// them as undefined. Wider than the rules' gates, which is only silence.
     pub ruby_tier_rbs: Option<&'static str>,
+    /// ADR-26 manifest `open_receivers:` — classes whose surface reaches past
+    /// any signature. The ADR-72 overlay twin names the same classes
+    /// (reference `GEM_OVERLAY_OPEN_RECEIVERS`).
+    pub open_receivers: &'static [&'static str],
 }
 
 /// `rigor-activesupport-core-ext` — the highest-leverage Rails plugin. A
@@ -50,6 +54,7 @@ pub const ACTIVESUPPORT_CORE_EXT: BundledPlugin = BundledPlugin {
         )),
     )],
     ruby_tier_rbs: Some(ACTIVESUPPORT_CORE_EXT_RUBY_TIER),
+    open_receivers: &["ActiveSupport::Duration", "ActiveSupport::Concern"],
 };
 
 /// `ActivesupportCoreExt`'s `dynamic_return` rules: `DURATION_MULTIPLIERS`

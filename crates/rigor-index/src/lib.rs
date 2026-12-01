@@ -214,6 +214,14 @@ impl CoreIndex {
         self.data.conformance_surface_dump()
     }
 
+    /// ADR-26: whether a loaded plugin or ADR-72 overlay declares
+    /// `class_name` open (`open_receivers:`) — its surface reaches past any
+    /// signature, so `call.undefined-method` and the inherited-signature
+    /// checks decline on it. Holds even when the plugin's file stood down.
+    pub fn plugin_open_receiver(&self, class_name: &str) -> bool {
+        self.data.open_receiver(class_name)
+    }
+
     /// Which RBS signature source backs this index (embedded vendored set, the
     /// `RIGOR_RBS_CORE_DIR` override, or the conservative stub). Surfaced by
     /// `rigor doctor` so the standalone-vs-override coverage state is observable
@@ -933,6 +941,54 @@ mod tests {
         assert!(by_gem.class_has_method("String", "squish"));
         assert_eq!(by_gem.method_return("String", "squish"), Some("String"));
         assert!(by_gem.class_has_singleton_method("Time", "current"));
+    }
+
+    /// Issue #170 — `add_deferred_signatures`: a plugin file declaring a
+    /// class at a generic arity another source declared first stands down
+    /// whole; equal arity keeps it. A `plugins:` entry keeps its Ruby
+    /// side's selectors, an overlay does not; both keep `open_receivers:`.
+    #[test]
+    fn plugin_file_stands_down_on_generic_arity_clash() {
+        let dir = std::env::temp_dir().join(format!("rigor-standdown-{}", std::process::id()));
+        let write = |name: &str, rbs: &str| {
+            let d = dir.join(name);
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("x.rbs"), rbs).unwrap();
+            vec![d]
+        };
+        let clash = write("clash", "module ActiveSupport\n  class Duration[T]\n  end\nend\n");
+        let equal = write("equal", "module ActiveSupport\n  class Duration\n  end\nend\n");
+        let id = vec!["activesupport-core-ext".to_string()];
+        if !CoreIndex::new().knows_class("String") {
+            return; // stub fallback.
+        }
+
+        let configured = CoreIndex::for_project_overlays(&id, &[], &clash, &[], None);
+        assert!(!configured.class_has_method("String", "squish"));
+        assert!(configured.class_has_method("Integer", "minutes"));
+        assert!(configured.class_has_method("Hash", "symbolize_keys"));
+        assert_eq!(configured.method_arity("Integer", "minutes"), None);
+        assert!(configured.plugin_open_receiver("ActiveSupport::Duration"));
+        assert!(configured.plugin_open_receiver("::ActiveSupport::Concern"));
+
+        let overlay = CoreIndex::for_project_overlays(&[], &id, &clash, &[], None);
+        assert!(!overlay.class_has_method("String", "squish"));
+        assert!(!overlay.class_has_method("Integer", "minutes"));
+        assert!(overlay.plugin_open_receiver("ActiveSupport::Duration"));
+
+        // A dependency (collection / bundle) declaration counts the same.
+        let dep = CoreIndex::for_project_overlays(&[], &id, &[], &clash, None);
+        assert!(!dep.class_has_method("String", "squish"));
+
+        for kept in [
+            CoreIndex::for_project_overlays(&[], &id, &equal, &[], None),
+            CoreIndex::for_project_overlays(&[], &id, &[], &[], None),
+        ] {
+            assert!(kept.class_has_method("String", "squish"));
+        }
+        assert!(!CoreIndex::new().plugin_open_receiver("ActiveSupport::Duration"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

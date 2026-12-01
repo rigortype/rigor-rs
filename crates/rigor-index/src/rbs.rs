@@ -1323,6 +1323,12 @@ pub struct CoreData {
     /// chain's `type_call` asked the same `("Array", "push")` queries once
     /// per level.
     method_memo: Mutex<HashMap<&'static str, MethodMemo>>,
+    /// ADR-26 — the `open_receivers:` of every loaded plugin or ADR-72
+    /// overlay (reference `registry.open_receiver?` and
+    /// `GEM_OVERLAY_OPEN_RECEIVERS` behind `gem_overlay_loaded?`). Kept when
+    /// the plugin's file stands down (issue #170): both gates ask whether
+    /// the plugin or overlay is loaded, not whether its declaration built.
+    open_receivers: Vec<&'static str>,
 }
 
 impl CoreData {
@@ -1805,6 +1811,10 @@ impl CoreData {
                 definition_build_facts: DefinitionBuildFacts::default(),
                 ancestors_memo: Mutex::new(HashMap::new()),
                 method_memo: Mutex::new(HashMap::new()),
+                open_receivers: plugins
+                    .iter()
+                    .flat_map(|(p, _)| p.open_receivers.iter().copied())
+                    .collect(),
             };
             data.definition_build_facts = data.compute_definition_build_facts(&definition_tracking);
             return data;
@@ -5839,11 +5849,17 @@ impl CoreData {
             definition_build_facts: DefinitionBuildFacts::default(),
             ancestors_memo: Mutex::new(HashMap::new()),
             method_memo: Mutex::new(HashMap::new()),
+            open_receivers: Vec::new(),
         }
     }
 
     /// The signature source this data was built from (embedded / override /
     /// stub) — surfaced by `rigor doctor` (audit-R1).
+    pub fn open_receiver(&self, class_name: &str) -> bool {
+        let bare = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.open_receivers.contains(&bare)
+    }
+
     pub fn source(&self) -> &RbsSource {
         &self.source
     }
