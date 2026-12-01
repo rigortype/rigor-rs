@@ -63,9 +63,9 @@ ruby-rbs-sys = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 # The libyaml serde_yaml drives (0.2.11, already in Cargo.lock as its
-# dependency): a rejected `.rigor.yml` is re-parsed through it to read the
-# error's `context_mark`/`problem`/`context` the way Psych's `make_exception`
-# does, which serde_yaml's `Error` does not expose (`config/psych_error.rs`).
+# dependency): `.rigor.yml` and the baseline are parsed through it at the
+# EVENT level and loaded by a port of Psych's visitor (`psych_doc.rs`,
+# ADR-0048) — serde_yaml only carries the loaded `Value`s.
 unsafe-libyaml = "0.2"
 glob = "0.3"
 # SARIF output is built as a serde_json::Value tree (already in Cargo.lock).
