@@ -465,8 +465,11 @@ fn plugin_arity_standdown_compares_against_the_first_non_plugin_declaration() {
         std::fs::remove_dir_all(dir).ok();
         got
     };
-    // Oracle: the plugin stands down, `present?` goes missing too — silent here.
-    assert!(run("module ActiveSupport\n  class Duration[T]\n  end\nend\n").is_empty());
+    // Oracle: the plugin stands down, so `present?` goes missing too. Issue
+    // #170 drops the file from the main index as well, so the row is exact.
+    let got = run("module ActiveSupport\n  class Duration[T]\n  end\nend\n");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("2 required methods: `#present?`, `#closed?`"), "{got:?}");
     // Control (oracle-identical): same arity, the plugin loads, `present?` is provided.
     let got = run("module ActiveSupport\n  class Duration\n  end\nend\n");
     assert_eq!(got.len(), 1, "{got:?}");
