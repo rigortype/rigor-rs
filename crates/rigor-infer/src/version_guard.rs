@@ -287,9 +287,13 @@ fn read_operand(ast: &LoweredAst, node: NodeId, runtime: &RubyRuntime) -> Option
         return None;
     }
     match ast.get(node) {
-        Node::StringLit { value, broken: None, .. } => {
-            Some(Operand::LiteralString(value.clone()))
-        }
+        // A broken-UTF-8 literal keeps its lossy `value` here, and that is
+        // exact (rigor-rs#280): its partner is always an ASCII runtime string
+        // (two literals decline in `decide`). Against ASCII, the first
+        // non-ASCII byte sorts above in both the raw and the U+FFFD spelling,
+        // equality is false either way, and `Gem::Version.correct?` rejects
+        // both.
+        Node::StringLit { value, .. } => Some(Operand::LiteralString(value.clone())),
         Node::ConstantRead { name, dynamic_base, .. } => {
             // Upstream `152f7c9f` (#883, `v0.3.9`) stopped dispatching on the
             // Prism node CLASS and dispatches on the RESOLVED name instead:

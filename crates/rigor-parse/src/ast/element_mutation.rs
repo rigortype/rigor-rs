@@ -89,6 +89,9 @@ pub enum ElementReadStep {
     Sym(String),
     /// A literal String key (`h["a"]`) — `KeyStep`.
     Str(String),
+    /// A literal String key whose bytes are not valid UTF-8 (`h["\xFF"]`),
+    /// kept exact so it selects only its own key (rigor-rs#280).
+    BrokenStr(Vec<u8>),
     /// Any other index expression — `:all`, a position not statically
     /// known (a local, a `true`, a splat, an interpolated string).
     All,
@@ -108,11 +111,11 @@ fn index_step(node: &PrismNode<'_>) -> ElementReadStep {
     } else if let Some(sym) = node.as_symbol_node() {
         ElementReadStep::Sym(String::from_utf8_lossy(sym.unescaped()).into_owned())
     } else if let Some(s) = node.as_string_node() {
-        // Invalid UTF-8 is `:all`: a lossy decode would merge distinct keys
-        // (rigor-rs#280).
+        // Invalid UTF-8 keeps its exact bytes: a lossy decode would merge
+        // distinct keys (rigor-rs#280).
         match std::str::from_utf8(s.unescaped()) {
             Ok(key) => ElementReadStep::Str(key.to_owned()),
-            Err(_) => ElementReadStep::All,
+            Err(_) => ElementReadStep::BrokenStr(s.unescaped().to_vec()),
         }
     } else {
         ElementReadStep::All

@@ -200,6 +200,7 @@ fn key_step(key: &ShapeKey) -> ElementReadStep {
         ShapeKey::Int(i) => ElementReadStep::Index(Some(*i)),
         ShapeKey::Sym(s) => ElementReadStep::Sym(s.clone()),
         ShapeKey::Str(s) => ElementReadStep::Str(s.clone()),
+        ShapeKey::BrokenStr(b) => ElementReadStep::BrokenStr(b.clone()),
         _ => ElementReadStep::All,
     }
 }
@@ -4952,9 +4953,10 @@ impl<'i> Typer<'i> {
                             _ => return None,
                         }
                     }
-                    ElementReadStep::Sym(_) | ElementReadStep::Str(_) | ElementReadStep::All => {
-                        (0..size).collect()
-                    }
+                    ElementReadStep::Sym(_)
+                    | ElementReadStep::Str(_)
+                    | ElementReadStep::BrokenStr(_)
+                    | ElementReadStep::All => (0..size).collect(),
                 };
                 let mut out = elements.clone();
                 let mut widened_any = false;
@@ -4977,6 +4979,11 @@ impl<'i> Typer<'i> {
                     ElementReadStep::Str(k) => members
                         .iter()
                         .position(|mem| matches!(&mem.key, ShapeKey::Str(s) if s == k))
+                        .into_iter()
+                        .collect(),
+                    ElementReadStep::BrokenStr(k) => members
+                        .iter()
+                        .position(|mem| matches!(&mem.key, ShapeKey::BrokenStr(b) if b == k))
                         .into_iter()
                         .collect(),
                     // A position names no key of a `HashShape` —
