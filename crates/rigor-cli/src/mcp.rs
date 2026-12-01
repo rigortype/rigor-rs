@@ -110,9 +110,11 @@ fn run_stdio(config_path: Option<&str>) -> Result<(), String> {
     // configuration error, as in `check`; a valid one replaces the embedded core.
     let core_root = cfg.validate_core_root().map_err(|m| format!("rigor: {m}"))?;
     let root = std::path::Path::new(".");
+    let (configured, overlays) = cfg.effective_plugin_sets(root);
     let ctx = ServerContext {
-        index: CoreIndex::for_project_core(
-            &cfg.effective_plugins(root),
+        index: CoreIndex::for_project_overlays(
+            &configured,
+            &overlays,
             &cfg.signature_dirs(),
             &cfg.dependency_signature_dirs(root),
             core_root.as_deref(),

@@ -29,6 +29,33 @@ fn is_skipped_source_type(source_type: &str) -> bool {
     source_type == "stdlib"
 }
 
+/// The `data/vendored_gem_sigs/` directories the reference loads into every
+/// run — `RbsLoader.vendored_gem_names` minus the `RequiredFeatures`-gated
+/// ones (`prime`), which stand down for another copy instead. A pin surface:
+/// `vendored_gem_names_match_the_pin` diffs it against the submodule.
+const VENDORED_GEM_NAMES: &[&str] = &[
+    "ast", "bcrypt", "bundler", "cgi", "did_you_mean", "idn-ruby", "mysql2",
+    "nokogiri", "pg", "prism", "racc", "redis", "rubygems",
+];
+
+/// Issue #170 — reference `Environment#collection_skip_gem_names`: the gem
+/// names whose `rbs collection` copy must not load because the run already
+/// loads that library's RBS from elsewhere — `LibraryProbe.loadable` over the
+/// library list (`DEFAULT_LIBRARIES` + `libraries:` + the lockfile's `stdlib`
+/// entries) and every non-gated vendored directory.
+///
+/// Only the `DEFAULT_LIBRARIES` part of `loadable` is modelled: a further
+/// `libraries:` / `stdlib`-entry name counts only when the host's `rbs` ships
+/// it (`has_library?`), which the port does not load, so its collection copy
+/// stays loaded as before.
+pub fn skipped_gem_names() -> BTreeSet<String> {
+    rigor_index::DEFAULT_LIBRARIES
+        .iter()
+        .chain(VENDORED_GEM_NAMES)
+        .map(|n| (*n).to_string())
+        .collect()
+}
+
 /// Discover the per-gem RBS directories declared in a project's
 /// `rbs_collection.lock.yaml`. Returns every existing
 /// `<collection_root>/<name>/<version>/` directory whose lockfile entry has a
@@ -320,6 +347,24 @@ mod tests {
             std::fs::write(dir.join("g.rbs"), "class G\nend\n").unwrap();
         }
         root
+    }
+
+    #[test]
+    fn vendored_gem_names_match_the_pin() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../reference/rigor/data/vendored_gem_sigs");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return; // submodule not populated
+        };
+        let mut pinned: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            // `RequiredFeatures::VENDORED_DIRS` — gated, so not skipped.
+            .filter(|n| n != "prime")
+            .collect();
+        pinned.sort_unstable();
+        assert_eq!(VENDORED_GEM_NAMES, pinned);
     }
 
     #[test]

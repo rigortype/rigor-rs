@@ -25,6 +25,13 @@ pub struct BundledPlugin {
     pub id: &'static str,
     /// The plugin's vendored RBS payload, `(name, contents)` per file.
     pub rbs: &'static [(&'static str, &'static str)],
+    /// Issue #170 — the selectors the plugin's Ruby `dynamic_return` rules
+    /// answer above RBS dispatch, each declared `(?) -> untyped` on the
+    /// receiver classes those rules admit. Loaded only when a `plugins:`
+    /// entry (not an RBS-only gem overlay) had a file stand down: the
+    /// reference then still types these calls, so the port must not read
+    /// them as undefined. Wider than the rules' gates, which is only silence.
+    pub ruby_tier_rbs: Option<&'static str>,
 }
 
 /// `rigor-activesupport-core-ext` — the highest-leverage Rails plugin. A
@@ -42,7 +49,38 @@ pub const ACTIVESUPPORT_CORE_EXT: BundledPlugin = BundledPlugin {
             "/vendor/plugins/activesupport-core-ext/active_support/core_ext.rbs"
         )),
     )],
+    ruby_tier_rbs: Some(ACTIVESUPPORT_CORE_EXT_RUBY_TIER),
 };
+
+/// `ActivesupportCoreExt`'s `dynamic_return` rules: `DURATION_MULTIPLIERS`
+/// on a numeric receiver (`Integer` / `Float` / `Numeric`), and
+/// `symbolize_keys` / `to_options` on a `Hash`. The `+ - *` rule only
+/// retypes core operators, which exist without the plugin.
+const ACTIVESUPPORT_CORE_EXT_RUBY_TIER: &str = "\
+class Numeric
+  def second: (?) -> untyped
+  def seconds: (?) -> untyped
+  def minute: (?) -> untyped
+  def minutes: (?) -> untyped
+  def hour: (?) -> untyped
+  def hours: (?) -> untyped
+  def day: (?) -> untyped
+  def days: (?) -> untyped
+  def week: (?) -> untyped
+  def weeks: (?) -> untyped
+  def fortnight: (?) -> untyped
+  def fortnights: (?) -> untyped
+  def month: (?) -> untyped
+  def months: (?) -> untyped
+  def year: (?) -> untyped
+  def years: (?) -> untyped
+end
+
+class Hash[unchecked out K, unchecked out V]
+  def symbolize_keys: (?) -> untyped
+  def to_options: (?) -> untyped
+end
+";
 
 /// All bundled plugins, for iteration in tests / future dispatch.
 const ALL: &[&BundledPlugin] = &[&ACTIVESUPPORT_CORE_EXT];

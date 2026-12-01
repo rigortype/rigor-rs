@@ -39,6 +39,9 @@ pub use rbs::{
 /// The build-time-embedded vendored RBS `(path, contents)` table — sig-gen
 /// reads the declared type parameters of a reopened generic class from it.
 pub use rbs::EMBEDDED_RBS;
+/// The reference's `Environment::DEFAULT_LIBRARIES`: the stdlib libraries
+/// every run loads on top of `core/`.
+pub use rbs::DEFAULT_LIBRARIES;
 pub use rbs::{
     parse_conforms_to, ConformanceFinding, ConformanceKind, RBS_EXTENDED_UNRESOLVED,
     UNSATISFIED_CONFORMANCE,
@@ -167,6 +170,33 @@ impl CoreIndex {
             .collect();
         Self {
             data: rbs::CoreData::load_for_project_core(
+                &resolved,
+                sig_dirs,
+                collection_dirs,
+                core_root,
+            ),
+        }
+    }
+
+    /// [`Self::for_project_core`] with the ADR-72 gem overlays apart from the
+    /// `plugins:` entries: an overlay loads RBS only, so when its file stands
+    /// down on a generic-arity clash (issue #170) none of the plugin's Ruby
+    /// side stays behind it. Unknown ids are ignored, as there.
+    pub fn for_project_overlays(
+        configured: &[String],
+        overlays: &[String],
+        sig_dirs: &[std::path::PathBuf],
+        collection_dirs: &[std::path::PathBuf],
+        core_root: Option<&std::path::Path>,
+    ) -> Self {
+        let resolved: Vec<(&'static plugins::BundledPlugin, bool)> = configured
+            .iter()
+            .map(|id| (id, true))
+            .chain(overlays.iter().map(|id| (id, false)))
+            .filter_map(|(id, ruby_side)| plugins::bundled_plugin(id).map(|p| (p, ruby_side)))
+            .collect();
+        Self {
+            data: rbs::CoreData::load_for_project_deferred(
                 &resolved,
                 sig_dirs,
                 collection_dirs,

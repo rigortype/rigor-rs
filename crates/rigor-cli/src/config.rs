@@ -1136,8 +1136,10 @@ impl Config {
         lock: &crate::bundler::Lock,
     ) -> Vec<std::path::PathBuf> {
         // Upstream v0.4.7 (#2441): the project's own `path:` gems skip their
-        // collection copy.
-        let skip = self.project_path_gems(project_root, lock);
+        // collection copy; issue #170: so do the libraries and vendored gems
+        // the run already loads (`collection_skip_gem_names`).
+        let mut skip = self.project_path_gems(project_root, lock);
+        skip.extend(crate::rbs_collection::skipped_gem_names());
         crate::rbs_collection::discover_skipping(
             self.rbs_collection.lockfile.as_deref().map(Path::new),
             project_root,
@@ -1476,7 +1478,18 @@ impl Config {
     /// lockfile this equals the activating `plugins:` entries.
     #[must_use]
     pub fn effective_plugins(&self, project_root: &Path) -> Vec<String> {
-        let mut plugins = self.plugin_resolution(project_root).activated;
+        let (mut plugins, overlays) = self.effective_plugin_sets(project_root);
+        plugins.extend(overlays);
+        plugins
+    }
+
+    /// [`Self::effective_plugins`] split into the activating `plugins:`
+    /// entries and the auto-detected ADR-72 overlays not already among them
+    /// — the two load differently once a file stands down (issue #170).
+    #[must_use]
+    pub fn effective_plugin_sets(&self, project_root: &Path) -> (Vec<String>, Vec<String>) {
+        let plugins = self.plugin_resolution(project_root).activated;
+        let mut overlays: Vec<String> = Vec::new();
         let lock = crate::bundler::locked_gems(&self.bundler, project_root);
         let bundle = crate::bundler::discover(&self.bundler, project_root, &lock);
         let collection = self.collection_signature_dirs_for(project_root, &lock);
@@ -1489,11 +1502,11 @@ impl Config {
             &collection,
             &project_gems,
         ) {
-            if !plugins.iter().any(|p| p == &overlay) {
-                plugins.push(overlay);
+            if !plugins.iter().any(|p| p == &overlay) && !overlays.contains(&overlay) {
+                overlays.push(overlay);
             }
         }
-        plugins
+        (plugins, overlays)
     }
 
     /// The `.rigor.yml` `rigor_rs.ruby` value (ADR-0036), if set — the config
