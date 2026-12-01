@@ -2983,7 +2983,9 @@ fn float_cmp(a: f64, args: &[Scalar]) -> Option<Scalar> {
                 std::cmp::Ordering::Equal
             })))
         }
-        [Scalar::Str(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil] => Some(Scalar::Nil),
+        [Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil] => {
+            Some(Scalar::Nil)
+        }
         _ => None,
     }
 }

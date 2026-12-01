@@ -1896,8 +1896,8 @@ impl<'i> Typer<'i> {
             ) || matches!(
                 interner.get(pred_ty),
                 Type::Constant(
-                    Scalar::Int(_) | Scalar::Float(_) | Scalar::Str(_) | Scalar::Sym(_)
-                        | Scalar::Bool(true)
+                    Scalar::Int(_) | Scalar::Float(_) | Scalar::Str(_) | Scalar::BrokenStr(_)
+                        | Scalar::Sym(_) | Scalar::Bool(true)
                 )
             );
             let falsey = matches!(

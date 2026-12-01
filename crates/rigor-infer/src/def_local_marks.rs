@@ -944,7 +944,7 @@ impl DefLocalMarks {
 /// fact the call may falsify.
 fn mutation_stable(interner: &Interner, ty: TypeId) -> bool {
     match interner.get(ty) {
-        Type::Constant(Scalar::Str(_)) => false,
+        Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => false,
         Type::Constant(_)
         | Type::IntegerRange { .. }
         | Type::Singleton(_)

@@ -78,7 +78,7 @@ fn static_range_compatible(left: &Scalar, right: &Scalar) -> bool {
         return false;
     }
     (numeric(left) && numeric(right))
-        || (matches!(left, Scalar::Str(_)) && matches!(right, Scalar::Str(_)))
+        || (left.string_bytes().is_some() && right.string_bytes().is_some())
 }
 
 /// The syntactic write/mention census `ClauseWidening` walks
@@ -1215,7 +1215,7 @@ impl<'i> Typer<'i> {
             _ => None,
         };
         let (entry_class, entry_pinned) = match interner.get(entry) {
-            Type::Constant(Scalar::Str(_)) => ("String", true),
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => ("String", true),
             Type::Constant(Scalar::Int(_) | Scalar::BigInt(_)) => ("Integer", true),
             Type::Constant(Scalar::Float(_)) => ("Float", true),
             Type::Tuple(_) => ("Array", false),
@@ -1230,7 +1230,7 @@ impl<'i> Typer<'i> {
             v,
             Type::Constant(Scalar::Nil | Scalar::Bool(_) | Scalar::Sym(_))
         );
-        let pinned_str = matches!(v, Type::Constant(Scalar::Str(_)));
+        let pinned_str = matches!(v, Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)));
         let pinned_numeric = matches!(
             v,
             Type::Constant(Scalar::Int(_) | Scalar::BigInt(_) | Scalar::Float(_))
@@ -4654,7 +4654,7 @@ impl<'i> Typer<'i> {
             Type::Tuple(_) | Type::HashShape(_) | Type::DataInstance { .. } => true,
             // A String literal is mutable; every other literal scalar
             // (Integer, Symbol, nil, true/false) is not.
-            Type::Constant(rigor_types::Scalar::Str(_)) => true,
+            Type::Constant(rigor_types::Scalar::Str(_) | rigor_types::Scalar::BrokenStr(_)) => true,
             Type::Constant(_) | Type::IntegerRange { .. } | Type::Bottom | Type::Void => {
                 false
             }
@@ -7019,7 +7019,13 @@ impl<'i> Typer<'i> {
     ) -> Option<Scalar> {
         let ty = self.type_of(ast, id, env, interner);
         match interner.get(ty) {
-            Type::Constant(s @ (Scalar::Int(_) | Scalar::BigInt(_) | Scalar::Float(_) | Scalar::Str(_))) => {
+            Type::Constant(
+                s @ (Scalar::Int(_)
+                | Scalar::BigInt(_)
+                | Scalar::Float(_)
+                | Scalar::Str(_)
+                | Scalar::BrokenStr(_)),
+            ) => {
                 Some(s.clone())
             }
             _ => None,
@@ -9054,7 +9060,9 @@ impl<'i> Typer<'i> {
             // the String table applies: the pinned value is what the mutation
             // falsifies, and no other Constant carrier has a value an
             // in-place call can change.
-            Type::Constant(Scalar::Str(_)) if STRING_MUTATORS.contains(&method) => {
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_))
+                if STRING_MUTATORS.contains(&method) =>
+            {
                 mint("String", interner)
             }
             // `StringMutation.widen_refined` (string_mutation.rb): a

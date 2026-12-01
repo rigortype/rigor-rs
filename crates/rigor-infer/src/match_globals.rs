@@ -236,7 +236,9 @@ impl<'i> Typer<'i> {
                 members.iter().all(|&m| self.match_receiver_kind_ok(m, interner))
             }
             Type::Dynamic(f) => matches!(interner.get(*f), Type::Top),
-            Type::Constant(Scalar::Str(_) | Scalar::Sym(_) | Scalar::Nil) => true,
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Nil) => {
+                true
+            }
             Type::Nominal { .. } => matches!(
                 self.index.class_name_of(interner, ty),
                 Some("String" | "Symbol" | "NilClass")
