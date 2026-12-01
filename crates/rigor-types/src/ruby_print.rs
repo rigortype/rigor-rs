@@ -208,6 +208,15 @@ pub fn ruby_printable(c: char) -> bool {
         .is_err()
 }
 
+/// Whether `c` may appear bare in an inspected Symbol name (the non-ASCII
+/// half of `is_identchar` plus `Symbol#inspect`'s printable check): every
+/// [`ruby_printable`] scalar, plus U+0085 (NEL), which `String#inspect`
+/// escapes but `:"a\u0085b".inspect` prints bare. A scan of every scalar on
+/// the pinned Ruby finds no other difference (rigor-rs#493 review).
+pub fn ruby_symbol_printable(c: char) -> bool {
+    c == '\u{85}' || ruby_printable(c)
+}
+
 /// The `\u` escape Ruby's `String#inspect` prints for a non-printable
 /// scalar: `\uXXXX` in the BMP, `\u{XXXXX}` above it.
 pub fn ruby_unicode_escape(c: char) -> String {
@@ -246,6 +255,13 @@ mod tests {
             assert!(ruby_printable(char::from_u32(cp).unwrap()), "{cp:X}");
         }
         assert!(!ruby_printable('\x7f') && !ruby_printable('\x1f') && ruby_printable('~'));
+    }
+
+    #[test]
+    fn symbol_printable_adds_only_nel() {
+        assert!(ruby_symbol_printable('\u{85}') && !ruby_printable('\u{85}'));
+        assert!(!ruby_symbol_printable('\u{84}') && !ruby_symbol_printable('\u{2028}'));
+        assert!(ruby_symbol_printable('\u{200E}'));
     }
 
     #[test]

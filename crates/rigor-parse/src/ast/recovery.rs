@@ -273,10 +273,6 @@ fn collect_recoverable<'pr>(
             self.joined -= 1;
         }
 
-        /// Visit `f` where the reference DISCARDS the position's post-scope
-        /// or never evaluates it — see [`Recovered::blocked`]. The join
-        /// mark is cleared too: an inner joiner cannot re-arm a widening
-        /// that never reaches the merge.
         /// [`Self::suppressed_subtree`] for a `def` / `class` / `module` /
         /// `class <<` body, with its `locals` shadowing the enclosing scope
         /// (added to [`Recovered::bound`]).
@@ -295,6 +291,10 @@ fn collect_recoverable<'pr>(
             self.bound.truncate(mark);
         }
 
+        /// Visit `f` where the reference DISCARDS the position's post-scope
+        /// or never evaluates it — see [`Recovered::blocked`]. The join
+        /// mark is cleared too: an inner joiner cannot re-arm a widening
+        /// that never reaches the merge.
         fn blocked_subtree(&mut self, f: impl FnOnce(&mut Self)) {
             let saved = std::mem::replace(&mut self.joined, 0);
             self.blocked += 1;
