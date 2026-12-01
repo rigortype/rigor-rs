@@ -4577,7 +4577,30 @@ impl CoreData {
             return None;
         }
         let (chain, _) = self.ancestors(class_name);
+        if self.chain_has_unbuildable(class_name, &chain) {
+            return None;
+        }
         self.lookup_on_chain(&chain, method).and_then(|(_, arity, _)| arity)
+    }
+
+    /// rigor-rs#1105: whether the instance chain of `class_name` passes
+    /// through a class whose instance definition the reference cannot build.
+    /// The reference fails the descendant's build with it (`Dynamic[top]`), so
+    /// a member signature found further up the chain must not answer for the
+    /// receiver: the unbuildable class's own (blanked) override would
+    /// otherwise fall through to its superclass's signature. A `def_nil`
+    /// ancestor (the param-mismatch family) keeps descendants buildable, as in
+    /// [`Self::collect`].
+    fn chain_has_unbuildable(&self, class_name: &str, chain: &[&'static str]) -> bool {
+        let receiver = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.get(receiver).is_some_and(|e| e.instance_unbuildable) {
+            return true;
+        }
+        chain.iter().any(|&k| {
+            self.classes.get(k).is_some_and(|e| {
+                e.instance_unbuildable && (!e.instance_def_nil || k == receiver)
+            })
+        })
     }
 
     // -- ATM shared-substrate accessors (Slice 1, retention only) --------------
@@ -4597,6 +4620,9 @@ impl CoreData {
     /// records at least one). Each entry is one RBS overload in declaration order.
     pub fn method_overloads(&self, class_name: &str, method: &str) -> Option<&[OverloadSignature]> {
         let (chain, _) = self.ancestors(class_name);
+        if self.chain_has_unbuildable(class_name, &chain) {
+            return None;
+        }
         self.lookup_overloads_on_chain(&chain, method, 0)
     }
 
@@ -4622,6 +4648,14 @@ impl CoreData {
             };
             if !seen.insert(key) {
                 break; // cycle guard
+            }
+            // rigor-rs#1105: an unbuildable singleton definition (the class's
+            // own, or one its build reaches) reads `Dynamic[top]` on the
+            // reference; its blanked table must not fall through to a
+            // superclass's signature. A `def_nil` superclass keeps the
+            // descendant buildable.
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
             }
             if let Some(ov) = entry.singleton_method_overloads.get(method) {
                 return Some(ov.as_slice());
@@ -6469,8 +6503,11 @@ impl Builder {
     /// * `SuperclassMismatchError`: two superclass clauses that differ in the
     ///   resolved name or in the written type arguments.
     /// * `InstanceVariableDuplicationError` / `ClassInstanceVariableDuplicationError`:
-    ///   a plain `@x` (`self.@x`) declared twice in one class when no ancestor
-    ///   declares it — RBS checks only a two-link variable chain.
+    ///   a plain `@x` (`self.@x`) declared twice or more in one class when no
+    ///   ancestor declares it. RBS validates each insertion against the
+    ///   previous one only when the variable's chain holds exactly those two
+    ///   plain declarations, so an ancestor's `@x` ahead of them masks the
+    ///   duplicate.
     /// * `InvalidTypeApplicationError`: a superclass, mixin or self-type
     ///   applied with an argument count outside the target's parameter
     ///   bounds (`extend` is singleton-side).
@@ -6628,7 +6665,20 @@ impl Builder {
             {
                 return true;
             }
+            // The class's OWN prepends are defined after its members, so an
+            // alias cannot see them; an ancestor's prepends precede it.
+            let own_prepends: Vec<Option<&'static str>> = if k == qual {
+                e.prepends_written
+                    .iter()
+                    .map(|(w, ctx)| self.resolve_type_name_rbs(w, ctx))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for link in self.health_links(k) {
+                if link.is_some() && own_prepends.contains(&link) {
+                    continue;
+                }
                 match link {
                     Some(t) => queue.push_back(t),
                     None => return true,

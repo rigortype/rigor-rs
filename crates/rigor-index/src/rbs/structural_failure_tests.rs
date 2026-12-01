@@ -95,3 +95,51 @@ fn valid_shapes_stay_buildable() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Review round 1: a blanked override must not fall through to the
+/// superclass's signature (`call.argument-type-mismatch` / arity on the
+/// superclass's `w`); the reference reads `Dynamic[top]` for the failing
+/// class and every descendant.
+#[test]
+fn unbuildable_override_does_not_fall_through() {
+    let cases = [
+        ("ovalias", "class B\n  def w: (Integer) -> void\nend\nclass A < B\n  def w: (String) -> void\n  alias y nope\nend\n", "A"),
+        ("ovdesc", "class C\n  def w: (Integer) -> void\nend\nclass A < C\n  def w: (String) -> void\n  @a: Integer\n  @a: String\nend\nclass B < A\nend\n", "B"),
+        ("ovcore", "class Integer\n  alias zz nope\nend\n", "Integer"),
+    ];
+    for (tag, src, recv) in cases {
+        let (idx, dir) = load(tag, src);
+        let method = if recv == "Integer" { "+" } else { "w" };
+        assert!(idx.method_overloads(recv, method).is_none(), "{tag}: overloads must decline");
+        assert!(idx.method_arity(recv, method).is_none(), "{tag}: arity must decline");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let (idx, dir) = load(
+        "ovsingle",
+        "class C\n  def self.k: (Integer) -> void\nend\nclass A < C\n  def self.k: (String) -> void\n  alias self.y self.nope\nend\n",
+    );
+    assert!(idx.singleton_method_overloads("A", "k").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: the buildable shape still answers with its own signature.
+    let (idx, dir) = load(
+        "ovok",
+        "class B\n  def w: (Integer) -> void\n  def self.k: (Integer) -> void\nend\nclass A < B\n  def w: (String) -> void\n  def self.k: (String) -> void\nend\n",
+    );
+    assert!(idx.method_overloads("A", "w").is_some());
+    assert!(idx.singleton_method_overloads("A", "k").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review round 1: the class's own prepended methods are defined after its
+/// members, so an alias of one fails (`UnknownMethodAliasError`).
+#[test]
+fn alias_of_own_prepend_fails() {
+    let (idx, dir) = load(
+        "prepalias",
+        "module P\n  def x: () -> void\nend\nclass A\n  prepend P\n  alias y x\nend\n",
+    );
+    assert!(idx.class_has_method("A", "foo"));
+    assert!(idx.class_has_singleton_method("A", "zzz"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
