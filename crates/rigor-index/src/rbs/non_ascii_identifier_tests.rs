@@ -18,7 +18,10 @@ fn non_ascii_method_param_and_ivar_names_parse() {
         // ASCII-led names that continue outside ASCII.
         "class Foo\n  def aé: () -> void\nend\n",
     ] {
-        assert!(ruby_rbs::node::parse(src).is_ok(), "rbs 4.2.0 accepts: {src}");
+        assert!(
+            ruby_rbs::node::parse(src).is_ok(),
+            "rbs 4.2.0 accepts: {src}"
+        );
     }
 }
 
@@ -35,7 +38,10 @@ fn non_ascii_class_and_constant_names_are_rejected() {
         "type été = Integer\n",
         "class Foo\n  def m: () -> Été\nend\n",
     ] {
-        assert!(ruby_rbs::node::parse(src).is_err(), "rbs 4.2.0 rejects: {src}");
+        assert!(
+            ruby_rbs::node::parse(src).is_err(),
+            "rbs 4.2.0 rejects: {src}"
+        );
     }
 }
 
@@ -43,8 +49,10 @@ fn non_ascii_class_and_constant_names_are_rejected() {
 /// non-ASCII member names are indexed under their exact names.
 #[test]
 fn non_ascii_member_names_round_trip_through_the_index() {
-    let dir = std::env::temp_dir()
-        .join(format!("rigor_non_ascii_ident_sig_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "rigor_non_ascii_ident_sig_test_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
