@@ -1947,7 +1947,11 @@ fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
         code: 64,
     })?;
     let loaded = crate::psych_doc::visit_config(&raw).map_err(crash_failure)?;
-    match loaded_to_value(loaded) {
+    let value = loaded_to_value(loaded).map_err(|what| LoadFailure {
+        message: format!("{}: unsupported config value: {what}", absolute.display()),
+        code: 64,
+    })?;
+    match value {
         // `YAML.safe_load_file(...) || {}` — nil (empty document) and `false`
         // both read as {}.
         serde_yaml::Value::Null | serde_yaml::Value::Bool(false) => {
@@ -1964,22 +1968,22 @@ fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
 /// A Psych-loaded value as the `serde_yaml::Value` the config deserialiser
 /// and coercions read — a plain data mapping, never a re-parse: the types
 /// are already Psych's. `Hash` keys keep their loaded type and order (Psych's
-/// last-wins duplicates and `<<` merges are already applied). An Integer
-/// outside `i64`/`u64` (Ruby's are unbounded) and an `Encoding` object have
-/// no `Value` scalar of their own: both ride a `Tagged` wrapper around their
-/// `to_s`, which [`untag`]-reading validators see as text — the bignum or
-/// encoding name the reference would `to_s`.
-fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> serde_yaml::Value {
+/// last-wins duplicates and `<<` merges are already applied).
+///
+/// Two Ruby values have no `Value` of their own, and a `Tagged` String would
+/// pass as text through `untag` and serde_yaml's own accessors (a port-only
+/// `plugin_loader.load-error` for `plugins: [!ruby/encoding x]` — #1108
+/// review). An Integer outside `i64`/`u64` becomes the nearest Float, as
+/// serde_yaml read it before: never a String, so the coercions reject it as
+/// upstream does, with only the number's rendering differing. An `Encoding`
+/// object (`!ruby/encoding`) has no carrier at all, so the load declines:
+/// `Err` names it, and [`read_yaml`] reports exit 64 with no rows — the
+/// safe side, and what the serde_yaml loader did for every `!ruby/*` tag.
+fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> Result<serde_yaml::Value, String> {
     use crate::baseline::PsychScalar;
     use crate::psych_doc::Loaded;
     use serde_yaml::Value;
-    let opaque = |tag: &str, text: String| {
-        Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
-            tag: serde_yaml::value::Tag::new(tag),
-            value: Value::String(text),
-        }))
-    };
-    match loaded {
+    Ok(match loaded {
         Loaded::Scalar(s) => match s {
             PsychScalar::Nil => Value::Null,
             PsychScalar::Bool(b) => Value::Bool(b),
@@ -1989,25 +1993,27 @@ fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> serde_yaml::Value {
                 } else if let Ok(v) = u64::try_from(i.value) {
                     Value::Number(v.into())
                 } else {
-                    opaque("!ruby/bignum", i.digits)
+                    Value::Number(i.digits.parse::<f64>().unwrap_or(f64::INFINITY).into())
                 }
             }
             PsychScalar::Float(f) => Value::Number(f.into()),
             PsychScalar::Str(s) => Value::String(s),
             // Unreachable under the config's empty `permitted_classes` —
             // `visit_config` dies `DisallowedClass: Symbol` first.
-            PsychScalar::Symbol(name) => opaque("!ruby/symbol", name),
-            PsychScalar::Opaque { to_s, class } => opaque(&format!("!ruby/{class}"), to_s),
+            PsychScalar::Symbol(name) => return Err(format!(":{name}")),
+            PsychScalar::Opaque { to_s, class } => return Err(format!("{class} {to_s}")),
         },
-        Loaded::Seq(items) => Value::Sequence(items.into_iter().map(loaded_to_value).collect()),
+        Loaded::Seq(items) => Value::Sequence(
+            items.into_iter().map(loaded_to_value).collect::<Result<_, _>>()?,
+        ),
         Loaded::Map(pairs) => {
             let mut map = serde_yaml::Mapping::new();
             for (k, v) in pairs {
-                map.insert(loaded_to_value(k), loaded_to_value(v));
+                map.insert(loaded_to_value(k)?, loaded_to_value(v)?);
             }
             Value::Mapping(map)
         }
-    }
+    })
 }
 
 /// libyaml's UTF-8 reader wording (reader.c `utf8` check): the byte at
@@ -4526,13 +4532,24 @@ mod severity_config_tests {
         );
         // A list entry `on` is `true`, whose `to_s` is the rule id read.
         assert_eq!(loads("disable: [on, call]\n").disable, vec!["true", "call"]);
-        // Psych has no nesting limit (serde_yaml stopped at 128 — #580).
+        // Past serde_yaml's 128-level limit (#580). Psych itself aborts
+        // only far deeper (`SystemStackError`, ~2000 levels — not mirrored).
         loads(&format!("a: {}{}\n", "[".repeat(200), "]".repeat(200)));
         let (code, msg) = fatal(&format!("{}{}\n", "[".repeat(200), "]".repeat(200)));
         assert_eq!(code, 64);
         assert!(msg.starts_with("config file must be a YAML mapping"), "{msg}");
         // A whole-document `false`/`no` is `|| {}` upstream — the defaults.
         loads("no\n");
+        // An Integer past `u64` is never read as a String: the plugin entry
+        // is rejected (exit 64, no rows) as upstream, not loaded as a gem
+        // name (#1108 review). An `Encoding` object has no carrier and
+        // declines the load — exit 64, no rows.
+        let (code, msg) = fatal("plugins: [99999999999999999999999]\n");
+        assert_eq!(code, 64);
+        assert!(msg.starts_with("plugin configuration entry must be a String or Hash"), "{msg}");
+        let (code, msg) = fatal("plugins: [!ruby/encoding utf-8]\n");
+        assert_eq!(code, 64);
+        assert!(msg.ends_with("unsupported config value: Encoding UTF-8"), "{msg}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4730,7 +4747,6 @@ mod severity_config_tests {
             "x: !omap\n  - [a, 1]\n",
             "x: !ruby/object:Foo bar\n",
             "x: !ruby/hash-with-ivars\n  other: 2024-01-01\n",
-            "x: !ruby/encoding utf-8\n",
         ] {
             std::fs::write(dir.join("l.yml"), yaml).unwrap();
             assert!(

@@ -1683,7 +1683,8 @@ fn digits_to_decimal(digits: &str, base: u32) -> (i128, String) {
     let mut dec: Vec<u8> = Vec::new();
     for c in digits.chars() {
         let mut carry = c.to_digit(base).unwrap_or(0) as u128;
-        for slot in dec.iter_mut() {
+        // `dec` is most-significant first: the carry runs from the end.
+        for slot in dec.iter_mut().rev() {
             let v = *slot as u128 * base as u128 + carry;
             *slot = (v % 10) as u8;
             carry = v / 10;
@@ -2173,6 +2174,17 @@ fn scans_as_nonstring(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Integer past `i128` keeps its canonical decimal digits (#1108
+    /// review: the carry ran from the most significant digit, so `10**40`
+    /// spelled `000010000`).
+    #[test]
+    fn digits_to_decimal_past_i128() {
+        let ten40 = format!("1{}", "0".repeat(40));
+        assert_eq!(digits_to_decimal(&ten40, 10).1, ten40);
+        let hex = format!("1{}", "0".repeat(32)); // 16**32 = 2**128
+        assert_eq!(digits_to_decimal(&hex, 16).1, "340282366920938463463374607431768211456");
+    }
     use rigor_rules::Severity;
 
     fn diag(rule_id: &'static str, message: &str) -> Diagnostic {

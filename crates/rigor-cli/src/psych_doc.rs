@@ -542,8 +542,9 @@ fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded
             Err(if name.is_empty() {
                 disallowed("Exception")
             } else if name == "Symbol" && sy {
-                // `build_exception(Symbol, …)` → `Symbol.new(msg)`.
-                "NoMethodError: undefined method 'new' for class Symbol".to_string()
+                // `build_exception(Symbol, …)` allocates in C
+                // (`rb_obj_alloc`) — oracle-probed.
+                "TypeError: allocator undefined for Symbol".to_string()
             } else {
                 disallowed(name)
             })
