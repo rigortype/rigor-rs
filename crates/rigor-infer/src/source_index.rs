@@ -46,6 +46,7 @@ mod registry;
 mod constants;
 mod literal_fold;
 mod def_attribution;
+mod name_trie;
 mod override_index;
 mod refinement_reach;
 mod refine_walk;
@@ -705,8 +706,10 @@ pub struct SourceIndex {
     /// covering the `||=`/path/`self::` write shapes the lowering cannot
     /// model. `class_known_to_scope?` consults it for `is_a?(::Foo)`-family
     /// operands — which may NOT match a nested decl (`"M::Foo"`) for a
-    /// top-level `::Foo` operand.
-    discovered_classes: HashSet<String>,
+    /// top-level `::Foo` operand. Every proper `::` prefix rides too
+    /// (`synthesize_namespace_prefixes`), so it is a prefix-closed
+    /// [`name_trie::NameTrie`] rather than a string set (rigor-rs#914).
+    discovered_classes: name_trie::NameTrie,
     /// The `class`/`module` DECLARATION names [`Self::discovered_classes`]
     /// also contains — WITHOUT meta-new writes or prefix synthesis. Backs
     /// `resolved_static_constant`'s rooted shadow-decline

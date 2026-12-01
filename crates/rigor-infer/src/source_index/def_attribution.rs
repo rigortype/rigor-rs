@@ -3,11 +3,10 @@
 //! resolves eval receivers against.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 
-use rigor_parse::{ConstName, LoweredAst, Node, NodeId, Span};
+use rigor_parse::{LoweredAst, Node, NodeId, Span};
 
-use crate::reach_memo::FastHasher;
+use super::name_trie::{NameNode, NameTrie};
 
 // ==========================================================================
 // Pass 1c/1d — def-attribution walk (upstream `fb781023`, rigortype/rigor#1135,
@@ -1634,60 +1633,29 @@ pub(super) fn def_walk_children(node: &Node, out: &mut Vec<NodeId>) {
 /// (`class <<`, anonymous factory blocks) name nothing, while explicit-base
 /// paths still re-anchor lexically.
 ///
-/// Membership is queried by `&str` only, so the set stores [`ConstName`]
-/// prefix shares under the FxHasher-scheme [`FastHasher`] (rigor-rs#657):
-/// `add_declared` inserts every enclosing prefix of a decl path, which for a
-/// depth-n header stored and SipHash'ed O(n²) bytes (~750 MB, ~1.3 s at 20k).
+/// Membership is queried by `&str` only. `add_declared_name` inserts every
+/// enclosing prefix of a decl path, which as a string set hashed O(n²)
+/// bytes for a depth-n header (rigor-rs#657, then still ~a quarter of a
+/// 20k-deep `sig-gen` run — rigor-rs#914); the census is a [`NameTrie`]
+/// instead, and the walk carries the trie node of its lexical prefix, so
+/// each decl hashes only its own segments.
 pub(crate) fn collect_declared_names(ast: &LoweredAst) -> DeclaredNames {
     let mut out = DeclaredNames::default();
-    collect_declared_names_at(ast, ast.root(), &[], false, &mut out);
+    collect_declared_names_at(ast, ast.root(), NameTrie::ROOT, false, &mut out);
     out
 }
 
-/// The declared-name census — every name a `ConstName` prefix-share under the
-/// crate's own multiply-rotate hasher (the keys are the analysis's own names,
-/// not attacker-chosen input). Lookups stay `contains(&str)`-exact through
-/// `ConstName`'s `Borrow<str>`.
-pub(crate) type DeclaredNames = HashSet<ConstName, BuildHasherDefault<FastHasher>>;
+/// The declared-name census — prefix-closed, `contains(&str)`-exact.
+pub(crate) type DeclaredNames = NameTrie;
 
-/// `add_declared_name` — every enclosing prefix joins the census: a file
-/// declaring `S::A::B` necessarily has `S` and `S::A` to declare it under, so
-/// an `A::B` eval receiver inside `class S` resolves `S::A::B`.
-///
-/// Every inserted name is a prefix of the one full join, so the join is built
-/// ONCE and each level recorded by its byte length — O(path) bytes instead of
-/// the O(path²) the per-level `join("::")` wrote.
-fn add_declared(out: &mut DeclaredNames, prefix: &[String]) {
-    // The `::` goes between segments (`i > 0`), exactly as the old
-    // `join("::")` — a leading empty segment would join `"::B"`, not `"B"`
-    // (unreachable: decl paths never lead with an empty segment).
-    let mut full = String::new();
-    let mut lens = Vec::with_capacity(prefix.len());
-    for (i, seg) in prefix.iter().enumerate() {
-        if i > 0 {
-            full.push_str("::");
-        }
-        full.push_str(seg);
-        lens.push(full.len());
-    }
-    let full: std::sync::Arc<str> = std::sync::Arc::from(full);
-    // Insert LONGEST first and stop at the first name already present: the
-    // census is prefix-closed (this is its only writer and it always inserts
-    // every enclosing prefix), so a hit means every shorter prefix is in too.
-    // Exact — and a decl under depth-d nesting stops after ~2 probes instead
-    // of re-hashing all d ancestors (#657 follow-up: nested `module A` chains
-    // were O(d³) bytes hashed here).
-    for len in lens.iter().rev() {
-        if !out.insert(ConstName::prefix_of(&full, *len)) {
-            break;
-        }
-    }
-}
-
+/// The walk's lexical prefix is the trie node `prefix` (the segment path
+/// `qualified_prefix` spells), so `add_declared_name(prefix + name)` and the
+/// child's own prefix are one [`NameTrie::insert_under`] of `name`'s
+/// segments — never a re-join of the whole nesting.
 fn collect_declared_names_at(
     ast: &LoweredAst,
     node: NodeId,
-    prefix: &[String],
+    prefix: NameNode,
     unnameable_cref: bool,
     out: &mut DeclaredNames,
 ) {
@@ -1719,18 +1687,14 @@ fn collect_declared_names_at(
             // qualifies lexically.
             let declines =
                 !*rooted && unnameable_cref && (*self_anchored || !name.contains("::"));
-            let child_prefix: Vec<String> = if *rooted {
-                name.split("::").map(str::to_string).collect()
-            } else if declines {
-                prefix.to_vec()
+            let child_prefix = if declines {
+                prefix
             } else {
-                qualify_vec(prefix, name)
+                let base = if *rooted { NameTrie::ROOT } else { prefix };
+                out.insert_under(base, name.split("::"))
             };
-            if !declines {
-                add_declared(out, &child_prefix);
-            }
             for &child in body {
-                collect_declared_names_at(ast, child, &child_prefix, unnameable_cref, out);
+                collect_declared_names_at(ast, child, child_prefix, unnameable_cref, out);
             }
         }
         Node::Definition {
@@ -1751,7 +1715,7 @@ fn collect_declared_names_at(
         Node::Definition { .. } => {} // a `def` body cannot declare constants.
         Node::ConstantWrite { name, value, .. } => {
             if !unnameable_cref && !name.is_empty() {
-                add_declared(out, &qualify_vec(prefix, name));
+                out.insert_under(prefix, name.split("::"));
             }
             if let Some(call_id) = meta_new_rvalue(ast, name, *value) {
                 // `collect_rvalue_declared_names`: the factory's non-block
@@ -1770,13 +1734,16 @@ fn collect_declared_names_at(
                     for &arg in args {
                         collect_declared_names_at(ast, arg, prefix, unnameable_cref, out);
                     }
+                    // The block's prefix node, created WITHOUT declaring it:
+                    // an empty `name` was not inserted above, and only a decl
+                    // inside the block makes it (and its prefixes) members.
                     let block_prefix = if unnameable_cref {
-                        prefix.to_vec()
+                        prefix
                     } else {
-                        qualify_vec(prefix, name)
+                        out.node_under(prefix, name.split("::"))
                     };
                     for &child in block_body {
-                        collect_declared_names_at(ast, child, &block_prefix, unnameable_cref, out);
+                        collect_declared_names_at(ast, child, block_prefix, unnameable_cref, out);
                     }
                 }
             } else {
