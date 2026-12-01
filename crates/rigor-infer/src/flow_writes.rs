@@ -411,50 +411,43 @@ pub fn stale_local_names(ast: &LoweredAst) -> StaleLocals {
     // write's `[]=` mark (`non_floorable`) never propagates — upstream
     // triggers the floor on `CallNode` mutators and the plain store
     // only.
+    //
+    // rigor-rs#605: each origin mark's closure is one [`alias_reach`] walk
+    // over the name-indexed links — the link test depends on the mark's
+    // span alone, so the old links × marks fixpoint's answer is the
+    // filtered component of each origin. The fixpoint also landed the mark
+    // back on its origin through any passing link of the origin's own
+    // (`f[0] << 2` with `g = f` stales `f` too); `origin_linked` keeps
+    // that.
     let indexed = collect_indexed_flow(ast);
-    let links = &indexed.alias_links;
-    if !links.is_empty() {
-        let mut marks: Vec<(rigor_parse::Span, String)> = Vec::new();
+    if !indexed.alias_links.is_empty() {
+        let mut origins: Vec<(rigor_parse::Span, String)> = Vec::new();
         for (name, spans) in &table.mutation_spans {
             for s in spans {
-                marks.push((*s, name.clone()));
+                origins.push((*s, name.clone()));
             }
         }
         for m in &indexed.slot_mutations {
-            marks.push((m.span, m.name.clone()));
+            origins.push((m.span, m.name.clone()));
         }
         for m in &indexed.alias_mutations {
-            marks.push((m.span, m.name.clone()));
+            origins.push((m.span, m.name.clone()));
         }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let snapshot: Vec<(rigor_parse::Span, String)> = table
-                .mutation_spans
-                .iter()
-                .flat_map(|(n, ss)| ss.iter().map(move |s| (*s, n.clone())))
-                .chain(marks.iter().cloned())
-                .collect();
-            for (lspan, bound, source) in links {
-                for (wspan, name) in &snapshot {
-                    if indexed.non_floorable.contains(wspan) {
-                        continue;
-                    }
-                    let other = if name == bound {
-                        source
-                    } else if name == source {
-                        bound
-                    } else {
-                        continue;
-                    };
-                    if !alias_floor_reaches(ast, &indexed, *lspan, *wspan) {
-                        continue;
-                    }
-                    let entry = table.mutation_spans.entry(other.clone()).or_default();
-                    if !entry.contains(wspan) {
-                        entry.push(*wspan);
-                        changed = true;
-                    }
+        let mut walked: HashSet<(rigor_parse::Span, String)> = HashSet::new();
+        let mut landed: HashSet<(rigor_parse::Span, String)> = table
+            .mutation_spans
+            .iter()
+            .flat_map(|(n, ss)| ss.iter().map(move |s| (*s, n.clone())))
+            .collect();
+        for (wspan, name) in origins {
+            if indexed.non_floorable.contains(&wspan) || !walked.insert((wspan, name.clone())) {
+                continue;
+            }
+            let (reached, origin_linked) = alias_reach(ast, &indexed, &name, wspan);
+            let origin = origin_linked.then_some(name);
+            for other in reached.into_iter().chain(origin) {
+                if landed.insert((wspan, other.clone())) {
+                    table.mutation_spans.entry(other).or_default().push(wspan);
                 }
             }
         }
@@ -2880,6 +2873,16 @@ pub(crate) struct IndexedFlow {
     /// [`toplevel_alias_links`]). Filled by the check flow after the dead
     /// filter; empty for every other consumer.
     pub alias_links: Vec<(rigor_parse::Span, String, String)>,
+    /// [`Self::alias_links`] indexed by name (rigor-rs#605): every link
+    /// name interned once, and per name id the `(link span, other end)`
+    /// pairs in link order — the reach walk visits a name's own links
+    /// instead of scanning the file's every link per hop.
+    pub alias_link_index: AliasLinkIndex,
+    /// rigor-rs#605 — `(mutation span, name) -> reach`: the alias reach
+    /// depends on the AST and the links alone, never on the env, so a
+    /// replayed mutation (`check_env_at` re-lands every in-span mutation
+    /// per site) reuses the first walk's answer.
+    pub alias_reach_memo: std::cell::RefCell<HashMap<(rigor_parse::Span, String), Rc<[String]>>>,
     /// Mutator calls the alias floor may trigger on (see
     /// [`AliasMutation`]), in every scope — the named `flow.mutations` /
     /// `slot_mutations` tables' filters do not apply to a mutation whose
@@ -3090,5 +3093,106 @@ pub(crate) fn collect_indexed_flow(ast: &LoweredAst) -> IndexedFlow {
     // file's every chain per replayed statement.
     flow.element_reads.sort_by_key(|m| m.span);
     flow.alias_links = toplevel_alias_links(ast);
+    flow.alias_link_index = AliasLinkIndex::build(&flow.alias_links);
     flow
+}
+
+/// The copy links keyed by interned name — see
+/// [`IndexedFlow::alias_link_index`].
+#[derive(Default)]
+pub(crate) struct AliasLinkIndex {
+    names: Vec<String>,
+    ids: HashMap<String, u32>,
+    adjacent: Vec<Vec<(rigor_parse::Span, u32)>>,
+}
+
+impl AliasLinkIndex {
+    fn build(links: &[(rigor_parse::Span, String, String)]) -> Self {
+        let mut index = Self::default();
+        for (lspan, bound, source) in links {
+            let b = index.intern(bound);
+            let s = index.intern(source);
+            index.adjacent[b as usize].push((*lspan, s));
+            if s != b {
+                index.adjacent[s as usize].push((*lspan, b));
+            }
+        }
+        index
+    }
+
+    fn intern(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.ids.get(name) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(name.to_string());
+        self.ids.insert(name.to_string(), id);
+        self.adjacent.push(Vec::new());
+        id
+    }
+}
+
+/// Upstream `AliasMutationFloor.reach`: the locals a mutation through
+/// `name` at `wspan` reaches over the copy links whose site may have run
+/// first ([`alias_floor_reaches`]), closed over chained copies (`a = b;
+/// b = c; c << x` reaches `b` and `a`). Breadth-first in link order,
+/// `name` itself excluded. Each link's own site decides, independent of
+/// the path that reached it, so the set is the filtered component of
+/// `name`. The second value says whether `name` has a passing link of its
+/// own (including a self-link `a = a`) — the back edge the stale table's
+/// propagation lands on the origin through.
+pub(crate) fn alias_reach(
+    ast: &LoweredAst,
+    indexed: &IndexedFlow,
+    name: &str,
+    wspan: rigor_parse::Span,
+) -> (Vec<String>, bool) {
+    let index = &indexed.alias_link_index;
+    let Some(&origin) = index.ids.get(name) else {
+        return (Vec::new(), false);
+    };
+    let mut seen = vec![false; index.names.len()];
+    seen[origin as usize] = true;
+    let mut queue = vec![origin];
+    let mut origin_linked = false;
+    let mut i = 0;
+    while i < queue.len() {
+        let cur = queue[i];
+        i += 1;
+        for &(lspan, other) in &index.adjacent[cur as usize] {
+            if cur == origin && other == origin && !origin_linked {
+                origin_linked = alias_floor_reaches(ast, indexed, lspan, wspan);
+            }
+            if seen[other as usize] || !alias_floor_reaches(ast, indexed, lspan, wspan) {
+                continue;
+            }
+            seen[other as usize] = true;
+            queue.push(other);
+        }
+    }
+    let reached: Vec<String> = queue[1..]
+        .iter()
+        .map(|&id| index.names[id as usize].clone())
+        .collect();
+    let origin_linked = origin_linked || !reached.is_empty();
+    (reached, origin_linked)
+}
+
+/// [`alias_reach`] through [`IndexedFlow::alias_reach_memo`].
+pub(crate) fn alias_reach_memo(
+    ast: &LoweredAst,
+    indexed: &IndexedFlow,
+    name: &str,
+    wspan: rigor_parse::Span,
+) -> Rc<[String]> {
+    let key = (wspan, name.to_string());
+    if let Some(hit) = indexed.alias_reach_memo.borrow().get(&key) {
+        return Rc::clone(hit);
+    }
+    let reached: Rc<[String]> = alias_reach(ast, indexed, name, wspan).0.into();
+    indexed
+        .alias_reach_memo
+        .borrow_mut()
+        .insert(key, Rc::clone(&reached));
+    reached
 }

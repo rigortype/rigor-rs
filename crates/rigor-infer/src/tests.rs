@@ -3773,6 +3773,36 @@ fn a_mutation_inside_its_receiver_reaches_an_earlier_link() {
 }
 
 #[test]
+fn stale_alias_reach_keeps_the_fixpoint_answers() {
+    // rigor-rs#605 replaced the links × marks fixpoint with one walk per
+    // origin mark; these rows pin the answers the fixpoint gave.
+    let st = |src: &[u8]| flow_writes::stale_local_names(&lower_src(src));
+    // An element mutation marks no bare local itself, but the fixpoint
+    // landed it back on its origin through the origin's own link.
+    let t = st(b"f = [[1]]\ng = f\nf[0] << 2\n");
+    assert!(t.stale("g"));
+    assert!(t.stale("f"));
+    // Chained copies: `c << x` reaches `b`, then `a`.
+    let t = st(b"c = [1]\nb = c\na = b\nc << 2\n");
+    assert!(t.stale("b"));
+    assert!(t.stale("a"));
+    // A link after the mutation never ran first, so no reach through it —
+    // and none past it either.
+    let t = st(b"c = [1]\nc << 2\nb = c\na = b\n");
+    assert!(!t.stale("b"));
+    assert!(!t.stale("a"));
+    // ... unless both sit in one iterated body.
+    let t = st(b"c = [1]\nloop do\n  c << 2\n  b = c\nend\n");
+    assert!(t.stale("b"));
+    // A compound index write never propagates.
+    assert!(!st(b"f = {a: 1}\ng = f\ng[:b] += 9\n").stale("f"));
+    // Many links on one name reach each linked local once.
+    let t = st(b"a = [1]\nb = a\nb << 1\nc = [2]\nb = c\nb << 2\n");
+    assert!(t.stale("a"));
+    assert!(t.stale("c"));
+}
+
+#[test]
 fn a_selection_receiver_names_each_arms_local() {
     // `mutated_reads` walks `ReceiverAlias.candidates`: `if` arm lasts,
     // logical operands, local writes/op-writes, and the last statement of

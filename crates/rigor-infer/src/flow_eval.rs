@@ -4643,34 +4643,16 @@ impl<'i> Typer<'i> {
         // `AliasMutationFloor.reach`): `a = b; b = c; c << x` floors `a`
         // and `b`. Each link's own site decides whether it may have run
         // before this mutation.
-        let mut queue: Vec<String> = vec![name.to_string()];
-        let mut seen: std::collections::HashSet<String> =
-            [name.to_string()].into_iter().collect();
-        let mut i = 0;
-        while i < queue.len() {
-            let cur = queue[i].clone();
-            i += 1;
-            for (lspan, bound, source) in &indexed.alias_links {
-                let other = if *bound == cur {
-                    source.as_str()
-                } else if *source == cur {
-                    bound.as_str()
-                } else {
-                    continue;
-                };
-                if seen.contains(other)
-                    || !crate::flow_writes::alias_floor_reaches(ast, indexed, *lspan, wspan)
-                {
-                    continue;
-                }
-                seen.insert(other.to_string());
-                queue.push(other.to_string());
-            }
+        // The walk is memoized per `(site, name)` (rigor-rs#605): it never
+        // reads the env, and a replayed mutation re-lands here per site.
+        let reached = crate::flow_writes::alias_reach_memo(ast, indexed, name, wspan);
+        if reached.is_empty() {
+            return;
         }
         // `UnknownStoreWidening.unknown_store` — the site's own name and
         // ARITY, every argument unknown (one unknown store).
         let arg_types = self.unknown_store_arg_types(ast, indexed, wspan, method, interner);
-        for other in queue.iter().skip(1) {
+        for other in reached.iter() {
             if let Some(&pre) = env.get(other.as_str()) {
                 if part_only && !self.mutable_parts(pre, interner) {
                     continue;
