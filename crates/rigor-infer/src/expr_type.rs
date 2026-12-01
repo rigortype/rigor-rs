@@ -381,6 +381,10 @@ impl<'i> Typer<'i> {
                     // OR the receiver isn't a concrete class we model, we decline
                     // to `Dynamic[top]` (silent), exactly as the prior blanket
                     // placeholder did for every block call. Never guess a type.
+                    // rigor-rs#293: the plain positional count the call
+                    // passes (no splat / keyword hash / `...`), which the
+                    // block-overload arity fallback reads.
+                    let plain_arg_count = args_plain_positional.then_some(args.len());
                     self.type_block_call(
                         ast,
                         r,
@@ -391,6 +395,7 @@ impl<'i> Typer<'i> {
                         &block_locals,
                         &block_params,
                         explicit_arg_list,
+                        plain_arg_count,
                         safe_nav,
                         env,
                         interner,

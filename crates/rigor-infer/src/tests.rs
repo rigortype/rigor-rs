@@ -2925,6 +2925,41 @@ fn per_element_map_fold_declines_unported_shapes() {
 }
 
 #[test]
+fn block_call_outside_every_overload_arity_is_dynamic() {
+    // rigor-rs#293 — the reference's `block_call_fallback` (upstream #2429):
+    // a block call no overload admits by positional count types
+    // `Dynamic[top]`, never the block overload's RBS return.
+    let idx = CoreIndex::new();
+    if !idx.class_has_method("Array", "map") {
+        return; // stub index: no arity envelope — vacuous.
+    }
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let mut type_call = |src: &[u8], method: &str| -> TypeId {
+        let ast = lower_src(src);
+        let call = find_call(&ast, method);
+        typer.type_of(&ast, call, &TypeEnv::new(), &mut i)
+    };
+    let untyped = type_call(b"[1, 2].map(2) { |x| x }\n", "map");
+    let each_char = type_call(b"\"ab\".each_char(1) { |c| c }\n", "each_char");
+    let each_slice = type_call(b"[1, 2].each_slice { |x| x }\n", "each_slice");
+    let pass = type_call(b"[1, 2].map(2, &:to_s)\n", "map");
+    // Before the exactly-once proof too: `tap(1) { break "s" }` is not
+    // `"s" | Array` (the reference is silent on a chained call).
+    let tap = type_call(b"[1, 2].tap(1) { break \"s\" }\n", "tap");
+    // A splat may expand to an admitted count — keeps the RBS return.
+    let splat = type_call(b"[1, 2].map(*[]) { |x| x }\n", "map");
+    for ty in [untyped, each_char, each_slice, pass, tap] {
+        assert!(
+            matches!(i.get(ty), Type::Dynamic(_)),
+            "a wrong-arity block call must be Dynamic[top], got {}",
+            rigor_types::describe(&i, ty)
+        );
+    }
+    assert_eq!(idx.class_name_of(&i, splat), Some("Array"));
+}
+
+#[test]
 fn per_element_map_fold_declines_captured_rebinds() {
     // A write to a CAPTURED local is the reference's cross-position
     // threading (`per_element_captured_bindings`), which the flat
@@ -3303,9 +3338,10 @@ fn tap_decline_rows_keep_the_receiver() {
         // `next` present at all declines the bot approximation; the union
         // still contains the receiver.
         b"x = [1, 2].tap { next; break \"s\" }\n".as_slice(),
-        // A NON-EMPTY argument list declines the proof — none of the
-        // three takes one. (`tap()` alone does NOT decline.)
-        b"x = [1, 2].tap(1) { break \"s\" }\n".as_slice(),
+        // (A NON-EMPTY argument list declines the proof — none of the three
+        // takes one — and, admitted by no overload, the whole call types
+        // `Dynamic[top]`: `block_call_outside_every_overload_arity_is_dynamic`,
+        // rigor-rs#293. `tap()` alone does NOT decline.)
         // A nested block's `break` retargets onto `each`, not `tap`.
         b"x = [1, 2].tap { [3].each { break \"s\" } }\n".as_slice(),
         // `break` on a provably dead branch contributes nothing.
