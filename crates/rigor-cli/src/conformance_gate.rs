@@ -389,17 +389,17 @@ fn has_glob_meta(s: &str) -> bool {
 /// Whether the reference reads the same signature directory the port reads
 /// for `entry` (as written in the config whose directory is `base`): no `~`
 /// (`ConfigPath.absolute` substitutes `~/` only — the gate stays
-/// conservative and declines both), no glob metacharacter anywhere in the
-/// absolute path `Dir.glob` receives, and a `..` only where the lexical fold
+/// conservative and declines both), and a `..` only where the lexical fold
 /// the reference makes names the directory the OS reaches.
+///
+/// A glob metacharacter (`s[x]`, `s{a}`, a project at `proj[x]/`) and a
+/// spelling in another case (`Sig` over `sig/`) no longer stand the scan
+/// down (issue #159): the reference globs the root through `RootedGlob`,
+/// which reads it literally, and the index keys every file by the spelling
+/// Ruby's glob gives it (`rbs::ruby_glob_root`), blocking the scan itself
+/// where it cannot.
 pub(crate) fn signature_entry_ok(entry: &str, base: Option<&Path>) -> bool {
     if entry.starts_with('~') {
-        return false;
-    }
-    if !spelled_case_is_on_disk(&expand_path(&match base {
-        Some(b) => b.join(entry),
-        None => PathBuf::from(entry),
-    })) {
         return false;
     }
     let port_path = match base {
@@ -407,9 +407,6 @@ pub(crate) fn signature_entry_ok(entry: &str, base: Option<&Path>) -> bool {
         None => PathBuf::from(entry),
     };
     let lexical = expand_path(&port_path);
-    if has_glob_meta(&lexical.to_string_lossy()) {
-        return false;
-    }
     if Path::new(entry).components().any(|c| c == Component::ParentDir) {
         return match (std::fs::canonicalize(&port_path), std::fs::canonicalize(&lexical)) {
             (Ok(a), Ok(b)) => a == b,
@@ -1123,8 +1120,9 @@ mod tests {
     #[test]
     fn signature_entries_need_parity() {
         assert!(!signature_entry_ok("~/sig", None));
-        assert!(!signature_entry_ok("sig[1]", None));
-        assert!(!signature_entry_ok("s{x}", None));
+        // Issue #159: `RootedGlob` reads the root literally upstream.
+        assert!(signature_entry_ok("sig[1]", None));
+        assert!(signature_entry_ok("s{x}", None));
         assert!(signature_entry_ok("sig", None));
     }
 }
