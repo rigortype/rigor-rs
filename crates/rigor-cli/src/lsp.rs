@@ -1187,7 +1187,7 @@ fn build_core_index(root: &Path, cfg: &Config) -> CoreIndex {
     CoreIndex::for_project_core(
         &cfg.effective_plugins(root),
         &cfg.signature_dirs(),
-        &cfg.collection_signature_dirs(root),
+        &cfg.dependency_signature_dirs(root),
         cfg.validate_core_root().ok().flatten().as_deref(),
     )
 }

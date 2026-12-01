@@ -108,7 +108,7 @@ pub fn cmd_doctor(args: &[String]) -> ExitCode {
     let index = CoreIndex::for_project_core(
         &cfg.effective_plugins(std::path::Path::new(".")),
         &cfg.signature_dirs(),
-        &cfg.collection_signature_dirs(std::path::Path::new(".")),
+        &cfg.dependency_signature_dirs(std::path::Path::new(".")),
         cfg.validate_core_root().ok().flatten().as_deref(),
     );
     let count = index.class_count();

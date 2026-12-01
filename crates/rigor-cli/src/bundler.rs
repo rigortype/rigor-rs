@@ -1,70 +1,817 @@
-//! `Gemfile.lock`-gated bundled RBS overlays (ADR-72 port).
+//! Target-project Bundler awareness: the `Gemfile.lock` reader, the bundle
+//! `sig/` walk, and the `Gemfile.lock`-gated bundled RBS overlays.
 //!
-//! When a gem is LOCKED in the project's `Gemfile.lock` but ships no RBS,
-//! rigor-rs auto-applies the matching bundled RBS overlay so a Rails project
-//! stops seeing a systematic `call.undefined-method` FP wall on the gem's
-//! core-class extensions (`3.minutes`, `"x".squish`, `Object#blank?`) WITHOUT
-//! the user having to name the plugin in `.rigor.yml`. A project that does NOT
-//! lock the gem still sees the genuine diagnostic.
+//! Ports three reference modules step by step (issue #171):
 //!
-//! This mirrors the reference `Environment::GEM_OVERLAY_PLUGIN_IDS` +
-//! `gem_overlay_paths`: the gate is presence-in-`Gemfile.lock`, and the overlay
-//! is the SAME vendored RBS the opt-in `plugins:` entry loads (rigor-rs's
-//! `activesupport-core-ext` bundle). FP-SAFE by construction — it can only add
-//! signatures for a gem the project actually depends on, so a real typo
-//! (`5.minuets`) still fires. Gated on `bundler.auto_detect` (default `true`).
+//! - `Environment::LockfileResolver` — the locked gem set, read the way
+//!   Bundler's `LockfileParser` reads it: `GEM`, `GIT` and `PATH` stanzas,
+//!   every platform variant, and the empty set wherever Bundler raises.
+//! - `Environment::BundleSigDiscovery` — the bundle root (`bundler.bundle_path:`,
+//!   else the project's `.bundle/config` `BUNDLE_PATH`, `vendor/bundle/`, then
+//!   the user-global `$HOME/.bundle/config` `BUNDLE_PATH`) and its
+//!   `ruby/*/gems/*/sig` + `ruby/*/bundler/gems/*/sig` directories, filtered
+//!   by the lockfile.
+//! - ADR-72's overlay selection (`Environment.gem_overlay_paths`): a locked
+//!   gem whose RBS coverage is `:missing` gets its bundled overlay.
+//!
+//! Wherever the port cannot tell what the reference reads (a lockfile shape
+//! whose Bundler behaviour is host-dependent or unmodelled, a non-String
+//! `bundler:` value, a `.bundle/config` the port cannot decode), the reader
+//! answers [`Lock::Unmodelled`] / `None` and the callers keep the pre-#171
+//! behaviour: the `GEM`-section overlay gate and no bundle walk.
 
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::config::{BundlerConfig, BundlerValue};
 
 /// A locked `Gemfile.lock` gem name → the bundled overlay plugin id it maps to
 /// (reference `GEM_OVERLAY_PLUGIN_IDS`). Only gems whose overlay rigor-rs
 /// actually bundles are listed.
 const GEM_OVERLAY_PLUGIN_IDS: &[(&str, &str)] = &[("activesupport", "activesupport-core-ext")];
 
-/// The overlay plugin ids auto-selected for a project rooted at `root`: for each
-/// `Gemfile.lock`-locked gem with a bundled overlay, its plugin id. Empty when
-/// there is no `Gemfile.lock` or no mapped gem is locked, so a non-Rails project
-/// (and the config-less differential harness) is unaffected.
-#[must_use]
-pub fn auto_detected_overlays(root: &Path) -> Vec<String> {
-    let locked = match std::fs::read_to_string(root.join("Gemfile.lock")) {
-        Ok(text) => locked_gems(&text),
-        Err(_) => return Vec::new(),
-    };
-    GEM_OVERLAY_PLUGIN_IDS
-        .iter()
-        .filter(|(gem, _)| locked.contains(*gem))
-        .map(|(_, plugin)| (*plugin).to_string())
-        .collect()
+/// Reference `BundleSigDiscovery::SKIPPED_GEMS_BY_DEFAULT`: gems rigor already
+/// covers (`DEFAULT_LIBRARIES` + `data/vendored_gem_sigs/`), skipped by the
+/// walk when no lockfile filters it. A pin surface — the
+/// `skipped_gems_match_the_pin` test diffs it against the submodule.
+pub const SKIPPED_GEMS_BY_DEFAULT: &[&str] = &[
+    "pathname", "optparse", "json", "yaml", "fileutils",
+    "tempfile", "tmpdir", "stringio", "forwardable",
+    "digest", "securerandom", "uri", "logger", "date",
+    "pp", "delegate", "singleton", "observable", "abbrev",
+    "find", "tsort", "shellwords", "benchmark", "base64",
+    "did_you_mean", "monitor", "mutex_m", "timeout",
+    "open3", "erb", "etc", "ipaddr", "bigdecimal",
+    "bigdecimal-math", "prettyprint",
+    "random-formatter", "time", "open-uri", "resolv",
+    "csv", "pstore", "objspace", "io-console", "cgi", "cgi-escape",
+    "strscan",
+    "prism", "rbs",
+    "pg", "mysql2", "nokogiri", "bcrypt", "redis", "idn-ruby", "racc",
+    "bundler", "rubygems",
+];
+
+// ===========================================================================
+// The locked gem set (`LockfileResolver`)
+// ===========================================================================
+
+/// One locked gem (reference `LockfileResolver::LockedGem`), reduced to what
+/// the port reads: the bundle directory name of every locked variant
+/// (`locked_dir_names`), whether a `GIT` stanza locked it, and a `PATH`
+/// stanza's directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedGem {
+    pub name: String,
+    /// `<name>-<version>` for a `ruby` variant, `<name>-<version>-<platform>`
+    /// otherwise — one per locked variant (#1844).
+    pub dir_names: BTreeSet<String>,
+    pub git_source: bool,
+    /// The `PATH` stanza's `remote:` expanded against the lockfile's
+    /// directory; `None` for every other source.
+    pub path_source: Option<PathBuf>,
 }
 
-/// The gem names locked in a `Gemfile.lock` — the spec entries under the `GEM`
-/// section's `specs:` block, which sit at EXACTLY four spaces of indent
-/// (`    activesupport (7.1.3)`); their transitive dependencies sit deeper (six
-/// spaces) and are skipped. A line-oriented parse (no bundler, no gem): the
-/// `GEM` section runs until the first non-indented line, and within it the
-/// four-space `name (version)` lines are the locked specs.
-fn locked_gems(text: &str) -> BTreeSet<String> {
+/// What the reference's `LockfileResolver.locked_gems` returns, or that the
+/// port cannot tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lock {
+    /// The locked gems by name. Empty when there is no lockfile or Bundler
+    /// refuses it (the reference's `EMPTY`).
+    Parsed(BTreeMap<String, LockedGem>),
+    /// A lockfile whose Bundler reading the port does not model.
+    Unmodelled,
+}
+
+/// The reference's resolved lockfile for `bundler.lockfile:` /
+/// `bundler.auto_detect` (`LockfileResolver.resolve_lockfile_path`): the
+/// configured file when it exists, else `<root>/Gemfile.lock` under
+/// auto-detection. `Err` for a configured value the port does not model.
+fn resolve_lockfile_path(cfg: &BundlerConfig, root: &Path) -> Result<Option<PathBuf>, ()> {
+    match &cfg.lockfile {
+        BundlerValue::Unmodelled => Err(()),
+        BundlerValue::Set(text) => {
+            let path = crate::config::expand_config_entry(text, root);
+            Ok(path.is_file().then_some(path))
+        }
+        BundlerValue::Unset => {
+            if !cfg.auto_detect {
+                return Ok(None);
+            }
+            let path = root.join("Gemfile.lock");
+            Ok(path.is_file().then_some(path))
+        }
+    }
+}
+
+/// The locked gem set for a project rooted at `root` (the process cwd).
+#[must_use]
+pub fn locked_gems(cfg: &BundlerConfig, root: &Path) -> Lock {
+    let root = absolute_root(root);
+    let path = match resolve_lockfile_path(cfg, &root) {
+        Err(()) => return Lock::Unmodelled,
+        Ok(None) => return Lock::Parsed(BTreeMap::new()),
+        Ok(Some(path)) => path,
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        // An unreadable file: the reference rescues the read error too.
+        return Lock::Parsed(BTreeMap::new());
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Lock::Unmodelled;
+    };
+    parse_lockfile(&text, &path, &BundlerEnv::from_process(&root))
+}
+
+fn absolute_root(root: &Path) -> PathBuf {
+    std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// The process inputs Bundler's `PATH` source reads (`Bundler.root`).
+pub(crate) struct BundlerEnv {
+    pub cwd: PathBuf,
+    pub bundle_gemfile: Option<std::ffi::OsString>,
+    pub spec_run: bool,
+    pub home: Option<String>,
+}
+
+impl BundlerEnv {
+    fn from_process(cwd: &Path) -> Self {
+        BundlerEnv {
+            cwd: cwd.to_path_buf(),
+            bundle_gemfile: std::env::var_os("BUNDLE_GEMFILE"),
+            spec_run: std::env::var_os("BUNDLER_SPEC_RUN").is_some(),
+            home: crate::config::dir_home(),
+        }
+    }
+
+    /// Whether `Bundler.root` resolves (else `GemfileNotFound`, and the
+    /// whole lockfile reads as empty): `BUNDLE_GEMFILE`, else a `gems.rb` /
+    /// `Gemfile` file walking up from the cwd, else the first `.bundle/`
+    /// directory walking up, unless that is the user-global one.
+    fn root_found(&self) -> Result<bool, ()> {
+        if self.bundle_gemfile.as_ref().is_some_and(|g| !g.is_empty()) {
+            return Ok(true);
+        }
+        if self.spec_run {
+            return Err(());
+        }
+        if search_up(&self.cwd, &["gems.rb", "Gemfile"], Path::is_file).is_some() {
+            return Ok(true);
+        }
+        let Some(bundle_dir) = search_up(&self.cwd, &[".bundle"], Path::is_dir) else {
+            return Ok(false);
+        };
+        let Some(home) = &self.home else {
+            return Err(());
+        };
+        Ok(bundle_dir != Path::new(home).join(".bundle"))
+    }
+}
+
+/// `SharedHelpers#search_up`: each of `names` in the cwd, then in each parent
+/// up to the filesystem root; the first that satisfies `accept`.
+fn search_up(cwd: &Path, names: &[&str], accept: fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut current = crate::conformance_gate::expand_path(cwd);
+    loop {
+        if !current.is_dir() {
+            return None;
+        }
+        for name in names {
+            let candidate = current.join(name);
+            if accept(&candidate) {
+                return Some(candidate);
+            }
+        }
+        let Some(parent) = current.parent() else {
+            return None;
+        };
+        current = parent.to_path_buf();
+    }
+}
+
+/// One `GEM` / `GIT` / `PATH` source, as created at its `  specs:` line.
+#[derive(Debug, Clone)]
+enum Source {
+    Gem,
+    Git,
+    Path(PathBuf),
+}
+
+/// One `Bundler::LazySpecification`: name, version, platform, source.
+struct Spec {
+    name: String,
+    dir_name: String,
+    source: Source,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Source,
+    Dependency,
+    Checksum,
+    Other,
+}
+
+/// Why a parse stopped: Bundler raises (the reference reads the empty set),
+/// or the port cannot tell.
+enum Stop {
+    Raise,
+    Unmodelled,
+}
+
+/// `Bundler::LockfileParser.new(text)` followed by the reference's
+/// `do_parse` fold, for the lockfile at `lockfile_path`.
+pub(crate) fn parse_lockfile(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Lock {
+    match parse_specs(text, lockfile_path, env) {
+        Err(Stop::Raise) => Lock::Parsed(BTreeMap::new()),
+        Err(Stop::Unmodelled) => Lock::Unmodelled,
+        Ok(specs) => {
+            let mut out: BTreeMap<String, LockedGem> = BTreeMap::new();
+            // `@specs.values.sort_by!(&:full_name)`: the map is keyed by it.
+            for spec in specs.into_values() {
+                let git = matches!(spec.source, Source::Git);
+                let path = match spec.source {
+                    Source::Path(p) => Some(p),
+                    _ => None,
+                };
+                match out.get_mut(&spec.name) {
+                    // `merge_variant`: the prior entry keeps its `path_source`.
+                    Some(prior) => {
+                        prior.dir_names.insert(spec.dir_name);
+                        prior.git_source |= git;
+                    }
+                    None => {
+                        out.insert(
+                            spec.name.clone(),
+                            LockedGem {
+                                name: spec.name,
+                                dir_names: BTreeSet::from([spec.dir_name]),
+                                git_source: git,
+                                path_source: path,
+                            },
+                        );
+                    }
+                }
+            }
+            Lock::Parsed(out)
+        }
+    }
+}
+
+fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTreeMap<String, Spec>, Stop> {
+    if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"].iter().any(|m| text.contains(m)) {
+        return Err(Stop::Raise);
+    }
+    let lockfile_dir = crate::conformance_gate::expand_path(lockfile_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut specs: BTreeMap<String, Spec> = BTreeMap::new();
+    let mut method: Option<Method> = None;
+    let mut source_type = "";
+    let mut opts: Vec<(String, String)> = Vec::new();
+    let mut current_source: Option<Source> = None;
+    let mut current_spec = false;
+    let mut checksummed: BTreeSet<String> = BTreeSet::new();
+    for line in split_lines(text) {
+        if line.chars().all(is_ruby_space) {
+            continue;
+        }
+        match line {
+            "GIT" | "GEM" | "PATH" | "PLUGIN SOURCE" => {
+                method = Some(Method::Source);
+                source_type = match line {
+                    "GIT" => "GIT",
+                    "GEM" => "GEM",
+                    "PATH" => "PATH",
+                    _ => "PLUGIN SOURCE",
+                };
+                current_source = None;
+                opts.clear();
+                continue;
+            }
+            "DEPENDENCIES" => {
+                method = Some(Method::Dependency);
+                continue;
+            }
+            "CHECKSUMS" => {
+                method = Some(Method::Checksum);
+                continue;
+            }
+            "PLATFORMS" | "RUBY VERSION" | "BUNDLED WITH" => {
+                method = Some(Method::Other);
+                continue;
+            }
+            _ => {}
+        }
+        if !line.starts_with(is_ruby_space) {
+            method = None;
+            continue;
+        }
+        match method {
+            None | Some(Method::Other) => {}
+            Some(Method::Source) => {
+                if line == "  specs:" {
+                    current_source = Some(source_from_lock(source_type, &opts, &lockfile_dir, env)?);
+                } else if let Some((key, value)) = option_line(line) {
+                    opts.push((key, value));
+                } else if let Some(nv) = name_version(line) {
+                    if nv.spaces == 4 {
+                        let version = gem_version(nv.version).ok_or(Stop::Raise)?;
+                        let platform = lock_platform(nv.platform)?;
+                        let Some(source) = &current_source else {
+                            // `nil.add_dependency_names` — NoMethodError.
+                            return Err(Stop::Raise);
+                        };
+                        let full = full_name(nv.name, &version, platform.as_deref());
+                        specs.insert(
+                            full.clone(),
+                            Spec { name: nv.name.to_string(), dir_name: full, source: source.clone() },
+                        );
+                        current_spec = true;
+                    } else if nv.spaces == 6 {
+                        if !current_spec {
+                            return Err(Stop::Raise);
+                        }
+                        requirements_valid(nv.version)?;
+                    }
+                }
+            }
+            Some(Method::Dependency) => {
+                if let Some(nv) = name_version(line) {
+                    if nv.spaces == 2 {
+                        requirements_valid(nv.version)?;
+                    }
+                }
+            }
+            Some(Method::Checksum) => {
+                let Some(nv) = name_version(line) else { continue };
+                if nv.spaces != 2 {
+                    continue;
+                }
+                let version = gem_version(nv.version).ok_or(Stop::Raise)?;
+                let platform = lock_platform(nv.platform)?;
+                let full = full_name(nv.name, &version, platform.as_deref());
+                if !specs.contains_key(&full) {
+                    continue;
+                }
+                if let Some(sums) = nv.checksum {
+                    if !checksummed.insert(full) {
+                        return Err(Stop::Unmodelled);
+                    }
+                    for sum in ruby_split(sums, ',') {
+                        let sum = sum.trim_matches(is_ruby_space);
+                        let ok = sum.strip_prefix("sha256=").is_some_and(|d| {
+                            d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+                        });
+                        if !ok {
+                            return Err(Stop::Unmodelled);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(specs)
+}
+
+/// `TYPES[@type].from_lock(@opts)` at a `  specs:` line.
+fn source_from_lock(
+    source_type: &str,
+    opts: &[(String, String)],
+    lockfile_dir: &Path,
+    env: &BundlerEnv,
+) -> Result<Source, Stop> {
+    let remote = opts.iter().find(|(k, _)| k == "remote").map(|(_, v)| v.as_str());
+    // A repeated key becomes an Array upstream. `GEM` reads its remotes as
+    // one; the other sources do not model it.
+    let repeated = opts.iter().enumerate().any(|(i, (k, _))| opts[..i].iter().any(|(j, _)| j == k));
+    match source_type {
+        "GIT" if repeated => Err(Stop::Unmodelled),
+        "GIT" => Ok(Source::Git),
+        "GEM" => {
+            // `Rubygems#add_remote` raises on a remote that is not an
+            // absolute URI; only the plain spellings are modelled.
+            let remotes_ok = opts.iter().filter(|(k, _)| k == "remote").all(|(_, r)| plain_uri(r));
+            if remotes_ok { Ok(Source::Gem) } else { Err(Stop::Unmodelled) }
+        }
+        "PATH" if repeated => Err(Stop::Unmodelled),
+        "PATH" => {
+            let Some(remote) = remote else {
+                return Err(Stop::Unmodelled);
+            };
+            if remote.starts_with('~') {
+                return Err(Stop::Unmodelled);
+            }
+            if !env.root_found().map_err(|()| Stop::Unmodelled)? {
+                // `Bundler.root` — `GemfileNotFound`.
+                return Err(Stop::Raise);
+            }
+            let path = if remote.starts_with('/') {
+                PathBuf::from(remote)
+            } else {
+                lockfile_dir.join(remote)
+            };
+            Ok(Source::Path(crate::conformance_gate::expand_path(&path)))
+        }
+        // `PLUGIN SOURCE` loads a Bundler plugin from the host.
+        _ => Err(Stop::Unmodelled),
+    }
+}
+
+/// A `scheme://…` remote spelled in URI characters only.
+fn plain_uri(remote: &str) -> bool {
+    let Some((scheme, rest)) = remote.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https" | "file")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
+}
+
+/// `OPTIONS = /^  ([a-z]+): (.*)$/i`.
+fn option_line(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("  ")?;
+    let key_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if key_len == 0 {
+        return None;
+    }
+    let value = rest[key_len..].strip_prefix(": ")?;
+    Some((rest[..key_len].to_string(), value.to_string()))
+}
+
+/// `lockfile.split(/((?:\r?\n)+)/)` without the separators.
+fn split_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = |j: usize| -> usize {
+            if bytes.get(j) == Some(&b'\n') {
+                1
+            } else if bytes.get(j) == Some(&b'\r') && bytes.get(j + 1) == Some(&b'\n') {
+                2
+            } else {
+                0
+            }
+        };
+        let first = sep(i);
+        if first == 0 {
+            i += 1;
+            continue;
+        }
+        out.push(&text[start..i]);
+        let mut j = i + first;
+        loop {
+            let n = sep(j);
+            if n == 0 {
+                break;
+            }
+            j += n;
+        }
+        start = j;
+        i = j;
+    }
+    out.push(&text[start..]);
+    out
+}
+
+/// Ruby's `\s`: ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`.
+fn is_ruby_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// Ruby `String#split(",")`: trailing empty fields dropped.
+fn ruby_split(text: &str, sep: char) -> Vec<&str> {
+    let mut parts: Vec<&str> = text.split(sep).collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    parts
+}
+
+/// The captures of Bundler's `NAME_VERSION` regex.
+#[derive(Debug, PartialEq, Eq)]
+struct NameVersion<'a> {
+    spaces: usize,
+    name: &'a str,
+    version: Option<&'a str>,
+    platform: Option<&'a str>,
+    checksum: Option<&'a str>,
+}
+
+/// `NAME_VERSION = /^( {2}| {4}| {6})(?! )(.*?)(?: \(([^-]*)(?:-(.*))?\))?(!)?(?: ([^ ]+))?$/`,
+/// matched with the regex's backtracking order: the shortest name for which
+/// the rest matches, the version group preferred, the longest version and
+/// platform first.
+fn name_version(line: &str) -> Option<NameVersion<'_>> {
+    let spaces = [2usize, 4, 6].into_iter().find(|&n| {
+        line.len() >= n && line.as_bytes()[..n].iter().all(|&b| b == b' ') && line.as_bytes().get(n) != Some(&b' ')
+    })?;
+    let rest = &line[spaces..];
+    for (end, _) in rest.char_indices().chain(std::iter::once((rest.len(), ' '))) {
+        if let Some((version, platform, checksum)) = name_version_tail(&rest[end..]) {
+            return Some(NameVersion { spaces, name: &rest[..end], version, platform, checksum });
+        }
+    }
+    None
+}
+
+type Tail<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+fn name_version_tail(tail: &str) -> Option<Tail<'_>> {
+    if let Some(inner) = tail.strip_prefix(" (") {
+        let vmax = inner.find('-').unwrap_or(inner.len());
+        for vlen in (0..=vmax).rev().filter(|&n| inner.is_char_boundary(n)) {
+            let after = &inner[vlen..];
+            if let Some(region) = after.strip_prefix('-') {
+                for plen in (0..=region.len()).rev().filter(|&n| region.is_char_boundary(n)) {
+                    if let Some(r) = region[plen..].strip_prefix(')') {
+                        if let Some(checksum) = bang_checksum(r) {
+                            return Some((Some(&inner[..vlen]), Some(&region[..plen]), checksum));
+                        }
+                    }
+                }
+            }
+            if let Some(r) = after.strip_prefix(')') {
+                if let Some(checksum) = bang_checksum(r) {
+                    return Some((Some(&inner[..vlen]), None, checksum));
+                }
+            }
+        }
+    }
+    bang_checksum(tail).map(|checksum| (None, None, checksum))
+}
+
+/// `(!)?(?: ([^ ]+))?$` — the checksum, when the rest matches.
+fn bang_checksum(rest: &str) -> Option<Option<&str>> {
+    if let Some(c) = rest.strip_prefix('!').and_then(checksum_tail) {
+        return Some(c);
+    }
+    checksum_tail(rest)
+}
+
+/// `(?: ([^ ]+))?$`.
+fn checksum_tail(r: &str) -> Option<Option<&str>> {
+    if r.is_empty() {
+        return Some(None);
+    }
+    let c = r.strip_prefix(' ')?;
+    (!c.is_empty() && !c.contains(' ')).then_some(Some(c))
+}
+
+/// `Gem::Version.new(v).to_s`, or `None` where it raises `ArgumentError`.
+/// The `[^-]*` capture holds no `-`, so the prerelease half never applies.
+fn gem_version(version: Option<&str>) -> Option<String> {
+    let v = version.unwrap_or("").trim_matches(is_ruby_space);
+    if v.is_empty() {
+        return Some("0".to_string());
+    }
+    version_core(v).then(|| v.to_string())
+}
+
+/// `[0-9]+(?:\.[0-9a-zA-Z]+)*`, whole.
+fn version_core(v: &str) -> bool {
+    let mut parts = v.split('.');
+    let head = parts.next().unwrap_or("");
+    !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_digit())
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// `version.split(",").each(&:strip!)` then `Gem::Requirement.parse` per
+/// element; a `BadRequirementError` makes Bundler's parse raise.
+fn requirements_valid(version: Option<&str>) -> Result<(), Stop> {
+    let Some(version) = version else { return Ok(()) };
+    for element in ruby_split(version, ',') {
+        let e = element.trim_matches(is_ruby_space);
+        let ok = ["", "=", "!=", ">", "<", ">=", "<=", "~>"].iter().any(|op| {
+            e.strip_prefix(op)
+                .is_some_and(|rest| version_core(rest.trim_start_matches(is_ruby_space)))
+        });
+        if !ok {
+            return Err(Stop::Raise);
+        }
+    }
+    Ok(())
+}
+
+/// A spec line's platform: `None` for `Gem::Platform::RUBY` (no capture, or
+/// `""` / `"ruby"`, which `Gem::Platform.new` maps to it), else
+/// `Gem::Platform.new(p).to_s`. `current` is the host's platform.
+fn lock_platform(platform: Option<&str>) -> Result<Option<String>, Stop> {
+    match platform {
+        None | Some("" | "ruby") => Ok(None),
+        Some("current") => Err(Stop::Unmodelled),
+        Some(p) => Ok(Some(gem_platform(p))),
+    }
+}
+
+/// `LazySpecification#full_name` — also the bundle directory name.
+fn full_name(name: &str, version: &str, platform: Option<&str>) -> String {
+    match platform {
+        None => format!("{name}-{version}"),
+        Some(p) => format!("{name}-{version}-{p}"),
+    }
+}
+
+/// `Gem::Platform#initialize(String)` then `#to_s`.
+fn gem_platform(arch: &str) -> String {
+    let trimmed = arch.trim_end_matches('-');
+    let (cpu, os) = match trimmed.split_once('-') {
+        Some((c, o)) => (Some(c), Some(o)),
+        None if trimmed.is_empty() => (None, None),
+        None => (Some(trimmed), None),
+    };
+    let mut cpu_out: Option<String> = cpu.map(|c| if has_ix86(c) { "x86".to_string() } else { c.to_string() });
+    let os_text = match os {
+        Some(o) => Some(o),
+        None => {
+            cpu_out = None;
+            cpu
+        }
+    };
+    let (os_name, version): (String, Option<String>) = match os_text {
+        None => ("unknown".into(), None),
+        Some(os) => platform_os(os, &mut cpu_out),
+    };
+    let parts: Vec<String> = [cpu_out.clone(), Some(os_name), version].into_iter().flatten().collect();
+    parts.join(if cpu_out.is_none() { "" } else { "-" })
+}
+
+/// `/i\d86/` anywhere.
+fn has_ix86(cpu: &str) -> bool {
+    let b = cpu.as_bytes();
+    b.windows(4).any(|w| w[0] == b'i' && w[1].is_ascii_digit() && w[2] == b'8' && w[3] == b'6')
+}
+
+/// The `case os` arms of `Gem::Platform#initialize`.
+fn platform_os(os: &str, cpu: &mut Option<String>) -> (String, Option<String>) {
+    let digits = |s: &str| -> Option<String> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0).then(|| s[..n].to_string())
+    };
+    // `<word>-?(\d+)?` at the leftmost `<word>`.
+    let dashed_digits = |word: &str| -> Option<Option<String>> {
+        let at = os.find(word)?;
+        let after = &os[at + word.len()..];
+        Some(digits(after.strip_prefix('-').unwrap_or(after)))
+    };
+    // `<word>-?(\d+(?:\.\d+)*)?`
+    let dotted = |s: &str| -> Option<String> {
+        let mut n = s.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 {
+            return None;
+        }
+        loop {
+            let rest = &s.as_bytes()[n..];
+            let more = rest.iter().skip(1).take_while(|b| b.is_ascii_digit()).count();
+            if rest.first() == Some(&b'.') && more > 0 {
+                n += 1 + more;
+            } else {
+                break;
+            }
+        }
+        Some(s[..n].to_string())
+    };
+    let dashed_dotted = |s: &str| dotted(s.strip_prefix('-').unwrap_or(s));
+    // `<word>-?(\d+\.\d+)?`
+    let dashed_pair = |word: &str| -> Option<Option<String>> {
+        let at = os.find(word)?;
+        let after = &os[at + word.len()..];
+        let s = after.strip_prefix('-').unwrap_or(after);
+        let a = s.bytes().take_while(u8::is_ascii_digit).count();
+        let pair = (a > 0 && s.as_bytes().get(a) == Some(&b'.')).then(|| {
+            let b = s[a + 1..].bytes().take_while(u8::is_ascii_digit).count();
+            (b > 0).then(|| s[..a + 1 + b].to_string())
+        });
+        Some(pair.flatten())
+    };
+    let word = |s: &str| -> Option<String> {
+        let n = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        (n > 0).then(|| s[..n].to_string())
+    };
+    if let Some(v) = dashed_digits("aix") {
+        return ("aix".into(), v);
+    }
+    if os.contains("cygwin") {
+        return ("cygwin".into(), None);
+    }
+    if let Some(v) = dashed_digits("darwin") {
+        return ("darwin".into(), v);
+    }
+    if os == "macruby" {
+        return ("macruby".into(), None);
+    }
+    if let Some(rest) = os.strip_prefix("macruby") {
+        return ("macruby".into(), dashed_dotted(rest));
+    }
+    if let Some(v) = dashed_digits("freebsd") {
+        return ("freebsd".into(), v);
+    }
+    if os == "java" || os == "jruby" {
+        return ("java".into(), None);
+    }
+    if let Some(rest) = os.strip_prefix("java") {
+        return ("java".into(), dashed_dotted(rest));
+    }
+    if let Some(rest) = os.strip_prefix("dalvik") {
+        let s = rest.strip_prefix('-').unwrap_or(rest);
+        // `^dalvik-?(\d+)?$` — anchored at both ends.
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            return ("dalvik".into(), digits(s));
+        }
+    }
+    if os == "dotnet" {
+        return ("dotnet".into(), None);
+    }
+    if let Some(rest) = os.strip_prefix("dotnet") {
+        return ("dotnet".into(), dashed_dotted(rest));
+    }
+    if let Some(at) = os.find("linux") {
+        let after = &os[at + 5..];
+        return ("linux".into(), word(after.strip_prefix('-').unwrap_or(after)));
+    }
+    if os.contains("mingw32") {
+        return ("mingw32".into(), None);
+    }
+    if let Some(at) = os.find("mingw") {
+        let after = &os[at + 5..];
+        return ("mingw".into(), word(after.strip_prefix('-').unwrap_or(after)));
+    }
+    if let Some((name, version)) = mswin(os) {
+        if cpu.is_none() && name.ends_with("32") {
+            *cpu = Some("x86".into());
+        }
+        return (name, version);
+    }
+    if os.contains("netbsdelf") {
+        return ("netbsdelf".into(), None);
+    }
+    if let Some(v) = dashed_pair("openbsd") {
+        return ("openbsd".into(), v);
+    }
+    if let Some(v) = dashed_pair("solaris") {
+        return ("solaris".into(), v);
+    }
+    if os.contains("wasi") {
+        return ("wasi".into(), None);
+    }
+    if let Some(head) = word(os) {
+        // `^(\w+_platform)-?(\d+)?`: the longest leading word run ending in
+        // `_platform` with at least one character before it.
+        if let Some(end) = head.match_indices("_platform").filter(|(i, _)| *i > 0).map(|(i, _)| i + 9).max() {
+            let after = &os[end..];
+            return (head[..end].to_string(), digits(after.strip_prefix('-').unwrap_or(after)));
+        }
+    }
+    ("unknown".into(), None)
+}
+
+/// `/(mswin\d+)(?:[_-](\d+))?/` at its leftmost match.
+fn mswin(os: &str) -> Option<(String, Option<String>)> {
+    let mut from = 0;
+    while let Some(i) = os[from..].find("mswin") {
+        let at = from + i;
+        let after = &os[at + 5..];
+        let n = after.bytes().take_while(u8::is_ascii_digit).count();
+        if n > 0 {
+            let name = os[at..at + 5 + n].to_string();
+            let rest = &after[n..];
+            let version = rest
+                .strip_prefix(['_', '-'])
+                .and_then(|r| {
+                    let m = r.bytes().take_while(u8::is_ascii_digit).count();
+                    (m > 0).then(|| r[..m].to_string())
+                });
+            return Some((name, version));
+        }
+        from = at + 5;
+    }
+    None
+}
+
+/// The pre-#171 overlay gate: the names locked under `GEM`'s `specs:` (four
+/// spaces of indent). Kept as the fallback for a lockfile the port does not
+/// model.
+fn gem_section_names(text: &str) -> BTreeSet<String> {
     let mut gems = BTreeSet::new();
     let mut in_gem_section = false;
     for line in text.lines() {
         if !line.starts_with(' ') && !line.is_empty() {
-            // A section header (`GEM`, `PLATFORMS`, `DEPENDENCIES`, …).
             in_gem_section = line == "GEM";
             continue;
         }
         if !in_gem_section {
             continue;
         }
-        // A spec line is indented exactly four spaces (deeper = a dependency).
         let Some(rest) = line.strip_prefix("    ") else {
             continue;
         };
         if rest.starts_with(' ') {
-            continue; // six-space dependency line
+            continue;
         }
-        // `name (version)` — take the token before the first space.
         if let Some(name) = rest.split(' ').next() {
             if !name.is_empty() {
                 gems.insert(name.to_string());
@@ -74,63 +821,265 @@ fn locked_gems(text: &str) -> BTreeSet<String> {
     gems
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ===========================================================================
+// The bundle `sig/` walk (`BundleSigDiscovery`)
+// ===========================================================================
 
-    const LOCK: &str = "\
-GEM
-  remote: https://rubygems.org/
-  specs:
-    activesupport (7.1.3)
-      base64
-      concurrent-ruby (~> 1.0, >= 1.0.2)
-    base64 (0.2.0)
-    concurrent-ruby (1.2.3)
+/// The bundle `sig/` directories the reference loads, and the locked names
+/// they belong to (`locked_names_of`; empty without a lockfile).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleSigs {
+    pub dirs: Vec<PathBuf>,
+    pub names: BTreeSet<String>,
+}
 
-PLATFORMS
-  ruby
-
-DEPENDENCIES
-  activesupport
-
-BUNDLED WITH
-   2.5.6
-";
-
-    #[test]
-    fn parses_locked_specs_not_dependencies() {
-        let gems = locked_gems(LOCK);
-        assert!(gems.contains("activesupport"));
-        assert!(gems.contains("base64"));
-        assert!(gems.contains("concurrent-ruby"));
-        // The DEPENDENCIES section's `activesupport` is not double-counted; the
-        // nested six-space deps under a spec are not mistaken for locked specs.
-        assert_eq!(gems.len(), 3, "{gems:?}");
+/// `BundleSigDiscovery.discover` for this configuration, or `None` when the
+/// port cannot tell what the reference walks.
+#[must_use]
+pub fn discover(cfg: &BundlerConfig, root: &Path, lock: &Lock) -> Option<BundleSigs> {
+    let root = absolute_root(root);
+    let Lock::Parsed(locked) = lock else {
+        return None;
+    };
+    let Some(bundle) = resolve_bundle_path(cfg, &root, crate::config::dir_home().as_deref())? else {
+        return Some(BundleSigs::default());
+    };
+    let all = sig_glob(&bundle);
+    let mut out = BundleSigs::default();
+    if locked.is_empty() {
+        out.dirs = all
+            .into_iter()
+            .filter(|d| !SKIPPED_GEMS_BY_DEFAULT.contains(&gem_name_from_sig_path(d).as_str()))
+            .collect();
+        return Some(out);
     }
-
-    #[test]
-    fn maps_activesupport_to_the_overlay() {
-        let dir = std::env::temp_dir().join(format!("rigor_bundler_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("Gemfile.lock"), LOCK).unwrap();
-        assert_eq!(auto_detected_overlays(&dir), vec!["activesupport-core-ext".to_string()]);
-        std::fs::remove_dir_all(&dir).ok();
+    let names = locked_dir_names(locked);
+    for dir in all {
+        if let Some(name) = locked_name_of(&dir, locked, &names) {
+            if !SKIPPED_GEMS_BY_DEFAULT.contains(&name.as_str()) {
+                out.names.insert(name);
+                out.dirs.push(dir);
+            }
+        }
     }
+    Some(out)
+}
 
-    #[test]
-    fn no_gemfile_lock_is_empty() {
-        let dir = std::env::temp_dir().join(format!("rigor_bundler_none_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(auto_detected_overlays(&dir).is_empty());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn unmapped_gems_do_not_overlay() {
-        // A lockfile without activesupport → no overlay.
-        let gems = locked_gems("GEM\n  specs:\n    rails (7.1.3)\n\nDEPENDENCIES\n  rails\n");
-        assert!(gems.contains("rails"));
-        assert!(!gems.contains("activesupport"));
+/// `resolve_bundle_path`: `Some(None)` when there is no bundle, `None` when
+/// the port cannot tell.
+fn resolve_bundle_path(cfg: &BundlerConfig, root: &Path, home: Option<&str>) -> Option<Option<PathBuf>> {
+    match &cfg.bundle_path {
+        BundlerValue::Unmodelled => None,
+        BundlerValue::Set(text) => {
+            let path = crate::config::expand_config_entry(text, root);
+            Some(path.is_dir().then_some(path))
+        }
+        BundlerValue::Unset => {
+            if !cfg.auto_detect {
+                return Some(None);
+            }
+            // 1. The project's `.bundle/config` — taken whether or not the
+            //    directory exists.
+            if let Some(configured) = read_bundle_config_path(&root.join(".bundle").join("config"))? {
+                return Some(Some(crate::config::expand_config_entry(&configured, root)));
+            }
+            // 2. `vendor/bundle/`.
+            let vendor = root.join("vendor").join("bundle");
+            if vendor.is_dir() {
+                return Some(Some(vendor));
+            }
+            // 3. The user-global config, only when it names a directory.
+            let Some(home) = home else {
+                return Some(None);
+            };
+            let Some(configured) = read_bundle_config_path(&Path::new(home).join(".bundle").join("config"))? else {
+                return Some(None);
+            };
+            let resolved = crate::config::expand_config_entry(&configured, root);
+            Some(resolved.is_dir().then_some(resolved))
+        }
     }
 }
+
+/// `read_bundle_config_path`: the `BUNDLE_PATH` a `.bundle/config` names
+/// (`YAML.safe_load_file`; any failure reads as none). `None` when the port
+/// cannot decode the file.
+fn read_bundle_config_path(path: &Path) -> Option<Option<String>> {
+    if !path.exists() {
+        return Some(None);
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Some(None);
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    let Ok(raw) = crate::psych_doc::parse_first_document(&text) else {
+        return Some(None);
+    };
+    let Ok(crate::psych_doc::Loaded::Map(pairs)) = crate::psych_doc::visit_config(&raw) else {
+        return Some(None);
+    };
+    // `Hash#[]` reads the last of duplicate keys.
+    let value = pairs.iter().rev().find(|(k, _)| {
+        matches!(k, crate::psych_doc::Loaded::Scalar(crate::baseline::PsychScalar::Str(s)) if s == "BUNDLE_PATH")
+    });
+    let Some((_, value)) = value else {
+        return Some(None);
+    };
+    if value.falsy() {
+        return Some(None);
+    }
+    let text = value.to_s();
+    Some((!text.is_empty()).then_some(text))
+}
+
+/// `RootedGlob.glob(bundle, pattern)` for both `SIG_GLOBS`: every
+/// `ruby/*/gems/*/sig` and `ruby/*/bundler/gems/*/sig` entry. `*` skips
+/// dot-named entries, as `Dir.glob` does.
+fn sig_glob(bundle: &Path) -> Vec<PathBuf> {
+    fn children(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        out.sort();
+        out
+    }
+    let mut out = Vec::new();
+    for ruby in children(&bundle.join("ruby")) {
+        for layout in [ruby.join("gems"), ruby.join("bundler").join("gems")] {
+            for gem in children(&layout) {
+                let sig = gem.join("sig");
+                if std::fs::symlink_metadata(&sig).is_ok() {
+                    out.push(sig);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `git_sourced_layout?`: `<…>/bundler/gems/<dir>/sig`.
+fn git_sourced_layout(sig_dir: &Path) -> bool {
+    let gems = sig_dir.parent().and_then(Path::parent);
+    gems.and_then(Path::file_name).is_some_and(|n| n == "gems")
+        && gems.and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "bundler")
+}
+
+fn gem_dir_name(sig_dir: &Path) -> String {
+    sig_dir
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `gem_name_from_sig_path`: strip `-<12 hex>` (git layout) or everything
+/// from the first `-<digit>` (rubygems layout).
+fn gem_name_from_sig_path(sig_dir: &Path) -> String {
+    let dir = gem_dir_name(sig_dir);
+    if git_sourced_layout(sig_dir) {
+        let b = dir.as_bytes();
+        if b.len() >= 13
+            && b[b.len() - 13] == b'-'
+            && b[b.len() - 12..].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return dir[..dir.len() - 13].to_string();
+        }
+        return dir;
+    }
+    let b = dir.as_bytes();
+    match (0..b.len().saturating_sub(1)).find(|&i| b[i] == b'-' && b[i + 1].is_ascii_digit()) {
+        Some(i) => dir[..i].to_string(),
+        None => dir,
+    }
+}
+
+/// `locked_dir_names`: bundle directory basename → locked gem name.
+fn locked_dir_names(locked: &BTreeMap<String, LockedGem>) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for gem in locked.values() {
+        for dir in &gem.dir_names {
+            names.insert(dir.clone(), gem.name.clone());
+        }
+    }
+    names
+}
+
+/// `locked_name_of`: a git-layout directory by a currently git-sourced
+/// locked name, a rubygems one by its exact `<name>-<version>[-<platform>]`.
+fn locked_name_of(
+    sig_dir: &Path,
+    locked: &BTreeMap<String, LockedGem>,
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
+    if git_sourced_layout(sig_dir) {
+        let name = gem_name_from_sig_path(sig_dir);
+        return locked.get(&name).is_some_and(|g| g.git_source).then_some(name);
+    }
+    names.get(&gem_dir_name(sig_dir)).cloned()
+}
+
+// ===========================================================================
+// ADR-72 overlays
+// ===========================================================================
+
+/// The overlay plugin ids auto-selected for a project rooted at `root`
+/// (reference `gem_overlay_paths`): for each locked gem with a bundled
+/// overlay whose RBS coverage is `:missing` — not a project path gem, no own
+/// `sig/` in the bundle, no `rbs collection` copy — its plugin id.
+///
+/// `collection_dirs` are the run's `rbs collection` gem directories
+/// (`<collection>/<name>/<version>`); `project_gems` the project's own path
+/// gems. Falls back to the pre-#171 `GEM`-section gate when the lockfile or
+/// the bundle walk is one the port does not model.
+#[must_use]
+pub fn auto_detected_overlays(
+    cfg: &BundlerConfig,
+    root: &Path,
+    lock: &Lock,
+    bundle: Option<&BundleSigs>,
+    collection_dirs: &[PathBuf],
+    project_gems: &BTreeSet<String>,
+) -> Vec<String> {
+    let (Lock::Parsed(locked), Some(bundle)) = (lock, bundle) else {
+        return legacy_overlays(cfg, root);
+    };
+    let collection: BTreeSet<String> = collection_dirs
+        .iter()
+        .filter_map(|d| d.parent().and_then(Path::file_name))
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    GEM_OVERLAY_PLUGIN_IDS
+        .iter()
+        .filter(|(gem, _)| {
+            locked.contains_key(*gem)
+                && !project_gems.contains(*gem)
+                && !bundle.names.contains(*gem)
+                && !collection.contains(*gem)
+        })
+        .map(|(_, plugin)| (*plugin).to_string())
+        .collect()
+}
+
+fn legacy_overlays(cfg: &BundlerConfig, root: &Path) -> Vec<String> {
+    if !cfg.auto_detect {
+        return Vec::new();
+    }
+    let locked = match std::fs::read_to_string(root.join("Gemfile.lock")) {
+        Ok(text) => gem_section_names(&text),
+        Err(_) => return Vec::new(),
+    };
+    GEM_OVERLAY_PLUGIN_IDS
+        .iter()
+        .filter(|(gem, _)| locked.contains(*gem))
+        .map(|(_, plugin)| (*plugin).to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

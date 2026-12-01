@@ -114,7 +114,7 @@ fn run_stdio(config_path: Option<&str>) -> Result<(), String> {
         index: CoreIndex::for_project_core(
             &cfg.effective_plugins(root),
             &cfg.signature_dirs(),
-            &cfg.collection_signature_dirs(root),
+            &cfg.dependency_signature_dirs(root),
             core_root.as_deref(),
         ),
         disable: cfg.disable_matcher(),

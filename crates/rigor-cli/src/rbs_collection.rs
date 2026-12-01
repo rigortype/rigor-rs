@@ -140,32 +140,53 @@ fn gem_paths_from(
 }
 
 /// Upstream v0.4.7 (#2441/#2592, `environment/project_path_gems.rb`): the
-/// gems a `Gemfile.lock` `PATH` stanza locks from a directory the run analyses
-/// as project source — the gem directory is at or under a `paths:` entry, or
-/// contains one, and the file walker keeps at least one `.rb` of the covered
-/// part after `exclude:`.
-///
-/// Only the auto-detected `<root>/Gemfile.lock` is read, and only when
-/// `<root>/Gemfile` exists (the reference's Bundler parser raises
-/// `GemfileNotFound` without one and reads NO lockfile) and every top-level
-/// section is one this line parser understands. Anything else is the empty
-/// set: the collection copy stays, which is the pre-#2441 behaviour.
+/// locked gems whose `PATH` directory (`LockedGem#path_source`) the run
+/// analyses as project source — the gem directory is at or under a `paths:`
+/// entry, or contains one, and the file walker keeps at least one `.rb` of
+/// the covered part after `exclude:`.
 pub fn project_path_gems(
+    root: &Path,
+    locked: &std::collections::BTreeMap<String, crate::bundler::LockedGem>,
+    paths: &[String],
+    excludes: &crate::config::ExcludeSet,
+) -> BTreeSet<String> {
+    let gems = locked
+        .values()
+        .filter_map(|g| g.path_source.as_ref().map(|p| (g.name.clone(), p.clone())))
+        .collect();
+    path_gems_reached(root, gems, paths, excludes)
+}
+
+/// The pre-#171 reader behind [`project_path_gems`], kept for a lockfile the
+/// port's Bundler model declines: only the auto-detected
+/// `<root>/Gemfile.lock`, only when `<root>/Gemfile` exists, and only when
+/// every top-level section is one this line parser understands.
+pub fn legacy_project_path_gems(
     root: &Path,
     paths: &[String],
     excludes: &crate::config::ExcludeSet,
 ) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
     if !root.join("Gemfile").is_file() {
-        return out;
+        return BTreeSet::new();
     }
-    let lock = root.join("Gemfile.lock");
-    let Ok(text) = std::fs::read_to_string(&lock) else {
-        return out;
+    let Ok(text) = std::fs::read_to_string(root.join("Gemfile.lock")) else {
+        return BTreeSet::new();
     };
     let Some(gems) = path_stanza_gems(&text) else {
-        return out;
+        return BTreeSet::new();
     };
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let gems = gems.into_iter().map(|(name, remote)| (name, fold(&abs_root.join(remote)))).collect();
+    path_gems_reached(root, gems, paths, excludes)
+}
+
+fn path_gems_reached(
+    root: &Path,
+    gems: Vec<(String, PathBuf)>,
+    paths: &[String],
+    excludes: &crate::config::ExcludeSet,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let entries: Vec<(PathBuf, PathBuf)> = paths
@@ -179,8 +200,8 @@ pub fn project_path_gems(
     if entries.is_empty() {
         return out;
     }
-    for (name, remote) in gems {
-        let dir = real(&fold(&abs_root.join(&remote)));
+    for (name, dir) in gems {
+        let dir = real(&dir);
         let reached = entries.iter().any(|(logical, real_entry)| {
             let part = if real_entry.starts_with(&dir) {
                 logical.clone()

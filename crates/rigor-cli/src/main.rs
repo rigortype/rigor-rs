@@ -2051,13 +2051,14 @@ fn analyze_files(
         eprintln!("{line}");
     }
     let effective_plugins = cfg.effective_plugins(root);
-    // The rbs-collection gem dirs ride apart from `signature_paths:` so the
-    // `conforms-to` scan can tell them apart (issue #129); every rule reads both.
+    // The dependency dirs (bundle gem `sig/`, issue #171; rbs-collection gem
+    // dirs) ride apart from `signature_paths:` so the `conforms-to` scan can
+    // tell them apart (issue #129); every rule reads both.
     let core_root = cfg.validate_core_root().ok().flatten();
     let index = CoreIndex::for_project_core(
         &effective_plugins,
         &cfg.signature_dirs(),
-        &cfg.collection_signature_dirs(root),
+        &cfg.dependency_signature_dirs(root),
         core_root.as_deref(),
     );
     let t_index = std::time::Instant::now();

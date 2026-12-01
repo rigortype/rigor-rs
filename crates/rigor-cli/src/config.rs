@@ -228,17 +228,41 @@ impl Default for RbsCollectionConfig {
     }
 }
 
-/// ADR-72: the `bundler:` config block. `auto_detect` (default `true`, matching
-/// the reference) enables `Gemfile.lock`-gated auto-application of bundled RBS
-/// overlays.
+/// The `bundler:` config block (reference `Configuration`'s
+/// `bundler_bundle_path` / `bundler_auto_detect` / `bundler_lockfile`).
+/// `auto_detect` (default `true`) enables the `Gemfile.lock` / bundle
+/// auto-detection: ADR-72 overlays and the bundle `sig/` walk (issue #171).
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct BundlerConfig {
     pub auto_detect: bool,
-    /// Whether `bundler.lockfile:` names an explicit `Gemfile.lock` (which
-    /// then replaces the auto-detected one upstream). Only gates the #2441
-    /// path-gem skip, which reads the auto-detected file alone.
-    pub lockfile_set: bool,
+    /// `bundler.bundle_path:` — the bundle root, replacing auto-detection.
+    #[serde(skip)]
+    pub bundle_path: BundlerValue,
+    /// `bundler.lockfile:` — the `Gemfile.lock`, replacing auto-detection.
+    #[serde(skip)]
+    pub lockfile: BundlerValue,
+}
+
+/// A `bundler:` path value: unset (`nil`), a String, or another value whose
+/// `to_s` the port does not model (the callers then keep the pre-#171
+/// behaviour).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BundlerValue {
+    #[default]
+    Unset,
+    Set(String),
+    Unmodelled,
+}
+
+impl BundlerValue {
+    fn from_yaml(value: Option<&serde_yaml::Value>) -> Self {
+        match value {
+            None | Some(serde_yaml::Value::Null) => BundlerValue::Unset,
+            Some(serde_yaml::Value::String(s)) => BundlerValue::Set(s.clone()),
+            Some(_) => BundlerValue::Unmodelled,
+        }
+    }
 }
 
 /// ADR-50 WD2 — the resolved bleeding-edge adoption (config `bleeding_edge:`,
@@ -267,7 +291,7 @@ impl BleedingEdgeSelector {
 
 impl Default for BundlerConfig {
     fn default() -> Self {
-        BundlerConfig { auto_detect: true, lockfile_set: false }
+        BundlerConfig { auto_detect: true, bundle_path: BundlerValue::Unset, lockfile: BundlerValue::Unset }
     }
 }
 
@@ -455,9 +479,14 @@ where
 {
     let value = serde_yaml::Value::deserialize(d)?;
     match value {
+        // `DEFAULTS.fetch("bundler").merge(data["bundler"])`: an absent key
+        // keeps its default (`auto_detect: true`).
         serde_yaml::Value::Mapping(map) => Ok(BundlerConfig {
-            auto_detect: map.get("auto_detect") == Some(&serde_yaml::Value::Bool(true)),
-            lockfile_set: map.get("lockfile").is_some_and(|v| !v.is_null()),
+            auto_detect: map
+                .get("auto_detect")
+                .is_none_or(|v| *v == serde_yaml::Value::Bool(true)),
+            bundle_path: BundlerValue::from_yaml(map.get("bundle_path")),
+            lockfile: BundlerValue::from_yaml(map.get("lockfile")),
         }),
         serde_yaml::Value::Null => Ok(BundlerConfig::default()),
         other => Err(serde::de::Error::custom(format!(
@@ -1079,17 +1108,36 @@ impl Config {
     /// (ADR-0034) for a project rooted at `project_root`.
     #[must_use]
     pub fn collection_signature_dirs(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
+        let lock = crate::bundler::locked_gems(&self.bundler, project_root);
+        self.collection_signature_dirs_for(project_root, &lock)
+    }
+
+    /// Upstream v0.4.7 (#2441, `ProjectPathGems.names`): the locked gems a
+    /// `PATH` stanza locks from a directory the run analyses.
+    fn project_path_gems(&self, project_root: &Path, lock: &crate::bundler::Lock) -> std::collections::BTreeSet<String> {
+        let excludes = crate::exclude_set_at(self, project_root);
+        match lock {
+            crate::bundler::Lock::Parsed(locked) => {
+                crate::rbs_collection::project_path_gems(project_root, locked, &self.paths, &excludes)
+            }
+            // The pre-#171 reader: the auto-detected file only.
+            crate::bundler::Lock::Unmodelled
+                if self.bundler.auto_detect && self.bundler.lockfile == BundlerValue::Unset =>
+            {
+                crate::rbs_collection::legacy_project_path_gems(project_root, &self.paths, &excludes)
+            }
+            crate::bundler::Lock::Unmodelled => std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn collection_signature_dirs_for(
+        &self,
+        project_root: &Path,
+        lock: &crate::bundler::Lock,
+    ) -> Vec<std::path::PathBuf> {
         // Upstream v0.4.7 (#2441): the project's own `path:` gems skip their
         // collection copy.
-        let skip = if self.bundler.auto_detect && !self.bundler.lockfile_set {
-            crate::rbs_collection::project_path_gems(
-                project_root,
-                &self.paths,
-                &crate::exclude_set_at(self, project_root),
-            )
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        let skip = self.project_path_gems(project_root, lock);
         crate::rbs_collection::discover_skipping(
             self.rbs_collection.lockfile.as_deref().map(Path::new),
             project_root,
@@ -1400,25 +1448,49 @@ impl Config {
     #[must_use]
     pub fn all_signature_dirs(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
         let mut dirs = self.signature_dirs();
-        dirs.extend(self.collection_signature_dirs(project_root));
+        dirs.extend(self.dependency_signature_dirs(project_root));
+        dirs
+    }
+
+    /// The signature directories the project's dependencies contribute
+    /// beside `signature_paths:`: each bundle gem's own `sig/` (issue #171,
+    /// `BundleSigDiscovery`) and the `rbs collection` gem dirs (ADR-0034).
+    /// Both load eagerly upstream, in one sorted set with the project's own
+    /// files, and neither is the project's `sig/` (issue #129).
+    #[must_use]
+    pub fn dependency_signature_dirs(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
+        let lock = crate::bundler::locked_gems(&self.bundler, project_root);
+        let mut dirs = crate::bundler::discover(&self.bundler, project_root, &lock)
+            .map(|b| b.dirs)
+            .unwrap_or_default();
+        dirs.extend(self.collection_signature_dirs_for(project_root, &lock));
         dirs
     }
 
     /// The effective plugin id set for a project rooted at `project_root`: the
     /// `plugins:` entries that activate a port-bundled plugin
-    /// ([`Self::plugin_resolution`]'s `activated`), plus (when
-    /// `bundler.auto_detect`, ADR-72) a bundled overlay for each
-    /// `Gemfile.lock`-locked gem that ships no RBS, de-duplicated (an explicit
-    /// entry is never double-added). With no `Gemfile.lock` this equals the
-    /// activating `plugins:` entries.
+    /// ([`Self::plugin_resolution`]'s `activated`), plus (ADR-72) a bundled
+    /// overlay for each locked gem whose RBS coverage is missing — no own
+    /// bundle `sig/`, no `rbs collection` copy, not a project path gem —
+    /// de-duplicated (an explicit entry is never double-added). With no
+    /// lockfile this equals the activating `plugins:` entries.
     #[must_use]
     pub fn effective_plugins(&self, project_root: &Path) -> Vec<String> {
         let mut plugins = self.plugin_resolution(project_root).activated;
-        if self.bundler.auto_detect {
-            for overlay in crate::bundler::auto_detected_overlays(project_root) {
-                if !plugins.iter().any(|p| p == &overlay) {
-                    plugins.push(overlay);
-                }
+        let lock = crate::bundler::locked_gems(&self.bundler, project_root);
+        let bundle = crate::bundler::discover(&self.bundler, project_root, &lock);
+        let collection = self.collection_signature_dirs_for(project_root, &lock);
+        let project_gems = self.project_path_gems(project_root, &lock);
+        for overlay in crate::bundler::auto_detected_overlays(
+            &self.bundler,
+            project_root,
+            &lock,
+            bundle.as_ref(),
+            &collection,
+            &project_gems,
+        ) {
+            if !plugins.iter().any(|p| p == &overlay) {
+                plugins.push(overlay);
             }
         }
         plugins
@@ -3013,7 +3085,7 @@ fn resolve_paths_in(
 /// LEXICALLY against `base` (no symlink resolution — the `lnk/../sig` case
 /// lands on the lexical parent, upstream-verified). `base` is already
 /// absolute (the expanded config's directory).
-fn expand_config_entry(entry: &str, base: &Path) -> std::path::PathBuf {
+pub(crate) fn expand_config_entry(entry: &str, base: &Path) -> std::path::PathBuf {
     let text = substitute_home(entry);
     let path = Path::new(&text);
     let joined = if path.is_absolute() {
@@ -3051,7 +3123,7 @@ fn substitute_home(text: &str) -> String {
 /// rescues it into the literal spelling. The NSS chain — not an
 /// `/etc/passwd` scan — is what makes a macOS OpenDirectory-only account
 /// resolve here exactly as the reference's does (#346).
-fn dir_home() -> Option<String> {
+pub(crate) fn dir_home() -> Option<String> {
     if let Some(home) = std::env::var_os("HOME") {
         return Some(home.to_string_lossy().into_owned());
     }
@@ -3753,7 +3825,7 @@ mod tests {
         };
         assert_eq!(explicit.effective_plugins(&dir), vec!["activesupport-core-ext".to_string()]);
         // auto_detect off → only the explicit list.
-        let off = Config { bundler: BundlerConfig { auto_detect: false, lockfile_set: false }, ..Default::default() };
+        let off = Config { bundler: BundlerConfig { auto_detect: false, ..Default::default() }, ..Default::default() };
         assert!(off.effective_plugins(&dir).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
