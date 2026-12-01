@@ -105,8 +105,10 @@ pub fn cmd_doctor(args: &[String]) -> ExitCode {
     // --- RBS source (audit-R1) ----------------------------------------------
     // The keystone: surface whether coverage comes from the embedded vendored
     // set (the standalone default), a RIGOR_RBS_CORE_DIR override, or the stub.
-    let index = CoreIndex::for_project_core(
-        &cfg.effective_plugins(std::path::Path::new(".")),
+    let (configured, overlays) = cfg.effective_plugin_sets(std::path::Path::new("."));
+    let index = CoreIndex::for_project_overlays(
+        &configured,
+        &overlays,
         &cfg.signature_dirs(),
         &cfg.dependency_signature_dirs(std::path::Path::new(".")),
         cfg.validate_core_root().ok().flatten().as_deref(),

@@ -1184,8 +1184,10 @@ fn lower_one(path: &str) -> Option<LoweredAst> {
 fn build_core_index(root: &Path, cfg: &Config) -> CoreIndex {
     // Upstream v0.4.7 (#2517): a valid `core_root:` replaces the embedded
     // core here exactly as in `check`.
-    CoreIndex::for_project_core(
-        &cfg.effective_plugins(root),
+    let (configured, overlays) = cfg.effective_plugin_sets(root);
+    CoreIndex::for_project_overlays(
+        &configured,
+        &overlays,
         &cfg.signature_dirs(),
         &cfg.dependency_signature_dirs(root),
         cfg.validate_core_root().ok().flatten().as_deref(),

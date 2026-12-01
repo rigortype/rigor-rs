@@ -49,7 +49,7 @@ pub use conformance::{
 /// stdlib tree). Loading these matches the reference's default RBS universe so a
 /// stdlib reopen like `class Hash ... def to_json` is in scope (no false
 /// `call.undefined-method` on `h.to_json`).
-const DEFAULT_LIBRARIES: &[&str] = &[
+pub const DEFAULT_LIBRARIES: &[&str] = &[
     "pathname", "optparse", "json", "yaml", "fileutils", "tempfile", "tmpdir",
     "stringio", "forwardable", "digest", "securerandom",
     "uri", "logger", "date",
@@ -1323,6 +1323,12 @@ pub struct CoreData {
     /// chain's `type_call` asked the same `("Array", "push")` queries once
     /// per level.
     method_memo: Mutex<HashMap<&'static str, MethodMemo>>,
+    /// ADR-26 — the `open_receivers:` of every loaded plugin or ADR-72
+    /// overlay (reference `registry.open_receiver?` and
+    /// `GEM_OVERLAY_OPEN_RECEIVERS` behind `gem_overlay_loaded?`). Kept when
+    /// the plugin's file stands down (issue #170): both gates ask whether
+    /// the plugin or overlay is loaded, not whether its declaration built.
+    open_receivers: Vec<&'static str>,
 }
 
 impl CoreData {
@@ -1410,6 +1416,23 @@ impl CoreData {
         collection_dirs: &[PathBuf],
         core_root: Option<&std::path::Path>,
     ) -> Self {
+        let plugins: Vec<(&crate::plugins::BundledPlugin, bool)> =
+            plugins.iter().map(|p| (*p, true)).collect();
+        Self::load_for_project_deferred(&plugins, sig_dirs, collection_dirs, core_root)
+    }
+
+    /// [`Self::load_for_project_core`] with each plugin paired with whether
+    /// its Ruby side loads on the reference: `true` for a `plugins:` entry,
+    /// `false` for an ADR-72 gem overlay, which is RBS only. The flag matters
+    /// only when the plugin's file stands down (issue #170): then the
+    /// selectors its Ruby `dynamic_return` rules still answer stay known
+    /// ([`crate::plugins::BundledPlugin::ruby_tier_rbs`]).
+    pub fn load_for_project_deferred(
+        plugins: &[(&crate::plugins::BundledPlugin, bool)],
+        sig_dirs: &[PathBuf],
+        collection_dirs: &[PathBuf],
+        core_root: Option<&std::path::Path>,
+    ) -> Self {
         // 1) Resolve the core source (override dir, else embedded), folding into a
         //    fresh builder — the SAME logic [`Self::load`] previously inlined.
         let mut builder = Builder::default();
@@ -1470,17 +1493,53 @@ impl CoreData {
             builder.plugin_standdowns = scratch.project_member_keys;
         }
         builder.member_phase = MemberPhase::Plugin;
+        // Issue #170 — `RbsLoader.add_deferred_signatures`: a plugin's (and an
+        // ADR-72 overlay's) files load AFTER the project's and the
+        // dependencies' signatures, and a file that declares a class some
+        // earlier source already declares at a DIFFERENT generic arity
+        // (`generic_arity_conflict`, against that class's FIRST declaration)
+        // stands down WHOLE (#610's file granularity). The port ingests
+        // plugins before the project, so the project's first arities are read
+        // ahead from its files.
+        let project_arities = if plugins.is_empty() {
+            HashMap::new()
+        } else {
+            project_first_arities(sig_dirs, collection_dirs)
+        };
+        let mut accepted: HashMap<&'static str, usize> = HashMap::new();
         // All plugin files resolve their names against ONE complete name set
         // (core + every plugin), exactly as the project group does.
-        let plugin_sources: Vec<(Option<conformance::Origin>, &'static str)> = plugins
-            .iter()
-            .flat_map(|plugin| {
-                plugin.rbs.iter().map(|(name, contents)| {
-                    let key = intern(&format!("plugin:{}:{name}", plugin.id));
-                    (Some(conformance::Origin::Plugin(key)), *contents)
-                })
-            })
-            .collect();
+        let mut plugin_sources: Vec<(Option<conformance::Origin>, &'static str)> = Vec::new();
+        for (plugin, ruby_side) in plugins {
+            for (name, contents) in plugin.rbs {
+                let declared = declared_arities(contents);
+                let first = |q: &str| {
+                    builder
+                        .qualified
+                        .get(q)
+                        .and_then(|e| e.decl_type_params.first().copied())
+                        .or_else(|| project_arities.get(q).copied())
+                        .or_else(|| accepted.get(q).copied())
+                };
+                let conflict = declared
+                    .iter()
+                    .any(|&(q, arity, is_class)| is_class && first(q).is_some_and(|e| e != arity));
+                if conflict {
+                    // The Ruby side's `dynamic_return` rules still answer
+                    // their selectors on the reference.
+                    if let (true, Some(rbs)) = (*ruby_side, plugin.ruby_tier_rbs) {
+                        let key = intern(&format!("plugin:{}:ruby-tier", plugin.id));
+                        plugin_sources.push((Some(conformance::Origin::Plugin(key)), rbs));
+                    }
+                    continue;
+                }
+                for (q, arity, _) in declared {
+                    accepted.entry(q).or_insert(arity);
+                }
+                let key = intern(&format!("plugin:{}:{name}", plugin.id));
+                plugin_sources.push((Some(conformance::Origin::Plugin(key)), *contents));
+            }
+        }
         ingest_group(&mut builder, plugin_sources.into_iter());
 
         // 3) Ingest the project's own `sig/` RBS on top of core + plugin
@@ -1752,6 +1811,10 @@ impl CoreData {
                 definition_build_facts: DefinitionBuildFacts::default(),
                 ancestors_memo: Mutex::new(HashMap::new()),
                 method_memo: Mutex::new(HashMap::new()),
+                open_receivers: plugins
+                    .iter()
+                    .flat_map(|(p, _)| p.open_receivers.iter().copied())
+                    .collect(),
             };
             data.definition_build_facts = data.compute_definition_build_facts(&definition_tracking);
             return data;
@@ -5786,11 +5849,17 @@ impl CoreData {
             definition_build_facts: DefinitionBuildFacts::default(),
             ancestors_memo: Mutex::new(HashMap::new()),
             method_memo: Mutex::new(HashMap::new()),
+            open_receivers: Vec::new(),
         }
     }
 
     /// The signature source this data was built from (embedded / override /
     /// stub) — surfaced by `rigor doctor` (audit-R1).
+    pub fn open_receiver(&self, class_name: &str) -> bool {
+        let bare = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.open_receivers.contains(&bare)
+    }
+
     pub fn source(&self) -> &RbsSource {
         &self.source
     }
@@ -8232,9 +8301,16 @@ fn collect_rbs_sources(
 /// `RbsLoader.project_sig_files` + `add_project_signatures` collect them —
 /// `Dir.glob(dir/**/*.rbs)` per existing directory, `File.expand_path`'d into
 /// a SET (a file reached twice loads once), added in SORTED order.
-fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_dirs: &[PathBuf]) {
+/// The project's signature files (`signature_paths:` and dependency dirs) by
+/// absolute path — the reference's sorted load order — and whether every
+/// name was readable as UTF-8 (`false` stands the `conforms-to` scan down).
+fn project_sig_files(
+    sig_dirs: &[PathBuf],
+    collection_dirs: &[PathBuf],
+) -> (std::collections::BTreeMap<String, conformance::Phase>, bool) {
     let mut files: std::collections::BTreeMap<String, conformance::Phase> =
         std::collections::BTreeMap::new();
+    let mut clean = true;
     for (dirs, phase) in [
         (collection_dirs, conformance::Phase::Collection),
         (sig_dirs, conformance::Phase::Project),
@@ -8244,10 +8320,8 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
                 continue;
             }
             let mut found = Vec::new();
-            if !glob_rbs(dir, &mut found) {
-                // A name the port cannot read as UTF-8: Ruby's glob sees it.
-                builder.conformance.block();
-            }
+            // A name the port cannot read as UTF-8: Ruby's glob sees it.
+            clean &= glob_rbs(dir, &mut found);
             for f in found {
                 // A file both a `signature_paths:` dir and a collection reach
                 // counts as the project's. A path that is not UTF-8 (a
@@ -8255,12 +8329,78 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
                 // re-read lossily here: stand the scan down instead.
                 let abs = expand_path(&f);
                 let Some(abs) = abs.to_str() else {
-                    builder.conformance.block();
+                    clean = false;
                     continue;
                 };
                 files.insert(abs.to_string(), phase);
             }
         }
+    }
+    (files, clean)
+}
+
+/// Issue #170 — the type-parameter count of the FIRST declaration of each
+/// class and module the project's signature files declare, in load order:
+/// what `generic_arity_conflict` reads off the env for a deferred file. A
+/// file the parser rejects declares nothing (the reference quarantines it).
+fn project_first_arities(
+    sig_dirs: &[PathBuf],
+    collection_dirs: &[PathBuf],
+) -> HashMap<&'static str, usize> {
+    let mut first = HashMap::new();
+    for abs in project_sig_files(sig_dirs, collection_dirs).0.keys() {
+        let Ok(code) = std::fs::read_to_string(abs) else {
+            continue;
+        };
+        for (q, arity, _) in declared_arities(&code) {
+            first.entry(q).or_insert(arity);
+        }
+    }
+    first
+}
+
+/// Every class and module `code` declares, nested ones included, as
+/// `(qualified name, type-parameter count, is a class)` in source order —
+/// `RbsLoader.each_declared_class`'s walk, modules kept for the existing
+/// side of the comparison (`env.class_decls` holds both). Empty when `code`
+/// does not parse.
+fn declared_arities(code: &str) -> Vec<(&'static str, usize, bool)> {
+    fn walk<'a>(
+        decls: impl Iterator<Item = Node<'a>>,
+        enclosing: &[&'static str],
+        out: &mut Vec<(&'static str, usize, bool)>,
+    ) {
+        for decl in decls {
+            match decl {
+                Node::Class(c) => {
+                    let qual = qualified_name(enclosing, &c.name());
+                    out.push((qual, c.type_params().iter().count(), true));
+                    let mut inner = enclosing.to_vec();
+                    inner.push(qual);
+                    walk(c.members().iter(), &inner, out);
+                }
+                Node::Module(m) => {
+                    let qual = qualified_name(enclosing, &m.name());
+                    out.push((qual, m.type_params().iter().count(), false));
+                    let mut inner = enclosing.to_vec();
+                    inner.push(qual);
+                    walk(m.members().iter(), &inner, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(sig) = parse(code) {
+        walk(sig.declarations().iter(), &[], &mut out);
+    }
+    out
+}
+
+fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_dirs: &[PathBuf]) {
+    let (files, clean) = project_sig_files(sig_dirs, collection_dirs);
+    if !clean {
+        builder.conformance.block();
     }
     // Issue #168 — the project load runs in the reference's order:
     //

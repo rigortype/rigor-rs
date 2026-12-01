@@ -237,7 +237,7 @@ fn raise_class_operand_verdict(
     }
     // Upstream #1456 — `unbounded_receiver_surface?` answers `:unknown`; its
     // v0.4.6 `ruby_library_reopen?` arm (#2264) too.
-    if crate::call_receiver::core_overlay_open_receiver(class_name)
+    if crate::call_receiver::open_receiver(index, class_name)
         || source.ruby_library_reopen(index, class_name)
     {
         return RaiseVerdict::Unknown;
@@ -281,7 +281,7 @@ fn raise_instance_operand_verdict(
         return RaiseVerdict::Unknown;
     };
     if RAISE_UNEXACT_INSTANCE_CLASSES.contains(&class_name.as_str())
-        || crate::call_receiver::core_overlay_open_receiver(&class_name)
+        || crate::call_receiver::open_receiver(index, &class_name)
         || source.ruby_library_reopen(index, &class_name)
     {
         return RaiseVerdict::Unknown;

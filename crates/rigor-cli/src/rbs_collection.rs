@@ -29,6 +29,84 @@ fn is_skipped_source_type(source_type: &str) -> bool {
     source_type == "stdlib"
 }
 
+/// The `data/vendored_gem_sigs/` directories the reference loads into every
+/// run — `RbsLoader.vendored_gem_names` minus the `RequiredFeatures`-gated
+/// ones (`prime`), which stand down for another copy instead. A pin surface:
+/// `vendored_gem_names_match_the_pin` diffs it against the submodule.
+const VENDORED_GEM_NAMES: &[&str] = &[
+    "ast", "bcrypt", "bundler", "cgi", "did_you_mean", "idn-ruby", "mysql2",
+    "nokogiri", "pg", "prism", "racc", "redis", "rubygems",
+];
+
+/// The libraries rbs 4.2.0 ships under `stdlib/` — the version vendored
+/// under `rigor-index/vendor/rbs` (its `PROVENANCE.md`), which the pin
+/// follows. `LibraryProbe.loadable`'s `has_library?` answers on it; a newer
+/// or older host rbs differs, the gem-version dependence ADR-0044 accepts.
+const RBS_STDLIB_LIBRARIES: &[&str] = &[
+    "abbrev", "base64", "benchmark", "bigdecimal", "bigdecimal-math", "cgi",
+    "cgi-escape", "coverage", "csv", "date", "dbm", "delegate", "did_you_mean",
+    "digest", "erb", "etc", "fileutils", "find", "forwardable", "io-console",
+    "ipaddr", "json", "kconv", "logger", "minitest", "monitor", "mutex_m",
+    "net-http", "net-protocol", "net-smtp", "nkf", "objspace", "observable",
+    "open-uri", "open3", "openssl", "optparse", "pathname", "pp", "prettyprint",
+    "pstore", "psych", "pty", "random-formatter", "rdoc", "resolv", "ripper",
+    "securerandom", "shellwords", "singleton", "socket", "stringio", "strscan",
+    "tempfile", "time", "timeout", "tmpdir", "tsort", "uri", "yaml", "zlib",
+];
+
+/// Issue #170 — reference `Environment#collection_skip_gem_names`: the gem
+/// names whose `rbs collection` copy must not load because the run already
+/// loads that library's RBS from elsewhere. `LibraryProbe.loadable` over the
+/// library list — `DEFAULT_LIBRARIES`, then `libraries:` and the lockfile's
+/// `stdlib` entries where rbs ships them ([`RBS_STDLIB_LIBRARIES`]) — and
+/// every non-gated vendored directory. (`loadable` also admits an installed
+/// gem's own `sig/` by name, a host lookup the port does not make: such a
+/// name's collection copy stays loaded.)
+pub fn skipped_gem_names(
+    libraries: &[String],
+    lockfile: Option<&Path>,
+    project_root: &Path,
+    auto_detect: bool,
+) -> BTreeSet<String> {
+    let listed = libraries
+        .iter()
+        .cloned()
+        .chain(stdlib_library_names(lockfile, project_root, auto_detect))
+        .filter(|n| RBS_STDLIB_LIBRARIES.contains(&n.as_str()));
+    rigor_index::DEFAULT_LIBRARIES
+        .iter()
+        .chain(VENDORED_GEM_NAMES)
+        .map(|n| (*n).to_string())
+        .chain(listed)
+        .collect()
+}
+
+/// Reference `RbsCollectionDiscovery.stdlib_library_names`: the `name` of
+/// every `source: { type: stdlib }` lockfile entry. The collection
+/// directory need not exist.
+fn stdlib_library_names(lockfile: Option<&Path>, project_root: &Path, auto_detect: bool) -> Vec<String> {
+    let Some(data) = resolve_lockfile_path(lockfile, project_root, auto_detect)
+        .and_then(|lock| std::fs::read_to_string(lock).ok())
+        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(gems) = data.get("gems").and_then(serde_yaml::Value::as_sequence) else {
+        return Vec::new();
+    };
+    gems.iter()
+        .filter(|e| {
+            e.get("source")
+                .and_then(|s| s.get("type"))
+                .and_then(scalar_to_string)
+                .is_some_and(|t| is_skipped_source_type(&t))
+        })
+        .filter_map(|e| e.get("name").and_then(serde_yaml::Value::as_str))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Discover the per-gem RBS directories declared in a project's
 /// `rbs_collection.lock.yaml`. Returns every existing
 /// `<collection_root>/<name>/<version>/` directory whose lockfile entry has a
@@ -320,6 +398,52 @@ mod tests {
             std::fs::write(dir.join("g.rbs"), "class G\nend\n").unwrap();
         }
         root
+    }
+
+    #[test]
+    fn vendored_gem_names_match_the_pin() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../reference/rigor/data/vendored_gem_sigs");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return; // submodule not populated
+        };
+        let mut pinned: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            // `RequiredFeatures::VENDORED_DIRS` — gated, so not skipped.
+            .filter(|n| n != "prime")
+            .collect();
+        pinned.sort_unstable();
+        assert_eq!(VENDORED_GEM_NAMES, pinned);
+    }
+
+    #[test]
+    fn rbs_stdlib_list_covers_the_vendored_stdlib() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rigor-index/vendor/rbs/stdlib");
+        for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            assert!(RBS_STDLIB_LIBRARIES.contains(&name.as_str()), "{name}");
+        }
+    }
+
+    #[test]
+    fn skips_loadable_libraries_and_vendored_gems() {
+        let yaml = "gems:\n\
+                    \x20 - name: zlib\n\
+                    \x20   version: \"0\"\n\
+                    \x20   source:\n\
+                    \x20     type: stdlib\n";
+        let root = setup("skip-names", yaml, &[]);
+        let libs = vec!["kconv".to_string(), "foogem".to_string()];
+        let skip = skipped_gem_names(&libs, None, &root, true);
+        for n in ["json", "cgi", "redis", "ast", "prism", "kconv", "zlib"] {
+            assert!(skip.contains(n), "{n}");
+        }
+        // Gated (`prime`), not an RBS library (`foogem`), an ordinary gem.
+        for n in ["prime", "foogem", "rails"] {
+            assert!(!skip.contains(n), "{n}");
+        }
     }
 
     #[test]

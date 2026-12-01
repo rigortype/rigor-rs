@@ -1043,6 +1043,10 @@ impl ConformanceBuilder {
         // first, project files sorted). Upstream checks only a plugin's
         // `class` declarations; checking its modules too only adds silence.
         // A class only plugins declare, in more than one source, is suspect.
+        // Issue #170: the main index now drops such a file before it loads
+        // (`CoreData::load_for_project_deferred`), so a class clash no longer
+        // reaches here; this stays as the backstop for what that check
+        // leaves loaded on purpose (a module at another arity).
         for decls in self.classes.values() {
             let first = decls.iter().find(|x| !matches!(x.origin, Origin::Plugin(_)));
             for d in decls {

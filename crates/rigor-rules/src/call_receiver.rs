@@ -50,14 +50,23 @@ fn unenumerable_metaclass_receiver(class_name: &str) -> bool {
 /// `call.argument-type-mismatch`.
 const CORE_OVERLAY_OPEN_RECEIVERS: &[&str] = &["OpenStruct"];
 
-pub(crate) fn core_overlay_open_receiver(class_name: &str) -> bool {
+fn core_overlay_open_receiver(class_name: &str) -> bool {
     CORE_OVERLAY_OPEN_RECEIVERS.contains(&class_name.strip_prefix("::").unwrap_or(class_name))
 }
 
+/// The ADR-26 open receivers of `unbounded_receiver_surface?`: the
+/// core-overlay ones, and those a loaded plugin or gem overlay names
+/// (`open_receiver?`, `GEM_OVERLAY_OPEN_RECEIVERS` behind
+/// `gem_overlay_loaded?` — `ActiveSupport::Duration` / `::Concern`), on
+/// both sides and whether or not the plugin's file stood down (#170).
+pub(crate) fn open_receiver(index: &CoreIndex, class_name: &str) -> bool {
+    core_overlay_open_receiver(class_name) || index.plugin_open_receiver(class_name)
+}
+
 /// The receiver classes `call.undefined-method` declines on BOTH sides: the
-/// generic metaclasses and the core-overlay open receivers.
-fn unenumerable_receiver_class(class_name: &str) -> bool {
-    unenumerable_metaclass_receiver(class_name) || core_overlay_open_receiver(class_name)
+/// generic metaclasses and the open receivers.
+fn unenumerable_receiver_class(index: &CoreIndex, class_name: &str) -> bool {
+    unenumerable_metaclass_receiver(class_name) || open_receiver(index, class_name)
 }
 
 /// Whether `call.undefined-method` must DECLINE on an INSTANCE-side receiver whose
@@ -94,7 +103,7 @@ fn unenumerable_receiver_class(class_name: &str) -> bool {
 /// silent there on both engines (row c6), because `.class` on a Dynamic receiver
 /// yields no witnessable carrier.
 fn unenumerable_instance_receiver(index: &CoreIndex, class_name: &str) -> bool {
-    unenumerable_receiver_class(class_name) || index.is_qualified_module(class_name)
+    unenumerable_receiver_class(index, class_name) || index.is_qualified_module(class_name)
 }
 
 /// Upstream v0.4.8 (#2991/#3006, `last_resort_surface_answers?`'s
@@ -312,7 +321,7 @@ pub(crate) fn check_call(
         // the retraction deliberately does NOT reach this branch: a named module's
         // singleton surface is real and enumerable, and `Comparable.typo` /
         // `Digest::Instance.typo` keep firing (rows c4/c5).
-        if unenumerable_receiver_class(name) {
+        if unenumerable_receiver_class(index, name) {
             return None;
         }
         // Upstream v0.4.6 (#2264) — `unbounded_receiver_surface?`'s
