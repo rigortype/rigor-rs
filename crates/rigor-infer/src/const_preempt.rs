@@ -6,14 +6,14 @@
 //! reference (`Reflection.lexical_constant_type`) only gets there at its
 //! LAST rung. Every earlier rung can answer a different constant first:
 //!
-//! 1. `Module.nesting`, innermost first: `<entry>::<name>`.
-//! 2. The innermost enclosing class's project ancestors (`include Lib`,
-//!    `class Foo < Base`): `<ancestor>::<name>`.
-//! 2.5. For a path `H::T…`, the segment walk (`walk_constant_path`). The
-//!    head `H` resolves through nesting, then ancestors, then the top level
-//!    (`path_head_owner`). Each later segment is looked up in the owner,
-//!    then in the owner's project ancestors (`constant_in_namespace`).
-//! 3. The whole spelling at the top level: the bundled answer.
+//! - Step 1: `Module.nesting`, innermost first: `<entry>::<name>`.
+//! - Step 2: the innermost enclosing class's project ancestors
+//!   (`include Lib`, `class Foo < Base`): `<ancestor>::<name>`.
+//! - Step 2.5: for a path `H::T…`, the segment walk (`walk_constant_path`).
+//!   The head `H` resolves through nesting, then ancestors, then the top
+//!   level (`path_head_owner`). Each later segment is looked up in the
+//!   owner, then in the owner's project ancestors (`constant_in_namespace`).
+//! - Step 3: the whole spelling at the top level, the bundled answer.
 //!
 //! [`Typer::toplevel_answer_preempted`] answers `true` when a rung above 3
 //! may bind. The class-guard resolver (`Narrowing.resolve_class_name_lexically`,
