@@ -2570,3 +2570,46 @@ fn constant_scopes_master_unpositioned_repeated_target_keeps_first_position() {
     );
     assert_eq!(idx.master_constant_scopes("Sub"), vec!["M".to_string()]);
 }
+
+// --- rigor-rs#202: explicit-receiver literal returns ----------------------
+
+#[test]
+fn instance_literal_return_pins_the_literal_tail() {
+    // `Foo.new.bar` over `def bar = 1` answers `1`, not `Integer`: the
+    // reference types the body. The nominal tier-4b entry stays as the
+    // fallback for tails the fold cannot pin.
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(b"class Foo\n  def bar = 1\n  def s = \"x\".upcase\nend\n", &core);
+    assert_eq!(idx.instance_literal_return("Foo", "bar"), Some(Scalar::Int(1)));
+    assert_eq!(idx.instance_literal_return("Foo", "s"), Some(Scalar::Str("X".into())));
+    assert_eq!(idx.method_return("Foo", "bar"), Some("Integer"));
+    assert!(!idx.instance_return_overridden("Foo", "bar"));
+}
+
+#[test]
+fn overridden_instance_return_is_flagged_and_unpinned() {
+    // A related subclass redefines `bar`: the reference degrades the
+    // pinned return to `Dynamic[top]` (`degrade_if_overridable`), so the
+    // key carries no literal and is flagged for the call site to decline.
+    // An unrelated same-name class is not an override.
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"class Foo\n  def bar = 1\nend\nclass Sub < Foo\n  def bar = 2\nend\nclass Other\n  def bar = 3\nend\n",
+        &core,
+    );
+    assert_eq!(idx.instance_literal_return("Foo", "bar"), None);
+    assert!(idx.instance_return_overridden("Foo", "bar"));
+    assert_eq!(idx.instance_literal_return("Other", "bar"), Some(Scalar::Int(3)));
+    assert!(!idx.instance_return_overridden("Other", "bar"));
+}
+
+#[test]
+fn instance_def_params_record_each_site() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(b"class Foo\n  def bar(x, k: 1) = 1\nend\n", &core);
+    let params = idx.instance_def_params("Foo", "bar");
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].required, 1);
+    assert_eq!(params[0].keywords.len(), 1);
+    assert!(idx.instance_def_params("Foo", "nope").is_empty());
+}

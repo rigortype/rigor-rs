@@ -1144,6 +1144,7 @@ impl<'i> Typer<'i> {
             opname,
             std::slice::from_ref(&value),
             true,
+            false,
             env,
             interner,
             true,

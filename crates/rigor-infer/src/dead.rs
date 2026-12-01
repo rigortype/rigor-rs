@@ -2407,21 +2407,78 @@ fn call_binds_def_params(ast: &LoweredAst, call: NodeId, def: NodeId) -> bool {
     if p.posts != 0 {
         return false;
     }
-    let fits =
-        |n: usize| p.required <= n && (p.has_rest || p.forwarding || n <= p.required + p.optional);
-    let takes_keywords = !p.keywords.is_empty() || p.has_kwrest;
     let argc = args.len();
     if *args_static_kwhash_tail {
-        return fits(if takes_keywords { argc - 1 } else { argc });
+        return shape_fits(p, if takes_keywords(p) { argc - 1 } else { argc });
     }
     if !*args_plain_positional {
         return false;
     }
+    plain_args_fit(ast, args, p)
+}
+
+/// `bind_positional_params`'s count test: `n` positionals fill the
+/// required slots and fit the optional ones, or a rest (`...` included)
+/// takes the overflow.
+fn shape_fits(p: &rigor_parse::ParamShape, n: usize) -> bool {
+    p.required <= n && (p.has_rest || p.forwarding || n <= p.required + p.optional)
+}
+
+/// The reference's `takes_keywords?` (`**rest` and `...` included).
+fn takes_keywords(p: &rigor_parse::ParamShape) -> bool {
+    !p.keywords.is_empty() || p.has_kwrest
+}
+
+/// Plain positional `args` against `p`: a keyword-taking def pops a
+/// trailing `HashShape`-typed argument. A trailing literal that never types
+/// one ([`never_hash_shape`]) is never popped; any other must fit both with
+/// and without the pop.
+fn plain_args_fit(ast: &LoweredAst, args: &[NodeId], p: &rigor_parse::ParamShape) -> bool {
+    let argc = args.len();
     match args.last() {
-        Some(&last) if takes_keywords && !never_hash_shape(ast, last) => {
-            fits(argc) && fits(argc - 1)
+        Some(&last) if takes_keywords(p) && !never_hash_shape(ast, last) => {
+            shape_fits(p, argc) && shape_fits(p, argc - 1)
         }
-        _ => fits(argc),
+        _ => shape_fits(p, argc),
+    }
+}
+
+/// rigor-rs#202: whether an explicit-receiver call with `args` binds the
+/// project `def` parameters `p` on the reference
+/// (`positional_correspondence` then `bind_params_from_call_types` /
+/// `bind_params_without_correspondence`), a strict subset. Plain
+/// positionals take [`call_binds_def_params`]'s test. A non-plain list
+/// whose last argument lowers to a hash literal may end in a bare keyword
+/// hash (counted as one `HashShape` positional, popped by a keyword-taking
+/// def) or a `**{}` the reference drops, so it must fit both with and
+/// without that slot. A static-keyed bare keyword hash
+/// (`args_static_kwhash_tail`) always types a `HashShape`, so it is popped
+/// exactly when the def takes keywords. Any other non-plain list holds a
+/// `*splat` or `...`. The reference then binds with the positional
+/// correspondence unknown, and that never declines. A def with post
+/// positionals always declines (`bindable_param_shape?`).
+pub(crate) fn explicit_call_binds_params(
+    ast: &LoweredAst,
+    args: &[NodeId],
+    args_plain_positional: bool,
+    args_static_kwhash_tail: bool,
+    p: &rigor_parse::ParamShape,
+) -> bool {
+    if p.posts != 0 {
+        return false;
+    }
+    if args_static_kwhash_tail {
+        let argc = args.len();
+        return shape_fits(p, if takes_keywords(p) { argc - 1 } else { argc });
+    }
+    if args_plain_positional {
+        return plain_args_fit(ast, args, p);
+    }
+    match args.last() {
+        Some(&last) if matches!(ast.get(last), Node::HashLit { .. }) => {
+            shape_fits(p, args.len()) && shape_fits(p, args.len() - 1)
+        }
+        _ => true,
     }
 }
 

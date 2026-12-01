@@ -39,6 +39,7 @@ impl<'i> Typer<'i> {
         method: &str,
         args: &[NodeId],
         args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         receiver_override: Option<TypeId>,
@@ -49,6 +50,7 @@ impl<'i> Typer<'i> {
             method,
             args,
             args_plain_positional,
+            args_static_kwhash_tail,
             env,
             interner,
             true,
@@ -133,7 +135,7 @@ impl<'i> Typer<'i> {
     ) -> TypeId {
         // The synthesized `recv[k]`/`recv.attr` read carries only the index /
         // plain exprs — plain positional by construction.
-        self.type_call_declines(ast, receiver, method, args, true, env, interner, false, None)
+        self.type_call_declines(ast, receiver, method, args, true, false, env, interner, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -144,6 +146,9 @@ impl<'i> Typer<'i> {
         method: &str,
         args: &[NodeId],
         args_plain_positional: bool,
+        // `Node::Call::args_static_kwhash_tail`: the list is plain
+        // positionals then one bare static-keyed keyword hash (rigor-rs#202).
+        args_static_kwhash_tail: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         user_facing: bool,
@@ -872,6 +877,38 @@ impl<'i> Typer<'i> {
                 {
                     return interner.untyped();
                 }
+            }
+            // rigor-rs#202: the reference types the body
+            // (`try_user_method_inference`), so a literal tail answers its
+            // value (`for 1`, not `for Integer`). It then degrades a pinned
+            // return to `Dynamic[top]` when a related class overrides the
+            // method (`degrade_if_overridable`). The tier-4b tables cannot
+            // tell pinned from nominal, so every overridden key declines.
+            if self.source.instance_return_overridden(&src_name, method) {
+                return interner.untyped();
+            }
+            // Arguments the def cannot bind leave the body untyped on the
+            // reference (`bind_params_from_call_types` answers nil; probed:
+            // `def bar = 1` then `Foo.new.bar(1).zzz` is silent there, with
+            // `call.wrong-arity` alone). Every harvested site must bind.
+            if !self
+                .source
+                .instance_def_params(&src_name, method)
+                .iter()
+                .all(|p| {
+                    crate::dead::explicit_call_binds_params(
+                        ast,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        p,
+                    )
+                })
+            {
+                return interner.untyped();
+            }
+            if let Some(scalar) = self.source.instance_literal_return(&src_name, method) {
+                return interner.intern(Type::Constant(scalar));
             }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
                 if let Some(class_id) = self.index.class_id(ret_core) {
