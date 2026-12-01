@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::algebra::is_bool_pair;
 use crate::interner::Interner;
+use crate::ruby_print::{ruby_printable, ruby_unicode_escape};
 use crate::ty::{ClassId, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 /// The user-facing type display — a faithful port of the reference's
@@ -1293,46 +1294,12 @@ fn ruby_inspect_units(units: impl Iterator<Item = InspectUnit>, len: usize) -> S
                 }
                 out.push('#');
             }
-            c if !ruby_printable(c) => {
-                let cp = c as u32;
-                if cp <= 0xFFFF {
-                    out.push_str(&format!("\\u{cp:04X}"));
-                } else {
-                    out.push_str(&format!("\\u{{{cp:X}}}"));
-                }
-            }
+            c if !ruby_printable(c) => out.push_str(&ruby_unicode_escape(c)),
             c => out.push(c),
         }
     }
     out.push('"');
     out
-}
-
-/// The `rb_enc_isprint` half of `inspect` escaping, over the scalar set the
-/// harvesters actually reach: ASCII prints raw except the escapes above; C1
-/// controls (U+0080–U+009F) and the Cf/format + line/paragraph separators the
-/// reference's fixture corpora exercise (`\u0085`, `\u200E`, `\u2028`,
-/// `\u2029`, `\uFEFF`) escape; supplementary non-printables escape `\u{…}`.
-/// Every other non-ASCII char is treated as printable — the raw-emission bound
-/// the doc above already takes.
-fn ruby_printable(c: char) -> bool {
-    let cp = c as u32;
-    if (0x20..0x7f).contains(&cp) {
-        return true;
-    }
-    if cp < 0x20 || cp == 0x7f {
-        return false;
-    }
-    // C1 controls and the common non-printables above.
-    !((0x80..=0x9f).contains(&cp)
-        || (0x200e..=0x200f).contains(&cp)
-        || (0x2028..=0x2029).contains(&cp)
-        || (0x202a..=0x202e).contains(&cp)
-        || (0x2066..=0x2069).contains(&cp)
-        || cp == 0xfeff
-        || (0xd800..=0xdfff).contains(&cp)
-        || (0xfff9..=0xfffb).contains(&cp)
-        || (0x10fffe..=0x10ffff).contains(&cp))
 }
 
 /// Ruby `Float#inspect` always shows a decimal point (`3.0.inspect == "3.0"`),

@@ -17,6 +17,7 @@ pub mod certainty;
 pub mod display;
 pub mod interner;
 pub mod relations;
+pub mod ruby_print;
 pub mod ty;
 
 // Re-export the everyday surface at the crate root.
