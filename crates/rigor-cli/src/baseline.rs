@@ -1063,19 +1063,25 @@ impl PsychScalar {
 /// an UNCAUGHT exception — `Psych::DisallowedClass`, `Float()`'s
 /// `ArgumentError`, `can't convert`'s `TypeError` — carried as the
 /// `<Class>: <message>` text [`LoadError::fatal`] reports.
+///
+/// `symbols` is whether the restricted `ClassLoader` permits `Symbol`: the
+/// baseline loads with `permitted_classes: [Symbol]`, `.rigor.yml` with none
+/// (`YAML.safe_load_file(path, aliases: false)`), where every arm that would
+/// produce or resolve `Symbol` dies `Psych::DisallowedClass` instead.
 pub(crate) fn classify_scalar(
     tag: Option<&str>,
     text: &str,
     plain: bool,
+    symbols: bool,
 ) -> Result<PsychScalar, String> {
     // `text` is libyaml's cooked scalar content — flow collections and
     // aliases never arrive here (they are sequence/mapping/alias EVENTS in
     // `crate::psych_doc`), so the plain/tagged/quoted split is all that
     // remains of `deserialize`'s dispatch.
     match tag {
-        None if plain => tokenize_scalar(text),
+        None if plain => tokenize_scalar(text, symbols),
         None => Ok(PsychScalar::Str(text.to_string())),
-        Some(t) => classify_tagged(t, text),
+        Some(t) => classify_tagged(t, text, symbols),
     }
 }
 
@@ -1084,7 +1090,7 @@ pub(crate) fn classify_scalar(
 /// text — so `!foo 5`, `!!int 5` and `!ruby/object:Foo 5` all load as the
 /// Integer 5 (probed), while `!str`-family/`!float`/`!ruby/*`-resolver tags
 /// take their named arms.
-fn classify_tagged(tag: &str, text: &str) -> Result<PsychScalar, String> {
+fn classify_tagged(tag: &str, text: &str, symbols: bool) -> Result<PsychScalar, String> {
     let disallowed = |name: &str| {
         Err(format!(
             "Psych::DisallowedClass: Tried to load unspecified class: {name}"
@@ -1111,7 +1117,7 @@ fn classify_tagged(tag: &str, text: &str) -> Result<PsychScalar, String> {
                 .unwrap_or_default();
             if name.is_empty() {
                 Ok(PsychScalar::Str(text.to_string()))
-            } else if name == "Symbol" {
+            } else if name == "Symbol" && symbols {
                 Err("TypeError: allocator undefined for Symbol".to_string())
             } else {
                 disallowed(name)
@@ -1119,7 +1125,9 @@ fn classify_tagged(tag: &str, text: &str) -> Result<PsychScalar, String> {
         }
         // `Float(@ss.tokenize(o.value))` — tokenize first (its own deaths
         // fire first), then `Kernel#Float` on the typed value.
-        "!float" | "!!float" | "tag:yaml.org,2002:float" => ruby_float_of(tokenize_scalar(text)?),
+        "!float" | "!!float" | "tag:yaml.org,2002:float" => {
+            ruby_float_of(tokenize_scalar(text, symbols)?)
+        }
         "!ruby/regexp" => disallowed("Regexp"),
         "!ruby/range" => disallowed("Range"),
         "!ruby/object:BigDecimal" => disallowed("BigDecimal"),
@@ -1133,7 +1141,7 @@ fn classify_tagged(tag: &str, text: &str) -> Result<PsychScalar, String> {
         "!ruby/class" | "!ruby/module" => {
             if text.is_empty() {
                 Ok(PsychScalar::Nil)
-            } else if text == "Symbol" {
+            } else if text == "Symbol" && symbols {
                 Ok(PsychScalar::Opaque {
                     to_s: "Symbol".to_string(),
                     class: "Class",
@@ -1143,7 +1151,15 @@ fn classify_tagged(tag: &str, text: &str) -> Result<PsychScalar, String> {
             }
         }
         // `/^!ruby\/sym(bol)?:?(.*)?$/` — `.*` swallows any tail.
-        _ if tag.starts_with("!ruby/sym") => Ok(PsychScalar::Symbol(text.to_string())),
+        // `class_loader.symbolize` — `DisallowedClass` when `Symbol` is not
+        // permitted.
+        _ if tag.starts_with("!ruby/sym") => {
+            if symbols {
+                Ok(PsychScalar::Symbol(text.to_string()))
+            } else {
+                disallowed("Symbol")
+            }
+        }
         // `Encoding.find` — case-insensitive over `name_list` + `aliases`,
         // loading to the CANONICAL name (`ascii` → `US-ASCII`, whose `to_s`
         // is the name, not `#<Encoding:…>`); unknown names die
@@ -1180,17 +1196,17 @@ fn classify_tagged(tag: &str, text: &str) -> Result<PsychScalar, String> {
         // `!ruby/object:K`, `!ruby/exception:K`… — every tag with no
         // scalar arm tokenizes the text (`file: !foo '5'` → Integer 5,
         // probed).
-        _ => tokenize_scalar(text),
+        _ => tokenize_scalar(text, symbols),
     }
 }
 
 /// `ScalarScanner#tokenize` under `permitted_classes: [Symbol]` — Psych
 /// 5.3.1's arm order, sharing the `.rigor.yml` loader's regexes
-/// (`crate::config::psych_error`). The Date/Time arms die
+/// (`crate::config::psych_scanner`). The Date/Time arms die
 /// `Psych::DisallowedClass` upstream (the restricted loader has no Date);
 /// the FLOAT arm's `Float()` can die `ArgumentError` (`count: .e+1`).
-fn tokenize_scalar(s: &str) -> Result<PsychScalar, String> {
-    use crate::config::psych_error as pe;
+fn tokenize_scalar(s: &str, symbols: bool) -> Result<PsychScalar, String> {
+    use crate::config::psych_scanner as pe;
     if s.is_empty() {
         return Ok(PsychScalar::Nil);
     }
@@ -1235,6 +1251,13 @@ fn tokenize_scalar(s: &str) -> Result<PsychScalar, String> {
     // LAST matching quote (`:'x'y` → `:x`); a `:'x` with no closing quote
     // falls through to the plain `/^:(.*)/` arm, name `'x`.
     if s.len() > 1 && s.starts_with(':') {
+        // `class_loader.symbolize` — with `Symbol` not permitted the
+        // restricted loader raises before the name is even read.
+        if !symbols {
+            return Err(
+                "Psych::DisallowedClass: Tried to load unspecified class: Symbol".to_string(),
+            );
+        }
         let rest = &s[1..];
         let name = match rest.chars().next() {
             Some(q @ ('\'' | '"')) => match rest[1..].rfind(q) {

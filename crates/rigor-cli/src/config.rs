@@ -38,8 +38,7 @@ use std::path::Path;
 use rigor_rules::SuppressSet;
 use serde::Deserialize;
 
-mod psych_booleans;
-pub(crate) mod psych_error;
+pub(crate) mod psych_scanner;
 
 /// The parsed `.rigor.yml`. Unknown keys are ignored (no `deny_unknown_fields`),
 /// and every field defaults so a partial or empty file is valid.
@@ -200,17 +199,6 @@ pub struct Config {
     /// `false` for the default (no file). Never (de)serialized.
     #[serde(skip)]
     parity_text_ok: bool,
-    /// Issue #476: the raw text of every `severity_overrides:` key written in
-    /// the loaded file and its `includes:` (each file's first document, in
-    /// read order), with the `!!` tag each carried when it had one. A
-    /// non-String key's `to_s` depends on how Psych resolved the scalar —
-    /// plain or tagged — which the typed value no longer shows (`0o17` and
-    /// `15` both load here as 15; Psych keeps the first a String, and
-    /// `!!float 1e3` loads as `1000.0` where its plain text stays a String).
-    /// Read only by [`Config::severity_override_key_names`]. Never
-    /// (de)serialized.
-    #[serde(skip)]
-    severity_override_key_texts: Vec<KeyText>,
 }
 
 /// ADR-0036: the `rigor_rs:` namespace for rigor-rs-specific config keys — those
@@ -307,7 +295,6 @@ impl Default for Config {
             base_dir: None,
             source_path: None,
             parity_text_ok: false,
-            severity_override_key_texts: Vec::new(),
         }
     }
 }
@@ -365,10 +352,19 @@ fn ruby_to_s(v: &serde_yaml::Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => ruby_number_to_s(n),
         Value::String(s) => s.clone(),
         Value::Sequence(_) | Value::Mapping(_) => ruby_inspect(v),
         Value::Tagged(t) => ruby_to_s(&t.value),
+    }
+}
+
+/// Ruby `Integer#to_s` / `Float#to_s` (= `inspect`) for a loaded number:
+/// `16`, `3.3`, `1.0e+20`, `Infinity`, `NaN` — not serde's `.inf`/`1e20`.
+fn ruby_number_to_s(n: &serde_yaml::Number) -> String {
+    match n.as_f64() {
+        Some(f) if n.is_f64() => rigor_types::ruby_float_to_s(f),
+        _ => n.to_string(),
     }
 }
 
@@ -382,7 +378,7 @@ fn ruby_inspect(v: &serde_yaml::Value) -> String {
     match v {
         Value::Null => "nil".to_string(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => ruby_number_to_s(n),
         Value::String(s) => format!("{s:?}"),
         Value::Sequence(items) => {
             let inner: Vec<String> = items.iter().map(ruby_inspect).collect();
@@ -632,12 +628,10 @@ impl Config {
         }
         let absolute = crate::conformance_gate::expand_path(path);
         let mut includes_seen = false;
-        let mut key_texts: Vec<KeyText> = Vec::new();
         let merged = match load_with_includes(
             &absolute,
             &std::collections::BTreeSet::new(),
             &mut includes_seen,
-            &mut key_texts,
         ) {
             Ok(m) => m,
             Err(f) => return ConfigRead::Fatal(f),
@@ -687,7 +681,6 @@ impl Config {
             .is_some_and(serde_yaml::Value::is_null);
         cfg.base_dir = absolute.parent().map(Path::to_path_buf);
         cfg.source_path = Some(path.to_path_buf());
-        cfg.severity_override_key_texts = key_texts;
         cfg.parity_text_ok = crate::conformance_gate::config_text_ok(
             &std::fs::read_to_string(&absolute).unwrap_or_default(),
         );
@@ -912,18 +905,11 @@ impl Config {
     /// audit reads them (`configuration.severity_overrides.keys`):
     /// `coerce_severity_overrides` builds a Hash of `k.to_s`, so `1:` names
     /// `"1"`, `~:` names `""`, `true:` names `"true"`, and two keys with one
-    /// `to_s` collapse at the FIRST one's position. A non-String key's `to_s`
-    /// is Psych's resolution of its plain text ([`psych_plain_to_s`]), found
-    /// through [`Self::severity_override_key_texts`]; a key the texts cannot
-    /// settle (a `<<`-merged key has no spelling of its own, spellings that
-    /// disagree) names the LOADED scalar's own `to_s`
-    /// ([`loaded_scalar_to_s`]) — the reference's audit iterates the loaded
-    /// hash, so the name survives even without a written text (#490). A
-    /// String key prints as loaded when its plain
-    /// spelling would load as the same String; one Psych would read as
-    /// another type when plain (`on`, `1_000`, `017`, `1:30` — serde_yaml's
-    /// YAML 1.2 keeps them Strings) is left out too, because the loaded value
-    /// no longer says whether it was quoted.
+    /// `to_s` collapse at the FIRST one's position. The keys are Psych-typed
+    /// since issue #156 (`0o17` a String, `15` an Integer, `!!float 1e3` the
+    /// Float `1000.0`, a `<<`-merged key its loaded scalar), so each scalar
+    /// key names its own Ruby `to_s`. A collection key (`[a, b]:`) is left
+    /// out: its `to_s` is an `inspect` the port renders only approximately.
     #[must_use]
     pub fn severity_override_key_names(&self) -> Vec<String> {
         use serde_yaml::Value;
@@ -932,31 +918,12 @@ impl Config {
         };
         let mut out: Vec<String> = Vec::new();
         for k in map.keys() {
-            let name: Vec<String> = match k {
-                Value::String(s) => (psych_plain_to_s(s).as_deref() == Some(s.as_str()))
-                    .then(|| s.clone())
-                    .into_iter()
-                    .collect(),
-                // A non-String key takes every name its spellings settle
-                // (`0o17` + `15` load as ONE Integer 15 but Psych reads
-                // them as distinct keys `String("0o17")`/`Integer(15)`,
-                // so the reference warns both); a key NO spelling settles
-                // — a `<<`-merged entry — names the loaded scalar's own
-                // `to_s` ([`loaded_scalar_to_s`], issue #490).
-                Value::Null | Value::Bool(_) | Value::Number(_) => {
-                    let names = plain_key_to_s(k, &self.severity_override_key_texts);
-                    if names.is_empty() {
-                        loaded_scalar_to_s(k).into_iter().collect()
-                    } else {
-                        names
-                    }
-                }
-                _ => Vec::new(),
-            };
-            for name in name {
-                if !out.contains(&name) {
-                    out.push(name);
-                }
+            if matches!(untag(k), Value::Sequence(_) | Value::Mapping(_)) {
+                continue;
+            }
+            let name = ruby_to_s(k);
+            if !out.contains(&name) {
+                out.push(name);
             }
         }
         out
@@ -1958,42 +1925,88 @@ fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
     // libyaml sees the text; serde_yaml forces UTF-8 on libyaml, which then
     // reads U+FEFF as content (a column, and `\u{feff}...` a scalar).
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    // `YAML.safe_load_file(absolute, aliases: false)`'s VISITOR deaths (issue
-    // #347): `Psych.parse` completes the first document before `NoAliasRuby`
-    // and the restricted `ScalarScanner` walk it, so a syntax error still
-    // takes the `Psych::SyntaxError` surface below while an alias (`*a`) or a
-    // plain scalar Psych types as a non-permitted class (a `Date`/`Time`
-    // timestamp or a `:symbol`) is an UNCAUGHT `Psych::AliasesNotEnabled` /
-    // `Psych::DisallowedClass` — exit 1, named class and its message, the
-    // backtrace un-mirrored as with every other exit-1 crash here.
-    if let Some(death) = psych_error::safe_load_rejection(text) {
-        return Err(match death {
-            psych_error::SafeLoadRejection::Alias => crash_failure(
-                "Psych::AliasesNotEnabled: Alias parsing was not enabled. To enable it, \
-                 pass `aliases: true` to `Psych::load` or `Psych::safe_load`.".to_string(),
-            ),
-            psych_error::SafeLoadRejection::DisallowedClass(name) => crash_failure(format!(
-                "Psych::DisallowedClass: Tried to load unspecified class: {name}"
-            )),
-        });
-    }
-    let value = parse_yaml(text).map_err(|e| {
-        // Re-render as upstream's `#{absolute}:#{e.line}:#{e.column}: not
-        // valid YAML: #{[e.problem, e.context].compact.join(" ")}` (exit 64).
-        let (line, column, detail) = psych_render(text, &e.to_string());
-        LoadFailure {
-            message: format!("{}:{line}:{column}: not valid YAML: {detail}", absolute.display()),
-            code: 64,
-        }
+    // `YAML.safe_load_file(absolute, aliases: false)` (issue #156): libyaml
+    // parses the FIRST document whole (`Psych.parse` stops there — a later
+    // `---` is never scanned) and a syntax error anywhere in it is the
+    // `Psych::SyntaxError` the reference rescues — `#{absolute}:#{line}:
+    // #{column}: not valid YAML: #{[problem, context].compact.join(" ")}`,
+    // exit 64. Only then does `NoAliasRuby`/`ToRuby` walk it, typing every
+    // scalar through Psych's YAML 1.1 `ScalarScanner` (`off` is `false`,
+    // `1_0` is 10, `3.3e0` a String) with no `permitted_classes`: an alias,
+    // a `Date`/`Time`, a `:symbol` or a `!ruby/*` class tag dies there,
+    // UNCAUGHT upstream — exit 1, `<Class>: <message>`, the backtrace
+    // un-mirrored as with every other exit-1 crash here.
+    let raw = crate::psych_doc::parse_first_document(text).map_err(|e| LoadFailure {
+        message: format!(
+            "{}:{}:{}: not valid YAML: {}",
+            absolute.display(),
+            e.line,
+            e.column,
+            psych_detail(&e.problem, e.context.as_deref())
+        ),
+        code: 64,
     })?;
-    match value {
-        // `YAML.safe_load_file(...) || {}` — nil (empty document) reads as {}.
-        serde_yaml::Value::Null => Ok(serde_yaml::Value::Mapping(serde_yaml::Mapping::new())),
-        serde_yaml::Value::Mapping(_) => Ok(value),
+    let loaded = crate::psych_doc::visit_config(&raw).map_err(crash_failure)?;
+    match loaded_to_value(loaded) {
+        // `YAML.safe_load_file(...) || {}` — nil (empty document) and `false`
+        // both read as {}.
+        serde_yaml::Value::Null | serde_yaml::Value::Bool(false) => {
+            Ok(serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
+        }
+        value @ serde_yaml::Value::Mapping(_) => Ok(value),
         _ => Err(LoadFailure {
             message: format!("config file must be a YAML mapping: {}", absolute.display()),
             code: 64,
         }),
+    }
+}
+
+/// A Psych-loaded value as the `serde_yaml::Value` the config deserialiser
+/// and coercions read — a plain data mapping, never a re-parse: the types
+/// are already Psych's. `Hash` keys keep their loaded type and order (Psych's
+/// last-wins duplicates and `<<` merges are already applied). An Integer
+/// outside `i64`/`u64` (Ruby's are unbounded) and an `Encoding` object have
+/// no `Value` scalar of their own: both ride a `Tagged` wrapper around their
+/// `to_s`, which [`untag`]-reading validators see as text — the bignum or
+/// encoding name the reference would `to_s`.
+fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> serde_yaml::Value {
+    use crate::baseline::PsychScalar;
+    use crate::psych_doc::Loaded;
+    use serde_yaml::Value;
+    let opaque = |tag: &str, text: String| {
+        Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
+            tag: serde_yaml::value::Tag::new(tag),
+            value: Value::String(text),
+        }))
+    };
+    match loaded {
+        Loaded::Scalar(s) => match s {
+            PsychScalar::Nil => Value::Null,
+            PsychScalar::Bool(b) => Value::Bool(b),
+            PsychScalar::Int(i) => {
+                if let Ok(v) = i64::try_from(i.value) {
+                    Value::Number(v.into())
+                } else if let Ok(v) = u64::try_from(i.value) {
+                    Value::Number(v.into())
+                } else {
+                    opaque("!ruby/bignum", i.digits)
+                }
+            }
+            PsychScalar::Float(f) => Value::Number(f.into()),
+            PsychScalar::Str(s) => Value::String(s),
+            // Unreachable under the config's empty `permitted_classes` —
+            // `visit_config` dies `DisallowedClass: Symbol` first.
+            PsychScalar::Symbol(name) => opaque("!ruby/symbol", name),
+            PsychScalar::Opaque { to_s, class } => opaque(&format!("!ruby/{class}"), to_s),
+        },
+        Loaded::Seq(items) => Value::Sequence(items.into_iter().map(loaded_to_value).collect()),
+        Loaded::Map(pairs) => {
+            let mut map = serde_yaml::Mapping::new();
+            for (k, v) in pairs {
+                map.insert(loaded_to_value(k), loaded_to_value(v));
+            }
+            Value::Mapping(map)
+        }
     }
 }
 
@@ -2019,771 +2032,6 @@ fn utf8_error_detail(bytes: &[u8], start: usize) -> &'static str {
     "invalid leading UTF-8 octet"
 }
 
-/// Parse `text` as ONE YAML document the way Psych's `YAML.safe_load_file`
-/// does: the FIRST document only (a `---` follower is never even scanned —
-/// oracle: `paths: [src]\n---\nother: 1` loads doc 1 and runs), and a
-/// repeated mapping key folds last-wins at EVERY level (oracle:
-/// `disable: [call]` then `disable: []` parses to `[]`). serde_yaml's
-/// `from_str` refuses both shapes ("more than one document",
-/// "duplicate entry with key"), so the first `Deserializer` document goes
-/// through [`DupOk`]'s pairwise collector instead; `<<` merge keys are
-/// applied Psych-style inside [`DupOkVisitor::visit_map`] — NEVER through
-/// `Value::apply_merge`, which errors on non-mapping merge values where
-/// Psych keeps `<<` as a literal key.
-/// One `severity_overrides:` key's written spelling, with the `!!` tag it
-/// carried — serde_yaml resolves a standard tag before a visitor can see it,
-/// so [`severity_override_tagged_spellings`] re-reads it from the source
-/// text (issue #490).
-#[derive(Debug)]
-struct KeyText {
-    /// The key's scalar text as `deserialize_string` yields it.
-    spelling: String,
-    /// The resolved `!!` tag name (`"float"`), or `None` for a plain scalar.
-    tag: Option<String>,
-}
-
-/// Issue #476 — the raw text of each key of the LAST top-level
-/// `severity_overrides:` mapping in `text`'s first document, in order
-/// (Psych's duplicate-key rule keeps only the last occurrence's value —
-/// earlier mappings' spellings must not name the keys that survived, #490).
-/// `String`'s deserialize asks serde_yaml for `deserialize_string`, which
-/// hands over a scalar's text unresolved (`1`, `~`, `0o17`). A `<<` merge
-/// key's inline sources are walked for their keys too: Psych files the
-/// merged entries' keys in the loaded hash, so their spellings name them.
-/// Anything this cannot read (a complex key, a non-mapping value) yields
-/// what was read so far; [`plain_key_to_s`] declines a key it finds no text
-/// for.
-fn severity_override_key_texts(text: &str) -> Vec<KeyText> {
-    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-    struct Top<'a>(&'a mut Vec<String>);
-    struct Keys<'a>(&'a mut Vec<String>);
-    impl<'de> Visitor<'de> for Top<'_> {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a mapping")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "severity_overrides" {
-                    self.0.clear();
-                    map.next_value_seed(Keys(&mut *self.0))?;
-                } else {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(())
-        }
-    }
-    impl<'de> DeserializeSeed<'de> for Keys<'_> {
-        type Value = ();
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-            d.deserialize_any(self)
-        }
-    }
-    // The overrides VALUE's spellings: a mapping's keys (each `next_key`'s
-    // raw scalar text), where a `<<` merge recurses so a sequence-of-maps
-    // merge (`<<: [{a: warning}]`) contributes its keys too rather than
-    // erroring out of the whole scan (#490 review). A scalar or any other
-    // value — a non-mapping `severity_overrides:`, a `<<:` that isn't
-    // mappings — yields what was collected so far.
-    impl<'de> Visitor<'de> for Keys<'_> {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a mapping or merge source")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "<<" {
-                    map.next_value_seed(Keys(&mut *self.0))?;
-                } else {
-                    self.0.push(key);
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-            while seq.next_element_seed(Keys(&mut *self.0))?.is_some() {}
-            Ok(())
-        }
-        fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_str<E>(self, _v: &str) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_none<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-    }
-    let mut spellings = Vec::new();
-    if let Some(doc) = serde_yaml::Deserializer::from_str(text).next() {
-        let _ = doc.deserialize_map(Top(&mut spellings));
-    }
-    let tags = severity_override_tagged_spellings(text);
-    spellings
-        .into_iter()
-        .map(|spelling| KeyText {
-            tag: tags.get(&spelling).cloned(),
-            spelling,
-        })
-        .collect()
-}
-
-/// `spelling → tag` for every `!!`-tagged scalar key in the LAST top-level
-/// `severity_overrides:` block of `text`'s first document. The block is
-/// found line-wise — the `severity_overrides:` line with the SMALLEST indent
-/// (a `severity_overrides:` nested under another key indents deeper and is a
-/// value's key, never this mapping — #490 review) and, among those, the last
-/// (Psych's duplicate-key rule) — and only its direct key lines are read: a
-/// deeper line is value contents, and on a direct line an `!!` counts only
-/// in KEY position (before the first unquoted top-level `:`; `{!!float k: v}`
-/// on the `severity_overrides:` line itself is the flow mapping it opens).
-/// A scalar the scan cannot shape (a `!!`-spelling it can't match to a
-/// collected text, a `!foo` local tag) simply contributes nothing tagged;
-/// [`plain_key_to_s`] then reads the key as plain, its usual best-effort
-/// stance.
-fn severity_override_tagged_spellings(text: &str) -> HashMap<String, String> {
-    // `severity_overrides:` written plainly, quoted (`"severity_overrides":`)
-    // or as a flow document's first key (`{severity_overrides: {…}}`).
-    let is_key_line = |trimmed: &str| {
-        let t = trimmed
-            .strip_prefix('{')
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        let name = t
-            .strip_prefix("severity_overrides")
-            .or_else(|| {
-                t.strip_prefix('"')
-                    .and_then(|r| r.strip_prefix("severity_overrides"))
-                    .and_then(|r| r.strip_prefix('"'))
-            })
-            .or_else(|| {
-                t.strip_prefix('\'')
-                    .and_then(|r| r.strip_prefix("severity_overrides"))
-                    .and_then(|r| r.strip_prefix('\''))
-            });
-        name.is_some_and(|rest| rest.trim_start().starts_with(':'))
-    };
-    // The smallest indent any `severity_overrides:` candidate carries — a
-    // nested use can only sit deeper, so it is never a candidate.
-    let min_indent = text
-        .lines()
-        .filter(|l| is_key_line(l.trim_start()))
-        .map(|l| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(usize::MAX);
-    let mut block: Option<(usize, Vec<String>)> = None;
-    let mut current: Option<(usize, Vec<String>)> = None;
-    let mut seen_content = false;
-    for line in text.lines() {
-        let indent = line.len() - line.trim_start().len();
-        let trimmed = line.trim_start();
-        // The first document is the one `Config` loads; a `---`/`...` after
-        // content began opens another document and ends this scan.
-        if matches!(trimmed, "---" | "...") {
-            if seen_content {
-                break;
-            }
-            continue;
-        }
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            seen_content = true;
-        }
-        if is_key_line(trimmed) && indent == min_indent {
-            if let Some(c) = current.take() {
-                block = Some(c);
-            }
-            current = Some((indent, vec![line.to_string()]));
-            continue;
-        }
-        if let Some((i, lines)) = &mut current {
-            if trimmed.is_empty() || trimmed.starts_with('#') || indent > *i {
-                lines.push(line.to_string());
-                continue;
-            }
-            block = current.take();
-        }
-    }
-    if let Some(c) = current {
-        block = Some(c);
-    }
-    let Some((block_indent, lines)) = block else {
-        return HashMap::new();
-    };
-    // The body's direct-key indent: the smallest indent deeper than the
-    // key line's. Deeper lines are nested value contents and never keys.
-    let key_indent = lines[1..]
-        .iter()
-        .filter(|l| {
-            let t = l.trim_start();
-            !t.is_empty() && !t.starts_with('#')
-        })
-        .map(|l| l.len() - l.trim_start().len())
-        .filter(|&i| i > block_indent)
-        .min()
-        .unwrap_or(usize::MAX);
-    let mut out = HashMap::new();
-    for (li, line) in lines.iter().enumerate() {
-        let indent = line.len() - line.trim_start().len();
-        let is_direct = li == 0 || indent == key_indent;
-        if !is_direct {
-            continue;
-        }
-        // On a body line only `!!` in key position counts — a tag in a
-        // value (`x: {!!float k: w}`, `severity_overrides:` nested here)
-        // names a nested mapping's key, never an override key. The
-        // `severity_overrides:` key line itself is scanned whole: what
-        // follows its colon is the flow mapping it opens.
-        let scan_end = if li == 0 {
-            line.len()
-        } else {
-            key_position_end(line)
-        };
-        let line = &line[..scan_end];
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while let Some(off) = line[i..].find('!') {
-            let at = i + off;
-            i = at + 1;
-            // A tag starts a token — `it!s` or `a!=b` inside a key is not
-            // one.
-            if at > 0 && !matches!(bytes[at - 1], b' ' | b'\t' | b'{' | b'[' | b',' | b':') {
-                continue;
-            }
-            // `!!name`, `!name` and `!<tag:…>` all reach Psych's `deserialize`
-            // tag arms the same way — a `!float` local tag resolves like
-            // `!!float`, and a verbatim tag resolves on its last segment.
-            let tag = if bytes.get(i) == Some(&b'!') {
-                i += 1;
-                let end = bytes[i..]
-                    .iter()
-                    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-                    .map(|p| i + p)
-                    .unwrap_or(line.len());
-                let t = line[i..end].to_string();
-                i = end;
-                t
-            } else if bytes.get(i) == Some(&b'<') {
-                let Some(gt) = line[i..].find('>').map(|p| i + p) else {
-                    break;
-                };
-                let inner = &line[i + 1..gt];
-                i = gt + 1;
-                inner.rsplit(':').next().unwrap_or(inner).to_string()
-            } else if bytes.get(i).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
-                let end = bytes[i..]
-                    .iter()
-                    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-                    .map(|p| i + p)
-                    .unwrap_or(line.len());
-                let t = line[i..end].to_string();
-                i = end;
-                t
-            } else {
-                continue;
-            };
-            if tag.is_empty() {
-                continue;
-            }
-            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            let spelling = match bytes.get(i) {
-                Some(b'\'') => {
-                    let mut s = String::new();
-                    let mut j = i + 1;
-                    while j < line.len() {
-                        if bytes[j] == b'\'' {
-                            if bytes.get(j + 1) == Some(&b'\'') {
-                                s.push('\'');
-                                j += 2;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            s.push(bytes[j] as char);
-                            j += 1;
-                        }
-                    }
-                    i = j + 1;
-                    s
-                }
-                Some(b'"') => {
-                    let mut s = String::new();
-                    let mut j = i + 1;
-                    while j < line.len() && bytes[j] != b'"' {
-                        s.push(bytes[j] as char);
-                        j += usize::from(bytes[j] == b'\\') + 1;
-                    }
-                    i = j + 1;
-                    s
-                }
-                _ => {
-                    let end = bytes[i..]
-                        .iter()
-                        .position(|b| matches!(b, b' ' | b'\t' | b':' | b',' | b'}' | b']' | b'#'))
-                        .map(|p| i + p)
-                        .unwrap_or(line.len());
-                    let s = line[i..end].to_string();
-                    i = end;
-                    s
-                }
-            };
-            if !spelling.is_empty() {
-                out.insert(spelling, tag);
-            }
-        }
-    }
-    out
-}
-
-/// The offset where a YAML mapping line's KEY position ends — the first
-/// unquoted `:` outside `{}`/`[]` that a space or the line's end follows.
-/// `!!` tags before it are the key's; tags after it sit inside a value.
-fn key_position_end(line: &str) -> usize {
-    let bytes = line.as_bytes();
-    let (mut i, mut depth, mut quote) = (0usize, 0usize, b'\0');
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' if quote == 0 => quote = b'\'',
-            b'\'' if quote == b'\'' => {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    quote = 0;
-                }
-            }
-            b'"' if quote == 0 => quote = b'"',
-            b'"' if quote == b'"' => quote = 0,
-            b'\\' if quote == b'"' => i += 1,
-            b'{' | b'[' if quote == 0 => depth += 1,
-            b'}' | b']' if quote == 0 => depth = depth.saturating_sub(1),
-            b':' if quote == 0 && depth == 0 => {
-                if matches!(bytes.get(i + 1), None | Some(b' ' | b'\t')) {
-                    return i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    line.len()
-}
-
-
-/// The `to_s` names of a non-String `severity_overrides:` key — every
-/// written key text serde_yaml resolves to `key`, in file order, deduped.
-/// Spellings that resolve to the same loaded key can carry DIFFERENT names
-/// (`0o17` + `15`: Psych keeps `String("0o17")` and `Integer(15)` as
-/// separate keys, so the reference warns both — #490 review); a key no
-/// spelling settles yields an empty vec and the caller names the loaded
-/// scalar. Only texts made of the characters a YAML null, bool, int or
-/// float can be spelled with are resolved, so a quoted key's text is never
-/// re-read as YAML syntax.
-fn plain_key_to_s(key: &serde_yaml::Value, texts: &[KeyText]) -> Vec<String> {
-    use serde_yaml::Value;
-    let same = |a: &Value, b: &Value| match (a, b) {
-        (Value::Number(x), Value::Number(y)) if x.is_f64() && y.is_f64() => {
-            let (x, y) = (x.as_f64()?, y.as_f64()?);
-            Some(x == y && x.is_sign_negative() == y.is_sign_negative() || x.is_nan() && y.is_nan())
-        }
-        _ => Some(a == b),
-    };
-    let mut found: Vec<String> = Vec::new();
-    for kt in texts {
-        let t = &kt.spelling;
-        if !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_' | b'~')) {
-            continue;
-        }
-        let resolved = if t.is_empty() {
-            Value::Null
-        } else {
-            match serde_yaml::from_str::<Value>(t) {
-                Ok(v) => v,
-                Err(_) => continue,
-            }
-        };
-        let Some(true) = same(&resolved, key) else {
-            continue;
-        };
-        let Some(s) = psych_key_to_s(t, kt.tag.as_deref()) else {
-            continue;
-        };
-        if !found.contains(&s) {
-            found.push(s);
-        }
-    }
-    found
-}
-
-/// `key.to_s` for a `severity_overrides:` key that no written spelling
-/// settles — a `<<`-merged entry's key has no spelling of its own, but the
-/// reference's audit still iterates the LOADED hash and names it (issue
-/// #490): `15` -> `"15"`, `1000.0` -> `"1000.0"`, `true` -> `"true"`,
-/// `nil` -> `""`.
-fn loaded_scalar_to_s(key: &serde_yaml::Value) -> Option<String> {
-    use serde_yaml::Value;
-    Some(match key {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        // `as_f64` accepts an integer (`15` -> "15.0", a name the reference
-        // never prints) — integral keys name themselves first (#490 review).
-        Value::Number(n) => n
-            .as_i64()
-            .map(|i| i.to_string())
-            .or_else(|| n.as_u64().map(|u| u.to_string()))
-            .or_else(|| n.as_f64().map(rigor_types::ruby_float_to_s))
-            .unwrap_or_else(|| n.to_string()),
-        _ => return None,
-    })
-}
-
-/// `k.to_s` for a `severity_overrides:` key that WAS tagged (`!!float 1e3`):
-/// Psych's `ToRuby#deserialize` is narrow — `str` reads the value, `float`
-/// does `Float(tokenize(v))` — and EVERY OTHER tag (`int`, `bool`, `null`,
-/// unknown, verbatim) falls through to `tokenize`: the scalar resolves as
-/// its PLAIN text (`!!int 0o17` → `"0o17"`, `!!bool 0x10` → `"16"`,
-/// `!!null x` → `"x"`, `!!float 0x10` → `"16.0"`). Issue #490.
-fn psych_key_to_s(t: &str, tag: Option<&str>) -> Option<String> {
-    match tag {
-        Some("str") => Some(t.to_string()),
-        Some("float") => Some(psych_float_to_s(t)),
-        Some(_) | None => psych_plain_to_s(t),
-    }
-}
-
-/// `Float(tokenize(v))` — the reference's `deserialize` `float` arm:
-/// `tokenize` resolves `0x10`/`017`/`.inf` first, then the result goes
-/// through `Float(...)`, whose `to_s` spells `16.0`, `15.0`, `Infinity`.
-fn psych_float_to_s(t: &str) -> String {
-    let cleaned: String = t.chars().filter(|&c| c != ',' && c != '_').collect();
-    if cleaned.eq_ignore_ascii_case(".inf") {
-        return "Infinity".to_string();
-    }
-    if cleaned.eq_ignore_ascii_case("-.inf") {
-        return "-Infinity".to_string();
-    }
-    if cleaned.eq_ignore_ascii_case(".nan") {
-        return "NaN".to_string();
-    }
-    if let Some(i) = psych_int(&cleaned) {
-        return rigor_types::ruby_float_to_s(i as f64);
-    }
-    match cleaned.parse::<f64>() {
-        Ok(f) => rigor_types::ruby_float_to_s(f),
-        // `Float("garbage")` raises on the reference — the load fails before
-        // any audit; name by text.
-        Err(_) => t.to_string(),
-    }
-}
-
-/// `Psych::ScalarScanner#tokenize(text).to_s` for a PLAIN scalar (Ruby
-/// 4.0's Psych, legacy integers; `nil.to_s` is `""`), or `None` past
-/// `i128`. A time, a date or a symbol reads as its own text: plain, it
-/// makes the reference's `safe_load` raise `Psych::DisallowedClass` before
-/// any audit, so only the quoted String reaches one.
-fn psych_plain_to_s(t: &str) -> Option<String> {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RES: OnceLock<[Regex; 8]> = OnceLock::new();
-    let [stringish, time, date, sexagesimal, sexagesimal_float, float, int, lone_dot] = RES.get_or_init(|| {
-        [
-            Regex::new(r"^[^\d.:-]?[\p{Alphabetic}_\s!@#$%^&*(){}<>|/\\~;=]+").unwrap(),
-            Regex::new(r"^-?\d{4}-\d{1,2}-\d{1,2}(?:[Tt]|\s+)\d{1,2}:\d\d:\d\d").unwrap(),
-            Regex::new(r"^\d{4}-(?:1[012]|0\d|\d)-(?:[12]\d|3[01]|0\d|\d)$").unwrap(),
-            Regex::new(r"^[-+]?[0-9][0-9_]*(:[0-5]?[0-9]){1,2}$").unwrap(),
-            Regex::new(r"^[-+]?[0-9][0-9_]*(:[0-5]?[0-9]){1,2}\.[0-9_]*$").unwrap(),
-            Regex::new(r"^[-+]?([0-9][0-9_,]*)?\.[0-9]*([eE][-+][0-9]+)?$").unwrap(),
-            Regex::new(
-                r"^(?:[-+]?0b[_,]*[0-1][0-1_,]*|[-+]?0[_,]*[0-7][0-7_,]*|[-+]?(?:0|[1-9](?:[0-9]|,[0-9]|_[0-9])*)|[-+]?0x[_,]*[0-9a-fA-F][0-9a-fA-F_,]*)$",
-            )
-            .unwrap(),
-            Regex::new(r"^[-+]?\.$").unwrap(),
-        ]
-    });
-    if t.is_empty() {
-        return Some(String::new());
-    }
-    if stringish.is_match(t) || t.contains('\n') {
-        let lower = t.to_ascii_lowercase();
-        return Some(if t.chars().count() > 5
-            || !matches!(lower.chars().next(), Some('y' | 't' | 'o' | 'n' | 'f' | '~'))
-        {
-            t.to_string()
-        } else if t == "~" || lower == "null" {
-            String::new()
-        } else if matches!(lower.as_str(), "yes" | "true" | "on") {
-            "true".to_string()
-        } else if matches!(lower.as_str(), "no" | "false" | "off") {
-            "false".to_string()
-        } else {
-            t.to_string()
-        });
-    }
-    // Ruby's `^` matches after any newline; only the first line can match
-    // these once the String branch took every text holding one.
-    if time.is_match(t) || date.is_match(t) {
-        return Some(t.to_string());
-    }
-    let lower = t.to_ascii_lowercase();
-    if lower == ".inf" || lower == "+.inf" {
-        return Some("Infinity".to_string());
-    }
-    if lower == "-.inf" {
-        return Some("-Infinity".to_string());
-    }
-    if lower == ".nan" {
-        return Some("NaN".to_string());
-    }
-    if t.starts_with(':') && t.chars().count() > 1 {
-        return Some(t.to_string());
-    }
-    if sexagesimal.is_match(t) {
-        // `n.to_i * 60 ** (e - 2).abs` summed: `1:30` is 5400, Psych's own
-        // reading (a two-part value counts hours and minutes).
-        let mut total: i128 = 0;
-        for (e, n) in t.split(':').enumerate() {
-            let digits: String = n.chars().filter(|&c| c != '_').collect();
-            let v: i128 = digits.parse().ok()?;
-            total += v * 60i128.pow((e as i32 - 2).unsigned_abs());
-        }
-        return Some(total.to_string());
-    }
-    if sexagesimal_float.is_match(t) {
-        let mut total = 0.0f64;
-        for (e, n) in t.split(':').enumerate() {
-            let digits: String = n.chars().filter(|&c| c != '_').collect();
-            let v: f64 = digits.parse().ok()?;
-            total += v * 60f64.powi((e as i32 - 2).abs());
-        }
-        return Some(rigor_types::ruby_float_to_s(total));
-    }
-    if float.is_match(t) {
-        if lone_dot.is_match(t) {
-            return Some(t.to_string());
-        }
-        // `Float(string.delete(',_').gsub(/\.([Ee]|$)/, '\1'))`
-        let cleaned: String = t.chars().filter(|&c| c != ',' && c != '_').collect();
-        let cleaned = match cleaned.find('.') {
-            Some(i) if matches!(cleaned[i + 1..].chars().next(), None | Some('e' | 'E')) => {
-                format!("{}{}", &cleaned[..i], &cleaned[i + 1..])
-            }
-            _ => cleaned,
-        };
-        return cleaned.parse::<f64>().ok().map(rigor_types::ruby_float_to_s);
-    }
-    if int.is_match(t) {
-        return psych_int(t).map(|v| v.to_string());
-    }
-    Some(t.to_string())
-}
-
-/// `Psych`'s `!!int` resolution of `t` — `Integer(string.delete(',_'))` with
-/// `0b` / `0x` / a leading-`0` octal — or `None` when the text is not an
-/// integer spelling Psych's scalar scanner accepts (it then stays a String:
-/// `!!int 0o17` loads as `"0o17"`, issue #490).
-fn psych_int(t: &str) -> Option<i128> {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static INT: OnceLock<Regex> = OnceLock::new();
-    let int = INT.get_or_init(|| {
-        Regex::new(
-            r"^(?:[-+]?0b[_,]*[0-1][0-1_,]*|[-+]?0[_,]*[0-7][0-7_,]*|[-+]?(?:0|[1-9](?:[0-9]|,[0-9]|_[0-9])*)|[-+]?0x[_,]*[0-9a-fA-F][0-9a-fA-F_,]*)$",
-        )
-        .unwrap()
-    });
-    if !int.is_match(t) {
-        return None;
-    }
-    let cleaned: String = t.chars().filter(|&c| c != ',' && c != '_').collect();
-    let (neg, mag) = match cleaned.strip_prefix('-') {
-        Some(m) => (true, m),
-        None => (false, cleaned.strip_prefix('+').unwrap_or(&cleaned)),
-    };
-    let value = if let Some(h) = mag.strip_prefix("0x") {
-        i128::from_str_radix(h, 16).ok()?
-    } else if let Some(b) = mag.strip_prefix("0b") {
-        i128::from_str_radix(b, 2).ok()?
-    } else if mag.len() > 1 && mag.starts_with('0') {
-        i128::from_str_radix(&mag[1..], 8).ok()?
-    } else {
-        mag.parse::<i128>().ok()?
-    };
-    Some(if neg { -value } else { value })
-}
-
-fn parse_yaml(text: &str) -> Result<serde_yaml::Value, serde_yaml::Error> {
-    let Some(doc) = serde_yaml::Deserializer::from_str(text).next() else {
-        return Ok(serde_yaml::Value::Null);
-    };
-    Ok(DupOk::deserialize(doc)?.0)
-}
-
-/// A `serde_yaml::Value` deserialized with Psych's duplicate-key semantics —
-/// last-wins at every level, instead of serde_yaml `Value`'s
-/// `duplicate entry with key` rejection. The visitor collects each mapping's
-/// `(key, value)` pairs itself, so nothing between the parser and the map can
-/// reject a repeat.
-struct DupOk(serde_yaml::Value);
-
-impl<'de> Deserialize<'de> for DupOk {
-    fn deserialize<D>(d: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        d.deserialize_any(DupOkVisitor)
-    }
-}
-
-struct DupOkVisitor;
-
-impl<'de> serde::de::Visitor<'de> for DupOkVisitor {
-    type Value = DupOk;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("any YAML value")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Bool(v)))
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Number(serde_yaml::Number::from(v))))
-    }
-    fn visit_i128<E>(self, v: i128) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Number(serde_yaml::Number::from(
-            i64::try_from(v).unwrap_or(i64::MAX),
-        ))))
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Number(serde_yaml::Number::from(v))))
-    }
-    fn visit_u128<E>(self, v: u128) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Number(serde_yaml::Number::from(
-            u64::try_from(v).unwrap_or(u64::MAX),
-        ))))
-    }
-    fn visit_f64<E>(self, v: f64) -> Result<DupOk, E> {
-        let n = serde_yaml::Number::from(v);
-        Ok(DupOk(serde_yaml::Value::Number(n)))
-    }
-    fn visit_str<E>(self, v: &str) -> Result<DupOk, E>
-    where
-        E: serde::de::Error,
-    {
-        Ok(DupOk(serde_yaml::Value::String(v.to_string())))
-    }
-    fn visit_char<E>(self, v: char) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::String(v.to_string())))
-    }
-    fn visit_none<E>(self) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Null))
-    }
-    fn visit_unit<E>(self) -> Result<DupOk, E> {
-        Ok(DupOk(serde_yaml::Value::Null))
-    }
-    fn visit_some<D>(self, d: D) -> Result<DupOk, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        DupOk::deserialize(d)
-    }
-    fn visit_seq<A>(self, mut seq: A) -> Result<DupOk, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        let mut items = Vec::new();
-        while let Some(DupOk(v)) = seq.next_element::<DupOk>()? {
-            items.push(v);
-        }
-        Ok(DupOk(serde_yaml::Value::Sequence(items)))
-    }
-    fn visit_map<A>(self, mut map: A) -> Result<DupOk, A::Error>
-    where
-        A: serde::de::MapAccess<'de>,
-    {
-        let mut m = serde_yaml::Mapping::new();
-        while let Some((DupOk(k), DupOk(v))) = map.next_entry::<DupOk, DupOk>()? {
-            if k.as_str() == Some("<<") {
-                // YAML merge key, Psych's `merge_key` semantics — each `<<`
-                // pair is handled in document order and every `<<` is
-                // honoured (a repeated `<<` is NOT last-wins like other dup
-                // keys; oracle: two `<<:` entries both merge). A mapping
-                // value merges its entries; a sequence merges each element
-                // only when EVERY element is a mapping. Anything else keeps
-                // `<<` as a literal key (oracle: `{<<: 5}` loads
-                // `{"<<" => 5}` verbatim — no error path). Merged entries
-                // only fill slots not already taken: an explicit key always
-                // wins, and the earlier of two merges wins.
-                match v {
-                    serde_yaml::Value::Mapping(mm) => {
-                        for (mk, mv) in mm {
-                            if m.get(&mk).is_none() {
-                                m.insert(mk, mv);
-                            }
-                        }
-                    }
-                    serde_yaml::Value::Sequence(seq)
-                        if seq
-                            .iter()
-                            .all(|e| matches!(e, serde_yaml::Value::Mapping(_))) =>
-                    {
-                        for e in seq {
-                            if let serde_yaml::Value::Mapping(mm) = e {
-                                for (mk, mv) in mm {
-                                    if m.get(&mk).is_none() {
-                                        m.insert(mk, mv);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    other => {
-                        m.insert(serde_yaml::Value::String("<<".to_string()), other);
-                    }
-                }
-                continue;
-            }
-            // Psych last-wins: `Hash#[]=` overwrites, and serde_yaml's
-            // `Mapping::insert` replaces the existing entry the same way.
-            m.insert(k, v);
-        }
-        Ok(DupOk(serde_yaml::Value::Mapping(m)))
-    }
-
-    /// serde_yaml surfaces a non-standard tag (`!foo`, `!ruby/object:Foo`)
-    /// through `visit_enum` — the "variant" is the tag text minus the `!`.
-    /// Psych drops an unrecognized tag and loads the bare value; `!ruby/*`
-    /// is `Psych::DisallowedClass` upstream (uncaught — fatal on both sides,
-    /// so here it just keeps dying).
-    fn visit_enum<A>(self, data: A) -> Result<DupOk, A::Error>
-    where
-        A: serde::de::EnumAccess<'de>,
-    {
-        use serde::de::VariantAccess;
-        let (tag, variant) = data.variant::<String>()?;
-        if tag.starts_with("ruby/") {
-            return Err(<A::Error as serde::de::Error>::custom(format!(
-                "Tried to load unspecified class: {tag}"
-            )));
-        }
-        variant.newtype_variant::<DupOk>()
-    }
-}
-
 /// `data.keys.map(&:to_s)` — coerce every non-String TOP-LEVEL key to its
 /// Ruby `to_s` (`` `1` `` → `1`, `["a","b"]` → `["a", "b"]`, `nil` → `""`,
 /// `{"x"=>1}` → `{"x" => 1}`) so it flows into the unknown-key warning like
@@ -2802,42 +2050,6 @@ fn stringify_top_level_keys(map: serde_yaml::Mapping) -> serde_yaml::Mapping {
         }
     }
     out
-}
-
-/// Issue #253 — Psych 1.1 vs serde_yaml 1.2 scalar resolution for the
-/// `severity:` keys, applied per file before the include merge. A PLAIN,
-/// untagged `off`/`on`/`no`/`yes` (case-insensitively) is `false`/`true` to
-/// the reference — [`psych_booleans`] reads the written spellings off the
-/// libyaml event stream, and this flips the matching serde Strings in `raw`:
-/// the value then hits `validate_severity_overrides`'s `a YAML boolean`
-/// error, and `severity_profile` takes the uncaught `to_sym` crash path.
-/// Every other shape keeps serde's read: quoted and `!!`-tagged spellings are
-/// Strings on both parsers, and a decline (a config the reference rejects that
-/// the port accepts) is the safe side for a load gate.
-fn flip_psych_boolean_severities(raw: &mut serde_yaml::Mapping, text: &str) {
-    let psych = psych_booleans::scan(text);
-    if let Some(v) = raw.get_mut("severity_profile") {
-        if let serde_yaml::Value::String(s) = v {
-            if let Some(b) = psych
-                .severity_profile
-                .filter(|&b| psych_booleans::bare_boolean_word(s) == Some(b))
-            {
-                *v = serde_yaml::Value::Bool(b);
-            }
-        }
-    }
-    let Some(serde_yaml::Value::Mapping(map)) = raw.get_mut("severity_overrides") else {
-        return;
-    };
-    for (k, v) in map.iter_mut() {
-        // The scan names slots by their written key text, so a non-String key
-        // matches through its `to_s` (`5: off` is `severity_overrides[5]`).
-        let serde_yaml::Value::String(s) = v else { continue };
-        let Some(b) = psych_booleans::bare_boolean_word(s) else { continue };
-        if psych.severity_overrides.get(&ruby_to_s(k)) == Some(&Some(b)) {
-            *v = serde_yaml::Value::Bool(b);
-        }
-    }
 }
 
 /// `Configuration#coerce_severity_overrides` (configuration.rb:1037): the
@@ -3577,21 +2789,6 @@ fn validate_config_values(merged: &serde_yaml::Mapping) -> Result<(), LoadFailur
     Ok(())
 }
 
-/// The `(line, column, detail)` of the `Psych::SyntaxError` the reference
-/// raises for `text`, which serde_yaml rejected with `serde_display`.
-///
-/// The libyaml error itself ([`psych_error::first_document_error`]) is the
-/// source: Psych's position is libyaml's `context_mark + 1` and its detail
-/// `[problem, context].compact.join(" ")` ([`psych_detail`]). Only when
-/// libyaml parses the first document cleanly (serde_yaml's own errors, e.g.
-/// its recursion limit) does this fall back to [`psych_render_display`].
-fn psych_render(text: &str, serde_display: &str) -> (usize, usize, String) {
-    match psych_error::first_document_error(text) {
-        Some(e) => (e.line, e.column, psych_detail(&e.problem, e.context.as_deref())),
-        None => psych_render_display(serde_display),
-    }
-}
-
 /// `[e.problem, e.context].compact.join(" ")`, with libyaml 0.2.5's own
 /// spelling: its scanner says `hexdecimal` (sic) for a bad `\x`/`\u`/`\U`
 /// escape, which unsafe-libyaml corrects to `hexadecimal`. That is the only
@@ -3605,74 +2802,6 @@ fn psych_detail(problem: &str, context: Option<&str>) -> String {
         Some(context) => format!("{problem} {context}"),
         None => problem.to_string(),
     }
-}
-
-/// Split a serde_yaml error Display into Psych's `(line, column,
-/// "problem context")` pieces: the header position is the LAST embedded
-/// ` at line L column C` (the context anchor — where the construct started,
-/// e.g. the `[` of an unterminated flow sequence), and the detail is
-/// `problem` + ` ` + `context` — the position fragments removed and serde's
-/// `", "` separator between them replaced by a space. A message with no
-/// position text keeps `(0, 0)` and itself as the detail.
-///
-/// Only reached for an error serde_yaml raises above libyaml (no libyaml
-/// error, so no Psych counterpart): the Display hides zero marks and a
-/// context mark equal to the problem mark, so for libyaml's own errors the
-/// position this recovers can be wrong (#349).
-fn psych_render_display(detail: &str) -> (usize, usize, String) {
-    // Each ` at line <n> column <m>` marker as (start, end, line, column).
-    let mut marks: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut search = 0usize;
-    while let Some(off) = detail[search..].find(" at line ") {
-        let start = search + off;
-        let tail = &detail[start + " at line ".len()..];
-        let Some((n, r)) = tail.split_once(" column ") else {
-            search = start + " at line ".len();
-            continue;
-        };
-        let Ok(line) = n.trim().parse::<usize>() else {
-            search = start + " at line ".len();
-            continue;
-        };
-        let digits = r.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let Ok(column) = r[..digits].parse::<usize>() else {
-            search = start + " at line ".len();
-            continue;
-        };
-        let end = start + " at line ".len() + n.len() + " column ".len() + digits;
-        marks.push((start, end, line, column));
-        search = end;
-    }
-    let Some(&(_, _, line, column)) = marks.last() else {
-        return (0, 0, detail.to_string());
-    };
-    // The header position is the LAST marker's (the context anchor when one
-    // carries a position — Psych's `e.line`/`e.column` — else the problem's).
-    // The detail is `problem` + ` ` + `context`: every marker dropped and each
-    // text piece between them stripped of serde's `, ` separator. Covers all
-    // three emitted shapes: `{p} at line L C` (no context), `{p} at line L C,
-    // {ctx}` (context without a position), and `{p} at line L C, {ctx} at
-    // line L2 C2` (positioned context); N>2 markers degrade the same way.
-    let mut pieces: Vec<&str> = Vec::new();
-    let mut cursor = 0usize;
-    for &(start, end, _, _) in &marks {
-        pieces.push(&detail[cursor..start]);
-        cursor = end;
-    }
-    pieces.push(&detail[cursor..]);
-    let problem = pieces[0];
-    let mut rendered = problem.to_string();
-    for piece in &pieces[1..] {
-        let piece = piece.strip_prefix(", ").unwrap_or(piece);
-        if piece.is_empty() {
-            continue;
-        }
-        if !rendered.is_empty() {
-            rendered.push(' ');
-        }
-        rendered.push_str(piece);
-    }
-    (line, column, rendered)
 }
 
 /// `Configuration::load_with_includes` — reads `absolute` plus every file its
@@ -3689,7 +2818,6 @@ fn load_with_includes(
     absolute: &Path,
     visited: &std::collections::BTreeSet<std::path::PathBuf>,
     includes_seen: &mut bool,
-    key_texts: &mut Vec<KeyText>,
 ) -> Result<serde_yaml::Mapping, LoadFailure> {
     if visited.contains(absolute) {
         return Err(LoadFailure {
@@ -3700,18 +2828,6 @@ fn load_with_includes(
     let serde_yaml::Value::Mapping(mut raw) = read_yaml(absolute)? else {
         unreachable!("read_yaml yields a mapping");
     };
-    // `read_yaml` read it as UTF-8 already.
-    if let Ok(text) = std::fs::read_to_string(absolute) {
-        key_texts.extend(severity_override_key_texts(&text));
-        // Issue #253 — Psych 1.1 resolves bare `off`/`on`/`no`/`yes` to
-        // `false`/`true` where serde_yaml's 1.2 parse keeps the String, so a
-        // `severity_overrides:` value or a `severity_profile:` scalar the
-        // reference dies on loads fine here. Flip this file's severity values
-        // to the Psych resolution BEFORE the include merge — exactly where
-        // the reference's parser resolves them — so the merged values reach
-        // the coercions' existing boolean error paths.
-        flip_psych_boolean_severities(&mut raw, &text);
-    }
     let base_dir = absolute.parent().unwrap_or_else(|| Path::new("/"));
     let includes = match raw.remove("includes") {
         Some(v) => {
@@ -3723,7 +2839,7 @@ fn load_with_includes(
     resolve_paths_in(&mut raw, base_dir)?;
     let mut next_visited = visited.clone();
     next_visited.insert(absolute.to_path_buf());
-    merge_includes(raw, &includes, base_dir, &next_visited, includes_seen, key_texts)
+    merge_includes(raw, &includes, base_dir, &next_visited, includes_seen)
 }
 
 /// `Configuration::merge_includes`: each `includes:` entry is
@@ -3738,7 +2854,6 @@ fn merge_includes(
     base_dir: &Path,
     visited: &std::collections::BTreeSet<std::path::PathBuf>,
     includes_seen: &mut bool,
-    key_texts: &mut Vec<KeyText>,
 ) -> Result<serde_yaml::Mapping, LoadFailure> {
     let mut accumulated = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     for inc in includes {
@@ -3753,7 +2868,7 @@ fn merge_includes(
                 code: 64,
             });
         }
-        let sub = load_with_includes(&inc_path, visited, includes_seen, key_texts)?;
+        let sub = load_with_includes(&inc_path, visited, includes_seen)?;
         accumulated = deep_merge(
             &accumulated,
             &serde_yaml::Value::Mapping(sub),
@@ -5157,14 +4272,19 @@ mod severity_config_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Issue #349 — `psych_render` reads libyaml's own error, as Psych's
-    /// `make_exception` does: the position is `context_mark + 1` even where
-    /// serde_yaml's Display hides that mark (zero, or equal to the problem
-    /// mark, or no context at all), the detail is `problem context` joined by
-    /// a space, and libyaml 0.2.5's `hexdecimal` spelling is kept. Every row
+    /// Issue #349 — the `not valid YAML` render reads libyaml's own error, as
+    /// Psych's `make_exception` does: the position is `context_mark + 1`
+    /// (zero, equal to the problem mark, or no context at all), the detail is
+    /// `problem context` joined by a space, and libyaml 0.2.5's `hexdecimal`
+    /// spelling is kept. Every row
     /// is the oracle's output (pin f7595e289, Psych 5.3.1 / libyaml 0.2.5).
     #[test]
-    fn psych_render_reads_libyaml_marks() {
+    fn syntax_error_reads_libyaml_marks() {
+        let render = |yaml: &str| {
+            crate::psych_doc::parse_first_document(yaml)
+                .err()
+                .map(|e| (e.line, e.column, psych_detail(&e.problem, e.context.as_deref())))
+        };
         for (yaml, line, column, detail) in [
             // Both marks zero: serde shows no position and a `, ` join.
             ("...\n", 1, 1, "did not find expected node content while parsing a block node"),
@@ -5211,32 +4331,11 @@ mod severity_config_tests {
             // Scanner error whose context mark equals the problem mark.
             ("a: b: c\n", 1, 5, "mapping values are not allowed in this context"),
         ] {
-            let e = parse_yaml(yaml).expect_err(yaml);
-            assert_eq!(
-                psych_render(yaml, &e.to_string()),
-                (line, column, detail.to_string()),
-                "{yaml:?}"
-            );
+            assert_eq!(render(yaml), Some((line, column, detail.to_string())), "{yaml:?}");
         }
         // A document libyaml parses: the first document only, as Psych.
-        assert_eq!(psych_error::first_document_error("a: 1\n"), None);
-        assert_eq!(psych_error::first_document_error("a: 1\n--- [\n"), None);
-    }
-
-    /// The serde-Display fallback still joins problem and context with a
-    /// space, for each of serde_yaml's position shapes.
-    #[test]
-    fn psych_render_display_joins_with_a_space() {
-        assert_eq!(
-            psych_render_display("p at line 2 column 3, ctx at line 1 column 4"),
-            (1, 4, "p ctx".to_string())
-        );
-        assert_eq!(psych_render_display("p at line 2 column 3, ctx"), (2, 3, "p ctx".to_string()));
-        assert_eq!(psych_render_display("p at line 2 column 3"), (2, 3, "p".to_string()));
-        assert_eq!(
-            psych_render_display("recursion limit exceeded"),
-            (0, 0, "recursion limit exceeded".to_string())
-        );
+        assert_eq!(render("a: 1\n"), None);
+        assert_eq!(render("a: 1\n--- [\n"), None);
     }
 
     /// Psych's `safe_load_file` folds a repeated mapping key LAST-WINS at
@@ -5381,9 +4480,66 @@ mod severity_config_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Issue #156 — `.rigor.yml` scalars type through Psych's YAML 1.1
+    /// `ScalarScanner`, not serde_yaml's 1.2 core schema. Every row is the
+    /// oracle's outcome (fresh-dir probes, Ruby 4.0.5 / Psych 5.3.1).
+    #[test]
+    fn config_scalars_type_like_psych_1_1() {
+        let dir = cfg_dir("psych11");
+        let read = |yaml: &str| {
+            std::fs::write(dir.join("p.yml"), yaml).unwrap();
+            Config::read(&dir.join("p.yml"))
+        };
+        let fatal = |yaml: &str| match read(yaml) {
+            ConfigRead::Fatal(f) => (f.code, f.message),
+            _ => panic!("{yaml:?} must be fatal"),
+        };
+        let loads = |yaml: &str| match read(yaml) {
+            ConfigRead::Parsed(cfg) => *cfg,
+            ConfigRead::Fatal(f) => panic!("{yaml:?} must load: {}", f.message),
+            ConfigRead::Absent(_) => unreachable!(),
+        };
+        // `1_0`, `1,000`, `12:34` (sexagesimal 754) are Integers to Psych.
+        for yaml in ["parallel:\n  workers: 1_0\n", "parallel:\n  workers: 1,000\n", "parallel:\n  workers: 12:34\n"] {
+            loads(yaml);
+        }
+        // A bare `no`/`off` is `false`: the coercions name the boolean.
+        let (code, msg) = fatal("parallel:\n  workers: no\n");
+        assert_eq!(code, 64);
+        assert!(msg.ends_with("got false (can't convert false into Integer)"), "{msg}");
+        let (code, msg) = fatal("plugins_isolation: off\n");
+        assert_eq!(code, 64);
+        assert!(msg.ends_with("got false"), "{msg}");
+        // `3.3e0` has no exponent sign, so Psych keeps it a String — an
+        // invalid version, where serde_yaml read the Float 3.3.
+        let (code, msg) = fatal("target_ruby: 3.3e0\n");
+        assert_eq!(code, 64);
+        assert!(msg.ends_with("got \"3.3e0\""), "{msg}");
+        // `yes`/`off` are booleans `bleeding_edge:` accepts.
+        loads("bleeding_edge: yes\n");
+        loads("bleeding_edge: off\n");
+        // `enabled: no` disables the plugin entry.
+        let cfg = loads("plugins:\n  - {gem: rigor-nonexistent, enabled: no}\n");
+        assert_eq!(
+            untag(&cfg.plugins[0]).get("enabled"),
+            Some(&serde_yaml::Value::Bool(false))
+        );
+        // A list entry `on` is `true`, whose `to_s` is the rule id read.
+        assert_eq!(loads("disable: [on, call]\n").disable, vec!["true", "call"]);
+        // Psych has no nesting limit (serde_yaml stopped at 128 — #580).
+        loads(&format!("a: {}{}\n", "[".repeat(200), "]".repeat(200)));
+        let (code, msg) = fatal(&format!("{}{}\n", "[".repeat(200), "]".repeat(200)));
+        assert_eq!(code, 64);
+        assert!(msg.starts_with("config file must be a YAML mapping"), "{msg}");
+        // A whole-document `false`/`no` is `|| {}` upstream — the defaults.
+        loads("no\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// An unrecognized tag (`!foo`) is DROPPED upstream — the bare value
-    /// loads, the key warns unknown. `!ruby/*` is `Psych::DisallowedClass`
-    /// (uncaught) upstream — still fatal here. `!!str` resolves natively.
+    /// loads, the key warns unknown. `!ruby/object:Foo` is
+    /// `Psych::DisallowedClass` (uncaught, exit 1) upstream. `!!str`
+    /// resolves natively.
     #[test]
     fn unknown_tags_drop_like_psych() {
         let dir = cfg_dir("tags");
@@ -5394,7 +4550,10 @@ mod severity_config_tests {
         }
         std::fs::write(dir.join("r.yml"), "x: !ruby/object:Foo {}\n").unwrap();
         match Config::read(&dir.join("r.yml")) {
-            ConfigRead::Fatal(f) => assert_eq!(f.code, 64),
+            ConfigRead::Fatal(f) => {
+                assert_eq!(f.code, 1);
+                assert!(f.message.contains("unspecified class: Foo"), "{:?}", f.message);
+            }
             _ => panic!("!ruby/object must stay fatal"),
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -5524,93 +4683,69 @@ mod severity_config_tests {
                 "{yaml:?} must load",
             );
         }
-        // Upstream shapes the scan DECLINES rather than guesses at: a
-        // `!omap` SEQUENCE's partial member walk (`a.children.first`/`last`
-        // only — `NoMethodError` on a scalar/alias element, middle members
-        // unvisited, and a typed child the walk does reach dies a death the
-        // bail loses), the matching-kind empty name `!map:`/`!seq:`
-        // (`nil.allocate` `NoMethodError` before children), and — round 3's
-        // review — three more arm shapes that raise outside the model:
-        // `Float()`'s `ArgumentError` (`!float` on a non-numeric value,
-        // and the untagged FLOAT arm's no-digit rewrite `.e+1`), and a
-        // `!str`-family MAPPING with any NON-`str` member (round 4's
-        // coarse rule: `init_with` then runs `instance_variable_set` —
-        // `FrozenError` on a missing/frozen/tagged `str` value, `NameError`
-        // on invalid member names — so the scan declines the superset; its
-        // children still record first, and the member-less shapes still
-        // complete). NOT an empty `!str:` — that arm keeps visiting (probe:
-        // `x: !str: {a: 2024-01-01}` dies `Date` on both engines), and a
-        // `[a, 1]` pair element loads on both. These load here; upstream's
-        // own fate varies (`NoMethodError`, `FrozenError`, `ArgumentError`,
-        // a reached child's class, or a clean run) — issue #347's
-        // crash-shape scope.
-        for yaml in [
-            "x: !omap [a]\n",
-            "x: !omap [2024-01-01]\n",
-            "x: &a 5\ny: !omap [*a]\n",
-            "x: !omap\n  - a: 2024-01-01\n",
-            "x: !omap\n  - [a, 1]\n",
-            "x: !map: {a: 2024-01-01}\n",
-            "x: !seq: [2024-01-01]\n",
-            "x: !str: {a: 1}\ny: 2024-01-01\n",
-            "x: !str {a: 1}\ny: 2024-01-01\n",
-            "x: !!str {a: 1}\ny: 2024-01-01\n",
-            "x: !str {str: 1, a: 2}\ny: 2024-01-01\n",
-            // … and any NON-`str` member at all (round 4's coarse rule):
-            // `init_with`'s `instance_variable_set` also raises `NameError`
-            // on invalid names and `FrozenError` on tagged/nil `str`
-            // values, so the benign members-exist shapes decline too.
-            "x: !str {str: foo, a: 2}\ny: 2024-01-01\n",
-            "x: !str {str: 1, str: foo}\ny: 2024-01-01\n",
-            "x: !str {str: {a: 1}, b: 2}\ny: 2024-01-01\n",
-            "x: !str {str: foo, 1: 2}\ny: 2024-01-01\n",
-            "x: !str {str: foo, \"a b\": 2}\ny: 2024-01-01\n",
-            "x: !str {str: !str {}, a: 1}\ny: 2024-01-01\n",
-            "x: !str {str: !float 1e5, a: 1}\ny: 2024-01-01\n",
-            "x: !float abc\ny: 2024-01-01\n",
-            "x: !float abc\n",
-            "x: .e+1\ny: 2024-01-01\n",
-            "x: .e+1\n",
+        // Shapes the pre-#156 scan declined or left to serde_yaml's own
+        // rejection: the full visitor (`crate::psych_doc`) now dies exactly
+        // where upstream's does — `!omap` element walks, `nil.allocate` for
+        // an empty `!map:`/`!seq:` name, `init_with`'s `FrozenError` /
+        // `NameError`, `Float()`'s `ArgumentError`, `Encoding.find`, and the
+        // `!ruby/*` collection arms — or loads where upstream loads (a
+        // non-`str` `!ruby/hash-with-ivars` member, a `!ruby/object:K`
+        // scalar's tokenized text). Every row is the oracle's (Ruby 4.0.5 /
+        // Psych 5.3.1), exit code and `<Class>: <message>` alike.
+        for (yaml, want) in [
+            ("x: !omap [a]\n", "NoMethodError: undefined method 'first' for nil"),
+            ("x: &a 5\ny: !omap [*a]\n", "NoMethodError: undefined method 'first' for nil"),
+            ("x: !omap\n  - a: 2024-01-01\n", "unspecified class: Date"),
+            ("x: !omap\n  - []\n", "'visit_NilClass' for an instance of Psych::Visitors::NoAliasRuby"),
+            ("x: !map: {a: 2024-01-01}\n", "NoMethodError: undefined method 'allocate' for nil"),
+            ("x: !seq: [2024-01-01]\n", "NoMethodError: undefined method 'allocate' for nil"),
+            ("x: !str: {a: 1}\ny: 2024-01-01\n", "FrozenError: can't modify frozen NilClass: nil"),
+            ("x: !!str {a: 1}\ny: 2024-01-01\n", "FrozenError: can't modify frozen NilClass: nil"),
+            ("x: !str {str: 1, a: 2}\ny: 2024-01-01\n", "FrozenError: can't modify frozen Integer: 1"),
+            ("x: !str {str: foo, a: 2}\ny: 2024-01-01\n", "unspecified class: Date"),
+            ("x: !str {str: foo, 1: 2}\ny: 2024-01-01\n", "NameError: '@1' is not allowed"),
+            (
+                "x: !str {str: !float 1e5, a: 1}\ny: 2024-01-01\n",
+                "FrozenError: can't modify frozen Float: 100000.0",
+            ),
+            ("x: !float abc\ny: 2024-01-01\n", "ArgumentError: invalid value for Float(): \"abc\""),
+            ("x: .e+1\n", "ArgumentError: invalid value for Float(): \"e+1\""),
+            ("x: -.E-5\ny: *a\n", "ArgumentError: invalid value for Float(): \"-E-5\""),
+            ("x: !ruby/encoding nope\n", "ArgumentError: unknown encoding name - nope"),
+            ("x: !ruby/object:Foo {}\n", "unspecified class: Foo"),
+            ("x: !ruby/object:Foo\n  a: 2024-01-01\n", "unspecified class: Foo"),
+            ("x: !ruby/data {a: 1}\n", "unspecified class: Symbol"),
+            ("x: !ruby/data-with-ivars\n  ivars: {a: 1}\n", "NameError: 'a' is not allowed"),
         ] {
             std::fs::write(dir.join("d.yml"), yaml).unwrap();
+            match Config::read(&dir.join("d.yml")) {
+                ConfigRead::Fatal(f) => {
+                    assert_eq!(f.code, 1, "{yaml:?}");
+                    assert!(f.message.contains(want), "{yaml:?} → {:?}", f.message);
+                }
+                _ => panic!("{yaml:?} must be fatal"),
+            }
+        }
+        for yaml in [
+            "x: !omap\n  - [a, 1]\n",
+            "x: !ruby/object:Foo bar\n",
+            "x: !ruby/hash-with-ivars\n  other: 2024-01-01\n",
+            "x: !ruby/encoding utf-8\n",
+        ] {
+            std::fs::write(dir.join("l.yml"), yaml).unwrap();
             assert!(
-                matches!(Config::read(&dir.join("d.yml")), ConfigRead::Parsed(_)),
-                "{yaml:?} must decline, not die",
+                matches!(Config::read(&dir.join("l.yml")), ConfigRead::Parsed(_)),
+                "{yaml:?} must load",
             );
         }
         // A `Psych::SyntaxError` outranks every visitor death upstream (the
         // document parses whole, then the visitor walks it) — these stay
-        // the `not valid YAML` exit-64 surface; `!ruby/object:<other>` is a
-        // `tokenize` `else` upstream but serde_yaml rejects the tag itself,
-        // a `!ruby/*` divergence left as-is (issue #347 scope). A `!ruby/*`
-        // tag on a COLLECTION stops the scan too — serde_yaml rejects it on
-        // its own pass, and the visitor's per-tag `resolve_class` plus
-        // `hash-with-ivars`'s partial member walk are out of scope — so
-        // these keep exit-64 rather than naming a child scalar's class.
-        // The round-3 unmodelled stops land here the same way when the
-        // document's own pass decides it: a DANGLING alias after a stopped
-        // scan is serde's unknown anchor, `!!float <non-numeric>` is
-        // serde's own float rejection, and `!ruby/encoding` is serde's
-        // `!ruby/*` rejection.
+        // the `not valid YAML` exit-64 surface.
         for yaml in [
             "x: *a\ny: [unclosed\n",
             "x: 2024-01-01\nz: [unclosed\n",
-            // … and a LATER syntax error still outranks a death recorded
-            // before a declined `!ruby/*` collection tag — the scan stops
-            // recording at the tag but keeps draining events (issue #347
-            // review).
             "x: *a\ny: !ruby/object:Foo {}\nz: [unclosed\n",
             "x: 2024-01-01\ny: !ruby/object:Foo {}\nz: [unclosed\n",
-            // … and the round-3 unmodelled stops with a later dangling
-            // alias or a serde-rejected tag.
-            "x: !str: {a: 1}\ny: *a\n",
-            "x: !!float abc\ny: *a\n",
-            "x: !ruby/encoding nope\ny: 2024-01-01\n",
-            "x: !ruby/encoding nope\n",
-            "x: -.E-5\ny: *a\n",
-            "x: !ruby/object:Foo bar\n",
-            "x: !ruby/object:Foo\n  a: 2024-01-01\n",
-            "x: !ruby/hash-with-ivars\n  other: 2024-01-01\n",
         ] {
             std::fs::write(dir.join("bad.yml"), yaml).unwrap();
             match Config::read(&dir.join("bad.yml")) {
