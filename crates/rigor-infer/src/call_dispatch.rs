@@ -907,10 +907,16 @@ impl<'i> Typer<'i> {
             {
                 return interner.untyped();
             }
-            if let Some(scalar) = self.source.instance_literal_return(&src_name, method) {
-                return interner.intern(Type::Constant(scalar));
-            }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
+                // The literal REFINES tier 4b's own answer, so every tier-4b
+                // gate (a superseding `attr_*` / `alias_method`, an explicit
+                // `return`, the empty-env typing) still applies. A literal
+                // of another class than the nominal answer is not trusted.
+                if let Some(scalar) = self.source.instance_literal_return(&src_name, method) {
+                    if scalar_class_name(&scalar) == ret_core {
+                        return interner.intern(Type::Constant(scalar));
+                    }
+                }
                 if let Some(class_id) = self.index.class_id(ret_core) {
                     return interner.intern(Type::Nominal { class: class_id, args: vec![] });
                 }
@@ -2207,5 +2213,19 @@ fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
             !members.is_empty() && members.iter().all(|&m| literal_string_compatible(m, interner))
         }
         _ => false,
+    }
+}
+
+/// The core class a folded scalar literal is an instance of (rigor-rs#202).
+fn scalar_class_name(scalar: &rigor_types::Scalar) -> &'static str {
+    use rigor_types::Scalar;
+    match scalar {
+        Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
+        Scalar::Str(_) => "String",
+        Scalar::Sym(_) => "Symbol",
+        Scalar::Bool(true) => "TrueClass",
+        Scalar::Bool(false) => "FalseClass",
+        Scalar::Nil => "NilClass",
+        Scalar::Float(_) => "Float",
     }
 }
