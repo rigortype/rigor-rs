@@ -132,6 +132,50 @@ impl SourceIndex {
             .cloned()
     }
 
+    /// rigor-rs#202: the folded scalar literal an EXPLICIT-receiver instance
+    /// call `recv.method` yields when the receiver is the project class
+    /// `class` itself (`Foo.new.bar` over `def bar = 1` answers `1`, as the
+    /// reference's `try_user_method_inference` types the body). Own-class
+    /// only, like tier-4b's `method_return`. The value already has the
+    /// overridable degrade applied. A key that a related class overrides
+    /// is in [`Self::instance_return_overridden`] instead, and the call
+    /// declines.
+    pub fn instance_literal_return(&self, class: &str, method: &str) -> Option<Scalar> {
+        self.literal_returns
+            .get(&(class.to_string(), method.to_string(), DefKind::Instance))
+            .cloned()
+    }
+
+    /// rigor-rs#202: whether a related project class or module overrides
+    /// `class#method`, a tier-4b key. The reference degrades such a
+    /// method's value-pinned return to `Dynamic[top]`
+    /// (`degrade_if_overridable`), so the explicit-receiver call declines.
+    pub fn instance_return_overridden(&self, class: &str, method: &str) -> bool {
+        self.overridden_instance_returns
+            .contains(&(class.to_string(), method.to_string()))
+    }
+
+    /// rigor-rs#202: the parameter list of each harvested instance `def`
+    /// site of `class#method` (empty when none was harvested).
+    pub(crate) fn instance_def_params(&self, class: &str, method: &str) -> &[rigor_parse::ParamShape] {
+        self.instance_def_params
+            .get(&(class.to_string(), method.to_string()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Build [`Self::overridden_instance_returns`] over the tier-4b keys.
+    pub(crate) fn compute_overridden_instance_returns(&self) -> HashSet<(String, String)> {
+        let mut closures = AncestorClosures::new();
+        self.method_returns
+            .keys()
+            .chain(self.param_bound_returns.keys())
+            .filter(|(class, method)| {
+                self.overridden_in_project(class, method, DefKind::Instance, &mut closures)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// A bare call folds a TOPLEVEL `def`'s literal tail across files
     /// (rigor-rs#462): `helpers.rb` `def format(x) = 42` types `script.rb`'s
     /// `format(1)` to `42`, which outranks `Kernel#format`'s `String` return —
@@ -743,6 +787,7 @@ pub(crate) fn walk_fold_defs(
                             tail: capture_fold_tail(ast, tail, 0),
                             has_explicit_return: *has_explicit_return,
                             arity: fold_arity(param_shape),
+                            params: param_shape.clone(),
                         });
                     }
                 } else {
@@ -836,6 +881,7 @@ pub(crate) fn walk_fold_defs(
                                     tail: capture_fold_tail(ast, tail, 0),
                                     has_explicit_return: *has_explicit_return,
                                     arity: fold_arity(param_shape),
+                                    params: param_shape.clone(),
                                 });
                             }
                         }
@@ -1864,6 +1910,7 @@ fn walk_singleton_fold_defs(
                             tail: capture_fold_tail(ast, tail, 0),
                             has_explicit_return: *has_explicit_return,
                             arity: fold_arity(param_shape),
+                            params: param_shape.clone(),
                         });
                     }
                 }

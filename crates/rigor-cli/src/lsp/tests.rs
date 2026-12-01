@@ -3877,7 +3877,8 @@ const XF_BETA_RB: &str = "class Beta\n  def label\n    \"x\"\n  end\nend\n";
 /// returns early, exactly as it already did for its diagnostics).
 ///
 /// * `w = Beta.new.label` — hover on `label` (line 0, char 16) is
-///   `Beta#label → String` only cross-file.
+///   `Beta#label → "x"` only cross-file (the body's literal, as the
+///   reference's `type-of` answers it — rigor-rs#202).
 /// * `w.upcase` — completion right after the dot (line 1, char 2) needs `w`
 ///   to be a `String`, which needs `Beta#label`'s return, which needs
 ///   `beta.rb`.
@@ -3991,7 +3992,7 @@ fn crossfile_hover_answers_from_the_cached_project_index() {
     // HIT — `Beta` lives in the OTHER file and now types.
     let after = xf_hover_request(&h, 11, &p.uri("alpha.rb"), 0, 16);
     assert!(
-        after.contains("Beta#label → String"),
+        after.contains("Beta#label → \"x\""),
         "after the dispatch the hover must see `Beta` from beta.rb: {after}"
     );
     assert_ne!(before, after, "the two postures must actually differ");
@@ -4190,7 +4191,7 @@ fn crossfile_cache_is_never_read_across_uris() {
     // resolves — so the assertion above is a same-URI guard, not a broken
     // fixture.
     let in_a = xf_hover_request(&h, 41, &p.uri("alpha.rb"), 0, 16);
-    assert!(in_a.contains("Beta#label → String"), "control: A still resolves: {in_a}");
+    assert!(in_a.contains("Beta#label → \"x\""), "control: A still resolves: {in_a}");
 
     g.release(7);
     let _ = h.recv_diags();

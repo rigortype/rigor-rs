@@ -39,6 +39,7 @@ impl<'i> Typer<'i> {
         method: &str,
         args: &[NodeId],
         args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         receiver_override: Option<TypeId>,
@@ -49,6 +50,7 @@ impl<'i> Typer<'i> {
             method,
             args,
             args_plain_positional,
+            args_static_kwhash_tail,
             env,
             interner,
             true,
@@ -133,7 +135,7 @@ impl<'i> Typer<'i> {
     ) -> TypeId {
         // The synthesized `recv[k]`/`recv.attr` read carries only the index /
         // plain exprs — plain positional by construction.
-        self.type_call_declines(ast, receiver, method, args, true, env, interner, false, None)
+        self.type_call_declines(ast, receiver, method, args, true, false, env, interner, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -144,6 +146,9 @@ impl<'i> Typer<'i> {
         method: &str,
         args: &[NodeId],
         args_plain_positional: bool,
+        // `Node::Call::args_static_kwhash_tail`: the list is plain
+        // positionals then one bare static-keyed keyword hash (rigor-rs#202).
+        args_static_kwhash_tail: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         user_facing: bool,
@@ -873,7 +878,50 @@ impl<'i> Typer<'i> {
                     return interner.untyped();
                 }
             }
+            // rigor-rs#202: the reference types the body
+            // (`try_user_method_inference`), so a literal tail answers its
+            // value (`for 1`, not `for Integer`). It then degrades a pinned
+            // return to `Dynamic[top]` when a related class overrides the
+            // method (`degrade_if_overridable`). The tier-4b tables cannot
+            // tell pinned from nominal, so every overridden key declines.
+            if self.source.instance_return_overridden(&src_name, method) {
+                return interner.untyped();
+            }
+            // Arguments the def cannot bind leave the body untyped on the
+            // reference (`bind_params_from_call_types` answers nil; probed:
+            // `def bar = 1` then `Foo.new.bar(1).zzz` is silent there, with
+            // `call.wrong-arity` alone). Every harvested site must bind.
+            if !self
+                .source
+                .instance_def_params(&src_name, method)
+                .iter()
+                .all(|p| {
+                    crate::dead::explicit_call_binds_params(
+                        ast,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        p,
+                    )
+                })
+            {
+                return interner.untyped();
+            }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
+                // The literal REFINES tier 4b's own answer, so every tier-4b
+                // gate (a superseding `attr_*` / `alias_method`, an explicit
+                // `return`, the empty-env typing) still applies. A literal
+                // of another class than the nominal answer is not trusted.
+                // An RBS surface that declares the name answers ahead of the
+                // body on the reference, and the body's value never reaches
+                // the call (`rbs_surface_may_answer`).
+                if let Some(scalar) = self.source.instance_literal_return(&src_name, method) {
+                    if scalar_class_name(&scalar) == ret_core
+                        && !self.rbs_surface_may_answer(&src_name, method)
+                    {
+                        return interner.intern(Type::Constant(scalar));
+                    }
+                }
                 if let Some(class_id) = self.index.class_id(ret_core) {
                     return interner.intern(Type::Nominal { class: class_id, args: vec![] });
                 }
@@ -2170,5 +2218,75 @@ fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
             !members.is_empty() && members.iter().all(|&m| literal_string_compatible(m, interner))
         }
         _ => false,
+    }
+}
+
+impl crate::Typer<'_> {
+    /// rigor-rs#202: whether an RBS surface may answer `qual#name` ahead of
+    /// the project body on the reference. `MethodDispatcher.dispatch` runs
+    /// before `try_user_method_inference`, so the body's literal never
+    /// reaches the call when any of these declares the name:
+    /// * the class's own signature (a project `sig/`, or a reopened bundled
+    ///   class);
+    /// * an RBS ancestor written on the class or a project ancestor
+    ///   (`class Foo < String`, `include Comparable`; `RbsDispatch`'s
+    ///   ancestor tiers);
+    /// * `Object`, `Kernel` or `BasicObject` (`try_user_class_fallback`:
+    ///   `to_s`, `==`, `frozen?`, ...).
+    ///
+    /// An ancestor that is neither a project class nor RBS-known answers
+    /// `true`. Over-answering only keeps master's nominal answer, so the cost
+    /// is coverage (`nil?` and `respond_to_missing?`, which the reference
+    /// types from the body). It never adds a fire.
+    fn rbs_surface_may_answer(&self, qual: &str, name: &str) -> bool {
+        if self.index.class_has_method("Object", name) {
+            return true;
+        }
+        let rbs_known = |n: &str| {
+            self.index.knows_toplevel_class(n)
+                || self.index.knows_qualified_class(n)
+                || self.index.is_qualified_project_sig_class(n)
+        };
+        let mut queue: Vec<String> = vec![qual.to_string()];
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if rbs_known(&current) && self.index.declaring_ancestor(&current, name).is_some() {
+                return true;
+            }
+            for raw in self.source.written_ancestor_names(&current) {
+                match self.source.resolve_override_ancestor(&current, &raw) {
+                    Some(project) => queue.push(project),
+                    None if rbs_known(&raw) => {
+                        if self.index.declaring_ancestor(&raw, name).is_some() {
+                            return true;
+                        }
+                    }
+                    // Neither a project class nor RBS: its surface is
+                    // unknown, so it may declare the name.
+                    None => return true,
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The core class a folded scalar literal is an instance of (rigor-rs#202).
+fn scalar_class_name(scalar: &rigor_types::Scalar) -> &'static str {
+    use rigor_types::Scalar;
+    match scalar {
+        Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
+        Scalar::Str(_) => "String",
+        Scalar::Sym(_) => "Symbol",
+        Scalar::Bool(true) => "TrueClass",
+        Scalar::Bool(false) => "FalseClass",
+        Scalar::Nil => "NilClass",
+        Scalar::Float(_) => "Float",
     }
 }

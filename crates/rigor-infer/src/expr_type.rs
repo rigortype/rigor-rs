@@ -329,6 +329,7 @@ impl<'i> Typer<'i> {
                 explicit_arg_list,
                 safe_nav,
                 args_plain_positional,
+                args_static_kwhash_tail,
                 ..
             } => {
                 let (
@@ -341,6 +342,7 @@ impl<'i> Typer<'i> {
                     explicit_arg_list,
                     safe_nav,
                     args_plain_positional,
+                    args_static_kwhash_tail,
                 ) = (
                     *r,
                     method.clone(),
@@ -351,6 +353,7 @@ impl<'i> Typer<'i> {
                     *explicit_arg_list,
                     *safe_nav,
                     *args_plain_positional,
+                    *args_static_kwhash_tail,
                 );
                 if !block_body.is_empty() {
                     // Issue #479: `"a".concat("b") { }` — the reference's
@@ -424,6 +427,7 @@ impl<'i> Typer<'i> {
                                 &method,
                                 &args,
                                 args_plain_positional,
+                                args_static_kwhash_tail,
                                 env,
                                 interner,
                                 Some(non_nil),
@@ -438,6 +442,7 @@ impl<'i> Typer<'i> {
                         &method,
                         &args,
                         args_plain_positional,
+                        args_static_kwhash_tail,
                         env,
                         interner,
                         None,
@@ -796,7 +801,7 @@ impl<'i> Typer<'i> {
                 // `Integer | nil` and stays silent downstream. `||=` keeps the
                 // write-value read (#178): `narrow_truthy` is sound on it.
                 let current = if matches!(compound, Compound::And) {
-                    self.type_call(ast, r, &read_name, &[], true, env, interner, None)
+                    self.type_call(ast, r, &read_name, &[], true, false, env, interner, None)
                 } else {
                     self.type_call_for_write_value(ast, r, &read_name, &[], env, interner)
                 };

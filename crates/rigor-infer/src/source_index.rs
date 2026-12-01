@@ -389,6 +389,9 @@ pub(crate) struct HarvestedFoldDef {
     /// toplevel def only inside it (`format("%d", 2)` vs `def format(x)`
     /// stays on `Kernel#format`, rigor-rs#462).
     arity: (usize, usize),
+    /// The site's parameter list, for rigor-rs#202's explicit-receiver
+    /// binding test ([`crate::dead::call_binds_param_shape`]).
+    params: rigor_parse::ParamShape,
 }
 
 /// One file's slice of the def-attribution tables — the reference's per-file
@@ -584,6 +587,21 @@ pub struct SourceIndex {
     /// (silent). Keyed by NAME (cross-file safe). SEPARATE from `method_returns`
     /// (which widens to Nominal and drops the value pin).
     literal_returns: HashMap<(String, String, DefKind), Scalar>,
+    /// rigor-rs#202: the tier-4b `(class, method)` keys (`method_returns` and
+    /// `param_bound_returns`) a RELATED project class or module overrides
+    /// (`overridden_in_project`). The reference's `try_user_method_inference`
+    /// degrades a value-pinned body return of such a method to `Dynamic[top]`
+    /// (`degrade_if_overridable`). The port's tier-4b tables cannot tell a
+    /// pinned return from a nominal one (`[1]`, `"x".upcase` and a param-bound
+    /// literal argument all pin on the reference), so an explicit-receiver
+    /// call declines for every key in this set.
+    overridden_instance_returns: HashSet<(String, String)>,
+    /// rigor-rs#202: `(qualified owner, method) -> the parameter list of
+    /// each instance `def` site` of a class or module. An explicit-receiver
+    /// call whose arguments one site cannot bind does not type through the
+    /// body on the reference (`bind_params_from_call_types` answers nil),
+    /// so tier 4b declines it.
+    instance_def_params: HashMap<(String, String), Vec<rigor_parse::ParamShape>>,
     /// Positional-arg ranges the `<toplevel>` fold defs of each method name
     /// accept — populated only for the toplevel-owner rows (rigor-rs#462).
     toplevel_def_arities: HashMap<String, Vec<(usize, usize)>>,

@@ -334,6 +334,7 @@ impl SourceIndex {
                     tail: d.tail.clone(),
                     has_explicit_return: d.has_explicit_return,
                     arity: d.arity,
+                    params: d.params.clone(),
                 })
                 .collect();
             h.fold_defs.extend(adoptions);
@@ -876,13 +877,22 @@ impl SourceIndex {
         }
         idx.definers = invert_definers(&defs);
         idx.literal_returns = idx.compute_literal_returns(core, &defs);
+        idx.overridden_instance_returns = idx.compute_overridden_instance_returns();
         // rigor-rs#462: the `<toplevel>` call-site arity ranges.
-        for d in files.iter().flat_map(|(h, _)| {
-            let h = h.borrow();
-            h.fold_defs.iter().map(|d| (d.method.clone(), d.owner.clone(), d.kind, d.arity)).collect::<Vec<_>>()
-        }) {
-            if d.2 == DefKind::Instance && d.1 == "<toplevel>" {
-                idx.toplevel_def_arities.entry(d.0).or_default().push(d.3);
+        for (h, _) in files {
+            for d in &h.borrow().fold_defs {
+                if d.kind != DefKind::Instance {
+                    continue;
+                }
+                if d.owner == "<toplevel>" {
+                    idx.toplevel_def_arities.entry(d.method.clone()).or_default().push(d.arity);
+                } else {
+                    // rigor-rs#202: the explicit-receiver binding test.
+                    idx.instance_def_params
+                        .entry((d.owner.clone(), d.method.clone()))
+                        .or_default()
+                        .push(d.params.clone());
+                }
             }
         }
 
