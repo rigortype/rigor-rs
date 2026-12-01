@@ -119,6 +119,14 @@ pub struct DefLocalMarks {
 /// descending `s.1` ranks, keyed `(len, arena index)`.
 fn enclosing_gates(ast: &LoweredAst, queries: &[Span]) -> std::collections::HashMap<Span, Option<Span>> {
     let nodes: Vec<Span> = ast.iter().map(|(_, n)| n.span()).collect();
+    enclosing_gates_in(&nodes, queries)
+}
+
+/// [`enclosing_gates`] over the arena's spans in arena order.
+fn enclosing_gates_in(
+    nodes: &[Span],
+    queries: &[Span],
+) -> std::collections::HashMap<Span, Option<Span>> {
     let mut by_start: Vec<usize> = (0..nodes.len()).collect();
     by_start.sort_by_key(|&i| nodes[i].0);
     let mut ends: Vec<usize> = nodes.iter().map(|s| s.1).collect();
@@ -1361,5 +1369,78 @@ pub fn literal_like(ast: &LoweredAst, id: rigor_parse::NodeId) -> bool {
         | Node::InstanceVariableWrite { value, .. }
         | Node::ConstantWrite { value, .. } => literal_like(ast, *value),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod decision_gate_tests {
+    use super::*;
+
+    /// The scan the index replaces (rigor-rs#759), verbatim.
+    fn brute(nodes: &[Span], d: Span) -> Option<Span> {
+        nodes
+            .iter()
+            .copied()
+            .filter(|s| s.0 <= d.0 && d.1 <= s.1 && *s != d)
+            .min_by_key(|s| s.1 - s.0)
+    }
+
+    /// Arbitrary spans — crossing, duplicated, equal-length ties at the
+    /// minimum, zero-width, starting at 0 — against the scan, querying both
+    /// node spans and spans no node has.
+    #[test]
+    fn sweep_matches_the_scan_on_arbitrary_spans() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..400 {
+            let width = 4 + round % 60;
+            let count = rnd(40);
+            let nodes: Vec<Span> = (0..count)
+                .map(|_| {
+                    let a = rnd(width);
+                    (a, a + rnd(width - a + 1))
+                })
+                .collect();
+            let mut queries: Vec<Span> = nodes.clone();
+            for _ in 0..20 {
+                let a = rnd(width + 2);
+                queries.push((a, a + rnd(width + 3 - a)));
+            }
+            queries.push((0, 0));
+            let got = enclosing_gates_in(&nodes, &queries);
+            for &d in &queries {
+                assert_eq!(got[&d], brute(&nodes, d), "nodes {nodes:?} d {d:?}");
+            }
+        }
+    }
+
+    /// Equal-length enclosing spans: the FIRST in arena order wins, as
+    /// `min_by_key` keeps the first minimum.
+    #[test]
+    fn ties_keep_the_first_in_arena_order() {
+        let nodes = [(0, 10), (2, 6), (3, 7), (1, 5), (3, 5)];
+        let got = enclosing_gates_in(&nodes, &[(3, 5)]);
+        assert_eq!(got[&(3, 5)], Some((2, 6)));
+        let got = enclosing_gates_in(&[(3, 7), (2, 6)], &[(3, 5)]);
+        assert_eq!(got[&(3, 5)], Some((3, 7)));
+    }
+
+    /// Real lowering — every decision of a file, through the cached marks.
+    #[test]
+    fn decision_gate_matches_the_scan_on_lowered_ruby() {
+        let src = b"x = 0\nwhile x < 10\n  if x.odd? && (y = x) || z\n    x += 1\n  elsif (s = <<~E).empty?\n    a\n  E\n    x = 2\n  end\n  case x\n  when 1 then y = 1\n  when Integer then (q&.foo) ? 1 : 2\n  end\n  until x do x -= 1 end unless x\nend\n";
+        let ast = rigor_parse::lower(&rigor_parse::parse(src));
+        let marks = DefLocalMarks::build(&ast);
+        let nodes: Vec<Span> = ast.iter().map(|(_, n)| n.span()).collect();
+        let decisions = marks.decision_spans_within((0, usize::MAX));
+        assert!(decisions.len() >= 6, "{decisions:?}");
+        for d in decisions {
+            assert_eq!(marks.decision_gate(&ast, d), brute(&nodes, d), "d {d:?}");
+        }
     }
 }
