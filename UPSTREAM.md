@@ -373,6 +373,15 @@ chasing a non-bug.)
    gem install rbs -v <version>
    python3 harness/vendor_rbs.py "$(gem env gemdir)/gems/rbs-<version>"
    ```
+   **The port's RBS *parser* is a separate surface and does not move with
+   this.** It is `vendor/ruby-rbs-sys/` (issue #169): crates.io
+   `ruby-rbs-sys` 0.3.0, i.e. the rbs **4.0.2** C parser, with only
+   ruby/rbs#3082 (non-ASCII identifiers) backported. A pin that moves rbs
+   past another parser change leaves the port's grammar behind the oracle's.
+   Read the rbs release's parser changes as a list of files the reference now
+   parses differently. Then check crates.io: once an official `ruby-rbs-sys`
+   built on rbs ≥ 4.2 exists, the exit condition in that tree's `VENDORED.md`
+   has been met.
    Also re-sync `vendor/rbs/overlay/` from the reference's own `data/`
    (`data/core_overlay/`, `data/vendored_gem_sigs/` — see `PROVENANCE.md` for the
    `rsync` recipe; those track the reference PIN, not the rbs version, and

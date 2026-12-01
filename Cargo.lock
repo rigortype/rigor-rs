@@ -514,8 +514,6 @@ dependencies = [
 [[package]]
 name = "ruby-rbs-sys"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6dd91ae70c8232a7426445e7a687e0055c3619157fdcf43ab13776d09eeb939"
 dependencies = [
  "bindgen",
  "cc",
