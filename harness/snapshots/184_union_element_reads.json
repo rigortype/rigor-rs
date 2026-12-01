@@ -1,0 +1,243 @@
+{
+  "fixture": "harness/corpus/184_union_element_reads.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 9,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 10,
+      "column": 9,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 11,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 12,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 13,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 14,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 15,
+      "column": 13,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 16,
+      "column": 15,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 20,
+      "column": 13,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 21,
+      "column": 18,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 26,
+      "column": 13,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 27,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 28,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2 | 3 | 9"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 31,
+      "column": 15,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 32,
+      "column": 19,
+      "severity": "error",
+      "message": "undefined method `zzz' for \"d\" | 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 35,
+      "column": 13,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 36,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 40,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 42,
+      "column": 4,
+      "severity": "error",
+      "message": "undefined method `zzz' for \"s\" | 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 43,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 46,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | String"
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 8,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 19,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 25,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 30,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 34,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 39,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 41,
+      "column": 7,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 45,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 51,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 61,
+      "column": 6,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 63,
+      "column": 7,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 68,
+      "column": 7,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 70,
+      "column": 7,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `c`. If a project file defines `c` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    }
+  ]
+}

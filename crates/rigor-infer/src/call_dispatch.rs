@@ -307,6 +307,18 @@ impl<'i> Typer<'i> {
             }
         }
 
+        // rigor-rs#863 — the other element reads on a verbatim-carrier
+        // UNION (`fetch`, `first`, `last`, `at`, `slice`, `sample`, `min`,
+        // `max`): the same `dispatch_union` erasure answers the element /
+        // value envelope. A splat, keyword or forwarded argument hides the
+        // arity that selects the overload, so only plain positionals reach
+        // it; block calls never get here (`type_block_call`).
+        if args_plain_positional {
+            if let Some(ty) = self.union_element_read(ast, method, args, recv_ty, env, interner) {
+                return ty;
+            }
+        }
+
         // C3a Part B: `Module#name` / `Class#name` / `#to_s` on a CLASS OBJECT
         // (`Singleton` receiver) returns the class name as a `String`. This is a
         // real (core-RBS) `Singleton` — from the `ConstantRead` arm's zero-FP gate
