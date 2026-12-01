@@ -67,6 +67,7 @@ mod match_globals;
 mod mutation_content;
 mod nilable;
 mod reach;
+mod range_fold;
 mod record_guards;
 mod reach_index;
 mod reach_memo;

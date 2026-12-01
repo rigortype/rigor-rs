@@ -390,6 +390,25 @@ impl<'i> Typer<'i> {
                 if self.index.is_synthesized_stub(class_name) {
                     return interner.untyped();
                 }
+                // ADR-109 (rigor-rs#130): the reference's `RandomFolding`, a
+                // precise tier ahead of RBS dispatch, reads a one-argument
+                // `Random.rand` over a range literal through its endpoints —
+                // `Random.rand(1..6)` is `Integer[1..6]`, answered here at the
+                // class. The RBS `Random.rand` overloads diverge, so nothing
+                // below answers the call either way; a draw the fold declines
+                // stays Dynamic. A project `def rand` in any form declines it:
+                // the coarse stand-in for a reopened `Random`.
+                if class_name == "Random"
+                    && method == "rand"
+                    && args_plain_positional
+                    && !self.source.project_defines_method_name(method)
+                {
+                    if let [only] = args {
+                        if let Some(class) = self.random_draw_class(ast, *only, env, interner) {
+                            return self.nominal_or_untyped(class, interner);
+                        }
+                    }
+                }
                 if self.index.is_qualified_project_sig_class(class_name)
                     && self.index.project_sig_chain_ok(class_name)
                 {
@@ -699,6 +718,25 @@ impl<'i> Typer<'i> {
                 self.refinement_projection(ast, recv_ty, method, args, env, interner)
             {
                 return projected;
+            }
+            // ADR-109 (rigor-rs#130): `i.clamp(1..9)` on a bare `Integer` /
+            // `Float` reads the receiver's class — #861's unbounded-clamp fold
+            // and the RBS `(Range[A]) -> (self | A)` it falls back to agree on
+            // it (`Typer::clamp_range_class`). A bounded or value-pinned
+            // receiver keeps its own folds upstream and is left alone here,
+            // and a project `def clamp` in any form declines the answer.
+            if method == "clamp" && args_plain_positional {
+                if let ([only], Type::Nominal { args: type_args, .. }) =
+                    (args, interner.get(recv_ty))
+                {
+                    if type_args.is_empty() && !self.source.project_defines_method_name(method) {
+                        if let Some(class) =
+                            self.clamp_range_class(class_name, ast, *only, env, interner)
+                        {
+                            return self.nominal_or_untyped(class, interner);
+                        }
+                    }
+                }
             }
             // The instance twin of the singleton tuple arm above
             // (`"a-b".partition("-") : [String, String, String]`): a tuple return
