@@ -10,6 +10,7 @@ use std::rc::Rc;
 use rigor_parse::{Compound, IndexTargetKey, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, ShapeKey};
 
+use crate::span_index::{SpanCover, SpanForest};
 use crate::{SourceIndex, TypeEnv};
 
 /// Whether `name` is REBOUND (not merely mutated) somewhere inside `span`.
@@ -561,7 +562,7 @@ pub(crate) fn toplevel_rebinds(ast: &LoweredAst) -> Vec<(rigor_parse::Span, Stri
     let (scopes, shadow_scopes) = toplevel_scope_filters(ast);
     let mut out = collect_rebind_entries(ast);
     out.retain(|(id, w, name)| {
-        !scopes.iter().any(|s| s.0 <= w.0 && w.1 <= s.1)
+        !scopes.covers(*w)
             && !shadow_scopes.iter().any(|(descendants, bound)| {
                 descendants.contains(id) && bound.contains(name)
             })
@@ -729,15 +730,7 @@ fn retain_flowable_rebinds(ast: &LoweredAst, out: &mut Vec<(NodeId, rigor_parse:
 /// top-level continuation — a captured ivar/global is the block's too — so
 /// the widen's caller declines it like any other may-run write.
 pub(crate) fn sigilled_flow_writes(ast: &LoweredAst) -> Vec<(rigor_parse::Span, String)> {
-    let scopes: Vec<rigor_parse::Span> = ast
-        .iter()
-        .filter_map(|(_, n)| match n {
-            Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
-                Some(n.span())
-            }
-            _ => None,
-        })
-        .collect();
+    let scopes = toplevel_scope_spans(ast);
     let mut out = Vec::new();
     for (_, n) in ast.iter() {
         let (name, span) = match n {
@@ -750,7 +743,7 @@ pub(crate) fn sigilled_flow_writes(ast: &LoweredAst) -> Vec<(rigor_parse::Span, 
             Node::UnmodeledWrite { span, ivar_write: Some(w), .. } => (&w.name, *span),
             _ => continue,
         };
-        if scopes.iter().any(|s| s.0 <= span.0 && span.1 <= s.1) {
+        if scopes.covers(span) {
             continue;
         }
         if ast.in_inert_carrier(span) || ast.in_blocked_carrier(span) {
@@ -774,19 +767,24 @@ pub(crate) fn sigilled_flow_writes(ast: &LoweredAst) -> Vec<(rigor_parse::Span, 
 /// lowered `block_params` and the recovered-child bindings table).
 type ShadowScope = (HashSet<NodeId>, Vec<String>);
 
-fn toplevel_scope_filters(
-    ast: &LoweredAst,
-) -> (Vec<rigor_parse::Span>, Vec<ShadowScope>) {
-    let scopes: Vec<rigor_parse::Span> = ast
-        .iter()
-        .filter_map(|(_, n)| match n {
-            Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
-                Some(n.span())
-            }
-            _ => None,
-        })
-        .collect();
-    (scopes, closure_shadow_scopes(ast))
+fn toplevel_scope_filters(ast: &LoweredAst) -> (SpanCover, Vec<ShadowScope>) {
+    (toplevel_scope_spans(ast), closure_shadow_scopes(ast))
+}
+
+/// Every `def` / `class` / `module` span — each an independent local scope —
+/// as a containment index: a file of thousands of methods answers "is this
+/// write inside one" per write without a scan (rigor-rs#1107).
+fn toplevel_scope_spans(ast: &LoweredAst) -> SpanCover {
+    SpanCover::new(
+        ast.iter()
+            .filter_map(|(_, n)| match n {
+                Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
+                    Some(n.span())
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// Every in-place mutation of a TOP-LEVEL local — a `local.<mutator>(…)` call
@@ -998,7 +996,7 @@ pub(crate) fn toplevel_mutations(
             && (!ast.in_blocked_carrier(*w)
                 || ast.in_iterative_blocked_carrier(*w)
                 || matches!(ast.get(*id), Node::AttrWrite { .. }))
-            && !scopes.iter().any(|s| s.0 <= w.0 && w.1 <= s.1)
+            && !scopes.covers(*w)
             // rigor-rs#409: a content-mutation mark inside a `while`/`until`
             // body survives a deeper shadow scope — the iterated body's
             // writeback text scan matches the receiver name at any depth,
@@ -1563,7 +1561,7 @@ pub(crate) fn toplevel_argument_floor(
 ) -> Vec<(rigor_parse::Span, String)> {
     let (scopes, _) = toplevel_scope_filters(ast);
     let mut out = argument_floor_writes(ast, source);
-    out.retain(|(w, _)| !scopes.iter().any(|s| s.0 <= w.0 && w.1 <= s.1));
+    out.retain(|(w, _)| !scopes.covers(*w));
     drop_inert_writes(ast, &mut out);
     out
 }
@@ -1607,17 +1605,14 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             }
         }
     }
-    let def_spans: Vec<rigor_parse::Span> = ast
-        .iter()
-        .filter_map(|(_, n)| matches!(n, Node::Definition { .. }).then(|| n.span()))
-        .collect();
-    let scope_of = |s: rigor_parse::Span| {
-        def_spans
-            .iter()
-            .filter(|d| d.0 <= s.0 && s.1 <= d.1)
-            .min_by_key(|d| d.1 - d.0)
-            .copied()
-    };
+    // The innermost `def` around a span, through a containment forest
+    // rather than a scan of every def per query (rigor-rs#1107).
+    let defs = SpanForest::new(
+        ast.iter()
+            .filter_map(|(_, n)| matches!(n, Node::Definition { .. }).then(|| n.span()))
+            .collect(),
+    );
+    let scope_of = |s: rigor_parse::Span| defs.innermost_span(s);
     type Key = (Option<rigor_parse::Span>, String);
     // Locals with a literal / constant carrier write.
     let mut carriers: HashSet<Key> = HashSet::new();
@@ -1651,8 +1646,13 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         Node::LocalVariableRead { name, span } => Some((scope_of(*span), name.clone())),
         _ => None,
     };
+    // A value root with its key, computed once: the fixpoint below re-reads
+    // every root per round.
+    let keyed = |roots: Vec<NodeId>| -> Vec<(NodeId, Option<Key>)> {
+        roots.into_iter().map(|r| (r, key_of(r))).collect()
+    };
     // Every join: its node, the value roots of its predicate, its span.
-    let mut conds: Vec<(NodeId, Vec<NodeId>, rigor_parse::Span)> = Vec::new();
+    let mut conds: Vec<(NodeId, Vec<(NodeId, Option<Key>)>, rigor_parse::Span)> = Vec::new();
     for (id, n) in ast.iter() {
         let preds: Vec<NodeId> = match n {
             Node::If { predicate, .. } => vec![*predicate],
@@ -1674,26 +1674,27 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             value_roots(ast, p, &mut roots);
         }
         if !roots.is_empty() {
-            conds.push((id, roots, n.span()));
+            conds.push((id, keyed(roots), n.span()));
         }
     }
+    let cond_spans = SpanForest::new(conds.iter().map(|(_, _, r)| *r).collect());
     // Each plain local write: its target, the joins around it, and its
     // value's roots.
-    let mut writes: Vec<(Key, Vec<NodeId>, Vec<NodeId>)> = Vec::new();
+    let mut writes: Vec<(Key, Vec<NodeId>, Vec<(NodeId, Option<Key>)>)> = Vec::new();
     for (_, n) in ast.iter() {
         let (Node::LocalVariableWrite { name, value, span, .. }
         | Node::LocalVariableOpWrite { name, value, span, .. }) = n
         else {
             continue;
         };
-        let around: Vec<NodeId> = conds
-            .iter()
-            .filter(|(_, _, r)| r.0 <= span.0 && span.1 <= r.1)
-            .map(|(c, _, _)| *c)
+        let around: Vec<NodeId> = cond_spans
+            .containing(*span)
+            .into_iter()
+            .map(|i| conds[i as usize].0)
             .collect();
         let mut roots = Vec::new();
         value_roots(ast, *value, &mut roots);
-        writes.push(((scope_of(*span), name.clone()), around, roots));
+        writes.push(((scope_of(*span), name.clone()), around, keyed(roots)));
     }
     let mut tainted: HashSet<Key> = floored.clone();
     let mut tainted_joins: HashSet<NodeId> = HashSet::new();
@@ -1701,7 +1702,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         let mut grown = false;
         for (cid, roots, _) in &conds {
             if !tainted_joins.contains(cid)
-                && roots.iter().any(|&r| key_of(r).is_some_and(|k| tainted.contains(&k)))
+                && roots.iter().any(|(_, k)| k.as_ref().is_some_and(|k| tainted.contains(k)))
             {
                 tainted_joins.insert(*cid);
                 grown = true;
@@ -1712,8 +1713,8 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
                 continue;
             }
             let hit = around.iter().any(|c| tainted_joins.contains(c))
-                || roots.iter().any(|&r| {
-                    tainted_joins.contains(&r) || key_of(r).is_some_and(|k| tainted.contains(&k))
+                || roots.iter().any(|(r, k)| {
+                    tainted_joins.contains(r) || k.as_ref().is_some_and(|k| tainted.contains(k))
                 });
             if hit {
                 tainted.insert(target.clone());
@@ -1882,45 +1883,6 @@ const READONLY_METHODS: &[&str] = &[
 /// Store methods whose result is their receiver: a parameter handed to one
 /// on another parameter is held, not written (`acc.push(flag)`).
 const HOLDING_STORES: &[&str] = &["push", "<<", "append", "unshift", "add"];
-
-/// Containment queries over a fixed set of spans in O(log n): the spans
-/// sorted by `(start, end)` with the running maximum end, so "some span
-/// starting at or before `c.0` ends at or after `c.1`" answers "some span
-/// contains `c`" without a scan (rigor-rs#1103).
-struct SpanCover {
-    spans: Vec<rigor_parse::Span>,
-    max_end: Vec<usize>,
-}
-
-impl SpanCover {
-    fn new(mut spans: Vec<rigor_parse::Span>) -> SpanCover {
-        spans.sort_unstable();
-        let mut max_end = Vec::with_capacity(spans.len());
-        let mut m = 0;
-        for s in &spans {
-            m = m.max(s.1);
-            max_end.push(m);
-        }
-        SpanCover { spans, max_end }
-    }
-
-    /// Some span contains `c` (`s.0 <= c.0 && c.1 <= s.1`).
-    fn covers(&self, c: rigor_parse::Span) -> bool {
-        let le = self.spans.partition_point(|s| s.0 <= c.0);
-        le > 0 && self.max_end[le - 1] >= c.1
-    }
-
-    /// Some span other than `c` itself contains `c`.
-    fn strictly_covers(&self, c: rigor_parse::Span) -> bool {
-        let lt = self.spans.partition_point(|s| s.0 < c.0);
-        if lt > 0 && self.max_end[lt - 1] >= c.1 {
-            return true;
-        }
-        // The spans starting at `c.0`, end-ascending: the last ends furthest.
-        let le = self.spans.partition_point(|s| s.0 <= c.0);
-        le > lt && self.spans[le - 1].1 > c.1
-    }
-}
 
 /// The argument positions of a call the reference keeps reading precisely
 /// after it: a receiverless call of a name exactly one project body answers

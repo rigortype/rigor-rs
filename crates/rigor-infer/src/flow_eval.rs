@@ -2937,10 +2937,7 @@ impl<'i> Typer<'i> {
     /// local, its body hull, its innermost `def`, and per local the first
     /// write after the loop (a later binding the overlay must not cover).
     fn collect_loop_edges(&self, ast: &LoweredAst) -> Vec<LoopEdges> {
-        let writes = collect_flow_writes(ast);
-        let defs = crate::method_body_spans(ast);
-        let closures: Vec<rigor_parse::Span> =
-            ast.iter().filter_map(|(_, n)| crate::loop_edges::closure_extent(n)).collect();
+        let scopes = EdgeScopes::new(ast);
         let mut out = Vec::new();
         for (id, n) in ast.iter() {
             let Node::Loop { span, .. } = n else { continue };
@@ -2952,24 +2949,12 @@ impl<'i> Typer<'i> {
             let locals = names
                 .into_iter()
                 .map(|name| {
-                    let next = writes
-                        .iter()
-                        .filter(|(w, n)| *n == name && w.0 >= span.1)
-                        .map(|(w, _)| w.0)
-                        .min();
+                    let next = scopes.next_write(&name, span.1);
                     (name, next)
                 })
                 .collect();
-            let def = defs
-                .iter()
-                .filter(|d| d.0 <= span.0 && span.1 <= d.1)
-                .min_by_key(|d| d.1 - d.0)
-                .copied();
-            let closure = closures
-                .iter()
-                .filter(|c| c.0 <= span.0 && span.1 <= c.1)
-                .min_by_key(|c| c.1 - c.0)
-                .copied();
+            let def = scopes.defs.innermost_span(span);
+            let closure = scopes.closures.innermost_span(span);
             out.push(LoopEdges {
                 id,
                 span,
@@ -2986,10 +2971,7 @@ impl<'i> Typer<'i> {
     /// local, each arm's hull, its innermost `def`, and per local the first
     /// write after the `if` (a later binding the overlay must not cover).
     fn collect_if_edges(&self, ast: &LoweredAst) -> Vec<IfEdges> {
-        let writes = collect_flow_writes(ast);
-        let defs = crate::method_body_spans(ast);
-        let closures: Vec<rigor_parse::Span> =
-            ast.iter().filter_map(|(_, n)| crate::loop_edges::closure_extent(n)).collect();
+        let scopes = EdgeScopes::new(ast);
         let mut out = Vec::new();
         for (_id, n) in ast.iter() {
             let Node::If { predicate, span, then_body, else_body, is_unless, .. } = n else {
@@ -3010,24 +2992,12 @@ impl<'i> Typer<'i> {
             let locals = names
                 .into_iter()
                 .map(|name| {
-                    let next = writes
-                        .iter()
-                        .filter(|(w, n)| *n == name && w.0 >= span.1)
-                        .map(|(w, _)| w.0)
-                        .min();
+                    let next = scopes.next_write(&name, span.1);
                     (name, next)
                 })
                 .collect();
-            let def = defs
-                .iter()
-                .filter(|d| d.0 <= span.0 && span.1 <= d.1)
-                .min_by_key(|d| d.1 - d.0)
-                .copied();
-            let closure = closures
-                .iter()
-                .filter(|c| c.0 <= span.0 && span.1 <= c.1)
-                .min_by_key(|c| c.1 - c.0)
-                .copied();
+            let def = scopes.defs.innermost_span(span);
+            let closure = scopes.closures.innermost_span(span);
             out.push(IfEdges {
                 predicate,
                 span,
@@ -10597,6 +10567,41 @@ struct LoopEdges {
     closure: Option<rigor_parse::Span>,
     /// `(predicate local, first write of it after the loop)`.
     locals: Vec<(String, Option<usize>)>,
+}
+
+/// What [`Typer::collect_loop_edges`] and [`Typer::collect_if_edges`] look
+/// up per construct, indexed once per file instead of scanned per construct
+/// (rigor-rs#1107): per name, every flow write's start, sorted, and the
+/// method-body and closure spans as containment forests.
+struct EdgeScopes {
+    writes: HashMap<String, Vec<usize>>,
+    defs: crate::span_index::SpanForest,
+    closures: crate::span_index::SpanForest,
+}
+
+impl EdgeScopes {
+    fn new(ast: &LoweredAst) -> EdgeScopes {
+        let mut writes: HashMap<String, Vec<usize>> = HashMap::new();
+        for (w, n) in collect_flow_writes(ast) {
+            writes.entry(n).or_default().push(w.0);
+        }
+        for starts in writes.values_mut() {
+            starts.sort_unstable();
+        }
+        EdgeScopes {
+            writes,
+            defs: crate::span_index::SpanForest::new(crate::method_body_spans(ast)),
+            closures: crate::span_index::SpanForest::new(
+                ast.iter().filter_map(|(_, n)| crate::loop_edges::closure_extent(n)).collect(),
+            ),
+        }
+    }
+
+    /// The first flow write of `name` starting at or after `end`.
+    fn next_write(&self, name: &str, end: usize) -> Option<usize> {
+        let starts = self.writes.get(name)?;
+        starts.get(starts.partition_point(|&w| w < end)).copied()
+    }
 }
 
 /// One `if`/`unless` for [`Typer::if_edge_overlay`].

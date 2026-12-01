@@ -1658,13 +1658,16 @@ fn foreign_singleton_events(ast: &LoweredAst) -> Vec<(String, SingletonEvent)> {
             _ => None,
         })
         .collect();
-    let defs: Vec<Span> = ast
-        .iter()
-        .filter_map(|(_, n)| match n {
-            Node::Definition { is_singleton_class: false, .. } => Some(n.span()),
-            _ => None,
-        })
-        .collect();
+    // A containment index, not a scan of every `def` per node
+    // (rigor-rs#1107).
+    let defs = crate::span_index::SpanCover::new(
+        ast.iter()
+            .filter_map(|(_, n)| match n {
+                Node::Definition { is_singleton_class: false, .. } => Some(n.span()),
+                _ => None,
+            })
+            .collect(),
+    );
     for (_, n) in ast.iter() {
         let span = n.span();
         if matches!(n, Node::Definition { .. }) {
@@ -1672,7 +1675,7 @@ fn foreign_singleton_events(ast: &LoweredAst) -> Vec<(String, SingletonEvent)> {
         }
         // Exclude nodes inside a `def` body — def interiors are never
         // reached by the reference's singleton walk.
-        if defs.iter().any(|d| within(span, *d) && *d != span) {
+        if defs.strictly_covers(span) {
             continue;
         }
         // Its innermost `class <<` — a deeper one owns the interior.

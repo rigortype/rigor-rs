@@ -72,6 +72,7 @@ mod reach_index;
 mod reach_memo;
 mod retry_edge;
 mod scope;
+mod span_index;
 mod typer;
 
 use std::collections::HashMap;

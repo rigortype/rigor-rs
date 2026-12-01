@@ -610,8 +610,8 @@ impl<'i> Typer<'i> {
                 }
             }
         };
-        for s in &idx.scopes {
-            match s {
+        for i in idx.scopes_around(use_span) {
+            match &idx.scopes[i] {
                 ScopeNode::Def { span, id, .. } => {
                     if contains(*span, use_span) {
                         let narrower = def.is_none_or(|(d, _)| span.1 - span.0 < d.1 - d.0);
