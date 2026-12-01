@@ -22,8 +22,8 @@ fn non_ascii_method_param_and_ivar_names_parse() {
     }
 }
 
-/// rbs 4.2.0 still rejects a non-ASCII-led class, constant, alias or
-/// interface name, because their kind is read off the case of the first
+/// rbs 4.2.0 still rejects a non-ASCII-led class, module, constant or
+/// type-alias name, because their kind is read off the case of the first
 /// character. The reference quarantines such a file, so it must not parse
 /// here either.
 #[test]
@@ -43,7 +43,8 @@ fn non_ascii_class_and_constant_names_are_rejected() {
 /// non-ASCII member names are indexed under their exact names.
 #[test]
 fn non_ascii_member_names_round_trip_through_the_index() {
-    let dir = std::env::temp_dir().join("rigor_non_ascii_ident_sig_test");
+    let dir = std::env::temp_dir()
+        .join(format!("rigor_non_ascii_ident_sig_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
