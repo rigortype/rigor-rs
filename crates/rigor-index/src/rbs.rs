@@ -3531,6 +3531,19 @@ impl CoreData {
     /// callers discard: `false` when the walk stopped early (an unresolvable
     /// reference or an unbuildable entry), so the chain is a prefix and a MISS
     /// on it is inconclusive. S1's absence witness needs the bit.
+    /// rigor-rs#288: the QUALIFIED ancestor chain of `qname` as
+    /// [`Self::qualified_ancestors`] resolves it (each superclass / mixin
+    /// reference resolved as written against its lexical context), PARTIAL
+    /// when a link could not be resolved, empty when `qname` is not a
+    /// qualified entry. For a may-answer reader only: a caller that asks
+    /// "could some ancestor answer" gains names from this and can only
+    /// decline more. The short-key [`Self::ancestor_names`] answers `None`
+    /// for every namespaced name, so without this a `Digest::SHA256`
+    /// receiver's walk never reached `Object` / `Kernel`.
+    pub fn qualified_ancestor_names(&self, qname: &str) -> Vec<&'static str> {
+        self.qualified_ancestors(qname).0
+    }
+
     fn qualified_ancestors(&self, qname: &str) -> (Vec<&'static str>, bool) {
         let mut order: Vec<&'static str> = Vec::new();
         let Some((&start, _)) = self.qualified.get_key_value(qname) else {

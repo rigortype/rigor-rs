@@ -517,10 +517,19 @@ receiver_classes: Some(vec![receiver_render]),
             // `Gem::Version.new("1.0").segments` fired here while the oracle
             // stayed silent. `800b3a1` vendored those sigs on 2026-07-31; the
             // port's surface for those classes is now COMPLETE and that FP
-            // cannot re-open (measured 2026-09-09, 651 names per class). What
-            // holds the restriction up today is rigor-rs#123's 26 ancestor-
-            // closure holes. See `SourceIndex::is_declaration_only_class` for
-            // the full argument and the audit of what remains reachable.
+            // cannot re-open (measured 2026-09-09, 651 names per class). The
+            // restriction then waited on rigor-rs#123's 26 ancestor-closure
+            // holes, which PR #126 closed. rigor-rs#288 lifted it for a
+            // `::`-qualified name: a source-read `Digest::SHA256.new` now
+            // witnesses as the oracle does. A bare (toplevel) name still
+            // needs the declaration-only provenance on this arm — the qualified
+            // map also holds toplevel names, and a project `Foo::Logger`
+            // registered under its short key `Logger` must not reach stdlib
+            // `Logger`'s surface past the `constant_shadowed` gate the
+            // `bundled_toplevel` arm applies. The lexical shadow of a
+            // qualified path's HEAD (`module Foo; module Digest`) is decided
+            // where the receiver is typed (`qualified_head_shadowed`), so a
+            // shadowed read never mints the bundled class.
             // A project class carries only its SHORT key here, so a bundled RBS
             // class of the same bare name is a DIFFERENT class and its method
             // table is the wrong surface to witness against — WHEREVER Ruby's
@@ -553,7 +562,7 @@ receiver_classes: Some(vec![receiver_render]),
             if (bundled_toplevel
                 || index.is_qualified_project_sig_class(name)
                 || (index.knows_qualified_class(name)
-                    && typer.source().is_declaration_only_class(name)))
+                    && (name.contains("::") || typer.source().is_declaration_only_class(name))))
                 && !index.qualified_class_has_method(name, method)
                 // The reference's `source_declared_method?` runs before the
                 // RBS surface here too: a method the project's source declares
@@ -565,6 +574,11 @@ receiver_classes: Some(vec![receiver_render]),
                 && !typer
                     .source()
                     .project_declares_method_through_ancestors(None, name, method)
+                // rigor-rs#288: a same-file project `def` on one of the
+                // class's RBS ancestors (`module Kernel; def m`).
+                && !typer
+                    .source()
+                    .rbs_ancestor_declares_method(index, typer.file_key(), name, method)
                 && !core_instance_may_answer(
                     typer.source(),
                     index,
@@ -634,6 +648,15 @@ receiver_classes: Some(vec![name.to_string()]),
     if typer
         .source()
         .project_declares_method_through_ancestors(typer.file_key(), class_name, method)
+    {
+        return None;
+    }
+    // rigor-rs#288: the same question asked of the class's RBS ancestors —
+    // a same-file `module Comparable; def m` reaches `String#m` on the
+    // reference (its `ResolutionChain` holds RBS ancestors as entries).
+    if typer
+        .source()
+        .rbs_ancestor_declares_method(index, typer.file_key(), class_name, method)
     {
         return None;
     }
@@ -751,7 +774,8 @@ fn check_union_call(
                 if registry_arm {
                     // The scalar path's source-registry gate: witness only a
                     // bundled toplevel class the use site does not shadow, a
-                    // project-sig class, or a declaration-only qualified one.
+                    // project-sig class, or a qualified one (rigor-rs#288:
+                    // any `::` name, else declaration-only).
                     let use_prefix = typer.enclosing_prefix(message_span);
                     let witnessable = (index.knows_toplevel_class(&class_name)
                         && !typer
@@ -759,7 +783,8 @@ fn check_union_call(
                             .constant_shadowed(&class_name, use_prefix))
                         || index.is_qualified_project_sig_class(&class_name)
                         || (index.knows_qualified_class(&class_name)
-                            && typer.source().is_declaration_only_class(&class_name));
+                            && (class_name.contains("::")
+                                || typer.source().is_declaration_only_class(&class_name)));
                     if !witnessable
                         || index.qualified_class_has_method(&class_name, method)
                         || typer.source().project_declares_method(
@@ -812,6 +837,11 @@ fn check_union_call(
                     &class_name,
                     method,
                     exact_literal_receiver(interner, member),
+                ) || typer.source().rbs_ancestor_declares_method(
+                    index,
+                    typer.file_key(),
+                    &class_name,
+                    method,
                 ) {
                     return None;
                 }
@@ -952,7 +982,12 @@ pub(crate) fn check_narrowed_call(
         return None;
     }
     // Upstream v0.4.5 (#2086) — a narrowed receiver is typed by its class.
-    if core_instance_may_answer(typer.source(), index, class_name, method, false) {
+    // rigor-rs#288: and a same-file project `def` on an RBS ancestor answers.
+    if core_instance_may_answer(typer.source(), index, class_name, method, false)
+        || typer
+            .source()
+            .rbs_ancestor_declares_method(index, typer.file_key(), class_name, method)
+    {
         return None;
     }
     // ADR-17 — a `pre_eval:` patch on the receiver's walk.

@@ -675,6 +675,13 @@ impl CoreIndex {
         self.data.ancestor_names(class_name)
     }
 
+    /// rigor-rs#288: a namespaced class's ancestor chain over the qualified
+    /// registry, partial when a link does not resolve. See
+    /// [`rbs::CoreData::qualified_ancestor_names`].
+    pub fn qualified_ancestor_names(&self, qname: &str) -> Vec<&'static str> {
+        self.data.qualified_ancestor_names(qname)
+    }
+
     /// ADR-17 `pre_eval:` — the owners a class object's method lookup walks.
     /// See [`rbs::CoreData::singleton_ancestor_owners`].
     pub fn singleton_ancestor_owners(&self, class_name: &str) -> Option<Vec<(&'static str, bool)>> {

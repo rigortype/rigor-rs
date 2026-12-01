@@ -312,9 +312,12 @@ impl SourceIndex {
     /// the only tuple-element class reachable from a TOP-LEVEL receiver — the
     /// only receivers whose tuple return resolves, since the lookup rides the
     /// SHORT-key map, which holds no qualified keys — is `Process::Status`.
-    /// Remove this restriction once rigor-rs#123's ancestor-closure holes are
-    /// closed — NOT merely "when rigor-rs vendors the gem-sig extras", which it
-    /// has done since 2026-07-31.
+    /// rigor-rs#288 (after PR #126 closed rigor-rs#123's holes): the
+    /// witness gates no longer need this for a `::`-qualified name — they
+    /// admit every one the qualified registry knows. It still gates a BARE
+    /// name on the qualified arm, where the provenance is what keeps a
+    /// project class registered under a short key off a same-named bundled
+    /// class's surface.
     pub fn is_declaration_only_class(&self, name: &str) -> bool {
         self.declaration_only_classes.contains(name)
     }

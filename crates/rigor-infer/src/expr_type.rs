@@ -581,9 +581,22 @@ impl<'i> Typer<'i> {
                 // so `ERB::Util` never collides with `CGI::Util` or a project
                 // `Util`. The project-shadow gate still applies (a project decl
                 // of the same qualified name wins).
+                //
+                // rigor-rs#288: Ruby resolves only the HEAD segment
+                // lexically (`Digest` in `Digest::SHA256`); every later
+                // segment is a direct child lookup. A project `module Foo;
+                // module Digest` makes `Digest::SHA256` read inside `Foo`
+                // resolve to `Foo::Digest::SHA256`, so the bundled class is
+                // the wrong answer there and the reference stays silent. The
+                // whole-name `constant_shadowed` check above cannot see that
+                // shadow (it keys the full path), so the head is checked on
+                // its own, with the same toplevel-reopen carve-out as the
+                // bare-name gate (`module Digest` at toplevel IS `::Digest`)
+                // and the same `=`-write census (`Digest = Object.new`).
                 if name.contains("::")
                     && self.index.knows_qualified_class(name)
                     && !self.source.constant_shadowed(name, prefix)
+                    && (*rooted || !self.source.qualified_head_shadowed(name, prefix, &ns_boundaries))
                 {
                     if let Some(class) = self.source.class_id(name) {
                         return interner.intern(Type::Singleton(class));
@@ -2292,6 +2305,20 @@ impl<'i> Typer<'i> {
             if self
                 .source
                 .constant_shadowed_except_toplevel_reopen(name, use_prefix, &use_boundaries)
+            {
+                return None;
+            }
+            // rigor-rs#288: a qualified path's HEAD resolves lexically, so a
+            // nested project `module Foo; module Digest` makes
+            // `Digest::SHA256.new` inside `Foo` a `Foo::Digest::SHA256`, not
+            // the bundled class (the oracle is silent on `.spni` there). The
+            // whole-name gate above keys `Digest::SHA256` and misses it. A
+            // `::`-rooted read names the root and is never shadowed.
+            let rooted = matches!(ast.get(receiver), Node::ConstantRead { rooted: true, .. });
+            if !rooted
+                && self
+                    .source
+                    .qualified_head_shadowed(name, use_prefix, &use_boundaries)
             {
                 return None;
             }
