@@ -124,6 +124,7 @@ impl<'i> Typer<'i> {
         block_locals: &[String],
         block_params: &[(String, BlockParamKind)],
         explicit_arg_list: bool,
+        plain_arg_count: Option<usize>,
         safe_nav: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -176,6 +177,7 @@ impl<'i> Typer<'i> {
                     block_locals,
                     block_params,
                     explicit_arg_list,
+                    plain_arg_count,
                     non_nil,
                     env,
                     interner,
@@ -192,6 +194,7 @@ impl<'i> Typer<'i> {
             block_locals,
             block_params,
             explicit_arg_list,
+            plain_arg_count,
             recv_ty,
             env,
             interner,
@@ -211,10 +214,30 @@ impl<'i> Typer<'i> {
         block_locals: &[String],
         block_params: &[(String, BlockParamKind)],
         explicit_arg_list: bool,
+        plain_arg_count: Option<usize>,
         recv_ty: TypeId,
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
+        // rigor-rs#293 — `block_call_fallback` (`no_match_fallback.rb`,
+        // upstream #2429): a block call that NO overload of the method admits
+        // by positional count (the collapsed envelope `call.wrong-arity`
+        // reads, so neither the block overloads nor the block-ignored retry
+        // can match) answers by arity among the block overloads, finds none,
+        // and types `Dynamic[top]`. `[1, 2].map(2) { |x| x }.frob` is silent
+        // on the reference; the RBS block return below would witness `frob`
+        // on `Array`. Only a plain positional list is counted — a splat may
+        // expand to an admitted count, and a keyword hash may be taken as
+        // keywords.
+        if let Some(given) = plain_arg_count {
+            if let Some(class_name) = self.index.class_name_of(interner, recv_ty) {
+                if let Some((min, max)) = self.index.method_arity(class_name, method) {
+                    if given < min || max.is_some_and(|m| given > m) {
+                        return interner.untyped();
+                    }
+                }
+            }
+        }
         // rigor-rs#194 — the reference's `try_per_element_block_fold`
         // (`expression_typer.rb:4506`) answers BEFORE the dispatcher's RBS
         // projection for `PER_ELEMENT_TUPLE_METHODS` on a finite Tuple
