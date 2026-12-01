@@ -3,7 +3,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["spike/prism_probe", "spike/rbs_probe"]
+exclude = ["spike/prism_probe", "spike/rbs_probe", "vendor/ruby-rbs-sys"]
 
 [workspace.package]
 version = "0.0.1"
@@ -22,3 +22,11 @@ license = "AGPL-3.0"
 [workspace.dependencies]
 ruby-prism = "1.9"
 num-bigint = "0.4"
+
+# #169: `ruby-rbs-sys` 0.3.0 (rbs v4.0.2's C parser) with ONLY
+# ruby/rbs#3082 ("Support non-ASCII identifiers", rbs 4.2.0) backported, so a
+# project `.rbs` naming `def été` parses instead of dropping the whole file.
+# Drop this patch once an official crate built on rbs >= 4.2 is published.
+# Provenance and regeneration: vendor/ruby-rbs-sys/VENDORED.md.
+[patch.crates-io]
+ruby-rbs-sys = { path = "vendor/ruby-rbs-sys" }

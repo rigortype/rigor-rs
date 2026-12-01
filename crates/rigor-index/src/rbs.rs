@@ -10491,6 +10491,10 @@ mod qualified_return_lookup_tests;
 #[cfg(test)]
 mod qualified_project_sig_tests;
 
+/// Issue #169: non-ASCII identifiers via the vendored `ruby-rbs-sys`.
+#[cfg(test)]
+mod non_ascii_identifier_tests;
+
 /// Issue #159: signature files keyed by Ruby's glob spelling.
 #[cfg(test)]
 mod glob_spelling_tests;
