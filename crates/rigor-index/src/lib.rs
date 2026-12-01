@@ -33,8 +33,8 @@ mod gem_sig_census;
 mod rbs;
 
 pub use rbs::{
-    ClassOrdering, OverloadSignature, RbsConstantShape, RbsReturnShape, RbsSource,
-    RetainedParamType,
+    ClassOrdering, DefinitionBuildFacts, DefinitionBuildFailure, OverloadSignature,
+    RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
 };
 /// The build-time-embedded vendored RBS `(path, contents)` table — sig-gen
 /// reads the declared type parameters of a reopened generic class from it.
@@ -190,6 +190,14 @@ impl CoreIndex {
     /// (audit-R1 / ADR-0007).
     pub fn rbs_source(&self) -> &rbs::RbsSource {
         self.data.source()
+    }
+
+    /// Issue #287: the exactly reconstructible `RBS::DefinitionBuilder`
+    /// failure tuples, plus the names of project-signature classes whose
+    /// failure shape is known but not byte-reconstructible. The CLI uses the
+    /// unclassified set as a decline gate, never as reportable coverage.
+    pub fn definition_build_facts(&self) -> &DefinitionBuildFacts {
+        self.data.definition_build_facts()
     }
 
     /// Issue #129: the `rigor:v1:conforms-to` rows the reference emits for the

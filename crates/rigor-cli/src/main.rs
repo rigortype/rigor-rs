@@ -1827,6 +1827,158 @@ fn pre_eval_not_found_rows(
     rows
 }
 
+/// Issue #287: collect the failing RBS class names this file's
+/// constant-receiver calls demand. The reference records demand inside
+/// `RbsLoader#instance_definition` / `#singleton_definition`; the narrow,
+/// certain port witness is syntactic: a static constant receiver of any call
+/// (`Sub.new`, `Sub.make`, even a call to an undeclared class method) types
+/// the class object and therefore builds the singleton definition. Bare
+/// constant reads, `is_a?(Sub)` arguments and `Sub::X` paths are not calls on
+/// the class object and deliberately do not count.
+///
+/// Lexical nesting is honoured for the simple resolution shapes (`Sub` inside
+/// `module Ns` can name `Ns::Sub`); anything ambiguous simply does not join
+/// the demanded set, which is the safe coverage-loss side.
+fn definition_build_demanded_in_file(
+    ast: &rigor_parse::LoweredAst,
+    failing: &std::collections::HashSet<&'static str>,
+    index: &CoreIndex,
+    ruby_defined_leaves: &std::collections::HashSet<String>,
+) -> std::collections::BTreeSet<&'static str> {
+    use rigor_parse::Node;
+
+    if failing.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
+    let scopes = rigor_infer::lexical_scopes(ast);
+    let rbs_knows = |name: &str| {
+        index.knows_qualified_class(name) || index.knows_class(name) || index.constant_type(name).is_some()
+    };
+    let resolve_failing = |written: &str, prefix: &[String]| -> Option<&'static str> {
+        // Innermost lexical scope outward, then the root spelling.
+        // `lexical_scopes` entries are `Module.nesting` segments; a segment may
+        // itself contain `::` (`class A::B`), which joining preserves.
+        for depth in (0..=prefix.len()).rev() {
+            let candidate = if depth == 0 {
+                written.to_string()
+            } else {
+                format!("{}::{written}", prefix[..depth].join("::"))
+            };
+            let Some(&hit) = failing.get(candidate.as_str()) else {
+                continue;
+            };
+            if depth == prefix.len() {
+                return Some(hit);
+            }
+            // An OUTER-scope hit stands only when no nearer constant can
+            // shadow the head segment: `module M; class Sub; end; Sub.new; end`
+            // calls `M::Sub`, not the failing `::Sub`. Any Ruby definition of
+            // the head anywhere in the project, or a nearer RBS name, declines.
+            let head = written.split("::").next().unwrap_or(written);
+            if ruby_defined_leaves.contains(head) {
+                return None;
+            }
+            for nearer in depth + 1..=prefix.len() {
+                if rbs_knows(&format!("{}::{head}", prefix[..nearer].join("::"))) {
+                    return None;
+                }
+            }
+            return Some(hit);
+        }
+        None
+    };
+    let prefix_at = |span: rigor_parse::Span| -> &[String] {
+        scopes
+            .iter()
+            .filter(|(s, _)| s.0 <= span.0 && span.1 <= s.1)
+            .min_by_key(|(s, _)| s.1 - s.0)
+            .map(|(_, prefix)| prefix.as_slice())
+            .unwrap_or(&[])
+    };
+    let mut out = std::collections::BTreeSet::new();
+    for (_, node) in ast.iter() {
+        let Node::Call { receiver: Some(recv), span: call_span, .. } = node else {
+            continue;
+        };
+        let Node::ConstantRead { name, dynamic_base, rooted, .. } = ast.get(*recv) else {
+            continue;
+        };
+        if *dynamic_base || name.is_empty() {
+            continue;
+        }
+        let written = name.strip_prefix("::").unwrap_or(name);
+        if *rooted {
+            if let Some(&hit) = failing.get(written) {
+                out.insert(hit);
+            }
+            continue;
+        }
+        if let Some(hit) = resolve_failing(written, prefix_at(*call_span)) {
+            out.insert(hit);
+        }
+    }
+
+    // A Ruby class body with a method-bearing member demands the class's
+    // instance definition upstream even without a `.new` call: typing the
+    // method/attribute definition binds `self`. A bare reopening does not.
+    // Only direct body members count; a nested class's methods are not the
+    // outer class's surface.
+    for (_, node) in ast.iter() {
+        let Node::ClassDef { name, rooted, self_anchored, body, span, .. } = node else {
+            continue;
+        };
+        if *self_anchored || name.is_empty() {
+            continue;
+        }
+        let member_demands = body.iter().any(|&child| match ast.get(child) {
+            Node::Definition { .. } => true,
+            Node::Call { receiver: None, method, .. }
+                if matches!(method.as_str(), "attr_reader" | "attr_writer" | "attr_accessor") =>
+            {
+                true
+            }
+            // `private def x` / `public def x` wrap the definition in one
+            // direct visibility call.
+            Node::Call { receiver: None, method, args, .. }
+                if matches!(method.as_str(), "private" | "public" | "protected" | "module_function") =>
+            {
+                args.iter().any(|&arg| matches!(ast.get(arg), Node::Definition { .. }))
+            }
+            _ => false,
+        });
+        if !member_demands {
+            continue;
+        }
+        let written = name.strip_prefix("::").unwrap_or(name);
+        if *rooted {
+            if let Some(&hit) = failing.get(written) {
+                out.insert(hit);
+            }
+            continue;
+        }
+        // `class Name` opens (or creates) the constant under the enclosing
+        // cref only; it never resolves lexically outward, so
+        // `module Outer; class Sub` is `Outer::Sub` even when `::Sub` fails.
+        // A compound header (`class A::B`) resolves `A` lexically; decline it.
+        if written.contains("::") {
+            continue;
+        }
+        // The class's own lexical scope includes the class itself; the cref
+        // is one nesting level outward.
+        let prefix = prefix_at(*span);
+        let outer = &prefix[..prefix.len().saturating_sub(1)];
+        let qualified = if outer.is_empty() {
+            written.to_string()
+        } else {
+            format!("{}::{written}", outer.join("::"))
+        };
+        if let Some(&hit) = failing.get(qualified.as_str()) {
+            out.insert(hit);
+        }
+    }
+    out
+}
+
 /// `files`: the expanded `.rb` file list to ANALYZE (one work item per entry,
 /// duplicates kept). `argv_roots`: the path arguments as the user wrote them,
 /// or `None` when the run's roots came from the config `paths:` fallback —
@@ -2377,7 +2529,39 @@ fn analyze_files(
         findings: Findings,
         /// `(path, msg)` for a panic's deferred (in-order) stderr line.
         panic: Option<(String, String)>,
+        /// Issue #287: failing RBS classes this file's constant-receiver calls
+        /// certainly caused the reference to build.
+        definition_demanded: std::collections::BTreeSet<&'static str>,
     }
+    let definition_failing: std::collections::HashSet<&'static str> = index
+        .definition_build_facts()
+        .failures
+        .keys()
+        .copied()
+        .collect();
+    // The last segment of every constant the project's Ruby defines (class /
+    // module headers and constant writes): a nearer definition can shadow a
+    // failing class's outer-scope resolution.
+    let ruby_defined_leaves: std::collections::HashSet<String> = if definition_failing.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        let leaf = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+        let mut leaves = std::collections::HashSet::new();
+        for p in &prepared {
+            for (_, node) in p.ast.iter() {
+                match node {
+                    rigor_parse::Node::ClassDef { name, .. } | rigor_parse::Node::ModuleDef { name, .. } => {
+                        leaves.insert(leaf(name));
+                    }
+                    _ => {}
+                }
+            }
+            for w in p.ast.const_writes() {
+                leaves.insert(leaf(&w.name));
+            }
+        }
+        leaves
+    };
     let stage3: Vec<Stage3> = prepared
         .par_iter()
         .map(|p| {
@@ -2417,10 +2601,19 @@ fn analyze_files(
                 // checked with, so a diagnostic there is a false positive.
                 // Applied AFTER every type/flow rule and BEFORE `suppression.*`
                 // joins the list (which stays reportable inside a dead arm).
-                rigor_rules::filter_dead_version_guard_arms(diags, &p.ast)
+                let demanded = definition_build_demanded_in_file(
+                    &p.ast,
+                    &definition_failing,
+                    &index,
+                    &ruby_defined_leaves,
+                );
+                (
+                    rigor_rules::filter_dead_version_guard_arms(diags, &p.ast),
+                    demanded,
+                )
             }));
             match result {
-                Ok(mut diags) => {
+                Ok((mut diags, definition_demanded)) => {
                     // Suppression-marker surveillance (`suppression.unknown-rule` /
                     // `suppression.empty`) is produced into the SAME list BEFORE
                     // `filter_suppressed`, so a marker can suppress its own complaint.
@@ -2489,7 +2682,7 @@ fn analyze_files(
                             diag,
                         });
                     }
-                    Stage3 { findings: local, panic: None }
+                    Stage3 { findings: local, panic: None, definition_demanded }
                 }
                 Err(panic_val) => {
                     let msg = panic_message(&panic_val);
@@ -2498,17 +2691,25 @@ fn analyze_files(
                         p.path.clone(),
                         internal_error_diag(msg.clone()),
                     );
-                    Stage3 { findings: vec![finding], panic: Some((p.path.clone(), msg)) }
+                    Stage3 {
+                        findings: vec![finding],
+                        panic: Some((p.path.clone(), msg)),
+                        definition_demanded: std::collections::BTreeSet::new(),
+                    }
                 }
             }
         })
         .collect();
 
     // Drain stage-3 outcomes in input order: deterministic stderr + findings.
+    let mut definition_demanded = std::collections::BTreeSet::new();
+    let mut definition_stage_panicked = false;
     for s3 in stage3 {
         if let Some((path, msg)) = &s3.panic {
             eprintln!("{}", internal_panic_line(verb, path, msg));
+            definition_stage_panicked = true;
         }
+        definition_demanded.extend(s3.definition_demanded);
         findings.extend(s3.findings);
     }
 
@@ -2594,6 +2795,71 @@ fn analyze_files(
                 method_name: None,
             },
         ));
+    }
+
+    // Issue #287 — one post-analysis `rbs.coverage.definition-build-failed`
+    // row. The row is emitted only when the exact demanded set is provable:
+    // every port-known failure must be one the index reconstructed exactly,
+    // the run must be free of partial-file analysis, and no failing class may
+    // be mentioned in a Ruby/RBS position that could have demanded it through
+    // a path the narrow constant-receiver witness does not model. Those
+    // vetoes decline coverage in the flow-typed and class-body shapes; they
+    // keep a partial class list from ever masquerading as the reference row.
+    if verb == "check" {
+        let facts = index.definition_build_facts();
+        let mut possible_unwitnessed = false;
+        for class in facts.failures.keys() {
+            if definition_demanded.contains(class) {
+                continue;
+            }
+            let leaf = class.rsplit("::").next().unwrap_or(class);
+            if prepared.iter().any(|p| text_mentions_word(&p.source, leaf)) {
+                possible_unwitnessed = true;
+                break;
+            }
+            match sig_value_position_mentions(&cfg.signature_dirs(), leaf) {
+                Some(true) | None => {
+                    possible_unwitnessed = true;
+                    break;
+                }
+                Some(false) => {}
+            }
+        }
+        let resolution_clean = plugin_resolution.load_errors.is_empty()
+            && plugin_resolution.stderr.is_empty()
+            && plugin_resolution.activated.len()
+                == cfg.plugin_entries().iter().filter(|e| e.enabled).count();
+        let environment_exact = ref_has_files
+            && !incomplete_discovery
+            && !definition_stage_panicked
+            && cfg.pre_eval.is_empty()
+            && core_root.is_none()
+            && cfg.target_ruby_supported()
+            && conformance_gate::lockfile_ok(root)
+            && !root.join("rbs_collection.lock.yaml").exists()
+            && cfg.collection_signature_dirs(root).is_empty()
+            // Keys that feed the reference's RBS environment beyond `sig/`
+            // (`project_environment.rb`, `run_cache_key.rb`) decline the row.
+            && !["libraries", "bundler", "includes", "rbs_collection", "dependencies"]
+                .iter()
+                .any(|k| cfg.declares_key(k))
+            && !conformance_gate::bundle_sources_present(
+                root,
+                std::env::var_os("HOME").as_deref(),
+            )
+            && resolution_clean;
+        if environment_exact && !possible_unwitnessed {
+            if let Some(row) = cfg.config_display_path().and_then(|display| definition_build_row(
+                &index,
+                display,
+                &definition_demanded,
+                profile,
+                &user_overrides,
+                &bleeding_overrides,
+            )) {
+                findings.push(row);
+            }
+        }
     }
 
     // Issue #129 — the `rigor:v1:conforms-to` rows. Run-level, not per-file:
@@ -2709,6 +2975,186 @@ fn conformance_scan_active(cfg: &Config, root: &Path, ref_has_files: bool) -> bo
                 .iter()
                 .filter(|e| e.enabled)
                 .count()
+}
+
+/// Issue #287: whether a byte slice contains `word` as a whole Ruby/RBS
+/// identifier-ish token. ASCII word boundaries suffice for class names; a
+/// comment or string hit is intentionally possible-demand (the decline side).
+fn text_mentions_word(text: &str, word: &str) -> bool {
+    let worded = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    text.as_bytes().windows(word.len()).enumerate().any(|(i, w)| {
+        w == word.as_bytes()
+            && (i == 0 || !worded(text.as_bytes()[i - 1]))
+            && (i + w.len() == text.len() || !worded(text.as_bytes()[i + w.len()]))
+    })
+}
+
+/// Whether the project signatures mention `leaf` in a position that can make
+/// the reference demand the class through a typed value (`-> Sub`, `X: Sub`,
+/// a type argument, …). Header and mixin lines are internal ancestor-building
+/// demand upstream, so they do not count; anything unrecognized is treated as
+/// a mention, which only ever declines the run-level row.
+fn sig_value_position_mentions(sig_dirs: &[std::path::PathBuf], leaf: &str) -> Option<bool> {
+    for dir in sig_dirs {
+        let pattern = dir.join("**/*.rbs");
+        let entries = glob::glob(pattern.to_str()?).ok()?;
+        for entry in entries {
+            let path = entry.ok()?;
+            let text = std::fs::read_to_string(path).ok()?;
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                let internal_header = ["class ", "module ", "interface ", "type "]
+                    .iter()
+                    .any(|prefix| trimmed.starts_with(prefix))
+                    || ["include ", "prepend ", "extend "]
+                        .iter()
+                        .any(|prefix| trimmed.starts_with(prefix));
+                if !internal_header && text_mentions_word(trimmed, leaf) {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+/// The reference's `sampled` helper: first five items, then `and N more`.
+fn sampled_list(items: &[String]) -> String {
+    if items.len() <= 5 {
+        return items.join(", ");
+    }
+    format!("{}, and {} more", items[..5].join(", "), items.len() - 5)
+}
+
+/// Strip the current working directory prefix the way the reference's
+/// `signature_source_label` does. Files outside the cwd stay absolute.
+fn definition_file_label(file: &str) -> String {
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(cwd) = cwd.to_str() {
+            let prefix = format!("{cwd}/");
+            if let Some(rest) = file.strip_prefix(&prefix) {
+                return rest.to_string();
+            }
+        }
+    }
+    file.to_string()
+}
+
+/// The `definition_build_advice` sentence, verbatim at the pin. Only the
+/// missing-superclass and superclass-mismatch shapes have bespoke advice at
+/// v0.4.8; every other error class falls through to the generic duplicate
+/// sentence (including `NoSelfTypeFoundError` and `InheritModuleError`).
+fn definition_build_advice(error_class: &str, member: Option<&str>) -> String {
+    match (error_class, member) {
+        ("RBS::NoSuperclassFoundError", Some(member)) => {
+            let missing = member.strip_prefix("::").unwrap_or(member);
+            format!(
+                "`{missing}` is named as a superclass, but no loaded signature declares it; \
+                 declare it in your `sig/` (or load the library that does through `libraries:`), \
+                 or re-run `rigor sig-gen` if the signature was generated, to restore type coverage."
+            )
+        }
+        ("RBS::SuperclassMismatchError", _) => {
+            "Two declarations of the class name different superclasses; make them name the same \
+             one, or leave the superclass off every declaration but one (a reopening needs none), \
+             to restore type coverage."
+                .to_string()
+        }
+        ("RBS::GenericParameterMismatchError", _) => {
+            "Two signature sources declare the class with a different number of type parameters; \
+             make the declarations agree (`rbs validate`) to restore type coverage."
+                .to_string()
+        }
+        _ => {
+            "Two signature sources declare the same member; remove the duplicate declaration \
+             (`rbs validate`) to restore type coverage."
+                .to_string()
+        }
+    }
+}
+
+/// Build the one run-level `rbs.coverage.definition-build-failed` row. The
+/// caller supplies the classes syntactically demanded by analyzed files; this
+/// function owns only message assembly and severity stamping.
+fn definition_build_row(
+    index: &CoreIndex,
+    config_display_path: String,
+    demanded: &std::collections::BTreeSet<&'static str>,
+    profile: severity::Profile,
+    user_overrides: &[(String, severity::ResolvedSeverity)],
+    bleeding_overrides: &[(&str, severity::ResolvedSeverity)],
+) -> Option<Finding> {
+    const RULE: &str = "rbs.coverage.definition-build-failed";
+    let facts = index.definition_build_facts();
+    if demanded.is_empty() || !facts.unclassified.is_empty() {
+        return None;
+    }
+    let mut details = Vec::new();
+    for class in demanded {
+        details.push(facts.failures.get(class)?.clone());
+    }
+    let classes: Vec<String> = demanded.iter().map(|c| (*c).to_string()).collect();
+    let first = details.first()?;
+    let mut files = std::collections::BTreeSet::new();
+    for detail in &details {
+        for file in &detail.files {
+            files.insert(definition_file_label(file));
+        }
+    }
+    let files: Vec<String> = files.into_iter().collect();
+    let mut message = format!(
+        "{} RBS class definition(s) failed to build: {}. First failure: {}",
+        classes.len(),
+        sampled_list(&classes),
+        first.error_class
+    );
+    if let Some(member) = first.member {
+        message.push_str(&format!(" on `{member}`"));
+    }
+    message.push('.');
+    if !files.is_empty() {
+        message.push_str(&format!(
+            " Conflicting signature file(s): {}.",
+            sampled_list(&files)
+        ));
+    }
+    message.push_str(
+        " Rigor still treats each class as KNOWN, so calls into it — real methods and typos alike \
+         — silently read `Dynamic[top]` instead of resolving, and this run is quieter than it \
+         should be rather than cleaner. ",
+    );
+    message.push_str(&definition_build_advice(first.error_class, first.member));
+
+    let resolved = severity::resolve(
+        RULE,
+        severity::ResolvedSeverity::Warning,
+        profile,
+        user_overrides,
+        bleeding_overrides,
+        RULE,
+        None,
+    );
+    let severity = match resolved {
+        severity::ResolvedSeverity::Off => return None,
+        severity::ResolvedSeverity::Error => rigor_rules::Severity::Error,
+        severity::ResolvedSeverity::Warning => rigor_rules::Severity::Warning,
+        severity::ResolvedSeverity::Info => rigor_rules::Severity::Info,
+    };
+    Some(Finding::run_level(
+        usize::MAX,
+        config_display_path,
+        Diagnostic {
+            rule_id: RULE,
+            start_offset: 0,
+            end_offset: 0,
+            message,
+            severity,
+            source_family: "builtin",
+            receiver_type: None,
+            receiver_classes: None,
+            method_name: None,
+        },
+    ))
 }
 
 /// Issue #129 — the scan's findings as `(order, path, (line, column),

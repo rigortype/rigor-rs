@@ -1160,6 +1160,30 @@ pub enum RbsSource {
     Stub,
 }
 
+/// One exactly reconstructed `RBS::DefinitionBuilder` failure tuple — the
+/// reference's `[error class, member, source files]` triple for one class.
+/// `class` and `member` use the reference's spellings: `class` has no leading
+/// `::`; a member that is a method/constant keeps its leading `::`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefinitionBuildFailure {
+    pub class: &'static str,
+    pub error_class: &'static str,
+    pub member: Option<&'static str>,
+    /// Absolute signature files contributing to the exception's locations.
+    pub files: Vec<&'static str>,
+}
+
+/// The definition-build facts a run can report exactly. `failures` contains
+/// only classes whose failure kind and provenance the port reconstructs;
+/// `unclassified` names failures the port knows exist but cannot print
+/// byte-identically, so the caller can decline the whole row rather than emit
+/// a partial class list.
+#[derive(Clone, Debug, Default)]
+pub struct DefinitionBuildFacts {
+    pub failures: HashMap<&'static str, DefinitionBuildFailure>,
+    pub unclassified: HashSet<&'static str>,
+}
+
 /// The loaded core data backing [`crate::CoreIndex`] and the free
 /// `method_return` / `method_arity` functions.
 pub struct CoreData {
@@ -1269,6 +1293,9 @@ pub struct CoreData {
     /// Issue #129: the `rigor:v1:conforms-to` scan tables (see
     /// [`conformance`]). Read only by [`Self::conformance_findings`].
     conformance: conformance::ConformanceData,
+    /// Issue #287: exact/unknown `RBS::DefinitionBuilder` failure tuples for
+    /// the run-level `rbs.coverage.definition-build-failed` row.
+    definition_build_facts: DefinitionBuildFacts,
     /// rigor-rs#658 — memoized [`Self::ancestors`] chains, keyed by the
     /// class's interned `classes` key. The chain is a pure function of
     /// `classes` (immutable once loaded), but each answer rebuilt a `Vec`
@@ -1464,6 +1491,10 @@ impl CoreData {
         for (qual, name, single) in project_overloads {
             if unresolved.contains(&(qual, name, single)) {
                 builder.dup_unbuildable.insert((qual, single));
+                builder
+                    .definition_tracking
+                    .invalid_overload_keys
+                    .insert((qual, name, single));
             }
         }
         // rigor-rs#493 item 12: a class/module re-declared with a DIFFERENT
@@ -1621,6 +1652,7 @@ impl CoreData {
         // reference fails to build (`rbs.coverage.definition-build-failed`);
         // decline them like an unbuildable definition, both sides.
         let core_failures = builder.core_health_failures();
+        let definition_tracking = std::mem::take(&mut builder.definition_tracking);
 
         let (
             mut classes,
@@ -1680,7 +1712,7 @@ impl CoreData {
             }
         }
         if !classes.is_empty() {
-            return Self {
+            let mut data = Self {
                 source,
                 max_class_key_len: classes.keys().map(|k| k.len()).max().unwrap_or(0),
                 max_toplevel_key_len: toplevel_classes.iter().map(|k| k.len()).max().unwrap_or(0),
@@ -1699,9 +1731,12 @@ impl CoreData {
                 type_names,
                 synthesized_type_names,
                 conformance,
+                definition_build_facts: DefinitionBuildFacts::default(),
                 ancestors_memo: Mutex::new(HashMap::new()),
                 method_memo: Mutex::new(HashMap::new()),
             };
+            data.definition_build_facts = data.compute_definition_build_facts(&definition_tracking);
+            return data;
         }
         // Fallback: nothing parsed (shouldn't happen) ⇒ hardcoded stub. The stub
         // carries no plugin selectors, which stays conservative (zero-FP).
@@ -2418,6 +2453,20 @@ impl CoreData {
     /// are loaded, and none of (a)/(b) defines `method`. If the class is unknown,
     /// its chain is incomplete, or any base class is missing ⇒ `true`.
     pub fn class_has_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        // A project-introduced class/module whose INSTANCE definition cannot
+        // build (a class mixed in, a module superclass, an undeclared module
+        // self-type on the chain …) reads `Dynamic[top]` on the reference for
+        // singleton calls too (`C.zzz` stays silent beside the
+        // `rbs.coverage.definition-build-failed` row), so absence is
+        // inconclusive here. The reconstructed failure facts also cover the
+        // singleton-only links (`extend M` with an undeclared self-type).
+        if self.qualified_project_sig_classes.contains(class_name)
+            && (!self.project_sig_chain_ok(class_name)
+                || self.definition_build_facts.failures.contains_key(class_name)
+                || self.definition_build_facts.unclassified.contains(class_name))
+        {
+            return true;
+        }
         // ADR-0042 Slice 2: a QUALIFIED name (`ERB::Util`) is absent from the
         // short-key `classes` map but present in the qualified registry — route
         // it to the qualified singleton resolution. A top-level name (its own
@@ -3444,6 +3493,20 @@ impl CoreData {
             *ok = false;
             return;
         }
+        // A project module whose self-type clause cannot build collapses the
+        // definition on the reference (`RBS::NoSelfTypeFoundError` and kin),
+        // so its surface — and every includer's — is inconclusive rather than
+        // proven-empty. Restricted to project-introduced entries: the bundled
+        // surface uses self-type shapes this slice does not fully elaborate.
+        if self.qualified_project_sig_classes.contains(key)
+            && entry
+                .self_types_written
+                .iter()
+                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
+        {
+            *ok = false;
+            return;
+        }
         if !seen.insert(key) {
             return;
         }
@@ -3464,7 +3527,13 @@ impl CoreData {
         // See `collect`: a PREPENDED module precedes the prepending class.
         for (w, ctx) in &entry.prepends_written {
             match self.resolve_written_ref(w, ctx) {
-                Some(m) => self.collect_qualified(m, order, seen, on_stack, ok, false),
+                Some(m) => {
+                    if self.qualified.get(m).is_some_and(|e| !e.is_module) {
+                        *ok = false;
+                        return;
+                    }
+                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                }
                 None => {
                     *ok = false;
                     return;
@@ -3477,7 +3546,13 @@ impl CoreData {
         order.push(key);
         for (w, ctx) in &entry.includes_written {
             match self.resolve_written_ref(w, ctx) {
-                Some(m) => self.collect_qualified(m, order, seen, on_stack, ok, false),
+                Some(m) => {
+                    if self.qualified.get(m).is_some_and(|e| !e.is_module) {
+                        *ok = false;
+                        return;
+                    }
+                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                }
                 None => {
                     *ok = false;
                     return;
@@ -3805,6 +3880,355 @@ impl CoreData {
     /// "empty" is never "proven-absent".
     pub fn is_synthesized_stub(&self, name: &str) -> bool {
         self.synthesized_type_names.contains(name)
+    }
+
+    /// Whether a written RBS type name is declared anywhere in the loaded env
+    /// (class, module, interface, alias or class alias), using the same
+    /// innermost-outward lexical walk as [`Self::resolve_written_ref`]. This
+    /// deliberately answers only "declared?", not "buildable?" — the
+    /// definition-failure classifier uses it to distinguish a missing name
+    /// (an exact `No*FoundError`) from a declared-but-wrong-kind name (a
+    /// failure shape this slice declines).
+    fn type_name_known(&self, written: &str, ctx: &[&'static str]) -> bool {
+        if let Some(abs) = written.strip_prefix("::") {
+            return self.type_names.contains(abs);
+        }
+        let mut segs = written.split("::");
+        let Some(head) = segs.next() else {
+            return false;
+        };
+        let mut cur: Option<&'static str> = None;
+        for cand in ctx
+            .iter()
+            .rev()
+            .map(|scope| format!("{scope}::{head}"))
+            .chain(std::iter::once(head.to_string()))
+        {
+            if let Some(&hit) = self.type_names.get(cand.as_str()) {
+                cur = Some(hit);
+                break;
+            }
+        }
+        let Some(mut cur) = cur else {
+            return self.type_names.contains(written);
+        };
+        for seg in segs {
+            let cand = format!("{cur}::{seg}");
+            if let Some(&hit) = self.type_names.get(cand.as_str()) {
+                cur = hit;
+            } else {
+                return self.type_names.contains(written);
+            }
+        }
+        self.type_names.contains(cur)
+    }
+
+    /// Compute the exact definition-build failure tuples this slice can
+    /// reconstruct. The classifier is deliberately narrow: a failure shape
+    /// whose error class, member spelling or source-file union is not known
+    /// exactly is `unclassified`, and the caller declines the whole row rather
+    /// than printing a partial list.
+    fn compute_definition_build_facts(
+        &self,
+        tracking: &DefinitionTracking,
+    ) -> DefinitionBuildFacts {
+        #[derive(Clone, Debug)]
+        enum BuildStatus {
+            Exact {
+                error_class: &'static str,
+                member: Option<&'static str>,
+                files: Vec<&'static str>,
+            },
+            Unsupported,
+            Builds,
+        }
+
+        fn canonical_key(
+            error_class: &str,
+            member: Option<&str>,
+            files: &[&str],
+        ) -> (String, String, Vec<String>) {
+            (
+                error_class.to_string(),
+                member.unwrap_or_default().to_string(),
+                files.iter().map(|f| (*f).to_string()).collect(),
+            )
+        }
+
+        fn better(
+            left: BuildStatus,
+            right: BuildStatus,
+        ) -> BuildStatus {
+            match (left, right) {
+                (BuildStatus::Unsupported, _) | (_, BuildStatus::Unsupported) => {
+                    BuildStatus::Unsupported
+                }
+                (BuildStatus::Builds, other) | (other, BuildStatus::Builds) => other,
+                (
+                    BuildStatus::Exact { error_class: ae, member: am, files: af },
+                    BuildStatus::Exact { error_class: be, member: bm, files: bf },
+                ) => {
+                    if canonical_key(ae, am, &af) <= canonical_key(be, bm, &bf) {
+                        BuildStatus::Exact { error_class: ae, member: am, files: af }
+                    } else {
+                        BuildStatus::Exact { error_class: be, member: bm, files: bf }
+                    }
+                }
+            }
+        }
+
+        fn member_files(
+            tracking: &DefinitionTracking,
+            key: MemberKey,
+        ) -> Vec<&'static str> {
+            tracking.member_files.get(&key).cloned().unwrap_or_default()
+        }
+
+        fn direct_status(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+        ) -> BuildStatus {
+            let Some(entry) = data.qualified.get(qual) else {
+                return BuildStatus::Builds;
+            };
+            let mut exacts: Vec<BuildStatus> = Vec::new();
+            let mut unsupported = false;
+
+            // `class G[T]` reopened as `class G` fails both sides with no
+            // exception locations, so the reference prints no file clause.
+            if entry.decl_type_params.len() > 1 {
+                exacts.push(BuildStatus::Exact {
+                    error_class: "RBS::GenericParameterMismatchError",
+                    member: Some(intern(&format!("::{qual}"))),
+                    files: Vec::new(),
+                });
+            }
+
+            // A member redeclared in project signatures, or an overloading
+            // reopen with no original. The member spelling is absolute in the
+            // reference (`::Foo#x` / `::Foo.x`).
+            let member_detail = |key: MemberKey, error_class: &'static str| {
+                let (class, name, single) = key;
+                let member = intern(&format!(
+                    "::{class}{}{name}",
+                    if single { "." } else { "#" }
+                ));
+                BuildStatus::Exact {
+                    error_class,
+                    member: Some(member),
+                    files: member_files(tracking, key),
+                }
+            };
+            for &key in &tracking.duplicate_keys {
+                if key.0 == qual {
+                    if tracking.duplicate_exact_keys.contains(&key) {
+                        exacts.push(member_detail(key, "RBS::DuplicatedMethodDefinitionError"));
+                    } else {
+                        unsupported = true;
+                    }
+                }
+            }
+            for &key in &tracking.invalid_overload_keys {
+                if key.0 == qual {
+                    exacts.push(member_detail(key, "RBS::InvalidOverloadMethodError"));
+                }
+            }
+
+            // Explicit superclass clauses. Multiple distinct resolved targets
+            // are a superclass mismatch; one unresolvable target is the
+            // missing-superclass failure; a module target is inherit-module.
+            if let Some(clauses) = tracking.superclass_clauses.get(qual) {
+                let mut resolved: Vec<&'static str> = Vec::new();
+                for clause in clauses {
+                    if let Some(target) = data.resolve_written_ref(clause.written, &clause.ctx) {
+                        if !resolved.contains(&target) {
+                            resolved.push(target);
+                        }
+                    }
+                }
+                if resolved.len() > 1 {
+                    let mut files: Vec<&'static str> =
+                        clauses.iter().map(|c| c.file).collect();
+                    files.sort_unstable();
+                    files.dedup();
+                    exacts.push(BuildStatus::Exact {
+                        error_class: "RBS::SuperclassMismatchError",
+                        member: Some(intern(&format!("::{qual}"))),
+                        files,
+                    });
+                } else if let Some(clause) = clauses.first() {
+                    match data.resolve_written_ref(clause.written, &clause.ctx) {
+                        None => {
+                            if data.type_name_known(clause.written, &clause.ctx) {
+                                // A declared alias/interface/wrong-kind shape
+                                // is not the missing-name error this slice prints.
+                                unsupported = true;
+                            } else {
+                                exacts.push(BuildStatus::Exact {
+                                    error_class: "RBS::NoSuperclassFoundError",
+                                    member: Some(clause.written),
+                                    files: vec![clause.file],
+                                });
+                            }
+                        }
+                        Some(target) if data.qualified.get(target).is_some_and(|e| e.is_module) => {
+                            exacts.push(BuildStatus::Exact {
+                                error_class: "RBS::InheritModuleError",
+                                member: None,
+                                files: vec![clause.file],
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+
+            // A module self-type must resolve to a buildable class/module or
+            // interface. `self_type_buildable` already models that acceptance;
+            // only a wholly undeclared name is the exact NoSelfTypeFoundError.
+            if let Some(clauses) = tracking.selftype_clauses.get(qual) {
+                for clause in clauses {
+                    if !data.self_type_buildable(clause.written, &clause.ctx) {
+                        if data.type_name_known(clause.written, &clause.ctx) {
+                            unsupported = true;
+                        } else {
+                            exacts.push(BuildStatus::Exact {
+                                error_class: "RBS::NoSelfTypeFoundError",
+                                member: Some(clause.written),
+                                files: vec![clause.file],
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Mixins. `extend` is singleton-side, but `.new` itself demands
+            // the singleton definition, so the constant-receiver demand scan
+            // can use the union without side precision.
+            for table in [&tracking.mixin_clauses, &tracking.extend_clauses] {
+                if let Some(clauses) = table.get(qual) {
+                    for clause in clauses {
+                        match data.resolve_written_ref(clause.written, &clause.ctx) {
+                            None => {
+                                if data.type_name_known(clause.written, &clause.ctx) {
+                                    unsupported = true;
+                                } else {
+                                    exacts.push(BuildStatus::Exact {
+                                        error_class: "RBS::NoMixinFoundError",
+                                        member: Some(clause.written),
+                                        files: vec![clause.file],
+                                    });
+                                }
+                            }
+                            Some(target)
+                                if data.qualified.get(target).is_some_and(|e| !e.is_module) =>
+                            {
+                                exacts.push(BuildStatus::Exact {
+                                    error_class: "RBS::MixinClassError",
+                                    member: Some(intern(&format!("::{qual}"))),
+                                    files: vec![clause.file],
+                                });
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+
+            if unsupported {
+                return BuildStatus::Unsupported;
+            }
+            exacts.into_iter().fold(BuildStatus::Builds, better)
+        }
+
+        fn status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+            stack: &mut HashSet<&'static str>,
+        ) -> BuildStatus {
+            if let Some(status) = memo.get(&qual) {
+                return status.clone();
+            }
+            if !stack.insert(qual) {
+                // RecursiveAncestorError is a real reference failure, but its
+                // exact member/location tuple is outside this slice.
+                return BuildStatus::Unsupported;
+            }
+            let mut status = direct_status(data, qual, tracking);
+            if matches!(status, BuildStatus::Builds) {
+                // A definition build fails with the first failing ancestor's
+                // exception. Propagate the tuple unchanged; importantly, its
+                // files remain the ancestor declaration's files.
+                let mut links: Vec<&'static str> = Vec::new();
+                if let Some(entry) = data.qualified.get(qual) {
+                    if let Some((w, ctx)) = &entry.superclass_written {
+                        if let Some(target) = data.resolve_written_ref(w, ctx) {
+                            links.push(target);
+                        }
+                    }
+                    for (w, ctx) in entry
+                        .includes_written
+                        .iter()
+                        .chain(&entry.prepends_written)
+                        .chain(&entry.extends_written)
+                    {
+                        if let Some(target) = data.resolve_written_ref(w, ctx) {
+                            links.push(target);
+                        }
+                    }
+                }
+                for target in links {
+                    if target == qual {
+                        status = better(status, BuildStatus::Unsupported);
+                        continue;
+                    }
+                    let inherited = status_at(data, target, tracking, memo, stack);
+                    status = better(status, inherited);
+                }
+            }
+            stack.remove(&qual);
+            memo.insert(qual, status.clone());
+            status
+        }
+
+        let mut candidates: HashSet<&'static str> =
+            self.qualified_project_sig_classes.iter().copied().collect();
+        for key in tracking
+            .superclass_clauses
+            .keys()
+            .chain(tracking.mixin_clauses.keys())
+            .chain(tracking.extend_clauses.keys())
+            .chain(tracking.selftype_clauses.keys())
+        {
+            candidates.insert(*key);
+        }
+        for key in tracking.member_files.keys() {
+            candidates.insert(key.0);
+        }
+
+        let mut facts = DefinitionBuildFacts::default();
+        let mut memo = HashMap::new();
+        for qual in candidates {
+            let mut stack = HashSet::new();
+            match status_at(self, qual, tracking, &mut memo, &mut stack) {
+                BuildStatus::Exact { error_class, member, mut files } => {
+                    files.sort_unstable();
+                    files.dedup();
+                    facts.failures.insert(
+                        qual,
+                        DefinitionBuildFailure { class: qual, error_class, member, files },
+                    );
+                }
+                BuildStatus::Unsupported => {
+                    facts.unclassified.insert(qual);
+                }
+                BuildStatus::Builds => {}
+            }
+        }
+        facts
     }
 
     /// The module self-type half of [`Self::project_sig_chain_ok`]: whether
@@ -5297,6 +5721,7 @@ impl CoreData {
             type_names: HashSet::new(),
             synthesized_type_names: HashSet::new(),
             conformance: conformance::ConformanceData::default(),
+            definition_build_facts: DefinitionBuildFacts::default(),
             ancestors_memo: Mutex::new(HashMap::new()),
             method_memo: Mutex::new(HashMap::new()),
         }
@@ -5351,6 +5776,11 @@ impl CoreData {
         }
         let (w, ctx) = self.qualified.get(qname)?.superclass_written.as_ref()?;
         Some(self.resolve_written_ref(w, ctx).unwrap_or(w))
+    }
+
+    /// Issue #287: the reconstructed definition-build failure facts.
+    pub fn definition_build_facts(&self) -> &DefinitionBuildFacts {
+        &self.definition_build_facts
     }
 
     /// How many distinct classes the loaded RBS surface registered. A coarse
@@ -5508,6 +5938,44 @@ struct Builder {
     /// `core_root:` mode (upstream v0.4.7, #2517) — the bookkeeping
     /// [`Builder::core_health_failures`] reads. Off (and empty) otherwise.
     core_health: Option<Box<CoreHealth>>,
+    /// Issue #287: per-clause provenance for the project/collection phase,
+    /// used to reconstruct the reference's `definition-build-failed` tuples.
+    definition_tracking: DefinitionTracking,
+}
+
+/// One written type clause plus the absolute file that carried it. The
+/// reference's definition-build exceptions locations are RBS buffers; keeping
+/// the file beside the written spelling lets the run-level row print the same
+/// `Conflicting signature file(s)` union without re-parsing the signatures.
+#[derive(Clone, Debug)]
+struct TrackedTypeClause {
+    written: &'static str,
+    ctx: Vec<&'static str>,
+    file: &'static str,
+}
+
+/// Issue #287: provenance the merged [`ClassEntry`] tables cannot retain.
+/// Only project/collection files are recorded; bundled declarations have no
+/// project-relative path the reference's row can print in the same form.
+#[derive(Default)]
+struct DefinitionTracking {
+    /// Every explicit superclass clause (`class C < B`), in ingest order.
+    superclass_clauses: HashMap<&'static str, Vec<TrackedTypeClause>>,
+    /// Every `include` / `prepend` clause.
+    mixin_clauses: HashMap<&'static str, Vec<TrackedTypeClause>>,
+    /// Every `extend` clause (a singleton-side mixin in RBS).
+    extend_clauses: HashMap<&'static str, Vec<TrackedTypeClause>>,
+    /// Every module self-type clause (`module M : X`).
+    selftype_clauses: HashMap<&'static str, Vec<TrackedTypeClause>>,
+    /// Project files each method member key was declared in.
+    member_files: HashMap<MemberKey, Vec<&'static str>>,
+    /// Member keys whose redeclaration the project phase observed.
+    duplicate_keys: HashSet<MemberKey>,
+    /// The subset of `duplicate_keys` whose colliding declarations are all
+    /// project/collection members (so their file union is fully known).
+    duplicate_exact_keys: HashSet<MemberKey>,
+    /// Overloading reopens with no original (`InvalidOverloadMethodError`).
+    invalid_overload_keys: HashSet<MemberKey>,
 }
 
 /// What a supplied `core_root:` core needs checked that the embedded core
@@ -5545,6 +6013,45 @@ enum MemberPhase {
 }
 
 impl Builder {
+    /// The project/collection file currently being ingested, if any.
+    fn current_definition_file(&self) -> Option<&'static str> {
+        self.conformance.current_source_file()
+    }
+
+    /// Record one project/collection type clause for the definition-build
+    /// failure classifier. `file` comes from [`Self::current_definition_file`];
+    /// keeping this associated helper receiverless avoids borrowing the builder
+    /// and one of its fields mutably at once.
+    fn track_clause_in(
+        table: &mut HashMap<&'static str, Vec<TrackedTypeClause>>,
+        qual: &'static str,
+        written: &'static str,
+        ctx: &[&'static str],
+        file: Option<&'static str>,
+    ) {
+        let Some(file) = file else {
+            return;
+        };
+        let clause = TrackedTypeClause { written, ctx: ctx.to_vec(), file };
+        let clauses = table.entry(qual).or_default();
+        if !clauses.iter().any(|c| {
+            c.written == clause.written && c.ctx == clause.ctx && c.file == clause.file
+        }) {
+            clauses.push(clause);
+        }
+    }
+
+    /// Record the project/collection file carrying one member key.
+    fn track_member_file(&mut self, key: MemberKey) {
+        let Some(file) = self.current_definition_file() else {
+            return;
+        };
+        let files = self.definition_tracking.member_files.entry(key).or_default();
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+
     /// The method keys `member` contributes on class `qual`: a non-overloading
     /// `def` (both sides for `self?`), an attribute's reader/writer names and
     /// an alias's new name. An overloading `def m: ... | ...` contributes none
@@ -5643,7 +6150,8 @@ impl Builder {
             MemberPhase::Project => {
                 for key in Self::member_keys_of(qual, member) {
                     let (_, name, single) = key;
-                    let prior = self.project_member_keys.contains(&key)
+                    let project_prior = self.project_member_keys.contains(&key);
+                    let prior = project_prior
                         || self.qualified.get(qual).is_some_and(|e| {
                             if single {
                                 (e.singleton_methods.contains_key(name)
@@ -5659,8 +6167,17 @@ impl Builder {
                         });
                     if prior {
                         self.dup_unbuildable.insert((qual, single));
+                        self.definition_tracking.duplicate_keys.insert(key);
+                        // A collision with a bundled/plugin declaration is a
+                        // real failure, but the port does not retain the earlier
+                        // source path needed for the reference's file union.
+                        // Only an all-project collision is exact enough to print.
+                        if project_prior {
+                            self.definition_tracking.duplicate_exact_keys.insert(key);
+                        }
                     }
                     self.project_member_keys.insert(key);
+                    self.track_member_file(key);
                 }
                 true
             }
@@ -6197,6 +6714,16 @@ impl Builder {
         // context a NESTED decl within its members will qualify against.
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
+        if let Some((written, ctx)) = &entry.superclass_written {
+            let file = self.current_definition_file();
+            Self::track_clause_in(
+                &mut self.definition_tracking.superclass_clauses,
+                qual,
+                written,
+                ctx,
+                file,
+            );
+        }
         let child_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         // ADR-0042 Slice 5: members below are ingested under the INNER lexical
@@ -6253,6 +6780,16 @@ impl Builder {
         }
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
+        for (written, ctx) in &entry.self_types_written {
+            let file = self.current_definition_file();
+            Self::track_clause_in(
+                &mut self.definition_tracking.selftype_clauses,
+                qual,
+                written,
+                ctx,
+                file,
+            );
+        }
         let child_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         // ADR-0042 Slice 5: see `ingest_class` — the inner member context.
@@ -6387,9 +6924,11 @@ impl Builder {
                         if let Some(q) = qual {
                             if kind != MethodDefinitionKind::Singleton {
                                 self.project_overloads.push((q, mname, false));
+                                self.track_member_file((q, mname, false));
                             }
                             if kind != MethodDefinitionKind::Instance {
                                 self.project_overloads.push((q, mname, true));
+                                self.track_member_file((q, mname, true));
                             }
                         }
                     }
@@ -6618,6 +7157,16 @@ impl Builder {
                         if !entry.includes_written.contains(&pair) {
                             entry.includes_written.push(pair);
                         }
+                        if let Some(q) = qual {
+                            let file = self.current_definition_file();
+                            Self::track_clause_in(
+                                &mut self.definition_tracking.mixin_clauses,
+                                q,
+                                w,
+                                enclosing,
+                                file,
+                            );
+                        }
                     }
                 }
                 Node::Prepend(pre) => {
@@ -6641,6 +7190,16 @@ impl Builder {
                         if !entry.prepends_written.contains(&pair) {
                             entry.prepends_written.push(pair);
                         }
+                        if let Some(q) = qual {
+                            let file = self.current_definition_file();
+                            Self::track_clause_in(
+                                &mut self.definition_tracking.mixin_clauses,
+                                q,
+                                w,
+                                enclosing,
+                                file,
+                            );
+                        }
                     }
                 }
                 Node::Extend(ext) => {
@@ -6663,6 +7222,16 @@ impl Builder {
                         let pair = (w, enclosing.to_vec());
                         if !entry.extends_written.contains(&pair) {
                             entry.extends_written.push(pair);
+                        }
+                        if let Some(q) = qual {
+                            let file = self.current_definition_file();
+                            Self::track_clause_in(
+                                &mut self.definition_tracking.extend_clauses,
+                                q,
+                                w,
+                                enclosing,
+                                file,
+                            );
                         }
                     }
                 }
