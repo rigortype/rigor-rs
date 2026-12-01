@@ -178,6 +178,7 @@ pub(crate) fn raise_non_exception_diagnostics(
             receiver_classes: None,
 
             method_name: Some(method),
+            project_definition_site: None,
         }));
     }
 }

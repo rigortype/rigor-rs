@@ -3424,7 +3424,7 @@ fn has_rbs(dir: &Path) -> bool {
 
 /// `File.absolute_path(path, dir)`: joined onto `dir` when relative, then
 /// `.`/`..` folded lexically (no filesystem access).
-fn lexical_absolute(path: &Path, dir: &Path) -> std::path::PathBuf {
+pub(crate) fn lexical_absolute(path: &Path, dir: &Path) -> std::path::PathBuf {
     use std::path::Component;
     let joined = if path.is_absolute() { path.to_path_buf() } else { dir.join(path) };
     let mut out = std::path::PathBuf::from("/");

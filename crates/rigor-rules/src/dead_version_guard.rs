@@ -184,6 +184,7 @@ mod tests {
             receiver_classes: None,
 
             method_name: None,
+            project_definition_site: None,
         };
         let kept = filter_dead_version_guard_arms_with(
             vec![diag("call.undefined-method"), diag("suppression.unknown-rule")],

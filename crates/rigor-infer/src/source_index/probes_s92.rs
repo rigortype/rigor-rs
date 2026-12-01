@@ -572,7 +572,7 @@ fn build_project_legacy(asts: &[&LoweredAst], core: &CoreIndex) -> SourceIndex {
             &def_root_cx(),
         );
         file_orphan_defs(ast, &declared, &visited, &mut tables);
-        for (key, new_name, old_name) in std::mem::take(&mut tables.pending_aliases) {
+        for (key, new_name, old_name, _) in std::mem::take(&mut tables.pending_aliases) {
             if tables.def_names.get(&key).is_some_and(|defs| defs.contains(&old_name)) {
                 tables.def_names.entry(key.clone()).or_default().insert(new_name.clone());
                 tables

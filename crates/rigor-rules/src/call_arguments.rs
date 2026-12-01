@@ -116,6 +116,7 @@ pub(crate) fn check_wrong_arity(
         receiver_type: Some(class_name.to_string()),
 receiver_classes: Some(vec![class_name.to_string()]),
         method_name: Some(method.to_string()),
+        project_definition_site: None,
     })
 }
 
@@ -890,6 +891,7 @@ pub(crate) fn check_argument_type_mismatch(
         receiver_type: Some(class_name.clone()),
 receiver_classes: Some(vec![class_name]),
         method_name: Some(method.to_string()),
+        project_definition_site: None,
     })
 }
 

@@ -457,6 +457,11 @@ pub struct Harvest {
     /// cross-file `discovered_methods` (`subtract_def_methods`: a cross-file
     /// `def` is the ADR-17 monkey-patch case the check surfaces).
     def_names: HashMap<String, HashSet<String>>,
+    /// Pass 1d, ADR-17 provenance (rigor-rs#185): owner → instance-kind
+    /// name → the 1-based line of the `def` holding this file's slot (the
+    /// last writer; a def-backed alias names the `def` it copied) ⇒
+    /// index-aligned [`SourceIndex::file_def_sites`].
+    def_sites: HashMap<String, HashMap<String, usize>>,
     /// Pass 1d, per-file half: this file's own instance-kind existence
     /// overlay (defs AND macros) plus its `Object`-owner slice — replays
     /// index-aligned into [`SourceIndex::file_defs`].
@@ -794,6 +799,17 @@ pub struct SourceIndex {
     /// as `file` into [`Self::is_toplevel_def`] /
     /// [`Self::project_declares_method`].
     file_defs: Vec<FileDefs>,
+    /// rigor-rs#185 — each file's instance-def lines (see `Harvest::def_sites`),
+    /// index-aligned with [`Self::file_defs`]. Folded into
+    /// [`Self::def_sources`] by [`Self::resolve_def_sources`].
+    file_def_sites: Vec<HashMap<String, HashMap<String, usize>>>,
+    /// rigor-rs#185 — the reference's `discovered_def_sources`: owner →
+    /// instance method → the FIRST-seen `"path:line"` over the discovery
+    /// walk's file order (`merge_discovered_defs`'s `||=`). Empty until the
+    /// driver supplies that order and spelling ([`Self::resolve_def_sources`]);
+    /// an index built without it (LSP, single-file builds) names no site,
+    /// as the reference's prebuilt path does.
+    def_sources: HashMap<String, HashMap<String, String>>,
     /// Analyzed file [`rigor_parse::FileKey`] → its index in
     /// [`Self::file_defs`], built alongside the vector in [`Self::merge`].
     file_index: HashMap<FileKey, usize>,

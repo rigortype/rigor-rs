@@ -15,6 +15,7 @@ fn diag(rule_id: &'static str, severity: Severity, message: &str) -> Diagnostic 
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     }
 }
 

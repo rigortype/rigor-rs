@@ -2198,6 +2198,7 @@ mod tests {
             receiver_type: None,
             receiver_classes: None,
             method_name: None,
+            project_definition_site: None,
         }
     }
 

@@ -161,9 +161,21 @@ impl SourceIndex {
         // folds an alias through the shared def node, so `T.new.cb_al` types
         // `upcase`'s return, not Dynamic (issue #187).
         let mut adopted: Vec<(String, String, String)> = Vec::new();
-        for (key, new_name, old_name) in std::mem::take(&mut tables.pending_aliases) {
+        for (key, new_name, old_name, at) in std::mem::take(&mut tables.pending_aliases) {
             if tables.def_names.get(&key).is_some_and(|defs| defs.contains(&old_name)) {
                 tables.def_names.entry(key.clone()).or_default().insert(new_name.clone());
+                // rigor-rs#185 — `settle_alias_slot`: the alias copies the def
+                // its old name held AT the alias (the latest write before it),
+                // so the new name's site is that def's line. An alias written
+                // before any `def` of its old name copies nothing.
+                let sites = tables.def_sites.entry(key.clone()).or_default();
+                let copied = sites
+                    .get(&old_name)
+                    .and_then(|w| w.iter().filter(|(o, _)| *o < at).max_by_key(|(o, _)| *o))
+                    .map(|&(_, line)| line);
+                if let Some(line) = copied {
+                    sites.entry(new_name.clone()).or_default().push((at, line));
+                }
                 tables
                     .file_methods
                     .entry(key.clone())
@@ -178,6 +190,19 @@ impl SourceIndex {
         h.toplevel_defs = std::mem::take(&mut tables.toplevel);
         h.macro_methods = std::mem::take(&mut tables.macro_methods);
         h.def_names = std::mem::take(&mut tables.def_names);
+        // `record_def_node`'s later-wins slot: the last writer per name.
+        h.def_sites = std::mem::take(&mut tables.def_sites)
+            .into_iter()
+            .map(|(owner, names)| {
+                let lines = names
+                    .into_iter()
+                    .filter_map(|(name, w)| {
+                        w.into_iter().max_by_key(|(o, _)| *o).map(|(_, line)| (name, line))
+                    })
+                    .collect();
+                (owner, lines)
+            })
+            .collect();
         h.singleton_methods = std::mem::take(&mut tables.singleton_methods);
         h.file_defs = FileDefs {
             toplevel: std::mem::take(&mut tables.file_toplevel),
@@ -578,6 +603,7 @@ impl SourceIndex {
                     .extend(defs.iter().cloned());
             }
             idx.file_defs.push(h.file_defs.clone());
+            idx.file_def_sites.push(h.def_sites.clone());
             for (method, indices) in &h.mutated_params {
                 idx.mutated_params
                     .entry(method.clone())

@@ -218,6 +218,7 @@ fn unknown_suppression_rule_diagnostic(marker: &str, token: &str, offset: usize)
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     }
 }
 
@@ -237,6 +238,7 @@ fn unknown_suppression_marker_diagnostic(marker: &str, offset: usize) -> Diagnos
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     }
 }
 
@@ -255,5 +257,6 @@ fn empty_suppression_diagnostic(marker: &str, offset: usize) -> Diagnostic {
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     }
 }

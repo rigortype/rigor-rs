@@ -283,6 +283,7 @@ fn check_shadowed(
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     })
 }
 

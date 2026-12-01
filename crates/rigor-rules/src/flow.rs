@@ -83,6 +83,7 @@ pub(crate) fn check_always_truthy(
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     })
 }
 
@@ -186,6 +187,7 @@ pub(crate) fn check_unreachable_branch(
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     })
 }
 
@@ -278,6 +280,7 @@ pub(crate) fn check_always_raises(
         receiver_classes: None,
 
         method_name: Some(method.to_string()),
+        project_definition_site: None,
     })
 }
 
@@ -615,6 +618,7 @@ pub(crate) fn dead_assignments_in_def(
             receiver_classes: None,
 
             method_name: None,
+            project_definition_site: None,
         }));
     }
 }
@@ -701,6 +705,7 @@ pub(crate) fn duplicate_hash_key_diagnostics(
                     receiver_classes: None,
 
                     method_name: None,
+                    project_definition_site: None,
                 })),
                 None => {
                     seen.insert(&key.tag, key.line);
@@ -765,6 +770,7 @@ fn gather_returns_in_ensure(
                 receiver_classes: None,
 
                 method_name: None,
+                project_definition_site: None,
             }));
             // The reference falls through to descend the return's children.
             for &v in values {
