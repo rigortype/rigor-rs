@@ -1481,6 +1481,7 @@ impl Config {
     /// bundle `sig/`, no `rbs collection` copy, not a project path gem —
     /// de-duplicated (an explicit entry is never double-added). With no
     /// lockfile this equals the activating `plugins:` entries.
+    #[cfg(test)]
     #[must_use]
     pub fn effective_plugins(&self, project_root: &Path) -> Vec<String> {
         let (mut plugins, overlays) = self.effective_plugin_sets(project_root);
@@ -1488,7 +1489,7 @@ impl Config {
         plugins
     }
 
-    /// [`Self::effective_plugins`] split into the activating `plugins:`
+    /// The effective plugin id set, split into the activating `plugins:`
     /// entries and the auto-detected ADR-72 overlays not already among them
     /// — the two load differently once a file stands down (issue #170).
     #[must_use]
