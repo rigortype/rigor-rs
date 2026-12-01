@@ -645,6 +645,27 @@ impl<'i> Typer<'i> {
                     for name in &bound {
                         btenv.remove(name.as_str());
                     }
+                    // rigor-rs#493 item 1 — the loop back edge. A captured
+                    // local the body REBINDS reaches an earlier use on a
+                    // later run: the reference's ADR-56 write-back
+                    // (`write_back_block_captures`,
+                    // `statement_evaluator.rb:7415`) records the block's
+                    // scopes from a pass entered at the converged binding —
+                    // the pre-call seed joined with every exit — so
+                    // `c = [1]; 3.times { c.nope; c = [2] }` reads
+                    // `[1] | [2]` at `c.nope`, a union this pass never
+                    // models. Enter the body with every such name unbound
+                    // (a decline); the rebind itself re-binds it for the
+                    // uses after it in the same pass. Shadowed writes to a
+                    // block-bound name are already out of `ctx.rebinds`
+                    // (unsorted, so a scan rather than `writes_within`).
+                    if let Some(body_span) = span_hull(ast, block_body) {
+                        for (wspan, name) in ctx.rebinds {
+                            if body_span.0 <= wspan.0 && wspan.1 <= body_span.1 {
+                                btenv.remove(name.as_str());
+                            }
+                        }
+                    }
                     self.coll_flow_scope(ast, block_body, &mut btenv, ctx, interner, out, true);
                     // … then every write the call span contains widens (a block
                     // REBIND of a captured local is visible outside and kills the

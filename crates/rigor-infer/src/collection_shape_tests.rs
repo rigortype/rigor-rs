@@ -285,6 +285,31 @@ fn coll_m15_block_rebind_silent() {
     );
 }
 
+/// rigor-rs#493 item 1: a block body that rebinds a captured local reaches
+/// a use EARLIER in the body on a later run (the reference's ADR-56
+/// write-back records the body from the converged `[1] | [2]` entry), so
+/// that use declines. A use after the rebind in the same pass, a block that
+/// rebinds only another local, and a rebind of a block-bound name still fire.
+#[test]
+fn coll_block_back_edge_rebind_declines_earlier_use() {
+    for src in [
+        &b"def m\n  c = [1]\n  3.times { c.zzz; c = [2] }\nend\n"[..],
+        b"def m\n  c = [1]\n  [1].each { c.zzz; c = [c] }\nend\n",
+        b"def m\n  c = { a: 1 }\n  [1].each { c.zzz; c = { b: 2 } if c }\nend\n",
+        b"c = [1]\n3.times { c.zzz; c = [2] }\n",
+    ] {
+        assert_eq!(snap(src, "zzz"), None, "{}", String::from_utf8_lossy(src));
+    }
+    for src in [
+        &b"def m\n  c = [1]\n  3.times { c = [2]; c.zzz }\nend\n"[..],
+        b"def m\n  c = [1]\n  3.times { c.zzz }\nend\n",
+        b"def m\n  c = [1]\n  3.times { x = 1; c.zzz; x = [2] }\nend\n",
+        b"def m\n  c = [1]\n  3.times { |x| c.zzz; x = [2] }\nend\n",
+    ] {
+        assert_eq!(snap(src, "zzz"), Some("Array"), "{}", String::from_utf8_lossy(src));
+    }
+}
+
 /// m18 — LOAD-BEARING: a `case`-contained mutation on a NOT-yet-widened seed
 /// leaves `Tuple[] | Array[…]` after the reference's `Scope#join`, and
 /// `receiver_descriptor` has no `Type::Union` arm, so the reference is
