@@ -15,6 +15,16 @@ use crate::ruby_prism::{self, Node as PrismNode};
 pub(crate) struct Recovered<'pr> {
     pub(crate) node: PrismNode<'pr>,
     pub(crate) bound: Vec<String>,
+    /// The ENCLOSING locals an unentered closure on the crossed chain writes
+    /// (rigor-rs#493). The reference's evaluator never enters a `super` /
+    /// forwarding-`super` block, nor a lambda in a never-evaluated operand;
+    /// its scope walk records such a closure from `closure_scope`
+    /// (`scope_indexer.rb`), which rebinds every bound local the closure
+    /// writes (`OperandEffects.written_variables`, nested closures included)
+    /// to `Dynamic[top]`. So `c = [1]; super { c.nope; c = [2] }` reads
+    /// `Dynamic[top]` at `c.nope` and is silent. A flow pass descending the
+    /// child drops these names from its env (a decline).
+    pub(crate) widened: Vec<String>,
     /// Whether the walk reached this node inside a scope-JOINING
     /// construct — a `rescue` modifier's arm, an `&&`/`||` right
     /// operand, an `if`/`case`/`in` arm, a loop body, a
@@ -197,6 +207,13 @@ fn collect_recoverable<'pr>(
         /// currently inside — a recovered child's closure-shadow set
         /// (rigor-rs#137).
         bound: Vec<String>,
+        /// The enclosing locals the unentered closures on the crossed chain
+        /// write — see [`Recovered::widened`].
+        widened: Vec<String>,
+        /// The `super` / forwarding-`super` block the walk will cross next,
+        /// by span: the reference never enters it (see
+        /// [`Recovered::widened`]).
+        unentered_block: Option<(usize, usize)>,
         /// Depth of scope-JOINING constructs the walk is inside — see
         /// [`Recovered::joined`]. Seeded by the caller's mark so nested
         /// recovery under a joined carrier stays joined.
@@ -231,6 +248,7 @@ fn collect_recoverable<'pr>(
             self.out.push(Recovered {
                 node,
                 bound: self.bound.clone(),
+                widened: self.widened.clone(),
                 joined: self.joined > 0,
                 blocked: self.blocked > 0,
                 iterative: self.iterative > 0,
@@ -259,6 +277,24 @@ fn collect_recoverable<'pr>(
         /// or never evaluates it — see [`Recovered::blocked`]. The join
         /// mark is cleared too: an inner joiner cannot re-arm a widening
         /// that never reaches the merge.
+        /// [`Self::suppressed_subtree`] for a `def` / `class` / `module` /
+        /// `class <<` body, with its `locals` shadowing the enclosing scope
+        /// (added to [`Recovered::bound`]).
+        fn fresh_scope(
+            &mut self,
+            locals: &ruby_prism::ConstantList<'pr>,
+            f: impl FnOnce(&mut Self),
+        ) {
+            let mark = self.bound.len();
+            self.bound.extend(
+                locals
+                    .iter()
+                    .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned()),
+            );
+            self.suppressed_subtree(f);
+            self.bound.truncate(mark);
+        }
+
         fn blocked_subtree(&mut self, f: impl FnOnce(&mut Self)) {
             let saved = std::mem::replace(&mut self.joined, 0);
             self.blocked += 1;
@@ -488,6 +524,12 @@ fn collect_recoverable<'pr>(
         // position outside any iterated body (`super { h[:a] ||= 1 }` — the
         // oracle fires) no writeback applies (rigor-rs#312).
         fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let wmark = self.widened.len();
+            let loc = node.location();
+            if self.unentered_block == Some((loc.start_offset(), loc.end_offset())) {
+                self.unentered_block = None;
+                self.widened.extend(closure_written_locals(&node.as_node()));
+            }
             let mark = self.bound.len();
             self.bound.extend(
                 node.locals()
@@ -508,8 +550,15 @@ fn collect_recoverable<'pr>(
                 self.iterative -= 1;
             }
             self.bound.truncate(mark);
+            self.widened.truncate(wmark);
         }
         fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            // A lambda in a never-evaluated operand (`super(-> { … })`,
+            // `yield(-> { … })`) is never entered either.
+            let wmark = self.widened.len();
+            if self.blocked > 0 {
+                self.widened.extend(closure_written_locals(&node.as_node()));
+            }
             let mark = self.bound.len();
             self.bound.extend(
                 node.locals()
@@ -527,6 +576,7 @@ fn collect_recoverable<'pr>(
                 self.iterative -= 1;
             }
             self.bound.truncate(mark);
+            self.widened.truncate(wmark);
         }
         fn visit_local_variable_read_node(
             &mut self,
@@ -981,13 +1031,25 @@ fn collect_recoverable<'pr>(
         // widen nor narrow an enclosing local (operand reads are still
         // recovered — `flow.dead-assignment` counts them).
         fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+            let saved = self.unentered_block.take();
+            if let Some(block) = node.block().filter(|b| b.as_block_node().is_some()) {
+                let loc = block.location();
+                self.unentered_block = Some((loc.start_offset(), loc.end_offset()));
+            }
             self.blocked_subtree(|c| ruby_prism::visit_super_node(c, node));
+            self.unentered_block = saved;
         }
         fn visit_forwarding_super_node(
             &mut self,
             node: &ruby_prism::ForwardingSuperNode<'pr>,
         ) {
+            let saved = self.unentered_block.take();
+            if let Some(block) = node.block() {
+                let loc = block.location();
+                self.unentered_block = Some((loc.start_offset(), loc.end_offset()));
+            }
             self.blocked_subtree(|c| ruby_prism::visit_forwarding_super_node(c, node));
+            self.unentered_block = saved;
         }
         fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
             self.blocked_subtree(|c| ruby_prism::visit_yield_node(c, node));
@@ -1012,20 +1074,28 @@ fn collect_recoverable<'pr>(
         // Descending keeps the write's operand reads reachable without
         // inventing a `Node::IndexWrite` that would widen a same-named
         // outer local.
+        //
+        // A fresh local scope's `locals` are its own, like a crossed
+        // closure's: they join `bound`, so a read or write of one never
+        // reaches a same-named enclosing local (rigor-rs#493 —
+        // `c = [1]; super { def q; c = [1]; c.nope; end }` is silent on the
+        // oracle, and the flattened `c.nope` used to read the outer `[1]`).
         fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-            self.suppressed_subtree(|c| ruby_prism::visit_def_node(c, node));
+            self.fresh_scope(&node.locals(), |c| ruby_prism::visit_def_node(c, node));
         }
         fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-            self.suppressed_subtree(|c| ruby_prism::visit_class_node(c, node));
+            self.fresh_scope(&node.locals(), |c| ruby_prism::visit_class_node(c, node));
         }
         fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-            self.suppressed_subtree(|c| ruby_prism::visit_module_node(c, node));
+            self.fresh_scope(&node.locals(), |c| ruby_prism::visit_module_node(c, node));
         }
         fn visit_singleton_class_node(
             &mut self,
             node: &ruby_prism::SingletonClassNode<'pr>,
         ) {
-            self.suppressed_subtree(|c| ruby_prism::visit_singleton_class_node(c, node));
+            self.fresh_scope(&node.locals(), |c| {
+                ruby_prism::visit_singleton_class_node(c, node)
+            });
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             if self.suppress_calls {
@@ -1076,6 +1146,8 @@ fn collect_recoverable<'pr>(
         out: &mut out,
         suppress_calls,
         bound: Vec::new(),
+        widened: Vec::new(),
+        unentered_block: None,
         joined: u32::from(marks.joined),
         blocked: u32::from(marks.blocked),
         iterative: u32::from(marks.iterative),
@@ -1431,4 +1503,87 @@ fn has_targeted_jump(node: &PrismNode<'_>, want: Jump) -> bool {
     let mut scan = Scan { found: false, want };
     scan.visit(node);
     scan.found
+}
+
+/// `OperandEffects.written_variables` restricted to locals, over a closure:
+/// the ENCLOSING locals `closure` writes — every local write whose `depth`
+/// reaches past the closures crossed to it (`depth >= nesting`, the closure
+/// itself counting as one), nested blocks and lambdas included, never
+/// descending a `def` / `class` / `module` / `class <<` / `defined?`
+/// (`OPAQUE_NODES`). Used for the reference's `closure_scope` widening
+/// (rigor-rs#493; see [`Recovered::widened`]).
+fn closure_written_locals(closure: &PrismNode<'_>) -> Vec<String> {
+    use ruby_prism::Visit;
+    struct Written {
+        nesting: u32,
+        names: Vec<String>,
+    }
+    impl Written {
+        fn note(&mut self, depth: u32, name: &[u8]) {
+            if depth >= self.nesting {
+                let name = String::from_utf8_lossy(name).into_owned();
+                if !self.names.contains(&name) {
+                    self.names.push(name);
+                }
+            }
+        }
+    }
+    impl<'pr> Visit<'pr> for Written {
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.nesting += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.nesting -= 1;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.nesting += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.nesting -= 1;
+        }
+        fn visit_local_variable_write_node(
+            &mut self,
+            node: &ruby_prism::LocalVariableWriteNode<'pr>,
+        ) {
+            self.note(node.depth(), node.name().as_slice());
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(
+            &mut self,
+            node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+        ) {
+            self.note(node.depth(), node.name().as_slice());
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(
+            &mut self,
+            node: &ruby_prism::LocalVariableOrWriteNode<'pr>,
+        ) {
+            self.note(node.depth(), node.name().as_slice());
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(
+            &mut self,
+            node: &ruby_prism::LocalVariableAndWriteNode<'pr>,
+        ) {
+            self.note(node.depth(), node.name().as_slice());
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_target_node(
+            &mut self,
+            node: &ruby_prism::LocalVariableTargetNode<'pr>,
+        ) {
+            self.note(node.depth(), node.name().as_slice());
+        }
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(
+            &mut self,
+            _node: &ruby_prism::SingletonClassNode<'pr>,
+        ) {
+        }
+        fn visit_defined_node(&mut self, _node: &ruby_prism::DefinedNode<'pr>) {}
+    }
+    let mut w = Written { nesting: 0, names: Vec::new() };
+    w.visit(closure);
+    w.names
 }

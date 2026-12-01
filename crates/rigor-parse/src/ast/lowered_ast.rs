@@ -134,6 +134,13 @@ pub struct LoweredAst {
     /// instead (rigor-rs#137, upstream rigor#1245). The names still shadow the
     /// enclosing scope for every node under the recovered child.
     closure_bindings: Vec<(u32, Vec<String>)>,
+    /// `(arena id, widened names)` for recovered children a wrapper's
+    /// recovery walk reached by crossing an UNENTERED closure — a `super` /
+    /// forwarding-`super` block, or a lambda in a never-evaluated operand.
+    /// The reference's scope walk records such a closure with every enclosing
+    /// local it writes rebound to `Dynamic[top]` (`closure_scope`,
+    /// rigor-rs#493). Sorted by id; boxed to keep `LoweredAst` small.
+    closure_widened: Box<[(u32, Vec<String>)]>,
     /// Upstream v0.4.1 — the ancestry facts the direct-statement harvest
     /// cannot vouch for ([`AncestryFacts`]). Boxed: one pointer on the AST.
     ancestry_facts: Box<AncestryFacts>,
@@ -610,6 +617,20 @@ impl LoweredAst {
         &self.closure_bindings
     }
 
+    /// The enclosing locals an unentered closure crossed to reach recovered
+    /// child `id` writes — empty unless `id` was lowered under a `super` /
+    /// forwarding-`super` block or a lambda in a never-evaluated operand that
+    /// writes an enclosing local. The reference reads each such local as
+    /// `Dynamic[top]` everywhere under `id` (`closure_scope`), so a flow pass
+    /// descending `id` must drop these names from its env (rigor-rs#493).
+    pub fn closure_widened_names(&self, id: NodeId) -> &[String] {
+        self.closure_widened
+            .binary_search_by_key(&id.0, |(k, _)| *k)
+            .ok()
+            .map(|i| self.closure_widened[i].1.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// The bound names recorded for recovered child `id` — empty unless `id`
     /// was lowered under a crossed block/lambda. A flow pass descending `id`
     /// must first drop these names from its env: the local they name inside is
@@ -686,6 +707,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         rescue_modifier_fallbacks: Vec::new(),
         else_carriers: Vec::new(),
         closure_bindings: Vec::new(),
+        closure_widened: Vec::new(),
         recovery_joined: 0,
         recovery_blocked: 0,
         recovery_iterative: 0,
@@ -767,6 +789,12 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         .map(|(id, bound)| (id.0, bound))
         .collect();
     closure_bindings.sort_unstable_by_key(|(id, _)| *id);
+    let mut closure_widened: Vec<(u32, Vec<String>)> = builder
+        .closure_widened
+        .into_iter()
+        .map(|(id, names)| (id.0, names))
+        .collect();
+    closure_widened.sort_unstable_by_key(|(id, _)| *id);
     LoweredAst {
         nodes: builder.nodes,
         root,
@@ -784,6 +812,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
             v.into_boxed_slice()
         },
         closure_bindings,
+        closure_widened: closure_widened.into_boxed_slice(),
         ancestry_facts,
     }
 }
