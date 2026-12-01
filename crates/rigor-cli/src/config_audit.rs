@@ -647,11 +647,11 @@ mod tests {
         }
     }
 
-    // Issue #476, oracle-probed at v0.4.7: a non-String key warns by its
-    // Psych `to_s`; a key whose `to_s` collides with an earlier one warns
-    // once; a String key whose plain spelling Psych reads as another type
-    // (and a `0o` spelling the typed value cannot tell from `15`) is settled
-    // by the written text or left out.
+    // Issue #476, oracle-probed: a non-String key warns by its Psych `to_s`;
+    // a key whose `to_s` collides with an earlier one warns once (`on:` is
+    // `true`). Since #156 the keys are Psych-typed, so `1_000` warns
+    // `"1000"` and a quoted `"on"` warns as itself — upstream's output
+    // byte for byte (oracle probe, pin of issue #156).
     #[test]
     fn non_string_override_keys_warn_by_to_s() {
         let dir = std::env::temp_dir().join(format!("rigor_audit_keys_{}", std::process::id()));
@@ -670,7 +670,7 @@ mod tests {
                     (if this is a plugin's rule, write it as `plugin.<id>.<rule>`)";
         let want: Vec<String> = [
             r#""1""#, r#""""#, r#""1.5""#, r#""1e3""#, r#""1.0e+20""#, r#""NaN""#, r#""true""#,
-            r#""31""#, r#""0o17""#, r#""7""#, r#""a\#{b}""#,
+            r#""31""#, r#""0o17""#, r#""7""#, r#""1000""#, r#""on""#, r#""a\#{b}""#,
         ]
         .iter()
         .map(|k| format!("severity_overrides: {k}{hint}"))

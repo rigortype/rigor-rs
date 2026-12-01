@@ -1,5 +1,7 @@
 //! `YAML.safe_load_file(path, permitted_classes: [Symbol])` for the baseline
-//! loader (issue #327).
+//! loader (issue #327), and `YAML.safe_load_file(path, aliases: false)` —
+//! no permitted classes — for `.rigor.yml` and its `includes:`
+//! ([`visit_config`], issue #156).
 //!
 //! The baseline file is interchangeable with the reference's
 //! `.rigor-baseline.yml`, which `Rigor::Analysis::Baseline.load` reads with a
@@ -143,8 +145,8 @@ impl Partial {
 /// but the caller treats `None` as one anyway).
 ///
 /// # Safety note
-/// Same libyaml contract as `config::psych_error`: the boxed parser owns a
-/// pointer to itself, `text` outlives it, every event is deleted after it is
+/// The boxed parser owns a pointer to itself
+/// (`yaml_parser_set_input_string` stores it), so it must not move; `text` outlives it, every event is deleted after it is
 /// read, and the error strings are copied out before `yaml_parser_delete`.
 pub(crate) fn parse_first_document(text: &str) -> Result<Raw, SyntaxError> {
     let mut parser = Box::new(MaybeUninit::<unsafe_libyaml::yaml_parser_t>::uninit());
@@ -296,12 +298,25 @@ unsafe fn c_string(ptr: *const i8) -> Option<String> {
 pub(crate) fn load(text: &str, label: &str) -> Result<Loaded, String> {
     let raw = parse_first_document(text)
         .map_err(|e| format!("Psych::SyntaxError: {}", e.message(label)))?;
-    visit(&raw)
+    visit(&raw, true)
+}
+
+/// The `.rigor.yml` visitor pass — `YAML.safe_load_file(path, aliases:
+/// false)` with NO `permitted_classes` (`Configuration.read_yaml`, issue
+/// #156): the same walk as [`load`]'s, except that every arm the baseline's
+/// `permitted_classes: [Symbol]` lets through — a plain `:sym`, `!ruby/sym`,
+/// `!ruby/class Symbol`, a `Symbol`-named collection or `!str:` tag — dies
+/// `Psych::DisallowedClass: Tried to load unspecified class: Symbol`. The
+/// caller has already parsed `raw` with [`parse_first_document`], so a
+/// syntax error outranks every death here, as `safe_load` parses whole
+/// before it walks.
+pub(crate) fn visit_config(raw: &Raw) -> Result<Loaded, String> {
+    visit(raw, false)
 }
 
 /// `accept` one node — `NoAliasRuby#visit_Psych_Nodes_Alias` first, then the
 /// kind's arm.
-fn visit(node: &Raw) -> Result<Loaded, String> {
+fn visit(node: &Raw, sy: bool) -> Result<Loaded, String> {
     match node {
         Raw::Alias => Err("Psych::AliasesNotEnabled: Alias parsing was not enabled. \
                           To enable it, pass `aliases: true` to `Psych::load` or \
@@ -313,10 +328,68 @@ fn visit(node: &Raw) -> Result<Loaded, String> {
             tag.as_deref(),
             value,
             !*quoted,
+            sy,
         )?)),
-        Raw::Seq { tag, items } => visit_seq(tag.as_deref(), items),
-        Raw::Map { tag, pairs } => visit_map(tag.as_deref(), pairs),
+        Raw::Seq { tag, items } => visit_seq(tag.as_deref(), items, sy),
+        Raw::Map { tag, pairs } => visit_map(tag.as_deref(), pairs, sy),
     }
+}
+
+/// `accept(nil)` — an odd `each_slice(2)` tail or an empty `!omap` element:
+/// `Visitor#visit` dispatches on `NilClass`, a method `NoAliasRuby` lacks
+/// (Ruby 4.0's NoMethodError wording, oracle-probed).
+const NIL_VISIT: &str =
+    "NoMethodError: undefined method 'visit_NilClass' for an instance of Psych::Visitors::NoAliasRuby";
+
+/// Ruby 4.0's NoMethodError receiver phrase: `nil`/`true`/`false` name the
+/// value, everything else `an instance of <Class>`.
+fn nomethod_receiver(v: &Loaded) -> String {
+    match v {
+        Loaded::Scalar(PsychScalar::Nil) => "nil".to_string(),
+        Loaded::Scalar(PsychScalar::Bool(b)) => b.to_string(),
+        other => format!("an instance of {}", other.class_name()),
+    }
+}
+
+/// `class_loader.symbolize(name)` (`revive_data_members`): the restricted
+/// loader's `symbol` permission check runs first — `DisallowedClass:
+/// Symbol` under the config's empty `permitted_classes` — then
+/// `name.to_sym`, which only a String or Symbol answers.
+fn symbolize(name: &Loaded, sy: bool) -> Result<(), String> {
+    if !sy {
+        return Err(disallowed("Symbol"));
+    }
+    match name {
+        Loaded::Scalar(PsychScalar::Str(_) | PsychScalar::Symbol(_)) => Ok(()),
+        other => Err(format!(
+            "NoMethodError: undefined method 'to_sym' for {}",
+            nomethod_receiver(other)
+        )),
+    }
+}
+
+/// `receiver.instance_variable_set(name, v)`: the NAME is checked first —
+/// a non-String/Symbol is a `TypeError`, an invalid `@name` a `NameError`
+/// — then a frozen receiver (`nil` here) raises `FrozenError`.
+fn ivar_set(name: &Loaded, frozen_nil: bool) -> Result<(), String> {
+    let text = match name {
+        Loaded::Scalar(PsychScalar::Str(s) | PsychScalar::Symbol(s)) => s,
+        other => {
+            return Err(format!(
+                "TypeError: {} is not a symbol nor a string",
+                other.inspect()
+            ))
+        }
+    };
+    if !valid_ivar_name(text) {
+        return Err(format!(
+            "NameError: '{text}' is not allowed as an instance variable name"
+        ));
+    }
+    if frozen_nil {
+        return Err("FrozenError: can't modify frozen NilClass: nil".to_string());
+    }
+    Ok(())
 }
 
 /// `Psych::DisallowedClass` — `Tried to load unspecified class: X`.
@@ -327,7 +400,7 @@ fn disallowed(name: &str) -> String {
 /// `visit_Psych_Nodes_Sequence`: `!omap` and `/^!(?:seq|ruby\/array):(.*)$/`
 /// have their own arms; every other tag falls to `register_empty` — a plain
 /// Array whose children still visit in order.
-fn visit_seq(tag: Option<&str>, items: &[Raw]) -> Result<Loaded, String> {
+fn visit_seq(tag: Option<&str>, items: &[Raw], sy: bool) -> Result<Loaded, String> {
     match tag {
         Some("!omap") | Some("tag:yaml.org,2002:omap") => {
             // `Psych::Omap.new` needs no class permission; each element then
@@ -344,17 +417,17 @@ fn visit_seq(tag: Option<&str>, items: &[Raw]) -> Result<Loaded, String> {
                     ),
                     Raw::Scalar { .. } | Raw::Alias => {
                         return Err(
-                            "NoMethodError: undefined method `first' for nil".to_string()
+                            "NoMethodError: undefined method 'first' for nil".to_string()
                         );
                     }
                 };
                 let (Some(k), Some(v)) = (first, last) else {
                     return Err(
-                        "NoMethodError: undefined method `accept' for nil".to_string()
+                        NIL_VISIT.to_string()
                     );
                 };
-                let key = visit(k)?;
-                let val = visit(v)?;
+                let key = visit(k, sy)?;
+                let val = visit(v, sy)?;
                 insert(&mut pairs, key, val);
             }
             Ok(Loaded::Map(pairs))
@@ -366,8 +439,8 @@ fn visit_seq(tag: Option<&str>, items: &[Raw]) -> Result<Loaded, String> {
                     // name is `nil.allocate`, `Symbol` allocates (TypeError),
                     // anything else dies `DisallowedClass`.
                     return Err(if name.is_empty() {
-                        "NoMethodError: undefined method `allocate' for nil".to_string()
-                    } else if name == "Symbol" {
+                        "NoMethodError: undefined method 'allocate' for nil".to_string()
+                    } else if name == "Symbol" && sy {
                         "TypeError: allocator undefined for Symbol".to_string()
                     } else {
                         disallowed(name)
@@ -376,14 +449,14 @@ fn visit_seq(tag: Option<&str>, items: &[Raw]) -> Result<Loaded, String> {
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(visit(item)?);
+                out.push(visit(item, sy)?);
             }
             Ok(Loaded::Seq(out))
         }
         None => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(visit(item)?);
+                out.push(visit(item, sy)?);
             }
             Ok(Loaded::Seq(out))
         }
@@ -395,15 +468,15 @@ fn visit_seq(tag: Option<&str>, items: &[Raw]) -> Result<Loaded, String> {
 /// that walk children first (`!ruby/exception`, `!ruby/data`, the `!str`
 /// family, `!ruby/hash-with-ivars`) are modeled in that order. Any
 /// non-arm tag falls to `else` — a plain `revive_hash`.
-fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
+fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded, String> {
     let Some(t) = tag else {
-        return revive_hash(pairs);
+        return revive_hash(pairs, sy);
     };
     // `/^!map:(.*)$/` / `/^!ruby\/hash:(.*)$/` — `resolve_class($1).allocate`
     // before children.
     for prefix in ["!map:", "!ruby/hash:"] {
         if let Some(name) = t.strip_prefix(prefix) {
-            return Err(allocate_or_disallowed(name));
+            return Err(allocate_or_disallowed(name, sy));
         }
     }
     match t {
@@ -413,7 +486,7 @@ fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> 
         // `/^!ruby\/marshalable:(.*)$/` — `resolve_class(name).allocate`
         // before children.
         _ if t.starts_with("!ruby/marshalable:") => {
-            Err(allocate_or_disallowed(&t["!ruby/marshalable:".len()..]))
+            Err(allocate_or_disallowed(&t["!ruby/marshalable:".len()..], sy))
         }
         // `/^!ruby\/struct:?(.*)?$/` — the colon is OPTIONAL upstream
         // (`!ruby/structure` names `ure`). `nil`/`""` names skip
@@ -424,7 +497,7 @@ fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> 
             );
             Err(if name.is_empty() {
                 disallowed("Struct")
-            } else if name == "Symbol" {
+            } else if name == "Symbol" && sy {
                 "TypeError: allocator undefined for Symbol".to_string()
             } else {
                 disallowed(name)
@@ -439,8 +512,8 @@ fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> 
             match name {
                 "Complex" => Err(disallowed("Complex")),
                 "Rational" => Err(disallowed("Rational")),
-                "Hash" => revive_hash(pairs),
-                "Symbol" => Err("TypeError: allocator undefined for Symbol".to_string()),
+                "Hash" => revive_hash(pairs, sy),
+                "Symbol" if sy => Err("TypeError: allocator undefined for Symbol".to_string()),
                 "" => Err(disallowed("Object")),
                 _ => Err(disallowed(name)),
             }
@@ -448,48 +521,50 @@ fn visit_map(tag: Option<&str>, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> 
         // `/^!ruby\/data(-with-ivars)?(?::(.*))?$/` — a named class dies
         // before children; unnamed walks the `members`/`ivars` members and
         // dies `Data` after them.
-        _ if t.starts_with("!ruby/data") => visit_data_map(t, pairs),
+        _ if t.starts_with("!ruby/data") => visit_data_map(t, pairs, sy),
         // `/^!(?:str|ruby\/string)(?::(.*))?$/` + `tag:yaml.org,2002:str` —
         // `resolve_class($1)` first, then children, then `init_with`.
-        _ if is_str_map_tag(t) => visit_str_map(t, pairs),
+        _ if is_str_map_tag(t) => visit_str_map(t, pairs, sy),
         // `/^!ruby\/array:(.*)$/` — `klass.allocate` before children.
         _ if t.starts_with("!ruby/array:") => {
-            Err(allocate_or_disallowed(&t["!ruby/array:".len()..]))
+            Err(allocate_or_disallowed(&t["!ruby/array:".len()..], sy))
         }
         // `/^!ruby\/exception:?(.*)?$/` — children visit FIRST
         // (`Hash[*children.map accept]`), then `resolve_class($1)` or
         // `class_loader.exception`.
         _ if t.starts_with("!ruby/exception") => {
             for (k, v) in pairs {
-                visit(k)?;
-                visit(v)?;
+                visit(k, sy)?;
+                visit(v, sy)?;
             }
             let rest = &t["!ruby/exception".len()..];
             let name = rest.strip_prefix(':').unwrap_or(rest);
             Err(if name.is_empty() {
                 disallowed("Exception")
-            } else if name == "Symbol" {
-                // `build_exception(Symbol, …)` → `Symbol.new(msg)`.
-                "NoMethodError: undefined method `new' for Symbol".to_string()
+            } else if name == "Symbol" && sy {
+                // `build_exception(Symbol, …)` allocates in C
+                // (`rb_obj_alloc`) — oracle-probed.
+                "TypeError: allocator undefined for Symbol".to_string()
             } else {
                 disallowed(name)
             })
         }
         // `/^!ruby\/hash-with-ivars(?::(.*))?$/` — a named class dies before
         // children; unnamed visits only `elements`/`ivars` member values.
-        _ if t.starts_with("!ruby/hash-with-ivars") => visit_ivars_map(t, pairs),
-        _ => revive_hash(pairs),
+        _ if t.starts_with("!ruby/hash-with-ivars") => visit_ivars_map(t, pairs, sy),
+        _ => revive_hash(pairs, sy),
     }
 }
 
 /// `resolve_class(name)` then `.allocate` — the shared death shape of the
 /// `!map:`/`!ruby/hash:`/`!ruby/array:`/`!ruby/marshalable:` arms: empty
-/// name → `nil.allocate`, `Symbol` → `TypeError`, anything else
-/// `DisallowedClass`.
-fn allocate_or_disallowed(name: &str) -> String {
+/// name → `nil.allocate`, `Symbol` → `TypeError` when permitted (`sy`, the
+/// baseline), anything else — `Symbol` included under the config's empty
+/// `permitted_classes` — `DisallowedClass`.
+fn allocate_or_disallowed(name: &str, sy: bool) -> String {
     if name.is_empty() {
-        "NoMethodError: undefined method `allocate' for nil".to_string()
-    } else if name == "Symbol" {
+        "NoMethodError: undefined method 'allocate' for nil".to_string()
+    } else if name == "Symbol" && sy {
         "TypeError: allocator undefined for Symbol".to_string()
     } else {
         disallowed(name)
@@ -509,24 +584,25 @@ fn is_str_map_tag(t: &str) -> bool {
 /// the string, and `init_with` runs `instance_variable_set` for every
 /// non-`str` member — a `FrozenError` on an immediate receiver (nil, the
 /// numerics, bool, Symbol) or a `NameError` on an invalid ivar name.
-fn visit_str_map(t: &str, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
+fn visit_str_map(t: &str, pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded, String> {
     // `klass = resolve_class($1)` — `!str:K`/`!ruby/string:K` resolve BEFORE
     // children; `Symbol` alone is permitted and defers its death to the
     // `str` member's `klass.allocate`.
+    // Under the config's empty `permitted_classes`, `Symbol` dies here too.
     let name = t
         .strip_prefix("!str:")
         .or_else(|| t.strip_prefix("!ruby/string:"));
     let symbol_klass = match name {
         Some("") | None => false,
-        Some("Symbol") => true,
+        Some("Symbol") if sy => true,
         Some(other) => return Err(disallowed(other)),
     };
 
     let mut string: Option<Loaded> = None;
     let mut members: Vec<Loaded> = Vec::new();
     for (k, v) in pairs {
-        let key = visit(k)?;
-        let val = visit(v)?;
+        let key = visit(k, sy)?;
+        let val = visit(v, sy)?;
         // `key == 'str'` — the TYPED key, so `:str` does not match.
         if matches!(&key, Loaded::Scalar(PsychScalar::Str(s)) if s == "str") {
             if symbol_klass {
@@ -600,104 +676,105 @@ fn valid_ivar_name(name: &str) -> bool {
 
 /// `/^!ruby\/data(-with-ivars)?(?::(.*))?$/`: `!ruby/data:K`/
 /// `!ruby/data-with-ivars:K` resolve before children (`nil.allocate` for an
-/// empty name); bare `-with-ivars` walks `members`/`ivars` pairs and bare
-/// `!ruby/data` treats the map itself as members — both die
-/// `DisallowedClass: Data` afterwards (the loader has no `Data`).
-fn visit_data_map(t: &str, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
+/// empty name). Bare `!ruby/data` treats the map itself as members
+/// (`revive_data_members`, which `symbolize`s each name), then
+/// `allocate_anon_data` dies `DisallowedClass: Data` (the loader has no
+/// `Data`). Bare `-with-ivars` walks its top-level pairs: a `members` value
+/// is `revive_data_members`ed and `allocate_anon_data` dies right after; an
+/// `ivars` value is `revive_hash`ed, and once the walk ends each ivar is set
+/// on the still-`nil` data (`instance_variable_set` — name checks, then
+/// `FrozenError`) before `Data` dies.
+fn visit_data_map(t: &str, pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded, String> {
     let rest = &t["!ruby/data".len()..];
     if let Some(after) = rest.strip_prefix('-') {
         // `!ruby/data-with-ivars[:K]`
         let Some(with_ivars) = after.strip_prefix("with-ivars") else {
             // `!ruby/data-foo` — the regex does not match: plain hash.
-            return revive_hash(pairs);
+            return revive_hash(pairs, sy);
         };
         if let Some(name) = with_ivars.strip_prefix(':') {
-            return Err(allocate_or_disallowed(name));
+            return Err(allocate_or_disallowed(name, sy));
         }
         if !with_ivars.is_empty() {
-            return revive_hash(pairs);
+            return revive_hash(pairs, sy);
         }
+        let mut ivars: Vec<(Loaded, Loaded)> = Vec::new();
         for (k, v) in pairs {
-            let key = visit(k)?;
+            let key = visit(k, sy)?;
             match key {
-                Loaded::Scalar(PsychScalar::Str(ref s)) if s == "members" || s == "ivars" => {
-                    visit_member_pairs(v)?;
+                Loaded::Scalar(PsychScalar::Str(ref s)) if s == "members" => {
+                    for_each_member_pair(v, sy, |name, _| symbolize(&name, sy))?;
+                    return Err(disallowed("Data"));
+                }
+                Loaded::Scalar(PsychScalar::Str(ref s)) if s == "ivars" => {
+                    for_each_member_pair(v, sy, |name, value| {
+                        insert(&mut ivars, name, value);
+                        Ok(())
+                    })?;
                 }
                 _ => {}
             }
         }
+        for (name, _) in &ivars {
+            ivar_set(name, true)?;
+        }
         return Err(disallowed("Data"));
     }
     if let Some(name) = rest.strip_prefix(':') {
-        return Err(allocate_or_disallowed(name));
+        return Err(allocate_or_disallowed(name, sy));
     }
     if !rest.is_empty() {
-        return revive_hash(pairs);
+        return revive_hash(pairs, sy);
     }
     // `!ruby/data` — `revive_data_members(members, o)` on the map itself:
-    // every pair is a member (`hash[symbolize(k)] = v`), then `Data` dies.
-    // `accept(k)`, `accept(v)`, THEN `symbolize` — a non-String member name
-    // dies `to_sym` after both children visited.
+    // `accept(k)`, `accept(v)`, THEN `symbolize` per pair; then `Data` dies.
     for (k, v) in pairs {
-        let key = visit(k)?;
-        visit(v)?;
-        if !matches!(key, Loaded::Scalar(PsychScalar::Str(_))) {
-            return Err(format!(
-                "NoMethodError: undefined method `to_sym' for {}",
-                key.inspect()
-            ));
-        }
+        let key = visit(k, sy)?;
+        visit(v, sy)?;
+        symbolize(&key, sy)?;
     }
     Err(disallowed("Data"))
 }
 
-/// `revive_data_members`/`revive_hash` over a `members:`/`ivars:` value —
-/// the value must be a collection (`nil.each_slice` dies otherwise); its
-/// pairs visit in order.
-fn visit_member_pairs(node: &Raw) -> Result<(), String> {
-    match node {
-        Raw::Map { pairs, .. } => {
-            for (k, v) in pairs {
-                visit(k)?;
-                visit(v)?;
-            }
-            Ok(())
-        }
-        Raw::Seq { items, .. } => {
-            // `children.each_slice(2)` pairs the items off; an odd tail
-            // `accept`s nil.
-            for chunk in items.chunks(2) {
-                visit(&chunk[0])?;
-                match chunk.get(1) {
-                    Some(v) => {
-                        visit(v)?;
-                    }
-                    None => {
-                        return Err(
-                            "NoMethodError: undefined method `accept' for nil".to_string(),
-                        );
-                    }
-                }
-            }
-            Ok(())
-        }
+/// `node.children.each_slice(2) { |k, v| … accept(k) … accept(v) … }` over a
+/// `members:`/`ivars:` value: a scalar has no children (`nil.each_slice`
+/// dies), a mapping's children are its keys and values, a sequence's its
+/// items paired off (an odd tail `accept`s nil). `f` runs per pair after
+/// both children visited.
+fn for_each_member_pair(
+    node: &Raw,
+    sy: bool,
+    mut f: impl FnMut(Loaded, Loaded) -> Result<(), String>,
+) -> Result<(), String> {
+    let children: Vec<&Raw> = match node {
+        Raw::Map { pairs, .. } => pairs.iter().flat_map(|(k, v)| [k, v]).collect(),
+        Raw::Seq { items, .. } => items.iter().collect(),
         Raw::Scalar { .. } | Raw::Alias => {
-            Err("NoMethodError: undefined method `each_slice' for nil".to_string())
+            return Err("NoMethodError: undefined method 'each_slice' for nil".to_string());
         }
+    };
+    for chunk in children.chunks(2) {
+        let key = visit(chunk[0], sy)?;
+        let Some(v) = chunk.get(1) else {
+            return Err(NIL_VISIT.to_string());
+        };
+        let val = visit(v, sy)?;
+        f(key, val)?;
     }
+    Ok(())
 }
 
 /// `/^!ruby\/hash-with-ivars(?::(.*))?$/` — the unnamed arm keeps only the
 /// `elements` member's hash (`ivars` members visit but don't survive into
 /// the value the baseline loader sees); every other member is skipped
 /// entirely — its value never visits.
-fn visit_ivars_map(t: &str, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
+fn visit_ivars_map(t: &str, pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded, String> {
     let rest = &t["!ruby/hash-with-ivars".len()..];
     if let Some(name) = rest.strip_prefix(':') {
-        return Err(allocate_or_disallowed(name));
+        return Err(allocate_or_disallowed(name, sy));
     }
     if !rest.is_empty() {
-        return revive_hash(pairs);
+        return revive_hash(pairs, sy);
     }
     let mut elements = Vec::new();
     for (k, v) in pairs {
@@ -719,30 +796,32 @@ fn visit_ivars_map(t: &str, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
                     Raw::Seq { items, .. } => items.iter().collect(),
                     Raw::Scalar { .. } | Raw::Alias => {
                         return Err(
-                            "NoMethodError: undefined method `each_slice' for nil"
+                            "NoMethodError: undefined method 'each_slice' for nil"
                                 .to_string(),
                         );
                     }
                 };
                 for chunk in items.chunks(2) {
-                    let key = visit(chunk[0])?;
+                    let key = visit(chunk[0], sy)?;
                     match chunk.get(1) {
                         Some(ev) => {
-                            let val = visit(ev)?;
+                            let val = visit(ev, sy)?;
                             insert(&mut elements, key, val);
                         }
                         // An odd tail `accept`s nil as the pair's value.
                         None => {
                             return Err(
-                                "NoMethodError: undefined method `accept' for nil"
+                                NIL_VISIT
                                     .to_string(),
                             );
                         }
                     }
                 }
             }
+            // `hash.instance_variable_set accept(k), accept(v)` per pair —
+            // the Hash is not frozen, so only the name checks can raise.
             "ivars" => {
-                visit_member_pairs(v)?;
+                for_each_member_pair(v, sy, |name, _| ivar_set(&name, false))?;
             }
             _ => {}
         }
@@ -755,11 +834,11 @@ fn visit_ivars_map(t: &str, pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
 // =========================================================================
 
 /// `revive_hash` — pair order with `<<` merges and last-wins `eql?` keys.
-fn revive_hash(pairs: &[(Raw, Raw)]) -> Result<Loaded, String> {
+fn revive_hash(pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded, String> {
     let mut out: Vec<(Loaded, Loaded)> = Vec::new();
     for (k, v) in pairs {
-        let key = visit(k)?;
-        let val = visit(v)?;
+        let key = visit(k, sy)?;
+        let val = visit(v, sy)?;
         // `key == '<<' && k.tag != "tag:yaml.org,2002:str"` — the raw node
         // tag, so a plain or `!str`-tagged `<<` merges but `!!str '<<'`
         // stays a literal key.
