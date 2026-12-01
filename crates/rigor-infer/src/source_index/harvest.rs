@@ -197,6 +197,27 @@ impl SourceIndex {
         // Pass 1e: the caller-side half of `MutationWidening` — which positional
         // parameter of each project method the method mutates in place. See
         // `mutated_params`.
+        //
+        // The candidate calls (a mutator on a bare local receiver) are
+        // collected once, start-sorted, so each def reads only the calls
+        // starting inside its span instead of rescanning the file
+        // (rigor-rs#1103).
+        let mut mutator_calls: Vec<(rigor_parse::Span, &str)> = ast
+            .iter()
+            .filter_map(|(_, inner)| {
+                let Node::Call { receiver: Some(r), method, span: cspan, .. } = inner else {
+                    return None;
+                };
+                if !crate::MUTATOR_METHODS.contains(&method.as_str()) {
+                    return None;
+                }
+                let Node::LocalVariableRead { name: recv_name, .. } = ast.get(*r) else {
+                    return None;
+                };
+                Some((*cspan, recv_name.as_str()))
+            })
+            .collect();
+        mutator_calls.sort_unstable();
         for (_, node) in ast.iter() {
             let Node::Definition { params: Some(names), span, .. } = node else {
                 continue;
@@ -204,19 +225,12 @@ impl SourceIndex {
             if names.is_empty() {
                 continue;
             }
-            for (_, inner) in ast.iter() {
-                let Node::Call { receiver: Some(r), method, span: cspan, .. } = inner else {
-                    continue;
-                };
-                if !(span.0 <= cspan.0 && cspan.1 <= span.1) {
+            let lo = mutator_calls.partition_point(|(c, _)| c.0 < span.0);
+            let hi = mutator_calls.partition_point(|(c, _)| c.0 <= span.1);
+            for &(cspan, recv_name) in &mutator_calls[lo..hi] {
+                if cspan.1 > span.1 {
                     continue; // not inside this def.
                 }
-                if !crate::MUTATOR_METHODS.contains(&method.as_str()) {
-                    continue;
-                }
-                let Node::LocalVariableRead { name: recv_name, .. } = ast.get(*r) else {
-                    continue;
-                };
                 if let Some(i) = names.iter().position(|p| p == recv_name) {
                     // The def's NAME: a receiver-bearing def carries it in
                     // `receiver_def_name` / `singleton_name` instead.

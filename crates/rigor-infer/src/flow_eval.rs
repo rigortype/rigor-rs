@@ -22,7 +22,7 @@ use crate::flow_writes::{
     collect_indexed_flow, drop_indexed_narrowings, drop_indexed_narrowings_for,
     indexed_narrowing_key, owns_deferred_body,
     is_content_mutator, literal_send_target, node_child_ids, IndexedFlow, MUTATOR_METHODS,
-    STRING_MUTATORS,
+    STRING_MUTATORS, writes_within,
 };
 
 /// The collection interface a receiver-call chain in a `for` collection
@@ -9200,6 +9200,10 @@ impl<'i> Typer<'i> {
         // (rigor-rs#363 review).
         let dead = self.dead_positions(ast, &mut Vec::new());
         writes.retain(|(s, _)| !dead.covers(*s));
+        // Start-sorted so each widening slices it to `writes_within` instead
+        // of scanning the file's writes once per statement (rigor-rs#1103,
+        // the #424 discipline; every consumer keeps its own span filter).
+        writes.sort_by_key(|(w, _)| w.0);
         rebinds.retain(|(s, _)| !dead.covers(*s));
         mutations.retain(|(s, _, m, _)| {
             !dead.covers(*s) || (is_content_mutator(m) && dead.inside_iterated(*s))
@@ -9287,7 +9291,7 @@ impl<'i> Typer<'i> {
                 // (`index_write_stored_type` runs on the entry scope).
                 let stored =
                     self.stored_slot_writes(ast, indexed, id, vspan, env, interner);
-                widen_flow_writes(writes.iter(), vspan, env, interner);
+                widen_flow_writes(writes_within(writes, vspan).iter(), vspan, env, interner);
                 self.land_indexed_stored(
                     ast, indexed, id, vspan, rebinds, mutations, stored, env, interner,
                 );
@@ -9320,7 +9324,7 @@ impl<'i> Typer<'i> {
                 let vspan = ast.get(value).span();
                 let stored =
                     self.stored_slot_writes(ast, indexed, id, vspan, env, interner);
-                widen_flow_writes(writes.iter(), vspan, env, interner);
+                widen_flow_writes(writes_within(writes, vspan).iter(), vspan, env, interner);
                 self.land_indexed_stored(
                     ast, indexed, id, vspan, rebinds, mutations, stored, env, interner,
                 );
@@ -9335,7 +9339,7 @@ impl<'i> Typer<'i> {
                 // exactly as `h[k] = v` widens them (`eval_multi_write` →
                 // `IndexWriteWidening.widen`, rigor-rs#134).
                 for (_, tspan, _) in targets.index_writes() {
-                    widen_flow_writes(writes.iter(), tspan, env, interner);
+                    widen_flow_writes(writes_within(writes, tspan).iter(), tspan, env, interner);
                 }
             }
             Node::LocalVariableOpWrite { name, value, op, .. } => {
@@ -9433,7 +9437,7 @@ impl<'i> Typer<'i> {
                 }
                 // A predicate may contain a write (`if (x = f)`); widen post-join.
                 let pspan = ast.get(predicate).span();
-                widen_flow_writes(writes.iter(), pspan, env, interner);
+                widen_flow_writes(writes_within(writes, pspan).iter(), pspan, env, interner);
                 self.land_indexed_stored(
                     ast, indexed, id, if_span, rebinds, mutations, stored, env, interner,
                 );
@@ -9628,7 +9632,7 @@ impl<'i> Typer<'i> {
                 let span = ast.get(id).span();
                 let stored =
                     self.stored_slot_writes(ast, indexed, id, span, env, interner);
-                widen_flow_writes(writes.iter(), span, env, interner);
+                widen_flow_writes(writes_within(writes, span).iter(), span, env, interner);
                 self.land_indexed_stored(
                     ast, indexed, id, span, rebinds, mutations, stored, env, interner,
                 );
@@ -9672,7 +9676,7 @@ impl<'i> Typer<'i> {
                 };
                 let stored =
                     self.stored_slot_writes(ast, indexed, id, span, env, interner);
-                widen_flow_writes(writes.iter(), span, env, interner);
+                widen_flow_writes(writes_within(writes, span).iter(), span, env, interner);
                 self.land_indexed_stored(
                     ast, indexed, id, span, rebinds, mutations, stored, env, interner,
                 );
@@ -9698,7 +9702,7 @@ impl<'i> Typer<'i> {
                 let span = other.span();
                 let stored =
                     self.stored_slot_writes(ast, indexed, id, span, env, interner);
-                widen_flow_writes(writes.iter(), span, env, interner);
+                widen_flow_writes(writes_within(writes, span).iter(), span, env, interner);
                 self.land_indexed_stored(
                     ast, indexed, id, span, rebinds, mutations, stored, env, interner,
                 );

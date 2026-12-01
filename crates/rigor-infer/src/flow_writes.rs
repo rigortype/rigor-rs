@@ -1468,6 +1468,8 @@ pub(crate) fn argument_floor_writes(
         .filter_map(|(_, n)| matches!(n, Node::Definition { .. }).then(|| n.span()))
         .collect();
     let inside = |o: rigor_parse::Span, i: rigor_parse::Span| o.0 <= i.0 && i.1 <= o.1;
+    // Built on the first call that can have an exempt position.
+    let mut readonly: Option<ReadonlyPositions> = None;
     for (_, n) in ast.iter() {
         let Node::Call { receiver, method, args, span, .. } = n else {
             continue;
@@ -1475,18 +1477,16 @@ pub(crate) fn argument_floor_writes(
         if args.is_empty() || !call_may_floor(ast, source, receiver.is_some(), method, args) {
             continue;
         }
-        // `readonly_positions` can exempt only a position whose argument is
-        // itself a bare local read (its final loop tests exactly that). When
-        // no argument has that shape the exemption set is necessarily empty —
-        // answer it without the per-call whole-file scan. This is the
-        // `def raise(*); end` variant of rigor-rs#980: thousands of
-        // `raise 'x'` calls all name the one project body, but none can have
-        // a read-only local position.
+        // `ReadonlyPositions` can exempt only a position whose argument is
+        // itself a bare local read. When no argument has that shape the
+        // exemption set is necessarily empty, so the index is not even built:
+        // the `def raise(*); end` variant of rigor-rs#980, thousands of
+        // `raise 'x'` calls all naming the one project body.
         let has_bare_local_arg = args
             .iter()
             .any(|&a| matches!(ast.get(a), Node::LocalVariableRead { .. }));
         let exempt = if has_bare_local_arg {
-            readonly_positions(ast, source, n)
+            readonly.get_or_insert_with(|| ReadonlyPositions::new(ast)).of(source, n)
         } else {
             HashSet::new()
         };
@@ -1871,7 +1871,7 @@ pub(crate) fn break_join_suppresses(ast: &LoweredAst, span: rigor_parse::Span, m
 
 /// Receiver methods whose result is never the receiver nor one of its
 /// elements, and which write nothing: a parameter read only through these is
-/// read-only for [`readonly_positions`]. `to_s` / `to_a` / `to_h` are out
+/// read-only for [`ReadonlyPositions`]. `to_s` / `to_a` / `to_h` are out
 /// (they may return the receiver: `CalleeWriteCensus::SELF_RETURNERS`).
 const READONLY_METHODS: &[&str] = &[
     "size", "length", "count", "empty?", "any?", "none?", "nil?", "key?", "has_key?",
@@ -1883,7 +1883,46 @@ const READONLY_METHODS: &[&str] = &[
 /// on another parameter is held, not written (`acc.push(flag)`).
 const HOLDING_STORES: &[&str] = &["push", "<<", "append", "unshift", "add"];
 
-/// The argument positions of `call` the reference keeps reading precisely
+/// Containment queries over a fixed set of spans in O(log n): the spans
+/// sorted by `(start, end)` with the running maximum end, so "some span
+/// starting at or before `c.0` ends at or after `c.1`" answers "some span
+/// contains `c`" without a scan (rigor-rs#1103).
+struct SpanCover {
+    spans: Vec<rigor_parse::Span>,
+    max_end: Vec<usize>,
+}
+
+impl SpanCover {
+    fn new(mut spans: Vec<rigor_parse::Span>) -> SpanCover {
+        spans.sort_unstable();
+        let mut max_end = Vec::with_capacity(spans.len());
+        let mut m = 0;
+        for s in &spans {
+            m = m.max(s.1);
+            max_end.push(m);
+        }
+        SpanCover { spans, max_end }
+    }
+
+    /// Some span contains `c` (`s.0 <= c.0 && c.1 <= s.1`).
+    fn covers(&self, c: rigor_parse::Span) -> bool {
+        let le = self.spans.partition_point(|s| s.0 <= c.0);
+        le > 0 && self.max_end[le - 1] >= c.1
+    }
+
+    /// Some span other than `c` itself contains `c`.
+    fn strictly_covers(&self, c: rigor_parse::Span) -> bool {
+        let lt = self.spans.partition_point(|s| s.0 < c.0);
+        if lt > 0 && self.max_end[lt - 1] >= c.1 {
+            return true;
+        }
+        // The spans starting at `c.0`, end-ascending: the last ends furthest.
+        let le = self.spans.partition_point(|s| s.0 <= c.0);
+        le > lt && self.spans[le - 1].1 > c.1
+    }
+}
+
+/// The argument positions of a call the reference keeps reading precisely
 /// after it: a receiverless call of a name exactly one project body answers
 /// (a plain top-level `def` of this file with plain positional parameters,
 /// no `method_missing` anywhere), made at the top level or in a top-level
@@ -1893,141 +1932,207 @@ const HOLDING_STORES: &[&str] = &["push", "<<", "append", "unshift", "add"];
 /// write census finds no write there, so its floor leaves the local alone
 /// (`def ro(h) = h.size; ro(h7); h7[:a].upcase` still fires). Everything
 /// else is empty: an allow-list, so a shape it does not name floors.
-fn readonly_positions(ast: &LoweredAst, source: &SourceIndex, call: &Node) -> HashSet<usize> {
-    let none = HashSet::new();
-    let Node::Call { receiver: None, method, args, span, args_plain_positional: true, .. } = call
-    else {
-        return none;
-    };
-    if !source.unique_project_body(method) {
-        return none;
-    }
-    let inside = |o: rigor_parse::Span, i: rigor_parse::Span| o.0 <= i.0 && i.1 <= o.1;
-    // The call's context: no class/module body, block, lambda or
-    // non-top-level def around it.
-    let mut def_node: Option<NodeId> = None;
-    for (id, n) in ast.iter() {
-        let s = n.span();
-        match n {
-            Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Lambda { .. }
-                if inside(s, *span) =>
-            {
-                return none;
-            }
-            Node::Call { block_body, .. } if !block_body.is_empty() => {
-                if let Some(h) = span_hull(ast, block_body) {
-                    if inside(h, *span) {
-                        return none;
+///
+/// What the answer scans the file for is built once per file here and the
+/// per-def answer memoized, so a file of N such calls costs O(N log N), not
+/// one whole-arena scan per call (rigor-rs#1103).
+struct ReadonlyPositions<'a> {
+    ast: &'a LoweredAst,
+    /// A call inside one of these is out: a class / module body, a lambda,
+    /// a block body's hull, an anonymous (non-top-level) def.
+    call_scopes: SpanCover,
+    /// A def strictly inside one of these is not top-level: a class /
+    /// module / def / lambda / call.
+    def_scopes: SpanCover,
+    /// Every named `Definition`, by name.
+    defs: HashMap<&'a str, Vec<NodeId>>,
+    /// Every node as `(start, end, id)`, start-sorted: the nodes inside a
+    /// def's span without a scan.
+    by_start: Vec<(usize, usize, NodeId)>,
+    /// Per def: the parameter positions the def only reads, or `None` when
+    /// the def is not top-level or a node in its span is unlinked.
+    per_def: HashMap<NodeId, Option<HashSet<usize>>>,
+}
+
+impl<'a> ReadonlyPositions<'a> {
+    fn new(ast: &'a LoweredAst) -> ReadonlyPositions<'a> {
+        let mut call_scopes = Vec::new();
+        let mut def_scopes = Vec::new();
+        let mut defs: HashMap<&'a str, Vec<NodeId>> = HashMap::new();
+        let mut by_start = Vec::new();
+        for (id, n) in ast.iter() {
+            let s = n.span();
+            by_start.push((s.0, s.1, id));
+            match n {
+                Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Lambda { .. } => {
+                    call_scopes.push(s);
+                    def_scopes.push(s);
+                }
+                Node::Call { block_body, .. } => {
+                    if !block_body.is_empty() {
+                        if let Some(h) = span_hull(ast, block_body) {
+                            call_scopes.push(h);
+                        }
                     }
+                    def_scopes.push(s);
                 }
-            }
-            Node::Definition { name, .. } if name.as_deref() == Some(method.as_str()) => {
-                if def_node.is_some() {
-                    return none;
+                Node::Definition { name, .. } => {
+                    match name {
+                        Some(name) => defs.entry(name.as_str()).or_default().push(id),
+                        None => call_scopes.push(s),
+                    }
+                    def_scopes.push(s);
                 }
-                def_node = Some(id);
+                _ => {}
             }
-            Node::Definition { name: None, .. } if inside(s, *span) => return none,
-            _ => {}
+        }
+        by_start.sort_unstable();
+        ReadonlyPositions {
+            ast,
+            call_scopes: SpanCover::new(call_scopes),
+            def_scopes: SpanCover::new(def_scopes),
+            defs,
+            by_start,
+            per_def: HashMap::new(),
         }
     }
-    let Some(def_id) = def_node else { return none };
-    let Node::Definition { params: Some(names), span: dspan, .. } = ast.get(def_id) else {
-        return none;
-    };
-    if names.len() != args.len() {
-        return none;
-    }
-    // The def itself sits at the top level: no scope node encloses it.
-    let top_level = !ast.iter().any(|(id, n)| {
-        id != def_id
-            && matches!(n, Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Definition { .. }
-                | Node::Lambda { .. } | Node::Call { .. })
-            && n.span() != *dspan
-            && inside(n.span(), *dspan)
-    });
-    if !top_level {
-        return none;
-    }
-    // Parent links over the def's subtree.
-    let mut parent: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
-    let mut stack = vec![def_id];
-    let mut seen: HashSet<NodeId> = HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
+
+    /// The exempt argument positions of `call` (see the type's doc).
+    fn of(&mut self, source: &SourceIndex, call: &Node) -> HashSet<usize> {
+        let none = HashSet::new();
+        let Node::Call { receiver: None, method, args, span, args_plain_positional: true, .. } =
+            call
+        else {
+            return none;
+        };
+        if !source.unique_project_body(method) {
+            return none;
         }
-        let mut kids = Vec::new();
-        node_child_ids(ast.get(id), &mut kids);
-        for k in kids {
-            parent.entry(k).or_insert(id);
-            stack.push(k);
+        // The call's context: no class/module body, block, lambda or
+        // non-top-level def around it.
+        if self.call_scopes.covers(*span) {
+            return none;
         }
-    }
-    // Every node inside the def's span must be linked: an unlinked read
-    // could be anywhere.
-    let in_def: Vec<(NodeId, &Node)> = ast
-        .iter()
-        .filter(|(id, n)| *id != def_id && inside(*dspan, n.span()))
-        .collect();
-    if in_def.iter().any(|(id, _)| !seen.contains(id)) {
-        return none;
-    }
-    let rebound = |p: &str| {
-        in_def.iter().any(|(_, n)| match n {
-            Node::LocalVariableWrite { name, .. } | Node::LocalVariableOpWrite { name, .. } => {
-                name == p
-            }
-            Node::MultiWrite { targets, .. } => targets.bound_names().iter().any(|(b, _)| b == p),
-            Node::UnmodeledWrite { names, .. } => names.iter().any(|b| b == p),
-            _ => false,
-        })
-    };
-    let reads = |p: &str| -> Vec<NodeId> {
-        in_def
+        let Some(&[def_id]) = self.defs.get(method.as_str()).map(Vec::as_slice) else {
+            return none;
+        };
+        let Node::Definition { params: Some(names), .. } = self.ast.get(def_id) else {
+            return none;
+        };
+        if names.len() != args.len() {
+            return none;
+        }
+        if !self.per_def.contains_key(&def_id) {
+            let answer = self.def_readonly_params(def_id);
+            self.per_def.insert(def_id, answer);
+        }
+        let Some(Some(params)) = self.per_def.get(&def_id) else {
+            return none;
+        };
+        params
             .iter()
-            .filter(|(_, n)| matches!(n, Node::LocalVariableRead { name, .. } if name == p))
-            .map(|(id, _)| *id)
+            .copied()
+            .filter(|&i| matches!(self.ast.get(args[i]), Node::LocalVariableRead { .. }))
             .collect()
-    };
-    let read_only_receiver = |id: NodeId| match parent.get(&id).map(|&p| ast.get(p)) {
-        Some(Node::Call { receiver: Some(r), method, block_body, .. }) => {
-            *r == id && block_body.is_empty() && READONLY_METHODS.contains(&method.as_str())
-        }
-        _ => false,
-    };
-    let store_receiver = |id: NodeId| match parent.get(&id).map(|&p| ast.get(p)) {
-        Some(Node::Call { receiver: Some(r), method, block_body, .. }) => {
-            *r == id && block_body.is_empty() && HOLDING_STORES.contains(&method.as_str())
-        }
-        _ => false,
-    };
-    // A parameter the def only stores into or reads: nothing takes an
-    // element back out of it.
-    let store_only = |q: &str| {
-        !rebound(q) && reads(q).into_iter().all(|id| read_only_receiver(id) || store_receiver(id))
-    };
-    let held_by_store = |id: NodeId, p: &str| match parent.get(&id).map(|&x| ast.get(x)) {
-        Some(Node::Call { receiver: Some(r), method, args, block_body, .. })
-            if block_body.is_empty()
-                && HOLDING_STORES.contains(&method.as_str())
-                && args.contains(&id) =>
-        {
-            matches!(ast.get(*r), Node::LocalVariableRead { name, .. }
-                if name != p && names.contains(name) && store_only(name))
-        }
-        _ => false,
-    };
-    let mut out = HashSet::new();
-    for (i, p) in names.iter().enumerate() {
-        if !matches!(ast.get(args[i]), Node::LocalVariableRead { .. }) || rebound(p) {
-            continue;
-        }
-        if reads(p).into_iter().all(|id| read_only_receiver(id) || held_by_store(id, p)) {
-            out.insert(i);
-        }
     }
-    out
+
+    /// The positions of `def_id`'s parameters the def only reads, whatever
+    /// the call passes; `None` when no call of it has any.
+    fn def_readonly_params(&self, def_id: NodeId) -> Option<HashSet<usize>> {
+        let ast = self.ast;
+        let Node::Definition { params: Some(names), span: dspan, .. } = ast.get(def_id) else {
+            return None;
+        };
+        // The def itself sits at the top level: no scope node encloses it.
+        if self.def_scopes.strictly_covers(*dspan) {
+            return None;
+        }
+        // Parent links over the def's subtree.
+        let mut parent: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut stack = vec![def_id];
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let mut kids = Vec::new();
+            node_child_ids(ast.get(id), &mut kids);
+            for k in kids {
+                parent.entry(k).or_insert(id);
+                stack.push(k);
+            }
+        }
+        // Every node inside the def's span must be linked: an unlinked read
+        // could be anywhere.
+        let lo = self.by_start.partition_point(|e| e.0 < dspan.0);
+        let hi = self.by_start.partition_point(|e| e.0 <= dspan.1);
+        let in_def: Vec<(NodeId, &Node)> = self.by_start[lo..hi]
+            .iter()
+            .filter(|e| e.2 != def_id && e.1 <= dspan.1)
+            .map(|e| (e.2, ast.get(e.2)))
+            .collect();
+        if in_def.iter().any(|(id, _)| !seen.contains(id)) {
+            return None;
+        }
+        let rebound = |p: &str| {
+            in_def.iter().any(|(_, n)| match n {
+                Node::LocalVariableWrite { name, .. } | Node::LocalVariableOpWrite { name, .. } => {
+                    name == p
+                }
+                Node::MultiWrite { targets, .. } => {
+                    targets.bound_names().iter().any(|(b, _)| b == p)
+                }
+                Node::UnmodeledWrite { names, .. } => names.iter().any(|b| b == p),
+                _ => false,
+            })
+        };
+        let reads = |p: &str| -> Vec<NodeId> {
+            in_def
+                .iter()
+                .filter(|(_, n)| matches!(n, Node::LocalVariableRead { name, .. } if name == p))
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let read_only_receiver = |id: NodeId| match parent.get(&id).map(|&p| ast.get(p)) {
+            Some(Node::Call { receiver: Some(r), method, block_body, .. }) => {
+                *r == id && block_body.is_empty() && READONLY_METHODS.contains(&method.as_str())
+            }
+            _ => false,
+        };
+        let store_receiver = |id: NodeId| match parent.get(&id).map(|&p| ast.get(p)) {
+            Some(Node::Call { receiver: Some(r), method, block_body, .. }) => {
+                *r == id && block_body.is_empty() && HOLDING_STORES.contains(&method.as_str())
+            }
+            _ => false,
+        };
+        // A parameter the def only stores into or reads: nothing takes an
+        // element back out of it.
+        let store_only = |q: &str| {
+            !rebound(q)
+                && reads(q).into_iter().all(|id| read_only_receiver(id) || store_receiver(id))
+        };
+        let held_by_store = |id: NodeId, p: &str| match parent.get(&id).map(|&x| ast.get(x)) {
+            Some(Node::Call { receiver: Some(r), method, args, block_body, .. })
+                if block_body.is_empty()
+                    && HOLDING_STORES.contains(&method.as_str())
+                    && args.contains(&id) =>
+            {
+                matches!(ast.get(*r), Node::LocalVariableRead { name, .. }
+                    if name != p && names.contains(name) && store_only(name))
+            }
+            _ => false,
+        };
+        let mut out = HashSet::new();
+        for (i, p) in names.iter().enumerate() {
+            if rebound(p) {
+                continue;
+            }
+            if reads(p).into_iter().all(|id| read_only_receiver(id) || held_by_store(id, p)) {
+                out.insert(i);
+            }
+        }
+        Some(out)
+    }
 }
 
 /// The methods whose argument a receiver local holds afterwards (the

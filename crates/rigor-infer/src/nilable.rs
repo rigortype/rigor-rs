@@ -15,6 +15,7 @@ use crate::{
     is_shape_mutator, local_rebinds, rebound_within, widen_flow_writes,
     widen_penv_writes, TypeEnv, Typer,
 };
+use crate::flow_writes::writes_within;
 
 /// The reference's `Array.new(n)` tuple-lift cap (`ARRAY_NEW_TUPLE_LIMIT`,
 /// `method_dispatcher.rb`): a constant size `n ≤ 16` lifts to a `Tuple`; a size
@@ -79,6 +80,10 @@ impl<'i> Typer<'i> {
         };
         let mut writes = collect_flow_writes(ast);
         writes.extend(indexed_flow_writes(ast, self.source));
+        // Start-sorted so each widening slices it to `writes_within` instead
+        // of scanning the file's writes once per statement (rigor-rs#1103,
+        // the #424 discipline; every consumer keeps its own span filter).
+        writes.sort_by_key(|(w, _)| w.0);
         let rebinds = local_rebinds(ast);
         let mut tenv = TypeEnv::new();
         let mut nenv: HashMap<String, &'static str> = HashMap::new();
@@ -185,9 +190,9 @@ impl<'i> Typer<'i> {
                         self.nil_flow_scope(
                             ast, &body, tenv, nenv, penv, writes, rebinds, interner, out
                         );
-                        widen_flow_writes(writes.iter(), span, tenv, interner);
-                        widen_penv_writes(writes, span, penv);
-                        for (w, name) in writes {
+                        widen_flow_writes(writes_within(writes, span).iter(), span, tenv, interner);
+                        widen_penv_writes(writes_within(writes, span), span, penv);
+                        for (w, name) in writes_within(writes, span) {
                             if span.0 <= w.0 && w.1 <= span.1 {
                                 nenv.remove(name);
                             }
@@ -288,7 +293,7 @@ impl<'i> Typer<'i> {
                         let u = interner.untyped();
                         self.widen_mutated_binding(pre, "[]=", &[Some(u), Some(u)], interner)
                     });
-                    widen_flow_writes(writes.iter(), tspan, tenv, interner);
+                    widen_flow_writes(writes_within(writes, tspan).iter(), tspan, tenv, interner);
                     // The index-target store is a MUTATION, not a rebind:
                     // `widen_mutated_binding` declining (`None` — the binding is
                     // already a `Nominal`/`Dynamic`) keeps the binding it had,
@@ -362,8 +367,8 @@ impl<'i> Typer<'i> {
                         ));
                     }
                 }
-                widen_flow_writes(writes.iter(), span, tenv, interner);
-                widen_penv_writes(writes, span, penv);
+                widen_flow_writes(writes_within(writes, span).iter(), span, tenv, interner);
+                widen_penv_writes(writes_within(writes, span), span, penv);
                 nenv.clear();
                 for (name, w) in widened {
                     // A rebind of the index-target local INSIDE the loop wins
@@ -409,8 +414,8 @@ impl<'i> Typer<'i> {
                         }
                     }
                 }
-                widen_flow_writes(writes.iter(), span, tenv, interner);
-                widen_penv_writes(writes, span, penv);
+                widen_flow_writes(writes_within(writes, span).iter(), span, tenv, interner);
+                widen_penv_writes(writes_within(writes, span), span, penv);
                 nenv.clear();
                 for (name, w) in widened {
                     // Same rebind-in-span guard as `Node::Loop`: a `s = "q"`
@@ -428,8 +433,8 @@ impl<'i> Typer<'i> {
             // backstop — no fact survives an unmodeled construct). No descent.
             other => {
                 let span = other.span();
-                widen_flow_writes(writes.iter(), span, tenv, interner);
-                widen_penv_writes(writes, span, penv);
+                widen_flow_writes(writes_within(writes, span).iter(), span, tenv, interner);
+                widen_penv_writes(writes_within(writes, span), span, penv);
                 nenv.clear();
             }
         }
@@ -570,8 +575,8 @@ impl<'i> Typer<'i> {
                         interner, out,
                     );
                     nenv.clear();
-                    widen_flow_writes(writes.iter(), call_span, tenv, interner);
-                    widen_penv_writes(writes, call_span, penv);
+                    widen_flow_writes(writes_within(writes, call_span).iter(), call_span, tenv, interner);
+                    widen_penv_writes(writes_within(writes, call_span), call_span, penv);
                 }
             }
             Node::Logical { left, right, .. } => {
