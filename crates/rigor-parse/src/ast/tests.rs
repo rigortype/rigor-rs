@@ -1112,6 +1112,54 @@ fn recovered_child_under_crossed_block_records_bound_names() {
     assert_eq!(ast.closure_bound_names(children[0]), &["x".to_string()]);
 }
 
+/// rigor-rs#493: the reference never enters a `super` block or a lambda in a
+/// never-evaluated operand, and its scope walk reads every enclosing local
+/// such a closure writes as `Dynamic[top]` (`closure_scope`). The recovery
+/// walk records those names on each recovered child under the closure; a
+/// call's own block in a `super` argument is entered and records none. A
+/// crossed `def` body's locals join the bound set.
+#[test]
+fn recovered_child_under_unentered_closure_records_widened_names() {
+    let inert_children = |ast: &LoweredAst| -> Vec<NodeId> {
+        ast.iter()
+            .flat_map(|(_, n)| match n {
+                Node::Statements {
+                    body,
+                    kind: StatementsKind::Inert,
+                    ..
+                } => body.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let c = vec!["c".to_string()];
+    // The `super` block writes `c` (also through a nested block); its own
+    // local `d` and parameter `x` are not enclosing writes.
+    let ast = lower(&crate::parse(
+        b"def m\n  c = [1]\n  super { |x| c.f; d = 1; [1].each { c = 2 } }\nend\n",
+    ));
+    let children = inert_children(&ast);
+    assert_eq!(children.len(), 3);
+    for &child in &children {
+        assert_eq!(ast.closure_widened_names(child), c.as_slice());
+    }
+    // A lambda in a `super` argument is never entered either.
+    let ast = lower(&crate::parse(b"def m\n  c = [1]\n  super(-> { c.f; c = 2 })\nend\n"));
+    let children = inert_children(&ast);
+    assert!(!children.is_empty());
+    assert!(children.iter().all(|&id| ast.closure_widened_names(id) == c.as_slice()));
+    // A call's block in a `super` argument is entered: nothing widens.
+    let ast = lower(&crate::parse(b"def m\n  c = [1]\n  super(foo { c.f; c = 2 })\nend\n"));
+    let children = inert_children(&ast);
+    assert!(!children.is_empty());
+    assert!(children.iter().all(|&id| ast.closure_widened_names(id).is_empty()));
+    // A `def` crossed inside the block binds its own locals.
+    let ast = lower(&crate::parse(b"def m\n  c = [1]\n  super { def q; c = 1; c.f; end }\nend\n"));
+    let children = inert_children(&ast);
+    assert!(!children.is_empty());
+    assert!(children.iter().all(|&id| ast.closure_bound_names(id) == c.as_slice()));
+}
+
 #[test]
 fn symbol_literals_keep_raw_source_and_unescaped() {
     // rigor-rs#292: `value` is Prism `unescaped` (decoded); `raw` is

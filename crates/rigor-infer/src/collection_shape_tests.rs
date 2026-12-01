@@ -285,6 +285,33 @@ fn coll_m15_block_rebind_silent() {
     );
 }
 
+/// rigor-rs#493: the reference never enters a `super` block (nor a lambda
+/// in a `super`/`yield` operand) and reads every enclosing local such a
+/// closure writes as `Dynamic[top]`, before or after the write; a `def`
+/// crossed inside one reads its own locals. A closure that only mutates, a
+/// call's own block in an argument, and a use outside still fire.
+#[test]
+fn coll_unentered_closure_write_declines_use() {
+    for src in [
+        &b"def m\n  c = [1]\n  super { c.zzz; c = [2] }\nend\n"[..],
+        b"def m\n  c = [1]\n  super { c = [2]; c.zzz }\nend\n",
+        b"def m\n  c = [1]\n  super(1) { |x| y = c.zzz; [1].each { c = [2] } }\nend\n",
+        b"def m\n  c = [1]\n  super(-> { c.zzz; c = [2] })\nend\n",
+        b"def m\n  c = [1]\n  yield(-> { c.zzz; c += [2] })\nend\n",
+        b"def m\n  c = [1]\n  super { def q; c = [1]; c.zzz; end }\nend\n",
+    ] {
+        assert_eq!(snap(src, "zzz"), None, "{}", String::from_utf8_lossy(src));
+    }
+    for src in [
+        &b"def m\n  c = [1]\n  super { c.zzz }\nend\n"[..],
+        b"def m\n  c = [1]\n  super { c.zzz; c << 2 }\nend\n",
+        b"def m\n  c = [1]\n  super(foo { c.zzz; c = [2] })\nend\n",
+        b"def m\n  c = [1]\n  super(c.zzz) { c = [2] }\nend\n",
+    ] {
+        assert!(snap(src, "zzz").is_some(), "{}", String::from_utf8_lossy(src));
+    }
+}
+
 /// rigor-rs#493 item 1: a block body that rebinds a captured local reaches
 /// a use EARLIER in the body on a later run (the reference's ADR-56
 /// write-back records the body from the converged `[1] | [2]` entry), so

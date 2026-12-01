@@ -84,6 +84,28 @@ pub struct ConstTables {
     writes: Vec<ConstWrite>,
 }
 
+/// The closure-shadow side tables of a [`LoweredAst`], each sorted by arena
+/// id for a binary-search read.
+#[derive(Clone)]
+struct ClosureTables {
+    /// `(arena id, bound names)` for recovered children a wrapper's recovery
+    /// walk reached by CROSSING a `BlockNode`/`LambdaNode` — `super { |o| … }`
+    /// lowers its `o` reads into a `Statements` carrier with no `Node::Call` to
+    /// carry `block_locals`, so the closure's bound names are recorded here
+    /// instead (rigor-rs#137, upstream rigor#1245). The names still shadow the
+    /// enclosing scope for every node under the recovered child. A crossed
+    /// `def` / `class` / `module` / `class <<` body adds its own `locals`
+    /// (rigor-rs#493).
+    bindings: Vec<(u32, Vec<String>)>,
+    /// `(arena id, widened names)` for recovered children a wrapper's
+    /// recovery walk reached by crossing an UNENTERED closure — a `super` /
+    /// forwarding-`super` block, or a lambda in a never-evaluated operand.
+    /// The reference's scope walk records such a closure with every enclosing
+    /// local it writes rebound to `Dynamic[top]` (`closure_scope`,
+    /// rigor-rs#493).
+    widened: Vec<(u32, Vec<String>)>,
+}
+
 /// `Program`. Free of the Prism parse-buffer lifetime (ADR-0012).
 #[derive(Clone)]
 pub struct LoweredAst {
@@ -127,13 +149,10 @@ pub struct LoweredAst {
     /// sorted `(id, start, end)` vec like the flag itself (a HashMap would
     /// push `LoweredAst` past the check-pipeline enum's clippy size cap).
     paren_spans: Box<[(u32, usize, usize)]>,
-    /// `(arena id, bound names)` for recovered children a wrapper's recovery
-    /// walk reached by CROSSING a `BlockNode`/`LambdaNode` — `super { |o| … }`
-    /// lowers its `o` reads into a `Statements` carrier with no `Node::Call` to
-    /// carry `block_locals`, so the closure's bound names are recorded here
-    /// instead (rigor-rs#137, upstream rigor#1245). The names still shadow the
-    /// enclosing scope for every node under the recovered child.
-    closure_bindings: Vec<(u32, Vec<String>)>,
+    /// The closure-shadow side tables of recovered children — see
+    /// [`ClosureTables`]. Boxed: one pointer on the AST (the check-pipeline
+    /// enum's clippy size cap).
+    closures: Box<ClosureTables>,
     /// Upstream v0.4.1 — the ancestry facts the direct-statement harvest
     /// cannot vouch for ([`AncestryFacts`]). Boxed: one pointer on the AST.
     ancestry_facts: Box<AncestryFacts>,
@@ -603,11 +622,26 @@ impl LoweredAst {
     }
 
     /// Every `(arena id, bound names)` of a recovered child lowered under a
-    /// crossed `BlockNode`/`LambdaNode` — see the `closure_bindings` field.
+    /// crossed `BlockNode`/`LambdaNode` — see [`ClosureTables::bindings`].
     /// Consumers needing "is `id` the root of a shadowed subtree" test these;
     /// the names apply to `id` and every node reachable below it.
     pub fn closure_bindings(&self) -> &[(u32, Vec<String>)] {
-        &self.closure_bindings
+        &self.closures.bindings
+    }
+
+    /// The enclosing locals an unentered closure crossed to reach recovered
+    /// child `id` writes — empty unless `id` was lowered under a `super` /
+    /// forwarding-`super` block or a lambda in a never-evaluated operand that
+    /// writes an enclosing local. The reference reads each such local as
+    /// `Dynamic[top]` everywhere under `id` (`closure_scope`), so a flow pass
+    /// descending `id` must drop these names from its env (rigor-rs#493).
+    pub fn closure_widened_names(&self, id: NodeId) -> &[String] {
+        let widened = &self.closures.widened;
+        widened
+            .binary_search_by_key(&id.0, |(k, _)| *k)
+            .ok()
+            .map(|i| widened[i].1.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The bound names recorded for recovered child `id` — empty unless `id`
@@ -615,10 +649,11 @@ impl LoweredAst {
     /// must first drop these names from its env: the local they name inside is
     /// the closure's own, never the shadowed outer binding.
     pub fn closure_bound_names(&self, id: NodeId) -> &[String] {
-        self.closure_bindings
+        let bindings = &self.closures.bindings;
+        bindings
             .binary_search_by_key(&id.0, |(k, _)| *k)
             .ok()
-            .map(|i| self.closure_bindings[i].1.as_slice())
+            .map(|i| bindings[i].1.as_slice())
             .unwrap_or(&[])
     }
 
@@ -686,6 +721,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         rescue_modifier_fallbacks: Vec::new(),
         else_carriers: Vec::new(),
         closure_bindings: Vec::new(),
+        closure_widened: Vec::new(),
         recovery_joined: 0,
         recovery_blocked: 0,
         recovery_iterative: 0,
@@ -767,6 +803,12 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         .map(|(id, bound)| (id.0, bound))
         .collect();
     closure_bindings.sort_unstable_by_key(|(id, _)| *id);
+    let mut closure_widened: Vec<(u32, Vec<String>)> = builder
+        .closure_widened
+        .into_iter()
+        .map(|(id, names)| (id.0, names))
+        .collect();
+    closure_widened.sort_unstable_by_key(|(id, _)| *id);
     LoweredAst {
         nodes: builder.nodes,
         root,
@@ -783,7 +825,10 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
             v.sort_unstable_by_key(|(id, _, _)| *id);
             v.into_boxed_slice()
         },
-        closure_bindings,
+        closures: Box::new(ClosureTables {
+            bindings: closure_bindings,
+            widened: closure_widened,
+        }),
         ancestry_facts,
     }
 }

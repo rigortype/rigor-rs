@@ -3,6 +3,8 @@
 
 use crate::ruby_prism;
 
+use rigor_types::ruby_print::{ruby_printable, ruby_unicode_escape};
+
 use super::{constant_string, span_of, Builder, Span};
 
 /// The comparable identity of a value-pinned Hash-literal key, tagged by literal
@@ -144,8 +146,9 @@ fn parse_ruby_integer(raw: &str) -> Option<i128> {
 /// Ruby `String#inspect` for the duplicate-hash-key label of a STRING key.
 /// Wraps in double quotes and escapes the characters Ruby escapes in a
 /// double-quoted literal — on the PINNED Ruby (4.x), named escapes plus
-/// `\uNNNN` for every other non-printable (never `\0`/`\xNN`); non-ASCII
-/// printable characters emit raw (rigor-rs#493 item 3).
+/// `\uNNNN`/`\u{…}` for every other non-printable (never `\0`/`\xNN`; the
+/// printable set is `rigor_types::ruby_print`); non-ASCII printable characters
+/// emit raw (rigor-rs#493 item 3).
 fn ruby_inspect_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -187,19 +190,7 @@ fn push_inspect_char(out: &mut String, c: char) {
         '\x0b' => out.push_str("\\v"),
         '\x1b' => out.push_str("\\e"),
         '#' => out.push('#'),
-        c if (c as u32) < 0x20
-            || c == '\x7f'
-            || (0x80..=0x9f).contains(&(c as u32))
-            || (0x200e..=0x200f).contains(&(c as u32))
-            || (0x2028..=0x202e).contains(&(c as u32))
-            || (0x2066..=0x2069).contains(&(c as u32))
-            || (0xfff9..=0xfffb).contains(&(c as u32))
-            || (0xd800..=0xdfff).contains(&(c as u32))
-            || (0x10fffe..=0x10ffff).contains(&(c as u32))
-            || (c as u32) == 0xfeff =>
-        {
-            out.push_str(&format!("\\u{:04X}", c as u32))
-        }
+        c if !ruby_printable(c) => out.push_str(&ruby_unicode_escape(c)),
         c => out.push(c),
     }
 }

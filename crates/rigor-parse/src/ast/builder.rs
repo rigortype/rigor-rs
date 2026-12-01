@@ -89,6 +89,12 @@ pub(crate) struct Builder<'src> {
     ///
     /// [`LoweredAst::closure_bindings`]: crate::ast::LoweredAst::closure_bindings
     pub(crate) closure_bindings: Vec<(NodeId, Vec<String>)>,
+    /// `(arena id, widened names)` for recovered children the recovery walk
+    /// reached by crossing an UNENTERED closure — the enclosing locals that
+    /// closure writes (rigor-rs#493). See [`LoweredAst::closure_widened_names`].
+    ///
+    /// [`LoweredAst::closure_widened_names`]: crate::ast::LoweredAst::closure_widened_names
+    pub(crate) closure_widened: Vec<(NodeId, Vec<String>)>,
     /// Depth of JOINED recovered children being lowered — the mark
     /// [`Recovered::joined`] carried into `lower_recovered`. A nested
     /// recovery run under one (a `Recovered` carrier's own collect, a
@@ -525,6 +531,7 @@ impl<'src> Builder<'src> {
             .map(|Recovered {
                      node,
                      bound,
+                     widened,
                      joined,
                      blocked,
                      iterative,
@@ -575,6 +582,9 @@ impl<'src> Builder<'src> {
                 self.unmasked_loop -= u32::from(inside_loop);
                 if !bound.is_empty() {
                     self.closure_bindings.push((id, bound));
+                }
+                if !widened.is_empty() {
+                    self.closure_widened.push((id, widened));
                 }
                 id
             })

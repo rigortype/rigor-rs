@@ -179,6 +179,9 @@ impl<'i> Typer<'i> {
     /// is processed on a scratch env with the closure's bound names dropped:
     /// those names read the parameter, never the shadowed outer binding, and
     /// the closure's effects do not reach the enclosing scope (rigor-rs#137).
+    /// The same scratch env also drops [`LoweredAst::closure_widened_names`]:
+    /// the enclosing locals an unentered closure (`super { … }`) writes read
+    /// `Dynamic[top]` on the reference (rigor-rs#493).
     #[allow(clippy::too_many_arguments)]
     fn coll_flow_stmt(
         &self,
@@ -190,12 +193,7 @@ impl<'i> Typer<'i> {
         out: &mut HashMap<NodeId, CollSnap>,
         stmt_position: bool,
     ) {
-        let bound = ast.closure_bound_names(id);
-        if !bound.is_empty() {
-            let mut shadowed = tenv.clone();
-            for name in bound {
-                shadowed.remove(name.as_str());
-            }
+        if let Some(mut shadowed) = closure_shadowed_env(ast, id, tenv) {
             return self.coll_flow_stmt_inner(
                 ast,
                 id,
@@ -232,7 +230,28 @@ impl<'i> Typer<'i> {
                         | Node::LocalVariableOpWrite { value, .. }
                         | Node::MultiWrite { value, .. } => {
                             let value = *value;
-                            self.coll_flow_expr(ast, value, tenv, ctx, interner, out, stmt_position);
+                            // The write's value is still under the crossed
+                            // closure the child was recovered from.
+                            match closure_shadowed_env(ast, s, tenv) {
+                                Some(mut shadowed) => self.coll_flow_expr(
+                                    ast,
+                                    value,
+                                    &mut shadowed,
+                                    ctx,
+                                    interner,
+                                    out,
+                                    stmt_position,
+                                ),
+                                None => self.coll_flow_expr(
+                                    ast,
+                                    value,
+                                    tenv,
+                                    ctx,
+                                    interner,
+                                    out,
+                                    stmt_position,
+                                ),
+                            }
                         }
                         _ => self.coll_flow_stmt(ast, s, tenv, ctx, interner, out, stmt_position),
                     }
@@ -2139,4 +2158,22 @@ struct BeginMemo {
 fn coll_env_insert(ctx: &CollCtx<'_>, env: &mut TypeEnv, name: &str, ty: TypeId) {
     ctx.dirty.borrow_mut().push(Rc::from(name));
     env.insert(Rc::from(name), ty);
+}
+
+/// `tenv` with the closure-shadow names of recovered child `id` dropped —
+/// its crossed closures' own locals ([`LoweredAst::closure_bound_names`],
+/// rigor-rs#137) and the enclosing locals an unentered closure writes
+/// ([`LoweredAst::closure_widened_names`], rigor-rs#493) — or `None` when
+/// `id` carries neither.
+fn closure_shadowed_env(ast: &LoweredAst, id: NodeId, tenv: &TypeEnv) -> Option<TypeEnv> {
+    let bound = ast.closure_bound_names(id);
+    let widened = ast.closure_widened_names(id);
+    if bound.is_empty() && widened.is_empty() {
+        return None;
+    }
+    let mut shadowed = tenv.clone();
+    for name in bound.iter().chain(widened) {
+        shadowed.remove(name.as_str());
+    }
+    Some(shadowed)
 }

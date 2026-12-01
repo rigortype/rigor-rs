@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::algebra::is_bool_pair;
 use crate::interner::Interner;
+use crate::ruby_print::{ruby_printable, ruby_symbol_printable, ruby_unicode_escape};
 use crate::ty::{ClassId, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 /// The user-facing type display — a faithful port of the reference's
@@ -1152,7 +1153,7 @@ const OPERATOR_SYMNAMES: &[&str] = &[
 /// multi-byte char counts, not just alphanumerics — `:§`, `:١` and `:😀`
 /// inspect bare (rigor-rs#493 item 3 review).
 fn identchar(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && ruby_printable(c))
+    c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && ruby_symbol_printable(c))
 }
 
 /// `is_global_name_punct`'s byte set (parse.y `SPECIAL_PUNCT`): the
@@ -1190,7 +1191,7 @@ fn ident_tail(name: &str, allow_sigil: bool) -> bool {
     // First char: `_`, an ASCII letter, or — encoding-aware on the pinned
     // Ruby — any printable multi-byte char (`:é`, `:١` inspect bare).
     if !chars.next().is_some_and(|c| {
-        c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && ruby_printable(c))
+        c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && ruby_symbol_printable(c))
     }) {
         return false;
     }
@@ -1293,46 +1294,12 @@ fn ruby_inspect_units(units: impl Iterator<Item = InspectUnit>, len: usize) -> S
                 }
                 out.push('#');
             }
-            c if !ruby_printable(c) => {
-                let cp = c as u32;
-                if cp <= 0xFFFF {
-                    out.push_str(&format!("\\u{cp:04X}"));
-                } else {
-                    out.push_str(&format!("\\u{{{cp:X}}}"));
-                }
-            }
+            c if !ruby_printable(c) => out.push_str(&ruby_unicode_escape(c)),
             c => out.push(c),
         }
     }
     out.push('"');
     out
-}
-
-/// The `rb_enc_isprint` half of `inspect` escaping, over the scalar set the
-/// harvesters actually reach: ASCII prints raw except the escapes above; C1
-/// controls (U+0080–U+009F) and the Cf/format + line/paragraph separators the
-/// reference's fixture corpora exercise (`\u0085`, `\u200E`, `\u2028`,
-/// `\u2029`, `\uFEFF`) escape; supplementary non-printables escape `\u{…}`.
-/// Every other non-ASCII char is treated as printable — the raw-emission bound
-/// the doc above already takes.
-fn ruby_printable(c: char) -> bool {
-    let cp = c as u32;
-    if (0x20..0x7f).contains(&cp) {
-        return true;
-    }
-    if cp < 0x20 || cp == 0x7f {
-        return false;
-    }
-    // C1 controls and the common non-printables above.
-    !((0x80..=0x9f).contains(&cp)
-        || (0x200e..=0x200f).contains(&cp)
-        || (0x2028..=0x2029).contains(&cp)
-        || (0x202a..=0x202e).contains(&cp)
-        || (0x2066..=0x2069).contains(&cp)
-        || cp == 0xfeff
-        || (0xd800..=0xdfff).contains(&cp)
-        || (0xfff9..=0xfffb).contains(&cp)
-        || (0x10fffe..=0x10ffff).contains(&cp))
 }
 
 /// Ruby `Float#inspect` always shows a decimal point (`3.0.inspect == "3.0"`),
