@@ -583,6 +583,16 @@ impl ConformanceBuilder {
         self.current.unwrap_or(Origin::Bundled)
     }
 
+    /// The project/collection file currently being ingested, if any. The
+    /// definition-build provenance tracker uses this to attribute a clause to
+    /// the source file the reference's exception location names.
+    pub(super) fn current_source_file(&self) -> Option<&'static str> {
+        match self.current {
+            Some(Origin::Project(f) | Origin::Collection(f)) => Some(f),
+            _ => None,
+        }
+    }
+
     /// Walk one parsed source's directives and declarations.
     pub(super) fn walk(&mut self, code: &str, directives: NodeList<'_>, decls: NodeList<'_>) {
         self.code.clear();
