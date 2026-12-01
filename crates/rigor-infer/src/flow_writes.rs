@@ -687,7 +687,7 @@ fn loop_body_spans(ast: &LoweredAst) -> Vec<rigor_parse::Span> {
 /// wrongly count for an enclosing construct's `rebound_within` test — a
 /// one-way decline, never a new fire.
 pub(crate) fn local_rebinds(ast: &LoweredAst) -> Vec<(rigor_parse::Span, String)> {
-    let (_scopes, shadow_scopes) = toplevel_scope_filters(ast);
+    let shadow_scopes = closure_shadow_scopes(ast);
     let mut out = collect_rebind_entries(ast);
     out.retain(|(id, _w, name)| {
         !shadow_scopes.iter().any(|(descendants, bound)| {
@@ -1614,6 +1614,8 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     );
     let scope_of = |s: rigor_parse::Span| defs.innermost_span(s);
     type Key = (Option<rigor_parse::Span>, String);
+    // Value roots, each with its local key.
+    type Keyed = Vec<(NodeId, Option<Key>)>;
     // Locals with a literal / constant carrier write.
     let mut carriers: HashSet<Key> = HashSet::new();
     for (_, n) in ast.iter() {
@@ -1648,11 +1650,11 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     };
     // A value root with its key, computed once: the fixpoint below re-reads
     // every root per round.
-    let keyed = |roots: Vec<NodeId>| -> Vec<(NodeId, Option<Key>)> {
+    let keyed = |roots: Vec<NodeId>| -> Keyed {
         roots.into_iter().map(|r| (r, key_of(r))).collect()
     };
     // Every join: its node, the value roots of its predicate, its span.
-    let mut conds: Vec<(NodeId, Vec<(NodeId, Option<Key>)>, rigor_parse::Span)> = Vec::new();
+    let mut conds: Vec<(NodeId, Keyed, rigor_parse::Span)> = Vec::new();
     for (id, n) in ast.iter() {
         let preds: Vec<NodeId> = match n {
             Node::If { predicate, .. } => vec![*predicate],
@@ -1680,7 +1682,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     let cond_spans = SpanForest::new(conds.iter().map(|(_, _, r)| *r).collect());
     // Each plain local write: its target, the joins around it, and its
     // value's roots.
-    let mut writes: Vec<(Key, Vec<NodeId>, Vec<(NodeId, Option<Key>)>)> = Vec::new();
+    let mut writes: Vec<(Key, Vec<NodeId>, Keyed)> = Vec::new();
     for (_, n) in ast.iter() {
         let (Node::LocalVariableWrite { name, value, span, .. }
         | Node::LocalVariableOpWrite { name, value, span, .. }) = n

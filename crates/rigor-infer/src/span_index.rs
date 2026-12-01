@@ -61,6 +61,13 @@ impl SpanCover {
 /// that does not nest in `C`, so `C.1 <= X.0 <= L.0 <= q.0 < q.1 <= C.1`, a
 /// contradiction. The containers are therefore the ancestors-or-self of `L`
 /// that contain `q`.
+///
+/// Why the sweep sees every partial overlap: let `A` (sorted first) and `B`
+/// partly overlap, so `A.0 <= B.0 < A.1 < B.1`. Popping `A` before `B` takes
+/// a span `X` that starts at or after `A.1` and at or before `B.0`, and no
+/// such span exists. So `A` is still on the stack when `B` arrives, every
+/// span above it nests inside `A` and gets popped, and then `B.0 < A.1`
+/// raises the flag.
 pub(crate) struct SpanForest {
     /// The family in input order, which the answers index.
     spans: Vec<Span>,
