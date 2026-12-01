@@ -354,3 +354,151 @@ fn skipped_gems_match_the_pin() {
     ours.sort_unstable();
     assert_eq!(ours, pinned);
 }
+
+/// `Bundler::LockfileParser.new` on a `GEM` stanza with each remote,
+/// recorded from Ruby 4.0.5's Bundler (issue #1117): `true` parses,
+/// `false` raises `Gem::URI::InvalidURIError`.
+#[test]
+fn gem_remotes_match_gem_uri() {
+    for (remote, ok) in [
+        ("https://a:/", true),
+        ("https://a:80/", true),
+        ("https://a:99999999999/", true),
+        ("https://[::1]/", true),
+        ("https://[::1]:8/", true),
+        ("https://u@[::1]/", true),
+        ("https://[v1.x]/", true),
+        ("https://[v1.x]:80/", true),
+        ("https://[::ffff:1.2.3.4]/", true),
+        ("https://[::1:2:3:4:5:6:7]/", true),
+        ("https://[1::2:3:4:5:6:7]/", true),
+        ("https://[1:2:3:4:5:6:7:8]/", true),
+        ("https://[1:2:3:4:5:6:7::]/", true),
+        ("https://[1:2:3:4:5:6::8]/", true),
+        ("https://[::1.2.3.4]/", true),
+        ("https://[1:2:3:4:5:6:1.2.3.4]/", true),
+        ("https://[::]/", true),
+        ("https://a/?q=[1]", true),
+        ("https://a/%41", true),
+        ("https://u:p@a/", true),
+        ("https://u@a:9/", true),
+        ("https://@a/", true),
+        ("https:///x", true),
+        ("https://", true),
+        ("file:///x", true),
+        ("https://a/'x'", true),
+        ("https://a?b", true),
+        ("https://a#b", true),
+        ("https://a/b?c#d", true),
+        ("https://a/b#c?d", true),
+        ("https://-a/", true),
+        ("https://a..b/", true),
+        ("https://a_b/", true),
+        ("https://a~b/", true),
+        ("https://a!$&()*+,;=/", true),
+        ("https://u:p:q@a/", true),
+        ("https://a/b:c", true),
+        ("https://%41/", true),
+        ("https://:80/", true),
+        ("https://u:@a:/", true),
+        ("https://1.2.3.4:5/", true),
+        ("https://1.2.3.4x/", true),
+        ("https://a/b//c", true),
+        ("https://a[b]/", false),
+        ("https://a:b/", false),
+        ("https://[zz]/", false),
+        ("https://a/[x]", false),
+        ("https://a/#[x]", false),
+        ("https://a/%zz", false),
+        ("https://a@b@c/", false),
+        ("http://a:8:9/", false),
+        ("https://a b/", false),
+        ("https://a/#x#y", false),
+        ("https://a/[", false),
+        ("https://[::1/", false),
+        ("https://[::1]x/", false),
+        ("https://[1.2.3.4]/", false),
+        ("https://a%/", false),
+        ("https://a/%", false),
+        ("https://a/%41%", false),
+        // `\h{1,4}?` is lazy, not optional: six units after a bare `::`.
+        ("https://[::1:2:3:4:5:6]/", false),
+        ("https://[1:2:3:4:5:6:7::8]/", false),
+        ("https://[::01.2.3.4]/", false),
+        ("https://[1.2.3.4::]/", false),
+        ("https://[12345::]/", false),
+        ("https://[V1.x]/", false),
+        ("https://[v1.]/", false),
+        ("https://[vg.x]/", false),
+        ("https://a/\u{e9}", false),
+        ("https://a/?\u{e9}", false),
+        ("https://a/{x}", false),
+        ("https://a|b/", false),
+        ("https://a/b|c", false),
+        ("file://a:9x/", false),
+        ("https://[::1]]/", false),
+        ("https://a\\b/", false),
+        ("https://a/\"", false),
+        ("https://a/^", false),
+        ("https://a/`", false),
+        ("https://a/<", false),
+        // `Generic#query=`: `%\H\H` after dropping `\t\r\n`.
+        ("https://rubygems.org/?%zz", false),
+        ("https://rubygems.org?%zz", false),
+        ("https://a/?x=%%", false),
+        ("https://a/?%z", false),
+        ("https://a/?%z1", true),
+        ("https://a/?%1z", true),
+        ("https://a/?%\tzz", false),
+        ("https://a/#%zz", false),
+    ] {
+        let want = if ok { UriCheck::Valid } else { UriCheck::Invalid };
+        assert_eq!(gem_uri_check(remote), want, "{remote:?}");
+    }
+    // Other schemes and scheme-relative spellings stay unmodelled.
+    for remote in ["HTTPS://a/", "s3://a/", "https:a", "foo"] {
+        assert_eq!(gem_uri_check(remote), UriCheck::Unmodelled, "{remote:?}");
+    }
+    // A rejected remote makes the lockfile read as empty, even beside an
+    // unmodelled one.
+    let dir = scratch("gem_uri");
+    for lock in [
+        "GEM\n  remote: https://a[b]/\n  specs:\n    a (1.0)\n",
+        "GEM\n  remote: s3://x/\n  remote: https://a:b/\n  specs:\n    a (1.0)\n",
+    ] {
+        assert_eq!(read(lock, &dir), Some(Vec::new()), "{lock:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `YAML.safe_load_file` on a `.bundle/config`, recorded from Ruby 4.0.5's
+/// Psych (issue #1117).
+#[test]
+fn bundle_config_encoding_matches_psych() {
+    let dir = scratch("config_encoding");
+    let path = dir.join("config");
+    let at = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        read_bundle_config_path(&path)
+    };
+    // `'r:bom|utf-8'` drops a leading UTF-8 BOM.
+    assert_eq!(at(b"\xef\xbb\xbf---\nBUNDLE_PATH: deps\n"), Some(Some("deps".into())));
+    // A UTF-16 BOM (`ArgumentError`) and invalid UTF-8 (libyaml) read as none.
+    assert_eq!(at(b"\xff\xfeB\x00"), Some(None));
+    assert_eq!(at(b"BUNDLE_PATH: d\xff\n"), Some(None));
+    assert_eq!(at(b"# \xff\nBUNDLE_PATH: x\n"), Some(None));
+    // Past libyaml's first raw chunk a bad byte may never be decoded.
+    let mut big = b"BUNDLE_PATH: x\n---\n".to_vec();
+    big.extend(std::iter::repeat_n(b'#', 20_000));
+    big.extend(b"\n\xff\n");
+    assert_eq!(at(&big), None);
+    // libyaml skips a further BOM at column 0, and keeps one elsewhere.
+    assert_eq!(at(b"\xef\xbb\xbf\xef\xbb\xbfBUNDLE_PATH: x\n"), Some(Some("x".into())));
+    assert_eq!(at("---\nBUNDLE_PATH: deps\n# note \u{feff}\n".as_bytes()), Some(Some("deps".into())));
+    assert_eq!(at("---\n\u{feff}BUNDLE_PATH: deps\n".as_bytes()), Some(Some("deps".into())));
+    assert_eq!(at("---\nBUNDLE_PATH: deps\n\u{feff}OTHER: 1\n".as_bytes()), Some(None));
+    // Scalars read through `to_s`.
+    assert_eq!(at(b"BUNDLE_PATH: 1\n"), Some(Some("1".into())));
+    assert_eq!(at(b"BUNDLE_PATH: 1.50\n"), Some(Some("1.5".into())));
+    std::fs::remove_dir_all(&dir).ok();
+}

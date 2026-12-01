@@ -244,9 +244,9 @@ pub struct BundlerConfig {
     pub lockfile: BundlerValue,
 }
 
-/// A `bundler:` path value: unset (`nil`), a String, or another value whose
-/// `to_s` the port does not model (the callers then keep the pre-#171
-/// behaviour).
+/// A `bundler:` path value: unset (`nil`), its `to_s` (a String, number or
+/// boolean), or a collection or tagged value whose `to_s` the port does not
+/// model (the callers then keep the pre-#171 behaviour).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum BundlerValue {
     #[default]
@@ -259,7 +259,9 @@ impl BundlerValue {
     fn from_yaml(value: Option<&serde_yaml::Value>) -> Self {
         match value {
             None | Some(serde_yaml::Value::Null) => BundlerValue::Unset,
-            Some(serde_yaml::Value::String(s)) => BundlerValue::Set(s.clone()),
+            Some(v @ (serde_yaml::Value::String(_) | serde_yaml::Value::Number(_) | serde_yaml::Value::Bool(_))) => {
+                BundlerValue::Set(ruby_to_s(v))
+            }
             Some(_) => BundlerValue::Unmodelled,
         }
     }
@@ -3821,6 +3823,22 @@ mod tests {
         // A stray top-level `ruby:` is NOT the rigor_rs one (must be namespaced).
         let top: Config = serde_yaml::from_str("ruby: auto\n").unwrap();
         assert_eq!(top.ruby_config_value(), None);
+    }
+
+    /// `bp.nil? ? nil : bp.to_s` (issue #1117): scalars read as their
+    /// Ruby `to_s`; a collection stays unmodelled.
+    #[test]
+    fn bundler_values_read_through_to_s() {
+        use serde_yaml::Value;
+        let set = |v: Value| BundlerValue::from_yaml(Some(&v));
+        assert_eq!(BundlerValue::from_yaml(None), BundlerValue::Unset);
+        assert_eq!(set(Value::Null), BundlerValue::Unset);
+        assert_eq!(set(Value::String("deps".into())), BundlerValue::Set("deps".into()));
+        assert_eq!(set(Value::Number(1.into())), BundlerValue::Set("1".into()));
+        assert_eq!(set(Value::Number(1.5.into())), BundlerValue::Set("1.5".into()));
+        assert_eq!(set(Value::Bool(true)), BundlerValue::Set("true".into()));
+        assert_eq!(set(Value::Bool(false)), BundlerValue::Set("false".into()));
+        assert_eq!(set(Value::Sequence(vec![])), BundlerValue::Unmodelled);
     }
 
     #[test]

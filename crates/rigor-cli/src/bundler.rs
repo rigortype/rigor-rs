@@ -387,10 +387,17 @@ fn source_from_lock(
         "GIT" if repeated => Err(Stop::Unmodelled),
         "GIT" => Ok(Source::Git),
         "GEM" => {
-            // `Rubygems#add_remote` raises on a remote that is not an
-            // absolute URI; only the plain spellings are modelled.
-            let remotes_ok = opts.iter().filter(|(k, _)| k == "remote").all(|(_, r)| plain_uri(r));
-            if remotes_ok { Ok(Source::Gem) } else { Err(Stop::Unmodelled) }
+            // `Rubygems#add_remote` → `normalize_uri` raises on a remote
+            // `Gem::URI` rejects; any raise wins over an unmodelled spelling.
+            let checks: Vec<UriCheck> =
+                opts.iter().filter(|(k, _)| k == "remote").map(|(_, r)| gem_uri_check(r)).collect();
+            if checks.contains(&UriCheck::Invalid) {
+                Err(Stop::Raise)
+            } else if checks.contains(&UriCheck::Unmodelled) {
+                Err(Stop::Unmodelled)
+            } else {
+                Ok(Source::Gem)
+            }
         }
         "PATH" if repeated => Err(Stop::Unmodelled),
         "PATH" => {
@@ -416,14 +423,170 @@ fn source_from_lock(
     }
 }
 
-/// A `scheme://…` remote spelled in URI characters only.
-fn plain_uri(remote: &str) -> bool {
+/// How `Bundler::Source::Rubygems#normalize_uri` treats a `GEM` remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UriCheck {
+    Valid,
+    /// `Gem::URI::InvalidURIError`.
+    Invalid,
+    Unmodelled,
+}
+
+/// `Gem::URI(URINormalizer.normalize_suffix(remote))` for a `http://`,
+/// `https://` or `file://` remote: `RFC3986_Parser#split` raises on a
+/// non-ASCII string or one `RFC3986_URI` does not match. Other spellings
+/// are unmodelled.
+fn gem_uri_check(remote: &str) -> UriCheck {
+    if !remote.is_ascii() {
+        return UriCheck::Invalid;
+    }
     let Some((scheme, rest)) = remote.split_once("://") else {
-        return false;
+        return UriCheck::Unmodelled;
     };
-    matches!(scheme, "http" | "https" | "file")
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
+    if !matches!(scheme, "http" | "https" | "file") {
+        return UriCheck::Unmodelled;
+    }
+    // `normalize_suffix`: a trailing `/` is appended before parsing.
+    let rest = if rest.ends_with('/') { rest.to_string() } else { format!("{rest}/") };
+    if rfc3986_hier_authority(rest.as_bytes()) { UriCheck::Valid } else { UriCheck::Invalid }
+}
+
+/// `RFC3986_URI` after `<scheme>://` (`[userinfo@]host[:port]`, then
+/// path-abempty, `?query`, `#fragment`), plus `Generic#query=`'s escape
+/// check. Every run in the regex is possessive
+/// and a failed alternative cannot succeed on another branch, so one
+/// left-to-right scan decides it.
+fn rfc3986_hier_authority(b: &[u8]) -> bool {
+    // `(?:(?<userinfo>…)@)?`: dropped when its run does not end at `@`.
+    let mut i = pct_run(b, 0, userinfo_char);
+    i = if b.get(i) == Some(&b'@') { i + 1 } else { 0 };
+    if b.get(i) == Some(&b'[') {
+        let Some(close) = b[i..].iter().position(|&c| c == b']') else {
+            return false;
+        };
+        if !ip_literal(&b[i + 1..i + close]) {
+            return false;
+        }
+        i += close + 1;
+    } else {
+        // `IPv4address | reg-name`: reg-name is a superset that runs at
+        // least as far.
+        i = pct_run(b, i, reg_name_char);
+    }
+    if b.get(i) == Some(&b':') {
+        i += 1 + b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+    }
+    if b.get(i) == Some(&b'/') {
+        i = pct_run(b, i + 1, seg_char);
+    }
+    if b.get(i) == Some(&b'?') {
+        let end = i + b[i..].iter().position(|&c| c == b'#').unwrap_or(b.len() - i);
+        // `Generic#query=` drops `\t\r\n`, then raises on `%\H\H`.
+        let query: Vec<u8> = b[i + 1..end].iter().copied().filter(|c| !b"\t\r\n".contains(c)).collect();
+        if query.windows(3).any(|w| w[0] == b'%' && !w[1].is_ascii_hexdigit() && !w[2].is_ascii_hexdigit()) {
+            return false;
+        }
+        i = end;
+    }
+    if b.get(i) == Some(&b'#') {
+        i = pct_run(b, i + 1, |c| seg_char(c) || c == b'?');
+    }
+    i == b.len()
+}
+
+/// `(?:%\h\h|[set])*+` from `i`.
+fn pct_run(b: &[u8], mut i: usize, set: impl Fn(u8) -> bool) -> usize {
+    loop {
+        match b.get(i) {
+            Some(b'%') if b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() => i += 3,
+            Some(&c) if set(c) => i += 1,
+            _ => return i,
+        }
+    }
+}
+
+/// `[!$&-.0-9;=A-Z_a-z~]` — `&-.` is the range `&'()*+,-.`.
+fn reg_name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"!$&'()*+,-.;=_~".contains(&c)
+}
+
+fn userinfo_char(c: u8) -> bool {
+    reg_name_char(c) || c == b':'
+}
+
+fn seg_char(c: u8) -> bool {
+    userinfo_char(c) || c == b'@' || c == b'/'
+}
+
+/// `IP-literal` between the brackets: `IPv6address | IPvFuture`.
+fn ip_literal(s: &[u8]) -> bool {
+    if let Some(rest) = s.strip_prefix(b"v") {
+        let hex = rest.iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        return hex > 0
+            && rest.get(hex) == Some(&b'.')
+            && rest.len() > hex + 1
+            && rest[hex + 1..].iter().all(|&c| userinfo_char(c));
+    }
+    ipv6_address(s)
+}
+
+/// `IPv6address` as the reference's regex spells it. Its alternatives,
+/// with `b` h16 groups before `::` and `a` 16-bit units after (an IPv4
+/// tail counts 2): no `::` and 8 units; else `(a, b)` in `(7, 0)`, `(6, 1)`
+/// — `\h{1,4}?` is a lazy quantifier, not an optional group — `(5, ≤2)`,
+/// `(4, ≤3)`, `(3, ≤4)`, `(2, ≤5)`, `(1, ≤6)` and `(0, ≤7)`.
+fn ipv6_address(s: &[u8]) -> bool {
+    let text = std::str::from_utf8(s).unwrap_or("");
+    let h16 = |g: &str| (1..=4).contains(&g.len()) && g.bytes().all(|c| c.is_ascii_hexdigit());
+    // Units in a `:`-separated list whose last element may be an IPv4
+    // address; `None` when an element is malformed.
+    let units = |part: &str, ipv4_tail: bool| -> Option<usize> {
+        if part.is_empty() {
+            return Some(0);
+        }
+        let groups: Vec<&str> = part.split(':').collect();
+        let (last, head) = groups.split_last()?;
+        if !head.iter().all(|g| h16(g)) {
+            return None;
+        }
+        if h16(last) {
+            Some(groups.len())
+        } else if ipv4_tail && ipv4_address(last) {
+            Some(groups.len() + 1)
+        } else {
+            None
+        }
+    };
+    match text.split_once("::") {
+        None => units(text, true) == Some(8),
+        Some((before, after)) => {
+            if after.contains("::") {
+                return false;
+            }
+            let (Some(b), Some(a)) = (units(before, false), units(after, true)) else {
+                return false;
+            };
+            match a {
+                7 => b == 0,
+                6 => b == 1,
+                0..=5 => b <= 7 - a,
+                _ => false,
+            }
+        }
+    }
+}
+
+/// `dec-octet "." dec-octet "." dec-octet "." dec-octet`, no leading zero.
+fn ipv4_address(s: &str) -> bool {
+    let octets: Vec<&str> = s.split('.').collect();
+    octets.len() == 4
+        && octets.iter().all(|o| {
+            !o.is_empty()
+                && o.len() <= 3
+                && o.bytes().all(|c| c.is_ascii_digit())
+                && (o.len() == 1 || !o.starts_with('0'))
+                && o.parse::<u16>().is_ok_and(|n| n <= 255)
+        })
 }
 
 /// `OPTIONS = /^  ([a-z]+): (.*)$/i`.
@@ -908,8 +1071,23 @@ fn read_bundle_config_path(path: &Path) -> Option<Option<String>> {
     let Ok(bytes) = std::fs::read(path) else {
         return Some(None);
     };
-    let text = String::from_utf8(bytes).ok()?;
-    let Ok(raw) = crate::psych_doc::parse_first_document(&text) else {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // `File.open(path, 'r:bom|utf-8')` raises `ArgumentError` on a
+        // UTF-16 BOM; libyaml fails an invalid UTF-8 octet as it decodes
+        // its first 16 KiB raw chunk (`Psych::SyntaxError`). Both are
+        // rescued. A bad byte past that chunk may come after the first
+        // document, which Psych never decodes.
+        Err(e) => {
+            let bytes = e.as_bytes();
+            let utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+            return (utf16 || bytes.len() <= 8192).then_some(None);
+        }
+    };
+    // `'r:bom|utf-8'` drops a leading UTF-8 BOM; `psych_doc` (libyaml, as
+    // Psych drives it) handles any further one.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(raw) = crate::psych_doc::parse_first_document(text) else {
         return Some(None);
     };
     let Ok(crate::psych_doc::Loaded::Map(pairs)) = crate::psych_doc::visit_config(&raw) else {
