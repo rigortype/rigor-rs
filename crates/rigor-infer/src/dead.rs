@@ -1964,7 +1964,9 @@ impl<'i> Typer<'i> {
             return false;
         }
         let prefix = self.enclosing_prefix_in(ast, *span);
-        if !self.index.knows_toplevel_class(name) || self.source.constant_shadowed(name, &prefix)
+        if !self.index.knows_toplevel_class(name)
+            || self.source.constant_shadowed(name, &prefix)
+            || self.toplevel_answer_preempted(name, &prefix)
         {
             return false;
         }

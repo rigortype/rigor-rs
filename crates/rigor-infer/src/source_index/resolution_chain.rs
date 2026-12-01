@@ -791,7 +791,7 @@ impl SourceIndex {
     /// `mixin_names_for` projects `prepends ++ includes`, so a
     /// prepend-only owner keys the table too), and a recorded superclass
     /// makes its holder a namespace (`discovered_superclasses.key?`).
-    fn known_project_namespace(&self, name: &str) -> bool {
+    pub(crate) fn known_project_namespace(&self, name: &str) -> bool {
         self.knows_discovered_class(name)
             || self.ancestry.written.contains_key(name)
             || self.discovered_superclass(name).is_some()

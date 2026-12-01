@@ -54,6 +54,7 @@ mod block_call;
 mod call_dispatch;
 mod class_narrowing;
 mod collection_shape;
+mod const_preempt;
 mod dead;
 mod def_local_marks;
 mod evaluator;

@@ -2503,7 +2503,16 @@ impl<'i> Typer<'i> {
         if self.source.constant_shadowed(name, prefix) {
             return None;
         }
-        Some(self.resolve_constant_as_written(name, prefix, false))
+        let resolved = self.resolve_constant_as_written(name, prefix, false);
+        // rigor-rs#817: a spelling left as written names the top level, which
+        // the path walk can preempt through an ancestor head (`include Lib`
+        // with a project `Lib::Digest::SHA256`). The reference narrows to that
+        // other class, so the bundled one is not this guard's class. A bare
+        // name keeps the top level: the guard ladder has no ancestor rung.
+        if resolved == *name && self.toplevel_class_guard_preempted(name, prefix) {
+            return None;
+        }
+        Some(resolved)
     }
 
     /// [`Typer::resolved_static_constant`] for the `is_a?`/`instance_of?` arm,
@@ -2559,8 +2568,12 @@ impl<'i> Typer<'i> {
             return None;
         }
         let prefix = self.enclosing_prefix(use_span);
-        let shadowed = self.source.constant_shadowed(name, prefix);
-        Some((self.resolve_constant_as_written(name, prefix, false), !shadowed))
+        let resolved = self.resolve_constant_as_written(name, prefix, false);
+        // rigor-rs#817: the preempted top-level spelling is a shadow too (see
+        // `resolved_static_constant`).
+        let shadowed = self.source.constant_shadowed(name, prefix)
+            || (resolved == *name && self.toplevel_class_guard_preempted(name, prefix));
+        Some((resolved, !shadowed))
     }
 
     /// Resolve a guard constant's SOURCE SPELLING to the qualified key it names,

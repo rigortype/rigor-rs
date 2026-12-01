@@ -938,8 +938,12 @@ impl<'i> Typer<'i> {
                 return interner.untyped();
             };
             let Some(class) = self.index.class_id(name) else { return interner.untyped() };
+            let prefix = self.enclosing_prefix(*span);
+            // rigor-rs#817: an ancestor's `Base::Error` preempts the
+            // top-level `Error` as well.
             if self.source.knows_class(name)
-                || self.source.constant_shadowed(name, self.enclosing_prefix(*span))
+                || self.source.constant_shadowed(name, prefix)
+                || self.toplevel_answer_preempted(name, prefix)
             {
                 return interner.untyped();
             }
