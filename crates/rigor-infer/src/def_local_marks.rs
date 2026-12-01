@@ -102,6 +102,93 @@ pub struct DefLocalMarks {
     /// ([`Typer::typed_decision_reads`]).
     cg_reads: Vec<(usize, usize, String)>,
     cg_writes: Vec<usize>,
+    /// Each decision span's GATE — the smallest node span strictly
+    /// enclosing it — for the loop-cap walk ([`Self::decision_gate`]).
+    /// Built on first use: most files never reach the walk.
+    decision_gates: std::cell::OnceCell<std::collections::HashMap<Span, Option<Span>>>,
+}
+
+/// For each query span `d`, the smallest node span `s` of `ast` with
+/// `s.0 <= d.0 && d.1 <= s.1 && s != d`, ties broken by the lowest arena
+/// index — exactly `ast.iter().map(span).filter(..).min_by_key(len)`, whose
+/// `min_by_key` keeps the FIRST minimum. Spans need not nest.
+///
+/// "Encloses and differs" is the union of two dominance regions:
+/// `s.0 < d.0 && s.1 >= d.1` and `s.0 <= d.0 && s.1 > d.1`. Each is answered
+/// by sweeping nodes in `s.0` order into a prefix-min Fenwick tree over
+/// descending `s.1` ranks, keyed `(len, arena index)`.
+fn enclosing_gates(ast: &LoweredAst, queries: &[Span]) -> std::collections::HashMap<Span, Option<Span>> {
+    let nodes: Vec<Span> = ast.iter().map(|(_, n)| n.span()).collect();
+    enclosing_gates_in(&nodes, queries)
+}
+
+/// [`enclosing_gates`] over the arena's spans in arena order.
+fn enclosing_gates_in(
+    nodes: &[Span],
+    queries: &[Span],
+) -> std::collections::HashMap<Span, Option<Span>> {
+    let mut by_start: Vec<usize> = (0..nodes.len()).collect();
+    by_start.sort_by_key(|&i| nodes[i].0);
+    let mut ends: Vec<usize> = nodes.iter().map(|s| s.1).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let m = ends.len();
+    // Descending rank of an end: larger ends get smaller Fenwick slots, so a
+    // prefix covers every end >= a bound.
+    let slot_of_end = |e: usize| m - 1 - ends.partition_point(|&y| y < e);
+    const NONE: (usize, usize) = (usize::MAX, usize::MAX);
+
+    // One dominance query: min `(len, index)` over nodes with
+    // `s.0 <= max_start` and `s.1 >= min_end`.
+    struct Query {
+        max_start: usize,
+        min_end: usize,
+        target: Span,
+    }
+    let mut qs: Vec<Query> = Vec::new();
+    for &d in queries {
+        if d.0 > 0 {
+            qs.push(Query { max_start: d.0 - 1, min_end: d.1, target: d });
+        }
+        if let Some(e) = d.1.checked_add(1) {
+            qs.push(Query { max_start: d.0, min_end: e, target: d });
+        }
+    }
+    qs.sort_by_key(|q| q.max_start);
+
+    let mut tree: Vec<(usize, usize)> = vec![NONE; m + 1];
+    let mut best: std::collections::HashMap<Span, (usize, usize)> =
+        queries.iter().map(|&d| (d, NONE)).collect();
+    let mut next = 0;
+    for q in &qs {
+        while next < by_start.len() && nodes[by_start[next]].0 <= q.max_start {
+            let i = by_start[next];
+            let key = (nodes[i].1 - nodes[i].0, i);
+            let mut k = slot_of_end(nodes[i].1) + 1;
+            while k <= m {
+                if key < tree[k] {
+                    tree[k] = key;
+                }
+                k += k & k.wrapping_neg();
+            }
+            next += 1;
+        }
+        let lo = ends.partition_point(|&y| y < q.min_end);
+        if lo == m {
+            continue;
+        }
+        let mut k = m - lo; // slots 1..=m-lo hold ends >= min_end
+        let mut acc = NONE;
+        while k > 0 {
+            acc = acc.min(tree[k]);
+            k -= k & k.wrapping_neg();
+        }
+        let b = best.get_mut(&q.target).expect("query registered");
+        *b = (*b).min(acc);
+    }
+    best.into_iter()
+        .map(|(d, (_, i))| (d, (i != usize::MAX).then(|| nodes[i])))
+        .collect()
 }
 
 /// Whether `name` is an instance variable (`@x`, not `@@x` / `$x`).
@@ -563,6 +650,7 @@ impl DefLocalMarks {
             ivar_resets,
             cg_reads,
             cg_writes,
+            decision_gates: std::cell::OnceCell::new(),
         }
     }
 
@@ -633,6 +721,24 @@ impl DefLocalMarks {
             .filter(|d| d.1 <= span.1)
             .copied()
             .collect()
+    }
+
+    /// The GATE of decision span `d` (one of [`Self::decision_spans_within`]'s
+    /// spans): the smallest node span strictly enclosing `d` — the `if`,
+    /// `while`, `&&`/`||`, `case`/`when` construct the decision steers —
+    /// ties broken by arena order, `None` when no node encloses it.
+    ///
+    /// The answer is a pure function of `(ast, d)`. A per-decision arena scan
+    /// is O(nodes) per decision, which a 33k-line generated parser loop
+    /// turns into most of the file's runtime (rigor-rs#759), so the gates of
+    /// EVERY decision are answered at once, on first use, by an offline
+    /// dominance sweep: O((nodes + decisions) log nodes).
+    pub(crate) fn decision_gate(&self, ast: &LoweredAst, d: Span) -> Option<Span> {
+        self.decision_gates
+            .get_or_init(|| enclosing_gates(ast, &self.decisions))
+            .get(&d)
+            .copied()
+            .unwrap_or_else(|| enclosing_gates(ast, &[d]).get(&d).copied().flatten())
     }
 
     /// The nested `def`/`class`/`module` body spans inside `span` — writes
@@ -1263,5 +1369,78 @@ pub fn literal_like(ast: &LoweredAst, id: rigor_parse::NodeId) -> bool {
         | Node::InstanceVariableWrite { value, .. }
         | Node::ConstantWrite { value, .. } => literal_like(ast, *value),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod decision_gate_tests {
+    use super::*;
+
+    /// The scan the index replaces (rigor-rs#759), verbatim.
+    fn brute(nodes: &[Span], d: Span) -> Option<Span> {
+        nodes
+            .iter()
+            .copied()
+            .filter(|s| s.0 <= d.0 && d.1 <= s.1 && *s != d)
+            .min_by_key(|s| s.1 - s.0)
+    }
+
+    /// Arbitrary spans — crossing, duplicated, equal-length ties at the
+    /// minimum, zero-width, starting at 0 — against the scan, querying both
+    /// node spans and spans no node has.
+    #[test]
+    fn sweep_matches_the_scan_on_arbitrary_spans() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..400 {
+            let width = 4 + round % 60;
+            let count = rnd(40);
+            let nodes: Vec<Span> = (0..count)
+                .map(|_| {
+                    let a = rnd(width);
+                    (a, a + rnd(width - a + 1))
+                })
+                .collect();
+            let mut queries: Vec<Span> = nodes.clone();
+            for _ in 0..20 {
+                let a = rnd(width + 2);
+                queries.push((a, a + rnd(width + 3 - a)));
+            }
+            queries.push((0, 0));
+            let got = enclosing_gates_in(&nodes, &queries);
+            for &d in &queries {
+                assert_eq!(got[&d], brute(&nodes, d), "nodes {nodes:?} d {d:?}");
+            }
+        }
+    }
+
+    /// Equal-length enclosing spans: the FIRST in arena order wins, as
+    /// `min_by_key` keeps the first minimum.
+    #[test]
+    fn ties_keep_the_first_in_arena_order() {
+        let nodes = [(0, 10), (2, 6), (3, 7), (1, 5), (3, 5)];
+        let got = enclosing_gates_in(&nodes, &[(3, 5)]);
+        assert_eq!(got[&(3, 5)], Some((2, 6)));
+        let got = enclosing_gates_in(&[(3, 7), (2, 6)], &[(3, 5)]);
+        assert_eq!(got[&(3, 5)], Some((3, 7)));
+    }
+
+    /// Real lowering — every decision of a file, through the cached marks.
+    #[test]
+    fn decision_gate_matches_the_scan_on_lowered_ruby() {
+        let src = b"x = 0\nwhile x < 10\n  if x.odd? && (y = x) || z\n    x += 1\n  elsif (s = <<~E).empty?\n    a\n  E\n    x = 2\n  end\n  case x\n  when 1 then y = 1\n  when Integer then (q&.foo) ? 1 : 2\n  end\n  until x do x -= 1 end unless x\nend\n";
+        let ast = rigor_parse::lower(&rigor_parse::parse(src));
+        let marks = DefLocalMarks::build(&ast);
+        let nodes: Vec<Span> = ast.iter().map(|(_, n)| n.span()).collect();
+        let decisions = marks.decision_spans_within((0, usize::MAX));
+        assert!(decisions.len() >= 6, "{decisions:?}");
+        for d in decisions {
+            assert_eq!(marks.decision_gate(&ast, d), brute(&nodes, d), "d {d:?}");
+        }
     }
 }
