@@ -539,12 +539,6 @@ impl SourceIndex {
         // `subtract_def_methods` barrier, so the union collects both tables
         // first and subtracts once (order-free either way).
         let mut union_def_names: HashMap<String, HashSet<String>> = HashMap::new();
-        // rigor-rs#424 — the `synthesize_namespace_prefixes` replay's trie:
-        // `(parent prefix id, segment) → prefix id`, node 0 the empty
-        // prefix. Built across ALL files first (below), materialized once
-        // after the loop — see the walk's comment.
-        let mut prefix_nodes: Vec<(u32, String)> = vec![(0, String::new())];
-        let mut prefix_children: Vec<HashMap<String, u32>> = vec![HashMap::new()];
         for (i, (h, ast)) in files.iter().enumerate() {
             let h = h.borrow();
             idx.file_index.insert(ast.file_key().clone(), i);
@@ -584,23 +578,12 @@ impl SourceIndex {
                 // `class` nest's discovered names are themselves long (a
                 // D-deep nest's innermost name has D segments), so rejoining
                 // every prefix of every name copies and hashes O(D³) bytes
-                // of string. The trie names each DISTINCT prefix once — in
-                // a nest a prefix of a declared name is almost always a
-                // declared name itself — and only the materialization below
-                // builds and hashes a string, once per prefix in the union.
-                let mut parent = 0u32;
-                for seg in name.split("::") {
-                    parent = match prefix_children[parent as usize].get(seg) {
-                        Some(&id) => id,
-                        None => {
-                            let id = prefix_nodes.len() as u32;
-                            prefix_nodes.push((parent, seg.to_string()));
-                            prefix_children.push(HashMap::new());
-                            prefix_children[parent as usize].insert(seg.to_string(), id);
-                            id
-                        }
-                    };
-                }
+                // of string. `discovered_classes` is a segment trie
+                // ([`NameTrie`]) that names each DISTINCT prefix once and
+                // never builds its string (rigor-rs#914: materializing them
+                // still hashed O(D²) bytes for one D-deep `class A::…`
+                // header).
+                idx.discovered_classes.insert(name);
             }
             // The DECL-only half — no prefix synthesis: `class A::M` must
             // not shadow a bare `::M` operand.
@@ -613,21 +596,6 @@ impl SourceIndex {
         // the same constant facts the early census used to install.
         scalars.finish(&mut idx, core);
 
-        // Materialize the trie into `discovered_classes`: node i's string is
-        // its parent's + `::` + its segment — the segment alone under the
-        // root, exactly the `segs.join("::")` the per-name loop built —
-        // inserted once per DISTINCT prefix. Node 0 (the empty prefix)
-        // never materializes: a synthesized namespace has a segment.
-        let mut prefix_strings = vec![String::new()];
-        for (parent, seg) in prefix_nodes.iter().skip(1) {
-            let joined = if *parent == 0 {
-                seg.clone()
-            } else {
-                format!("{}::{}", prefix_strings[*parent as usize], seg)
-            };
-            idx.discovered_classes.insert(joined.clone());
-            prefix_strings.push(joined);
-        }
         // `subtract_def_methods` (`finalize_def_index`): cross-file method
         // suppression is for the project's OWN accessors/aliases — NOT plain
         // `def`s, a cross-file `def` being the ADR-17 monkey-patch case the
