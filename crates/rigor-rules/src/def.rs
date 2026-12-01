@@ -116,6 +116,7 @@ pub(crate) fn check_override_visibility(
         receiver_classes: None,
 
         method_name: Some(method.to_string()),
+        project_definition_site: None,
     })
 }
 
@@ -386,6 +387,7 @@ pub(crate) fn ivar_write_mismatch_diagnostics(
                 receiver_classes: None,
 
                 method_name: None,
+                project_definition_site: None,
             });
         }
     }

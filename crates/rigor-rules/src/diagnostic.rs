@@ -66,11 +66,6 @@ pub(crate) type KeyedDiagnostic = (rigor_parse::Span, u8, Diagnostic);
 /// `receiver_type` and `method_name` are omitted from the struct (None) for
 /// rules that don't operate on a call dispatch subject.
 ///
-/// # TODO(spec)
-/// - `project_definition_site: Option<String>` — `"path:line"` for
-///   `call.undefined-method` when the project defines the called method via a
-///   monkey-patch or `pre_eval:`. Set by `call.undefined-method` once the
-///   project-index layer is implemented (ADR-0017).
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub rule_id: &'static str,
@@ -96,6 +91,11 @@ pub struct Diagnostic {
     pub receiver_classes: Option<Vec<String>>,
     /// Called / defined method name for call/def rules; `None` otherwise.
     pub method_name: Option<String>,
+    /// ADR-17 — the `"path:line"` where the project itself defines the
+    /// method a `call.undefined-method` names, on a class whose surface the
+    /// project reopens in another file (the reference's
+    /// `project_definition_site`, rigor-rs#185); `None` otherwise.
+    pub project_definition_site: Option<String>,
 }
 
 impl Diagnostic {

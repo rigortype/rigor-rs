@@ -161,6 +161,7 @@ fn stage3_stamp_never_silences_internal_error() {
         receiver_type: None,
         receiver_classes: None,
         method_name: None,
+        project_definition_site: None,
     };
     assert!(stamp.apply(&mut panic_diag), "internal-error survives an `off` config");
     assert_eq!(panic_diag.severity, Severity::Error, "and is not re-stamped either");

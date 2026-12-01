@@ -13,6 +13,36 @@ use super::{SourceIndex, OVERRIDE_ANCESTOR_WALK_LIMIT, SOURCE_CLASS_BASE};
 const PRE_EVAL_OBJECT_OWNERS: &[&str] = &["Object", "Kernel", "BasicObject"];
 
 impl SourceIndex {
+    /// rigor-rs#185 — fold the per-file instance-def lines into the
+    /// reference's `discovered_def_sources`: `order` is the discovery walk's
+    /// file sequence as `(index into the merged files, spelling)`, and the
+    /// first file holding a `(owner, method)` slot names it as
+    /// `"<spelling>:<line>"` (`merge_discovered_defs`'s `||=`). The spelling
+    /// is the path the discovery set carries — an analysed file's argument
+    /// spelling, a configured `paths:` file's absolute one.
+    pub fn resolve_def_sources<'a>(&mut self, order: impl IntoIterator<Item = (usize, &'a str)>) {
+        let mut sources: std::collections::HashMap<String, std::collections::HashMap<String, String>> =
+            std::collections::HashMap::new();
+        for (i, spelling) in order {
+            let Some(sites) = self.file_def_sites.get(i) else { continue };
+            for (owner, methods) in sites {
+                let slot = sources.entry(owner.clone()).or_default();
+                for (method, line) in methods {
+                    slot.entry(method.clone()).or_insert_with(|| format!("{spelling}:{line}"));
+                }
+            }
+        }
+        self.def_sources = sources;
+    }
+
+    /// rigor-rs#185 — the reference's `Scope#user_def_site_for`: the
+    /// `"path:line"` where the project first defines instance method `method`
+    /// on `class_name` (qualified), the site `call.undefined-method`'s ADR-17
+    /// suffix names. `None` until [`Self::resolve_def_sources`] ran.
+    pub fn project_def_site(&self, class_name: &str, method: &str) -> Option<&str> {
+        self.def_sources.get(class_name)?.get(method).map(String::as_str)
+    }
+
     /// Whether the PROJECT declares instance method `method` on `class_name`
     /// (qualified) — the reference's `source_declared_method?` reading the
     /// def-stripped cross-file `methods` seed overlaid by THIS file's own

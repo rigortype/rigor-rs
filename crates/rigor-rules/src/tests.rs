@@ -2641,6 +2641,7 @@ fn diag(rule: &'static str) -> Diagnostic {
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     }
 }
 
@@ -6884,4 +6885,66 @@ fn reopened_rbs_singleton_round2_edges_silent() {
         assert_eq!(diags.len(), 1, "expected one diagnostic on {diags:?}");
         assert_eq!(diags[0].message, msg);
     }
+}
+
+/// rigor-rs#185 (ADR-17): `call.undefined-method` on a method the project
+/// defines on the receiver's class in ANOTHER file names that file's first-seen
+/// `"path:line"` (in the driver's discovery order, with its spelling) and
+/// points at `pre_eval:`. Oracle rows: last `def` in a file wins; an alias
+/// names the `def` it copied; an alias written before any `def` of its old
+/// name copies nothing; the singleton side and an unknown name carry no site.
+#[test]
+fn undefined_method_names_the_project_definition_site() {
+    let files: [&[u8]; 3] = [
+        b"class String\n  def twice_m = 1\nend\n",
+        b"class String\n  def twice_m = 1\n\n  def twice_m = 2\n  def orig_m = 3\n  alias al_m orig_m\n\
+          alias_method :am_m, :orig_m\n  alias early_al later_m\n  def later_m = 4\nend\n\
+          class Integer\n  def self.cls_only = 1\nend\n",
+        b"\"s\".twice_m\n\"s\".al_m\n\"s\".am_m\n\"s\".early_al\n\"s\".zz_none\n1.cls_only\n",
+    ];
+    let asts: Vec<_> = files.iter().map(|src| lower(&parse(src))).collect();
+    let refs: Vec<_> = asts.iter().collect();
+    let index = CoreIndex::new();
+    let mut source = rigor_infer::SourceIndex::build_project(&refs, &index);
+    // Discovery walks `lib/b.rb` before `a.rb`: the first-seen file wins.
+    source.resolve_def_sources([(1, "lib/b.rb"), (0, "a.rb"), (2, "calls.rb")]);
+    let mut interner = Interner::new();
+    let diags = analyze_with_source(&asts[2], &mut interner, &index, &source);
+    let suffix = |owner: &str, site: &str| {
+        format!(
+            "; the project defines `{owner}' at {site} \u{2014} Rigor does not apply project \
+             monkey-patches cross-file; list that file in `.rigor.yml`'s `pre_eval:` (ADR-17)"
+        )
+    };
+    let got: Vec<(String, Option<String>)> = diags
+        .into_iter()
+        .filter(|d| d.rule_id == "call.undefined-method")
+        .map(|d| (d.message, d.project_definition_site))
+        .collect();
+    let row = |m: &str, recv: &str, owner: &str, site: Option<&str>| {
+        let base = format!("undefined method `{m}' for {recv}");
+        match site {
+            Some(s) => (format!("{base}{}", suffix(owner, s)), Some(s.to_string())),
+            None => (base, None),
+        }
+    };
+    assert_eq!(
+        got,
+        [
+            row("twice_m", "\"s\"", "String#twice_m", Some("lib/b.rb:4")),
+            row("al_m", "\"s\"", "String#al_m", Some("lib/b.rb:5")),
+            row("am_m", "\"s\"", "String#am_m", Some("lib/b.rb:5")),
+            row("early_al", "\"s\"", "", None),
+            row("zz_none", "\"s\"", "", None),
+            row("cls_only", "1", "", None),
+        ]
+    );
+    // Without the driver's order (LSP, single-file builds) no site is named,
+    // as on the reference's prebuilt path.
+    let plain = rigor_infer::SourceIndex::build_project(&refs, &index);
+    let msgs: Vec<String> = analyze_with_source(&asts[2], &mut interner, &index, &plain)
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(msgs[0], "undefined method `twice_m' for \"s\"");
 }

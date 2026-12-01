@@ -1054,6 +1054,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     receiver_classes: None,
 
                     method_name: None,
+                    project_definition_site: None,
                 },
             )],
             false,
@@ -1711,6 +1712,7 @@ fn prepend_path_errors(
                 receiver_classes: None,
 
                 method_name: None,
+                project_definition_site: None,
             };
             Finding::run_level(0, e.path.clone(), diag)
         })
@@ -1820,6 +1822,7 @@ fn pre_eval_not_found_rows(
                     receiver_classes: None,
 
                     method_name: None,
+                    project_definition_site: None,
                 },
             ));
         }
@@ -2142,6 +2145,7 @@ fn analyze_files(
         /// harvested into the project index, but never analyzed — it
         /// contributes no findings.
         Discovery {
+            path: String,
             ast: rigor_parse::LoweredAst,
             harvest: Box<rigor_infer::Harvest>,
             times: Stage1Times,
@@ -2209,6 +2213,11 @@ fn analyze_files(
     // as discovery-only items: parsed + lowered + harvested into the
     // project index but producing no findings (the reference's discovery is
     // a parse pass, not an analysis).
+    // rigor-rs#185 — the expanded `configuration.paths | argv` set in the
+    // reference's walk order, `None` for a run without path arguments. Read
+    // after the merge to resolve which file first defines each `(owner,
+    // method)` slot.
+    let mut widened_discovery: Option<Vec<String>> = None;
     let analyzed_paths: std::collections::HashSet<&str> =
         files.iter().copied().collect();
     let mut worklist: Vec<WorkItem> = Vec::with_capacity(files.len());
@@ -2249,6 +2258,7 @@ fn analyze_files(
             expand_check_paths_excluding(&union_root_refs, &excludes).0;
         let expanded_files =
             expand_check_paths_excluding(argv_roots, &excludes).0;
+        widened_discovery = Some(widened_files.clone());
         if widened_files.len() > expanded_files.len() {
             for path in widened_files {
                 if analyzed_paths.contains(path.as_str()) {
@@ -2384,6 +2394,7 @@ fn analyze_files(
                         )
                     } else {
                         Stage1::Discovery {
+                            path: path.to_string(),
                             ast,
                             harvest,
                             times,
@@ -2417,6 +2428,8 @@ fn analyze_files(
     // config-`paths:` extras), so `merge_entries[i]` says which vec
     // `harvests[i]`'s AST lives in.
     let mut discovery_asts: Vec<rigor_parse::LoweredAst> = Vec::new();
+    // Index-aligned with `discovery_asts`: the path each was read from.
+    let mut discovery_paths: Vec<String> = Vec::new();
     enum MergeAst {
         Prepared(usize),
         Discovery(usize),
@@ -2444,10 +2457,11 @@ fn analyze_files(
                 harvests.push(*h);
                 merge_entries.push(MergeAst::Prepared(prepared.len() - 1));
             }
-            Stage1::Discovery { ast, harvest, times } => {
+            Stage1::Discovery { path, ast, harvest, times } => {
                 pl_cpu += times.parse_lower;
                 hv_cpu += times.harvest;
                 hv_cpu_max = hv_cpu_max.max(times.harvest);
+                discovery_paths.push(path);
                 discovery_asts.push(ast);
                 harvests.push(*harvest);
                 merge_entries.push(MergeAst::Discovery(discovery_asts.len() - 1));
@@ -2509,6 +2523,70 @@ fn analyze_files(
     let mut project_source =
         rigor_infer::SourceIndex::merge_with_pre_eval(&files, &index, pre_eval::load(&cfg.pre_eval));
     project_source.set_pre_eval_declared(!cfg.pre_eval.is_empty());
+    {
+        // rigor-rs#185 — `merge_discovered_defs`'s first-seen `"path:line"`
+        // follows the DISCOVERY walk, not the merge's worklist order (argv
+        // files first): a widened run walks `configuration.paths | argv`
+        // expanded, spelling an analysed file as its argument
+        // (`discovery_files`, whose `to_h` keeps the LAST spelling of a
+        // repeated file) and a configured one as its absolute path; an
+        // unwidened run walks the analysed expansion, each file once under
+        // its first spelling (`once_each`). Files compare by
+        // `File.absolute_path`, and so does the widening decision
+        // (`project_discovery_expansion`: the deduplicated widened set must
+        // outnumber the deduplicated analysed one, #1556).
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let absolute = |p: &str| config::lexical_absolute(std::path::Path::new(p), &cwd);
+        let mut merged: std::collections::HashMap<std::path::PathBuf, usize> =
+            std::collections::HashMap::new();
+        for (i, entry) in merge_entries.iter().enumerate() {
+            let path = match entry {
+                MergeAst::Prepared(j) => prepared[*j].path.as_str(),
+                MergeAst::Discovery(j) => discovery_paths[*j].as_str(),
+            };
+            merged.entry(absolute(path)).or_insert(i);
+        }
+        // The analysed expansion, in argument order (the worklist's analysed
+        // items are `files` verbatim; `files` itself is shadowed by the merge
+        // input above).
+        let analysed: Vec<&str> =
+            worklist.iter().filter(|w| w.analyze).map(|w| w.path.as_str()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut order: Vec<(usize, &str)> = Vec::new();
+        let distinct = |paths: &mut dyn Iterator<Item = &str>| {
+            paths.map(absolute).collect::<std::collections::HashSet<_>>().len()
+        };
+        let widened = widened_discovery.as_ref().filter(|w| {
+            distinct(&mut w.iter().map(String::as_str)) > distinct(&mut analysed.iter().copied())
+        });
+        match widened {
+            Some(widened) => {
+                let spelling: std::collections::HashMap<std::path::PathBuf, &str> =
+                    analysed.iter().map(|p| (absolute(p), *p)).collect();
+                for p in widened {
+                    let abs = absolute(p);
+                    if !seen.insert(abs.clone()) {
+                        continue;
+                    }
+                    if let Some(&i) = merged.get(&abs) {
+                        order.push((i, spelling.get(&abs).copied().unwrap_or(p.as_str())));
+                    }
+                }
+            }
+            None => {
+                for &p in &analysed {
+                    let abs = absolute(p);
+                    if !seen.insert(abs.clone()) {
+                        continue;
+                    }
+                    if let Some(&i) = merged.get(&abs) {
+                        order.push((i, p));
+                    }
+                }
+            }
+        }
+        project_source.resolve_def_sources(order);
+    }
     if incomplete_discovery {
         project_source.mark_constant_census_incomplete();
     }
@@ -2751,6 +2829,7 @@ fn analyze_files(
                     receiver_classes: None,
 
                     method_name: None,
+                    project_definition_site: None,
                 },
             ))
         })
@@ -2795,6 +2874,7 @@ fn analyze_files(
                 receiver_classes: None,
 
                 method_name: None,
+                project_definition_site: None,
             },
         ));
     }
@@ -3155,6 +3235,7 @@ fn definition_build_row(
             receiver_type: None,
             receiver_classes: None,
             method_name: None,
+            project_definition_site: None,
         },
     ))
 }
@@ -3208,6 +3289,7 @@ fn conformance_rows(
             receiver_classes: None,
 
             method_name: None,
+            project_definition_site: None,
         };
         let (line, column) = line_char_col(source, f.start_offset);
         rows.push(Finding { order: usize::MAX, path: f.file.to_string(), line, column, diag });
@@ -4253,6 +4335,9 @@ fn json_document(findings: &[Finding]) -> String {
         if let Some(mn) = &f.diag.method_name {
             push_kv_str(&mut buf, "method_name", mn, false);
         }
+        if let Some(site) = &f.diag.project_definition_site {
+            push_kv_str(&mut buf, "project_definition_site", site, false);
+        }
 
         // Per-rule catalogue fields — omit for unknown rules (e.g. internal-error).
         if let Some(entry) = catalog(f.diag.rule_id) {
@@ -4495,6 +4580,7 @@ fn parse_diagnostics(result: &rigor_parse::ruby_prism::ParseResult<'_>) -> Vec<D
                 receiver_classes: None,
 
                 method_name: None,
+                project_definition_site: None,
             }
         })
         .collect()
@@ -4529,6 +4615,7 @@ fn internal_error_finding(message: String) -> Diagnostic {
         receiver_classes: None,
 
         method_name: None,
+        project_definition_site: None,
     }
 }
 

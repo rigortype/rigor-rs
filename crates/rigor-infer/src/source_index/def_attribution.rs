@@ -159,7 +159,13 @@ pub(crate) fn def_root_cx() -> DefCx {
 ///   `Object.class_eval { def m }`; the same call in a sibling file
 ///   surfaces (probed: the reference fires; the pre-fix project-wide
 ///   collapse stayed silent).
-/// * `pending_aliases` — `(owner, new, old)` `alias`/`alias_method` pairs,
+/// * `def_sites` — ADR-17 provenance (rigor-rs#185): per instance-kind name
+///   with a `def` node, every `(order offset, def line)` this file writes —
+///   a `def` at its own start, a def-backed alias at the alias's start
+///   carrying the line of the `def` it copies. The harvest keeps the LAST
+///   writer per name (`record_def_node`'s later-wins hash slot), the
+///   `"path:line"` `call.undefined-method`'s `pre_eval:` advice names.
+/// * `pending_aliases` — `(owner, new, old, alias offset)` `alias`/`alias_method` pairs,
 ///   resolved AFTER the whole walk: `apply_alias_def_nodes` consults the
 ///   file's COMPLETE def-node table, so an alias may precede its target
 ///   `def`.
@@ -179,7 +185,8 @@ pub(crate) struct DefTables {
     pub(crate) file_methods: HashMap<String, HashSet<String>>,
     pub(crate) file_toplevel: HashSet<String>,
     pub(crate) singleton_methods: HashMap<String, HashSet<String>>,
-    pub(crate) pending_aliases: Vec<(String, String, String)>,
+    pub(crate) def_sites: HashMap<String, HashMap<String, Vec<(usize, usize)>>>,
+    pub(crate) pending_aliases: Vec<(String, String, String, usize)>,
 }
 
 /// The body `DefCx` a `class`/`module` header opens — the reference's
@@ -353,6 +360,7 @@ pub(crate) fn walk_defs(
                 receiver_def_name.as_deref(),
                 singleton_name.as_deref(),
                 def_receiver_path.as_deref(),
+                def_site(ast, node),
                 tables,
             );
         }
@@ -447,7 +455,7 @@ pub(crate) fn walk_defs(
             // generated names under the owner — `X.class_eval { attr_reader :a }`
             // registers `X#a` (and `Object.class_eval { attr_reader :a }` keeps
             // `a` bare-callable), so a later `a` call is not unresolved.
-            file_call_methods(ast, cx, method, *receiver, args, tables);
+            file_call_methods(ast, cx, method, *receiver, args, ast.get(node).span().0, tables);
             if let Some(r) = receiver {
                 walk_defs(ast, declared, tables, visited, *r, cx);
             }
@@ -510,7 +518,7 @@ pub(crate) fn walk_defs(
             // core method stays in the cross-file seed). The reference returns
             // WITHOUT descending into the operands — a `def` buried in an
             // interpolated name files nowhere here.
-            file_alias(cx, ast, *new_name, *old_name, tables);
+            file_alias(cx, ast, *new_name, *old_name, ast.get(node).span().0, tables);
         }
         node => {
             let mut children = Vec::new();
@@ -527,12 +535,20 @@ pub(crate) fn walk_defs(
 /// override when one exists, else the lexical prefix; an EMPTY effective owner
 /// is `<toplevel>` for the instance names, and an explicit-empty override or
 /// `:unnameable` side is NOWHERE (never `<toplevel>`).
+/// A `def` node's `(start offset, 1-based start line)` — the reference's
+/// `def_node.location.start_line` (rigor-rs#185).
+fn def_site(ast: &LoweredAst, id: NodeId) -> (usize, usize) {
+    let start = ast.get(id).span().0;
+    (start, ast.line_index().line(start))
+}
+
 fn file_def(
     cx: &DefCx,
     name: Option<&str>,
     receiver_def_name: Option<&str>,
     singleton_name: Option<&str>,
     def_receiver_path: Option<&str>,
+    site: (usize, usize),
     tables: &mut DefTables,
 ) {
     if cx.defs_side == DefsSide::Unnameable {
@@ -645,6 +661,13 @@ fn file_def(
         // `helper_kern`/`helper_bo`/`dk_m`/`db_m` pin the missing
         // Kernel/BasicObject collapse).
         tables.def_names.entry(key.clone()).or_default().insert(nm.to_string());
+        tables
+            .def_sites
+            .entry(key.clone())
+            .or_default()
+            .entry(nm.to_string())
+            .or_default()
+            .push(site);
         tables.file_methods.entry(key.clone()).or_default().insert(nm.to_string());
         if key == "Object" {
             tables.file_toplevel.insert(nm.to_string());
@@ -674,6 +697,7 @@ fn file_alias(
     ast: &LoweredAst,
     new_name: NodeId,
     old_name: NodeId,
+    at: usize,
     tables: &mut DefTables,
 ) {
     if cx.defs_side == DefsSide::Unnameable {
@@ -720,7 +744,7 @@ fn file_alias(
         tables.file_toplevel.insert(new.clone());
     }
     if let Some(old) = literal_method_name(ast, old_name) {
-        tables.pending_aliases.push((key, new, old));
+        tables.pending_aliases.push((key, new, old, at));
     }
 }
 
@@ -761,6 +785,7 @@ fn file_call_methods(
     method: &str,
     receiver: Option<NodeId>,
     args: &[NodeId],
+    at: usize,
     tables: &mut DefTables,
 ) {
     // `X.define_singleton_method(:x)` binds `X.x` — a SINGLETON-kind name the
@@ -974,7 +999,7 @@ fn file_call_methods(
                 if key == "Object" {
                     tables.file_toplevel.insert(new.clone());
                 }
-                tables.pending_aliases.push((key.clone(), new, old));
+                tables.pending_aliases.push((key.clone(), new, old, at));
             }
         }
     }
@@ -1509,6 +1534,7 @@ pub(crate) fn file_orphan_defs(
             receiver_def_name.as_deref(),
             singleton_name.as_deref(),
             def_receiver_path.as_deref(),
+            def_site(ast, id),
             tables,
         );
     }

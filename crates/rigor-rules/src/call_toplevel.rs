@@ -140,6 +140,7 @@ pub(crate) fn unresolved_toplevel_diagnostics(
                 receiver_classes: None,
 
                 method_name: Some(method.clone()),
+                project_definition_site: None,
             }));
         }
     }

@@ -280,6 +280,29 @@ fn pre_eval_answers(
 // too_many_arguments: a rule-check fn threading the full typing context (ast, receiver,
 // span, env, typer, interner, index); bundling into a struct would obscure the call sites.
 #[allow(clippy::too_many_arguments)]
+/// The instance-side `call.undefined-method` message — the reference's
+/// `build_undefined_method_diagnostic` with the class name it judged by.
+/// ADR-17: when the project itself defines `class_name#method` in its file
+/// set (`Scope#user_def_site_for`, instance side only), the message names
+/// that site and points at `pre_eval:`, and the site rides the
+/// diagnostic's `project_definition_site` field (rigor-rs#185).
+fn undefined_method_message(
+    source: &rigor_infer::SourceIndex,
+    class_name: &str,
+    method: &str,
+    receiver_render: &str,
+) -> (String, Option<String>) {
+    let mut message = format!("undefined method `{method}' for {receiver_render}");
+    let site = source.project_def_site(class_name, method).map(str::to_string);
+    if let Some(site) = &site {
+        message.push_str(&format!(
+            "; the project defines `{class_name}#{method}' at {site} \u{2014} Rigor does not apply \
+             project monkey-patches cross-file; list that file in `.rigor.yml`'s `pre_eval:` (ADR-17)"
+        ));
+    }
+    (message, site)
+}
+
 pub(crate) fn check_call(
     ast: &LoweredAst,
     receiver: rigor_parse::NodeId,
@@ -390,6 +413,7 @@ pub(crate) fn check_call(
             receiver_type: Some(receiver_render.clone()),
 receiver_classes: Some(vec![receiver_render]),
             method_name: Some(method.to_string()),
+            project_definition_site: None,
         });
     }
 
@@ -552,7 +576,8 @@ receiver_classes: Some(vec![receiver_render]),
                 && !pre_eval_answers(ast, receiver, message_span, typer, index, name, method, false)
             {
                 let receiver_render = render_receiver(interner, index, typer.source(), recv_ty);
-                let message = format!("undefined method `{method}' for {receiver_render}");
+                let (message, project_definition_site) =
+                    undefined_method_message(typer.source(), name, method, &receiver_render);
                 let severity = catalog(CALL_UNDEFINED_METHOD)
                     .map(|e| e.default_severity)
                     .unwrap_or(Severity::Error);
@@ -566,6 +591,7 @@ receiver_classes: Some(vec![receiver_render]),
                     receiver_type: Some(receiver_render),
 receiver_classes: Some(vec![name.to_string()]),
                     method_name: Some(method.to_string()),
+                    project_definition_site,
                 });
             }
         }
@@ -630,7 +656,8 @@ receiver_classes: Some(vec![name.to_string()]),
     // name) via the shared display layer. `rendered_ty` names a single-class
     // literal union it collapsed for the check (`for 1 | 4`).
     let receiver_render = render_receiver(interner, index, typer.source(), rendered_ty);
-    let message = format!("undefined method `{method}' for {receiver_render}");
+    let (message, project_definition_site) =
+        undefined_method_message(typer.source(), class_name, method, &receiver_render);
 
     let severity = catalog(CALL_UNDEFINED_METHOD)
         .map(|e| e.default_severity)
@@ -650,6 +677,7 @@ receiver_classes: Some(vec![name.to_string()]),
         receiver_type: Some(receiver_render),
 receiver_classes: Some(vec![class_name.to_string()]),
         method_name: Some(method.to_string()),
+        project_definition_site,
     })
 }
 
@@ -814,6 +842,7 @@ fn check_union_call(
         receiver_type: Some(receiver_render),
 receiver_classes: Some(arm_classes),
         method_name: Some(method.to_string()),
+        project_definition_site: None,
     })
 }
 
@@ -936,7 +965,8 @@ pub(crate) fn check_narrowed_call(
     // before ("… for Hash"). No `ClassId` is needed: `render_receiver` on a
     // `Nominal` yields exactly its class name.
     let receiver_render = class_name.to_string();
-    let message = format!("undefined method `{method}' for {receiver_render}");
+    let (message, project_definition_site) =
+        undefined_method_message(typer.source(), class_name, method, &receiver_render);
     let severity = catalog(CALL_UNDEFINED_METHOD)
         .map(|e| e.default_severity)
         .unwrap_or(Severity::Error);
@@ -950,6 +980,7 @@ pub(crate) fn check_narrowed_call(
         receiver_type: Some(receiver_render),
 receiver_classes: Some(vec![class_name.to_string()]),
         method_name: Some(method.to_string()),
+        project_definition_site,
     })
 }
 
@@ -1040,7 +1071,8 @@ pub(crate) fn check_collection_call(
         interner.intern(Type::Nominal { class, args: vec![] })
     };
     let receiver_render = render_receiver(interner, index, typer.source(), recv_ty);
-    let message = format!("undefined method `{method}' for {receiver_render}");
+    let (message, project_definition_site) =
+        undefined_method_message(typer.source(), class_name, method, &receiver_render);
     let severity = catalog(CALL_UNDEFINED_METHOD)
         .map(|e| e.default_severity)
         .unwrap_or(Severity::Error);
@@ -1054,6 +1086,7 @@ pub(crate) fn check_collection_call(
         receiver_type: Some(receiver_render),
 receiver_classes: Some(vec![class_name.to_string()]),
         method_name: Some(method.to_string()),
+        project_definition_site,
     })
 }
 
@@ -1154,6 +1187,7 @@ pub(crate) fn check_nil_receiver(
         receiver_classes: None,
 
         method_name: Some(method.to_string()),
+        project_definition_site: None,
     })
 }
 

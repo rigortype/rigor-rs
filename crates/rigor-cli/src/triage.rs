@@ -793,6 +793,7 @@ mod tests {
             receiver_type: receiver.map(str::to_string),
             receiver_classes: None,
             method_name: method.map(str::to_string),
+            project_definition_site: None,
         }
     }
 

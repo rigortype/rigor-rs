@@ -123,5 +123,6 @@ fn check_void_value_use(
         receiver_classes: None,
 
         method_name: Some(method),
+        project_definition_site: None,
     });
 }
