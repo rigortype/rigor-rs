@@ -1,6 +1,8 @@
 //! `call.raise-non-exception`, and the operand class resolution
 //! (`concrete_class_name` and friends) the argument-type rule shares.
 
+use std::cmp::Reverse;
+
 use rigor_index::CoreIndex;
 use rigor_infer::Typer;
 use rigor_parse::{LoweredAst, Node, NodeId};
@@ -37,6 +39,75 @@ pub(crate) enum RaiseVerdict {
 /// over `receiver: None` calls (the main call walk is receiver-Some only), NOT
 /// toplevel-restricted (fires inside method bodies). A faithful port of the
 /// reference `raise_non_exception_diagnostic`.
+/// One class/module interval in the raise redefinition lookup. Ruby scopes
+/// nest or abut, so a parent table answers the innermost container in
+/// O(log scopes + depth); scanning the arena once per `raise` is the
+/// thousands-of-small-methods quadratic of rigor-rs#980.
+struct ClassModuleSpan {
+    span: rigor_parse::Span,
+    id: NodeId,
+    parent: Option<usize>,
+}
+
+struct ClassModuleIndex {
+    entries: Vec<ClassModuleSpan>,
+    fallback: bool,
+}
+
+impl ClassModuleIndex {
+    fn build(ast: &LoweredAst) -> Self {
+        let mut input: Vec<(rigor_parse::Span, NodeId)> = ast
+            .iter()
+            .filter_map(|(id, node)| match node {
+                Node::ClassDef { span, .. } | Node::ModuleDef { span, .. } => Some((*span, id)),
+                _ => None,
+            })
+            .collect();
+        input.sort_by_key(|&(span, _)| (span.0, Reverse(span.1)));
+        let mut entries: Vec<ClassModuleSpan> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut fallback = false;
+        for (span, id) in input {
+            while stack
+                .last()
+                .is_some_and(|&top| !crate::span_within(span, entries[top].span))
+            {
+                stack.pop();
+            }
+            let parent = stack.last().copied();
+            if parent.is_some_and(|p| entries[p].span == span) {
+                fallback = true;
+            }
+            let index = entries.len();
+            entries.push(ClassModuleSpan { span, id, parent });
+            stack.push(index);
+        }
+        Self { entries, fallback }
+    }
+
+    /// The class/module nodes containing `site`, innermost first. `None`
+    /// means an exact-span tie needs the legacy scan's stable order.
+    fn chain(&self, site: rigor_parse::Span) -> Option<Vec<NodeId>> {
+        if self.fallback {
+            return None;
+        }
+        let end = self.entries.partition_point(|entry| entry.span.0 <= site.0);
+        if end == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut cursor = Some(end - 1);
+        while let Some(index) = cursor {
+            let entry = &self.entries[index];
+            if crate::span_within(site, entry.span) {
+                out.push(entry.id);
+            }
+            cursor = entry.parent;
+        }
+        Some(out)
+    }
+}
+
 pub(crate) fn raise_non_exception_diagnostics(
     ast: &LoweredAst,
     index: &CoreIndex,
@@ -72,9 +143,10 @@ pub(crate) fn raise_non_exception_diagnostics(
         })
         .collect();
 
+    let class_modules = ClassModuleIndex::build(ast);
     for (call_id, method, arg, message_span) in candidates {
         // Redefinition gate — a reachable project-side `raise`/`fail`.
-        if raise_redefined_in_scope(ast, source, call_id, &method) {
+        if raise_redefined_in_scope(ast, source, &class_modules, call_id, &method) {
             continue;
         }
         // The operand types from the scope it was entered from
@@ -313,6 +385,7 @@ fn resolve_class_name(
 fn raise_redefined_in_scope(
     ast: &LoweredAst,
     source: &rigor_infer::SourceIndex,
+    class_modules: &ClassModuleIndex,
     call_id: NodeId,
     name: &str,
 ) -> bool {
@@ -328,22 +401,28 @@ fn raise_redefined_in_scope(
     }
     let call_span = ast.get(call_id).span();
     // The INNERMOST enclosing class/module (smallest span containing the call);
-    // its `self` is what a redefined `raise` would resolve against.
-    let enclosing = ast
-        .iter()
-        .filter(|(_, n)| matches!(n, Node::ClassDef { .. } | Node::ModuleDef { .. }))
-        .filter(|(_, n)| {
-            let s = n.span();
-            s.0 <= call_span.0 && call_span.1 <= s.1
-        })
-        .min_by_key(|(_, n)| {
-            let s = n.span();
-            s.1 - s.0
-        });
-    let Some((_, class_node)) = enclosing else {
+    // its `self` is what a redefined `raise` would resolve against. The parent
+    // index answers it without scanning the arena per call; exact duplicate
+    // class spans fall back to the original stable scan.
+    let enclosing_id = match class_modules.chain(call_span) {
+        Some(ids) => ids.first().copied(),
+        None => ast
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::ClassDef { .. } | Node::ModuleDef { .. }))
+            .filter(|(_, n)| {
+                let s = n.span();
+                s.0 <= call_span.0 && call_span.1 <= s.1
+            })
+            .min_by_key(|(_, n)| {
+                let s = n.span();
+                s.1 - s.0
+            })
+            .map(|(id, _)| id),
+    };
+    let Some(class_id) = enclosing_id else {
         return false;
     };
-    let body = match class_node {
+    let body = match ast.get(class_id) {
         Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => body,
         _ => return false,
     };

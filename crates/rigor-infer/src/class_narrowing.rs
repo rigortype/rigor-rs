@@ -16,6 +16,7 @@ use crate::{
     widen_flow_writes, TypeEnv, Typer,
 };
 use crate::flow_writes::{is_shape_mutator, writes_within};
+use crate::reach_index::ReachIndex;
 
 /// One local's class fact inside the narrowing flow pass
 /// ([`Typer::class_narrowing_pass`]). `Narrowed` requires a `Dynamic`/`Top`
@@ -565,7 +566,7 @@ impl<'i> Typer<'i> {
         writes.sort_by_key(|(w, _)| w.0);
         let mut tenv = TypeEnv::new();
         let mut cenv = Facts::default();
-        let coarse = coarse_locals(ast, &body);
+        let coarse = coarse_locals(ast, &body, &self.reach_index(ast));
         self.class_flow_scope(
             ast, &body, &mut tenv, &mut cenv, &coarse, &writes, interner, &mut out, true,
         );
@@ -766,7 +767,7 @@ impl<'i> Typer<'i> {
                 let body = body.clone();
                 let mut t = TypeEnv::new();
                 let mut c = Facts::default();
-                let inner = coarse_locals(ast, &body);
+                let inner = coarse_locals(ast, &body, &self.reach_index(ast));
                 self.class_flow_scope(
                     ast, &body, &mut t, &mut c, &inner, writes, interner, out, true,
                 );
@@ -3629,22 +3630,26 @@ fn narrowable_binding(ast: &LoweredAst, id: NodeId, coarse: &HashSet<String>, de
 /// `MultiWrite` targets are deliberately absent: destructuring loses precision
 /// on both sides, and all three measured shapes (`multiwrite`, `mw_from_call`,
 /// `mw_from_logical`) fire on the reference.
-fn coarse_locals(ast: &LoweredAst, body: &[NodeId]) -> HashSet<String> {
+fn coarse_locals(ast: &LoweredAst, body: &[NodeId], index: &ReachIndex) -> HashSet<String> {
     let mut coarse: HashSet<String> = HashSet::new();
     let Some(lo) = body.iter().map(|&s| ast.get(s).span().0).min() else {
         return coarse;
     };
     let hi = body.iter().map(|&s| ast.get(s).span().1).max().unwrap_or(lo);
-    let nested: Vec<rigor_parse::Span> = ast
-        .iter()
-        .filter(|(_, n)| {
+    // Both scans below are span-local. Going through `nodes_within` keeps
+    // a file of thousands of sibling methods from paying a whole-arena scan
+    // to compute each method's empty coarse set (rigor-rs#980). The final
+    // fixpoint is order-independent, so the range index's start order is
+    // equivalent to the original arena walk here.
+    let nested: Vec<rigor_parse::Span> = index
+        .nodes_within(ast, (lo, hi))
+        .filter(|&id| {
             matches!(
-                n,
+                ast.get(id),
                 Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. }
             )
         })
-        .map(|(_, n)| n.span())
-        .filter(|s| lo <= s.0 && s.1 <= hi)
+        .map(|id| ast.get(id).span())
         .collect();
     let inside = |sp: rigor_parse::Span| {
         lo <= sp.0 && sp.1 <= hi && !nested.iter().any(|n| n.0 <= sp.0 && sp.1 <= n.1)
@@ -3652,8 +3657,8 @@ fn coarse_locals(ast: &LoweredAst, body: &[NodeId]) -> HashSet<String> {
     // (name, Some(value)) — narrowable iff the value is; (name, None) —
     // unconditionally coarse.
     let mut bindings: Vec<(String, Option<NodeId>)> = Vec::new();
-    for (_, n) in ast.iter() {
-        match n {
+    for id in index.nodes_within(ast, (lo, hi)) {
+        match ast.get(id) {
             Node::LocalVariableWrite { name, value, span, .. } if inside(*span) => {
                 bindings.push((name.clone(), Some(*value)));
             }

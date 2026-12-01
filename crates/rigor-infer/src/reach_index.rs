@@ -20,6 +20,7 @@ mod block_fold;
 pub(crate) use block_fold::{BlockFoldSites, FoldWrite};
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -64,6 +65,16 @@ pub(crate) enum ScopeNode {
     /// A block-bearing `Node::Call`: the block BODY's extent, whether the
     /// block is proc-like, and the names its parameters bind.
     Block { extent: Span, proc_like: bool, params: Vec<String> },
+}
+
+/// One lexical scope container (`def` / `class` / `module`) in start order,
+/// with its parent in the same table. Ruby scopes nest or disjointly abut,
+/// so a stabbing query walks this parent chain instead of scanning every
+/// scope for every call site (rigor-rs#980).
+struct ScopeContainer {
+    span: Span,
+    id: NodeId,
+    parent: Option<usize>,
 }
 
 /// One node of the write collector that touches a given local, in arena
@@ -142,6 +153,28 @@ pub(crate) struct ReachIndex {
     /// Per name, the LAST (by start) file-scope bare `def` of it — the
     /// binding `def_exits` reads.
     last_toplevel_defs: HashMap<String, NodeId>,
+    /// The lexical scope containers in start order (see [`ScopeContainer`]).
+    scope_containers: Vec<ScopeContainer>,
+    /// Reverse lookup from a scope node to its `scope_containers` slot.
+    scope_ids: HashMap<NodeId, usize>,
+    /// Exact duplicate scope spans make the old arena-order tie visible in
+    /// `call_self`; keep the legacy scan there rather than guessing it.
+    scope_chain_fallback: bool,
+    /// Per method name, the file-scope definitions
+    /// [`Typer::file_def_literal`] can fold, in arena order. Explicit-return
+    /// filtering stays at the query site, exactly as the scan did.
+    file_literal_defs: HashMap<String, Vec<NodeId>>,
+    /// Every instance-method `def` name in the file (nesting included) — the
+    /// Kernel-fold user-redefinition guard's scan as a set.
+    defined_method_names: HashSet<String>,
+    /// A literal `===` passed to `define_method` /
+    /// `define_singleton_method` anywhere in the file — the ErrorInfo rescue
+    /// veto's scan as a bit.
+    defines_case_equality: bool,
+    /// Literal block / lambda spans sorted by start, each paired with the
+    /// maximum end up to it — the `inside_block` containment scan as a
+    /// binary search.
+    block_spans: Vec<(usize, usize)>,
     /// [`Typer::call_self`] per call site.
     call_selves: RefCell<HashMap<Span, CallSelf>>,
     /// [`LoweredAst::in_blocked_carrier`] per span.
@@ -174,6 +207,37 @@ fn is_exact_guard_method(method: &str) -> bool {
     matches!(method, "is_a?" | "kind_of?" | "instance_of?")
 }
 
+/// Build the lexical scope parent table. Input order is arena order; the
+/// sort is only by interval position, so equal spans keep that order. Exact
+/// duplicates are reported to the caller: `call_self`'s legacy stable sort
+/// makes their relative order observable, and the tree does not reproduce it.
+fn build_scope_containers(
+    mut input: Vec<(Span, NodeId)>,
+) -> (Vec<ScopeContainer>, HashMap<NodeId, usize>, bool) {
+    input.sort_by_key(|&(span, _)| (span.0, Reverse(span.1)));
+    let mut out: Vec<ScopeContainer> = Vec::new();
+    let mut ids = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut duplicates = false;
+    for (span, id) in input {
+        while stack
+            .last()
+            .is_some_and(|&top| !contains(out[top].span, span))
+        {
+            stack.pop();
+        }
+        let parent = stack.last().copied();
+        if parent.is_some_and(|p| out[p].span == span) {
+            duplicates = true;
+        }
+        let index = out.len();
+        out.push(ScopeContainer { span, id, parent });
+        ids.insert(id, index);
+        stack.push(index);
+    }
+    (out, ids, duplicates)
+}
+
 impl ReachIndex {
     /// One pass over the arena (plus [`unevaluated_case_clause_spans`]'s).
     fn build(ast: &LoweredAst) -> ReachIndex {
@@ -189,6 +253,9 @@ impl ReachIndex {
         let mut closures: HashMap<String, Vec<Span>> = HashMap::new();
         let mut closure_extents: Vec<(Span, NodeId)> = Vec::new();
         let mut by_name: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let mut scope_input: Vec<(Span, NodeId)> = Vec::new();
+        let mut defined_method_names: HashSet<String> = HashSet::new();
+        let mut defines_case_equality = false;
         let mut env_sensitive_starts = Vec::new();
         let mut note = |name: &str, id: NodeId| {
             let ids = by_name.entry(name.to_string()).or_default();
@@ -222,6 +289,10 @@ impl ReachIndex {
                     def_spans.push(*span);
                     def_names.push((*span, name.clone()));
                     def_ids.push(id);
+                    scope_input.push((*span, id));
+                    if let Some(name) = name {
+                        defined_method_names.insert(name.clone());
+                    }
                     scopes.push(ScopeNode::Def {
                         span: *span,
                         id,
@@ -230,6 +301,7 @@ impl ReachIndex {
                 }
                 Node::ClassDef { span, .. } | Node::ModuleDef { span, .. } => {
                     class_spans.push(*span);
+                    scope_input.push((*span, id));
                 }
                 Node::InstanceVariableWrite { name, value, span, .. } => {
                     ivar_writes.entry(name.clone()).or_default().push((*span, *value));
@@ -307,6 +379,14 @@ impl ReachIndex {
                         closures.entry(l.clone()).or_default().push(*b);
                     }
                 }
+                if matches!(method.as_str(), "define_method" | "define_singleton_method")
+                    && args.first().is_some_and(|&arg| match ast.get(arg) {
+                        Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => value == "===",
+                        _ => false,
+                    })
+                {
+                    defines_case_equality = true;
+                }
                 if is_guard_method(method) {
                     for name in receiver.iter().chain(args.iter()).filter_map(|&i| local_read(i)) {
                         note(name, id);
@@ -315,19 +395,31 @@ impl ReachIndex {
             }
         }
         // A `def` is file-scope when no class, module or other `def` span
-        // contains it (`toplevel_def_in_file`'s rule).
+        // contains it (`toplevel_def_in_file`'s rule). The parent table
+        // answers that in O(depth); exact duplicate spans fall back to the
+        // original pairwise test because their tie is arena-order-visible.
         let containers: Vec<Span> = class_spans.iter().chain(def_spans.iter()).copied().collect();
+        let (scope_containers, scope_ids, scope_chain_fallback) =
+            build_scope_containers(scope_input);
+        let file_scope = |span: Span, id: NodeId| {
+            if scope_chain_fallback {
+                !containers.iter().any(|&c| c != span && contains(c, span))
+            } else {
+                scope_ids
+                    .get(&id)
+                    .is_none_or(|&index| scope_containers[index].parent.is_none())
+            }
+        };
         let toplevel_defs: HashSet<String> = def_names
             .iter()
-            .filter(|(span, _)| {
-                !containers.iter().any(|&c| c != *span && contains(c, *span))
-            })
-            .filter_map(|(_, name)| name.clone())
+            .zip(&def_ids)
+            .filter(|&((span, _), id)| file_scope(*span, *id))
+            .filter_map(|((_, name), _)| name.clone())
             .collect();
         let mut last_toplevel_defs: HashMap<String, NodeId> = HashMap::new();
         for (&(span, ref name), &id) in def_names.iter().zip(&def_ids) {
             let Some(name) = name else { continue };
-            if containers.iter().any(|&c| c != span && contains(c, span)) {
+            if !file_scope(span, id) {
                 continue;
             }
             let later = last_toplevel_defs
@@ -337,6 +429,40 @@ impl ReachIndex {
                 last_toplevel_defs.insert(name.clone(), id);
             }
         }
+        let mut file_literal_defs: HashMap<String, Vec<NodeId>> = HashMap::new();
+        for &id in &def_ids {
+            let Node::Definition {
+                name,
+                receiver_def_name,
+                singleton_name: None,
+                is_singleton_class: false,
+                span,
+                ..
+            } = ast.get(id)
+            else {
+                continue;
+            };
+            if !file_scope(*span, id) {
+                continue;
+            }
+            if let Some(method) = name.as_deref().or(receiver_def_name.as_deref()) {
+                file_literal_defs
+                    .entry(method.to_string())
+                    .or_default()
+                    .push(id);
+            }
+        }
+        let mut block_span_input: Vec<Span> =
+            closure_extents.iter().map(|(span, _)| *span).collect();
+        block_span_input.sort_by_key(|span| span.0);
+        let mut max_end = 0;
+        let block_spans: Vec<(usize, usize)> = block_span_input
+            .into_iter()
+            .map(|span| {
+                max_end = max_end.max(span.1);
+                (span.0, max_end)
+            })
+            .collect();
         let mut by_start: Vec<(usize, NodeId)> =
             ast.iter().map(|(id, n)| (n.span().0, id)).collect();
         by_start.sort_unstable();
@@ -353,6 +479,13 @@ impl ReachIndex {
             def_names,
             toplevel_defs,
             last_toplevel_defs,
+            scope_containers,
+            scope_ids,
+            scope_chain_fallback,
+            file_literal_defs,
+            defined_method_names,
+            defines_case_equality,
+            block_spans,
             call_selves: RefCell::new(HashMap::new()),
             blocked: RefCell::new(HashMap::new()),
             ivar_scopes: RefCell::new(HashMap::new()),
@@ -409,6 +542,59 @@ impl ReachIndex {
     /// Whether a `def <name>` sits at file scope.
     pub(crate) fn toplevel_def(&self, name: &str) -> bool {
         self.toplevel_defs.contains(name)
+    }
+
+    /// The lexical `def`/`class`/`module` nodes containing `site`, innermost
+    /// first — the ordered input of [`Typer::call_self_uncached`]. `None`
+    /// means an exact-span tie needs the legacy arena scan.
+    pub(crate) fn scope_chain(&self, site: Span) -> Option<Vec<NodeId>> {
+        if self.scope_chain_fallback {
+            return None;
+        }
+        let end = self
+            .scope_containers
+            .partition_point(|entry| entry.span.0 <= site.0);
+        if end == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut cursor = Some(end - 1);
+        while let Some(index) = cursor {
+            let entry = &self.scope_containers[index];
+            if contains(entry.span, site) {
+                out.push(entry.id);
+            }
+            cursor = entry.parent;
+        }
+        Some(out)
+    }
+
+    /// The file-scope definitions [`Typer::file_def_literal`] can fold for
+    /// `name`, in the same arena order its scan produced.
+    pub(crate) fn file_literal_def_candidates(&self, name: &str) -> &[NodeId] {
+        self.file_literal_defs
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Whether the file has an instance-method `def name` anywhere — the
+    /// Kernel-fold user-redefinition guard.
+    pub(crate) fn defines_method_name(&self, name: &str) -> bool {
+        self.defined_method_names.contains(name)
+    }
+
+    /// Whether a literal `===` is passed to `define_method` /
+    /// `define_singleton_method` anywhere in the file.
+    pub(crate) fn defines_case_equality(&self) -> bool {
+        self.defines_case_equality
+    }
+
+    /// Whether `site` lies in any literal block / lambda span — exactly the
+    /// existential scan [`crate::dead`] previously ran over the arena.
+    pub(crate) fn inside_block_span(&self, site: Span) -> bool {
+        let end = self.block_spans.partition_point(|&(start, _)| start <= site.0);
+        end > 0 && self.block_spans[end - 1].1 >= site.1
     }
 
     /// [`LoweredAst::in_blocked_carrier`] for `span`, memoized — the

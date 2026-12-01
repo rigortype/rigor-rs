@@ -449,6 +449,56 @@ fn class_catches(index: &CoreIndex, rescued_class: &str) -> bool {
 //   4. Fire iff the write is NOT the trailing statement, its name does NOT start
 //      with `_`, and its name is NOT in `R`.
 
+/// The span-indexed events [`dead_assignments_in_def`] reads. Built once per
+/// file: the naive per-def scan cost O(defs × nodes), which dominates the
+/// thousands-of-small-methods shape of rigor-rs#980. Events are stable-sorted
+/// by start (the input walk is arena order, so equal-start ties keep that
+/// order); each def then reads only the slice its span can contain.
+pub(crate) struct DeadAssignmentIndex {
+    scopes: Vec<(rigor_parse::Span, rigor_parse::NodeId)>,
+    reads: Vec<(rigor_parse::Span, String)>,
+    writes: Vec<(rigor_parse::Span, rigor_parse::NodeId)>,
+}
+
+impl DeadAssignmentIndex {
+    pub(crate) fn build(ast: &LoweredAst) -> Self {
+        let mut scopes = Vec::new();
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        for (id, node) in ast.iter() {
+            match node {
+                Node::Definition { span, .. }
+                | Node::ClassDef { span, .. }
+                | Node::ModuleDef { span, .. } => scopes.push((*span, id)),
+                _ => {}
+            }
+            match node {
+                Node::LocalVariableRead { name, span } => reads.push((*span, name.clone())),
+                // An op-write READS its target (reference `reading_assignment?`).
+                Node::LocalVariableOpWrite { name, span, .. } => reads.push((*span, name.clone())),
+                Node::LocalVariableWrite { span, .. } => writes.push((*span, id)),
+                _ => {}
+            }
+        }
+        scopes.sort_by_key(|(span, _)| span.0);
+        reads.sort_by_key(|(span, _)| span.0);
+        writes.sort_by_key(|(span, _)| span.0);
+        Self { scopes, reads, writes }
+    }
+}
+
+/// The events whose start lies in `outer`. AST spans nest or abut rather than
+/// partially overlap, so an event contained in `outer` starts inside it; the
+/// caller still applies the exact `span_within` filter.
+fn events_starting_within<T>(
+    events: &[(rigor_parse::Span, T)],
+    outer: rigor_parse::Span,
+) -> impl Iterator<Item = &(rigor_parse::Span, T)> {
+    let lo = events.partition_point(|(span, _)| span.0 < outer.0);
+    let hi = events.partition_point(|(span, _)| span.0 <= outer.1);
+    events[lo..hi].iter()
+}
+
 /// Collect every `flow.dead-assignment` diagnostic for one named method body.
 ///
 /// ## Why reads/writes are gathered by SPAN, not structural recursion
@@ -475,8 +525,10 @@ fn class_catches(index: &CoreIndex, rescued_class: &str) -> bool {
 /// * Writes DO have a def barrier (a nested def's writes are its own unit) — so a
 ///   write is a candidate here only if it is NOT inside any nested
 ///   def/class/module span that itself sits within this def.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dead_assignments_in_def(
     ast: &LoweredAst,
+    index: &DeadAssignmentIndex,
     def_id: rigor_parse::NodeId,
     def_name: &str,
     body: &[rigor_parse::NodeId],
@@ -491,21 +543,12 @@ pub(crate) fn dead_assignments_in_def(
     // nested def/class/module is one whose span is strictly inside `def_span`
     // (i.e. not this def itself). A write inside any of these belongs to that
     // inner unit, not this one.
-    let nested_spans: Vec<rigor_parse::Span> = ast
-        .iter()
-        .filter_map(|(id, n)| {
-            if id == def_id {
-                return None;
-            }
-            match n {
-                Node::Definition { span, .. }
-                | Node::ClassDef { span, .. }
-                | Node::ModuleDef { span, .. }
-                    if span_within(*span, def_span) =>
-                {
-                    Some(*span)
-                }
-                _ => None,
+    let nested_spans: Vec<rigor_parse::Span> = events_starting_within(&index.scopes, def_span)
+        .filter_map(|(span, id)| {
+            if *id != def_id && span_within(*span, def_span) {
+                Some(*span)
+            } else {
+                None
             }
         })
         .collect();
@@ -513,33 +556,26 @@ pub(crate) fn dead_assignments_in_def(
     // (1) read names — every read/op-write target whose span is within this def
     // (no def barrier). Orphan-proof: the node is in the arena regardless of link.
     let mut reads: HashSet<String> = HashSet::new();
+    for (span, name) in events_starting_within(&index.reads, def_span) {
+        if span_within(*span, def_span) {
+            reads.insert(name.clone());
+        }
+    }
     // (2) write candidates — plain LocalVariableWrites within this def but NOT
-    // inside a nested unit.
+    // inside a nested unit. The PARAMETER LIST is excluded: the reference
+    // gathers writes from `def_node.body` only, so a write in a default value
+    // (`def f(a, b = (not_set = true))`) is not a candidate there. Parameter
+    // defaults are lowered into the arena for the call rules, which is what
+    // puts them inside `def_span` at all. Reads are NOT excluded — keeping the
+    // extra read names only suppresses more, which stays inside the reference's
+    // witness set.
     let mut writes: Vec<rigor_parse::NodeId> = Vec::new();
-    for (id, n) in ast.iter() {
-        match n {
-            Node::LocalVariableRead { name, span } if span_within(*span, def_span) => {
-                reads.insert(name.clone());
-            }
-            Node::LocalVariableOpWrite { name, span, .. } if span_within(*span, def_span) => {
-                // An op-write READS its target (reference `reading_assignment?`).
-                reads.insert(name.clone());
-            }
-            // The PARAMETER LIST is excluded: the reference gathers writes from
-            // `def_node.body` only, so a write in a default value (`def f(a, b =
-            // (not_set = true))`) is not a candidate there. Parameter defaults
-            // are lowered into the arena for the call rules, which is what puts
-            // them inside `def_span` at all. Reads are NOT excluded — keeping the
-            // extra read names only suppresses more, which stays inside the
-            // reference's witness set.
-            Node::LocalVariableWrite { span, .. }
-                if span_within(*span, def_span)
-                    && !param_span.is_some_and(|ps| span_within(*span, ps))
-                    && !nested_spans.iter().any(|ns| span_within(*span, *ns)) =>
-            {
-                writes.push(id);
-            }
-            _ => {}
+    for (span, id) in events_starting_within(&index.writes, def_span) {
+        if span_within(*span, def_span)
+            && !param_span.is_some_and(|ps| span_within(*span, ps))
+            && !nested_spans.iter().any(|ns| span_within(*span, *ns))
+        {
+            writes.push(*id);
         }
     }
 

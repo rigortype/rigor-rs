@@ -982,51 +982,41 @@ impl<'i> Typer<'i> {
         if self.self_answers(ast, site, name) {
             return None;
         }
-        let containers: Vec<Span> = ast
-            .iter()
-            .filter_map(|(_, n)| match n {
-                Node::ClassDef { span, .. }
-                | Node::ModuleDef { span, .. }
-                | Node::Definition { span, .. } => Some(*span),
-                _ => None,
-            })
-            .collect();
         // The LAST same-named `def` wins a call (Ruby re-definition), so a
         // shadowing second `def` never lets the first one's literal fold.
         // A receiver-bearing `def Foo.bar` / `def obj.x` files under
         // `<toplevel>` exactly like a bare `def` (`file_def`'s empty-owner
         // arm); `def self.x` does not (the reference's `def_singleton?`
-        // skip).
-        ast.iter()
-            .filter_map(|(_, n)| {
+        // skip). [`ReachIndex`] has already applied the name, receiver,
+        // singleton and file-scope filters in arena order; the explicit
+        // return filter stays here, exactly as the scan did. Indexing by
+        // name is what keeps a file of thousands of small methods off the
+        // O(calls × nodes) path (rigor-rs#980).
+        //
+        // [`ReachIndex`]: crate::reach_index::ReachIndex
+        self.reach_index(ast)
+            .file_literal_def_candidates(name)
+            .iter()
+            .rev()
+            .find_map(|&id| {
                 let Node::Definition {
-                    name: def_name,
-                    receiver_def_name,
-                    singleton_name: None,
-                    is_singleton_class: false,
                     has_explicit_return,
                     body,
-                    span,
                     ..
-                } = n
+                } = ast.get(id)
                 else {
                     return None;
                 };
-                let m = def_name.as_deref().or(receiver_def_name.as_deref());
                 // `has_explicit_return`: the reference unions explicit
                 // returns with the tail, so a `return` anywhere in the body
                 // (a block-nested one included — it exits the method) drops
                 // the fold (`def helper(x); return false if x; true; end`
                 // stays silent on the oracle).
-                if m != Some(name)
-                    || *has_explicit_return
-                    || containers.iter().any(|&c| c != *span && contains(c, *span))
-                {
+                if *has_explicit_return {
                     return None;
                 }
                 body.last().copied()
             })
-            .last()
             .and_then(|tail| self.expr_scalar(ast, tail, seen))
     }
 
@@ -1054,14 +1044,10 @@ impl<'i> Typer<'i> {
     /// cross-file toplevel-def fold declines there: a block-local self keeps
     /// the Kernel binding on the reference (rigor-rs#462, probed).
     pub(crate) fn inside_block(&self, ast: &LoweredAst, site: Span) -> bool {
-        ast.iter().any(|(_, n)| match n {
-            Node::Call {
-                block_span: Some(block),
-                ..
-            } => contains(*block, site),
-            Node::Lambda { span, .. } => contains(*span, site),
-            _ => false,
-        })
+        // The same containment test, pre-indexed: one scan per implicit-self
+        // zero-arg call otherwise turns a file of many small methods into
+        // O(calls × nodes) (rigor-rs#980).
+        self.reach_index(ast).inside_block_span(site)
     }
 
     /// The `self` a call at `site` dispatches on — the `scope.self_type`
@@ -1084,22 +1070,36 @@ impl<'i> Typer<'i> {
 
     /// [`Typer::call_self`]'s scan.
     pub(crate) fn call_self_uncached(&self, ast: &LoweredAst, site: Span) -> CallSelf {
-        let mut chain: Vec<&Node> = Vec::new();
-        for (_, n) in ast.iter() {
-            let span = match n {
-                Node::Definition { span, .. }
-                | Node::ClassDef { span, .. }
-                | Node::ModuleDef { span, .. } => *span,
-                _ => continue,
-            };
-            if contains(span, site) {
-                chain.push(n);
+        let index = self.reach_index(ast);
+        let chain: Vec<&Node> = if let Some(ids) = index.scope_chain(site) {
+            // The parent table yields innermost-to-outermost, the same order
+            // the legacy scan's stable width sort produced. This is the hot
+            // path on files with thousands of sibling methods (rigor-rs#980):
+            // a binary search plus one parent walk, not one arena scan per
+            // call site.
+            ids.into_iter().map(|id| ast.get(id)).collect()
+        } else {
+            // Exact duplicate scope spans make the old arena-order tie
+            // visible. They are degenerate, but keep the original scan there
+            // rather than letting the index guess a different order.
+            let mut scanned: Vec<&Node> = Vec::new();
+            for (_, n) in ast.iter() {
+                let span = match n {
+                    Node::Definition { span, .. }
+                    | Node::ClassDef { span, .. }
+                    | Node::ModuleDef { span, .. } => *span,
+                    _ => continue,
+                };
+                if contains(span, site) {
+                    scanned.push(n);
+                }
             }
-        }
-        chain.sort_by_key(|n| {
-            let s = n.span();
-            s.1 - s.0
-        });
+            scanned.sort_by_key(|n| {
+                let s = n.span();
+                s.1 - s.0
+            });
+            scanned
+        };
 
         // The class-context frames, outermost-first — each `(frame name,
         // singleton-marked)`; a frame name keeps its written `A::B` path,
@@ -1538,9 +1538,13 @@ impl<'i> Typer<'i> {
     /// When a clause carries one, the arm re-runs on the next pass: its own
     /// writes reach earlier reads, exactly the carrier a loop is.
     pub(crate) fn clause_retries(&self, ast: &LoweredAst, clause_span: Span) -> bool {
-        let nested: Vec<Span> = ast
-            .iter()
-            .filter_map(|(_, n)| match n {
+        // The scans below need only nodes inside the clause. Restricting
+        // them through the reach index keeps one rescue clause per method
+        // from paying two whole-file scans (rigor-rs#980).
+        let index = self.reach_index(ast);
+        let nested: Vec<Span> = index
+            .nodes_within(ast, clause_span)
+            .filter_map(|id| match ast.get(id) {
                 // Only a REAL `begin` frame bounds `retry`. The builder also
                 // reuses `BeginRescue` as the carrier for an `if`'s else body,
                 // a `case/in` arm, and multi-statement parens — each an empty
@@ -1556,23 +1560,15 @@ impl<'i> Typer<'i> {
                     clauses,
                     ensure_body,
                     ..
-                } if contains(clause_span, *span)
-                    && (!clauses.is_empty() || !ensure_body.is_empty()) =>
-                {
-                    Some(*span)
-                }
+                } if !clauses.is_empty() || !ensure_body.is_empty() => Some(*span),
                 Node::Definition { span, .. }
                 | Node::ClassDef { span, .. }
-                | Node::ModuleDef { span, .. }
-                    if contains(clause_span, *span) =>
-                {
-                    Some(*span)
-                }
+                | Node::ModuleDef { span, .. } => Some(*span),
                 _ => None,
             })
             .collect();
-        ast.iter().any(|(_, n)| {
-            let span = match n {
+        index.nodes_within(ast, clause_span).any(|id| {
+            let span = match ast.get(id) {
                 Node::Statements {
                     kind: StatementsKind::Jump(JumpKind::Retry),
                     span,
@@ -1584,7 +1580,7 @@ impl<'i> Typer<'i> {
                 } => *span,
                 _ => return false,
             };
-            contains(clause_span, span) && !nested.iter().any(|&s| contains(s, span))
+            !nested.iter().any(|&s| contains(s, span))
         })
     }
 
