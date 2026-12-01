@@ -255,6 +255,29 @@ fn pre_eval_answers(
     source.pre_eval_may_answer(index, class_name, method, singleton, call)
 }
 
+/// The instance-side `call.undefined-method` message — the reference's
+/// `build_undefined_method_diagnostic` with the class name it judged by.
+/// ADR-17: when the project itself defines `class_name#method` in its file
+/// set (`Scope#user_def_site_for`, instance side only), the message names
+/// that site and points at `pre_eval:`, and the site rides the
+/// diagnostic's `project_definition_site` field (rigor-rs#185).
+fn undefined_method_message(
+    source: &rigor_infer::SourceIndex,
+    class_name: &str,
+    method: &str,
+    receiver_render: &str,
+) -> (String, Option<String>) {
+    let mut message = format!("undefined method `{method}' for {receiver_render}");
+    let site = source.project_def_site(class_name, method).map(str::to_string);
+    if let Some(site) = &site {
+        message.push_str(&format!(
+            "; the project defines `{class_name}#{method}' at {site} \u{2014} Rigor does not apply \
+             project monkey-patches cross-file; list that file in `.rigor.yml`'s `pre_eval:` (ADR-17)"
+        ));
+    }
+    (message, site)
+}
+
 /// Apply `call.undefined-method` to a single call with a receiver.
 ///
 /// Zero-false-positive gate (ADR-0023): emit *only* when the receiver's concrete
@@ -280,29 +303,6 @@ fn pre_eval_answers(
 // too_many_arguments: a rule-check fn threading the full typing context (ast, receiver,
 // span, env, typer, interner, index); bundling into a struct would obscure the call sites.
 #[allow(clippy::too_many_arguments)]
-/// The instance-side `call.undefined-method` message — the reference's
-/// `build_undefined_method_diagnostic` with the class name it judged by.
-/// ADR-17: when the project itself defines `class_name#method` in its file
-/// set (`Scope#user_def_site_for`, instance side only), the message names
-/// that site and points at `pre_eval:`, and the site rides the
-/// diagnostic's `project_definition_site` field (rigor-rs#185).
-fn undefined_method_message(
-    source: &rigor_infer::SourceIndex,
-    class_name: &str,
-    method: &str,
-    receiver_render: &str,
-) -> (String, Option<String>) {
-    let mut message = format!("undefined method `{method}' for {receiver_render}");
-    let site = source.project_def_site(class_name, method).map(str::to_string);
-    if let Some(site) = &site {
-        message.push_str(&format!(
-            "; the project defines `{class_name}#{method}' at {site} \u{2014} Rigor does not apply \
-             project monkey-patches cross-file; list that file in `.rigor.yml`'s `pre_eval:` (ADR-17)"
-        ));
-    }
-    (message, site)
-}
-
 pub(crate) fn check_call(
     ast: &LoweredAst,
     receiver: rigor_parse::NodeId,
