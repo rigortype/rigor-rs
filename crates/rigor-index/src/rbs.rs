@@ -1055,6 +1055,18 @@ struct ClassEntry {
     /// counts is `GenericParameterMismatchError` and the definition fails to
     /// build — rigor-rs#493 item 12, `class Hash` reopening `Hash[K, V]`.
     decl_type_params: Vec<usize>,
+    /// Issue #1105: the REQUIRED (no-default) type-parameter count the first
+    /// declaration wrote. With `decl_type_params` (the maximum) it bounds the
+    /// argument count a superclass / mixin / self-type application must
+    /// supply (`RBS::InvalidTypeApplicationError.check!`).
+    type_param_required: Option<usize>,
+    /// Issue #1105: how many plain `@x: T` members this class's declarations
+    /// wrote, summed across reopens. Attribute-derived ivars are not counted:
+    /// RBS ignores them when it checks for a duplicated variable.
+    plain_ivar_counts: HashMap<&'static str, usize>,
+    /// Issue #1105: the `self.@x: T` (class-instance variable) twin of
+    /// [`Self::plain_ivar_counts`].
+    plain_civar_counts: HashMap<&'static str, usize>,
     /// `true` when this name was declared as a `module` (not a `class`) in RBS —
     /// the analogue of the reference's `Environment#rbs_module?`. Read ONLY by
     /// `call.raise-non-exception`'s instance path (a value typed as a module
@@ -1496,6 +1508,12 @@ impl CoreData {
                     .invalid_overload_keys
                     .insert((qual, name, single));
             }
+        }
+        // rigor-rs#1105: superclass mismatch, duplicated variables, invalid
+        // type applications and unknown alias originals fail the class's
+        // definition build on the reference too.
+        for (qual, singleton) in builder.structural_build_failures() {
+            builder.dup_unbuildable.insert((qual, singleton));
         }
         // rigor-rs#493 item 12: a class/module re-declared with a DIFFERENT
         // type-parameter count fails its own definition build
@@ -4136,6 +4154,12 @@ impl CoreData {
                 }
             }
 
+            // rigor-rs#1105: a failure shape this slice detects (for the
+            // witnesses) but cannot print.
+            if tracking.structural_unsupported.contains(qual) {
+                unsupported = true;
+            }
+
             if unsupported {
                 return BuildStatus::Unsupported;
             }
@@ -4208,6 +4232,7 @@ impl CoreData {
         for key in tracking.member_files.keys() {
             candidates.insert(key.0);
         }
+        candidates.extend(tracking.structural_unsupported.iter().copied());
 
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
@@ -4552,7 +4577,30 @@ impl CoreData {
             return None;
         }
         let (chain, _) = self.ancestors(class_name);
+        if self.chain_has_unbuildable(class_name, &chain) {
+            return None;
+        }
         self.lookup_on_chain(&chain, method).and_then(|(_, arity, _)| arity)
+    }
+
+    /// rigor-rs#1105: whether the instance chain of `class_name` passes
+    /// through a class whose instance definition the reference cannot build.
+    /// The reference fails the descendant's build with it (`Dynamic[top]`), so
+    /// a member signature found further up the chain must not answer for the
+    /// receiver: the unbuildable class's own (blanked) override would
+    /// otherwise fall through to its superclass's signature. A `def_nil`
+    /// ancestor (the param-mismatch family) keeps descendants buildable, as in
+    /// [`Self::collect`].
+    fn chain_has_unbuildable(&self, class_name: &str, chain: &[&'static str]) -> bool {
+        let receiver = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.get(receiver).is_some_and(|e| e.instance_unbuildable) {
+            return true;
+        }
+        chain.iter().any(|&k| {
+            self.classes.get(k).is_some_and(|e| {
+                e.instance_unbuildable && (!e.instance_def_nil || k == receiver)
+            })
+        })
     }
 
     // -- ATM shared-substrate accessors (Slice 1, retention only) --------------
@@ -4572,6 +4620,9 @@ impl CoreData {
     /// records at least one). Each entry is one RBS overload in declaration order.
     pub fn method_overloads(&self, class_name: &str, method: &str) -> Option<&[OverloadSignature]> {
         let (chain, _) = self.ancestors(class_name);
+        if self.chain_has_unbuildable(class_name, &chain) {
+            return None;
+        }
         self.lookup_overloads_on_chain(&chain, method, 0)
     }
 
@@ -4597,6 +4648,14 @@ impl CoreData {
             };
             if !seen.insert(key) {
                 break; // cycle guard
+            }
+            // rigor-rs#1105: an unbuildable singleton definition (the class's
+            // own, or one its build reaches) reads `Dynamic[top]` on the
+            // reference; its blanked table must not fall through to a
+            // superclass's signature. A `def_nil` superclass keeps the
+            // descendant buildable.
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
             }
             if let Some(ov) = entry.singleton_method_overloads.get(method) {
                 return Some(ov.as_slice());
@@ -5412,6 +5471,9 @@ impl CoreData {
                     private_methods: HashSet::new(),
                     // The stub declares no attribute members.
                     decl_type_params: Vec::new(),
+                    type_param_required: None,
+                    plain_ivar_counts: HashMap::new(),
+                    plain_civar_counts: HashMap::new(),
                     instance_member_refs: Vec::new(),
                     instance_def_nil: false,
                     singleton_def_nil: false,
@@ -5976,6 +6038,66 @@ struct DefinitionTracking {
     duplicate_exact_keys: HashSet<MemberKey>,
     /// Overloading reopens with no original (`InvalidOverloadMethodError`).
     invalid_overload_keys: HashSet<MemberKey>,
+    /// Issue #1105: every project-phase type application (superclass,
+    /// mixin, module self-type) with its argument count and spelling.
+    type_apps: Vec<TrackedTypeApp>,
+    /// Issue #1105: `(class, variable, class-instance?)` for every plain
+    /// `@x` / `self.@x` member the project phase declared.
+    ivar_keys: HashSet<(&'static str, &'static str, bool)>,
+    /// Issue #1105: `(class, new name, old name, singleton?)` for every
+    /// project-phase `alias` member.
+    alias_decls: Vec<(&'static str, &'static str, &'static str, bool)>,
+    /// Issue #1105: classes whose definition build fails in a shape this
+    /// slice detects but cannot print (the run-level row declines on them).
+    structural_unsupported: HashSet<&'static str>,
+}
+
+/// Issue #1105: where a project-phase type application sits. RBS checks the
+/// argument count of each (`InvalidTypeApplicationError`); an `extend` is
+/// the only singleton-side one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypeAppKind {
+    Superclass,
+    Mixin,
+    SelfType,
+    Extend,
+}
+
+/// Issue #1105: one project-phase type application as written.
+#[derive(Clone, Debug)]
+struct TrackedTypeApp {
+    kind: TypeAppKind,
+    qual: &'static str,
+    written: &'static str,
+    ctx: Vec<&'static str>,
+    argc: usize,
+    /// The arguments' source text with whitespace removed — compared, not
+    /// printed (superclass mismatch over type arguments).
+    args: String,
+}
+
+/// Issue #1105: a type application's argument count and whitespace-free
+/// source spelling.
+fn type_app_args(args: ruby_rbs::node::NodeList<'_>, code: &str) -> (usize, String) {
+    let mut argc = 0;
+    let mut text = String::new();
+    for arg in args.iter() {
+        argc += 1;
+        if !text.is_empty() {
+            text.push(',');
+        }
+        text.extend(node_written_form(&arg, code).chars().filter(|c| !c.is_whitespace()));
+    }
+    (argc, text)
+}
+
+/// Issue #1105: the required (no-default) count of a declaration's type
+/// parameters.
+fn required_type_params(params: ruby_rbs::node::NodeList<'_>) -> usize {
+    params
+        .iter()
+        .filter(|p| !matches!(p, Node::TypeParam(tp) if tp.default_type().is_some()))
+        .count()
 }
 
 /// What a supplied `core_root:` core needs checked that the embedded core
@@ -6039,6 +6161,28 @@ impl Builder {
         }) {
             clauses.push(clause);
         }
+    }
+
+    /// Issue #1105: record one project-phase type application.
+    fn track_type_app(
+        &mut self,
+        kind: TypeAppKind,
+        qual: &'static str,
+        written: &'static str,
+        ctx: &[&'static str],
+        (argc, args): (usize, String),
+    ) {
+        if self.member_phase != MemberPhase::Project {
+            return;
+        }
+        self.definition_tracking.type_apps.push(TrackedTypeApp {
+            kind,
+            qual,
+            written,
+            ctx: ctx.to_vec(),
+            argc,
+            args,
+        });
     }
 
     /// Record the project/collection file carrying one member key.
@@ -6348,6 +6492,262 @@ impl Builder {
             }
         }
         unresolved
+    }
+
+    /// rigor-rs#1105: the project-phase declarations whose definition build
+    /// fails on the reference in a shape the other passes do not see, as
+    /// `(class, singleton side?)`. An instance-side failure takes the
+    /// singleton side with it later (`health_failed`); descendants and
+    /// includers decline through the unbuildable ancestor.
+    ///
+    /// * `SuperclassMismatchError`: two superclass clauses that differ in the
+    ///   resolved name or in the written type arguments.
+    /// * `InstanceVariableDuplicationError` / `ClassInstanceVariableDuplicationError`:
+    ///   a plain `@x` (`self.@x`) declared twice or more in one class when no
+    ///   ancestor declares it. RBS validates each insertion against the
+    ///   previous one only when the variable's chain holds exactly those two
+    ///   plain declarations, so an ancestor's `@x` ahead of them masks the
+    ///   duplicate.
+    /// * `InvalidTypeApplicationError`: a superclass, mixin or self-type
+    ///   applied with an argument count outside the target's parameter
+    ///   bounds (`extend` is singleton-side).
+    /// * `UnknownMethodAliasError`: an alias whose original no visible
+    ///   method surface declares.
+    ///
+    /// Each check errs toward reporting a failure: a false failure only makes
+    /// the witnesses decline. Every class it reports, except a superclass
+    /// mismatch between resolved names (already reconstructed exactly), joins
+    /// `structural_unsupported`, so the run-level row declines rather than
+    /// print a partial class list.
+    fn structural_build_failures(&mut self) -> Vec<(&'static str, bool)> {
+        let tracking = std::mem::take(&mut self.definition_tracking);
+        let mut out: Vec<(&'static str, bool)> = Vec::new();
+        let mut unsupported: HashSet<&'static str> = HashSet::new();
+
+        // Superclass mismatch.
+        let mut supers: HashMap<&'static str, Vec<&TrackedTypeApp>> = HashMap::new();
+        for app in tracking.type_apps.iter().filter(|a| a.kind == TypeAppKind::Superclass) {
+            supers.entry(app.qual).or_default().push(app);
+        }
+        for (&qual, apps) in &supers {
+            let mut keys: HashSet<(&'static str, &str)> = HashSet::new();
+            let mut names: HashSet<&'static str> = HashSet::new();
+            for app in apps {
+                let resolved = self.resolve_type_name_rbs(app.written, &app.ctx);
+                if let Some(t) = resolved {
+                    names.insert(t);
+                }
+                keys.insert((resolved.unwrap_or(app.written), app.args.as_str()));
+            }
+            if keys.len() > 1 {
+                out.push((qual, false));
+                if names.len() <= 1 {
+                    unsupported.insert(qual);
+                }
+            }
+        }
+
+        // Invalid type application.
+        for app in &tracking.type_apps {
+            let Some(target) = self.resolve_type_name_rbs(app.written, &app.ctx) else {
+                continue;
+            };
+            let Some(entry) = self.qualified.get(target) else { continue };
+            let [max] = entry.decl_type_params[..] else { continue };
+            let min = entry.type_param_required.unwrap_or(max).min(max);
+            if app.argc < min || app.argc > max {
+                out.push((app.qual, app.kind == TypeAppKind::Extend));
+                unsupported.insert(app.qual);
+            }
+        }
+
+        // Duplicated (class-)instance variables.
+        for &(qual, ivar, class_ivar) in &tracking.ivar_keys {
+            let Some(entry) = self.qualified.get(qual) else { continue };
+            let counts = if class_ivar { &entry.plain_civar_counts } else { &entry.plain_ivar_counts };
+            if counts.get(ivar).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            let inherited = if class_ivar {
+                self.singleton_ancestor_declares_ivar(qual, ivar)
+            } else {
+                self.instance_ancestor_declares_ivar(qual, ivar)
+            };
+            if !inherited {
+                out.push((qual, class_ivar));
+                unsupported.insert(qual);
+            }
+        }
+
+        // Unknown alias originals.
+        for &(qual, _new, old, singleton) in &tracking.alias_decls {
+            let known = if singleton {
+                self.singleton_alias_original_known(qual, old)
+            } else {
+                self.instance_alias_original_known(qual, old)
+            };
+            if !known {
+                out.push((qual, singleton));
+                unsupported.insert(qual);
+            }
+        }
+
+        self.definition_tracking = tracking;
+        self.definition_tracking.structural_unsupported.extend(unsupported);
+        out
+    }
+
+    /// rigor-rs#1105: whether an ancestor of `qual` (superclass chain and
+    /// mixins, `qual` excluded) declares a plain `@ivar`. An unresolvable link
+    /// answers `false`: the class fails to build anyway.
+    fn instance_ancestor_declares_ivar(&self, qual: &'static str, ivar: &'static str) -> bool {
+        let mut seen: HashSet<&'static str> = HashSet::from([qual]);
+        let mut queue: std::collections::VecDeque<&'static str> =
+            self.health_links(qual).into_iter().flatten().collect();
+        while let Some(k) = queue.pop_front() {
+            if !seen.insert(k) {
+                continue;
+            }
+            let Some(e) = self.qualified.get(k) else { continue };
+            if e.plain_ivar_counts.contains_key(ivar) {
+                return true;
+            }
+            queue.extend(self.health_links(k).into_iter().flatten());
+        }
+        false
+    }
+
+    /// The `self.@ivar` twin of [`Self::instance_ancestor_declares_ivar`]:
+    /// a superclass's class-instance variable, or an extended module's
+    /// instance variable, precedes `qual`'s own in the singleton chain.
+    fn singleton_ancestor_declares_ivar(&self, qual: &'static str, ivar: &'static str) -> bool {
+        let mut seen: HashSet<&'static str> = HashSet::new();
+        let mut cur = Some(qual);
+        while let Some(k) = cur {
+            if !seen.insert(k) {
+                break;
+            }
+            let Some(e) = self.qualified.get(k) else { break };
+            if k != qual && e.plain_civar_counts.contains_key(ivar) {
+                return true;
+            }
+            for (w, ctx) in &e.extends_written {
+                if let Some(m) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.get(m).is_some_and(|me| me.plain_ivar_counts.contains_key(ivar))
+                        || self.instance_ancestor_declares_ivar(m, ivar)
+                    {
+                        return true;
+                    }
+                }
+            }
+            cur = self.superclass_key(k, e);
+        }
+        false
+    }
+
+    /// rigor-rs#1105: whether `old` is a method the instance definition of
+    /// `qual` can alias — its own members, any ancestor's, or (for a module)
+    /// its self-types' (`Object` when it declares none). An unresolvable or
+    /// non-class link (an interface mixin) answers `true`: the port cannot
+    /// see that surface, and reporting a failure there would only decline.
+    fn instance_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
+        let mut seen: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> =
+            std::collections::VecDeque::from([qual]);
+        while let Some(k) = queue.pop_front() {
+            if !seen.insert(k) {
+                continue;
+            }
+            let Some(e) = self.qualified.get(k) else { return true };
+            if e.methods.contains_key(old)
+                || e.attr_methods.contains(old)
+                || e.aliases.contains_key(old)
+            {
+                return true;
+            }
+            // The class's OWN prepends are defined after its members, so an
+            // alias cannot see them; an ancestor's prepends precede it.
+            let own_prepends: Vec<Option<&'static str>> = if k == qual {
+                e.prepends_written
+                    .iter()
+                    .map(|(w, ctx)| self.resolve_type_name_rbs(w, ctx))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for link in self.health_links(k) {
+                if link.is_some() && own_prepends.contains(&link) {
+                    continue;
+                }
+                match link {
+                    Some(t) => queue.push_back(t),
+                    None => return true,
+                }
+            }
+        }
+        let Some(entry) = self.qualified.get(qual) else { return true };
+        if !entry.is_module {
+            return false;
+        }
+        if entry.self_types_written.is_empty() {
+            return match self.qualified.get_key_value("Object") {
+                Some((&object, _)) => self.instance_alias_original_known(object, old),
+                None => true,
+            };
+        }
+        entry.self_types_written.iter().any(|(w, ctx)| {
+            match self.resolve_type_name_rbs(w, ctx) {
+                Some(t) if self.qualified.contains_key(t) && t != qual => {
+                    self.instance_alias_original_known(t, old)
+                }
+                _ => true,
+            }
+        })
+    }
+
+    /// The singleton twin of [`Self::instance_alias_original_known`]: the
+    /// class's own and inherited singleton members, every extended module's
+    /// instance surface, and finally `Class` / `Module`'s instance surface.
+    fn singleton_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
+        if old == "new" {
+            return true;
+        }
+        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
+        let mut seen: HashSet<&'static str> = HashSet::new();
+        let mut cur = Some(qual);
+        while let Some(k) = cur {
+            if !seen.insert(k) {
+                return true;
+            }
+            let Some(e) = self.qualified.get(k) else { return true };
+            if e.singleton_methods.contains_key(old)
+                || e.singleton_attr_methods.contains(old)
+                || e.singleton_aliases.contains_key(old)
+            {
+                return true;
+            }
+            for (w, ctx) in &e.extends_written {
+                match self.resolve_type_name_rbs(w, ctx) {
+                    Some(m) if self.qualified.contains_key(m) => {
+                        if self.instance_alias_original_known(m, old) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            if let Some((w, ctx)) = &e.superclass_written {
+                if !e.is_module && self.resolve_type_name_rbs(w, ctx).is_none() {
+                    return true;
+                }
+            }
+            cur = self.superclass_key(k, e);
+        }
+        let meta = if is_module { "Module" } else { "Class" };
+        match self.qualified.get_key_value(meta) {
+            Some((&m, _)) => self.instance_alias_original_known(m, old),
+            None => true,
+        }
     }
 
     /// The nearest instance-side original of `name` among `qual`'s
@@ -6710,11 +7110,21 @@ impl Builder {
             ..Default::default()
         };
         entry.decl_type_params.push(c.type_params().iter().count());
+        entry.type_param_required = Some(required_type_params(c.type_params()));
         // ADR-0042 Slice 1: this decl's own qualified key, and the enclosing
         // context a NESTED decl within its members will qualify against.
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
         if let Some((written, ctx)) = &entry.superclass_written {
+            if let Some(sc) = c.super_class() {
+                self.track_type_app(
+                    TypeAppKind::Superclass,
+                    qual,
+                    written,
+                    ctx,
+                    type_app_args(sc.args(), code),
+                );
+            }
             let file = self.current_definition_file();
             Self::track_clause_in(
                 &mut self.definition_tracking.superclass_clauses,
@@ -6759,6 +7169,7 @@ impl Builder {
             ..Default::default()
         };
         entry.decl_type_params.push(m.type_params().iter().count());
+        entry.type_param_required = Some(required_type_params(m.type_params()));
         // ADR-0042: a module's self-type clause (`module PPMethods :
         // _PPMethodsRequired`) resolves in the OUTER lexical context, exactly
         // like a class's `< X` super clause. Issue #168: `use`-mapped /
@@ -6780,6 +7191,19 @@ impl Builder {
         }
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
+        for st in m.self_types().iter() {
+            if let Node::ModuleSelf(ms) = st {
+                if let Some(w) = written_ref_ctx(ctx, &ms.name()) {
+                    self.track_type_app(
+                        TypeAppKind::SelfType,
+                        qual,
+                        w,
+                        enclosing,
+                        type_app_args(ms.args(), code),
+                    );
+                }
+            }
+        }
         for (written, ctx) in &entry.self_types_written {
             let file = self.current_definition_file();
             Self::track_clause_in(
@@ -7127,7 +7551,19 @@ impl Builder {
                 }
                 Node::InstanceVariable(iv) => {
                     let ty = retained_param_type(&iv.type_(), code, ctx, enclosing, self);
-                    entry.ivar_types.entry(intern(iv.name().as_str())).or_insert(ty);
+                    let ivar = intern(iv.name().as_str());
+                    entry.ivar_types.entry(ivar).or_insert(ty);
+                    *entry.plain_ivar_counts.entry(ivar).or_default() += 1;
+                    if let (Some(q), MemberPhase::Project) = (qual, self.member_phase) {
+                        self.definition_tracking.ivar_keys.insert((q, ivar, false));
+                    }
+                }
+                Node::ClassInstanceVariable(iv) => {
+                    let ivar = intern(iv.name().as_str());
+                    *entry.plain_civar_counts.entry(ivar).or_default() += 1;
+                    if let (Some(q), MemberPhase::Project) = (qual, self.member_phase) {
+                        self.definition_tracking.ivar_keys.insert((q, ivar, true));
+                    }
                 }
                 Node::Include(inc) => {
                     // Issue #168: the type ARGUMENTS are member references;
@@ -7153,6 +7589,15 @@ impl Builder {
                     // `child_enclosing` the ingest passed down). Issue #168:
                     // `use`-mapped / `::`-anchored under a project ctx.
                     if let Some(w) = written_ref_ctx(ctx, &inc.name()) {
+                        if let Some(q) = qual {
+                            self.track_type_app(
+                                TypeAppKind::Mixin,
+                                q,
+                                w,
+                                enclosing,
+                                type_app_args(inc.args(), code),
+                            );
+                        }
                         let pair = (w, enclosing.to_vec());
                         if !entry.includes_written.contains(&pair) {
                             entry.includes_written.push(pair);
@@ -7186,6 +7631,15 @@ impl Builder {
                         }
                     }
                     if let Some(w) = written_ref_ctx(ctx, &pre.name()) {
+                        if let Some(q) = qual {
+                            self.track_type_app(
+                                TypeAppKind::Mixin,
+                                q,
+                                w,
+                                enclosing,
+                                type_app_args(pre.args(), code),
+                            );
+                        }
                         let pair = (w, enclosing.to_vec());
                         if !entry.prepends_written.contains(&pair) {
                             entry.prepends_written.push(pair);
@@ -7219,6 +7673,15 @@ impl Builder {
                         }
                     }
                     if let Some(w) = written_ref_ctx(ctx, &ext.name()) {
+                        if let Some(q) = qual {
+                            self.track_type_app(
+                                TypeAppKind::Extend,
+                                q,
+                                w,
+                                enclosing,
+                                type_app_args(ext.args(), code),
+                            );
+                        }
                         let pair = (w, enclosing.to_vec());
                         if !entry.extends_written.contains(&pair) {
                             entry.extends_written.push(pair);
@@ -7242,6 +7705,14 @@ impl Builder {
                     // class-object surface. Record each into its own map.
                     let new_name = intern(a.new_name().as_str());
                     let old_name = intern(a.old_name().as_str());
+                    if let (Some(q), MemberPhase::Project) = (qual, self.member_phase) {
+                        self.definition_tracking.alias_decls.push((
+                            q,
+                            new_name,
+                            old_name,
+                            a.kind() == AliasKind::Singleton,
+                        ));
+                    }
                     match a.kind() {
                         AliasKind::Instance => {
                             entry.aliases.entry(new_name).or_insert(old_name);
@@ -7475,6 +7946,15 @@ impl Builder {
     /// (rigor-rs#482).
     fn merge_qualified_inner(&mut self, qual: &'static str, entry: ClassEntry) {
         let slot = self.qualified.entry(qual).or_default();
+        if slot.type_param_required.is_none() {
+            slot.type_param_required = entry.type_param_required;
+        }
+        for (ivar, n) in &entry.plain_ivar_counts {
+            *slot.plain_ivar_counts.entry(ivar).or_default() += n;
+        }
+        for (ivar, n) in &entry.plain_civar_counts {
+            *slot.plain_civar_counts.entry(ivar).or_default() += n;
+        }
         if slot.superclass.is_none() {
             slot.superclass = entry.superclass;
             // ADR-0042 Slice 5: the written reference travels WITH the leaf
@@ -9736,6 +10216,11 @@ mod qualified_project_sig_tests;
 
 #[cfg(test)]
 mod overloading_reopen_tests;
+
+/// rigor-rs#1105: superclass-mismatch, duplicated-variable,
+/// type-application and unknown-alias definition-build failures.
+#[cfg(test)]
+mod structural_failure_tests;
 
 /// Issue #168: project `sig/` `use` directives, the `resolve-type-names`
 /// magic comment, and missing-referenced-type stubs — the acceptance rows a
