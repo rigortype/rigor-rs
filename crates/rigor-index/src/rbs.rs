@@ -1235,6 +1235,13 @@ pub struct CoreData {
     /// qualified path the reference uses (`is_project_sig_class` is short-key
     /// and would miss `Outer::Inner`).
     qualified_project_sig_classes: HashSet<&'static str>,
+    /// Issue #159: the members of `qualified_project_sig_classes` whose FIRST
+    /// declaring file's glob spelling is under no configured signature path
+    /// as SPELLED (`signature_paths: [Sig]` over `sig/`). The run-stats
+    /// summary leaves them out of `project sig/`, as `RunStats.
+    /// partition_classes`' `start_with?` prefix test does there. Telemetry
+    /// only: every analysis predicate reads the full set.
+    stats_unattributed_classes: HashSet<&'static str>,
     /// ATM substrate (Slice 1): `type` alias name → its right-hand-side one-level
     /// [`RetainedParamType`] tag (`type string = String | _ToStr` ⇒
     /// `"string" → Union([ClassInstance("String", []), Interface("_ToStr", [])])`).
@@ -1719,6 +1726,7 @@ impl CoreData {
             .copied()
             .filter(|k| !pre_sig_qualified.contains(k))
             .collect();
+        let stats_unattributed_classes = std::mem::take(&mut builder.stats_unattributed_classes);
 
         // Issue #168: stub the project-declared references the reference's
         // `stub_missing_referenced_types` fixes up — BEFORE `finish`, so the
@@ -1798,6 +1806,7 @@ impl CoreData {
                 toplevel_classes,
                 project_sig_classes,
                 qualified_project_sig_classes,
+                stats_unattributed_classes,
                 type_alias_defs,
                 type_alias_params,
                 interface_method_names,
@@ -5828,6 +5837,7 @@ impl CoreData {
             toplevel_classes,
             project_sig_classes: HashSet::new(),
             qualified_project_sig_classes: HashSet::new(),
+            stats_unattributed_classes: HashSet::new(),
             // The stub models no type aliases or interfaces (the ATM substrate
             // needs the real embedded RBS); empty keeps the accessors inert.
             type_alias_defs: HashMap::new(),
@@ -5947,8 +5957,15 @@ impl CoreData {
     /// a `sig/` file reopening a bundled class keeps the bundled primary
     /// (measured: `sig/class String` reports project `0`), which is exactly
     /// the introduced-only set this returns.
+    ///
+    /// Issue #159: less the classes whose first declaring file the
+    /// reference's prefix test does not attribute to a configured path (see
+    /// `stats_unattributed_classes`).
     pub fn project_sig_class_decl_count(&self) -> usize {
-        self.qualified_project_sig_classes.len()
+        self.qualified_project_sig_classes
+            .iter()
+            .filter(|k| !self.stats_unattributed_classes.contains(*k))
+            .count()
     }
 }
 
@@ -5975,6 +5992,10 @@ type BuiltData = (
 struct Builder {
     /// Issue #129: the `conforms-to` side walk (see [`conformance`]).
     conformance: conformance::ConformanceBuilder,
+    /// Issue #159: qualified names a project file introduced while its glob
+    /// spelling was under no configured signature path as spelled — see
+    /// [`CoreData::project_sig_class_decl_count`].
+    stats_unattributed_classes: HashSet<&'static str>,
     classes: HashMap<&'static str, ClassEntry>,
     /// Short names declared at GENUINE top level (empty namespace) in at least
     /// one declaration. Threaded out via [`Self::finish`] into
@@ -8322,7 +8343,20 @@ fn project_sig_files(
             let mut found = Vec::new();
             // A name the port cannot read as UTF-8: Ruby's glob sees it.
             clean &= glob_rbs(dir, &mut found);
+            // Issue #159: key each file by the spelling Ruby's glob yields —
+            // the directory's literal segments as the volume spells them —
+            // so `[sig, Sig]` loads `sig/a.rbs` ONCE, as there. A root the
+            // port cannot spell keeps its configured spelling and stands the
+            // scan down.
+            let rendered = ruby_glob_root(dir);
+            if rendered.is_none() {
+                clean = false;
+            }
             for f in found {
+                let f = match (&rendered, f.strip_prefix(dir)) {
+                    (Some(root), Ok(rel)) => root.join(rel),
+                    _ => f,
+                };
                 // A file both a `signature_paths:` dir and a collection reach
                 // counts as the project's. A path that is not UTF-8 (a
                 // component ABOVE the sig dir, on Linux) would be keyed and
@@ -8402,6 +8436,12 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
     if !clean {
         builder.conformance.block();
     }
+    // The prefixes `RunStats.partition_classes` tests, `/`-terminated.
+    let prefixes: Vec<String> = collection_dirs
+        .iter()
+        .chain(sig_dirs)
+        .filter_map(|d| expand_path(d).to_str().map(|s| format!("{}/", s.trim_end_matches('/'))))
+        .collect();
     // Issue #168 — the project load runs in the reference's order:
     //
     //   1. PARSE every file and collect every declared name FIRST. RBS loads
@@ -8470,6 +8510,12 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         };
         builder.conformance.set_origin(Some(origin));
         let walked = builder.conformance.walks();
+        // `RunStats.partition_classes`: `File.absolute_path(file)` starts
+        // with `File.absolute_path(path) + "/"` for some loaded signature
+        // path, as SPELLED. Only a file outside every one (a spelling the
+        // glob rewrote) pays for the key snapshot.
+        let unattributed = (!prefixes.iter().any(|p| abs.starts_with(p.as_str())))
+            .then(|| builder.qualified.keys().copied().collect::<HashSet<_>>());
         let ctx = file_sig_ctx(&sig, code, &children);
         if ctx.bad_wildcard {
             // `use X::*` with no children under `X`: the reference's
@@ -8480,6 +8526,11 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
             builder.conformance.block();
         }
         builder.ingest_sig(code, &sig, Some(&ctx));
+        if let Some(before) = unattributed {
+            let new: Vec<&'static str> =
+                builder.qualified.keys().copied().filter(|k| !before.contains(k)).collect();
+            builder.stats_unattributed_classes.extend(new);
+        }
         // Not walked = the port's parser rejected it: never drop it silently.
         if builder.conformance.walks() == walked {
             builder.conformance.block();
@@ -8902,6 +8953,92 @@ fn glob_rbs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> bool {
         }
     }
     clean
+}
+
+/// Issue #159 — the spelling Ruby's `Dir.glob` gives the LITERAL root `dir`
+/// (the reference's `RootedGlob.glob(dir, "**/*.rbs")`, which escapes every
+/// metacharacter, so `s[x]` and `s{a}` are plain names there too). Measured
+/// on macOS (APFS, case-insensitive; Ruby 4.0.5):
+///
+/// - a segment holding an ASCII letter (`has_magic`'s `ALPHA`) is replaced
+///   by the name the volume stores (`replace_real_basename`,
+///   `getattrlist(FSOPT_NOFOLLOW)`): `Sig` → `sig`, `/TMP` → `/tmp`, a
+///   symlink `lnk` → `Lnk` (the link's own name, not its target's);
+/// - a segment without one (`123`, `..`, an all-Hangul name) stays as
+///   spelled, NFD bytes included;
+/// - a replaced non-ASCII name goes through Ruby's UTF8-MAC composition,
+///   which is not plain NFC (`U+F900` and `U+2126` stay, jamo compose,
+///   `U+0344` decomposes). The port has no tables for it and answers `None`
+///   (the caller keeps the configured spelling and stands the `conforms-to`
+///   scan down), as it does for a name it cannot find or read.
+///
+/// Elsewhere Ruby keeps every literal segment as spelled (`FNM_SYSCASE` is
+/// 0 off Windows and the real-basename pass is Darwin-only), so the root is
+/// returned unchanged. The segments the glob READS (`**`, `*.rbs`) are the
+/// raw directory entries on every host: the caller appends those as found.
+fn ruby_glob_root(dir: &std::path::Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Some(dir.to_path_buf());
+    }
+    use std::path::Component;
+    let abs = std::path::absolute(dir).ok()?;
+    // `walk` is the path as spelled (what the OS resolves); `out` the
+    // rendered spelling.
+    let mut walk = PathBuf::new();
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        if let Component::Normal(name) = c {
+            let name = name.to_str()?;
+            if name.bytes().any(|b| b.is_ascii_alphabetic()) {
+                if !name.is_ascii() {
+                    return None;
+                }
+                out.push(on_disk_name(&walk, name)?);
+            } else {
+                out.push(name);
+            }
+        } else {
+            out.push(c.as_os_str());
+        }
+        walk.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+/// The name `parent` stores for its ASCII entry `name`, found the way a
+/// case-insensitive lookup resolves it: the entry spelled exactly so, else
+/// the one entry equal to it up to ASCII case that is the same file
+/// (`symlink_metadata`, so a link is matched as itself). `None` when the
+/// directory cannot be listed or the stored name is not ASCII (Unicode case
+/// folding — `K` against `U+212A` — or a normalisation form the port cannot
+/// render; see [`ruby_glob_root`]).
+fn on_disk_name(parent: &std::path::Path, name: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let entries: Vec<std::ffi::OsString> = std::fs::read_dir(parent)
+            .ok()?
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        if entries.iter().any(|e| e == name) {
+            return Some(name.to_string());
+        }
+        let target = std::fs::symlink_metadata(parent.join(name)).ok()?;
+        entries.iter().find_map(|e| {
+            let e = e.to_str()?;
+            if !e.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            let m = std::fs::symlink_metadata(parent.join(e)).ok()?;
+            (m.dev() == target.dev() && m.ino() == target.ino()).then(|| e.to_string())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Some(name.to_string())
+    }
 }
 
 /// Whether `*.rbs` matches the entry `name` in `dir` (see [`glob_rbs`]).
@@ -10353,6 +10490,10 @@ mod qualified_return_lookup_tests;
 
 #[cfg(test)]
 mod qualified_project_sig_tests;
+
+/// Issue #159: signature files keyed by Ruby's glob spelling.
+#[cfg(test)]
+mod glob_spelling_tests;
 
 #[cfg(test)]
 mod overloading_reopen_tests;
