@@ -11,6 +11,7 @@ use crate::{
     check_call, check_collection_call, check_narrowed_call, check_nil_receiver,
     check_override_visibility, check_unreachable_branch, check_wrong_arity, dead_assignments_in_def,
     duplicate_hash_key_diagnostics, ivar_write_mismatch_diagnostics, qualified_class_names,
+    DeadAssignmentIndex,
     raise_non_exception_diagnostics, return_in_ensure_diagnostics, unresolved_toplevel_diagnostics,
     Diagnostic, KeyedDiagnostic, ScopedEnv,
 };
@@ -309,6 +310,7 @@ pub fn analyze_with_source_and_folder(
     // ClassDef/ModuleDef is a duplicate VIEW of these same defs (for tier-4b
     // return inference); we deliberately do NOT walk it here, to avoid a double
     // emit.
+    let dead_index = DeadAssignmentIndex::build(ast);
     for (def_id, node) in ast.iter() {
         if let Node::Definition {
             name: Some(def_name),
@@ -318,7 +320,16 @@ pub fn analyze_with_source_and_folder(
             ..
         } = node
         {
-            dead_assignments_in_def(ast, def_id, def_name, body, *span, *param_span, &mut dead_rows);
+            dead_assignments_in_def(
+                ast,
+                &dead_index,
+                def_id,
+                def_name,
+                body,
+                *span,
+                *param_span,
+                &mut dead_rows,
+            );
         }
     }
 

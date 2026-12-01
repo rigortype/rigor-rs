@@ -7837,7 +7837,7 @@ impl<'i> Typer<'i> {
         // file cannot be attributed to an owner upstream, so it vetoes
         // every class; a written singleton `===` vetoes the exception class
         // itself or a project ancestor whose singleton method it inherits.
-        if Self::file_defines_case_equality(ast) || self.project_singleton_case_equality(name) {
+        if self.file_defines_case_equality(ast) || self.project_singleton_case_equality(name) {
             return false;
         }
         self.exception_class_name(name)
@@ -7847,17 +7847,11 @@ impl<'i> Typer<'i> {
     /// `define_method`/`define_singleton_method` anywhere in this file. The
     /// reference's discovery bit is file-wide because such a definer cannot
     /// be attributed to its owner; it therefore vetoes every rescue class.
-    fn file_defines_case_equality(ast: &LoweredAst) -> bool {
-        ast.iter().any(|(_, node)| {
-            let Node::Call { method, args, .. } = node else { return false };
-            if !matches!(method.as_str(), "define_method" | "define_singleton_method") {
-                return false;
-            }
-            args.first().is_some_and(|&arg| match ast.get(arg) {
-                Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => value == "===",
-                _ => false,
-            })
-        })
+    fn file_defines_case_equality(&self, ast: &LoweredAst) -> bool {
+        // The scan's exact predicate, precomputed once by the reach index.
+        // One rescue clause per method otherwise pays a whole-file scan just
+        // to learn that no `define_method(:===)` exists (rigor-rs#980).
+        self.reach_index(ast).defines_case_equality()
     }
 
     /// The project half of `ErrorInfo.own_case_equality?`: the first

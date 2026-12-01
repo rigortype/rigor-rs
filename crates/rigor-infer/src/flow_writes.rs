@@ -1475,7 +1475,21 @@ pub(crate) fn argument_floor_writes(
         if args.is_empty() || !call_may_floor(ast, source, receiver.is_some(), method, args) {
             continue;
         }
-        let exempt = readonly_positions(ast, source, n);
+        // `readonly_positions` can exempt only a position whose argument is
+        // itself a bare local read (its final loop tests exactly that). When
+        // no argument has that shape the exemption set is necessarily empty —
+        // answer it without the per-call whole-file scan. This is the
+        // `def raise(*); end` variant of rigor-rs#980: thousands of
+        // `raise 'x'` calls all name the one project body, but none can have
+        // a read-only local position.
+        let has_bare_local_arg = args
+            .iter()
+            .any(|&a| matches!(ast.get(a), Node::LocalVariableRead { .. }));
+        let exempt = if has_bare_local_arg {
+            readonly_positions(ast, source, n)
+        } else {
+            HashSet::new()
+        };
         let mut passed = Vec::new();
         for (i, &a) in args.iter().enumerate() {
             if !exempt.contains(&i) {
@@ -1493,7 +1507,9 @@ pub(crate) fn argument_floor_writes(
             }
         }
         // A local holding a floored one changed too (`alias_args = args`).
-        loop {
+        // The first iteration cannot grow an empty `seen` either, so skip the
+        // whole-table scan in that common case.
+        while !seen.is_empty() {
             let grown: Vec<String> = holds
                 .iter()
                 .filter(|(z, held)| !seen.contains(*z) && held.iter().any(|h| seen.contains(h)))

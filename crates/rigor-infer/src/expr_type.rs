@@ -3051,8 +3051,11 @@ impl<'i> Typer<'i> {
     /// trip the guard — matching that it does not shadow the private Kernel
     /// instance method.
     fn file_defines_method(&self, ast: &LoweredAst, name: &str) -> bool {
-        ast.iter()
-            .any(|(_, n)| matches!(n, Node::Definition { name: Some(m), .. } if m == name))
+        // Same predicate as the original arena scan, answered from the
+        // per-file reach index: one `def rand` still disables the fold
+        // file-wide, but an unresolved-call-heavy file no longer pays a
+        // whole-arena scan for every Kernel call (rigor-rs#980).
+        self.reach_index(ast).defines_method_name(name)
     }
 
     /// Type each argument and, if *every* one is a value-pinned `Constant`,
