@@ -467,35 +467,65 @@ const SELF_KEEPING_ITERATORS: [&str; 10] = [
 /// `then` on `main` itself.
 const RECEIVERLESS_ITERATORS: [&str; 3] = ["tap", "then", "loop"];
 
-/// `MainSelfCalls::visit` — the node kinds its descent reaches through: a
-/// call nested only in these keeps `main` as its `self`. Any other node
-/// (`class`, a lambda, a `return`, …) ends the descent.
-fn main_self_control_flow(n: &PrismNode<'_>) -> bool {
-    n.as_statements_node().is_some()
-        || n.as_begin_node().is_some()
-        || n.as_rescue_node().is_some()
-        || n.as_else_node().is_some()
-        || n.as_ensure_node().is_some()
-        || n.as_if_node().is_some()
-        || n.as_unless_node().is_some()
-        || n.as_case_node().is_some()
-        || n.as_case_match_node().is_some()
-        || n.as_when_node().is_some()
-        || n.as_in_node().is_some()
-        || n.as_while_node().is_some()
-        || n.as_until_node().is_some()
-        || n.as_for_node().is_some()
-        || n.as_parentheses_node().is_some()
-        || n.as_and_node().is_some()
-        || n.as_or_node().is_some()
-        || n.as_rescue_modifier_node().is_some()
-        || n.as_local_variable_write_node().is_some()
-        || n.as_instance_variable_write_node().is_some()
-        || n.as_global_variable_write_node().is_some()
-        || n.as_constant_write_node().is_some()
-        || n.as_multi_write_node().is_some()
-        || n.as_arguments_node().is_some()
-        || n.as_array_node().is_some()
+/// The `MainSelfCalls::CONTROL_FLOW` kinds, listed once as `(predicate,
+/// type-specific child walker)` pairs. `main_self_control_flow` decides
+/// whether the main-self/class-body descent enters a node at all, and
+/// `walk_compact_root` drives the same node's non-descending child walk;
+/// a kind present in only one of those hand-written lists either stopped
+/// the descent or silently emptied the node's children (rigor-rs#701).
+macro_rules! define_main_self_control_flow {
+    ($(($as_node:ident, $visit_node:ident)),+ $(,)?) => {
+        /// `MainSelfCalls::visit` — the node kinds its descent reaches through: a
+        /// call nested only in these keeps `main` as its `self`. Any other node
+        /// (`class`, a lambda, a `return`, …) ends the descent.
+        fn main_self_control_flow(n: &PrismNode<'_>) -> bool {
+            $(
+                if n.$as_node().is_some() {
+                    return true;
+                }
+            )+
+            false
+        }
+
+        /// Drive Prism's per-type child visitor on `n` so [`compact_children`]'s
+        /// `visit` sees only the compact (direct) children.
+        fn walk_compact_root<'pr>(v: &mut impl Visit<'pr>, n: &PrismNode<'pr>) {
+            $(
+                if let Some(node) = n.$as_node() {
+                    ruby_prism::$visit_node(v, &node);
+                    return;
+                }
+            )+
+        }
+    };
+}
+
+define_main_self_control_flow! {
+    (as_statements_node, visit_statements_node),
+    (as_begin_node, visit_begin_node),
+    (as_rescue_node, visit_rescue_node),
+    (as_else_node, visit_else_node),
+    (as_ensure_node, visit_ensure_node),
+    (as_if_node, visit_if_node),
+    (as_unless_node, visit_unless_node),
+    (as_case_node, visit_case_node),
+    (as_case_match_node, visit_case_match_node),
+    (as_when_node, visit_when_node),
+    (as_in_node, visit_in_node),
+    (as_while_node, visit_while_node),
+    (as_until_node, visit_until_node),
+    (as_for_node, visit_for_node),
+    (as_parentheses_node, visit_parentheses_node),
+    (as_and_node, visit_and_node),
+    (as_or_node, visit_or_node),
+    (as_rescue_modifier_node, visit_rescue_modifier_node),
+    (as_local_variable_write_node, visit_local_variable_write_node),
+    (as_instance_variable_write_node, visit_instance_variable_write_node),
+    (as_global_variable_write_node, visit_global_variable_write_node),
+    (as_constant_write_node, visit_constant_write_node),
+    (as_multi_write_node, visit_multi_write_node),
+    (as_arguments_node, visit_arguments_node),
+    (as_array_node, visit_array_node),
 }
 
 /// `MainSelfCalls::self_keeping_block?` — the call's block runs with `main`:
@@ -596,62 +626,6 @@ fn compact_children_visit<'pr>(n: &PrismNode<'pr>) -> Vec<PrismNode<'pr>> {
     };
     c.visit(n);
     c.out
-}
-
-/// Drive Prism's per-type child visitor on `n` so [`compact_children`]'s
-/// `visit` sees only the compact (direct) children.
-fn walk_compact_root<'pr>(v: &mut impl Visit<'pr>, n: &PrismNode<'pr>) {
-    if let Some(node) = n.as_statements_node() {
-        ruby_prism::visit_statements_node(v, &node);
-    } else if let Some(node) = n.as_begin_node() {
-        ruby_prism::visit_begin_node(v, &node);
-    } else if let Some(node) = n.as_rescue_node() {
-        ruby_prism::visit_rescue_node(v, &node);
-    } else if let Some(node) = n.as_else_node() {
-        ruby_prism::visit_else_node(v, &node);
-    } else if let Some(node) = n.as_ensure_node() {
-        ruby_prism::visit_ensure_node(v, &node);
-    } else if let Some(node) = n.as_if_node() {
-        ruby_prism::visit_if_node(v, &node);
-    } else if let Some(node) = n.as_unless_node() {
-        ruby_prism::visit_unless_node(v, &node);
-    } else if let Some(node) = n.as_case_node() {
-        ruby_prism::visit_case_node(v, &node);
-    } else if let Some(node) = n.as_case_match_node() {
-        ruby_prism::visit_case_match_node(v, &node);
-    } else if let Some(node) = n.as_when_node() {
-        ruby_prism::visit_when_node(v, &node);
-    } else if let Some(node) = n.as_in_node() {
-        ruby_prism::visit_in_node(v, &node);
-    } else if let Some(node) = n.as_while_node() {
-        ruby_prism::visit_while_node(v, &node);
-    } else if let Some(node) = n.as_until_node() {
-        ruby_prism::visit_until_node(v, &node);
-    } else if let Some(node) = n.as_for_node() {
-        ruby_prism::visit_for_node(v, &node);
-    } else if let Some(node) = n.as_parentheses_node() {
-        ruby_prism::visit_parentheses_node(v, &node);
-    } else if let Some(node) = n.as_and_node() {
-        ruby_prism::visit_and_node(v, &node);
-    } else if let Some(node) = n.as_or_node() {
-        ruby_prism::visit_or_node(v, &node);
-    } else if let Some(node) = n.as_rescue_modifier_node() {
-        ruby_prism::visit_rescue_modifier_node(v, &node);
-    } else if let Some(node) = n.as_local_variable_write_node() {
-        ruby_prism::visit_local_variable_write_node(v, &node);
-    } else if let Some(node) = n.as_instance_variable_write_node() {
-        ruby_prism::visit_instance_variable_write_node(v, &node);
-    } else if let Some(node) = n.as_global_variable_write_node() {
-        ruby_prism::visit_global_variable_write_node(v, &node);
-    } else if let Some(node) = n.as_constant_write_node() {
-        ruby_prism::visit_constant_write_node(v, &node);
-    } else if let Some(node) = n.as_multi_write_node() {
-        ruby_prism::visit_multi_write_node(v, &node);
-    } else if let Some(node) = n.as_arguments_node() {
-        ruby_prism::visit_arguments_node(v, &node);
-    } else if let Some(node) = n.as_array_node() {
-        ruby_prism::visit_array_node(v, &node);
-    }
 }
 
 /// `MainSelfCalls.collect(body)` (upstream v0.4.8 #3007) — the span keys of
