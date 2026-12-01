@@ -4953,11 +4953,11 @@ fn issue_368_live_position_writes_still_witness_end_to_end() {
     }
 }
 
-/// rigor-rs#436 — the reaching-write fan-out cap (`MAX_REACHING_WRITES`,
-/// 256). The reference fires on every row below. The port keeps firing while
-/// at most 256 writes of `v` reach the read, and declines from 257 on.
+/// rigor-rs#700 — the #436 reaching-write fan-out cap is gone. The reference
+/// fires on every row below, including past the old 256-write boundary, and
+/// the port's write loop now answers the join instead of declining it.
 #[test]
-fn issue_436_reaching_write_cap_boundary() {
+fn issue_436_reaching_writes_past_old_cap() {
     fn undefined(src: &str) -> Vec<String> {
         run(src.as_bytes())
             .into_iter()
@@ -4970,18 +4970,24 @@ fn issue_436_reaching_write_cap_boundary() {
     // declines every nilable String lookup whose argument reads a local, and
     // rigor-rs#877 folds `fdiv` on the env's `Constant` pin (the oracle
     // answers `for 1.0` at ANY count — its forward join dedups `1 | 1`), so
-    // the cap is observable only through a call whose fold declines and
-    // whose RBS tier withholds on the `multi` reach the cap mints. `coerce`
-    // is that call: RBS answers `for [Numeric, Numeric]` on the pinned
-    // single value, silent on the `multi`.
+    // the fan-out is observable only through a call whose fold declines and
+    // whose RBS tier answers the pinned single value. `coerce` is that call:
+    // RBS answers `for [Numeric, Numeric]` because every same-literal write
+    // still collapses to one pin.
     let fan_def = |n: usize| {
         format!("def f(c)\n  v = 1\n{}  1.coerce(v).zz\nend\n", "  v = 1 if c\n".repeat(n))
     };
     let fan_top =
         |n: usize| format!("v = 1\n{}1.coerce(v).zz\n", "v = 1 if rand > 0.5\n".repeat(n));
     for (shape, fan) in [("def", &fan_def as &dyn Fn(usize) -> String), ("top", &fan_top)] {
-        assert_eq!(undefined(&fan(255)).len(), 1, "{shape}: 256 writes must still fire");
-        assert!(undefined(&fan(256)).is_empty(), "{shape}: 257 writes must decline");
+        for n in [255, 256, 512] {
+            assert_eq!(
+                undefined(&fan(n)).len(),
+                1,
+                "{shape}: {} conditional writes must still fire",
+                n + 1
+            );
+        }
     }
     // Only writes that pass `dead.write_reaches` count. 300 writes in a
     // rescue arm ending in `raise`, or under a folded-dead `if t`, are

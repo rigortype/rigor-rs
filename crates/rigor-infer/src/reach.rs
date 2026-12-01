@@ -17,45 +17,16 @@ use crate::reach_memo::{
 };
 use crate::Typer;
 
-/// The most writes of one local that may reach a read before
-/// [`Typer::local_reach`] gives up and answers [`Reach::UNKNOWN`]
-/// (rigor-rs#436).
-///
-/// The reference has no backward walk to bound: it types a read with one
-/// forward pass and a 3-pass loop fixpoint. Its rule for an unbounded join is
-/// a budget that returns the gradual floor, never a fabricated precise type
-/// (`docs/type-specification/inference-budgets.md`, cf. `union_size`, range
-/// 4–256). This is that budget for the port's walk, which re-enters every
-/// reaching write's value and costs about W^4 in the fan-out W. Generated
-/// state machines are the outliers: parser's `lexer-F0.rb` / `lexer-F1.rb`
-/// rewrite `p` hundreds of times inside one `while true` and ran for more
-/// than 1,600 s each.
-///
-/// W counts the writes that survive the collector's read-dependent filters
-/// (`dead.write_reaches`, the closure test, the own-RHS test). The writes the
-/// later cuts drop (before a definite assignment, or after the read outside
-/// a loop) still count. Its maximum per file set, measured at the cap site:
-///
-/// | set | max W | where |
-/// |---|---|---|
-/// | standing sweep, 8 corpora | 176 | mail's vendored rdoc `markdown.rb` |
-/// | … without vendored rdoc | 35 | mail `address_lists_parser.rb` |
-/// | the 16,621 other gem files | 176 | rdoc `markdown.rb` (×3 versions) |
-/// | parser `lexer-F0.rb` / `lexer-F1.rb` | ≥ 437 / ≥ 691 | `advance`'s `p` |
-///
-/// 256 clears every file but the two lexers, which then check in under a
-/// second. Below the cap the walk still costs about W^4, but only until
-/// the join saturates: `local_reach`'s absorption guard stops the loop
-/// once the answer is `(UNKNOWN, Some(None))` (rigor-rs#441), which every
-/// measured band file reaches early. A join that stays PRECISE never
-/// saturates, so a residual precise-only band is still possible in
-/// principle — none is measured. The cap is not purely a decline: a capped
-/// top-level `if` predicate stops folding, so an arm the reference treats as
-/// dead goes live without its narrowing (rigor-rs#442), and the skipped walk
-/// moves a predicate fold's first visit (rigor-rs#437). It is a `const` and
-/// not configuration, so the output never depends on the environment.
-const MAX_REACHING_WRITES: usize = 256;
-
+/// `local_reach` deliberately has no reaching-write fan-out cap. The #436
+/// cap (256 writes) was a pre-#441 safeguard for this backward walk's W^4
+/// band; it was never output-neutral, since the reference still answers the
+/// join where the cap declined (rigor-rs#442 and the x6 family). #700
+/// re-measured it after write-loop absorption: the generated lexer outliers
+/// and the standing sweep keep the same diagnostics without it, and their
+/// wall time stays in the same band, while synthetic precise-only bands cost
+/// the same with or without the cap. The absorption guard below is the
+/// remaining exact cut: once the join is saturated, later writes cannot
+/// change the answer.
 impl<'i> Typer<'i> {
     /// What can the REFERENCE's type for this argument expression hold? — the
     /// gate of the #521 / #1021 declines (see [`Typer::type_implicit_self_call`]
@@ -606,9 +577,6 @@ impl<'i> Typer<'i> {
     /// early return carries `None` — and is only meaningful to callers beside
     /// the returned [`Reach`] (see [`Typer::expr_scalar`]).
     ///
-    /// More than [`MAX_REACHING_WRITES`] reaching writes answer
-    /// [`Reach::UNKNOWN`] (rigor-rs#436).
-    ///
     /// Callers go through the memoizing [`Typer::local_reach`]
     /// (rigor-rs#422, `reach_memo.rs`).
     pub(crate) fn local_reach_uncached(
@@ -835,14 +803,6 @@ impl<'i> Typer<'i> {
                 LocalEvent::ExactGuard if skip_class_guards => {}
                 LocalEvent::ExactGuard | LocalEvent::Guard => return (Reach::OPAQUE, None),
             }
-        }
-        // The fan-out budget (rigor-rs#436): past `MAX_REACHING_WRITES`
-        // surviving writes the read is the gradual floor. It sits after the
-        // collector, so the `for`-index, rescue-binding and guard returns
-        // above keep their answers, and it counts the writes before the
-        // definite-assignment cut below drops the earlier ones.
-        if writes.len() > MAX_REACHING_WRITES {
-            return (Reach::UNKNOWN, None);
         }
         let is_target = |n: &Node| match n {
             Node::LocalVariableWrite { name, .. } => name == root,
