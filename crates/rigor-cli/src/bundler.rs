@@ -451,8 +451,9 @@ fn gem_uri_check(remote: &str) -> UriCheck {
     if rfc3986_hier_authority(rest.as_bytes()) { UriCheck::Valid } else { UriCheck::Invalid }
 }
 
-/// `RFC3986_URI` after `<scheme>://`: `[userinfo@]host[:port]`, then
-/// path-abempty, `?query`, `#fragment`. Every run in the regex is possessive
+/// `RFC3986_URI` after `<scheme>://` (`[userinfo@]host[:port]`, then
+/// path-abempty, `?query`, `#fragment`), plus `Generic#query=`'s escape
+/// check. Every run in the regex is possessive
 /// and a failed alternative cannot succeed on another branch, so one
 /// left-to-right scan decides it.
 fn rfc3986_hier_authority(b: &[u8]) -> bool {
@@ -479,7 +480,13 @@ fn rfc3986_hier_authority(b: &[u8]) -> bool {
         i = pct_run(b, i + 1, seg_char);
     }
     if b.get(i) == Some(&b'?') {
-        i += b[i..].iter().position(|&c| c == b'#').unwrap_or(b.len() - i);
+        let end = i + b[i..].iter().position(|&c| c == b'#').unwrap_or(b.len() - i);
+        // `Generic#query=` drops `\t\r\n`, then raises on `%\H\H`.
+        let query: Vec<u8> = b[i + 1..end].iter().copied().filter(|c| !b"\t\r\n".contains(c)).collect();
+        if query.windows(3).any(|w| w[0] == b'%' && !w[1].is_ascii_hexdigit() && !w[2].is_ascii_hexdigit()) {
+            return false;
+        }
+        i = end;
     }
     if b.get(i) == Some(&b'#') {
         i = pct_run(b, i + 1, |c| seg_char(c) || c == b'?');
@@ -1077,12 +1084,9 @@ fn read_bundle_config_path(path: &Path) -> Option<Option<String>> {
             return (utf16 || bytes.len() <= 8192).then_some(None);
         }
     };
-    // `'r:bom|utf-8'` drops a leading UTF-8 BOM. libyaml skips a further one
-    // at any column 0, which `psych_doc` does not model.
+    // `'r:bom|utf-8'` drops a leading UTF-8 BOM; `psych_doc` (libyaml, as
+    // Psych drives it) handles any further one.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if text.contains('\u{feff}') {
-        return None;
-    }
     let Ok(raw) = crate::psych_doc::parse_first_document(text) else {
         return Some(None);
     };

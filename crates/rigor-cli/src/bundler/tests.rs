@@ -442,6 +442,15 @@ fn gem_remotes_match_gem_uri() {
         ("https://a/^", false),
         ("https://a/`", false),
         ("https://a/<", false),
+        // `Generic#query=`: `%\H\H` after dropping `\t\r\n`.
+        ("https://rubygems.org/?%zz", false),
+        ("https://rubygems.org?%zz", false),
+        ("https://a/?x=%%", false),
+        ("https://a/?%z", false),
+        ("https://a/?%z1", true),
+        ("https://a/?%1z", true),
+        ("https://a/?%\tzz", false),
+        ("https://a/#%zz", false),
     ] {
         let want = if ok { UriCheck::Valid } else { UriCheck::Invalid };
         assert_eq!(gem_uri_check(remote), want, "{remote:?}");
@@ -483,8 +492,11 @@ fn bundle_config_encoding_matches_psych() {
     big.extend(std::iter::repeat_n(b'#', 20_000));
     big.extend(b"\n\xff\n");
     assert_eq!(at(&big), None);
-    // libyaml skips a second BOM at column 0; `psych_doc` does not.
-    assert_eq!(at(b"\xef\xbb\xbf\xef\xbb\xbfBUNDLE_PATH: x\n"), None);
+    // libyaml skips a further BOM at column 0, and keeps one elsewhere.
+    assert_eq!(at(b"\xef\xbb\xbf\xef\xbb\xbfBUNDLE_PATH: x\n"), Some(Some("x".into())));
+    assert_eq!(at("---\nBUNDLE_PATH: deps\n# note \u{feff}\n".as_bytes()), Some(Some("deps".into())));
+    assert_eq!(at("---\n\u{feff}BUNDLE_PATH: deps\n".as_bytes()), Some(Some("deps".into())));
+    assert_eq!(at("---\nBUNDLE_PATH: deps\n\u{feff}OTHER: 1\n".as_bytes()), Some(None));
     // Scalars read through `to_s`.
     assert_eq!(at(b"BUNDLE_PATH: 1\n"), Some(Some("1".into())));
     assert_eq!(at(b"BUNDLE_PATH: 1.50\n"), Some(Some("1.5".into())));
