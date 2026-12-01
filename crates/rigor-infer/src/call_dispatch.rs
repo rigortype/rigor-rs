@@ -912,8 +912,13 @@ impl<'i> Typer<'i> {
                 // gate (a superseding `attr_*` / `alias_method`, an explicit
                 // `return`, the empty-env typing) still applies. A literal
                 // of another class than the nominal answer is not trusted.
+                // An RBS surface that declares the name answers ahead of the
+                // body on the reference, and the body's value never reaches
+                // the call (`rbs_surface_may_answer`).
                 if let Some(scalar) = self.source.instance_literal_return(&src_name, method) {
-                    if scalar_class_name(&scalar) == ret_core {
+                    if scalar_class_name(&scalar) == ret_core
+                        && !self.rbs_surface_may_answer(&src_name, method)
+                    {
                         return interner.intern(Type::Constant(scalar));
                     }
                 }
@@ -2213,6 +2218,62 @@ fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
             !members.is_empty() && members.iter().all(|&m| literal_string_compatible(m, interner))
         }
         _ => false,
+    }
+}
+
+impl crate::Typer<'_> {
+    /// rigor-rs#202: whether an RBS surface may answer `qual#name` ahead of
+    /// the project body on the reference. `MethodDispatcher.dispatch` runs
+    /// before `try_user_method_inference`, so the body's literal never
+    /// reaches the call when any of these declares the name:
+    /// * the class's own signature (a project `sig/`, or a reopened bundled
+    ///   class);
+    /// * an RBS ancestor written on the class or a project ancestor
+    ///   (`class Foo < String`, `include Comparable`; `RbsDispatch`'s
+    ///   ancestor tiers);
+    /// * `Object`, `Kernel` or `BasicObject` (`try_user_class_fallback`:
+    ///   `to_s`, `==`, `frozen?`, ...).
+    ///
+    /// An ancestor that is neither a project class nor RBS-known answers
+    /// `true`. Over-answering only keeps master's nominal answer, so the cost
+    /// is coverage (`nil?` and `respond_to_missing?`, which the reference
+    /// types from the body). It never adds a fire.
+    fn rbs_surface_may_answer(&self, qual: &str, name: &str) -> bool {
+        if self.index.class_has_method("Object", name) {
+            return true;
+        }
+        let rbs_known = |n: &str| {
+            self.index.knows_toplevel_class(n)
+                || self.index.knows_qualified_class(n)
+                || self.index.is_qualified_project_sig_class(n)
+        };
+        let mut queue: Vec<String> = vec![qual.to_string()];
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if rbs_known(&current) && self.index.declaring_ancestor(&current, name).is_some() {
+                return true;
+            }
+            for raw in self.source.written_ancestor_names(&current) {
+                match self.source.resolve_override_ancestor(&current, &raw) {
+                    Some(project) => queue.push(project),
+                    None if rbs_known(&raw) => {
+                        if self.index.declaring_ancestor(&raw, name).is_some() {
+                            return true;
+                        }
+                    }
+                    // Neither a project class nor RBS: its surface is
+                    // unknown, so it may declare the name.
+                    None => return true,
+                }
+            }
+        }
+        false
     }
 }
 
