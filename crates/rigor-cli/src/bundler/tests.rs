@@ -12,8 +12,11 @@ fn env_at(cwd: &Path) -> BundlerEnv {
     BundlerEnv { cwd: cwd.to_path_buf(), bundle_gemfile: None, spec_run: false, home: Some("/nonexistent-home".into()) }
 }
 
+/// One read gem: name, dir names, git-sourced, path source.
+type Row = (String, Vec<String>, bool, Option<PathBuf>);
+
 /// `name → (dir names, git, path)` for a parsed lockfile.
-fn read(text: &str, cwd: &Path) -> Option<Vec<(String, Vec<String>, bool, Option<PathBuf>)>> {
+fn read(text: &str, cwd: &Path) -> Option<Vec<Row>> {
     match parse_lockfile(text, &cwd.join("Gemfile.lock"), &env_at(cwd)) {
         Lock::Unmodelled => None,
         Lock::Parsed(map) => Some(
@@ -24,7 +27,7 @@ fn read(text: &str, cwd: &Path) -> Option<Vec<(String, Vec<String>, bool, Option
     }
 }
 
-fn names(rows: &[(String, Vec<String>, bool, Option<PathBuf>)]) -> Vec<&str> {
+fn names(rows: &[Row]) -> Vec<&str> {
     rows.iter().map(|r| r.0.as_str()).collect()
 }
 
@@ -85,8 +88,8 @@ fn gem_platform_matches_rubygems() {
 /// checksum), recorded from Ruby 4.0.5's bundler.
 #[test]
 fn name_version_matches_bundler() {
-    type Row = (&'static str, usize, &'static str, Option<&'static str>, Option<&'static str>, Option<&'static str>);
-    let rows: &[Row] = &[
+    type Case = (&'static str, usize, &'static str, Option<&'static str>, Option<&'static str>, Option<&'static str>);
+    let rows: &[Case] = &[
         ("    foo (1.0)", 4, "foo", Some("1.0"), None, None),
         ("  foo", 2, "foo", None, None, None),
         ("      dep (~> 1.0, >= 1.0.2)", 6, "dep", Some("~> 1.0, >= 1.0.2"), None, None),

@@ -182,10 +182,7 @@ fn search_up(cwd: &Path, names: &[&str], accept: fn(&Path) -> bool) -> Option<Pa
                 return Some(candidate);
             }
         }
-        let Some(parent) = current.parent() else {
-            return None;
-        };
-        current = parent.to_path_buf();
+        current = current.parent()?.to_path_buf();
     }
 }
 
