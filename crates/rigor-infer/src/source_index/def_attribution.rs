@@ -825,6 +825,37 @@ fn file_call_methods(
         }
         return;
     }
+    // rigor-rs#288 — upstream #2975 `record_constant_define_method`:
+    // `Other.define_method(:x)` defines `Other#x` whichever class body (or
+    // the toplevel) it is written in, the constant resolved as a `class <<
+    // Other` operand is. The port files the name under the constant as
+    // written AND under every lexical candidate of it (`Foo::Other`, …): a
+    // superset of the one owner the reference resolves, so it only ever
+    // silences more. It files before the owner-empty return below, since a
+    // toplevel `Digest::SHA256.define_method(:x)` still names its receiver.
+    // The enclosing owner keeps its own filing further down (the pre-#2975
+    // reading, also only a silencer).
+    if method == "define_method" {
+        if let Some(Node::ConstantRead { name, dynamic_base: false, rooted, .. }) =
+            receiver.map(|r| ast.get(r))
+        {
+            let raw = name.strip_prefix("::").unwrap_or(name);
+            if let (false, Some(nm)) =
+                (raw.is_empty(), args.first().and_then(|a| literal_method_name(ast, *a)))
+            {
+                let mut keys = vec![raw.to_string()];
+                if !*rooted {
+                    for i in 1..=cx.lexical.len() {
+                        keys.push(format!("{}::{raw}", cx.lexical[..i].join("::")));
+                    }
+                }
+                for key in keys {
+                    tables.macro_methods.entry(key.clone()).or_default().insert(nm.clone());
+                    tables.file_methods.entry(key).or_default().insert(nm.clone());
+                }
+            }
+        }
+    }
     let owner: &[String] = match &cx.owner {
         Some(o) if o.is_empty() => return,
         Some(o) => o,

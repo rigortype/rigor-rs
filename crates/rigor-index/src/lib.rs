@@ -389,6 +389,13 @@ impl CoreIndex {
         self.data.singleton_declared_own(class_name, method)
     }
 
+    /// rigor-rs#288: whether `class_name`'s OWN RBS entry declares the
+    /// instance method `method`, no ancestor walk. See
+    /// [`rbs::CoreData::instance_declared_own`].
+    pub fn instance_declared_own(&self, class_name: &str, method: &str) -> bool {
+        self.data.instance_declared_own(class_name, method)
+    }
+
     /// The subtyping relation of two RBS-known class names — a faithful port of
     /// the reference `Environment#class_ordering`. See
     /// [`rbs::CoreData::class_ordering`]. Read by `call.raise-non-exception`.
@@ -673,6 +680,13 @@ impl CoreIndex {
     /// [`rbs::CoreData::ancestor_names`].
     pub fn ancestor_names(&self, class_name: &str) -> Option<Vec<&'static str>> {
         self.data.ancestor_names(class_name)
+    }
+
+    /// rigor-rs#288: a namespaced class's ancestor chain over the qualified
+    /// registry, partial when a link does not resolve. See
+    /// [`rbs::CoreData::qualified_ancestor_names`].
+    pub fn qualified_ancestor_names(&self, qname: &str) -> Vec<&'static str> {
+        self.data.qualified_ancestor_names(qname)
     }
 
     /// ADR-17 `pre_eval:` — the owners a class object's method lookup walks.

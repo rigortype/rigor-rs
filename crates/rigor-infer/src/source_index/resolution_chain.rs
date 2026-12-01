@@ -1340,6 +1340,19 @@ fn rbs_ancestors(core: &CoreIndex, class_name: &str) -> Vec<String> {
     if !names.iter().any(|n| n == class_name) {
         names.insert(0, class_name.to_string());
     }
+    // rigor-rs#288: `ancestor_names` is a SHORT-key walk and answers `None`
+    // for a namespaced class (`Digest::SHA256`), which left only the class
+    // itself here — so `Object.include(M)` or `Digest::Class.include(M)`
+    // never reached a namespaced receiver's may-answer check. Add the
+    // qualified chain. Extra names only add may-answer evidence, so every
+    // reader of this list can only decline more.
+    if class_name.contains("::") {
+        for a in core.qualified_ancestor_names(class_name) {
+            if !names.iter().any(|n| n == a) {
+                names.push(a.to_string());
+            }
+        }
+    }
     names
 }
 
@@ -1762,11 +1775,44 @@ impl SourceIndex {
     /// class `class_name` through one of its RBS ancestors: a `method_missing`
     /// on the ancestor, or a project mixin of it (`Integer.include(Ext)`
     /// wherever written, `module Comparable; include Ext`). A pure SILENCER.
+    ///
+    /// Upstream #2792 (`RbsReceiverSurface.rbs_missing_hook?`): a
+    /// `method_missing` the RBS itself declares on the class or an ancestor
+    /// answers too — `Nokogiri::XML::Builder`, `Delegator` — except the
+    /// universal one on `Object` / `Kernel` / `BasicObject`, which raises
+    /// `NoMethodError` and opens nothing.
     pub fn core_ancestor_may_answer(&self, core: &CoreIndex, class_name: &str, method: &str) -> bool {
         rbs_ancestors(core, class_name).iter().any(|a| {
             self.instance_records(a, MISSING_HOOK)
+                || (!OBJECT_ROOTS.contains(&a.as_str()) && core.instance_declared_own(a, MISSING_HOOK))
                 || self.mixin_closure_may_answer(core, a, method, !OBJECT_ROOTS.contains(&a.as_str()), false)
         })
+    }
+
+    /// rigor-rs#288: `ancestry_declares_method?` asked of the RBS ancestors
+    /// of an RBS class — whether the project's OWN declaration of `method`
+    /// on one of them (`module Kernel; def spni`, `module Comparable; def
+    /// spni`, `module Digest; class Base; def spni`) reaches an instance of
+    /// `class_name`. The reference's `ResolutionChain` holds those
+    /// ancestors as entries and finds the def; the port's
+    /// `project_declares_method_through_ancestors` walks PROJECT ancestry
+    /// only, so a bundled receiver never reached it. `file` keeps
+    /// [`Self::project_declares_method`]'s per-file contract: a cross-file
+    /// `def` on an RBS-declared ancestor stays the ADR-17 monkey-patch
+    /// report (probed: it fires on both engines). The class itself is the
+    /// caller's own `project_declares_method` question and is skipped. A
+    /// pure SILENCER.
+    pub fn rbs_ancestor_declares_method(
+        &self,
+        core: &CoreIndex,
+        file: Option<&rigor_parse::FileKey>,
+        class_name: &str,
+        method: &str,
+    ) -> bool {
+        rbs_ancestors(core, class_name)
+            .iter()
+            .filter(|a| a.as_str() != class_name)
+            .any(|a| self.project_declares_method(file, a, method))
     }
 
     /// `source_declared_method?` + `ancestry_declares_method?` for the

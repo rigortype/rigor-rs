@@ -700,6 +700,29 @@ impl SourceIndex {
             })
     }
 
+    /// rigor-rs#288: whether the HEAD segment of a qualified read `A::B::C`
+    /// is lexically shadowed at the use site. Ruby looks up only `A` through
+    /// `Module.nesting`; `::B` and `::C` are direct child lookups on whatever
+    /// `A` resolved to. So a project `module Foo; module Digest` turns a
+    /// `Digest::SHA256` read inside `Foo` into `Foo::Digest::SHA256`, and the
+    /// bundled `Digest::SHA256` is not the class there. Same rule as the
+    /// bare-name gate ([`Self::constant_shadowed_except_toplevel_reopen`]):
+    /// a toplevel `module Digest` reopen is `::Digest` itself and does not
+    /// shadow. `false` for a name with no `::`.
+    pub fn qualified_head_shadowed(
+        &self,
+        name: &str,
+        use_prefix: &[String],
+        use_boundaries: &[usize],
+    ) -> bool {
+        match name.split_once("::") {
+            Some((head, _)) if !head.is_empty() => {
+                self.constant_shadowed_except_toplevel_reopen(head, use_prefix, use_boundaries)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the project defines a constant named `name` ANYWHERE (toplevel,
     /// nested, or as a discovered class/module) — the scope-INDEPENDENT
     /// companion to [`Self::constant_shadowed`]. Used by `type_dot_new`'s
