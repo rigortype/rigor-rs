@@ -993,6 +993,67 @@ impl<'i> Typer<'i> {
         Some(self.union_members(parts, interner))
     }
 
+    /// rigor-rs#863 — the element reads besides `[]` on a verbatim-carrier
+    /// UNION, answered from the same per-member erasure as
+    /// [`Self::union_index_read`] (the reference's `dispatch_union` over
+    /// `Array[E]` / `Hash[K,V]`):
+    ///
+    /// - `first` / `last` / `sample` / `min` / `max` (no argument) and
+    ///   `at(i)` answer `Elem` (their no-count overloads are
+    ///   `implicitly-returns-nil`, so no `nil` joins). They exist only on
+    ///   `Array` with that answer — on `Hash` they are undefined or answer
+    ///   a `[K, V]` pair — so every member must be a Tuple / `Array`.
+    ///   `at` has one overload, so any argument answers `Elem`.
+    /// - `slice(i)` is `Array#[]` under another name: the same Tuple /
+    ///   `Array`-only rule, and the same argument guard as `[]`.
+    /// - `fetch(k)` answers `Elem` / `V` on both kinds for any key (one
+    ///   no-default overload each); `fetch(k, d)` joins the default's type
+    ///   (`[T] (int, T) -> (Elem | T)`, `[X] (K, X) -> (V | X)`).
+    ///
+    /// `None` (decline) for every other method or arity — the count forms
+    /// (`first(n)`, `min(n)`, `sample(n)`) answer arrays — and whenever a
+    /// member contributes nothing.
+    pub(crate) fn union_element_read(
+        &self,
+        ast: &LoweredAst,
+        method: &str,
+        args: &[NodeId],
+        ty: TypeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Type::Union(members) = interner.get(ty) else {
+            return None;
+        };
+        let members = members.clone();
+        let array_only = match (method, args.len()) {
+            ("first" | "last" | "sample" | "min" | "max", 0) | ("at" | "slice", 1) => true,
+            ("fetch", 1 | 2) => false,
+            _ => return None,
+        };
+        if array_only
+            && !members
+                .iter()
+                .all(|&m| self.index_read_arrayish_member(m, interner))
+        {
+            return None;
+        }
+        if method == "slice" {
+            let arg_ty = self.type_of(ast, args[0], env, interner);
+            if self.index_arg_declines_union_read(arg_ty, interner) {
+                return None;
+            }
+        }
+        let mut parts = Vec::with_capacity(members.len() + 1);
+        for &m in &members {
+            parts.push(self.index_read_member_envelope(m, interner)?);
+        }
+        if method == "fetch" && args.len() == 2 {
+            parts.push(self.type_of(ast, args[1], env, interner));
+        }
+        Some(self.union_members(parts, interner))
+    }
+
     /// Whether the `union_index_read` argument selects the `(Range)`
     /// `Array#[]` overload upstream rather than the `(int)` fallback the
     /// element envelope answers: a `Range` carrier (literal ranges type
