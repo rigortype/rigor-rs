@@ -4,9 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rigor_parse::{LoweredAst, Node, NodeId, Span};
+use rigor_parse::{LoweredAst, NameNode, NameTrie, Node, NodeId, Span};
 
-use super::name_trie::{NameNode, NameTrie};
 
 // ==========================================================================
 // Pass 1c/1d — def-attribution walk (upstream `fb781023`, rigortype/rigor#1135,

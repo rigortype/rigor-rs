@@ -55,7 +55,7 @@ use super::{
     constant_path_string, constant_string, rooted_constant_path, self_anchored_constant_path,
     strict_constant_path_string,
 };
-use crate::ast::ConstPathChain;
+use crate::ast::{ConstPathChain, NameTrie};
 
 /// The name an owner side lists when an edge was written that the port cannot
 /// hold (the reference's `MixinAccumulator::WILDCARD`).
@@ -131,8 +131,10 @@ pub struct AncestryFacts {
     /// blocks) and every constant-write target (`=`, `||=`, `&&=`, `+=`,
     /// path writes — `N::X` as written, `self::` under the prefix — and
     /// bare multi-write targets). `def` bodies contribute nothing. Feeds
-    /// [`WrittenMixin`]'s receiver-form owner resolution.
-    pub declared_names: HashSet<String>,
+    /// [`WrittenMixin`]'s receiver-form owner resolution. Prefix-closed, so
+    /// a segment trie: a string per prefix cost O(d²) bytes for one depth-d
+    /// `class A::…` header (rigor-rs#914).
+    pub declared_names: NameTrie,
     /// Owners with any `def` in their body (instance or singleton, recorded or
     /// not) — the reference's `known_user_class?` reads a `def` of either
     /// kind as making a name a project class.
@@ -1386,14 +1388,7 @@ impl<'pr> Census<'pr> {
     /// `add_declared_name` — `qualified` joins [`AncestryFacts::declared_names`]
     /// together with every enclosing prefix of it.
     fn add_declared(&mut self, qualified: &str) {
-        let mut prefix = String::new();
-        for seg in qualified.split("::") {
-            if !prefix.is_empty() {
-                prefix.push_str("::");
-            }
-            prefix.push_str(seg);
-            self.out.declared_names.insert(prefix.clone());
-        }
+        insert_declared_prefixes(&mut self.out.declared_names, qualified);
     }
 
     /// `collect_declared_bare_write` — a bare `X =`/`||=`/`&&=`/`+=` target
@@ -3634,5 +3629,61 @@ mod tests {
             "IfNode compact children must include the then-arm (got {})",
             kids.len()
         );
+    }
+}
+
+/// [`Census::add_declared`]'s prefix rule, kept from the per-prefix string
+/// loop it replaces: the `::` separator is skipped while the running prefix
+/// is still empty, so leading empty segments (`"::A::B"`) contribute `""`
+/// once and the rest joins from its first non-empty segment (`"A"`,
+/// `"A::B"` — never `"::A"`). Every later segment, empty ones included,
+/// joins with `::` exactly as `split`/`join` round-trip, which is the
+/// [`NameTrie`]'s own path rule.
+fn insert_declared_prefixes(names: &mut NameTrie, qualified: &str) {
+    let mut segs = qualified.split("::").peekable();
+    if segs.peek() == Some(&"") {
+        names.insert_under(NameTrie::ROOT, [""]);
+        while segs.peek() == Some(&"") {
+            segs.next();
+        }
+    }
+    names.insert_under(NameTrie::ROOT, segs);
+}
+
+#[cfg(test)]
+mod declared_prefix_tests {
+    use super::{insert_declared_prefixes, NameTrie};
+    use std::collections::HashSet;
+
+    /// The string loop `insert_declared_prefixes` replaced (rigor-rs#914).
+    fn legacy(set: &mut HashSet<String>, qualified: &str) {
+        let mut prefix = String::new();
+        for seg in qualified.split("::") {
+            if !prefix.is_empty() {
+                prefix.push_str("::");
+            }
+            prefix.push_str(seg);
+            set.insert(prefix.clone());
+        }
+    }
+
+    #[test]
+    fn matches_the_legacy_prefix_loop() {
+        let names = [
+            "A::B::C", "::A::B", "::", "", "::::X", "Y::", "P::::Q", "Café::Bär", "A", "::Z",
+        ];
+        let probes = [
+            "", "::", "A", "A::B", "A::B::C", "::A", "::A::B", "B", "X", "::X", "::::X", "Y",
+            "Y::", "P", "P::", "P::::Q", "Café", "Café::Bär", "Z", "::Z", ":",
+        ];
+        let mut trie = NameTrie::default();
+        let mut oracle = HashSet::new();
+        for name in names {
+            insert_declared_prefixes(&mut trie, name);
+            legacy(&mut oracle, name);
+            for p in probes {
+                assert_eq!(trie.contains(p), oracle.contains(p), "after {name:?}: {p:?}");
+            }
+        }
     }
 }

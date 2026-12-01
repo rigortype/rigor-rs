@@ -1,10 +1,11 @@
 //! [`NameTrie`] — a prefix-closed set of `::`-joined constant names, stored
 //! one SEGMENT per edge (rigor-rs#914).
 //!
-//! The two whole-project name censuses that insert every enclosing prefix of
-//! a declared name — the file's declared-name census (`add_declared_name`)
-//! and `discovered_classes`' `synthesize_namespace_prefixes` replay — stored
-//! each prefix as its own hashed string. A depth-d `class A::…::A` header
+//! The name censuses that insert every enclosing prefix of a declared name —
+//! the file's declared-name census (`add_declared_name`, both
+//! [`super::AncestryFacts::declared_names`] and the source index's copy) and
+//! `discovered_classes`' `synthesize_namespace_prefixes` replay — stored each
+//! prefix as its own hashed string. A depth-d `class A::…::A` header
 //! has d prefixes averaging d/2 segments, so the string sets hashed O(d²)
 //! bytes (about half of a 20k-deep `sig-gen` run). A trie stores each
 //! prefix as one node under its parent and hashes only the new segment, so
@@ -21,17 +22,14 @@
 //! inserts it replaces.
 
 use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
-
-use crate::reach_memo::FastHasher;
 
 /// A node id; [`NameTrie::ROOT`] is the empty prefix and is never a member.
-pub(crate) type NameNode = u32;
+pub type NameNode = u32;
 
-#[derive(Debug)]
-pub(crate) struct NameTrie {
+#[derive(Clone, Debug)]
+pub struct NameTrie {
     /// `children[n]`: segment → child node.
-    children: Vec<HashMap<Box<str>, NameNode, BuildHasherDefault<FastHasher>>>,
+    children: Vec<HashMap<Box<str>, NameNode>>,
     /// `parent[n]`; the root is its own parent.
     parent: Vec<NameNode>,
     /// Whether node `n`'s name is in the set.
@@ -49,11 +47,11 @@ impl Default for NameTrie {
 }
 
 impl NameTrie {
-    pub(crate) const ROOT: NameNode = 0;
+    pub const ROOT: NameNode = 0;
 
     /// The node `segs` names below `node`, created (as a non-member) where
     /// missing. Zero segments answer `node` itself.
-    pub(crate) fn node_under<'a>(
+    pub fn node_under<'a>(
         &mut self,
         mut node: NameNode,
         segs: impl IntoIterator<Item = &'a str>,
@@ -77,7 +75,7 @@ impl NameTrie {
     /// Insert the name `segs` spells below `node`, together with every
     /// enclosing prefix (the census is prefix-closed); answers its node.
     /// Zero segments below the root insert nothing.
-    pub(crate) fn insert_under<'a>(
+    pub fn insert_under<'a>(
         &mut self,
         node: NameNode,
         segs: impl IntoIterator<Item = &'a str>,
@@ -94,13 +92,13 @@ impl NameTrie {
     }
 
     /// Insert `name` and every enclosing `::` prefix of it.
-    pub(crate) fn insert(&mut self, name: &str) -> NameNode {
+    pub fn insert(&mut self, name: &str) -> NameNode {
         self.insert_under(Self::ROOT, name.split("::"))
     }
 
     /// Whether `name` is in the set — exactly the `HashSet<String>` answer
     /// for the same inserts.
-    pub(crate) fn contains(&self, name: &str) -> bool {
+    pub fn contains(&self, name: &str) -> bool {
         let mut node = Self::ROOT;
         for seg in name.split("::") {
             match self.children[node as usize].get(seg) {
@@ -110,7 +108,48 @@ impl NameTrie {
         }
         self.member[node as usize]
     }
+
+    /// Whether the subtree under `node` holds any member.
+    fn has_member_under(&self, node: NameNode) -> bool {
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            if self.member[n as usize] {
+                return true;
+            }
+            stack.extend(self.children[n as usize].values().copied());
+        }
+        false
+    }
 }
+
+/// SET equality — the same member names, whatever order built the tries
+/// (node ids differ with insertion order; non-member interior nodes are
+/// invisible).
+impl PartialEq for NameTrie {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(Self::ROOT, Self::ROOT)];
+        while let Some((a, b)) = stack.pop() {
+            if self.member[a as usize] != other.member[b as usize] {
+                return false;
+            }
+            let (ca, cb) = (&self.children[a as usize], &other.children[b as usize]);
+            for (seg, &x) in ca {
+                match cb.get(seg) {
+                    Some(&y) => stack.push((x, y)),
+                    None if self.has_member_under(x) => return false,
+                    None => {}
+                }
+            }
+            for (seg, &y) in cb {
+                if !ca.contains_key(seg) && other.has_member_under(y) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+impl Eq for NameTrie {}
 
 #[cfg(test)]
 mod tests {
@@ -172,5 +211,24 @@ mod tests {
         let mut trie = NameTrie::default();
         trie.insert_under(NameTrie::ROOT, std::iter::empty());
         assert!(!trie.contains(""));
+    }
+
+    #[test]
+    fn equality_is_set_equality() {
+        let mut a = NameTrie::default();
+        a.insert("A::B");
+        a.insert("C");
+        let mut b = NameTrie::default();
+        b.insert("C");
+        b.insert("A::B");
+        b.insert("A");
+        assert_eq!(a, b);
+        // A dangling non-member interior node is invisible.
+        b.node_under(NameTrie::ROOT, ["Z", "Y"]);
+        assert_eq!(a, b);
+        b.insert("A::D");
+        assert_ne!(a, b);
+        assert_ne!(NameTrie::default(), a);
+        assert_eq!(NameTrie::default(), NameTrie::default());
     }
 }
