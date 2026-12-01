@@ -6934,13 +6934,17 @@ fn undefined_method_names_the_project_definition_site() {
             row("twice_m", "\"s\"", "String#twice_m", Some("lib/b.rb:4")),
             row("al_m", "\"s\"", "String#al_m", Some("lib/b.rb:5")),
             row("am_m", "\"s\"", "String#am_m", Some("lib/b.rb:5")),
+            // A recorded port FP (#185 comments): the reference is silent on
+            // an alias written before its old name's `def`. Pinned here only
+            // for "copies no site"; a fix that silences it removes this row.
             row("early_al", "\"s\"", "", None),
             row("zz_none", "\"s\"", "", None),
             row("cls_only", "1", "", None),
         ]
     );
-    // Without the driver's order (LSP, single-file builds) no site is named,
-    // as on the reference's prebuilt path.
+    // Without the driver's order (the port's LSP, single-file builds) no site
+    // is named. The reference's LSP does name it (upstream #2147 seeds
+    // `discovered_def_sources`); that is a port LSP gap, not parity.
     let plain = rigor_infer::SourceIndex::build_project(&refs, &index);
     let msgs: Vec<String> = analyze_with_source(&asts[2], &mut interner, &index, &plain)
         .into_iter()

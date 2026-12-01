@@ -807,8 +807,10 @@ pub struct SourceIndex {
     /// instance method → the FIRST-seen `"path:line"` over the discovery
     /// walk's file order (`merge_discovered_defs`'s `||=`). Empty until the
     /// driver supplies that order and spelling ([`Self::resolve_def_sources`]);
-    /// an index built without it (LSP, single-file builds) names no site,
-    /// as the reference's prebuilt path does.
+    /// an index built without it (the port's LSP, single-file builds) names
+    /// no site. The reference's LSP DOES seed this table
+    /// (`ProjectContext#discovery_seed_for` via `ProjectSeedTables`, upstream
+    /// #2147), so the port's LSP lacking the suffix is a parity gap.
     def_sources: HashMap<String, HashMap<String, String>>,
     /// Analyzed file [`rigor_parse::FileKey`] → its index in
     /// [`Self::file_defs`], built alongside the vector in [`Self::merge`].
