@@ -1729,9 +1729,11 @@ impl<'i> Typer<'i> {
         // terminating TRUTHY branch the falsey map (`return if !guard` —
         // c4a/c4b/f22/t_c1d_or). Only in STATEMENT position (review R2), never
         // for a local rewritten inside the conditional's span, and never when
-        // BOTH branches terminate: the statements after are then unreachable
-        // and the reference emits nothing there (probe `t_both_terminate` — a
-        // measured would-be FP).
+        // BOTH branches are dropped. With the S2b switch on that cannot
+        // happen: when both arms exit, `if_arm_drops` drops only the else,
+        // the body's scope wins and the truthy map propagates, as on the
+        // reference (`d_t_both_terminate_positive`, `q19`). The legacy path
+        // dropped both and declined.
         let rewritten = |local: &str| {
             writes_within(writes, if_span).iter().any(|(ws, n)| n == local && if_span.0 <= ws.0 && ws.1 <= if_span.1)
         };
