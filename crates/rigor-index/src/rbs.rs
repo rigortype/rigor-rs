@@ -865,7 +865,7 @@ struct ClassEntry {
     private_methods: HashSet<&'static str>,
     /// INSTANCE methods contributed by RBS ATTRIBUTE members — `attr_reader x`
     /// ⇒ `x`, `attr_writer x` ⇒ `x=`, `attr_accessor x` ⇒ both — recorded as
-    /// bare EXISTENCE, deliberately separate from `methods`.
+    /// an existence/provenance set alongside `methods`.
     ///
     /// Measured 2026-08-08 (qualified-witnessing S1): rigor-rs's ingestion
     /// simply DROPPED every `Node::Attr*` member, so `URI::Generic#host`
@@ -875,11 +875,10 @@ struct ClassEntry {
     /// classes, at which point it is a live false positive. 47 attribute members
     /// in the vendored stdlib, 58 in the overlay.
     ///
-    /// Kept out of `methods` on purpose: that map feeds return typing, arity
-    /// envelopes, the ATM overload substrate and sig-gen, none of which this
-    /// slice measured for attributes. Existence-only is the whole fix and can
-    /// only ever REMOVE a diagnostic (the reference models attributes, so it
-    /// never fires on one).
+    /// rigor-rs#286 folds the generated reader/writer shapes into `methods` and
+    /// `method_overloads`; this set remains the attr-specific provenance the
+    /// witness/completion and duplicate-admission paths were built on. It is
+    /// not the type carrier.
     attr_methods: HashSet<&'static str>,
     /// The SINGLETON twin of [`Self::attr_methods`] (`attr_reader self.x`).
     singleton_attr_methods: HashSet<&'static str>,
@@ -7788,11 +7787,12 @@ impl Builder {
                         }
                     }
                 }
-                // ATTRIBUTE members (`attr_reader host: String?`). Existence
-                // only — see `ClassEntry::attr_methods` for why they are not
-                // folded into `methods`. A reader contributes `x`, a writer
-                // `x=`, an accessor both; `kind()` splits instance from
-                // singleton (`attr_reader self.x`).
+                // ATTRIBUTE members (`attr_reader host: String?`). A reader
+                // contributes `x`, a writer `x=`, an accessor both; `kind()`
+                // splits instance from singleton (`attr_reader self.x`). The
+                // existence/provenance sets stay populated while
+                // `record_attr` folds the generated `() -> T` / `(T x) -> T`
+                // shapes into the method tables.
                 Node::AttrReader(a) => {
                     if a.kind() != AttributeKind::Singleton {
                         Self::record_attr_ivar(entry, a.name().as_str(), a.ivar_name(), &a.type_(), code, ctx, enclosing, self);
