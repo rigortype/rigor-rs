@@ -3031,18 +3031,19 @@ impl<'i> Typer<'i> {
         // even a Float-pinned arg resolves its `(int) -> Integer` overload)
         // EXCEPT a Range argument. A range LITERAL is read by the reference's
         // `RandomFolding.interval_for_args` (ADR-109, rigor-rs#130):
-        // `rand(1..6)` -> `Integer[1..6]`, `rand(1.0..2)` -> `Float[1.0..2.0]`,
-        // answered here at the class; every range it declines (open, empty,
-        // non-literal) reaches the nilable `(::Range[T]) -> T?` overloads and
-        // declines here too. Multi-arg raises -> decline.
+        // `rand(1..6)` -> `Integer[1..6]` (`Typer::random_draw_type`); a
+        // literal it declines (open, empty) reaches the nilable
+        // `(::Range[T]) -> T?` overloads, and a Float range has no port
+        // carrier — both decline here. A Range held in a LOCAL types Dynamic
+        // in the port, so it is not caught by the `Range` check below and
+        // takes the scalar `Integer` answer (a pre-existing gap, rigor-rs#130
+        // comment). Multi-arg raises -> decline.
         if method == "rand" {
             return match args {
                 [] => Some(self.nominal_or_untyped("Float", interner)),
                 [only] => {
                     if matches!(ast.get(*only), Node::Range { .. }) {
-                        return self
-                            .random_draw_class(ast, *only, env, interner)
-                            .map(|class| self.nominal_or_untyped(class, interner));
+                        return self.random_draw_type(ast, *only, env, interner);
                     }
                     let arg_ty = self.type_of(ast, *only, env, interner);
                     if self.index.class_name_of(interner, arg_ty) == Some("Range") {

@@ -393,8 +393,8 @@ impl<'i> Typer<'i> {
                 // ADR-109 (rigor-rs#130): the reference's `RandomFolding`, a
                 // precise tier ahead of RBS dispatch, reads a one-argument
                 // `Random.rand` over a range literal through its endpoints —
-                // `Random.rand(1..6)` is `Integer[1..6]`, answered here at the
-                // class. The RBS `Random.rand` overloads diverge, so nothing
+                // `Random.rand(1..6)` is `Integer[1..6]` (`Typer::
+                // random_draw_type`). The RBS `Random.rand` overloads diverge, so nothing
                 // below answers the call either way; a draw the fold declines
                 // stays Dynamic. A project `def rand` in any form declines it:
                 // the coarse stand-in for a reopened `Random`.
@@ -404,8 +404,8 @@ impl<'i> Typer<'i> {
                     && !self.source.project_defines_method_name(method)
                 {
                     if let [only] = args {
-                        if let Some(class) = self.random_draw_class(ast, *only, env, interner) {
-                            return self.nominal_or_untyped(class, interner);
+                        if let Some(ty) = self.random_draw_type(ast, *only, env, interner) {
+                            return ty;
                         }
                     }
                 }
@@ -720,9 +720,9 @@ impl<'i> Typer<'i> {
                 return projected;
             }
             // ADR-109 (rigor-rs#130): `i.clamp(1..9)` on a bare `Integer` /
-            // `Float` reads the receiver's class — #861's unbounded-clamp fold
-            // and the RBS `(Range[A]) -> (self | A)` it falls back to agree on
-            // it (`Typer::clamp_range_class`). A bounded or value-pinned
+            // `Float` — #861's unbounded-clamp fold, or the RBS
+            // `(Range[A]) -> (self | A)` it falls back to
+            // (`Typer::clamp_range_type`). A bounded or value-pinned
             // receiver keeps its own folds upstream and is left alone here,
             // and a project `def clamp` in any form declines the answer.
             if method == "clamp" && args_plain_positional {
@@ -730,10 +730,10 @@ impl<'i> Typer<'i> {
                     (args, interner.get(recv_ty))
                 {
                     if type_args.is_empty() && !self.source.project_defines_method_name(method) {
-                        if let Some(class) =
-                            self.clamp_range_class(class_name, ast, *only, env, interner)
+                        if let Some(ty) =
+                            self.clamp_range_type(class_name, ast, *only, env, interner)
                         {
-                            return self.nominal_or_untyped(class, interner);
+                            return ty;
                         }
                     }
                 }

@@ -11,195 +11,209 @@
     {
       "rule": "call.undefined-method",
       "line": 12,
-      "column": 16,
-      "severity": "error",
-      "message": "undefined method `frobnicate_r2' for Float[1.0..2.0]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 13,
       "column": 13,
       "severity": "error",
       "message": "undefined method `frobnicate_r3' for Integer[1..5]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 14,
+      "line": 13,
       "column": 14,
       "severity": "error",
       "message": "undefined method `frobnicate_r4' for Integer[-3..-1]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 15,
+      "line": 14,
       "column": 12,
       "severity": "error",
       "message": "undefined method `frobnicate_r5' for Integer[1..1]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 16,
-      "column": 16,
-      "severity": "error",
-      "message": "undefined method `frobnicate_r6' for Float[1.0..1.0]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 18,
-      "column": 14,
-      "severity": "error",
-      "message": "undefined method `frobnicate_r7' for Float[1.0..2.0]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 19,
-      "column": 14,
-      "severity": "error",
-      "message": "undefined method `frobnicate_r8' for Float[1.0..2.0]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 20,
+      "line": 15,
       "column": 19,
       "severity": "error",
       "message": "undefined method `frobnicate_r9' for Integer[1..6]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 21,
+      "line": 16,
       "column": 19,
       "severity": "error",
       "message": "undefined method `frobnicate_r10' for Integer[1..6]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 22,
-      "column": 23,
-      "severity": "error",
-      "message": "undefined method `frobnicate_r11' for Float[1.0..2.0]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 23,
-      "column": 21,
-      "severity": "error",
-      "message": "undefined method `frobnicate_r12' for Float[1.0..2.0]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 26,
+      "line": 19,
       "column": 13,
       "severity": "error",
       "message": "undefined method `frobnicate_r13' for Integer[1..3]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 28,
+      "line": 21,
       "column": 9,
       "severity": "error",
       "message": "undefined method `frobnicate_r14' for Integer"
     },
     {
       "rule": "call.undefined-method",
-      "line": 45,
+      "line": 38,
       "column": 15,
       "severity": "error",
       "message": "undefined method `frobnicate_c1' for Integer[1..9]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 46,
+      "line": 39,
       "column": 14,
       "severity": "error",
       "message": "undefined method `frobnicate_c2' for positive-int"
     },
     {
       "rule": "call.undefined-method",
-      "line": 47,
+      "line": 40,
       "column": 14,
       "severity": "error",
       "message": "undefined method `frobnicate_c3' for Integer[..9]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 48,
+      "line": 41,
       "column": 17,
       "severity": "error",
       "message": "undefined method `frobnicate_c4' for Integer[-5..-1]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 51,
+      "line": 44,
       "column": 16,
       "severity": "error",
       "message": "undefined method `frobnicate_c5' for Integer"
     },
     {
       "rule": "call.undefined-method",
-      "line": 52,
+      "line": 45,
       "column": 15,
       "severity": "error",
       "message": "undefined method `frobnicate_c6' for Integer"
     },
     {
       "rule": "call.undefined-method",
-      "line": 54,
+      "line": 47,
+      "column": 15,
+      "severity": "error",
+      "message": "undefined method `frobnicate_c10' for 4"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 49,
+      "column": 20,
+      "severity": "error",
+      "message": "undefined method `frobnicate_c11' for Float"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 79,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `frobnicate_r2' for Float[1.0..2.0]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 80,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `frobnicate_r6' for Float[1.0..1.0]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 81,
+      "column": 14,
+      "severity": "error",
+      "message": "undefined method `frobnicate_r7' for Float[1.0..2.0]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 82,
+      "column": 14,
+      "severity": "error",
+      "message": "undefined method `frobnicate_r8' for Float[1.0..2.0]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 83,
+      "column": 23,
+      "severity": "error",
+      "message": "undefined method `frobnicate_r11' for Float[1.0..2.0]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 84,
+      "column": 21,
+      "severity": "error",
+      "message": "undefined method `frobnicate_r12' for Float[1.0..2.0]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 85,
       "column": 19,
       "severity": "error",
       "message": "undefined method `frobnicate_c7' for Float[1.0..2.0]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 55,
+      "line": 86,
       "column": 31,
       "severity": "error",
       "message": "undefined method `frobnicate_c8' for Float[1.0..]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 66,
+      "line": 89,
       "column": 27,
       "severity": "error",
       "message": "undefined method `frobnicate_g1' for Float"
     },
     {
       "rule": "call.undefined-method",
-      "line": 70,
+      "line": 93,
       "column": 17,
       "severity": "error",
       "message": "undefined method `frobnicate_g2' for Integer[1..9]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 73,
+      "line": 96,
       "column": 20,
       "severity": "error",
       "message": "undefined method `frobnicate_g3' for Integer[1180591620717411303424..2361183241434822606848]"
     },
     {
       "rule": "call.undefined-method",
-      "line": 76,
+      "line": 99,
       "column": 19,
       "severity": "error",
       "message": "undefined method `frobnicate_g5' for Float | Integer"
     },
     {
       "rule": "call.undefined-method",
-      "line": 77,
+      "line": 100,
       "column": 15,
       "severity": "error",
       "message": "undefined method `frobnicate_g6' for Float | Integer"
     },
     {
       "rule": "call.undefined-method",
-      "line": 79,
+      "line": 102,
       "column": 41,
       "severity": "error",
       "message": "undefined method `frobnicate_g7' for Integer"
     },
     {
       "rule": "call.undefined-method",
-      "line": 82,
+      "line": 105,
       "column": 15,
       "severity": "error",
       "message": "undefined method `frobnicate_g4' for 5"

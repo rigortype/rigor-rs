@@ -223,13 +223,13 @@ fn kernel_array_and_rand_type() {
     // rand: 0-arg Float (Class<2>); a non-Range 1-arg with a TYPED argument
     // Integer (Class<1>, the reference's measured overload pick); an untyped
     // argument declines (#521). A Range LITERAL is read through its
-    // endpoints (ADR-109, rigor-rs#130): Integer for a non-empty Integer
-    // range, Dynamic for one the reference's interval fold declines.
+    // endpoints (ADR-109, rigor-rs#130): the `Integer[a..b]` interval for a
+    // non-empty Integer range, Dynamic for one the interval fold declines.
     assert_eq!(ty(b"rand\n"), "Class<2>");
     assert_eq!(ty(b"rand(5)\n"), "Class<1>");
     assert_eq!(ty(b"def f(c)\n  rand(c)\nend\n"), "Dynamic[top]");
     assert_eq!(ty(b"def f(c)\n  c = 5\n  rand(c)\nend\n"), "Class<1>");
-    assert_eq!(ty(b"rand(1..5)\n"), "Class<1>");
+    assert_eq!(ty(b"rand(1..5)\n"), "(1..5)");
     assert_eq!(ty(b"rand(5..1)\n"), "Dynamic[top]");
     // Upstream v0.4.2 (#1798): a union with an untyped member joins every
     // overload its untyped part may reach, so `rand` declines like the rest.

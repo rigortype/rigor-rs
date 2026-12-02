@@ -20,7 +20,7 @@
 //! one no negative rule witnesses on.
 
 use rigor_parse::{LoweredAst, Node, NodeId};
-use rigor_types::{Interner, Scalar, Type};
+use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::{TypeEnv, Typer};
 
@@ -95,76 +95,110 @@ impl<'i> Typer<'i> {
         Some(LiteralRange { lo, hi, exclude_end })
     }
 
-    /// `RandomFolding.interval_for_args` for a one-argument draw: the class of
-    /// the bounded carrier a draw over the literal range `arg` lands in —
-    /// `"Integer"` when both ends are Integers, `"Float"` otherwise (a mixed
-    /// `1..2.0` reads through `to_f`) — or `None` where the reference declines
-    /// to its RBS envelope: an open end (`Errno::EDOM`), a non-finite Float
-    /// end, or an EMPTY range (`rand(5..1)` / `rand(1...1)` return nil,
-    /// `Random.rand(5..1)` raises).
-    pub(crate) fn random_draw_class(
+    /// `RandomFolding.interval_for_args` for a one-argument draw over the
+    /// literal range `arg`: the bounded `Integer[lo..hi]` (`IntegerRange`)
+    /// when both ends are Integers (`integer_range_interval`, exclusive end
+    /// minus one; `rand(1..1)` stays `Integer[1..1]`, `Combinator.
+    /// integer_range` never collapses).
+    ///
+    /// `None` everywhere else. Where the reference declines to its RBS
+    /// envelope — an open end (`Errno::EDOM`), a non-finite Float end, or an
+    /// EMPTY range (`rand(5..1)` / `rand(1...1)` return nil,
+    /// `Random.rand(5..1)` raises) — and also where it answers a Float range
+    /// (`rand(1.0..2.0)` is `Float[1.0..2.0]`, a mixed `1..2.0` reads through
+    /// `to_f`): the port has no Float range carrier, and the bare `Float` in
+    /// its place is NOT safe — joined with a literal (`x = 3.0 if c`) it
+    /// collapses to `Float` and witnesses where the reference's
+    /// `3.0 | Float[1.0..2.0]` stays silent. The Integer answer is the bounded
+    /// carrier for the same reason (`3 | Integer[1..6]` declines on both
+    /// engines; `3 | Integer` would fire).
+    pub(crate) fn random_draw_type(
         &self,
         ast: &LoweredAst,
         arg: NodeId,
         env: &TypeEnv,
         interner: &mut Interner,
-    ) -> Option<&'static str> {
+    ) -> Option<TypeId> {
         let range = self.literal_range(ast, arg, env, interner)?;
-        let (lo, hi) = (range.lo?, range.hi?);
-        match (lo, hi) {
-            (Endpoint::Int(lo), Endpoint::Int(hi)) => {
-                // `integer_range_interval`: `upper -= 1 if exclusive`.
-                let hi = if range.exclude_end { hi.checked_sub(1)? } else { hi };
-                (lo <= hi).then_some("Integer")
-            }
-            _ => {
-                let (lo, hi) = (lo.to_f(), hi.to_f());
-                // `real_endpoint?`: a Float end must be finite.
-                if !lo.is_finite() || !hi.is_finite() {
-                    return None;
-                }
-                // `float_range_interval`: `lower > (exclusive ? upper.prev_float
-                // : upper)` declines. Between finite doubles nothing sits
-                // strictly inside `(upper.prev_float, upper)`, so the exclusive
-                // test is `lower >= upper`.
-                let empty = if range.exclude_end { lo >= hi } else { lo > hi };
-                (!empty).then_some("Float")
-            }
-        }
+        let (Endpoint::Int(lo), Endpoint::Int(hi)) = (range.lo?, range.hi?) else {
+            return None;
+        };
+        // `integer_range_interval`: `upper -= 1 if exclusive`.
+        let hi = if range.exclude_end { hi.checked_sub(1)? } else { hi };
+        (lo <= hi).then(|| {
+            interner.intern(Type::IntegerRange { min: Some(lo), max: Some(hi) })
+        })
     }
 
     /// `i.clamp(range)` on a bare `Integer` / `Float` receiver (`class_name`),
     /// where every present end of the literal `arg` is a value of the
-    /// receiver's own class: the receiver's class.
+    /// receiver's own class.
     ///
-    /// The reference answers it from one of two tiers, and both land in that
-    /// class. #861's `try_fold_unbounded_clamp` folds a closed or open,
-    /// non-reversed, inclusive bracket to the bounded carrier
-    /// (`Integer[1..9]`, `positive-int` for `1..`, `Float[1.0..]` for an
-    /// infinite end); every bracket it declines — an exclusive end, a reversed
-    /// bracket, a NaN bound — reaches the RBS `[A] (Range[A]) -> (self | A)`
-    /// with `A` the same class, which joins to it (probed at the pin:
+    /// The reference answers it from one of two tiers. #861's
+    /// `try_fold_unbounded_clamp` folds a closed or open, non-reversed,
+    /// inclusive bracket with no NaN bound to the bounded carrier
+    /// (`build_integer_range`: `Integer[1..9]`, `positive-int` for `1..`, the
+    /// constant for `1..1`; `Float[1.0..]` for a Float receiver). Every
+    /// bracket it declines — an exclusive end, a reversed bracket, a NaN
+    /// bound — reaches the RBS `[A] (Range[A]) -> (self | A)` with `A` the
+    /// receiver's class, which joins to the bare class (probed at the pin:
     /// `n.clamp(1...9)` and `n.clamp(9..1)` read `Integer`,
-    /// `x.clamp(0.0..Float::NAN)` reads `Float`). A mixed bracket
-    /// (`n.clamp(1.0..9.0)` on an Integer) is `Float | Integer` there and
-    /// declines here.
-    pub(crate) fn clamp_range_class(
+    /// `x.clamp(0.0..Float::NAN)` reads `Float`).
+    ///
+    /// The port answers the same carrier, except the folded Float bracket
+    /// (a Float range carrier the port lacks, unsafe as bare `Float` under a
+    /// join — see [`Self::random_draw_type`]), which declines. A mixed
+    /// bracket (`n.clamp(1.0..9.0)` on an Integer) is `Float | Integer` on
+    /// the reference and declines here.
+    pub(crate) fn clamp_range_type(
         &self,
         class_name: &str,
         ast: &LoweredAst,
         arg: NodeId,
         env: &TypeEnv,
         interner: &mut Interner,
-    ) -> Option<&'static str> {
+    ) -> Option<TypeId> {
         let range = self.literal_range(ast, arg, env, interner)?;
-        let mut present = [range.lo, range.hi].into_iter().flatten();
+        let ends = [range.lo, range.hi];
+        // `clamp_bracket`: an exclusive range with an end raises at run time,
+        // and the fold declines it, as it does a reversed bracket.
+        let exclusive_end = range.exclude_end && range.hi.is_some();
         match class_name {
-            "Integer" => present
-                .all(|e| matches!(e, Endpoint::Int(_)))
-                .then_some("Integer"),
-            "Float" => present
-                .all(|e| matches!(e, Endpoint::Float(_)))
-                .then_some("Float"),
+            "Integer" => {
+                let mut ints = [None, None];
+                for (slot, end) in ints.iter_mut().zip(ends) {
+                    match end {
+                        Some(Endpoint::Int(i)) => *slot = Some(i),
+                        Some(Endpoint::Float(_)) => return None,
+                        None => {}
+                    }
+                }
+                let [lo, hi] = ints;
+                if exclusive_end || matches!((lo, hi), (Some(lo), Some(hi)) if lo > hi) {
+                    return Some(self.nominal_or_untyped("Integer", interner));
+                }
+                Some(match (lo, hi) {
+                    (Some(lo), Some(hi)) if lo == hi => {
+                        interner.intern(Type::Constant(Scalar::Int(lo)))
+                    }
+                    (min, max) => interner.intern(Type::IntegerRange { min, max }),
+                })
+            }
+            "Float" => {
+                let mut floats = [None, None];
+                for (slot, end) in floats.iter_mut().zip(ends) {
+                    match end {
+                        Some(Endpoint::Float(f)) => *slot = Some(f),
+                        Some(Endpoint::Int(_)) => return None,
+                        None => {}
+                    }
+                }
+                let [lo, hi] = floats;
+                let nan = floats.iter().flatten().any(|f| f.is_nan());
+                let reversed = matches!((lo, hi), (Some(lo), Some(hi)) if lo > hi);
+                (nan || exclusive_end || reversed)
+                    .then(|| self.nominal_or_untyped("Float", interner))
+            }
             _ => None,
         }
     }
@@ -192,45 +226,60 @@ mod tests {
         rigor_types::describe(&i, ty)
     }
 
-    // `describe` renders a core Nominal by id: Integer = Class<1>, Float = Class<2>.
+    // `describe` renders a core Nominal by id (Integer = Class<1>, Float =
+    // Class<2>) and an `IntegerRange` as `(min..max)`.
     const INTEGER: &str = "Class<1>";
     const FLOAT: &str = "Class<2>";
     const UNTYPED: &str = "Dynamic[top]";
 
     #[test]
-    fn rand_over_a_literal_range_reads_the_interval_class() {
-        assert_eq!(ty_of_last_call("rand(1..6)\n"), INTEGER);
-        assert_eq!(ty_of_last_call("rand(1...2)\n"), INTEGER);
-        assert_eq!(ty_of_last_call("rand(1.0..2.0)\n"), FLOAT);
-        assert_eq!(ty_of_last_call("rand(1..2.0)\n"), FLOAT);
-        assert_eq!(ty_of_last_call("Random.rand(1..6)\n"), INTEGER);
-        assert_eq!(ty_of_last_call("Random.rand(1.0..2)\n"), FLOAT);
+    fn rand_over_an_integer_literal_range_reads_the_interval() {
+        assert_eq!(ty_of_last_call("rand(1..6)\n"), "(1..6)");
+        assert_eq!(ty_of_last_call("rand(1...2)\n"), "(1..1)");
+        assert_eq!(ty_of_last_call("rand(-3..-1)\n"), "(-3..-1)");
+        assert_eq!(ty_of_last_call("Random.rand(1..6)\n"), "(1..6)");
     }
 
     #[test]
-    fn rand_declines_every_range_the_interval_fold_declines() {
+    fn rand_declines_every_range_the_interval_fold_declines_and_float_ranges() {
         for src in [
             "rand(1..)\n",
             "rand(..6)\n",
             "rand(5..1)\n",
             "rand(1...1)\n",
+            "rand(-9223372036854775808...-9223372036854775808)\n",
             "rand(1.0...1.0)\n",
             "rand(1.0..Float::INFINITY)\n",
             "rand('a'..'z')\n",
             "rand(2**70..2**71)\n",
             "Random.rand(5..1)\n",
             "Random.rand(1..)\n",
+            // No Float range carrier: a bare `Float` would collapse under a join.
+            "rand(1.0..2.0)\n",
+            "rand(1..2.0)\n",
+            "Random.rand(1.0..2)\n",
         ] {
             assert_eq!(ty_of_last_call(src), UNTYPED, "{src}");
         }
     }
 
     #[test]
-    fn clamp_over_a_same_class_range_reads_the_receiver_class() {
-        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1..9)\n"), INTEGER);
+    fn clamp_over_a_same_class_range() {
+        // #861's fold: the bounded bracket, the constant for a one-point one.
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1..9)\n"), "(1..9)");
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1..)\n"), "(1..)");
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(4..4)\n"), "Constant[4]");
+        // The fold declines; the RBS `self | A` joins to the bare class.
         assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1...9)\n"), INTEGER);
-        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(..9)\n"), INTEGER);
-        assert_eq!(ty_of_last_call("rand.clamp(1.0..2.0)\n"), FLOAT);
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(9..1)\n"), INTEGER);
+        assert_eq!(ty_of_last_call("rand.clamp(1.0...2.0)\n"), FLOAT);
+        assert_eq!(ty_of_last_call("rand.clamp(2.0..1.0)\n"), FLOAT);
+        // `Float::NAN` types a bare `Float` in the port, not a pinned end:
+        // the literal is not static, so the call declines (the reference
+        // answers `Float`).
+        assert_eq!(ty_of_last_call("rand.clamp(0.0..Float::NAN)\n"), UNTYPED);
+        // A folded Float bracket has no port carrier: decline.
+        assert_eq!(ty_of_last_call("rand.clamp(1.0..2.0)\n"), UNTYPED);
         // A mixed bracket is `Float | Integer` upstream: decline.
         assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1.0..9.0)\n"), UNTYPED);
         assert_eq!(ty_of_last_call("rand.clamp(1..9)\n"), UNTYPED);
