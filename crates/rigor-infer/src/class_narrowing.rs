@@ -854,14 +854,84 @@ impl<'i> Typer<'i> {
             // declined (widen + clear, exactly as `other` did) even though the
             // reference does keep it (probe post1) — unprobed at spec time and
             // a strict subset.
-            Node::BeginRescue { body, clauses, span, .. } => {
+            Node::BeginRescue { body, main_body, clauses, ensure_body, has_else, span, .. } => {
                 let (body, span) = (body.clone(), *span);
                 let bound: Vec<String> =
                     clauses.iter().filter_map(|c| c.bound_name.clone()).collect();
                 for name in &bound {
                     cenv.kill_local(name);
                 }
-                self.class_flow_scope(ast, &body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                if clauses.is_empty() || !crate::exits::switch_on() {
+                    self.class_flow_scope(ast, &body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                } else {
+                    // F1 S2b (PR #1140 review): a rescue clause runs after ANY
+                    // prefix of the protected body raised, so it enters from the
+                    // `begin`'s ENTRY (`eval_begin` → `rescue_entry_scope`), with
+                    // every local the body writes widened (`widen_clause_entry`).
+                    // Since S2b's `if_arm_drops` keeps a body arm's narrowing
+                    // past an `if` whose arms both exit, walking the clauses on
+                    // from the body's end state leaked that narrowing into
+                    // them. `else` runs only after the body completed, so it
+                    // continues from the body's state; `ensure` follows the
+                    // fall-through path with every clause write killed (a
+                    // clause's own narrowing never reaches it — a subset).
+                    let clauses = clauses.clone();
+                    let main_body = main_body.clone();
+                    let entry_t = tenv.clone();
+                    let entry_c = cenv.clone();
+                    self.class_flow_scope(ast, &main_body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                    // `clause_fact_scope`: a chain fact survives into a rescue
+                    // clause only where every raise point still binds it. The
+                    // body's mention of a chain root (`v.foo`, `v.x = 1`)
+                    // kills `(v, x)` on the live env only, so intersect the
+                    // clause entry's chains with the post-body ones (PR #1140
+                    // review round 2).
+                    let post_main_chains = cenv.chains.clone();
+                    if *has_else {
+                        let else_start = main_body.len()
+                            + clauses
+                                .iter()
+                                .map(|c| c.exceptions.len() + c.body.len())
+                                .sum::<usize>();
+                        let else_end = body.len().saturating_sub(ensure_body.len());
+                        let else_stmts = body.get(else_start..else_end).unwrap_or(&[]).to_vec();
+                        self.class_flow_scope(ast, &else_stmts, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                    }
+                    let main_hull = crate::dead::body_hull(ast, &main_body);
+                    let mut live_clause_ends: Vec<Facts> = Vec::new();
+                    for clause in &clauses {
+                        let mut t = entry_t.clone();
+                        let mut c = entry_c.clone();
+                        c.chains.retain(|k, f| post_main_chains.get(k) == Some(f));
+                        if let Some(hull) = main_hull {
+                            widen_flow_writes(writes_within(writes, hull).iter(), hull, &mut t, interner);
+                            kill_cenv_writes(writes_within(writes, hull), hull, &mut c);
+                        }
+                        let stmts: Vec<NodeId> =
+                            clause.exceptions.iter().chain(clause.body.iter()).copied().collect();
+                        self.class_flow_scope(ast, &stmts, &mut t, &mut c, coarse, writes, interner, out, stmt_position);
+                        kill_cenv_writes(writes_within(writes, clause.span), clause.span, cenv);
+                        widen_flow_writes(writes_within(writes, clause.span).iter(), clause.span, tenv, interner);
+                        let clause_exits = crate::exits::body_terminates_with(ast, &clause.body, || {
+                            value_branch_terminates(self, ast, &clause.body)
+                        });
+                        if !clause_exits {
+                            live_clause_ends.push(c);
+                        }
+                    }
+                    // `ensure` enters from the JOIN of the fall-through exits
+                    // (`eval_begin_ensure(node, exit_scope, …)`): a live clause
+                    // that did not narrow keeps the body's narrowing out of it.
+                    // `join_cenv` keeps only the `Bot`/`Widened` facts every
+                    // exit agrees on — the decline side for a `Narrowed` one.
+                    if !live_clause_ends.is_empty() {
+                        let mut exits = vec![cenv.clone()];
+                        exits.extend(live_clause_ends);
+                        join_cenv(cenv, &exits);
+                    }
+                    let ensure = ensure_body.clone();
+                    self.class_flow_scope(ast, &ensure, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                }
                 widen_flow_writes(writes_within(writes, span).iter(), span, tenv, interner);
                 // The body was DESCENDED into `cenv` itself, so a rebind inside
                 // already removed the fact: no edge evidence is needed and no
@@ -1363,6 +1433,12 @@ impl<'i> Typer<'i> {
         };
         let (predicate, is_unless, if_span) = (*predicate, *is_unless, *span);
         let then_body = then_body.clone();
+        // The lowered subsequent as the reference hands it to the exit
+        // predicates — an elsif `If` or the else carrier itself. The syntactic
+        // half must see the carrier: `ElseNode` is never a syntactic exit, so
+        // an else of just `raise` that a project `def raise` types non-`Bot`
+        // stays live (PR #1140 review).
+        let lowered_else = else_body.clone();
         // Prism models an `else` clause as its own node, and the arena lowers an
         // `ElseNode` to a CLAUSE-LESS `BeginRescue` carrier (`ast.rs:1457`), so
         // `else_body` is the single-element `vec![carrier]`. Walking the carrier
@@ -1551,11 +1627,31 @@ impl<'i> Typer<'i> {
         // subject joins below and by `propagate_widened` (`return if
         // h.is_a?(Array)` leaves `h` unreachable on `[1, 2]` — oracle-silent,
         // rigor-rs#451 review).
-        // The body arm takes the syntactic test, the else arm its type
-        // alone (rigor-rs#966) — physically, whichever edge runs them.
-        let then_terminates = !then_body.is_empty() && branch_terminates(self, ast, &then_body);
-        let else_terminates =
-            !else_body.is_empty() && value_branch_terminates(self, ast, &else_body);
+        // Which arm drops follows `eval_if` / `if_join`'s order
+        // ([`crate::exits::if_arm_drops`], F1 S2b): a body beside an `else`
+        // drops only on the strict `branch_certainly_exits?`, an else drops
+        // only beside a non-empty body, and when both exit the body's scope
+        // wins. This walker has no evaluated arm type, so the legacy type
+        // walk ([`value_branch_terminates`]) is each arm's `Bot` half.
+        // Physically, whichever edge runs them.
+        let (then_terminates, else_terminates) = if crate::exits::switch_on() {
+            let drops = crate::exits::if_arm_drops(
+                self,
+                ast,
+                &then_body,
+                &lowered_else,
+                || value_branch_terminates(self, ast, &then_body),
+                || value_branch_terminates(self, ast, &lowered_else),
+            );
+            (drops.then_dropped, drops.else_dropped)
+        } else {
+            // Legacy: the body arm takes the syntactic test, the else arm
+            // its type alone (rigor-rs#966), each dropped independently.
+            (
+                !then_body.is_empty() && branch_terminates(self, ast, &then_body),
+                !else_body.is_empty() && value_branch_terminates(self, ast, &else_body),
+            )
+        };
         let (truthy_terminates, falsey_terminates) = if is_unless {
             (else_terminates, then_terminates)
         } else {
@@ -1709,9 +1805,11 @@ impl<'i> Typer<'i> {
         // terminating TRUTHY branch the falsey map (`return if !guard` —
         // c4a/c4b/f22/t_c1d_or). Only in STATEMENT position (review R2), never
         // for a local rewritten inside the conditional's span, and never when
-        // BOTH branches terminate: the statements after are then unreachable
-        // and the reference emits nothing there (probe `t_both_terminate` — a
-        // measured would-be FP).
+        // BOTH branches are dropped. With the S2b switch on that cannot
+        // happen: when both arms exit, `if_arm_drops` drops only the else,
+        // the body's scope wins and the truthy map propagates, as on the
+        // reference (`s2b_if_join_arm_drops_follow_the_reference`). The
+        // legacy path (switch off) drops both and declines.
         let rewritten = |local: &str| {
             writes_within(writes, if_span).iter().any(|(ws, n)| n == local && if_span.0 <= ws.0 && ws.1 <= if_span.1)
         };
@@ -3140,7 +3238,17 @@ impl<'i> Typer<'i> {
             // expression-position clause narrows nothing (probe x1).
             self.class_flow_scope(ast, &body, &mut t, &mut c, coarse, writes, interner, out, stmt_position);
             edges.push(c);
-            edge_terminates.push(!body.is_empty() && value_branch_terminates(self, ast, &body));
+            // `join_case_branch_scopes` hands `branch_terminates?` the arm
+            // NODE, which the syntactic half never recognises (F1 S2b), so
+            // only the arm's type — the legacy walk here — terminates it.
+            edge_terminates.push(if crate::exits::switch_on() {
+                !body.is_empty()
+                    && crate::exits::node_terminates_with(ast, br, || {
+                        value_branch_terminates(self, ast, &body)
+                    })
+            } else {
+                !body.is_empty() && value_branch_terminates(self, ast, &body)
+            });
         }
         // The `else` — a real one, or a `case`/`when`'s implicit no-match arm
         // (`eval_case_else` hands it the final `falsey_scope` either way).

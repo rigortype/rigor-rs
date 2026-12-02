@@ -760,9 +760,10 @@ fn class_narrowing_stage3a1_compound_predicate_matrix() {
             f(&format!("  unless {G} && v.length > 2\n    return\n  end\n  {USE}")),
             Some("String"),
         ),
-        // CONTROL, measured reference-silent: both branches terminate, so
-        // the statements after are unreachable. Propagating either map here
-        // would be a live FP.
+        // CONTROL, measured reference-silent: both branches terminate and
+        // the reference continues on the body's scope (`eval_if`'s
+        // else-exits return), which carries only the NEGATED guard.
+        // Propagating the falsey map here would be a live FP.
         ("t_both_terminate", f(&format!("  if !{G}\n    return\n  else\n    return\n  end\n  {USE}")), None),
         // A write inside the conditional's span declines the propagation
         // (the reference still narrows — coverage cost, not an FP).
@@ -1087,8 +1088,11 @@ fn class_narrowing_next_break_termination_matrix() {
         // review). `redo` remains unmodelled.
         ("p8_redo", blk(&format!("    redo unless {G}\n    {USE}")), None),
         // BOTH branches jumping: the reference propagates the TRUTHY map
-        // (`eval_if:495` needs only a present then-branch), we decline —
-        // `truthy_terminates != falsey_terminates` is the subset rule.
+        // (`eval_if`'s else-exits return needs only a present then-branch),
+        // we decline — `truthy_terminates != falsey_terminates` is the
+        // subset rule. With the F1 S2b switch on (`exits::if_arm_drops`
+        // drops only the else) the port matches: see
+        // `s2b_if_join_arm_drops_follow_the_reference`.
         (
             "q19_break_both_terminate",
             blk(&format!("    if {G}\n      break\n    else\n      break\n    end\n    {USE}")),
@@ -1488,6 +1492,8 @@ fn class_narrowing_join_retention_matrix() {
         // The guard's own `if`, both branches terminating, guard on the
         // TRUTHY edge: the reference fires `for String`, we have no pre-join
         // fact and the propagation declines when both branches terminate.
+        // The F1 S2b switch (off by default) closes it: see
+        // `s2b_if_join_arm_drops_follow_the_reference`.
         ("d_t_both_terminate_positive", "def f(a)\n  if a.is_a?(String)\n    return\n  else\n    return\n  end\n  a.frobnicate_zzz\nend\n", None, false),
         // The `case` SUBJECT is excluded from the restore by construction.
         ("d_case_subject_is_target", "def f(a)\n  return unless a.is_a?(String)\n  case a\n  when Integer\n    x = 1\n  end\n  a.frobnicate_zzz\nend\n", None, false),
@@ -2282,4 +2288,137 @@ fn rooted_when_operand_keeps_dewalked_spelling() {
         b"class File\n  def m(x)\n    case x\n    when Stat\n      x.frobnicate_zzz\n    end\n  end\nend\n",
     );
     assert_eq!(snaps.get(&call_named(&ast, "frobnicate_zzz")).map(String::as_str), Some("File::Stat"));
+}
+
+/// F1 S2b: the post-`if` narrowing follows `eval_if` / `if_join`'s arm-drop
+/// order ([`crate::exits::if_arm_drops`]). Every `on` column is the
+/// reference's output (`harness/probe.py`, pin `bbea1bac`); the `off` column
+/// is the legacy predicates', kept as the flag-off A/B. The rows where the
+/// two differ were port FPs (`off` fires where the reference is silent) or,
+/// for both arms exiting, a coverage loss.
+#[test]
+fn s2b_if_join_arm_drops_follow_the_reference() {
+    const DIE: &str = "def die; raise \"x\"; end\n";
+    let m = |prelude: &str, body: &str| format!("{prelude}def m(v)\n  {body}\n  v.w\nend\n");
+    let s = Some("String");
+    let rows: Vec<(&str, String, Option<&str>, Option<&str>)> = vec![
+        ("bot_helper_beside_else", m(DIE, "if !v.is_a?(String); die; else; nil; end"), None, s),
+        ("raise_beside_else", m(DIE, "if !v.is_a?(String); raise; else; nil; end"), s, s),
+        ("return_beside_else", m(DIE, "if !v.is_a?(String); return; else; nil; end"), s, s),
+        ("bot_helper_no_else", m(DIE, "if !v.is_a?(String); die; end"), s, s),
+        ("kernel_raise_beside_else", m("", "if !v.is_a?(String); Kernel.raise; else; nil; end"), None, s),
+        ("exit_bang_beside_else", m("", "if !v.is_a?(String); exit!; else; nil; end"), s, s),
+        ("unless_bot_helper_beside_else", m(DIE, "unless v.is_a?(String); die; else; nil; end"), None, s),
+        ("empty_then_else_bot_helper", m(DIE, "if v.is_a?(String); else; die; end"), None, s),
+        ("empty_then_else_raise", m("", "if v.is_a?(String); else; raise; end"), None, s),
+        ("then_beside_else_raise", m("", "if v.is_a?(String); nil; else; raise; end"), s, s),
+        ("then_beside_else_bot_helper", m(DIE, "if v.is_a?(String); nil; else; die; end"), s, s),
+        ("unless_empty_body_else_raise", m("", "unless !v.is_a?(String); else; raise; end"), None, s),
+        ("both_raise_negated", m("", "if !v.is_a?(String); raise; else; raise; end"), None, None),
+        ("both_raise_positive", m("", "if v.is_a?(String); raise; else; raise; end"), s, None),
+        (
+            "both_return_positive",
+            "def m(v)\n  if v.is_a?(String)\n    return\n  else\n    return\n  end\n  v.w\nend\n".to_string(),
+            s,
+            None,
+        ),
+        (
+            "both_break_in_block",
+            "def m(v, xs)\n  xs.each do |x|\n    if v.is_a?(String)\n      break\n    else\n      break\n    end\n    v.w\n  end\nend\n".to_string(),
+            s,
+            None,
+        ),
+        (
+            "project_method_raise_veto",
+            m("class C; def raise(*); end; end\n", "if !v.is_a?(String); raise; else; nil; end"),
+            None,
+            s,
+        ),
+        (
+            "toplevel_raise_veto",
+            m("def raise(*); end\n", "if !v.is_a?(String); raise; else; nil; end"),
+            None,
+            s,
+        ),
+        // PR #1140 review round 1. The else side's syntactic half reads the
+        // else CARRIER (`ElseNode` is never a syntactic exit), so a vetoed
+        // `raise` alone in the else keeps the arm live.
+        (
+            "else_vetoed_raise_beside_body",
+            m("def raise(*); end\n", "if v.is_a?(String); nil; else; raise; end"),
+            None,
+            None,
+        ),
+        ("else_raise_with_block_break", m("", "if v.is_a?(String); nil; else; raise { break }; end"), None, None),
+        // A rescue clause enters from the `begin` entry, not the body's end
+        // state (`rescue_entry_scope`); `else` from the body's; `ensure`
+        // from the join of the fall-through exits.
+        (
+            "rescue_after_both_raise",
+            "def m(v)\n  begin\n    if v.is_a?(String); raise; else; raise; end\n  rescue\n    v.w\n  end\nend\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "rescue_after_raise_unless",
+            "def m(v)\n  begin\n    raise unless v.is_a?(String)\n  rescue\n    v.w\n  end\nend\n".to_string(),
+            None,
+            s,
+        ),
+        (
+            "rescue_keeps_entry_fact",
+            "def m(v)\n  return unless v.is_a?(String)\n  begin\n    1\n  rescue\n    v.w\n  end\nend\n".to_string(),
+            s,
+            s,
+        ),
+        (
+            "begin_else_after_raise_unless",
+            "def m(v)\n  begin\n    raise unless v.is_a?(String)\n  rescue\n    nil\n  else\n    v.w\n  end\nend\n".to_string(),
+            s,
+            s,
+        ),
+        (
+            "ensure_after_both_raise",
+            "def m(v)\n  begin\n    if v.is_a?(String); raise; else; raise; end\n  ensure\n    v.w\n  end\nend\n".to_string(),
+            s,
+            None,
+        ),
+        // Review round 2: a chain fact the body killed by mentioning its
+        // root must not come back in the clause; one the body left alone
+        // survives (all three engines fire there).
+        (
+            "rescue_chain_fact_killed_by_body_call",
+            "def m(v)\n  return unless v.x.is_a?(String)\n  begin\n    v.foo\n  rescue\n    v.x.w\n  end\nend\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "rescue_chain_fact_killed_by_body_attr_write",
+            "def m(v)\n  return unless v.x.is_a?(String)\n  begin\n    v.x = 1\n  rescue\n    v.x.w\n  end\nend\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "rescue_chain_fact_untouched_by_body",
+            "def m(v)\n  return unless v.x.is_a?(String)\n  begin\n    foo\n  rescue\n    v.x.w\n  end\nend\n".to_string(),
+            s,
+            s,
+        ),
+        (
+            "ensure_after_live_rescue",
+            "def m(v)\n  begin\n    raise unless v.is_a?(String)\n  rescue\n    nil\n  ensure\n    v.w\n  end\nend\n".to_string(),
+            None,
+            s,
+        ),
+    ];
+    for (switch, col) in [(true, 2usize), (false, 3usize)] {
+        crate::exits::set_switch_for_test(Some(switch));
+        for (row, src, on, off) in &rows {
+            let expected = if col == 2 { *on } else { *off };
+            let (ast, snaps) = class_snaps(src.as_bytes());
+            let got = snaps.get(&call_named(&ast, "w")).map(String::as_str);
+            assert_eq!(got, expected, "S2b row {row}, switch {switch}\n--- source ---\n{src}");
+        }
+    }
+    crate::exits::set_switch_for_test(None);
 }

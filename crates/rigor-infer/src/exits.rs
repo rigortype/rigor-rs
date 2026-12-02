@@ -18,10 +18,139 @@
 //!   predicate: it adds `exit!` and `case`, unwraps `ElseNode`, excludes the
 //!   `Bot` half, and vetoes names the project defines.
 //!
-//! No consumer reads this module yet (F1 S2a); S2b/S2c switch the legacy
-//! walkers one at a time.
+//! F1 S2b switched `class_narrowing`, `guard_suppression` and `dead` onto
+//! this module behind [`switch_on`]. Those walkers have no evaluated branch
+//! type, so each supplies its legacy type walk as the `Bot` half (the
+//! `bot` closures below); this module owns the syntactic half and the
+//! `eval_if` / `if_join` arm-drop order ([`if_arm_drops`]). S2c moves
+//! `collection_shape` and `flow_eval` and deletes the legacy syntactic
+//! predicates.
 //!
 //! [`branch_terminates`]: crate::exits::branch_terminates
+
+/// The S2b switch's default. Off restores the legacy `class_narrowing` /
+/// `guard_suppression` / `dead` exit predicates unchanged (#1069's flag rule).
+/// There is deliberately no environment variable: the flag changes
+/// diagnostics, and a process-global toggle would race parallel tests.
+///
+/// OFF: PR #1140 reached review.md's two-round cap with a landing-blocking
+/// item (a rescue-clause chain fact, fixed after round 2 but unreviewed), so
+/// the slice lands dark as a neutral change. Turning it on needs a
+/// fix-confirmation review; the switch-on behaviour is pinned by
+/// `class_narrowing_tests::s2b_if_join_arm_drops_follow_the_reference`, and
+/// the open rows are recorded on epic #1074.
+pub(crate) const EXITS_SWITCH_DEFAULT: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the S2b consumers read this module ([`EXITS_SWITCH_DEFAULT`],
+/// overridable per test thread by [`set_switch_for_test`]).
+pub(crate) fn switch_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SWITCH.with(|t| t.get()) {
+        return on;
+    }
+    EXITS_SWITCH_DEFAULT
+}
+
+/// Pin [`switch_on`] for the calling test's thread, for flag-off/flag-on
+/// A/B tests. Thread-local so it cannot leak into tests running in parallel.
+#[cfg(test)]
+pub(crate) fn set_switch_for_test(on: Option<bool>) {
+    TEST_SWITCH.with(|t| t.set(on));
+}
+
+/// Which arms of an `if` / `unless` the reference drops from the
+/// continuation when the predicate is not folded: `eval_if` /
+/// `eval_unless`'s two early returns, then `if_join`
+/// (`statement_evaluator.rb:2289`, `:2331`, `:2368`). In order:
+///
+/// 1. no `else`, and the body arm passes `branch_terminates?` (syntactic on
+///    the statement list, or its type is `Bot`): the body is dropped;
+/// 2. a NON-EMPTY body beside an `else`/`elsif` that passes
+///    `branch_terminates?` (syntactic on the raw subsequent node, or `Bot`):
+///    the else is dropped and the body's scope wins, even when the body
+///    exits too;
+/// 3. an `else` beside a body that passes the strict
+///    `branch_certainly_exits?`: the body is dropped. A `bot`-typed helper,
+///    `Kernel.raise`, or a `raise` some project `def` names does not qualify
+///    here (reference issues #1230, #3110);
+/// 4. otherwise both arms join.
+///
+/// `then_body` is the `if` statements / `unless` body; `else_body` is the
+/// lowered subsequent (one elsif `If` or else carrier), whatever edge runs
+/// it. `then_bot` / `else_bot` are the caller's `Bot` half for that arm —
+/// the legacy type walks, since these consumers have no evaluated type. An
+/// empty arm types `nil` and never terminates, so neither closure is called
+/// for one.
+pub(crate) struct IfArmDrops {
+    pub(crate) then_dropped: bool,
+    pub(crate) else_dropped: bool,
+}
+
+pub(crate) fn if_arm_drops(
+    t: &Typer<'_>,
+    ast: &LoweredAst,
+    then_body: &[NodeId],
+    else_body: &[NodeId],
+    then_bot: impl FnOnce() -> bool,
+    else_bot: impl FnOnce() -> bool,
+) -> IfArmDrops {
+    if else_body.is_empty() {
+        let then_dropped = !then_body.is_empty()
+            && (branch_unconditionally_exits_body(ast, then_body) || then_bot());
+        return IfArmDrops {
+            then_dropped,
+            else_dropped: false,
+        };
+    }
+    if !then_body.is_empty() && (subsequent_unconditionally_exits(ast, else_body) || else_bot())
+    {
+        return IfArmDrops {
+            then_dropped: false,
+            else_dropped: true,
+        };
+    }
+    IfArmDrops {
+        then_dropped: branch_certainly_exits_body(t, ast, then_body),
+        else_dropped: false,
+    }
+}
+
+/// `branch_terminates?` on a lowered statement-list subject with the
+/// caller's `Bot` half: the rescue-clause and statement-list sites. An empty
+/// list never terminates.
+pub(crate) fn body_terminates_with(
+    ast: &LoweredAst,
+    body: &[NodeId],
+    bot: impl FnOnce() -> bool,
+) -> bool {
+    !body.is_empty() && (branch_unconditionally_exits_body(ast, body) || bot())
+}
+
+/// `branch_terminates?` on the node the reference caller hands it (a `case`
+/// arm node, an `and`/`or` right operand), with the caller's `Bot` half.
+pub(crate) fn node_terminates_with(
+    ast: &LoweredAst,
+    node: NodeId,
+    bot: impl FnOnce() -> bool,
+) -> bool {
+    branch_unconditionally_exits(ast, node) || bot()
+}
+
+/// `branch_terminates?` on a lowered `if`/`unless` subsequent (the raw
+/// elsif `IfNode` or `ElseNode`), with the caller's `Bot` half. An absent
+/// subsequent never terminates.
+pub(crate) fn subsequent_terminates_with(
+    ast: &LoweredAst,
+    subsequent: &[NodeId],
+    bot: impl FnOnce() -> bool,
+) -> bool {
+    !subsequent.is_empty() && (subsequent_unconditionally_exits(ast, subsequent) || bot())
+}
 
 use rigor_parse::{JumpKind, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, Type, TypeId};
