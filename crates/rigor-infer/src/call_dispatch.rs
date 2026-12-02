@@ -471,6 +471,11 @@ impl<'i> Typer<'i> {
             if let Some(decl_class) = self.index.object_constant_class(name) {
                 let prefix = self.enclosing_prefix(*span);
                 if !self.source.constant_shadowed(name, prefix)
+                    && !self.toplevel_answer_preempted(
+                        name,
+                        prefix,
+                        &self.enclosing_ns_boundaries(*span),
+                    )
                     && !self.source.project_writes_constant(name)
                     && !self.source.literal_constant_visible_any_file(name, prefix)
                 {
