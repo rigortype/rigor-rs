@@ -2037,8 +2037,9 @@ impl CoreData {
                 }
             }
         }
-        // The base-object surface (shared with the short-key path).
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method);
+        // The base-object surface (shared with the short-key path); a module
+        // object drops `Class` (rigor-rs#290).
+        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method, entry.is_module);
         if bases_found {
             return true;
         }
@@ -2093,7 +2094,7 @@ impl CoreData {
             if let Some(entry) = self.qualified.get(anc) {
                 if let Some(&old) = entry.singleton_aliases.get(method) {
                     if self.qualified_singleton_on_chain(chain, old, depth + 1)
-                        || self.singleton_bases_lookup(old).0
+                        || self.singleton_bases_lookup(old, false).0
                     {
                         return true;
                     }
@@ -2589,8 +2590,9 @@ impl CoreData {
         }
         // (b) Instance methods of the class object's own ancestry (it is a
         //     `Class`) — `new`, `name`, etc. from Class/Module/Object/Kernel/
-        //     BasicObject. Their presence is also a completeness precondition.
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method);
+        //     BasicObject; a module object drops `Class` (rigor-rs#290).
+        //     Their presence is also a completeness precondition.
+        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method, self.is_module(class_name));
         if bases_found {
             return true;
         }
@@ -2609,11 +2611,22 @@ impl CoreData {
     /// precondition). Shared by [`Self::class_has_singleton_method`] and the
     /// singleton-alias resolution, so an alias whose TARGET is a base method
     /// (`alias self.compile self.new`, where `new` is `Class#new`) resolves.
-    fn singleton_bases_lookup(&self, method: &str) -> (bool, bool) {
+    ///
+    /// rigor-rs#290: a MODULE's singleton is an instance of `Module`, not
+    /// `Class`, so `module_object` drops `Class` from the bases — the
+    /// reference's module singleton definition has no `Class#new` /
+    /// `allocate` / `superclass` / `subclasses` / `attached_object`, and
+    /// `Marshal.new` fires `undefined method 'new' for singleton(Marshal)`.
+    /// The presence-only alias callers keep the wider class surface (an
+    /// extra `true` only stays silent).
+    fn singleton_bases_lookup(&self, method: &str, module_object: bool) -> (bool, bool) {
         const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
         let mut loaded = true;
         let mut found = false;
         for base in BASES {
+            if module_object && base == "Class" {
+                continue;
+            }
             if !self.classes.contains_key(base) {
                 loaded = false;
                 continue;
@@ -2721,7 +2734,7 @@ impl CoreData {
                     // base-class surface (`alias self.compile self.new`, where
                     // `new` is `Class#new`), so check both.
                     if self.singleton_on_chain(chain, old, depth + 1)
-                        || self.singleton_bases_lookup(old).0
+                        || self.singleton_bases_lookup(old, false).0
                     {
                         return true;
                     }
@@ -6824,10 +6837,13 @@ impl Builder {
     /// class's own and inherited singleton members, every extended module's
     /// instance surface, and finally `Class` / `Module`'s instance surface.
     fn singleton_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
-        if old == "new" {
+        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
+        // A class object always has `new` (`Class#new`); a module object does
+        // not (rigor-rs#290), so `alias self.make self.new` on a module walks
+        // the surface like any other original.
+        if old == "new" && !is_module {
             return true;
         }
-        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
         let mut seen: HashSet<&'static str> = HashSet::new();
         let mut cur = Some(qual);
         while let Some(k) = cur {

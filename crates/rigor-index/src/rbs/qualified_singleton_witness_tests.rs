@@ -62,3 +62,33 @@ fn qualified_class_singleton_walks_superclass_chain() {
         assert!(!idx.class_has_singleton_method("Digest::SHA256", "bogus"));
     }
 }
+
+/// rigor-rs#290: a MODULE object is an instance of `Module`, not `Class`, so
+/// `Class`'s instance surface (`new`, `allocate`, `superclass`, `subclasses`,
+/// `attached_object`) is absent on it — `Marshal.new` / `ERB::Util.new` fire
+/// `undefined method 'new' for singleton(...)` on the reference. `Module`'s
+/// own surface (`name`) and the module's `def self.x` stay present, and a
+/// class keeps `Class#new`.
+#[test]
+fn module_singleton_lacks_class_surface() {
+    let idx = CoreData::load();
+    if !idx.knows_class("Marshal") || !idx.knows_class("Class") {
+        return; // stub fallback — nothing to assert.
+    }
+    for m in ["new", "allocate", "superclass", "subclasses", "attached_object"] {
+        assert!(!idx.class_has_singleton_method("Marshal", m), "Marshal.{m} must be absent");
+    }
+    assert!(!idx.class_has_singleton_method("Enumerable", "new"));
+    assert!(idx.class_has_singleton_method("Marshal", "name"));
+    assert!(idx.class_has_singleton_method("Marshal", "dump"));
+    assert!(idx.class_has_singleton_method("String", "new"));
+    assert!(idx.class_has_singleton_method("String", "superclass"));
+    if idx.knows_qualified_class("ERB::Util") {
+        assert!(!idx.class_has_singleton_method("ERB::Util", "new"));
+        assert!(idx.class_has_singleton_method("ERB::Util", "name"));
+    }
+    // A qualified CLASS keeps `Class#new`.
+    if idx.knows_qualified_class("Process::Status") {
+        assert!(idx.class_has_singleton_method("Process::Status", "new"));
+    }
+}
