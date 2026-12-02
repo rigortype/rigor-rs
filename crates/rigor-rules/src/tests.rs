@@ -5527,6 +5527,34 @@ fn atm_describe_label_flattens_nested_optionals_and_keeps_inner_separators() {
     );
 }
 
+/// rigor-rs#817 rows 2–4: a NAMESPACED receiver's signature is read over the
+/// qualified registry (the short-key tables key `A::B` by its leaf). Each
+/// FIRE message is the live reference's output (`harness/probe.py --dir`);
+/// the SILENT rows decline where the reference reads the receiver as
+/// `Dynamic[top]` (an unresolvable superclass, a cyclic ancestry).
+#[test]
+fn issue_817_qualified_receiver_signatures() {
+    let sig = "module A\n  class X\n  end\n  module B\n    def self.take: (X x) -> void\n  end\nend\n\
+               module Digest\nend\n\
+               class Digest::Zed\n  def self.t: (Class c) -> void\nend\n\
+               module Bar\n  class String\n  end\n  class Box\n    def put: (String s) -> void\n  end\nend\n\
+               module R\n  class Base\n    def go: (Integer y) -> void\n    alias run go\n  end\n\
+               \x20 class Sub < Base\n  end\nend\n\
+               module U\n  class Sub < Missing\n    def go: (Integer y) -> void\n  end\nend\n\
+               module Cyc\n  class A < B\n    def go: (Integer y) -> void\n  end\n  class B < A\n  end\nend\n";
+    let src = b"A::B.take(1)\nDigest::Zed.t(1)\nBar::Box.new.put(1)\nR::Sub.new.run(\"s\")\n\
+                U::Sub.new.go(\"s\")\nCyc::A.new.go(\"s\")\n";
+    assert_eq!(
+        atm_messages_with_sig("issue817", sig, src),
+        vec![
+            "argument type mismatch at parameter `x' of `take' on A::B: expected A::X, got 1",
+            "argument type mismatch at parameter `c' of `t' on Digest::Zed: expected Class, got 1",
+            "argument type mismatch at parameter `s' of `put' on Bar::Box: expected Bar::String, got 1",
+            "argument type mismatch at parameter `y' of `run' on R::Sub: expected Integer, got \"s\"",
+        ]
+    );
+}
+
 /// rigor-rs#492 (upstream #2013) — a `define_method` / `alias` / `attr_*`
 /// after the parent's `def` gives the name a visibility the walk cannot
 /// read, so the override's inherited visibility is not provable and the
