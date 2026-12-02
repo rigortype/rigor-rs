@@ -880,6 +880,13 @@ impl<'i> Typer<'i> {
                     let entry_t = tenv.clone();
                     let entry_c = cenv.clone();
                     self.class_flow_scope(ast, &main_body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                    // `clause_fact_scope`: a chain fact survives into a rescue
+                    // clause only where every raise point still binds it. The
+                    // body's mention of a chain root (`v.foo`, `v.x = 1`)
+                    // kills `(v, x)` on the live env only, so intersect the
+                    // clause entry's chains with the post-body ones (PR #1140
+                    // review round 2).
+                    let post_main_chains = cenv.chains.clone();
                     if *has_else {
                         let else_start = main_body.len()
                             + clauses
@@ -895,6 +902,7 @@ impl<'i> Typer<'i> {
                     for clause in &clauses {
                         let mut t = entry_t.clone();
                         let mut c = entry_c.clone();
+                        c.chains.retain(|k, f| post_main_chains.get(k) == Some(f));
                         if let Some(hull) = main_hull {
                             widen_flow_writes(writes_within(writes, hull).iter(), hull, &mut t, interner);
                             kill_cenv_writes(writes_within(writes, hull), hull, &mut c);
@@ -1800,8 +1808,8 @@ impl<'i> Typer<'i> {
         // BOTH branches are dropped. With the S2b switch on that cannot
         // happen: when both arms exit, `if_arm_drops` drops only the else,
         // the body's scope wins and the truthy map propagates, as on the
-        // reference (`d_t_both_terminate_positive`, `q19`). The legacy path
-        // dropped both and declined.
+        // reference (`s2b_if_join_arm_drops_follow_the_reference`). The
+        // legacy path (switch off) drops both and declines.
         let rewritten = |local: &str| {
             writes_within(writes, if_span).iter().any(|(ws, n)| n == local && if_span.0 <= ws.0 && ws.1 <= if_span.1)
         };

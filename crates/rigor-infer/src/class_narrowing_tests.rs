@@ -1088,13 +1088,15 @@ fn class_narrowing_next_break_termination_matrix() {
         // review). `redo` remains unmodelled.
         ("p8_redo", blk(&format!("    redo unless {G}\n    {USE}")), None),
         // BOTH branches jumping: the reference propagates the TRUTHY map
-        // (`eval_if`'s else-exits return needs only a present then-branch).
-        // Since F1 S2b `exits::if_arm_drops` drops only the else there, so
-        // the port matches (probed: `for String` on both engines).
+        // (`eval_if`'s else-exits return needs only a present then-branch),
+        // we decline — `truthy_terminates != falsey_terminates` is the
+        // subset rule. With the F1 S2b switch on (`exits::if_arm_drops`
+        // drops only the else) the port matches: see
+        // `s2b_if_join_arm_drops_follow_the_reference`.
         (
             "q19_break_both_terminate",
             blk(&format!("    if {G}\n      break\n    else\n      break\n    end\n    {USE}")),
-            Some("String"),
+            None,
         ),
         // A `case`/`when` clause ending in `next`: `class_flow_case` has no
         // termination propagation (stage 3a-4).
@@ -1488,11 +1490,11 @@ fn class_narrowing_join_retention_matrix() {
         // FP-safety of hazard 2 — this is the price.
         ("d_own_guard_target_after_join", "def f(a)\n  return unless a.is_a?(String)\n  if a.is_a?(Hash)\n    x = 1\n  end\n  a.frobnicate_zzz\nend\n", None, false),
         // The guard's own `if`, both branches terminating, guard on the
-        // TRUTHY edge: the reference fires `for String`. Since F1 S2b the
-        // port matches: `exits::if_arm_drops` drops only the else (the
-        // body's scope wins), so the truthy map propagates. Kept in this
-        // block for the row count; it no longer declines.
-        ("d_t_both_terminate_positive", "def f(a)\n  if a.is_a?(String)\n    return\n  else\n    return\n  end\n  a.frobnicate_zzz\nend\n", Some("String"), false),
+        // TRUTHY edge: the reference fires `for String`, we have no pre-join
+        // fact and the propagation declines when both branches terminate.
+        // The F1 S2b switch (off by default) closes it: see
+        // `s2b_if_join_arm_drops_follow_the_reference`.
+        ("d_t_both_terminate_positive", "def f(a)\n  if a.is_a?(String)\n    return\n  else\n    return\n  end\n  a.frobnicate_zzz\nend\n", None, false),
         // The `case` SUBJECT is excluded from the restore by construction.
         ("d_case_subject_is_target", "def f(a)\n  return unless a.is_a?(String)\n  case a\n  when Integer\n    x = 1\n  end\n  a.frobnicate_zzz\nend\n", None, false),
         // A MUTATION of the target inside a branch drops the fact
@@ -2315,6 +2317,18 @@ fn s2b_if_join_arm_drops_follow_the_reference() {
         ("both_raise_negated", m("", "if !v.is_a?(String); raise; else; raise; end"), None, None),
         ("both_raise_positive", m("", "if v.is_a?(String); raise; else; raise; end"), s, None),
         (
+            "both_return_positive",
+            "def m(v)\n  if v.is_a?(String)\n    return\n  else\n    return\n  end\n  v.w\nend\n".to_string(),
+            s,
+            None,
+        ),
+        (
+            "both_break_in_block",
+            "def m(v, xs)\n  xs.each do |x|\n    if v.is_a?(String)\n      break\n    else\n      break\n    end\n    v.w\n  end\nend\n".to_string(),
+            s,
+            None,
+        ),
+        (
             "project_method_raise_veto",
             m("class C; def raise(*); end; end\n", "if !v.is_a?(String); raise; else; nil; end"),
             None,
@@ -2368,6 +2382,27 @@ fn s2b_if_join_arm_drops_follow_the_reference() {
             "def m(v)\n  begin\n    if v.is_a?(String); raise; else; raise; end\n  ensure\n    v.w\n  end\nend\n".to_string(),
             s,
             None,
+        ),
+        // Review round 2: a chain fact the body killed by mentioning its
+        // root must not come back in the clause; one the body left alone
+        // survives (all three engines fire there).
+        (
+            "rescue_chain_fact_killed_by_body_call",
+            "def m(v)\n  return unless v.x.is_a?(String)\n  begin\n    v.foo\n  rescue\n    v.x.w\n  end\nend\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "rescue_chain_fact_killed_by_body_attr_write",
+            "def m(v)\n  return unless v.x.is_a?(String)\n  begin\n    v.x = 1\n  rescue\n    v.x.w\n  end\nend\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "rescue_chain_fact_untouched_by_body",
+            "def m(v)\n  return unless v.x.is_a?(String)\n  begin\n    foo\n  rescue\n    v.x.w\n  end\nend\n".to_string(),
+            s,
+            s,
         ),
         (
             "ensure_after_live_rescue",

@@ -28,13 +28,18 @@
 //!
 //! [`branch_terminates`]: crate::exits::branch_terminates
 
-/// The S2b switch's default. Turning it off restores the legacy
-/// `class_narrowing` / `guard_suppression` / `dead` exit predicates
-/// unchanged, so a regression can be shipped dark by flipping this constant
-/// (#1069's flag rule). There is deliberately no environment variable: the
-/// flag changes diagnostics, and a process-global toggle would race
-/// parallel tests.
-pub(crate) const EXITS_SWITCH_DEFAULT: bool = true;
+/// The S2b switch's default. Off restores the legacy `class_narrowing` /
+/// `guard_suppression` / `dead` exit predicates unchanged (#1069's flag rule).
+/// There is deliberately no environment variable: the flag changes
+/// diagnostics, and a process-global toggle would race parallel tests.
+///
+/// OFF: PR #1140 reached review.md's two-round cap with a landing-blocking
+/// item (a rescue-clause chain fact, fixed after round 2 but unreviewed), so
+/// the slice lands dark as a neutral change. Turning it on needs a
+/// fix-confirmation review; the switch-on behaviour is pinned by
+/// `class_narrowing_tests::s2b_if_join_arm_drops_follow_the_reference`, and
+/// the open rows are recorded on epic #1074.
+pub(crate) const EXITS_SWITCH_DEFAULT: bool = false;
 
 #[cfg(test)]
 thread_local! {
