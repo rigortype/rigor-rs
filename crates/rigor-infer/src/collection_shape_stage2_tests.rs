@@ -22,6 +22,33 @@ fn ty_of_last_recv_call(src: &[u8]) -> String {
     name.unwrap_or_else(|| rigor_types::describe(&i, ty))
 }
 
+/// The user-facing type of the LAST receiver-bearing call. Unlike
+/// [`ty_of_last_recv_call`], this does not collapse a refinement/difference
+/// carrier to its erased dispatch class, so it can pin the refinement rows of
+/// rigor-rs#907.
+fn ty_display_of_last_recv_call(src: &[u8]) -> String {
+    let ast = lower(&parse(src));
+    let index = CoreIndex::new();
+    let source = SourceIndex::build(&ast, &index);
+    let scopes = lexical_scopes(&ast);
+    let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+    let mut i = Interner::new();
+    let env = TypeEnv::new();
+    let call_id = ast
+        .iter()
+        .filter_map(|(id, n)| matches!(n, Node::Call { receiver: Some(_), .. }).then_some(id))
+        .last()
+        .unwrap();
+    let ty = typer.type_of(&ast, call_id, &env, &mut i);
+    let resolve = |class: rigor_types::ClassId| {
+        index
+            .class_name_for_id(class)
+            .map(str::to_string)
+            .or_else(|| source.class_name_for_id(class).map(str::to_string))
+    };
+    rigor_types::describe_named(&i, ty, &resolve)
+}
+
 // --- 2a: `Dir.glob` / `Dir.[]` -----------------------------------------
 
 /// FIRE (oracle c02): `Dir.glob(...)` types `Array` on the BLOCK-FREE call
@@ -97,6 +124,38 @@ fn s2c_block_form_and_plain_methods_unchanged() {
     assert_eq!(ty_of_last_recv_call(b"x = 'a:b'.split(':') { |p| p }\n"), "String");
     assert_eq!(ty_of_last_recv_call(b"x = 'a'.upcase\n"), "String");
     assert_eq!(ty_of_last_recv_call(b"x = 'a'.frobnicate_zzz\n"), "Dynamic[top]");
+}
+
+// --- 907: call returns on typed constant receivers -----------------------
+
+/// FIRE (oracle probes in #907): the RBS constant receivers carry their
+/// declared type arguments into method dispatch, and ordinary RBS returns keep
+/// their nilable/bool shape. Master types every one of these `Dynamic[top]`
+/// except `ENV.values_at`, which it over-erases to bare `Array`.
+#[test]
+fn c907_constant_receiver_call_returns_type() {
+    assert_eq!(ty_display_of_last_recv_call(b"x = ENV.fetch(\"X\")\n"), "String");
+    assert_eq!(
+        ty_display_of_last_recv_call(b"x = ENV.values_at(\"X\")\n"),
+        "Array[String?]"
+    );
+    assert_eq!(ty_display_of_last_recv_call(b"x = ARGV.first\n"), "String");
+    assert_eq!(ty_display_of_last_recv_call(b"x = Float::NAN.nan?\n"), "bool");
+}
+
+/// FIRE (oracle probe in #907): `non-empty-string` survives the case
+/// transforms ShapeDispatch knows. Master erases the `RUBY_VERSION` carrier
+/// to plain `String` across the call return.
+#[test]
+fn c907_refinement_survives_string_call_return() {
+    assert_eq!(
+        ty_display_of_last_recv_call(b"x = RUBY_VERSION.upcase\n"),
+        "non-empty-string"
+    );
+    assert_eq!(
+        ty_display_of_last_recv_call(b"x = RUBY_VERSION.downcase\n"),
+        "non-empty-string"
+    );
 }
 
 // --- 2e: `::`-qualified constant paths ----------------------------------
