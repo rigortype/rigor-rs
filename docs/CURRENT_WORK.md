@@ -16,9 +16,13 @@ flow-env unification). Do not pull piecemeal F1a/F1g slices until the
 epics name them.
 - **Flow-env residuals to route, not patch piecemeal**: #1070 callee bot
   over-proof, #1071 decided short-circuit exits, #1072 begin-checkpoint
-  memory, #1073 param container-index bot, #1014 rescue block writes. The
-  `stmt_terminates` / `stmt_exits` / `coll_arm_terminates` syntactic twins
-  still diverge; do not fix one in isolation.
+  memory, #1073 param container-index bot, #1014 rescue block writes.
+- **S2b landed DARK** (#1140, `EXITS_SWITCH_DEFAULT = false`): the
+  class_narrowing / guard_suppression / dead exit sites and class_narrowing's
+  `BeginRescue` arm have two paths; an edit there must keep
+  `s2b_if_join_arm_drops_follow_the_reference` green in both switch states.
+  Turning it on waits on #1078 (chain mention kill + fix-confirmation);
+  S2c #1079 deletes legacy predicates only after that.
 - **Retry-edge residuals**: take #1031 (`eval_retried_begin` wholesale)
   BEFORE piecemeal. Local/ivar replay now sits under the decline overlay —
   do not drop the overlay until alias/block/`||=` are absorbed. Remaining:
