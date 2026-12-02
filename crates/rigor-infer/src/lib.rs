@@ -67,6 +67,7 @@ mod loop_edges;
 mod match_globals;
 mod mutation_content;
 mod nilable;
+mod narrowing;
 mod reach;
 mod range_fold;
 mod record_guards;

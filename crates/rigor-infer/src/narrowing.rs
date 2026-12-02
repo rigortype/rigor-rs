@@ -1,0 +1,1820 @@
+//! ADR-0047 S5: the reference `inference/narrowing.rb` predicate-edge analyser,
+//! in shadow.
+//!
+//! This module is deliberately a *scope* analyser, not a diagnostic consumer.
+//! Given the scope a predicate leaves, it answers the truthy-edge and
+//! falsey-edge scopes for the S5 catalogue: bare truthiness, `!`, `nil?`,
+//! `is_a?` / `kind_of?` / `instance_of?`, `===`, safe navigation, and the
+//! boolean / conditional composition forms. Everything outside that catalogue
+//! is reported unsupported so the evaluator can keep its explicit
+//! `narrowing_edges` defer marker rather than silently guessing.
+
+use std::collections::HashSet;
+
+use rigor_index::ClassOrdering;
+use rigor_parse::{LoweredAst, Node, NodeId, StatementsKind};
+use rigor_types::{Interner, Scalar, Type, TypeId};
+
+use crate::{
+    Typer,
+    scope::{BotGuardSubject, ChainReceiverKind, Scope, combinator_union},
+};
+
+/// The public result of `Narrowing.predicate_scopes`: the two edge scopes and
+/// whether the predicate shape belongs to the portion of the catalogue this
+/// slice ports. An unsupported shape still returns the entry scope twice —
+/// exactly the reference's no-narrowing fallback — but the evaluator records
+/// its defer step so the shadow report can distinguish "ported, no narrowing"
+/// from "not ported yet".
+#[derive(Clone)]
+pub(crate) struct PredicateEdges {
+    pub truthy: Scope,
+    pub falsey: Scope,
+    pub supported: bool,
+}
+
+/// Internal three-way answer. `Identity` and `Unsupported` produce the same
+/// scopes; only the first means "the reference analyser recognises this shape
+/// but has nothing to narrow here".
+enum Analysis {
+    Edges(Scope, Scope),
+    /// Real edge scopes whose construction depended on a subshape outside
+    /// the ported catalogue. They are useful to the shadow evaluator, but
+    /// the public support bit must stay false so the defer marker is honest.
+    PartialEdges(Scope, Scope),
+    Identity,
+    Unsupported,
+}
+
+impl Analysis {
+    fn edges_or_identity(self, scope: &Scope) -> (Scope, Scope) {
+        match self {
+            Self::Edges(truthy, falsey) | Self::PartialEdges(truthy, falsey) => {
+                (truthy, falsey)
+            }
+            Self::Identity | Self::Unsupported => (scope.clone(), scope.clone()),
+        }
+    }
+
+    fn supported(&self) -> bool {
+        !matches!(self, Self::PartialEdges(..) | Self::Unsupported)
+    }
+
+    fn reverse(self) -> Self {
+        match self {
+            Self::Edges(truthy, falsey) => Self::Edges(falsey, truthy),
+            Self::PartialEdges(truthy, falsey) => Self::PartialEdges(falsey, truthy),
+            other => other,
+        }
+    }
+
+    fn with_support(self, supported: bool) -> Self {
+        match (self, supported) {
+            (Self::Edges(truthy, falsey), false) => Self::PartialEdges(truthy, falsey),
+            (other, _) => other,
+        }
+    }
+}
+
+/// One receiver binding a predicate can rewrite (`narrowing.rb`'s
+/// `ReceiverSlot`). Names include sigils for `@ivar` and `$global`; constants
+/// use the reference's spelling key, with a leading `::` preserved.
+#[derive(Clone)]
+struct ReceiverSlot {
+    kind: SlotKind,
+    name: String,
+    current: TypeId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Local,
+    Ivar,
+    Global,
+    Constant,
+}
+
+impl SlotKind {
+    fn bot_subject(self) -> BotGuardSubject {
+        match self {
+            Self::Local => BotGuardSubject::Local,
+            Self::Ivar => BotGuardSubject::Ivar,
+            Self::Global => BotGuardSubject::Global,
+            Self::Constant => BotGuardSubject::Constant,
+        }
+    }
+}
+
+/// The reference analyser, parameterised by the lowered tree and the existing
+/// expression typer. `Typer::type_of` is used only where the reference reads
+/// `scope.type_of` (a chain receiver, an unbound global, or a conditional arm);
+/// it never becomes a consumer of the shadow result.
+pub(crate) struct Narrowing<'a, 'i, 'm> {
+    ast: &'a LoweredAst,
+    typer: &'a Typer<'i>,
+    interner: &'m mut Interner,
+}
+
+impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
+    pub(crate) fn new(
+        ast: &'a LoweredAst,
+        typer: &'a Typer<'i>,
+        interner: &'m mut Interner,
+    ) -> Self {
+        Self {
+            ast,
+            typer,
+            interner,
+        }
+    }
+
+    /// `Narrowing.predicate_scopes` (`narrowing.rb:438`).
+    pub(crate) fn predicate_scopes(&mut self, node: NodeId, scope: &Scope) -> PredicateEdges {
+        let analysis = self.analyse(node, scope);
+        let supported = analysis.supported();
+        let (truthy, falsey) = analysis.edges_or_identity(scope);
+        PredicateEdges {
+            truthy,
+            falsey,
+            supported,
+        }
+    }
+
+    /// `Narrowing.case_when_scopes` (`narrowing.rb:492`) for the S5 class /
+    /// singleton-literal / range / regexp conditions. Numeric literal and
+    /// integer-range refinement are outside S5; when one appears the scopes
+    /// still take the conservative unread-condition answer and `supported` is
+    /// false, so the defer marker remains visible.
+    pub(crate) fn case_when_scopes(
+        &mut self,
+        subject: NodeId,
+        conditions: &[NodeId],
+        scope: &Scope,
+    ) -> (Scope, Scope, bool) {
+        let has_regexp = conditions
+            .iter()
+            .any(|&condition| self.regexp_literal(condition));
+        let Some(slot) = self.case_subject_slot(subject, scope) else {
+            return (scope.clone(), scope.clone(), !has_regexp);
+        };
+        let (body_type, falsey_type, covered) = self.case_when_types(slot.current, conditions);
+        let class_names = self.bot_guard_class_names(conditions);
+        let mut body = self.narrow_guarded_slot(scope, &slot, body_type);
+        body = self.record_bot_guard(body, &slot, body_type, &class_names);
+        let falsey = self.narrow_guarded_slot(scope, &slot, falsey_type);
+        // The subject type half of a regexp condition is present, but
+        // `apply_when_regex_globals` is match-rebinding machinery outside S5.
+        // Keep the conservative global state and leave the clause deferred.
+        (body, falsey, covered && !has_regexp)
+    }
+
+    /// `analyse` / `analyse_shape` (`narrowing.rb:730/:772`). The shapes not
+    /// in the S5 catalogue return `Unsupported`; recognised shapes with no
+    /// binding or a malformed call return `Identity`, matching the reference's
+    /// nil analyser result without hiding that the shape itself was ported.
+    fn analyse(&mut self, node: NodeId, scope: &Scope) -> Analysis {
+        match self.ast.get(node).clone() {
+            Node::Statements {
+                body,
+                kind: StatementsKind::Sequence,
+                ..
+            } => self.analyse_statements(&body, scope),
+            Node::BeginRescue { body, clauses, .. }
+                if clauses.is_empty()
+                    && (self.ast.is_paren_carrier(node) || self.ast.is_else_carrier(node)) =>
+            {
+                self.analyse_statements(&body, scope)
+            }
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+                self.local_truthiness_edges(&name, scope)
+            }
+            Node::InstanceVariableWrite { name, .. } => self.ivar_truthiness_edges(&name, scope),
+            Node::VariableRead { name, .. }
+                if name.starts_with('@') && !name.starts_with("@@") =>
+            {
+                self.ivar_truthiness_edges(&name, scope)
+            }
+            // A global READ goes through `analyse_slot_read`, whose
+            // `narrow_slot` records the pre-guard type. A global WRITE tests
+            // the value just stored and uses the plain write transition.
+            Node::VariableRead { name, .. } if name.starts_with('$') => {
+                self.slot_truthiness_edges(node, scope)
+            }
+            Node::VariableWrite { name, .. } => self.sigilled_write_truthiness_edges(&name, scope),
+            Node::ConstantRead { .. } => self.slot_truthiness_edges(node, scope),
+            Node::Logical {
+                left,
+                right,
+                is_and,
+                ..
+            } => {
+                if is_and {
+                    self.analyse_and(left, right, scope)
+                } else {
+                    self.analyse_or(left, right, scope)
+                }
+            }
+            Node::If { .. } => self.analyse_conditional(node, scope),
+            Node::Call { .. } => self.analyse_call(node, scope),
+            _ => Analysis::Unsupported,
+        }
+    }
+
+    fn analyse_statements(&mut self, body: &[NodeId], scope: &Scope) -> Analysis {
+        let Some(&tail) = body.last() else {
+            return Analysis::Unsupported;
+        };
+        self.analyse(tail, scope)
+    }
+
+    /// `local_truthiness_edges` (`narrowing.rb:1108`): the truthy edge removes
+    /// `nil`/`false`; the falsey edge keeps only them. The optimistic-origin
+    /// mark is a side table S11 owns; the evaluator already records that veto.
+    fn local_truthiness_edges(&mut self, name: &str, scope: &Scope) -> Analysis {
+        let Some(current) = scope.local(name) else {
+            return Analysis::Identity;
+        };
+        let truthy = self.narrow_truthy(current);
+        let falsey = self.narrow_falsey(current);
+        Analysis::Edges(
+            scope.with_local(name, truthy),
+            scope.with_local(name, falsey),
+        )
+    }
+
+    fn ivar_truthiness_edges(&mut self, name: &str, scope: &Scope) -> Analysis {
+        let Some(current) = scope.ivar(name) else {
+            return Analysis::Identity;
+        };
+        let truthy = self.narrow_truthy(current);
+        let falsey = self.narrow_falsey(current);
+        Analysis::Edges(scope.with_ivar(name, truthy), scope.with_ivar(name, falsey))
+    }
+
+    fn slot_truthiness_edges(&mut self, node: NodeId, scope: &Scope) -> Analysis {
+        let Some(slot) = self.receiver_slot(node, scope, SlotMask::GLOBAL_AND_CONSTANT) else {
+            return Analysis::Identity;
+        };
+        let truthy = self.narrow_truthy(slot.current);
+        let falsey = self.narrow_falsey(slot.current);
+        Analysis::Edges(
+            self.narrow_slot(scope, &slot, truthy, false),
+            self.narrow_slot(scope, &slot, falsey, false),
+        )
+    }
+
+    /// Truthiness of the value a cvar/global write leaves. The reference
+    /// deliberately does not include a bare class-variable READ in this
+    /// catalogue, and an ivar write shares the ivar reader above.
+    fn sigilled_write_truthiness_edges(&mut self, name: &str, scope: &Scope) -> Analysis {
+        if name.starts_with("@@") {
+            let Some(current) = scope.cvar(name) else {
+                return Analysis::Identity;
+            };
+            let truthy = self.narrow_truthy(current);
+            let falsey = self.narrow_falsey(current);
+            return Analysis::Edges(scope.with_cvar(name, truthy), scope.with_cvar(name, falsey));
+        }
+        if name.starts_with('$') {
+            let Some(current) = scope.global(name) else {
+                return Analysis::Identity;
+            };
+            let truthy = self.narrow_truthy(current);
+            let falsey = self.narrow_falsey(current);
+            return Analysis::Edges(
+                scope.with_global(name, truthy),
+                scope.with_global(name, falsey),
+            );
+        }
+        if name.starts_with('@') {
+            return self.ivar_truthiness_edges(name, scope);
+        }
+        Analysis::Unsupported
+    }
+
+    /// `analyse_call` restricted to the S5 catalogue. A built-in predicate's
+    /// edges are computed first; for a safe-navigation spelling the non-nil
+    /// receiver proof is then layered over the truthy edge, exactly as
+    /// `apply_safe_nav_non_nil` does in the reference.
+    fn analyse_call(&mut self, node: NodeId, scope: &Scope) -> Analysis {
+        let Node::Call {
+            receiver: Some(receiver),
+            method,
+            args,
+            block_body,
+            safe_nav,
+            ..
+        } = self.ast.get(node).clone()
+        else {
+            return Analysis::Unsupported;
+        };
+        if !block_body.is_empty() {
+            return Analysis::Identity;
+        }
+
+        let recognised_builtin = matches!(
+            method.as_str(),
+            "nil?" | "!" | "is_a?" | "kind_of?" | "instance_of?" | "==="
+        );
+        let builtin = match method.as_str() {
+            "nil?" if args.is_empty() => self.analyse_nil_predicate(receiver, scope),
+            "!" if args.is_empty() && !safe_nav => self.analyse(receiver, scope).reverse(),
+            "is_a?" | "kind_of?" => {
+                self.analyse_class_predicate(node, receiver, &args, scope, false)
+            }
+            "instance_of?" => self.analyse_class_predicate(node, receiver, &args, scope, true),
+            "===" => self.analyse_case_equality_predicate(node, receiver, &args, scope),
+            "==" | "!=" => self
+                .analyse_safe_nav_chain_equality(node, receiver, &args, scope, &method)
+                .unwrap_or(Analysis::Unsupported),
+            _ => Analysis::Unsupported,
+        };
+        if matches!(builtin, Analysis::Edges(_, _) | Analysis::PartialEdges(_, _)) {
+            return self.apply_safe_nav_non_nil(receiver, scope, builtin, safe_nav);
+        }
+
+        // A built-in analyser returning nil is not the end of dispatch: the
+        // reference then tries the safe-navigation receiver/chain proofs.
+        // `backup&.user.nil?` is the canonical shape — the `nil?` analyser
+        // cannot rebind the chain itself, but the truthy chain proof can
+        // still narrow the safe-navigation root on the opposite edge.
+        if let Some(analysis) = self.analyse_safe_nav_receiver(receiver, scope, safe_nav) {
+            return analysis;
+        }
+        if safe_nav || matches!(self.ast.get(receiver), Node::Call { .. }) {
+            if let Some(analysis) = self.analyse_safe_nav_chain(node, scope) {
+                return analysis;
+            }
+        }
+        if recognised_builtin {
+            Analysis::Identity
+        } else {
+            Analysis::Unsupported
+        }
+    }
+
+    /// `x.nil?` on any receiver slot (`analyse_nil_predicate`, narrowing.rb:3677).
+    fn analyse_nil_predicate(&mut self, receiver: NodeId, scope: &Scope) -> Analysis {
+        let Some(slot) = self.receiver_slot(receiver, scope, SlotMask::ALL) else {
+            return Analysis::Identity;
+        };
+        let nil = self.narrow_nil(slot.current);
+        let non_nil = self.narrow_non_nil(slot.current);
+        Analysis::Edges(
+            self.narrow_slot(scope, &slot, nil, false),
+            self.narrow_slot(scope, &slot, non_nil, false),
+        )
+    }
+
+    /// `recv.is_a?(C)` / `kind_of?` / `instance_of?` (`analyse_class_predicate`,
+    /// narrowing.rb:2609). Local receivers rebind the local; global/constant
+    /// and ivar receivers use their guarded side tables; stable one-hop chains
+    /// write the chain-narrowing table.
+    fn analyse_class_predicate(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+        scope: &Scope,
+        exact: bool,
+    ) -> Analysis {
+        if args.len() != 1 {
+            return Analysis::Identity;
+        }
+        let Some(class_name) = self.rooted_class_predicate_name(args[0], node) else {
+            return Analysis::Identity;
+        };
+        match self.ast.get(receiver) {
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+                let name = name.clone();
+                let Some(current) = scope.local(&name) else {
+                    return Analysis::Identity;
+                };
+                let slot = ReceiverSlot {
+                    kind: SlotKind::Local,
+                    name,
+                    current,
+                };
+                self.class_slot_scopes(scope, &slot, &class_name, exact)
+            }
+            Node::Call { .. } => {
+                let Some((kind, receiver_name, method_name)) = self.stable_chain_address(receiver)
+                else {
+                    return Analysis::Identity;
+                };
+                let current = self.type_of_node(receiver, scope);
+                let truthy = self.narrow_class(current, &class_name, exact);
+                let falsey = self.narrow_not_class(current, &class_name, exact);
+                Analysis::Edges(
+                    scope.with_method_chain_narrowing(kind, &receiver_name, &method_name, truthy),
+                    scope.with_method_chain_narrowing(kind, &receiver_name, &method_name, falsey),
+                )
+            }
+            _ => {
+                let Some(slot) = self.receiver_slot(receiver, scope, SlotMask::CLASS_GUARD) else {
+                    return Analysis::Identity;
+                };
+                self.class_slot_scopes(scope, &slot, &class_name, exact)
+            }
+        }
+    }
+
+    /// `[truthy, falsey]` for a class guard over one slot (`class_slot_scopes`).
+    fn class_slot_scopes(
+        &mut self,
+        scope: &Scope,
+        slot: &ReceiverSlot,
+        class_name: &str,
+        exact: bool,
+    ) -> Analysis {
+        let truthy = self.narrow_class(slot.current, class_name, exact);
+        let falsey = self.narrow_not_class(slot.current, class_name, exact);
+        let truthy_scope = self.narrow_guarded_slot(scope, slot, truthy);
+        let truthy_scope =
+            self.record_bot_guard(truthy_scope, slot, truthy, &[class_name.to_string()]);
+        let falsey_scope = self.narrow_guarded_slot(scope, slot, falsey);
+        Analysis::Edges(truthy_scope, falsey_scope)
+    }
+
+    /// `===` (`analyse_case_equality_predicate`, narrowing.rb:2868). The class
+    /// receiver form is `is_a?` with the operands transposed. Range and regexp
+    /// literal receivers have only a truthy-edge refinement in the reference;
+    /// the falsey edge keeps the entry type.
+    fn analyse_case_equality_predicate(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+        scope: &Scope,
+    ) -> Analysis {
+        if args.len() != 1 {
+            return Analysis::Identity;
+        }
+        let arg = args[0];
+        let _ = node; // the receiver shape, not the call span, drives the forms below
+        match self.ast.get(arg) {
+            Node::LocalVariableRead { name, .. } => {
+                let name = name.clone();
+                let Some(current) = scope.local(&name) else {
+                    return Analysis::Identity;
+                };
+                self.analyse_case_equality_receiver(receiver, scope, &name, current)
+            }
+            Node::Call { .. } => {
+                let Some(class_name) = self.lexical_class_name(receiver) else {
+                    return Analysis::Identity;
+                };
+                let Some((kind, receiver_name, method_name)) = self.stable_chain_address(arg)
+                else {
+                    return Analysis::Identity;
+                };
+                let current = self.type_of_node(arg, scope);
+                let truthy = self.narrow_class(current, &class_name, false);
+                let falsey = self.narrow_not_class(current, &class_name, false);
+                Analysis::Edges(
+                    scope.with_method_chain_narrowing(kind, &receiver_name, &method_name, truthy),
+                    scope.with_method_chain_narrowing(kind, &receiver_name, &method_name, falsey),
+                )
+            }
+            _ => {
+                let Some(class_name) = self.lexical_class_name(receiver) else {
+                    return Analysis::Identity;
+                };
+                let Some(slot) = self.receiver_slot(arg, scope, SlotMask::CLASS_GUARD) else {
+                    return Analysis::Identity;
+                };
+                self.class_slot_scopes(scope, &slot, &class_name, false)
+            }
+        }
+    }
+
+    fn analyse_case_equality_receiver(
+        &mut self,
+        receiver: NodeId,
+        scope: &Scope,
+        local_name: &str,
+        current: TypeId,
+    ) -> Analysis {
+        if let Some(class_name) = self.lexical_class_name(receiver) {
+            let slot = ReceiverSlot {
+                kind: SlotKind::Local,
+                name: local_name.to_string(),
+                current,
+            };
+            return self.class_slot_scopes(scope, &slot, &class_name, false);
+        }
+        if self.regexp_literal(receiver) {
+            let narrowed = self.regexp_case_equality_type(current);
+            return Analysis::Edges(scope.with_local(local_name, narrowed), scope.clone());
+        }
+        if matches!(self.ast.get(receiver), Node::IntegerLit { .. })
+            && self.integer_rooted_type(current)
+        {
+            return Analysis::Unsupported;
+        }
+        let Some(target_class) = self.case_equality_target_class(receiver) else {
+            return Analysis::Identity;
+        };
+        let narrowed = self.narrow_class(current, &target_class, false);
+        Analysis::Edges(
+            scope.with_local(local_name, narrowed),
+            scope.with_local(local_name, current),
+        )
+    }
+
+    fn analysed_edges(
+        &mut self,
+        node: NodeId,
+        scope: &Scope,
+    ) -> (Scope, Scope, bool) {
+        let analysis = self.analyse(node, scope);
+        let supported = analysis.supported();
+        let (truthy, falsey) = analysis.edges_or_identity(scope);
+        (truthy, falsey, supported)
+    }
+
+    /// `analyse_and` (`narrowing.rb:4066`): truthy is the right operand's
+    /// truthy edge under the left truthy edge; falsey joins the skipped-left
+    /// edge with the ran-but-falsey right edge.
+    fn analyse_and(&mut self, left: NodeId, right: NodeId, scope: &Scope) -> Analysis {
+        let (truthy_left, falsey_left, left_supported) = self.analysed_edges(left, scope);
+        let (truthy_right, falsey_right, right_supported) =
+            self.analysed_edges(right, &truthy_left);
+        // Scope#join is the plain per-field union; the nil-injecting branch
+        // join is only for control-flow arms, not live boolean edges.
+        let falsey = falsey_left.join(&falsey_right, self.interner);
+        Analysis::Edges(truthy_right, falsey).with_support(left_supported && right_supported)
+    }
+
+    /// `analyse_or` (`narrowing.rb:4075`): truthy joins the skipped-left and
+    /// ran-truthy-right paths; falsey is the right operand's falsey edge.
+    fn analyse_or(&mut self, left: NodeId, right: NodeId, scope: &Scope) -> Analysis {
+        let (truthy_left, falsey_left, left_supported) = self.analysed_edges(left, scope);
+        let (truthy_right, falsey_right, right_supported) =
+            self.analysed_edges(right, &falsey_left);
+        Analysis::Edges(truthy_left.join(&truthy_right, self.interner), falsey_right)
+            .with_support(left_supported && right_supported)
+    }
+
+    /// `analyse_conditional` (`narrowing.rb:4110`), for an `if`/`unless` used
+    /// as a predicate operand. The depth cap is the reference's
+    /// `CONDITIONAL_GUARD_DEPTH = 2`; optimistic-origin vetoes stay on the
+    /// evaluator's existing side-table defer.
+    fn analyse_conditional(&mut self, node: NodeId, scope: &Scope) -> Analysis {
+        if self.conditional_guard_height(node) > 2 {
+            return Analysis::Identity;
+        }
+        let Node::If {
+            predicate,
+            then_body,
+            else_body,
+            is_unless,
+            ..
+        } = self.ast.get(node).clone()
+        else {
+            return Analysis::Unsupported;
+        };
+        let (truthy_p, falsey_p, predicate_supported) = self.analysed_edges(predicate, scope);
+        let (then_entry, else_entry) = if is_unless {
+            (falsey_p, truthy_p)
+        } else {
+            (truthy_p, falsey_p)
+        };
+        let then_edges = self.settled_body_edges(&then_body, &then_entry);
+        let else_edges = self.settled_body_edges(&else_body, &else_entry);
+        let truthy = self.join_live_edges(then_edges.truthy, else_edges.truthy);
+        let falsey = self.join_live_edges(then_edges.falsey, else_edges.falsey);
+        if truthy.is_none() && falsey.is_none() {
+            return Analysis::Identity;
+        }
+        Analysis::Edges(
+            truthy.unwrap_or_else(|| scope.clone()),
+            falsey.unwrap_or_else(|| scope.clone()),
+        )
+        .with_support(predicate_supported && then_edges.supported && else_edges.supported)
+    }
+
+    fn settled_body_edges(&mut self, body: &[NodeId], scope: &Scope) -> OptionalEdges {
+        if body.is_empty() {
+            return OptionalEdges {
+                truthy: None,
+                falsey: Some(scope.clone()),
+                supported: true,
+            };
+        }
+        let tail = *body.last().expect("non-empty body");
+        let (truthy, falsey, supported) = self.analysed_edges(tail, scope);
+        let env = scope.type_env();
+        let ty = self.typer.type_of(self.ast, tail, &env, self.interner);
+        match self.predicate_certainty(ty) {
+            Some(true) => OptionalEdges {
+                truthy: Some(truthy),
+                falsey: None,
+                supported,
+            },
+            Some(false) => OptionalEdges {
+                truthy: None,
+                falsey: Some(falsey),
+                supported,
+            },
+            None => OptionalEdges {
+                truthy: Some(truthy),
+                falsey: Some(falsey),
+                supported,
+            },
+        }
+    }
+
+    fn join_live_edges(&mut self, left: Option<Scope>, right: Option<Scope>) -> Option<Scope> {
+        match (left, right) {
+            (None, right) => right,
+            (left, None) => left,
+            (Some(left), Some(right)) => Some(left.join(&right, self.interner)),
+        }
+    }
+
+    fn conditional_guard_height(&self, node: NodeId) -> usize {
+        match self.ast.get(node) {
+            Node::If {
+                predicate,
+                then_body,
+                else_body,
+                ..
+            } => {
+                1 + [*predicate]
+                    .into_iter()
+                    .chain(then_body.iter().copied())
+                    .chain(else_body.iter().copied())
+                    .map(|child| self.conditional_guard_height(child))
+                    .max()
+                    .unwrap_or(0)
+            }
+            Node::Statements { body, .. } | Node::BeginRescue { body, .. } => body
+                .last()
+                .map_or(0, |tail| self.conditional_guard_height(*tail)),
+            Node::Logical { left, right, .. } => self
+                .conditional_guard_height(*left)
+                .max(self.conditional_guard_height(*right)),
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                ..
+            } if method == "!" => self.conditional_guard_height(*receiver),
+            _ => 0,
+        }
+    }
+
+    /// `v&.foo`: a truthy result proves the direct receiver non-nil. The
+    /// falsey edge is unchanged — it can mean either a nil receiver or a
+    /// falsey method result.
+    fn analyse_safe_nav_receiver(
+        &mut self,
+        receiver: NodeId,
+        scope: &Scope,
+        safe_nav: bool,
+    ) -> Option<Analysis> {
+        if !safe_nav {
+            return None;
+        }
+        let narrowed = self.non_nil_slot_scope(receiver, scope)?;
+        Some(Analysis::Edges(narrowed, scope.clone()))
+    }
+
+    /// Layer a safe-navigation receiver's non-nil proof over an existing
+    /// predicate result (`apply_safe_nav_non_nil`, narrowing.rb:4038).
+    fn apply_safe_nav_non_nil(
+        &mut self,
+        receiver: NodeId,
+        scope: &Scope,
+        edges: Analysis,
+        safe_nav: bool,
+    ) -> Analysis {
+        if !safe_nav {
+            return edges;
+        }
+        let (truthy, falsey, partial) = match edges {
+            Analysis::Edges(truthy, falsey) => (truthy, falsey, false),
+            Analysis::PartialEdges(truthy, falsey) => (truthy, falsey, true),
+            other => return other,
+        };
+        let unchanged = |truthy, falsey| {
+            if partial {
+                Analysis::PartialEdges(truthy, falsey)
+            } else {
+                Analysis::Edges(truthy, falsey)
+            }
+        };
+        let Some(slot) = self.receiver_slot(receiver, scope, SlotMask::ALL) else {
+            return unchanged(truthy, falsey);
+        };
+        let non_nil = self.narrow_non_nil(slot.current);
+        if non_nil == slot.current {
+            return unchanged(truthy, falsey);
+        }
+        unchanged(self.narrow_slot(&truthy, &slot, non_nil, false), falsey)
+    }
+
+    /// The chain form (`analyse_safe_nav_chain`, narrowing.rb:3871): a truthy
+    /// suffix result can prove the safe-navigation root non-nil when every
+    /// inner suffix either raises on nil or is documented falsey on nil.
+    fn analyse_safe_nav_chain(&mut self, node: NodeId, scope: &Scope) -> Option<Analysis> {
+        let (receiver, suffixes) = self.safe_nav_chain(node, false)?;
+        let edge = self.safe_nav_chain_edge(&suffixes)?;
+        let narrowed = self.non_nil_slot_scope(receiver, scope)?;
+        Some(match edge {
+            EdgePolarity::Truthy => Analysis::Edges(narrowed, scope.clone()),
+            EdgePolarity::Falsey => Analysis::Edges(scope.clone(), narrowed),
+        })
+    }
+
+    /// `x&.y == non_nil` / `!=` (`analyse_safe_nav_chain_equality`, narrowing.rb:3948).
+    fn analyse_safe_nav_chain_equality(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+        scope: &Scope,
+        method: &str,
+    ) -> Option<Analysis> {
+        if args.len() != 1 {
+            return None;
+        }
+        let (root, suffixes) = self.safe_nav_chain(receiver, true)?;
+        if !suffixes.iter().all(|name| !self.nilclass_method(name)) {
+            return None;
+        }
+        let other_type = self.type_of_node(args[0], scope);
+        if !self.provably_non_nil_type(other_type) {
+            return None;
+        }
+        let narrowed = self.non_nil_slot_scope(root, scope)?;
+        let _ = node;
+        Some(if method == "==" {
+            Analysis::Edges(narrowed, scope.clone())
+        } else {
+            Analysis::Edges(scope.clone(), narrowed)
+        })
+    }
+
+    /// Walk outer plain-call suffixes down to the `&.` link. `suffixes` is
+    /// outermost-first, as in the reference. The root must be a direct slot
+    /// read; otherwise a scope cannot rewrite it.
+    fn safe_nav_chain(&self, node: NodeId, allow_bare: bool) -> Option<(NodeId, Vec<String>)> {
+        let mut suffixes = Vec::new();
+        let mut current = node;
+        loop {
+            let Node::Call {
+                receiver: Some(receiver),
+                method,
+                args,
+                block_body,
+                safe_nav,
+                ..
+            } = self.ast.get(current).clone()
+            else {
+                return None;
+            };
+            if safe_nav {
+                if suffixes.is_empty() && !allow_bare {
+                    return None;
+                }
+                return match self.ast.get(receiver) {
+                    Node::LocalVariableRead { .. }
+                    | Node::VariableRead { .. }
+                    | Node::ConstantRead { .. } => Some((receiver, suffixes)),
+                    _ => None,
+                };
+            }
+            if !args.is_empty() || !block_body.is_empty() {
+                return None;
+            }
+            suffixes.push(method);
+            current = receiver;
+        }
+    }
+
+    fn safe_nav_chain_edge(&self, suffixes: &[String]) -> Option<EdgePolarity> {
+        let (outermost, inner) = suffixes.split_first()?;
+        if !inner.iter().all(|name| !self.nilclass_method(name)) {
+            return None;
+        }
+        if outermost == "nil?" {
+            return Some(EdgePolarity::Falsey);
+        }
+        if outermost == "present?" {
+            return Some(EdgePolarity::Truthy);
+        }
+        if !self.nilclass_method(outermost) {
+            return Some(EdgePolarity::Truthy);
+        }
+        None
+    }
+
+    fn nilclass_method(&self, method: &str) -> bool {
+        // The reference treats a lookup failure as present (the declining
+        // answer). CoreIndex is complete for NilClass in normal builds, so a
+        // plain negative is usable here; a missing index means no proof.
+        self.typer.index.class_has_method("NilClass", method)
+    }
+
+    /// The scope with the receiver slot narrowed to its non-nil fragment, or
+    /// `None` when the receiver is not a slot or no nil can be removed.
+    fn non_nil_slot_scope(&mut self, receiver: NodeId, scope: &Scope) -> Option<Scope> {
+        let slot = self.receiver_slot(receiver, scope, SlotMask::ALL)?;
+        let non_nil = self.narrow_non_nil(slot.current);
+        (non_nil != slot.current).then(|| self.narrow_slot(scope, &slot, non_nil, false))
+    }
+
+    /// `receiver_slot` (`narrowing.rb:1209`). A local/ivar must be bound. An
+    /// unbound global or constant reads through `scope.type_of`, as in the
+    /// reference; in this shadow evaluator that is usually Dynamic.
+    fn receiver_slot(
+        &mut self,
+        node: NodeId,
+        scope: &Scope,
+        kinds: SlotMask,
+    ) -> Option<ReceiverSlot> {
+        match self.ast.get(node) {
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. }
+                if kinds.local =>
+            {
+                scope.local(name).map(|current| ReceiverSlot {
+                    kind: SlotKind::Local,
+                    name: name.clone(),
+                    current,
+                })
+            }
+            Node::VariableRead { name, .. } | Node::InstanceVariableWrite { name, .. }
+                if name.starts_with('@') && !name.starts_with("@@") && kinds.ivar =>
+            {
+                scope.ivar(name).map(|current| ReceiverSlot {
+                    kind: SlotKind::Ivar,
+                    name: name.clone(),
+                    current,
+                })
+            }
+            Node::VariableRead { name, .. } | Node::VariableWrite { name, .. }
+                if name.starts_with('$') && kinds.global =>
+            {
+                let name = name.clone();
+                let current = match scope.global(&name) {
+                    Some(current) => current,
+                    None => self.type_of_node(node, scope),
+                };
+                Some(ReceiverSlot {
+                    kind: SlotKind::Global,
+                    name,
+                    current,
+                })
+            }
+            Node::ConstantRead { .. } if kinds.constant => {
+                let key = self.constant_key(node)?;
+                let current = match scope.constant_narrowing(&key) {
+                    Some(current) => current,
+                    None => self.type_of_node(node, scope),
+                };
+                Some(ReceiverSlot {
+                    kind: SlotKind::Constant,
+                    name: key,
+                    current,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `narrow_slot`: rebind a local, and use the guard-record forms for a
+    /// narrowed global or constant. `guarded` selects the class-guard ivar
+    /// form (`narrow_guarded_slot`); truthiness/nil/safe-nav ivar guards use
+    /// the unrecorded write form.
+    fn narrow_slot(
+        &mut self,
+        scope: &Scope,
+        slot: &ReceiverSlot,
+        ty: TypeId,
+        guarded: bool,
+    ) -> Scope {
+        match slot.kind {
+            SlotKind::Local => scope.with_local(&slot.name, ty),
+            SlotKind::Ivar if guarded => {
+                if ty == slot.current {
+                    scope.clone()
+                } else {
+                    scope.with_guarded_ivar(&slot.name, ty, slot.current)
+                }
+            }
+            SlotKind::Ivar => scope.with_ivar(&slot.name, ty),
+            SlotKind::Global => {
+                if ty == slot.current {
+                    scope.clone()
+                } else {
+                    let record = !matches!(slot.name.as_str(), "$_" | "$~" | "$!" | "$@");
+                    scope.with_guarded_global(&slot.name, ty, slot.current, record)
+                }
+            }
+            SlotKind::Constant => {
+                if ty == slot.current {
+                    scope.clone()
+                } else {
+                    scope.with_constant_narrowing(&slot.name, ty, slot.current)
+                }
+            }
+        }
+    }
+
+    fn narrow_guarded_slot(&mut self, scope: &Scope, slot: &ReceiverSlot, ty: TypeId) -> Scope {
+        self.narrow_slot(scope, slot, ty, true)
+    }
+
+    fn record_bot_guard(
+        &mut self,
+        scope: Scope,
+        slot: &ReceiverSlot,
+        ty: TypeId,
+        class_names: &[String],
+    ) -> Scope {
+        if matches!(self.interner.get(ty), Type::Bottom) && !class_names.is_empty() {
+            scope.with_bot_guard_classes(slot.kind.bot_subject(), &slot.name, class_names)
+        } else {
+            scope
+        }
+    }
+
+    /// A stable single-hop chain `<local/ivar>.<method>` with no arguments or
+    /// block (`stable_chain_address`, narrowing.rb:2750).
+    fn stable_chain_address(&self, chain: NodeId) -> Option<(ChainReceiverKind, String, String)> {
+        stable_chain_address(self.ast, chain)
+    }
+
+    // ---------------------------------------------------------------------
+    // Type-level narrowing primitives (`narrowing.rb:93-399`).
+
+    /// `narrow_truthy`: remove exactly the Ruby-falsey inhabitants.
+    pub(crate) fn narrow_truthy(&mut self, ty: TypeId) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => {
+                self.interner.bottom()
+            }
+            Type::Nominal { .. } if self.falsey_nominal_type(ty) => self.interner.bottom(),
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_truthy(member))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            _ => ty,
+        }
+    }
+
+    /// `narrow_falsey`: keep exactly the Ruby-falsey inhabitants. Top/Dynamic
+    /// stay conservative; truthy-only structural carriers collapse to Bot.
+    pub(crate) fn narrow_falsey(&mut self, ty: TypeId) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => ty,
+            Type::Constant(_) => self.interner.bottom(),
+            Type::Nominal { .. } => {
+                if self.falsey_nominal_type(ty) {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_falsey(member))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_) => self.interner.bottom(),
+            _ => ty,
+        }
+    }
+
+    /// `narrow_nil`: Top/Dynamic narrow to Constant[nil]; carriers that cannot
+    /// inhabit nil collapse to Bot.
+    pub(crate) fn narrow_nil(&mut self, ty: TypeId) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(Scalar::Nil) => ty,
+            Type::Constant(_) => self.interner.bottom(),
+            Type::Nominal { .. } => {
+                if self.nominal_class_name(ty).as_deref() == Some("NilClass") {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_nil(member))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            Type::Dynamic(_) | Type::Top => self.interner.nil(),
+            Type::Bottom => ty,
+            _ => self.interner.bottom(),
+        }
+    }
+
+    /// `narrow_non_nil`: remove only the nil inhabitants; false is not nil.
+    pub(crate) fn narrow_non_nil(&mut self, ty: TypeId) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(Scalar::Nil) => self.interner.bottom(),
+            Type::Nominal { .. } if self.nominal_class_name(ty).as_deref() == Some("NilClass") => {
+                self.interner.bottom()
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_non_nil(member))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            _ => ty,
+        }
+    }
+
+    /// `Narrowing.predicate_certainty`: `Some(true)` when no inhabitant is
+    /// falsey, `Some(false)` when no inhabitant is truthy, otherwise `None`.
+    fn predicate_certainty(&mut self, ty: TypeId) -> Option<bool> {
+        if matches!(self.interner.get(ty), Type::Bottom) {
+            return None;
+        }
+        let truthy_narrowed = self.narrow_truthy(ty);
+        let falsey_narrowed = self.narrow_falsey(ty);
+        let truthy_bot = matches!(self.interner.get(truthy_narrowed), Type::Bottom);
+        let falsey_bot = matches!(self.interner.get(falsey_narrowed), Type::Bottom);
+        if truthy_bot && !falsey_bot {
+            Some(false)
+        } else if !truthy_bot && falsey_bot {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Positive class-membership narrowing (`narrow_class`, narrowing.rb:344).
+    fn narrow_class(&mut self, ty: TypeId, class_name: &str, exact: bool) -> TypeId {
+        self.narrow_class_polarity(ty, class_name, exact, true)
+    }
+
+    /// Negative class-membership narrowing (`narrow_not_class`, narrowing.rb:370).
+    fn narrow_not_class(&mut self, ty: TypeId, class_name: &str, exact: bool) -> TypeId {
+        self.narrow_class_polarity(ty, class_name, exact, false)
+    }
+
+    fn narrow_class_polarity(
+        &mut self,
+        ty: TypeId,
+        class_name: &str,
+        exact: bool,
+        positive: bool,
+    ) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(_) => self.narrow_constant_class(ty, class_name, exact, positive),
+            Type::Nominal { .. } => self.narrow_nominal_class(ty, class_name, exact, positive),
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_class_polarity(member, class_name, exact, positive))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            Type::Tuple(_) => self.narrow_shape_class(ty, "Array", class_name, exact, positive),
+            Type::HashShape(_) => self.narrow_shape_class(ty, "Hash", class_name, exact, positive),
+            Type::Singleton(_) => self.narrow_singleton_class(ty, class_name, exact, positive),
+            Type::Dynamic(_) | Type::Top if positive => self.nominal_or_untyped(class_name),
+            _ => ty,
+        }
+    }
+
+    fn narrow_constant_class(
+        &mut self,
+        ty: TypeId,
+        class_name: &str,
+        exact: bool,
+        positive: bool,
+    ) -> TypeId {
+        let Some(ruby_class) = self.constant_class_name(ty) else {
+            return if positive { ty } else { ty };
+        };
+        if positive {
+            if self.subclass_of(ruby_class, class_name, exact) {
+                ty
+            } else if self.declines_bot(ruby_class, class_name, exact) {
+                self.interner.untyped()
+            } else {
+                self.interner.bottom()
+            }
+        } else if self.subclass_of(ruby_class, class_name, exact) {
+            self.interner.bottom()
+        } else {
+            ty
+        }
+    }
+
+    fn narrow_nominal_class(
+        &mut self,
+        ty: TypeId,
+        class_name: &str,
+        exact: bool,
+        positive: bool,
+    ) -> TypeId {
+        let Some(nominal_name) = self.nominal_class_name(ty) else {
+            return ty;
+        };
+        if positive {
+            if nominal_name == class_name {
+                return ty;
+            }
+            if exact {
+                if self.is_module(class_name) {
+                    return self.interner.bottom();
+                }
+                return if self.class_ordering(&nominal_name, class_name)
+                    == ClassOrdering::Superclass
+                {
+                    self.nominal_or_untyped(class_name)
+                } else {
+                    self.interner.bottom()
+                };
+            }
+            match self.class_ordering(&nominal_name, class_name) {
+                ClassOrdering::Superclass => self.nominal_or_untyped(class_name),
+                ClassOrdering::Disjoint => self.interner.bottom(),
+                ClassOrdering::Equal | ClassOrdering::Subclass => ty,
+                ClassOrdering::Unknown => self.interner.untyped(),
+            }
+        } else {
+            if nominal_name == class_name {
+                return self.interner.bottom();
+            }
+            if exact {
+                return ty;
+            }
+            match self.class_ordering(&nominal_name, class_name) {
+                ClassOrdering::Equal | ClassOrdering::Subclass => self.interner.bottom(),
+                _ => ty,
+            }
+        }
+    }
+
+    fn narrow_shape_class(
+        &mut self,
+        ty: TypeId,
+        projected_class: &str,
+        class_name: &str,
+        exact: bool,
+        positive: bool,
+    ) -> TypeId {
+        if positive {
+            if self.subclass_of(projected_class, class_name, exact) {
+                ty
+            } else if self.declines_bot(projected_class, class_name, exact) {
+                self.interner.untyped()
+            } else {
+                self.interner.bottom()
+            }
+        } else if self.subclass_of(projected_class, class_name, exact) {
+            self.interner.bottom()
+        } else {
+            ty
+        }
+    }
+
+    fn narrow_singleton_class(
+        &mut self,
+        ty: TypeId,
+        class_name: &str,
+        exact: bool,
+        positive: bool,
+    ) -> TypeId {
+        if positive {
+            if self.subclass_of("Class", class_name, exact) {
+                return ty;
+            }
+            if self.declines_bot("Class", class_name, exact) {
+                return self.interner.untyped();
+            }
+            if self.singleton_extend_declines_bot(ty, class_name, exact) {
+                return self.interner.untyped();
+            }
+            self.interner.bottom()
+        } else if self.subclass_of("Class", class_name, exact) {
+            self.interner.bottom()
+        } else {
+            ty
+        }
+    }
+
+    /// The project-source half of `singleton_extend_declines_bot?`. The port's
+    /// CoreIndex does not yet expose RBS `extend` edges; those remain coverage
+    /// loss inside the shadow report, never a production diagnostic.
+    fn singleton_extend_declines_bot(&mut self, ty: TypeId, class_name: &str, exact: bool) -> bool {
+        if exact {
+            return false;
+        }
+        let Type::Singleton(class) = self.interner.get(ty).clone() else {
+            return false;
+        };
+        let Some(singleton_name) = self.class_name_for_id(class) else {
+            return false;
+        };
+        self.typer
+            .source
+            .extended_names(&singleton_name)
+            .into_iter()
+            .any(|module| {
+                matches!(
+                    self.class_ordering(&module, class_name),
+                    ClassOrdering::Equal | ClassOrdering::Subclass | ClassOrdering::Unknown
+                )
+            })
+    }
+
+    fn subclass_of(&mut self, ruby_class: &str, target: &str, exact: bool) -> bool {
+        if exact {
+            return ruby_class == target;
+        }
+        matches!(
+            self.class_ordering(ruby_class, target),
+            ClassOrdering::Equal | ClassOrdering::Subclass
+        )
+    }
+
+    fn declines_bot(&mut self, ruby_class: &str, target: &str, exact: bool) -> bool {
+        !exact && self.class_ordering(ruby_class, target) == ClassOrdering::Unknown
+    }
+
+    fn class_ordering(&self, lhs: &str, rhs: &str) -> ClassOrdering {
+        if lhs == rhs {
+            ClassOrdering::Equal
+        } else {
+            self.typer.index.class_ordering(lhs, rhs)
+        }
+    }
+
+    fn is_module(&self, class_name: &str) -> bool {
+        self.typer.index.is_module(class_name)
+            || self.typer.index.is_qualified_module(class_name)
+            || self.typer.source.project_declares_module(class_name) == Some(true)
+    }
+
+    // ---------------------------------------------------------------------
+    // `case`/`when` type accumulation.
+
+    fn case_subject_slot(&mut self, subject: NodeId, scope: &Scope) -> Option<ReceiverSlot> {
+        match self.ast.get(subject) {
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+                scope.local(name).map(|current| ReceiverSlot {
+                    kind: SlotKind::Local,
+                    name: name.clone(),
+                    current,
+                })
+            }
+            Node::InstanceVariableWrite { name, .. } => {
+                scope.ivar(name).map(|current| ReceiverSlot {
+                    kind: SlotKind::Ivar,
+                    name: name.clone(),
+                    current,
+                })
+            }
+            _ => self.receiver_slot(subject, scope, SlotMask::ALL),
+        }
+    }
+
+    fn case_when_types(
+        &mut self,
+        current: TypeId,
+        conditions: &[NodeId],
+    ) -> (TypeId, TypeId, bool) {
+        let mut truthy_members = Vec::new();
+        let mut falsey_type = current;
+        let mut fully_narrowable = true;
+        let mut unread = false;
+
+        for &condition in conditions {
+            // Integer literal/range refinement is the numeric predicate
+            // family S5 explicitly does not port. For an integer-rooted
+            // subject the reference does not use the broad `Numeric` class
+            // answer (its falsey edge is deliberately not `not-Numeric`), so
+            // treating the condition as a class test here would be wrong
+            // rather than merely imprecise. Leave it unread and deferred.
+            if self.integer_refinement_condition(condition) && self.integer_rooted_type(current) {
+                unread = true;
+                fully_narrowable = false;
+                continue;
+            }
+            if self.regexp_literal(condition) {
+                let truthy = self.regexp_case_equality_type(current);
+                truthy_members.push(truthy);
+                continue;
+            }
+            if let Some(target) = self.when_condition_class(condition) {
+                let truthy = self.narrow_class(current, &target, false);
+                let falsey = self.narrow_not_class(falsey_type, &target, false);
+                truthy_members.push(truthy);
+                falsey_type = falsey;
+                continue;
+            }
+            unread = true;
+            fully_narrowable = false;
+        }
+
+        let body = if truthy_members.is_empty() {
+            current
+        } else if unread {
+            self.interner.untyped()
+        } else {
+            self.union_members(truthy_members)
+        };
+        let next = if fully_narrowable {
+            falsey_type
+        } else {
+            current
+        };
+        (body, next, !unread)
+    }
+
+    /// The class list `record_bot_guard` receives. The reference builds it
+    /// from static class names and `case_equality_target_class` alone; one
+    /// unread condition (including a bare nil/true/false literal, whose value
+    /// narrowing is not a class guard verdict) vetoes the record entirely.
+    fn bot_guard_class_names(&mut self, conditions: &[NodeId]) -> Vec<String> {
+        let mut names = Vec::new();
+        for &condition in conditions {
+            let name = self.lexical_class_name(condition).or_else(|| {
+                if self.regexp_literal(condition) {
+                    Some("String".to_string())
+                } else {
+                    self.case_equality_target_class(condition)
+                }
+            });
+            let Some(name) = name else {
+                return Vec::new();
+            };
+            names.push(name);
+        }
+        names
+    }
+
+    /// `when_condition_class`: a static class/module, an integer/float range
+    /// (`Numeric`), a string range (`String`), or a nil/true/false literal.
+    fn when_condition_class(&mut self, condition: NodeId) -> Option<String> {
+        if let Some(class_name) = self.lexical_class_name(condition) {
+            return Some(class_name);
+        }
+        match self.ast.get(condition) {
+            Node::NilLit { .. } => Some("NilClass".to_string()),
+            Node::TrueLit { .. } => Some("TrueClass".to_string()),
+            Node::FalseLit { .. } => Some("FalseClass".to_string()),
+            Node::Range { left, right, .. } => {
+                let numeric = left.iter().chain(right.iter()).any(|&bound| {
+                    matches!(
+                        self.ast.get(bound),
+                        Node::IntegerLit { .. } | Node::FloatLit { .. }
+                    )
+                });
+                if numeric {
+                    return Some("Numeric".to_string());
+                }
+                let string = left
+                    .iter()
+                    .chain(right.iter())
+                    .any(|&bound| matches!(self.ast.get(bound), Node::StringLit { .. }));
+                string.then(|| "String".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Constants, class names and small type helpers.
+
+    fn constant_key(&self, node: NodeId) -> Option<String> {
+        constant_key(self.ast, node)
+    }
+
+    fn static_class_name(&self, node: NodeId) -> Option<(String, bool)> {
+        let Node::ConstantRead {
+            name,
+            dynamic_base,
+            rooted,
+            ..
+        } = self.ast.get(node)
+        else {
+            return None;
+        };
+        if *dynamic_base || name.is_empty() {
+            None
+        } else {
+            Some((name.to_string(), *rooted))
+        }
+    }
+
+    /// `rooted_class_predicate_name`: a rooted spelling must name a top-level
+    /// class the scope knows; an unrooted spelling resolves lexically and then
+    /// falls back to its source spelling, as the reference does.
+    fn rooted_class_predicate_name(&mut self, argument: NodeId, context: NodeId) -> Option<String> {
+        let (bare, rooted) = self.static_class_name(argument)?;
+        if rooted {
+            return self.class_known(&bare).then_some(bare);
+        }
+        Some(self.resolve_class_name_lexically(&bare, context))
+    }
+
+    /// `lexical_class_name`, shared by `is_a?`, `===` and `case`/`when`.
+    fn lexical_class_name(&mut self, node: NodeId) -> Option<String> {
+        let (bare, rooted) = self.static_class_name(node)?;
+        if rooted {
+            return Some(bare);
+        }
+        Some(self.resolve_class_name_lexically(&bare, node))
+    }
+
+    /// Approximate `Module.nesting` resolution through the per-file lexical
+    /// scope table. Class bodies are still an S12 evaluator barrier, so in
+    /// practice this matters to nested shapes the shadow corpus adds later;
+    /// the walk is nevertheless the same longest-prefix-first rule.
+    fn resolve_class_name_lexically(&self, bare: &str, context: NodeId) -> String {
+        let span = self.ast.get(context).span();
+        let mut best: Option<&[String]> = None;
+        let mut best_len = usize::MAX;
+        for (scope_span, segs) in self.typer.lexical_scopes {
+            if scope_span.0 <= span.0 && span.1 <= scope_span.1 {
+                let len = scope_span.1 - scope_span.0;
+                if len < best_len {
+                    best = Some(segs.as_slice());
+                    best_len = len;
+                }
+            }
+        }
+        if let Some(segs) = best {
+            // `Module.nesting` entries are atomic: `class Float::Sub` is one
+            // entry, not two. Drop entries from the outside in, but never peel
+            // inside one entry.
+            for end in (1..=segs.len()).rev() {
+                let prefix = segs[..end].join("::");
+                let candidate = format!("{prefix}::{bare}");
+                if self.class_known(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+        bare.to_string()
+    }
+
+    fn class_known(&self, candidate: &str) -> bool {
+        self.typer.index.knows_class(candidate)
+            || self.typer.index.knows_qualified_class(candidate)
+            || self.typer.source.knows_discovered_class(candidate)
+    }
+
+    fn type_of_node(&mut self, node: NodeId, scope: &Scope) -> TypeId {
+        type_of_in_scope(self.ast, self.typer, node, scope, self.interner)
+    }
+
+    fn union_members(&mut self, members: Vec<TypeId>) -> TypeId {
+        let mut iter = members.into_iter();
+        let Some(first) = iter.next() else {
+            return self.interner.bottom();
+        };
+        iter.fold(first, |acc, member| {
+            combinator_union(self.interner, acc, member)
+        })
+    }
+
+    fn constant_class_name(&self, ty: TypeId) -> Option<&'static str> {
+        self.typer.index.class_name_of(self.interner, ty)
+    }
+
+    fn nominal_class_name(&self, ty: TypeId) -> Option<String> {
+        let Type::Nominal { class, .. } = self.interner.get(ty) else {
+            return None;
+        };
+        self.class_name_for_id(*class)
+    }
+
+    fn class_name_for_id(&self, class: rigor_types::ClassId) -> Option<String> {
+        self.typer
+            .index
+            .class_name_for_id(class)
+            .map(str::to_string)
+            .or_else(|| {
+                self.typer
+                    .source
+                    .class_name_for_id(class)
+                    .map(str::to_string)
+            })
+    }
+
+    fn nominal_or_untyped(&mut self, class_name: &str) -> TypeId {
+        let class = self
+            .typer
+            .index
+            .class_id(class_name)
+            .or_else(|| self.typer.source.class_id(class_name));
+        match class {
+            Some(class) => self.interner.intern(Type::Nominal {
+                class,
+                args: vec![],
+            }),
+            None => self.interner.untyped(),
+        }
+    }
+
+    fn falsey_nominal_type(&self, ty: TypeId) -> bool {
+        matches!(
+            self.nominal_class_name(ty).as_deref(),
+            Some("NilClass" | "FalseClass")
+        )
+    }
+
+    fn regexp_literal(&self, node: NodeId) -> bool {
+        matches!(self.ast.get(node), Node::RegexpLit { .. })
+    }
+
+    fn integer_refinement_condition(&self, node: NodeId) -> bool {
+        match self.ast.get(node) {
+            Node::IntegerLit { .. } => true,
+            Node::Range { left, right, .. } => {
+                let integer_endpoint = |endpoint: Option<&NodeId>| {
+                    endpoint.is_none_or(|&bound| {
+                        matches!(self.ast.get(bound), Node::IntegerLit { .. })
+                    })
+                };
+                integer_endpoint(left.as_ref()) && integer_endpoint(right.as_ref())
+            }
+            _ => false,
+        }
+    }
+
+    fn integer_rooted_type(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Constant(Scalar::Int(_) | Scalar::BigInt(_)) | Type::IntegerRange { .. } => true,
+            Type::Nominal { args, .. } => {
+                args.is_empty() && self.nominal_class_name(ty).as_deref() == Some("Integer")
+            }
+            Type::Union(members) => members
+                .clone()
+                .iter()
+                .all(|&member| self.integer_rooted_type(member)),
+            _ => false,
+        }
+    }
+
+    fn case_equality_target_class(&mut self, receiver: NodeId) -> Option<String> {
+        self.when_condition_class(receiver)
+            .filter(|class| class == "Numeric" || class == "String")
+    }
+
+    /// `regexp_case_equality_type`: keep members that can convert with
+    /// `to_str`, Dynamic members, and the String/Symbol parts of every other
+    /// member. The no-match edge is the caller's unchanged entry type.
+    fn regexp_case_equality_type(&mut self, current: TypeId) -> TypeId {
+        let members = match self.interner.get(current).clone() {
+            Type::Union(members) => members,
+            _ => vec![current],
+        };
+        let narrowed = members
+            .iter()
+            .map(|&member| self.regexp_case_equality_member(member))
+            .collect();
+        self.union_members(narrowed)
+    }
+
+    fn regexp_case_equality_member(&mut self, member: TypeId) -> TypeId {
+        if matches!(self.interner.get(member), Type::Dynamic(_))
+            || self.converts_with_to_str(member)
+        {
+            return member;
+        }
+        let string = self.narrow_class(member, "String", false);
+        let symbol = self.narrow_class(member, "Symbol", false);
+        combinator_union(self.interner, string, symbol)
+    }
+
+    fn converts_with_to_str(&self, member: TypeId) -> bool {
+        let Some(class) = self
+            .typer
+            .index
+            .class_name_of(self.interner, member)
+            .map(str::to_string)
+            .or_else(|| self.nominal_class_name(member))
+        else {
+            return false;
+        };
+        // `class_lacks_method?` answers false for a class no signature
+        // declares, so the reference keeps the member whole. Do that first:
+        // `class_has_method`'s negative is only evidence for a known surface.
+        if !self.class_known(&class) {
+            return true;
+        }
+        // Object/BasicObject are open surfaces, and the modules already in
+        // String/Symbol ancestry are read as their String/Symbol parts rather
+        // than kept whole (`converts_with_to_str?`, narrowing.rb:3019).
+        if matches!(class.as_str(), "Object" | "BasicObject" | "Kernel" | "Comparable") {
+            return false;
+        }
+        if self.is_module(&class) {
+            // Any other module may be included by the object that matches.
+            return true;
+        }
+        self.typer.index.class_has_method(&class, "to_str")
+    }
+
+    fn provably_non_nil_type(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Constant(Scalar::Nil) => false,
+            Type::Constant(_) => true,
+            Type::Nominal { .. } => self.nominal_class_name(ty).as_deref() != Some("NilClass"),
+            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_) => true,
+            Type::Union(members) => members
+                .clone()
+                .iter()
+                .all(|&member| self.provably_non_nil_type(member)),
+            _ => false,
+        }
+    }
+}
+
+struct OptionalEdges {
+    truthy: Option<Scope>,
+    falsey: Option<Scope>,
+    supported: bool,
+}
+
+#[derive(Clone, Copy)]
+enum EdgePolarity {
+    Truthy,
+    Falsey,
+}
+
+#[derive(Clone, Copy)]
+struct SlotMask {
+    local: bool,
+    ivar: bool,
+    global: bool,
+    constant: bool,
+}
+
+impl SlotMask {
+    const ALL: Self = Self {
+        local: true,
+        ivar: true,
+        global: true,
+        constant: true,
+    };
+    const GLOBAL_AND_CONSTANT: Self = Self {
+        local: false,
+        ivar: false,
+        global: true,
+        constant: true,
+    };
+    const CLASS_GUARD: Self = Self {
+        local: false,
+        ivar: true,
+        global: true,
+        constant: true,
+    };
+}
+
+/// `stable_chain_address` as a free helper so the evaluator's shadow
+/// expression-type shim can read the same table the analyser writes.
+pub(crate) fn stable_chain_address(
+    ast: &LoweredAst,
+    chain: NodeId,
+) -> Option<(ChainReceiverKind, String, String)> {
+    let Node::Call {
+        receiver: Some(root),
+        method,
+        args,
+        block_body,
+        ..
+    } = ast.get(chain).clone()
+    else {
+        return None;
+    };
+    if !args.is_empty() || !block_body.is_empty() {
+        return None;
+    }
+    match ast.get(root) {
+        Node::LocalVariableRead { name, .. } => {
+            Some((ChainReceiverKind::Local, name.clone(), method))
+        }
+        Node::VariableRead { name, .. }
+            if name.starts_with('@') && !name.starts_with("@@") =>
+        {
+            Some((ChainReceiverKind::Ivar, name.clone(), method))
+        }
+        _ => None,
+    }
+}
+
+/// The reference `constant_key` spelling for a static constant read. Dynamic
+/// bases cannot key the side table; rooted spellings keep their leading `::`.
+pub(crate) fn constant_key(ast: &LoweredAst, node: NodeId) -> Option<String> {
+    let Node::ConstantRead {
+        name,
+        dynamic_base,
+        rooted,
+        ..
+    } = ast.get(node)
+    else {
+        return None;
+    };
+    if *dynamic_base || name.is_empty() {
+        return None;
+    }
+    Some(if *rooted {
+        format!("::{name}")
+    } else {
+        name.to_string()
+    })
+}
+
+/// The shadow-scope analogue of `Scope#type_of`. The legacy expression typer
+/// still does the ordinary dispatch from a flat env; this wrapper adds the
+/// side-table reads S5 writes (constant and stable-chain narrowings, plus
+/// sigilled bindings that may not have entered the flat env through a local
+/// write path). No production consumer calls it.
+pub(crate) fn type_of_in_scope(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    node: NodeId,
+    scope: &Scope,
+    interner: &mut Interner,
+) -> TypeId {
+    if let Some((kind, receiver, method)) = stable_chain_address(ast, node) {
+        if let Some(narrowed) = scope.method_chain_narrowing(kind, &receiver, &method) {
+            return narrowed;
+        }
+    }
+    if let Some(key) = constant_key(ast, node) {
+        if let Some(narrowed) = scope.constant_narrowing(&key) {
+            return narrowed;
+        }
+    }
+    if let Node::VariableRead { name, .. } = ast.get(node) {
+        let narrowed = if name.starts_with('@') && !name.starts_with("@@") {
+            scope.ivar(name)
+        } else if name.starts_with("@@") {
+            scope.cvar(name)
+        } else if name.starts_with('$') {
+            scope.global(name)
+        } else {
+            None
+        };
+        if let Some(narrowed) = narrowed {
+            return narrowed;
+        }
+    }
+    let env = scope.type_env();
+    typer.type_of(ast, node, &env, interner)
+}
+
+/// Whether `node` contains a write shape whose target names the lowered tree
+/// does not expose directly (multi-write targets and unmodeled non-local
+/// operator writes). Callers that need exact written-variable sets treat this
+/// as a conservative rebind of the slot they are reasoning about.
+pub(crate) fn has_opaque_write(ast: &LoweredAst, node: NodeId) -> bool {
+    match ast.get(node) {
+        Node::MultiWrite { .. } | Node::UnmodeledWrite { .. } => true,
+        shaped => crate::evaluator::children_of(shaped)
+            .into_iter()
+            .any(|child| has_opaque_write(ast, child)),
+    }
+}
+
+/// Local names written anywhere under `node` (`OperandEffects.written_variables`'s
+/// lowered-tree analogue). Used only by the evaluator's `ran_edge`; writes in
+/// scope barriers are conservatively included, as in S4's operand scan.
+pub(crate) fn written_variables(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+        match ast.get(node) {
+            Node::LocalVariableWrite { name, value, .. }
+            | Node::LocalVariableOpWrite { name, value, .. } => {
+                out.insert(name.clone());
+                visit(ast, *value, out);
+            }
+            Node::InstanceVariableWrite { name, value, .. } => {
+                out.insert(name.clone());
+                visit(ast, *value, out);
+            }
+            Node::VariableWrite { name, value, .. } => {
+                out.insert(name.clone());
+                visit(ast, *value, out);
+            }
+            shaped => {
+                for child in crate::evaluator::children_of(shaped) {
+                    visit(ast, child, out);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    visit(ast, node, &mut out);
+    out
+}

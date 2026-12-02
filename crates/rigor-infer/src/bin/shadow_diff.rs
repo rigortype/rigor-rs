@@ -49,13 +49,17 @@ fn emit_file(path: &str) -> Result<(), String> {
         let (line, column) = line_col(&source, span.0);
         let legacy_env = typer.check_env_at(&ast, &flow, span, &mut interner);
         let legacy = typer.type_of(&ast, node, &legacy_env, &mut interner);
-        let legacy_text = describe(&index, &interner, legacy);
+        let legacy_text = describe(&index, &source_index, &interner, legacy);
 
         let (shadow_text, recorded, shadow_declined) = match evaluation.table.get(node) {
             Some(scope) => {
                 let env = scope.type_env();
                 let shadow = typer.type_of(&ast, node, &env, &mut interner);
-                (describe(&index, &interner, shadow), true, scope.declined())
+                (
+                    describe(&index, &source_index, &interner, shadow),
+                    true,
+                    scope.declined(),
+                )
             }
             None => (String::new(), false, false),
         };
@@ -114,9 +118,17 @@ fn line_col(source: &[u8], offset: usize) -> (usize, usize) {
     (line, offset - line_start + 1)
 }
 
-fn describe(index: &CoreIndex, interner: &Interner, ty: TypeId) -> String {
+fn describe(
+    index: &CoreIndex,
+    source: &SourceIndex,
+    interner: &Interner,
+    ty: TypeId,
+) -> String {
     describe_named(interner, ty, &|class| {
-        index.class_name_for_id(class).map(str::to_string)
+        index
+            .class_name_for_id(class)
+            .map(str::to_string)
+            .or_else(|| source.class_name_for_id(class).map(str::to_string))
     })
 }
 

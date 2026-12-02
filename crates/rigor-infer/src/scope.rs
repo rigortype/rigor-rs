@@ -294,6 +294,25 @@ impl Scope {
         self.fields.method_chain_narrowings.get(&key).copied()
     }
 
+    /// Snapshot of the ivar bindings, for the evaluator's `ran_edge` overlay
+    /// (`StatementEvaluator#and_or_with_edges`). Keys carry the `@` sigil.
+    pub(crate) fn ivar_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .ivars
+            .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
+    /// Snapshot of the global bindings, for the same overlay. Keys carry `$`.
+    pub(crate) fn global_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .globals
+            .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
     /// The flat env the legacy [`crate::Typer::type_of`] reads. The reference's
     /// `Scope#type_of` reads one scope; the port's expression typer still takes
     /// a legacy map, so the shadow evaluator materialises one at each pure
@@ -494,6 +513,32 @@ impl Scope {
             },
             ty,
         );
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#without_method_chain_narrowings_for`: forget every chain fact
+    /// rooted at one local/ivar after a direct intervening call against it.
+    pub(crate) fn without_method_chain_narrowings_for(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+    ) -> Self {
+        let receiver = receiver_kind.var(receiver_name);
+        if !self
+            .fields
+            .method_chain_narrowings
+            .keys()
+            .any(|key| key.receiver == receiver)
+        {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields
+            .method_chain_narrowings
+            .retain(|key, _| key.receiver != receiver);
         Self {
             interner_uid: self.interner_uid,
             fields,
