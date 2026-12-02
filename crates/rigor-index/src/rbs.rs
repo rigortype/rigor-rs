@@ -754,6 +754,19 @@ pub struct OverloadSignature {
     /// which admits `nil` and is never a faithful param — exactly as the
     /// reference declines there.
     pub type_param_bounds: Vec<(&'static str, RetainedParamType)>,
+    /// `true` when THIS overload carries core RBS's
+    /// `%a{implicitly-returns-nil}` annotation. The return type is still the
+    /// deliberate non-nil reading (`Array#first: () -> E`); the bit exists so
+    /// call typing can mark that nil-freeness as optimistic rather than proof,
+    /// the reference `OptimisticOrigin` side channel.
+    pub implicitly_returns_nil: bool,
+    /// The overload's RETURN type in the same retained shape as its
+    /// positional parameters. The flat return slot and `return_form` are
+    /// all-overloads/verbatim-collapse views; this tree keeps the one overload's
+    /// own type variables, generic arguments, unions, optionals and tuples so a
+    /// call-site dispatcher can instantiate them against the receiver. Shapes
+    /// outside [`RetainedParamType`]'s vocabulary stay opaque `Other` leaves.
+    pub return_type: RetainedParamType,
     /// The overload's RETURN type in its VERBATIM written form, whitespace-
     /// normalised (`Array[[ E, X ]]` ⇒ `"Array[[ E, X ]]"`). Two overloads
     /// answer the *same* return iff these strings are equal.
@@ -1060,6 +1073,12 @@ struct ClassEntry {
     /// argument count a superclass / mixin / self-type application must
     /// supply (`RBS::InvalidTypeApplicationError.check!`).
     type_param_required: Option<usize>,
+    /// The declaration's type-parameter NAMES in order (`class Array[E]` ⇒
+    /// `["E"]`) — the names `RBS::DefinitionBuilder#build_type_vars` zips
+    /// with a receiver's type arguments when instantiating a method return.
+    /// Retained only in the qualified registry; a reopen with no parameters
+    /// never erases the first non-empty list.
+    type_param_names: Vec<&'static str>,
     /// Issue #1105: how many plain `@x: T` members this class's declarations
     /// wrote, summed across reopens. Attribute-derived ivars are not counted:
     /// RBS ignores them when it checks for a duplicated variable.
@@ -4836,6 +4855,19 @@ impl CoreData {
         None
     }
 
+    /// The declared type-parameter names of `class_name` in order
+    /// (`Array` ⇒ `["E"]`, `Hash` ⇒ `["K", "V"]`), read from the qualified
+    /// registry so nested-twin short-key collisions cannot mix unrelated
+    /// declarations. `None` when the class is unknown or non-generic — the
+    /// same decline a missing substitution produces downstream.
+    pub fn class_type_param_names(&self, class_name: &str) -> Option<&[&'static str]> {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.qualified
+            .get(key)
+            .map(|entry| entry.type_param_names.as_slice())
+            .filter(|names| !names.is_empty())
+    }
+
     /// The right-hand side of a `type` alias, one level deep, or `None` if the
     /// alias is unknown. The RHS is RAW: an alias reference INSIDE it stays an
     /// [`RetainedParamType::Alias`] leaf (not expanded). Bounded expansion with a
@@ -5643,6 +5675,7 @@ impl CoreData {
                     // The stub declares no attribute members.
                     decl_type_params: Vec::new(),
                     type_param_required: None,
+                    type_param_names: Vec::new(),
                     plain_ivar_counts: HashMap::new(),
                     plain_civar_counts: HashMap::new(),
                     instance_member_refs: Vec::new(),
@@ -6287,6 +6320,22 @@ fn required_type_params(params: ruby_rbs::node::NodeList<'_>) -> usize {
         .iter()
         .filter(|p| !matches!(p, Node::TypeParam(tp) if tp.default_type().is_some()))
         .count()
+}
+
+/// The declaration's type-parameter names in order (`class Array[E]` ⇒
+/// `["E"]`). Empty names are impossible in valid RBS but decline defensively,
+/// matching `method_type_param_bounds`.
+fn type_param_names(params: ruby_rbs::node::NodeList<'_>) -> Vec<&'static str> {
+    params
+        .iter()
+        .filter_map(|p| {
+            let Node::TypeParam(tp) = p else {
+                return None;
+            };
+            let name = tp.name();
+            (!name.as_str().is_empty()).then(|| intern(name.as_str()))
+        })
+        .collect()
 }
 
 /// What a supplied `core_root:` core needs checked that the embedded core
@@ -7304,6 +7353,7 @@ impl Builder {
         };
         entry.decl_type_params.push(c.type_params().iter().count());
         entry.type_param_required = Some(required_type_params(c.type_params()));
+        entry.type_param_names = type_param_names(c.type_params());
         // ADR-0042 Slice 1: this decl's own qualified key, and the enclosing
         // context a NESTED decl within its members will qualify against.
         let qual = qualified_name(enclosing, &tn);
@@ -7363,6 +7413,7 @@ impl Builder {
         };
         entry.decl_type_params.push(m.type_params().iter().count());
         entry.type_param_required = Some(required_type_params(m.type_params()));
+        entry.type_param_names = type_param_names(m.type_params());
         // ADR-0042: a module's self-type clause (`module PPMethods :
         // _PPMethodsRequired`) resolves in the OUTER lexical context, exactly
         // like a class's `< X` super clause. Issue #168: `use`-mapped /
@@ -8141,6 +8192,9 @@ impl Builder {
         let slot = self.qualified.entry(qual).or_default();
         if slot.type_param_required.is_none() {
             slot.type_param_required = entry.type_param_required;
+        }
+        if slot.type_param_names.is_empty() {
+            slot.type_param_names = entry.type_param_names;
         }
         for (ivar, n) in &entry.plain_ivar_counts {
             *slot.plain_ivar_counts.entry(ivar).or_default() += n;
@@ -9843,6 +9897,17 @@ fn project_member_name(
     }
 }
 
+/// Whether one RBS overload node carries `%a{implicitly-returns-nil}` — the
+/// overload annotation the reference reads through
+/// `OptimisticOrigin.optimistic_overload?`.
+fn overload_implicitly_returns_nil(
+    ov: &ruby_rbs::node::MethodDefinitionOverloadNode<'_>,
+) -> bool {
+    ov.annotations().iter().any(|annotation| {
+        matches!(annotation, Node::Annotation(a) if a.string().as_str() == "implicitly-returns-nil")
+    })
+}
+
 /// Retain the per-overload positional-parameter shapes of a method definition —
 /// the ATM substrate (Slice 1). Unlike [`method_signature`], which collapses all
 /// overloads into a single `(min, max)` arity envelope, this keeps every overload
@@ -9911,6 +9976,8 @@ fn method_overloads(
             has_trailing_positionals: ft.trailing_positionals().iter().next().is_some(),
             block_required: mt.block().is_some_and(|b| b.required()),
             type_param_bounds: bounds,
+            implicitly_returns_nil: overload_implicitly_returns_nil(&ov),
+            return_type: retained_param_type(&ft.return_type(), code, ctx, enclosing, b),
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
         });
     }

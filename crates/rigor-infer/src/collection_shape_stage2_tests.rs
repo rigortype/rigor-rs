@@ -143,6 +143,53 @@ fn c907_constant_receiver_call_returns_type() {
     assert_eq!(ty_display_of_last_recv_call(b"x = Float::NAN.nan?\n"), "bool");
 }
 
+#[test]
+fn c907_constant_receiver_declines_non_plain_fetch_calls() {
+    // An empty block still selects fetch's block overload in the oracle.
+    // Do not substitute the one-argument non-block overload's String.
+    for src in [
+        b"x = ENV.fetch('X') {}\n".as_slice(),
+        b"x = ENV.fetch('X', 2)\n".as_slice(),
+        b"x = ENV.fetch(*['X'])\n".as_slice(),
+    ] {
+        assert_eq!(ty_display_of_last_recv_call(src), "Dynamic[top]");
+    }
+}
+
+/// FIRE (oracle probe in #907): `Array#first`'s
+/// `%a{implicitly-returns-nil}` answer types `String` for dispatch but does
+/// not prove a conditional away. The non-annotated `ENV.fetch` control keeps
+/// the proof-shaped nominal and elides the nil arm exactly as the reference
+/// does.
+#[test]
+fn c907_implicitly_returns_nil_is_not_branch_proof() {
+    let binding_type = |src: &[u8]| {
+        let ast = lower(&parse(src));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let scopes = lexical_scopes(&ast);
+        let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_env(&ast, &mut i);
+        let ty = *env.get("h").expect("h bound");
+        let resolve = |class: rigor_types::ClassId| {
+            index
+                .class_name_for_id(class)
+                .map(str::to_string)
+                .or_else(|| source.class_name_for_id(class).map(str::to_string))
+        };
+        rigor_types::describe_named(&i, ty, &resolve)
+    };
+    assert_eq!(
+        binding_type(b"c = ARGV.first\nh = c ? \"s\" : nil\n"),
+        "\"s\"?"
+    );
+    assert_eq!(
+        binding_type(b"c = ENV.fetch(\"X\")\nh = c ? \"s\" : nil\n"),
+        "\"s\""
+    );
+}
+
 /// FIRE (oracle probe in #907): `non-empty-string` survives the case
 /// transforms ShapeDispatch knows. Master erases the `RUBY_VERSION` carrier
 /// to plain `String` across the call return.
@@ -198,14 +245,19 @@ fn s2e_cross_namespace_path_declines() {
     assert_eq!(ty_of_last_recv_call(src), "Dynamic[top]");
 }
 
-/// DECLINE (measured on the sweep): a NILABLE declared return on the object
-/// constant's class. `ENVClass#[]` is `(String) -> String?`; the reference
-/// carries `String | nil` and declines dispatch, so the chain must stay
-/// untyped rather than become a bare `String`. `ENV.keys` (non-nilable) is
+/// FIRE (rigor-rs#907): a NILABLE declared return on the object constant's
+/// class keeps its union. `ENVClass#[]` is `(String) -> String?`; the
+/// reference carries `String | nil`. That union still declines direct
+/// undefined-method dispatch, while a non-nil projection such as `.strip`
+/// can type through the non-nil fragment — unlike the old bare-`String`
+/// answer, which both drifted and over-fired. `ENV.keys` (non-nilable) is
 /// the positive control in `s2b_env_object_constant_types_its_declared_return`.
 #[test]
-fn s2b_nilable_object_constant_return_declines() {
-    assert_eq!(ty_of_last_recv_call(b"def f\n  x = ENV['HOME']\nend\n"), "Dynamic[top]");
+fn s2b_nilable_object_constant_return_types_union() {
+    assert_eq!(
+        ty_display_of_last_recv_call(b"def f\n  x = ENV['HOME']\nend\n"),
+        "String?"
+    );
 }
 
 // --- 878: `constant_for_name` (RBS constant decls + refinements) ---------
