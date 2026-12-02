@@ -854,14 +854,76 @@ impl<'i> Typer<'i> {
             // declined (widen + clear, exactly as `other` did) even though the
             // reference does keep it (probe post1) — unprobed at spec time and
             // a strict subset.
-            Node::BeginRescue { body, clauses, span, .. } => {
+            Node::BeginRescue { body, main_body, clauses, ensure_body, has_else, span, .. } => {
                 let (body, span) = (body.clone(), *span);
                 let bound: Vec<String> =
                     clauses.iter().filter_map(|c| c.bound_name.clone()).collect();
                 for name in &bound {
                     cenv.kill_local(name);
                 }
-                self.class_flow_scope(ast, &body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                if clauses.is_empty() || !crate::exits::switch_on() {
+                    self.class_flow_scope(ast, &body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                } else {
+                    // F1 S2b (PR #1140 review): a rescue clause runs after ANY
+                    // prefix of the protected body raised, so it enters from the
+                    // `begin`'s ENTRY (`eval_begin` → `rescue_entry_scope`), with
+                    // every local the body writes widened (`widen_clause_entry`).
+                    // Since S2b's `if_arm_drops` keeps a body arm's narrowing
+                    // past an `if` whose arms both exit, walking the clauses on
+                    // from the body's end state leaked that narrowing into
+                    // them. `else` runs only after the body completed, so it
+                    // continues from the body's state; `ensure` follows the
+                    // fall-through path with every clause write killed (a
+                    // clause's own narrowing never reaches it — a subset).
+                    let clauses = clauses.clone();
+                    let main_body = main_body.clone();
+                    let entry_t = tenv.clone();
+                    let entry_c = cenv.clone();
+                    self.class_flow_scope(ast, &main_body, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                    if *has_else {
+                        let else_start = main_body.len()
+                            + clauses
+                                .iter()
+                                .map(|c| c.exceptions.len() + c.body.len())
+                                .sum::<usize>();
+                        let else_end = body.len().saturating_sub(ensure_body.len());
+                        let else_stmts = body.get(else_start..else_end).unwrap_or(&[]).to_vec();
+                        self.class_flow_scope(ast, &else_stmts, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                    }
+                    let main_hull = crate::dead::body_hull(ast, &main_body);
+                    let mut live_clause_ends: Vec<Facts> = Vec::new();
+                    for clause in &clauses {
+                        let mut t = entry_t.clone();
+                        let mut c = entry_c.clone();
+                        if let Some(hull) = main_hull {
+                            widen_flow_writes(writes_within(writes, hull).iter(), hull, &mut t, interner);
+                            kill_cenv_writes(writes_within(writes, hull), hull, &mut c);
+                        }
+                        let stmts: Vec<NodeId> =
+                            clause.exceptions.iter().chain(clause.body.iter()).copied().collect();
+                        self.class_flow_scope(ast, &stmts, &mut t, &mut c, coarse, writes, interner, out, stmt_position);
+                        kill_cenv_writes(writes_within(writes, clause.span), clause.span, cenv);
+                        widen_flow_writes(writes_within(writes, clause.span).iter(), clause.span, tenv, interner);
+                        let clause_exits = crate::exits::body_terminates_with(ast, &clause.body, || {
+                            value_branch_terminates(self, ast, &clause.body)
+                        });
+                        if !clause_exits {
+                            live_clause_ends.push(c);
+                        }
+                    }
+                    // `ensure` enters from the JOIN of the fall-through exits
+                    // (`eval_begin_ensure(node, exit_scope, …)`): a live clause
+                    // that did not narrow keeps the body's narrowing out of it.
+                    // `join_cenv` keeps only the `Bot`/`Widened` facts every
+                    // exit agrees on — the decline side for a `Narrowed` one.
+                    if !live_clause_ends.is_empty() {
+                        let mut exits = vec![cenv.clone()];
+                        exits.extend(live_clause_ends);
+                        join_cenv(cenv, &exits);
+                    }
+                    let ensure = ensure_body.clone();
+                    self.class_flow_scope(ast, &ensure, tenv, cenv, coarse, writes, interner, out, stmt_position);
+                }
                 widen_flow_writes(writes_within(writes, span).iter(), span, tenv, interner);
                 // The body was DESCENDED into `cenv` itself, so a rebind inside
                 // already removed the fact: no edge evidence is needed and no
@@ -1363,6 +1425,12 @@ impl<'i> Typer<'i> {
         };
         let (predicate, is_unless, if_span) = (*predicate, *is_unless, *span);
         let then_body = then_body.clone();
+        // The lowered subsequent as the reference hands it to the exit
+        // predicates — an elsif `If` or the else carrier itself. The syntactic
+        // half must see the carrier: `ElseNode` is never a syntactic exit, so
+        // an else of just `raise` that a project `def raise` types non-`Bot`
+        // stays live (PR #1140 review).
+        let lowered_else = else_body.clone();
         // Prism models an `else` clause as its own node, and the arena lowers an
         // `ElseNode` to a CLAUSE-LESS `BeginRescue` carrier (`ast.rs:1457`), so
         // `else_body` is the single-element `vec![carrier]`. Walking the carrier
@@ -1563,9 +1631,9 @@ impl<'i> Typer<'i> {
                 self,
                 ast,
                 &then_body,
-                &else_body,
+                &lowered_else,
                 || value_branch_terminates(self, ast, &then_body),
-                || value_branch_terminates(self, ast, &else_body),
+                || value_branch_terminates(self, ast, &lowered_else),
             );
             (drops.then_dropped, drops.else_dropped)
         } else {

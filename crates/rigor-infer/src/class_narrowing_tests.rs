@@ -2326,6 +2326,55 @@ fn s2b_if_join_arm_drops_follow_the_reference() {
             None,
             s,
         ),
+        // PR #1140 review round 1. The else side's syntactic half reads the
+        // else CARRIER (`ElseNode` is never a syntactic exit), so a vetoed
+        // `raise` alone in the else keeps the arm live.
+        (
+            "else_vetoed_raise_beside_body",
+            m("def raise(*); end\n", "if v.is_a?(String); nil; else; raise; end"),
+            None,
+            None,
+        ),
+        ("else_raise_with_block_break", m("", "if v.is_a?(String); nil; else; raise { break }; end"), None, None),
+        // A rescue clause enters from the `begin` entry, not the body's end
+        // state (`rescue_entry_scope`); `else` from the body's; `ensure`
+        // from the join of the fall-through exits.
+        (
+            "rescue_after_both_raise",
+            "def m(v)\n  begin\n    if v.is_a?(String); raise; else; raise; end\n  rescue\n    v.w\n  end\nend\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "rescue_after_raise_unless",
+            "def m(v)\n  begin\n    raise unless v.is_a?(String)\n  rescue\n    v.w\n  end\nend\n".to_string(),
+            None,
+            s,
+        ),
+        (
+            "rescue_keeps_entry_fact",
+            "def m(v)\n  return unless v.is_a?(String)\n  begin\n    1\n  rescue\n    v.w\n  end\nend\n".to_string(),
+            s,
+            s,
+        ),
+        (
+            "begin_else_after_raise_unless",
+            "def m(v)\n  begin\n    raise unless v.is_a?(String)\n  rescue\n    nil\n  else\n    v.w\n  end\nend\n".to_string(),
+            s,
+            s,
+        ),
+        (
+            "ensure_after_both_raise",
+            "def m(v)\n  begin\n    if v.is_a?(String); raise; else; raise; end\n  ensure\n    v.w\n  end\nend\n".to_string(),
+            s,
+            None,
+        ),
+        (
+            "ensure_after_live_rescue",
+            "def m(v)\n  begin\n    raise unless v.is_a?(String)\n  rescue\n    nil\n  ensure\n    v.w\n  end\nend\n".to_string(),
+            None,
+            s,
+        ),
     ];
     for (switch, col) in [(true, 2usize), (false, 3usize)] {
         crate::exits::set_switch_for_test(Some(switch));
