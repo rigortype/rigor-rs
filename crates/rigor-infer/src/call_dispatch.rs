@@ -40,10 +40,19 @@ impl<'i> Typer<'i> {
         args: &[NodeId],
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
+        has_block: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         receiver_override: Option<TypeId>,
     ) -> TypeId {
+        // Even an empty block changes the selected overload of `ENV.fetch`.
+        if !has_block && args_plain_positional && receiver_override.is_none() {
+            if let Some(ty) =
+                self.constant_receiver_rbs_return(ast, receiver, method, args.len(), env, interner)
+            {
+                return ty;
+            }
+        }
         let ty = self.type_call_declines(
             ast,
             receiver,
@@ -483,12 +492,9 @@ impl<'i> Typer<'i> {
         // the whole `(ENV.keys.select { … } - base).present?` chain went
         // unwitnessed.
         //
-        // Only the CALL's RETURN is typed here — the constant itself is never
-        // minted as a `Nominal`, so no new undefined-method witnessing surface
-        // appears for `ENV.<anything>` itself (a strict under-emit vs the
-        // reference). Gated on the SAME lexical shadow predicate the
-        // `ConstantRead` arm's C1 gate uses: a project `ENV` constant/class, or
-        // a C5-harvested literal constant of that name, declines.
+        // The legacy path reads the flat return slots, with the same lexical
+        // shadow checks as constant reads. It covers selectors outside #907's
+        // retained-return slice above.
         if let Node::ConstantRead { name, span, dynamic_base: false, .. } = ast.get(receiver) {
             if let Some(decl_class) = self.index.object_constant_class(name) {
                 let prefix = self.enclosing_prefix(*span);
@@ -501,6 +507,16 @@ impl<'i> Typer<'i> {
                     && !self.source.project_writes_constant(name)
                     && !self.source.literal_constant_visible_any_file(name, prefix)
                 {
+                    // ShapeDispatch precedes the flat RBS fallback. In
+                    // particular, `RUBY_VERSION.upcase` must keep its
+                    // non-empty-string refinement rather than erase to String.
+                    if matches!(interner.get(recv_ty), Type::Difference { .. }) {
+                        if let Some(ty) =
+                            self.refinement_projection(ast, recv_ty, method, args, env, interner)
+                        {
+                            return ty;
+                        }
+                    }
                     // NILABLE RETURNS DECLINE. `ENVClass#[]` is `(String) ->
                     // String?`; the reference carries the `String | nil` union
                     // and dispatch on it declines, so typing the chain as a bare
@@ -1208,6 +1224,125 @@ impl<'i> Typer<'i> {
                 .0
                 .pins_one_constant(),
             _ => false,
+        }
+    }
+
+    /// rigor-rs#907: the block-free call shapes proven against the oracle.
+    /// Other selectors (including `ARGV.first(n)` and `ENV.fetch(key, default)`)
+    /// need the rest of `OverloadSelector` / `RbsTypeTranslator` and keep the
+    /// old dispatch. Matching the resolved receiver as well as its syntax
+    /// keeps a project constant named `ARGV`, `ENV` or `NAN` from inheriting
+    /// the core constant's answer merely by spelling.
+    fn constant_receiver_rbs_return(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        argc: usize,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Node::ConstantRead { name, dynamic_base: false, .. } = ast.get(receiver) else {
+            return None;
+        };
+        let owner = match (name.trim_start_matches("::"), method, argc) {
+            ("ENV", "fetch" | "[]", 1) | ("ENV", "values_at", _) => "RBS::Unnamed::ENVClass",
+            ("ARGV", "first", 0) => "Array",
+            ("Float::NAN", "nan?", 0) => "Float",
+            _ => return None,
+        };
+        let recv = self.type_of(ast, receiver, env, interner);
+        let owner_id = self.index.class_id(owner).or_else(|| self.source.class_id(owner));
+        let receiver_args = match interner.get(recv) {
+            Type::Nominal { class, args } if owner_id == Some(*class) => args.clone(),
+            Type::Constant(Scalar::Float(f)) if owner == "Float" && f.is_nan() => Vec::new(),
+            _ => return None,
+        };
+        let overloads = self.index.qualified_method_overloads(owner, method)?;
+        // Selection does not need argument types: in the pinned RBS, the
+        // single arity-eligible, block-free overload is also the reference's
+        // no-match fallback. Decline if a signature reopen changes that fact.
+        let mut block_free = overloads.iter().filter(|ov| !ov.block_required);
+        let ov = block_free.next()?;
+        let arity_matches = |ov: &OverloadSignature| {
+            argc >= ov.required_positionals.len()
+                && (ov.has_rest_positionals
+                    || argc <= ov.required_positionals.len() + ov.optional_positionals.len())
+        };
+        if !arity_matches(ov)
+            || overloads
+                .iter()
+                .any(|ov| ov.has_required_keywords || ov.has_trailing_positionals)
+            || block_free.any(arity_matches)
+        {
+            return None;
+        }
+        let params = self.index.class_type_param_names(owner).unwrap_or_default();
+        let ty = self.translate_constant_receiver_return(
+            &ov.return_type,
+            params,
+            &receiver_args,
+            interner,
+            0,
+        )?;
+        if !ov.implicitly_returns_nil {
+            return Some(ty);
+        }
+        // `%a{implicitly-returns-nil}` leaves the rendered/dispatch type
+        // unchanged but is not evidence for eliding a falsey edge. Carry
+        // that distinction across local assignment until the full
+        // OptimisticOrigin side channel is wired into both evaluators.
+        matches!(interner.get(ty), Type::Nominal { .. }).then(|| {
+            interner.intern(Type::Refined {
+                base: ty,
+                refinement: RefinementId::OPTIMISTIC_NIL_FREE,
+            })
+        })
+    }
+
+    /// The retained return shapes this slice consumes. Decline the whole
+    /// answer if a leaf cannot be translated, rather than guessing a facet.
+    fn translate_constant_receiver_return(
+        &self,
+        shape: &RetainedParamType,
+        params: &[&str],
+        receiver_args: &[TypeId],
+        interner: &mut Interner,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if depth >= 8 {
+            return None;
+        }
+        match shape {
+            RetainedParamType::ClassInstance(name, args) => {
+                let class = self.index.class_id(name.strip_prefix("::").unwrap_or(name))?;
+                let args = args
+                    .iter()
+                    .map(|arg| {
+                        self.translate_constant_receiver_return(
+                            arg, params, receiver_args, interner, depth + 1,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(interner.intern(Type::Nominal { class, args }))
+            }
+            RetainedParamType::Variable(name) => params
+                .iter()
+                .position(|param| param == name)
+                .and_then(|pos| receiver_args.get(pos).copied()),
+            RetainedParamType::Optional(inner) => {
+                let value = self.translate_constant_receiver_return(
+                    inner, params, receiver_args, interner, depth + 1,
+                )?;
+                let nil = interner.nil();
+                Some(rigor_types::Algebra::join(interner, value, nil))
+            }
+            RetainedParamType::Other(written) if written == "bool" => {
+                let t = interner.intern(Type::Constant(Scalar::Bool(true)));
+                let f = interner.intern(Type::Constant(Scalar::Bool(false)));
+                Some(rigor_types::Algebra::join(interner, t, f))
+            }
+            _ => None,
         }
     }
 
