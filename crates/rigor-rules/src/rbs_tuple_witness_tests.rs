@@ -178,3 +178,68 @@ fn an_rbs_declared_method_missing_silences_the_witness() {
     assert_eq!(run(b"require \"nokogiri\"\nNokogiri::XML::Document.new.spni\n").len(), 1);
     assert_eq!(run(b"Object.new.spni\n").len(), 1, "the universal BasicObject hook opens nothing");
 }
+
+/// rigor-rs#817: the reference reaches the top-level spelling only after
+/// `Module.nesting`, the enclosing class's ancestors and (for a path) the
+/// segment walk all miss. A project class any of those rungs reaches is a
+/// different class, so the oracle stays silent on every row below.
+#[test]
+fn a_preempted_toplevel_spelling_does_not_mint_the_bundled_class() {
+    for src in [
+        // Head shadowed through an included module.
+        &b"require \"digest\"\nmodule Lib\n  module Digest\n    class SHA256\n    end\n  end\nend\nclass Foo\n  include Lib\n  def m = Digest::SHA256.new.spni\nend\n"[..],
+        // ... and through a superclass, singleton read included.
+        b"require \"digest\"\nclass Base\n  module Digest\n    class SHA256\n    end\n  end\nend\nclass Foo < Base\n  def m = Digest::SHA256.new.spni\n  def n = Digest::SHA256.spni\nend\n",
+        // A compact header synthesizes `Foo::Digest`.
+        b"require \"digest\"\nclass Foo::Digest::SHA256\nend\nmodule Foo\n  def self.m = Digest::SHA256.new.spni\nend\n",
+        // The bare-name twins: an ancestor's `Logger`.
+        b"module Lib\n  class Logger\n  end\nend\nclass Foo\n  include Lib\n  def m = Logger.new.spni\n  def n = Logger.spni\nend\n",
+        b"class Base\n  class Logger\n  end\nend\nclass Bar < Base\n  def m = Logger.new.spni\n  def n = Logger.spni\nend\n",
+        // A foreign head owner whose ancestor holds the tail.
+        b"require \"digest\"\nclass Base\n  class SHA256\n  end\nend\nmodule Foo\n  class Digest < Base\n  end\n  def self.m = Digest::SHA256.new.spni\nend\n",
+    ] {
+        let d = run(src);
+        assert!(d.is_empty(), "{}: {d:?}", String::from_utf8_lossy(src));
+    }
+}
+
+/// rigor-rs#817: a class guard narrows through the same ladder, minus the
+/// whole-name ancestor rung (`resolve_class_name_lexically`). A path whose
+/// head an ancestor owns narrows to that other class (silent), while a bare
+/// `when Logger` under `include Lib` still narrows to the bundled `Logger`
+/// on both engines.
+#[test]
+fn a_preempted_guard_operand_does_not_narrow_to_the_bundled_class() {
+    for src in [
+        &b"require \"digest\"\nmodule Foo\n  module Digest\n    class SHA256\n    end\n  end\n  def self.m(x)\n    case x\n    when Digest::SHA256 then x.spni\n    end\n    x.spni if x.is_a?(Digest::SHA256)\n  end\nend\n"[..],
+        b"require \"digest\"\nmodule Lib\n  module Digest\n    class SHA256\n    end\n  end\nend\nclass Foo\n  include Lib\n  def m(x)\n    case x\n    when Digest::SHA256 then x.spni\n    end\n    x.spni if x.is_a?(Digest::SHA256)\n  end\nend\n",
+    ] {
+        let d = run(src);
+        assert!(d.is_empty(), "{}: {d:?}", String::from_utf8_lossy(src));
+    }
+    let bare = run(b"module Lib\n  class Logger\n  end\nend\nclass Foo\n  include Lib\n  def m(x)\n    case x\n    when Logger then x.spni\n    end\n  end\nend\n");
+    assert_eq!(bare.len(), 1, "{bare:?}");
+    assert_eq!(bare[0].message, "undefined method `spni' for Logger");
+    // The guard walk's last segment accepts a class only: a value tail
+    // under the ancestor head does not stop it (review finding, #1135).
+    let value_tail = run(b"require \"digest\"\nmodule Lib\n  module Digest\n    SHA256 = 1\n  end\nend\nclass Foo\n  include Lib\n  def m(x)\n    x.spni if x.is_a?(Digest::SHA256)\n  end\nend\n");
+    assert_eq!(value_tail.len(), 1, "{value_tail:?}");
+    assert_eq!(value_tail[0].message, "undefined method `spni' for Digest::SHA256");
+}
+
+/// rigor-rs#817: a head that names a project namespace, or only a value,
+/// does not stop the read when the tail is missing there. The walk misses
+/// and the top level answers, so the oracle fires `for Digest::SHA256`.
+#[test]
+fn a_head_owner_without_the_tail_falls_to_the_toplevel_class() {
+    for src in [
+        &b"require \"digest\"\nmodule Foo\n  module Digest\n  end\n  def self.m = Digest::SHA256.new.spni\nend\n"[..],
+        b"require \"digest\"\nmodule Foo\n  class Digest\n  end\n  def self.m = Digest::SHA256.new.spni\nend\n",
+        b"require \"digest\"\nmodule Foo\n  Digest = Object\n  def self.m = Digest::SHA256.new.spni\nend\n",
+        b"require \"digest\"\nmodule Lib\n  module Digest\n  end\nend\nclass Foo\n  include Lib\n  def m = Digest::SHA256.new.spni\nend\n",
+    ] {
+        let d = run(src);
+        assert_eq!(d.len(), 1, "{}: {d:?}", String::from_utf8_lossy(src));
+        assert_eq!(d[0].message, "undefined method `spni' for Digest::SHA256");
+    }
+}

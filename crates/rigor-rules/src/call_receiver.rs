@@ -540,10 +540,12 @@ receiver_classes: Some(vec![receiver_render]),
             // map also holds toplevel names, and a project `Foo::Logger`
             // registered under its short key `Logger` must not reach stdlib
             // `Logger`'s surface past the `constant_shadowed` gate the
-            // `bundled_toplevel` arm applies. The lexical shadow of a
-            // qualified path's HEAD (`module Foo; module Digest`) is decided
-            // where the receiver is typed (`qualified_head_shadowed`), so a
-            // shadowed read never mints the bundled class.
+            // `bundled_toplevel` arm applies. Whether a qualified path names
+            // the bundled class at all (`module Foo; module Digest; class
+            // SHA256`, an `include Lib` with `Lib::Digest`) is decided where
+            // the receiver is typed (`toplevel_answer_preempted`,
+            // rigor-rs#817), so a preempted read never mints the bundled
+            // class.
             // A project class carries only its SHORT key here, so a bundled RBS
             // class of the same bare name is a DIFFERENT class and its method
             // table is the wrong surface to witness against — WHEREVER Ruby's

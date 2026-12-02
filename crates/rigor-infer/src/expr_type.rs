@@ -560,14 +560,20 @@ impl<'i> Typer<'i> {
                 // the gate outright: `::Integer` names the root whatever
                 // `module M; class Integer` does. See
                 // `SourceIndex::constant_shadowed_except_toplevel_reopen`.
+                //
+                // rigor-rs#817: the lexical gate alone misses the reference's
+                // ancestor rung. `class Foo; include Lib` (or `< Base`) with a
+                // project `Lib::Logger` makes `Logger` inside `Foo` that class,
+                // not the bundled one. `toplevel_answer_preempted` checks
+                // every rung above the top-level one.
                 if !name.is_empty()
                     && self.index.knows_toplevel_class(name)
                     && (*rooted
-                        || !self.source.constant_shadowed_except_toplevel_reopen(
+                        || (!self.source.constant_shadowed_except_toplevel_reopen(
                             name,
                             prefix,
                             &ns_boundaries,
-                        ))
+                        ) && !self.toplevel_answer_preempted(name, prefix, &ns_boundaries)))
                 {
                     if let Some(class) = self.source.class_id(name) {
                         return interner.intern(Type::Singleton(class));
@@ -593,10 +599,17 @@ impl<'i> Typer<'i> {
                 // its own, with the same toplevel-reopen carve-out as the
                 // bare-name gate (`module Digest` at toplevel IS `::Digest`)
                 // and the same `=`-write census (`Digest = Object.new`).
+                //
+                // rigor-rs#817: the head check now follows the reference's
+                // whole ladder (`toplevel_answer_preempted`): nesting, then
+                // the enclosing class's ancestors, then the segment walk.
+                // A head that names a project namespace with no matching
+                // tail (`module Foo; module Digest; end`) no longer
+                // declines: the walk misses and the top level answers.
                 if name.contains("::")
                     && self.index.knows_qualified_class(name)
                     && !self.source.constant_shadowed(name, prefix)
-                    && (*rooted || !self.source.qualified_head_shadowed(name, prefix, &ns_boundaries))
+                    && (*rooted || !self.toplevel_answer_preempted(name, prefix, &ns_boundaries))
                 {
                     if let Some(class) = self.source.class_id(name) {
                         return interner.intern(Type::Singleton(class));
@@ -2308,18 +2321,16 @@ impl<'i> Typer<'i> {
             {
                 return None;
             }
-            // rigor-rs#288: a qualified path's HEAD resolves lexically, so a
-            // nested project `module Foo; module Digest` makes
-            // `Digest::SHA256.new` inside `Foo` a `Foo::Digest::SHA256`, not
-            // the bundled class (the oracle is silent on `.spni` there). The
-            // whole-name gate above keys `Digest::SHA256` and misses it. A
-            // `::`-rooted read names the root and is never shadowed.
+            // rigor-rs#288/#817: a nested project `module Foo; module
+            // Digest; class SHA256` makes `Digest::SHA256.new` inside `Foo`
+            // a `Foo::Digest::SHA256`, and an `include Lib` with a project
+            // `Lib::Logger` makes `Logger.new` a `Lib::Logger`. The oracle is
+            // silent on `.spni` there. The whole-name gate above keys the
+            // spelling at its lexical scopes only and misses both; this one
+            // follows the reference's ladder above its top-level rung. A
+            // `::`-rooted read names the root and is never preempted.
             let rooted = matches!(ast.get(receiver), Node::ConstantRead { rooted: true, .. });
-            if !rooted
-                && self
-                    .source
-                    .qualified_head_shadowed(name, use_prefix, &use_boundaries)
-            {
+            if !rooted && self.toplevel_answer_preempted(name, use_prefix, &use_boundaries) {
                 return None;
             }
         }
