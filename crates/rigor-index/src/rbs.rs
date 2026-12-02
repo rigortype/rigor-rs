@@ -2591,8 +2591,13 @@ impl CoreData {
         // (b) Instance methods of the class object's own ancestry (it is a
         //     `Class`) — `new`, `name`, etc. from Class/Module/Object/Kernel/
         //     BasicObject; a module object drops `Class` (rigor-rs#290).
-        //     Their presence is also a completeness precondition.
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method, self.is_module(class_name));
+        //     Their presence is also a completeness precondition. The module
+        //     test reads the TOPLEVEL qualified entry: the short-key entry
+        //     merges namesakes (a project `class Instance` with stdlib
+        //     `Digest::Instance`), and a class misread as a module would
+        //     witness `Instance.new` absent.
+        let module_object = self.qualified.get(class_name).is_some_and(|e| e.is_module);
+        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method, module_object);
         if bases_found {
             return true;
         }
