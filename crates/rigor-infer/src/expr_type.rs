@@ -3040,14 +3040,21 @@ impl<'i> Typer<'i> {
         // `rand` (M2-GO slice 3), matching the reference's measured overload
         // pick exactly: `rand()` -> Float; ANY 1-arg call -> Integer (probed:
         // even a Float-pinned arg resolves its `(int) -> Integer` overload)
-        // EXCEPT a Range argument, which it declines (the Range overload
-        // returns the element type). Multi-arg raises -> decline.
+        // EXCEPT a Range argument. A range LITERAL is read by the reference's
+        // `RandomFolding.interval_for_args` (ADR-109, rigor-rs#130):
+        // `rand(1..6)` -> `Integer[1..6]` (`Typer::random_draw_type`); a
+        // literal it declines (open, empty) reaches the nilable
+        // `(::Range[T]) -> T?` overloads, and a Float range has no port
+        // carrier — both decline here. A Range held in a LOCAL types Dynamic
+        // in the port, so it is not caught by the `Range` check below and
+        // takes the scalar `Integer` answer (a pre-existing gap, rigor-rs#130
+        // comment). Multi-arg raises -> decline.
         if method == "rand" {
             return match args {
                 [] => Some(self.nominal_or_untyped("Float", interner)),
                 [only] => {
                     if matches!(ast.get(*only), Node::Range { .. }) {
-                        return None;
+                        return self.random_draw_type(ast, *only, env, interner);
                     }
                     let arg_ty = self.type_of(ast, *only, env, interner);
                     if self.index.class_name_of(interner, arg_ty) == Some("Range") {

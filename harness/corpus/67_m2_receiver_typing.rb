@@ -68,7 +68,8 @@ def unknown_bound(n)
 end
 
 def range_bound
-  # A Range argument declines (the Range overload returns the element type).
+  # A Range LITERAL argument is read through its endpoints (ADR-109,
+  # rigor-rs#130): the reference answers `Integer[1..5]`, the port `Integer`.
   rand(1..5).frobnicate
 end
 
