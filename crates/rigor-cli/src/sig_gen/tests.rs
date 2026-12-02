@@ -1639,6 +1639,38 @@ fn def_local_env_binds_straight_line_writes() {
 }
 
 #[test]
+fn def_local_env_threads_scope_through_dead_statements() {
+    // The reference's `eval_statements` threads the scope through EVERY
+    // statement, including the unreachable tail after `raise` / `return` /
+    // a jump; there is no intra-sequence exit widening for sig-gen to port.
+    // Every row in this matrix is byte-identical to the reference's
+    // `sig-gen --print` at the pin.
+    let rows = def_rows(
+        "def_local_env_threads_scope_through_dead_statements",
+        r##"
+def dr1; x = 1; x = "s"; raise; x; end
+def dr2; raise; x = 1; x; end
+def dr3; x = 1; x = "s"; return; x; end
+def dr4; x = 1; raise; x += 1; x; end
+def dr5(c); if c; raise; 1; else; 2; end; end
+def dr6(c); if c; return 3; 1; else; 2; end; end
+def dr7; x = 1; (x = "s"; raise); x; end
+def dr8(c); begin; return; 7; rescue; 8; end; end
+def dr9; x = 1; raise; x; end
+"##,
+    );
+    assert_eq!(rows["dr1"], r##"def dr1: () -> "s""##);
+    assert_eq!(rows["dr2"], r##"def dr2: () -> 1"##);
+    assert_eq!(rows["dr3"], r##"def dr3: () -> ("s" | nil)"##);
+    assert_eq!(rows["dr4"], r##"def dr4: () -> 2"##);
+    assert_eq!(rows["dr5"], r##"def dr5: (untyped) -> (1 | 2)"##);
+    assert_eq!(rows["dr6"], r##"def dr6: (untyped) -> (1 | 2 | 3)"##);
+    assert_eq!(rows["dr7"], r##"def dr7: () -> "s""##);
+    assert_eq!(rows["dr8"], r##"def dr8: (untyped) -> (7 | 8 | nil)"##);
+    assert_eq!(rows["dr9"], r##"def dr9: () -> 1"##);
+}
+
+#[test]
 fn def_local_env_declines_a_literal_the_body_mutates() {
     // rigor-rs#546 review: the reference WIDENS a literal-bound local after an
     // in-place mutation (`Array[untyped]`, `String`, `Hash[untyped, untyped]`);
@@ -2048,7 +2080,10 @@ def g9(c); a = 1; a + 1; ensure; return (a || 3); end
 "##,
     );
     assert_eq!(rows["g1"], r##"def g1: (untyped) -> (3 | 5)"##);
-    assert!(!rows.contains_key("g2"), "g2 must decline: {rows:?}");
+    // `return` does not stop the reference's threaded statement evaluation:
+    // the dead `7` still types, the live rescue arm contributes `8`, and the
+    // bare return adds `nil`. Byte-identical to the reference.
+    assert_eq!(rows["g2"], r##"def g2: (untyped) -> (7 | 8 | nil)"##);
     assert_eq!(rows["g3"], r##"def g3: (untyped) -> (4 | 5 | 6)"##);
     assert_eq!(rows["g4"], r##"def g4: (untyped) -> (3 | 5)"##);
     assert_eq!(rows["g5"], r##"def g5: (untyped) -> (1 | 5)"##);
@@ -2102,7 +2137,10 @@ def dd1(c); begin; a = []; return []; @i = a; ensure; ; end; end
     assert_eq!(rows["tt2"], r##"def tt2: (untyped) -> (1 | 5)"##);
     assert!(!rows.contains_key("lc1"), "lc1 must decline: {rows:?}");
     assert_eq!(rows["lc2"], r##"def lc2: (untyped) -> ("s" | 1)"##);
-    assert!(!rows.contains_key("dd1"), "dd1 must decline: {rows:?}");
+    // The reference skips dd1 as untyped. The port's `[]` is sound extra
+    // coverage: the explicit `return []` is the only value the method can
+    // return, even though the post-return write is still evaluated for types.
+    assert_eq!(rows["dd1"], r##"def dd1: (untyped) -> []"##);
 }
 
 #[test]

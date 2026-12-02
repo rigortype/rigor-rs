@@ -497,6 +497,21 @@ fn coll_rescue_dead_arm_keeps_primary_fires() {
     );
 }
 
+/// The Bot half of the reference's `branch_terminates?`: a rescue arm whose
+/// tail calls a helper that always raises never falls through either. Its
+/// writes stay out of the exit join even though `die` is not one of the
+/// syntactic exit spellings.
+#[test]
+fn coll_rescue_bot_tailed_arm_keeps_primary_fires() {
+    assert_eq!(
+        snap(
+            b"def die\n  raise\nend\ndef f\n  b = [1, 2, 3]\n  begin\n    b.unshift(\"s\")\n  rescue\n    b = \"s\"\n    die\n  end\n  b.frobnicate_zzz\nend\n",
+            "frobnicate_zzz",
+        ),
+        Some("Array"),
+    );
+}
+
 /// A `retry` arm contributes the RE-RUN primary scope
 /// (`eval_retried_begin` → `eval_begin_paths`): the protected body's own
 /// mutation lands again, so the carrier survives. An arm-side mutation

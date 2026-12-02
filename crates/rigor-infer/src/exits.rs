@@ -684,11 +684,12 @@ mod tests {
         }
     }
 
-    /// S2a's shadow worklist: run the new reference predicates and every
-    /// legacy predicate over the fixture corpus (and the flow cluster rows
-    /// once S0 lands), printing one TSV row per arm where any answer differs
-    /// from the new syntactic reference answer. The print is the test's
-    /// artifact: `cargo test -p rigor-infer exits_disagreement_table -- --nocapture`.
+    /// S2a's shadow worklist: run the new reference predicates, the remaining
+    /// legacy predicates, and the switched production compositions over the
+    /// fixture corpus and flow cluster rows, printing one TSV row per arm
+    /// where any answer differs from the new syntactic reference answer. The
+    /// print is the test's artifact:
+    /// `cargo test -p rigor-infer exits_disagreement_table -- --nocapture`.
     #[test]
     fn exits_disagreement_table() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -703,7 +704,7 @@ mod tests {
         );
 
         println!(
-            "file\tline\tcol\tarm\tnew_uncond\tnew_term_nonbot\tnew_term_if_bot\tnew_certain\tcn_stmt\tcn_branch\tcn_certain\tdead_stmt\tdead_arm\ttail_bot\tcoll_arm\tflow_always"
+            "file\tline\tcol\tarm\tnew_uncond\tnew_term_nonbot\tnew_term_if_bot\tnew_certain\tcn_stmt\tcn_branch\tcn_certain\tdead_stmt\tdead_arm\ttail_bot\tcoll_arm"
         );
         let mut contexts = 0usize;
         let mut rows = 0usize;
@@ -744,22 +745,26 @@ mod tests {
                 let dead_arm = typer.arm_exits(&ast, body, &mut Vec::new());
                 let dead_stmt = dead_arm;
                 let tail_bot = tail.is_some_and(|id| typer.stmt_bot(&ast, id, &mut Vec::new()));
-                let coll_arm = Typer::coll_arm_terminates(&ast, body);
-                let flow_always = tail.is_some_and(|id| typer.always_exits(&ast, id));
+                // S2c's collection_shape production composition: exits.rs'
+                // syntactic half with dead's value walk kept explicitly as
+                // the Bot provider (the same subject shape `live_rescue_results`
+                // uses upstream).
+                let coll_arm = body_terminates_with(&ast, body, || {
+                    typer.value_arm_exits(&ast, body, &mut Vec::new())
+                });
 
                 let differs = new_uncond != cn_stmt
                     || new_term_nonbot != cn_branch
                     || new_certain != cn_certain
                     || new_uncond != dead_stmt
                     || new_term_nonbot != dead_arm
-                    || new_uncond != coll_arm
-                    || new_uncond != flow_always;
+                    || new_uncond != coll_arm;
                 if differs {
                     rows += 1;
                     let (line, col) = ast.line_index().line_col(arm.span.0);
                     let bit = |v: bool| if v { "1" } else { "0" };
                     println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         path.strip_prefix(&root).unwrap_or(&path).display(),
                         line,
                         col,
@@ -775,7 +780,6 @@ mod tests {
                         bit(dead_arm),
                         bit(tail_bot),
                         bit(coll_arm),
-                        bit(flow_always),
                     );
                 }
             }
