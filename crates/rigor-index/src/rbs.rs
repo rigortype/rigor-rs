@@ -20,8 +20,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ruby_rbs::node::{
-    parse, AliasKind, AttributeKind, ClassNode, InterfaceNode, MethodDefinitionKind,
-    MethodDefinitionVisibility, ModuleNode, Node, SignatureNode, TypeAliasNode,
+    parse, AliasKind, AttributeKind, AttributeVisibility, ClassNode, InterfaceNode,
+    MethodDefinitionKind, MethodDefinitionVisibility, ModuleNode, Node, SignatureNode, TypeAliasNode,
 };
 
 // The build-time-embedded RBS signature set: `EMBEDDED_RBS: &[(&str, &str)]`,
@@ -865,7 +865,7 @@ struct ClassEntry {
     private_methods: HashSet<&'static str>,
     /// INSTANCE methods contributed by RBS ATTRIBUTE members — `attr_reader x`
     /// ⇒ `x`, `attr_writer x` ⇒ `x=`, `attr_accessor x` ⇒ both — recorded as
-    /// bare EXISTENCE, deliberately separate from `methods`.
+    /// an existence/provenance set alongside `methods`.
     ///
     /// Measured 2026-08-08 (qualified-witnessing S1): rigor-rs's ingestion
     /// simply DROPPED every `Node::Attr*` member, so `URI::Generic#host`
@@ -875,11 +875,10 @@ struct ClassEntry {
     /// classes, at which point it is a live false positive. 47 attribute members
     /// in the vendored stdlib, 58 in the overlay.
     ///
-    /// Kept out of `methods` on purpose: that map feeds return typing, arity
-    /// envelopes, the ATM overload substrate and sig-gen, none of which this
-    /// slice measured for attributes. Existence-only is the whole fix and can
-    /// only ever REMOVE a diagnostic (the reference models attributes, so it
-    /// never fires on one).
+    /// rigor-rs#286 folds the generated reader/writer shapes into `methods` and
+    /// `method_overloads`; this set remains the attr-specific provenance the
+    /// witness/completion and duplicate-admission paths were built on. It is
+    /// not the type carrier.
     attr_methods: HashSet<&'static str>,
     /// The SINGLETON twin of [`Self::attr_methods`] (`attr_reader self.x`).
     singleton_attr_methods: HashSet<&'static str>,
@@ -7419,25 +7418,118 @@ impl Builder {
         self.merge(name, entry, authoritative);
     }
 
-    /// Record one RBS attribute member's generated method name(s) on `entry`.
+    /// Record one RBS attribute member's generated method(s) on `entry`.
     /// `reader`/`writer` say which halves the member declares; `kind` routes
-    /// them to the instance or the singleton set.
+    /// them to the instance or the singleton tables.
+    ///
+    /// The existence-only sets stay populated (they are the witness/completion
+    /// substrate), but the member is also folded into the method tables exactly
+    /// as RBS's `DefinitionBuilder#build_attribute` does: the reader is
+    /// `() -> T`, the writer `(T name) -> T`, one overload each.
+    #[allow(clippy::too_many_arguments)]
     fn record_attr(
         entry: &mut ClassEntry,
         kind: AttributeKind,
         name: &'static str,
         reader: bool,
         writer: bool,
+        ty: &Node,
+        code: &str,
+        ctx: Option<&FileSigCtx>,
+        enclosing: &[&'static str],
+        b: &Builder,
+        is_private: bool,
     ) {
-        let set = match kind {
-            AttributeKind::Singleton => &mut entry.singleton_attr_methods,
-            _ => &mut entry.attr_methods,
+        let (ret, nilable, ret_instance, ret_self, ret_void, ret_bot) = flat_type_return(ty, ctx);
+        let param = retained_param_type(ty, code, ctx, enclosing, b);
+        let return_form = normalized_written_form(ty, code, 0);
+        let overload = |writer_half: bool| OverloadSignature {
+            required_positionals: if writer_half { vec![param.clone()] } else { Vec::new() },
+            optional_positionals: Vec::new(),
+            required_positional_names: if writer_half { vec![Some(name)] } else { Vec::new() },
+            optional_positional_names: Vec::new(),
+            has_rest_positionals: false,
+            has_required_keywords: false,
+            has_optional_keywords: false,
+            has_rest_keywords: false,
+            has_trailing_positionals: false,
+            block_required: false,
+            type_param_bounds: Vec::new(),
+            return_form: return_form.clone(),
+        };
+        let tuple_ret = match ty {
+            Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
+            _ => None,
+        };
+
+        if kind == AttributeKind::Singleton {
+            let mut record = |method: &'static str, writer_half: bool| {
+                entry.singleton_attr_methods.insert(method);
+                if nilable {
+                    entry.nilable_singleton_methods.insert(method);
+                }
+                if ret_void && !entry.singleton_methods.contains_key(method) {
+                    entry.void_singleton_methods.insert(method);
+                }
+                if ret_bot && !entry.singleton_methods.contains_key(method) {
+                    entry.bot_singleton_methods.insert(method);
+                }
+                if let Some(shapes) = tuple_ret.clone() {
+                    entry.singleton_tuple_returns.entry(method).or_insert(shapes);
+                }
+                let argc = usize::from(writer_half);
+                entry
+                    .singleton_methods
+                    .entry(method)
+                    .or_insert((ret, Some((argc, Some(argc))), ret_instance));
+                entry
+                    .singleton_method_overloads
+                    .entry(method)
+                    .or_insert_with(|| vec![overload(writer_half)]);
+            };
+            if reader {
+                record(name, false);
+            }
+            if writer {
+                record(intern(&format!("{name}=")), true);
+            }
+            return;
+        }
+
+        let mut record = |method: &'static str, writer_half: bool| {
+            entry.attr_methods.insert(method);
+            if ret_void && !entry.methods.contains_key(method) {
+                entry.void_methods.insert(method);
+            }
+            if ret_bot && !entry.methods.contains_key(method) {
+                entry.bot_methods.insert(method);
+            }
+            if is_private && !entry.methods.contains_key(method) {
+                entry.private_methods.insert(method);
+            }
+            if let Some(shapes) = tuple_ret.clone() {
+                entry.tuple_returns.entry(method).or_insert(shapes);
+            }
+            let instance_ret = if ret.is_none() && (ret_instance || ret_self) {
+                Some(SELF_RETURN)
+            } else {
+                ret
+            };
+            let argc = usize::from(writer_half);
+            entry
+                .methods
+                .entry(method)
+                .or_insert((instance_ret, Some((argc, Some(argc))), nilable));
+            entry
+                .method_overloads
+                .entry(method)
+                .or_insert_with(|| vec![overload(writer_half)]);
         };
         if reader {
-            set.insert(name);
+            record(name, false);
         }
         if writer {
-            set.insert(intern(&format!("{name}=")));
+            record(intern(&format!("{name}=")), true);
         }
     }
 
@@ -7695,11 +7787,12 @@ impl Builder {
                         }
                     }
                 }
-                // ATTRIBUTE members (`attr_reader host: String?`). Existence
-                // only — see `ClassEntry::attr_methods` for why they are not
-                // folded into `methods`. A reader contributes `x`, a writer
-                // `x=`, an accessor both; `kind()` splits instance from
-                // singleton (`attr_reader self.x`).
+                // ATTRIBUTE members (`attr_reader host: String?`). A reader
+                // contributes `x`, a writer `x=`, an accessor both; `kind()`
+                // splits instance from singleton (`attr_reader self.x`). The
+                // existence/provenance sets stay populated while
+                // `record_attr` folds the generated `() -> T` / `(T x) -> T`
+                // shapes into the method tables.
                 Node::AttrReader(a) => {
                     if a.kind() != AttributeKind::Singleton {
                         Self::record_attr_ivar(entry, a.name().as_str(), a.ivar_name(), &a.type_(), code, ctx, enclosing, self);
@@ -7714,7 +7807,24 @@ impl Builder {
                         Self::record_instance_ref_names(entry, &names);
                     }
                     let name = intern(a.name().as_str());
-                    Self::record_attr(entry, a.kind(), name, true, false);
+                    let is_private = match a.visibility() {
+                        AttributeVisibility::Private => true,
+                        AttributeVisibility::Public => false,
+                        AttributeVisibility::Unspecified => section_private,
+                    };
+                    Self::record_attr(
+                        entry,
+                        a.kind(),
+                        name,
+                        true,
+                        false,
+                        &a.type_(),
+                        code,
+                        ctx,
+                        enclosing,
+                        self,
+                        is_private,
+                    );
                 }
                 Node::AttrWriter(a) => {
                     if a.kind() != AttributeKind::Singleton {
@@ -7727,7 +7837,24 @@ impl Builder {
                         Self::record_instance_ref_names(entry, &names);
                     }
                     let name = intern(a.name().as_str());
-                    Self::record_attr(entry, a.kind(), name, false, true);
+                    let is_private = match a.visibility() {
+                        AttributeVisibility::Private => true,
+                        AttributeVisibility::Public => false,
+                        AttributeVisibility::Unspecified => section_private,
+                    };
+                    Self::record_attr(
+                        entry,
+                        a.kind(),
+                        name,
+                        false,
+                        true,
+                        &a.type_(),
+                        code,
+                        ctx,
+                        enclosing,
+                        self,
+                        is_private,
+                    );
                 }
                 Node::AttrAccessor(a) => {
                     if a.kind() != AttributeKind::Singleton {
@@ -7740,7 +7867,24 @@ impl Builder {
                         Self::record_instance_ref_names(entry, &names);
                     }
                     let name = intern(a.name().as_str());
-                    Self::record_attr(entry, a.kind(), name, true, true);
+                    let is_private = match a.visibility() {
+                        AttributeVisibility::Private => true,
+                        AttributeVisibility::Public => false,
+                        AttributeVisibility::Unspecified => section_private,
+                    };
+                    Self::record_attr(
+                        entry,
+                        a.kind(),
+                        name,
+                        true,
+                        true,
+                        &a.type_(),
+                        code,
+                        ctx,
+                        enclosing,
+                        self,
+                        is_private,
+                    );
                 }
                 Node::InstanceVariable(iv) => {
                     let ty = retained_param_type(&iv.type_(), code, ctx, enclosing, self);
@@ -9355,6 +9499,43 @@ fn qualified_name(enclosing: &[&'static str], tn: &ruby_rbs::node::TypeNameNode)
     intern(&parts.join("::"))
 }
 
+/// The flat return facts of one RBS type node, shared by `def` overloads and
+/// attribute members: `(class, nilable, instance, self, void, bot)`. Only a
+/// bare concrete `ClassInstanceType` resolves to a class; an `Optional` around
+/// one carries the nil bit. Everything else is a decline in the class slot.
+fn flat_type_return(
+    node: &Node,
+    ctx: Option<&FileSigCtx>,
+) -> (Option<&'static str>, bool, bool, bool, bool, bool) {
+    let bot = matches!(node, Node::BottomType(_));
+    let (ret, nilable, instance, self_type, void) = match node {
+        Node::ClassInstanceType(ci) => (member_name(ctx, &ci.name()), false, false, false, false),
+        // `-> instance` (M2-GO slice 4): the receiver-class instance.
+        Node::InstanceType(_) => (None, false, true, false, false),
+        // `-> self` — the RECEIVER itself (`String#force_encoding`,
+        // `Array#push`, `Object#freeze`). Tracked apart from `instance`
+        // because the two differ on the SINGLETON path: `def self.x: ()
+        // -> self` returns the class OBJECT, which the flat return slot
+        // cannot spell, while `-> instance` there means an instance.
+        Node::SelfType(_) => (None, false, false, true, false),
+        // `-> void` (ADR-100): tracked as a flag for
+        // `static.value-use.void`; the merged return stays None (the
+        // engine's Dynamic recovery), so every existing consumer is
+        // unchanged.
+        Node::VoidType(_) => (None, false, false, false, true),
+        // `String?` lowers to `OptionalType(ClassInstanceType String)`.
+        // Recurse into the inner type; a nested optional/union/generic
+        // inside the optional is not a single concrete class ⇒ None.
+        Node::OptionalType(opt) => match opt.type_() {
+            Node::ClassInstanceType(ci) => (member_name(ctx, &ci.name()), true, false, false, false),
+            Node::InstanceType(_) => (None, true, true, false, false),
+            _ => (None, false, false, false, false),
+        },
+        _ => (None, false, false, false, false),
+    };
+    (ret, nilable, instance, self_type, void, bot)
+}
+
 /// Extract `(return class, arity envelope)` from a method definition by reading
 /// its overloads' function types. The return class is resolved only when it is a
 /// plain `ClassInstanceType` (a concrete class), or `self`/`instance` mapped to
@@ -9447,32 +9628,8 @@ fn method_signature(
         // knows). Across overloads, only adopt a return if ALL resolvable
         // overloads agree on class, nil bit AND instance-ness; any
         // disagreement ⇒ leave None (never guess).
-        let this_bot = matches!(ft.return_type(), Node::BottomType(_));
-        let (this_ret, this_nilable, this_instance, this_self, this_void) = match ft.return_type() {
-            Node::ClassInstanceType(ci) => (member_name(ctx, &ci.name()), false, false, false, false),
-            // `-> instance` (M2-GO slice 4): the receiver-class instance.
-            Node::InstanceType(_) => (None, false, true, false, false),
-            // `-> self` — the RECEIVER itself (`String#force_encoding`,
-            // `Array#push`, `Object#freeze`). Tracked apart from `instance`
-            // because the two differ on the SINGLETON path: `def self.x: ()
-            // -> self` returns the class OBJECT, which the flat return slot
-            // cannot spell, while `-> instance` there means an instance.
-            Node::SelfType(_) => (None, false, false, true, false),
-            // `-> void` (ADR-100): tracked as a flag for
-            // `static.value-use.void`; the merged return stays None (the
-            // engine's Dynamic recovery), so every existing consumer is
-            // unchanged.
-            Node::VoidType(_) => (None, false, false, false, true),
-            // `String?` lowers to `OptionalType(ClassInstanceType String)`.
-            // Recurse into the inner type; a nested optional/union/generic
-            // inside the optional is not a single concrete class ⇒ None.
-            Node::OptionalType(opt) => match opt.type_() {
-                Node::ClassInstanceType(ci) => (member_name(ctx, &ci.name()), true, false, false, false),
-                Node::InstanceType(_) => (None, true, true, false, false),
-                _ => (None, false, false, false, false),
-            },
-            _ => (None, false, false, false, false),
-        };
+        let (this_ret, this_nilable, this_instance, this_self, this_void, this_bot) =
+            flat_type_return(&ft.return_type(), ctx);
         if !ret_seen {
             ret = this_ret;
             ret_nilable = this_nilable;
@@ -10618,3 +10775,7 @@ mod use_directive_tests;
 
 #[cfg(test)]
 mod collection_shape_stage2_tests;
+
+/// rigor-rs#286: RBS attribute members type their generated methods.
+#[cfg(test)]
+mod attr_member_type_tests;

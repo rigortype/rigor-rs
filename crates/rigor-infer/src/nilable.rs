@@ -955,7 +955,32 @@ impl<'i> Typer<'i> {
         if matches!(interner.get(rty), Type::Constant(_)) {
             return None;
         }
-        let cls = self.index.class_name_of(interner, rty)?;
+        let core_cls = self.index.class_name_of(interner, rty);
+        let cls_name = core_cls.map(str::to_string).or_else(|| {
+            self.source
+                .class_name_for_id_of(interner, rty)
+                .map(str::to_string)
+        })?;
+        let cls = cls_name.as_str();
+        let project_sig = self.index.is_qualified_project_sig_class(cls);
+        if project_sig
+            && (!self.index.project_sig_chain_ok(cls) || self.index.is_synthesized_stub(cls))
+        {
+            return None;
+        }
+        // Project-`sig/` and qualified bundled-RBS receivers resolve through
+        // the receiver-aware qualified member path, under the same
+        // buildability gate the call typer applies to project signatures.
+        // Only a nilable CORE return is a snapshot arm today (`snapshots`
+        // names the non-nil arm for `check_nil_receiver`'s core-surface
+        // gate); anything else declines. This is what lets an RBS `def` or
+        // `attr_reader` `-> String?` witness exactly like `String#[]`.
+        if core_cls.is_none() || project_sig {
+            return match self.index.receiver_method_return(cls, &method) {
+                Some((core, true)) if self.index.knows_class(core) => Some(core),
+                _ => None,
+            };
+        }
         if !self.index.knows_class(cls) {
             return None;
         }

@@ -19,7 +19,14 @@ fn ty_of_last_recv_call(src: &[u8]) -> String {
         .unwrap();
     let ty = typer.type_of(&ast, call_id, &env, &mut i);
     let name = index.class_name_of(&i, ty).map(str::to_string);
-    name.unwrap_or_else(|| rigor_types::describe(&i, ty))
+    name.unwrap_or_else(|| {
+        rigor_types::describe_named(&i, ty, &|class| {
+            index
+                .class_name_for_id(class)
+                .map(str::to_string)
+                .or_else(|| source.class_name_for_id(class).map(str::to_string))
+        })
+    })
 }
 
 // --- 2a: `Dir.glob` / `Dir.[]` -----------------------------------------
@@ -139,14 +146,15 @@ fn s2e_cross_namespace_path_declines() {
     assert_eq!(ty_of_last_recv_call(src), "Dynamic[top]");
 }
 
-/// DECLINE (measured on the sweep): a NILABLE declared return on the object
-/// constant's class. `ENVClass#[]` is `(String) -> String?`; the reference
-/// carries `String | nil` and declines dispatch, so the chain must stay
-/// untyped rather than become a bare `String`. `ENV.keys` (non-nilable) is
-/// the positive control in `s2b_env_object_constant_types_its_declared_return`.
+/// A NILABLE declared return on the object constant's class carries the
+/// reference's optional union: `ENVClass#[]` is `(String) -> String?`. It
+/// must not collapse to a bare `String` (that would silence the nil arm) or
+/// to Dynamic (that would lose the non-nil dispatch surface). `ENV.keys`
+/// (non-nilable) is the positive control in
+/// `s2b_env_object_constant_types_its_declared_return`.
 #[test]
-fn s2b_nilable_object_constant_return_declines() {
-    assert_eq!(ty_of_last_recv_call(b"def f\n  x = ENV['HOME']\nend\n"), "Dynamic[top]");
+fn s2b_nilable_object_constant_return_types_optional_union() {
+    assert_eq!(ty_of_last_recv_call(b"def f\n  x = ENV['HOME']\nend\n"), "String?");
 }
 
 // --- 878: `constant_for_name` (RBS constant decls + refinements) ---------
