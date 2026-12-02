@@ -1551,11 +1551,31 @@ impl<'i> Typer<'i> {
         // subject joins below and by `propagate_widened` (`return if
         // h.is_a?(Array)` leaves `h` unreachable on `[1, 2]` — oracle-silent,
         // rigor-rs#451 review).
-        // The body arm takes the syntactic test, the else arm its type
-        // alone (rigor-rs#966) — physically, whichever edge runs them.
-        let then_terminates = !then_body.is_empty() && branch_terminates(self, ast, &then_body);
-        let else_terminates =
-            !else_body.is_empty() && value_branch_terminates(self, ast, &else_body);
+        // Which arm drops follows `eval_if` / `if_join`'s order
+        // ([`crate::exits::if_arm_drops`], F1 S2b): a body beside an `else`
+        // drops only on the strict `branch_certainly_exits?`, an else drops
+        // only beside a non-empty body, and when both exit the body's scope
+        // wins. This walker has no evaluated arm type, so the legacy type
+        // walk ([`value_branch_terminates`]) is each arm's `Bot` half.
+        // Physically, whichever edge runs them.
+        let (then_terminates, else_terminates) = if crate::exits::switch_on() {
+            let drops = crate::exits::if_arm_drops(
+                self,
+                ast,
+                &then_body,
+                &else_body,
+                || value_branch_terminates(self, ast, &then_body),
+                || value_branch_terminates(self, ast, &else_body),
+            );
+            (drops.then_dropped, drops.else_dropped)
+        } else {
+            // Legacy: the body arm takes the syntactic test, the else arm
+            // its type alone (rigor-rs#966), each dropped independently.
+            (
+                !then_body.is_empty() && branch_terminates(self, ast, &then_body),
+                !else_body.is_empty() && value_branch_terminates(self, ast, &else_body),
+            )
+        };
         let (truthy_terminates, falsey_terminates) = if is_unless {
             (else_terminates, then_terminates)
         } else {
@@ -3140,7 +3160,17 @@ impl<'i> Typer<'i> {
             // expression-position clause narrows nothing (probe x1).
             self.class_flow_scope(ast, &body, &mut t, &mut c, coarse, writes, interner, out, stmt_position);
             edges.push(c);
-            edge_terminates.push(!body.is_empty() && value_branch_terminates(self, ast, &body));
+            // `join_case_branch_scopes` hands `branch_terminates?` the arm
+            // NODE, which the syntactic half never recognises (F1 S2b), so
+            // only the arm's type — the legacy walk here — terminates it.
+            edge_terminates.push(if crate::exits::switch_on() {
+                !body.is_empty()
+                    && crate::exits::node_terminates_with(ast, br, || {
+                        value_branch_terminates(self, ast, &body)
+                    })
+            } else {
+                !body.is_empty() && value_branch_terminates(self, ast, &body)
+            });
         }
         // The `else` — a real one, or a `case`/`when`'s implicit no-match arm
         // (`eval_case_else` hands it the final `falsey_scope` either way).

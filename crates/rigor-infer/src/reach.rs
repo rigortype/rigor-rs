@@ -134,7 +134,7 @@ impl<'i> Typer<'i> {
                 for c in clauses {
                     // rigor-rs#368 — `live_rescues`: a terminating arm's value
                     // does not join the `begin`'s type.
-                    if self.arm_exits(ast, &c.body, seen) {
+                    if self.rescue_clause_exits(ast, &c.body, seen) {
                         continue;
                     }
                     reach = reach.join(self.body_value_reach(ast, &c.body, seen));

@@ -251,6 +251,7 @@ impl Walk<'_, '_> {
             Node::If { predicate, then_body, else_body, is_unless, .. } => {
                 let (p, is_unless) = (*predicate, *is_unless);
                 let then_body = then_body.clone();
+                let orig_else = else_body.clone();
                 // An `else` clause lowers to a clause-less `BeginRescue`
                 // carrier; unwrap it so its last statement decides liveness.
                 let else_body = match else_body.as_slice() {
@@ -271,11 +272,28 @@ impl Walk<'_, '_> {
                     if is_unless { (&else_body, &then_body) } else { (&then_body, &else_body) };
                 let t_out = self.list(truthy, t_in);
                 let f_out = self.list(falsey, f_in);
-                // The body arm takes the syntactic test, the else arm its
-                // type alone (rigor-rs#966).
-                let then_exits = crate::class_narrowing::branch_terminates(self.typer, ast, &then_body);
-                let else_exits =
-                    crate::class_narrowing::value_branch_terminates(self.typer, ast, &else_body);
+                // `eval_if` / `if_join`'s arm-drop order (F1 S2b, see
+                // `class_narrowing::class_flow_if`). The exit predicates read
+                // the lowered subsequent (`orig_else`), not the unwrapped
+                // statements this walk descends.
+                let (then_exits, else_exits) = if crate::exits::switch_on() {
+                    let drops = crate::exits::if_arm_drops(
+                        self.typer,
+                        ast,
+                        &then_body,
+                        &orig_else,
+                        || crate::class_narrowing::value_branch_terminates(self.typer, ast, &then_body),
+                        || crate::class_narrowing::value_branch_terminates(self.typer, ast, &orig_else),
+                    );
+                    (drops.then_dropped, drops.else_dropped)
+                } else {
+                    // Legacy: the body arm takes the syntactic test, the
+                    // else arm its type alone (rigor-rs#966).
+                    (
+                        crate::class_narrowing::branch_terminates(self.typer, ast, &then_body),
+                        crate::class_narrowing::value_branch_terminates(self.typer, ast, &else_body),
+                    )
+                };
                 let (t_exits, f_exits) =
                     if is_unless { (else_exits, then_exits) } else { (then_exits, else_exits) };
                 let mut live = Vec::new();

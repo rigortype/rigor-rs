@@ -493,15 +493,46 @@ impl<'i> Typer<'i> {
                 }
             }
         };
+        // F1 S2b: each arm's syntactic half comes from `exits`, on the
+        // subject shape the reference caller hands `branch_terminates?`
+        // (statement list, raw subsequent, arm node, operand node); the
+        // project-aware legacy type walk stays the `Bot` half. With the
+        // switch off, the legacy syntactic walks answer instead.
+        let switch = crate::exits::switch_on();
+        let value = |body: &[NodeId]| value_branch_terminates(self, ast, body);
+        let body_exits = |body: &[NodeId]| {
+            if switch {
+                crate::exits::body_terminates_with(ast, body, || value(body))
+            } else {
+                branch_terminates(self, ast, body)
+            }
+        };
+        let node_exits = |node: NodeId, legacy_syntactic: bool| {
+            if switch {
+                crate::exits::node_terminates_with(ast, node, || value(&[node]))
+            } else if legacy_syntactic {
+                branch_terminates(self, ast, &[node])
+            } else {
+                value(&[node])
+            }
+        };
         for (_, n) in ast.iter() {
             match n {
                 Node::If { then_body, else_body, .. } => {
-                    judge(body_span(then_body), &|| branch_terminates(self, ast, then_body));
-                    judge(body_span(else_body), &|| value_branch_terminates(self, ast, else_body));
+                    judge(body_span(then_body), &|| body_exits(then_body));
+                    judge(body_span(else_body), &|| {
+                        if switch {
+                            crate::exits::subsequent_terminates_with(ast, else_body, || {
+                                value(else_body)
+                            })
+                        } else {
+                            value(else_body)
+                        }
+                    });
                 }
                 Node::BeginRescue { clauses, .. } => {
                     for c in clauses {
-                        let exits = !c.body.is_empty() && branch_terminates(self, ast, &c.body);
+                        let exits = !c.body.is_empty() && body_exits(&c.body);
                         judge(body_span(&c.body), &|| exits);
                         for &e in &c.exceptions {
                             judge(Some(ast.get(e).span()), &|| exits);
@@ -510,12 +541,13 @@ impl<'i> Typer<'i> {
                 }
                 Node::Case { branches, else_body, .. } => {
                     for &b in branches {
-                        judge(Some(ast.get(b).span()), &|| value_branch_terminates(self, ast, &[b]));
+                        judge(Some(ast.get(b).span()), &|| node_exits(b, false));
                     }
-                    judge(body_span(else_body), &|| value_branch_terminates(self, ast, else_body));
+                    // The raw `ElseNode` is never a syntactic exit.
+                    judge(body_span(else_body), &|| value(else_body));
                 }
                 Node::Logical { right, .. } => {
-                    judge(Some(ast.get(*right).span()), &|| branch_terminates(self, ast, &[*right]));
+                    judge(Some(ast.get(*right).span()), &|| node_exits(*right, true));
                 }
                 _ => {}
             }
@@ -702,7 +734,7 @@ impl<'i> Typer<'i> {
                         dead.rescue.push(RescueArm {
                             span: (c.span.0, own_end),
                             main,
-                            live: !self.arm_exits(ast, &c.body, seen),
+                            live: !self.rescue_clause_exits(ast, &c.body, seen),
                             end: span.1,
                             ensure,
                         });
@@ -1599,6 +1631,26 @@ impl<'i> Typer<'i> {
         seen: &mut Vec<String>,
     ) -> bool {
         self.arm_exits_at(ast, body, seen, true)
+    }
+
+    /// `branch_terminates?` for a rescue clause's statement list (F1 S2b):
+    /// [`crate::exits`]'s syntactic half on the clause body, with this
+    /// walker's own type walk ([`Self::value_arm_exits`]) as the `Bot` half.
+    /// It must stay dead's walk, not `class_narrowing`'s: that one types a
+    /// tail `retry` `Bot`, and the port deliberately keeps a `retry` clause
+    /// live here (fixture 183(14)) until the retry slices (S9/S10). With the
+    /// switch off this is exactly [`Self::arm_exits`].
+    pub(crate) fn rescue_clause_exits(
+        &self,
+        ast: &LoweredAst,
+        body: &[NodeId],
+        seen: &mut Vec<String>,
+    ) -> bool {
+        if crate::exits::switch_on() {
+            crate::exits::body_terminates_with(ast, body, || self.value_arm_exits(ast, body, seen))
+        } else {
+            self.arm_exits(ast, body, seen)
+        }
     }
 
     /// [`Self::arm_exits`] for an arm the reference hands
