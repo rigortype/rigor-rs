@@ -558,12 +558,7 @@ impl<'i> Typer<'i> {
                     self.coll_join_envs_delta(&exit, &rerun, &changed, interner)
                 };
             } else if !crate::exits::body_terminates_with(ast, &cl.body, || {
-                // Deliberately independent of the dark S2b switch: that flag
-                // covers class_narrowing's rescue-entry chain facts, while
-                // this composition only pairs the reference's syntactic half
-                // with dead's existing value walk as its Bot provider — the same
-                // provider dead uses on both sides of the switch.
-                self.value_arm_exits(ast, &cl.body, &mut Vec::new())
+                crate::exits::collection_body_proves_bot(self, ast, &cl.body)
             }) {
                 exit = {
                     let changed = self.coll_join_changed(ast, ctx, begin_span, mark);

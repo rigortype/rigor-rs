@@ -22,9 +22,10 @@
 //! this module behind [`switch_on`]. Those walkers have no evaluated branch
 //! type, so each supplies its legacy type walk as the `Bot` half (the
 //! `bot` closures below); this module owns the syntactic half and the
-//! `eval_if` / `if_join` arm-drop order ([`if_arm_drops`]). S2c moves
-//! `collection_shape` and `flow_eval` and deletes the legacy syntactic
-//! predicates.
+//! `eval_if` / `if_join` arm-drop order ([`if_arm_drops`]). S2c moves the
+//! collection rescue join onto [`body_terminates_with`] and removes the
+//! intra-sequence exit test from statement replay. The dark S2b switch's
+//! legacy paths still have callers.
 //!
 //! [`branch_terminates`]: crate::exits::branch_terminates
 
@@ -290,6 +291,28 @@ pub(crate) fn branch_terminates_body(
 /// predicate DOES unwrap `ElseNode` and DOES handle `case`/`case in` through
 /// `case_certainly_exits?`; unlike `branch_terminates?`, it reads no type.
 pub(crate) fn branch_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, node: NodeId) -> bool {
+    structural_exit(t, ast, node, ExitEvidence::Certain)
+}
+
+/// `collection_shape` does not evaluate rescue-arm value types. Its Bot witness
+/// is limited to all-exiting structures with built-in exits at the leaves. Do
+/// not infer Bot from a project helper's tail: `return 1 if c; raise` has a
+/// returning path, which `dead`'s helper-tail proof does not account for.
+/// `retry` is handled by collection replay, not by this proof.
+pub(crate) fn collection_body_proves_bot(t: &Typer<'_>, ast: &LoweredAst, body: &[NodeId]) -> bool {
+    structural_body_exit(t, ast, body, ExitEvidence::CollectionBot)
+}
+
+#[derive(Clone, Copy)]
+enum ExitEvidence {
+    Certain,
+    CollectionBot,
+}
+
+/// The two proofs share the all-paths traversal, not the leaf rules. In
+/// particular, a receiverless `raise { break }` qualifies for the syntactic
+/// predicate even though the block break makes its VALUE non-Bot.
+fn structural_exit(t: &Typer<'_>, ast: &LoweredAst, node: NodeId, evidence: ExitEvidence) -> bool {
     match ast.get(node) {
         Node::Return { .. } => true,
         Node::Other {
@@ -306,27 +329,56 @@ pub(crate) fn branch_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, node: Node
         Node::Call {
             receiver: None,
             method,
+            block_span,
+            args_all_plain,
             ..
-        } => certain_exit_name(method) && !t.project_defines_anywhere(method),
+        } => match evidence {
+            ExitEvidence::Certain => certain_exit_name(method) && !t.project_defines_anywhere(method),
+            ExitEvidence::CollectionBot => {
+                exit_call_name(method)
+                    && block_span.is_none()
+                    && *args_all_plain
+                    && !t.project_defines_anywhere(method)
+                    && t.kernel_call_terminates(ast, node)
+            }
+        },
         Node::Statements {
             body,
             kind: StatementsKind::Sequence,
             ..
-        } => branch_certainly_exits_body(t, ast, body),
-        Node::BeginRescue { body, clauses, .. }
-            if clauses.is_empty() && (ast.is_else_carrier(node) || ast.is_paren_carrier(node)) =>
-        {
-            branch_certainly_exits_body(t, ast, body)
-        }
+        } => structural_body_exit(t, ast, body, evidence),
+        Node::BeginRescue { body, main_body, clauses, .. } if clauses.is_empty() => match evidence {
+            ExitEvidence::Certain => {
+                (ast.is_else_carrier(node) || ast.is_paren_carrier(node))
+                    && structural_body_exit(t, ast, body, evidence)
+            }
+            // For a real begin/ensure it is the main body's value that
+            // contributes to the type, not the ensure's final statement.
+            ExitEvidence::CollectionBot => structural_body_exit(t, ast, main_body, evidence),
+        },
         Node::If {
             then_body,
             else_body,
             ..
         } => {
-            branch_certainly_exits_body(t, ast, then_body)
-                && subsequent_certainly_exits(t, ast, else_body)
+            structural_body_exit(t, ast, then_body, evidence)
+                && matches!(else_body.as_slice(), [arm] if structural_exit(t, ast, *arm, evidence))
         }
-        Node::Case { .. } => case_certainly_exits(t, ast, node),
+        Node::Case { branches, else_body, .. } => {
+            // Both proofs require an exiting else. For the Bot proof we
+            // cannot treat a flattened empty else as a pattern miss: an
+            // absent case/in else raises, but an explicit empty else is nil.
+            structural_body_exit(t, ast, else_body, evidence)
+                && branches.iter().all(|&branch| match ast.get(branch) {
+                    Node::When { body, .. } => structural_body_exit(t, ast, body, evidence),
+                    // InNode lowers to pattern followed by arm statements;
+                    // the pattern is not the value of an empty arm.
+                    Node::BeginRescue { body, clauses, .. } if clauses.is_empty() => {
+                        structural_body_exit(t, ast, body.get(1..).unwrap_or(&[]), evidence)
+                    }
+                    _ => false,
+                })
+        }
         _ => false,
     }
 }
@@ -341,45 +393,14 @@ pub(crate) fn branch_certainly_exits_body(
         .is_some_and(|&tail| branch_certainly_exits(t, ast, tail))
 }
 
-/// The `node_else_branch` half for [`branch_certainly_exits`]. A direct
-/// `else` arrives as its marked carrier, which the strict predicate unwraps;
-/// an `elsif` arrives as the nested [`Node::If`].
-fn subsequent_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, subsequent: &[NodeId]) -> bool {
-    match subsequent {
-        [] => false,
-        [node] => branch_certainly_exits(t, ast, *node),
-        _ => false,
-    }
-}
-
-/// `case_certainly_exits?` (`statement_evaluator.rb:9738`): an else clause is
-/// present and certainly exits, and every `when`/`in` arm body certainly
-/// exits. The lowered representation cannot distinguish an absent else from a
-/// present empty one, but both answer false here: the empty else contributes
-/// the non-exiting `nil` path in the reference as well.
-fn case_certainly_exits(t: &Typer<'_>, ast: &LoweredAst, node: NodeId) -> bool {
-    let Node::Case {
-        branches,
-        else_body,
-        ..
-    } = ast.get(node)
-    else {
-        return false;
-    };
-    !else_body.is_empty()
-        && branch_certainly_exits_body(t, ast, else_body)
-        && branches.iter().all(|&branch| match ast.get(branch) {
-            Node::When { body, .. } => branch_certainly_exits_body(t, ast, body),
-            // A `case/in` arm is a clause-less `BeginRescue` carrier whose
-            // leading node is the lowered pattern, followed by the arm body
-            // statements (ast/builder/control.rs). The reference reads
-            // `arm.statements`, so skip the pattern node rather than letting
-            // an empty arm inherit its tail.
-            Node::BeginRescue { body, clauses, .. } if clauses.is_empty() => {
-                branch_certainly_exits_body(t, ast, body.get(1..).unwrap_or(&[]))
-            }
-            _ => false,
-        })
+fn structural_body_exit(
+    t: &Typer<'_>,
+    ast: &LoweredAst,
+    body: &[NodeId],
+    evidence: ExitEvidence,
+) -> bool {
+    body.last()
+        .is_some_and(|&tail| structural_exit(t, ast, tail, evidence))
 }
 
 #[cfg(test)]
@@ -745,12 +766,10 @@ mod tests {
                 let dead_arm = typer.arm_exits(&ast, body, &mut Vec::new());
                 let dead_stmt = dead_arm;
                 let tail_bot = tail.is_some_and(|id| typer.stmt_bot(&ast, id, &mut Vec::new()));
-                // S2c's collection_shape production composition: exits.rs'
-                // syntactic half with dead's value walk kept explicitly as
-                // the Bot provider (the same subject shape `live_rescue_results`
-                // uses upstream).
+                // Collection rescue joins use the clause statement list as
+                // the subject and supply a restricted Bot witness.
                 let coll_arm = body_terminates_with(&ast, body, || {
-                    typer.value_arm_exits(&ast, body, &mut Vec::new())
+                    collection_body_proves_bot(&typer, &ast, body)
                 });
 
                 let differs = new_uncond != cn_stmt

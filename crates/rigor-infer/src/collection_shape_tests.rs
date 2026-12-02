@@ -497,18 +497,30 @@ fn coll_rescue_dead_arm_keeps_primary_fires() {
     );
 }
 
-/// The Bot half of the reference's `branch_terminates?`: a rescue arm whose
-/// tail calls a helper that always raises never falls through either. Its
-/// writes stay out of the exit join even though `die` is not one of the
-/// syntactic exit spellings.
 #[test]
-fn coll_rescue_bot_tailed_arm_keeps_primary_fires() {
+fn coll_rescue_bot_evidence_keeps_only_proven_exits_out_of_join() {
+    // A case tail needs Bot evidence, not the syntactic predicate. A missing
+    // when-else yields nil, while the flattened in-else cannot distinguish
+    // no else (Bot on a miss) from an explicit empty else (nil).
+    for (tail, expected) in [
+        ("case c; when 1; raise; else; raise; end", Some("Array")),
+        ("case c; when 1; raise; end", None),
+        ("case c; in Integer; raise; else; raise; end", Some("Array")),
+        ("case c; in Integer; raise; else; end", None),
+    ] {
+        let src = format!(
+            "def f(c); x = [1]; begin; x << 2; rescue; x = [7]; {tail}; end; x.zzz; end"
+        );
+        assert_eq!(snap(src.as_bytes(), "zzz"), expected, "{tail}");
+    }
+    // A helper's last statement is not proof of its return type. Dropping
+    // this rescue arm would report `zzz for [1]`, unlike the reference.
     assert_eq!(
         snap(
-            b"def die\n  raise\nend\ndef f\n  b = [1, 2, 3]\n  begin\n    b.unshift(\"s\")\n  rescue\n    b = \"s\"\n    die\n  end\n  b.frobnicate_zzz\nend\n",
-            "frobnicate_zzz",
+            b"def die; return 1 if rand > 0; raise; end\ndef f(c); x = [1]; begin; Kernel.raise if c; rescue; x << 2; die; end; x.zzz; end\n",
+            "zzz",
         ),
-        Some("Array"),
+        None,
     );
 }
 
