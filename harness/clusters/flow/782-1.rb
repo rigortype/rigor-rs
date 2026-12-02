@@ -1,0 +1,11 @@
+# Issue: rigor-rs#782 (https://github.com/rigortype/rigor-rs/issues/782)
+# Subcluster: F1e
+# Row provenance: fence row in issue body
+# Recorded reference/port tuples from the issue:
+#   ref: `for Array[1 | 2]` (the loop seam's own no-floor join); port: silent
+
+a = [1]
+while c
+  a << 2
+end
+a.frobnicate_zzz

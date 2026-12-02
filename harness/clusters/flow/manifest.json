@@ -1,0 +1,682 @@
+{
+  "cluster": "flow",
+  "source": "epic rigor-rs#1074 absorbed list, frozen 2026-11-30",
+  "issues": [
+    {
+      "number": 132,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 138,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 167,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 181,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 190,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 195,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 196,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 197,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 200,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 294,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 299,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 300,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 301,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 302,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 307,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 308,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 311,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 313,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 314,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 315,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 316,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 317,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 321,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 322,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 330,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 331,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 337,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 339,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 340,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 344,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 353,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 354,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 356,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 364,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 365,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 372,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 373,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 374,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 406,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 407,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 408,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 437,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 504,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 506,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 507,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 511,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 514,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 515,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 521,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 568,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 569,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 581,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 582,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 583,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 592,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 593,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 595,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 596,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 597,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 598,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 600,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 625,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 626,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 627,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 628,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 638,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 646,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 647,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 684,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 688,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 690,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 691,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 699,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 704,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 710,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 712,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 717,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 718,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 732,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 733,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 735,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 752,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 757,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 758,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 765,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 767,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 768,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 773,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 777,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 778,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 779,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 781,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 782,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 783,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 784,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 785,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 795,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 796,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 797,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 814,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 821,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 822,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 826,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 838,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 839,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 840,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 841,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 842,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 843,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 844,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 845,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 846,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 847,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 853,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 875,
+      "subcluster": "F1d"
+    },
+    {
+      "number": 892,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 896,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 917,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 926,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 929,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 982,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 983,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 988,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 989,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 993,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 994,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 995,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 996,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 999,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1009,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1010,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1014,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1015,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1016,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1018,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1019,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1020,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1024,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 1026,
+      "subcluster": "F1f"
+    },
+    {
+      "number": 1027,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 1031,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1032,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 1035,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1036,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 1037,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 1049,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 1050,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 1056,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 1057,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 1058,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 1062,
+      "subcluster": "F1e"
+    },
+    {
+      "number": 1063,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 1065,
+      "subcluster": "F1b"
+    },
+    {
+      "number": 1067,
+      "subcluster": "F1g"
+    },
+    {
+      "number": 1068,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 1070,
+      "subcluster": "F1a"
+    },
+    {
+      "number": 1071,
+      "subcluster": "F1c"
+    },
+    {
+      "number": 1073,
+      "subcluster": "F1a"
+    }
+  ],
+  "skipped": {
+    "581": [
+      {
+        "row": "two cross-file a.rb/b.rb rows",
+        "reason": "the source is fully specified but harness/probe.py -f always makes the row itself a.rb, so the runner cannot reproduce the issue’s a.rb-support/b.rb-target layout without inventing a different file shape"
+      }
+    ],
+    "373": [
+      {
+        "row": "call-site argument mutation writeback",
+        "reason": "the issue and original PR give `m(a)` without the argument's initial value or the post-call read; that fragment cannot observe the claimed writeback diagnostic"
+      }
+    ],
+    "627": [
+      {
+        "row": "remaining for-index, element-link and compound []= selection fragments",
+        "reason": "the first three alias rows explicitly name `f[0].nope` and its `for 1` tuple; the remaining fragments lack the exact initial carriers or diagnostic witness"
+      }
+    ],
+    "691": [
+      {
+        "row": "partial-dead-set loop example",
+        "reason": "the issue states this input is diagnostically invisible on both engines; it is an audit illustration, not an oracle-divergent repro row"
+      }
+    ],
+    "988": [
+      {
+        "row": "inside-def (D) variants and prose-only variants without a fully spelled receiver/template",
+        "reason": "the complete top-level rows are row files; the remaining D variants and fragments such as `n += 1` need wrapping or initialisation the issue does not spell out"
+      }
+    ],
+    "1065": [
+      {
+        "row": "`[1].map { break }.each`",
+        "reason": "the issue does not identify its diagnostic witness; the direct `x.w` element read in the stated `for x in COLL` template is silent in both engines and does not establish element parity"
+      }
+    ],
+    "821": [
+      {
+        "row": "prose-only while and else-return variants",
+        "reason": "the issue does not give the while predicate or clauses for the else-return variant; the supplied until, receiver, argument, return and raise shapes are measured"
+      }
+    ]
+  }
+}
