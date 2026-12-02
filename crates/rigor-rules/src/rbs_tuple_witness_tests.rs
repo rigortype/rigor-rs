@@ -220,6 +220,11 @@ fn a_preempted_guard_operand_does_not_narrow_to_the_bundled_class() {
     let bare = run(b"module Lib\n  class Logger\n  end\nend\nclass Foo\n  include Lib\n  def m(x)\n    case x\n    when Logger then x.spni\n    end\n  end\nend\n");
     assert_eq!(bare.len(), 1, "{bare:?}");
     assert_eq!(bare[0].message, "undefined method `spni' for Logger");
+    // The guard walk's last segment accepts a class only: a value tail
+    // under the ancestor head does not stop it (review finding, #1135).
+    let value_tail = run(b"require \"digest\"\nmodule Lib\n  module Digest\n    SHA256 = 1\n  end\nend\nclass Foo\n  include Lib\n  def m(x)\n    x.spni if x.is_a?(Digest::SHA256)\n  end\nend\n");
+    assert_eq!(value_tail.len(), 1, "{value_tail:?}");
+    assert_eq!(value_tail[0].message, "undefined method `spni' for Digest::SHA256");
 }
 
 /// rigor-rs#817: a head that names a project namespace, or only a value,

@@ -16,19 +16,22 @@
 //! - Step 3: the whole spelling at the top level, the bundled answer.
 //!
 //! [`Typer::toplevel_answer_preempted`] answers `true` when a rung above 3
-//! may bind. The class-guard resolver (`Narrowing.resolve_class_name_lexically`,
-//! used by `is_a?` and `case`/`when`) has a shorter ladder: step 1 accepts only
-//! a known class, and there is no step 2. It still runs the step-2.5 walk,
-//! whose head consults the ancestors. [`Typer::toplevel_class_guard_preempted`]
-//! is that ladder, so `when Logger` under `include Lib` still narrows to the
-//! bundled `Logger` on both engines. A `true` makes the caller decline its mint (`Dynamic[top]`,
+//! may bind. A `true` makes the caller decline its mint (`Dynamic[top]`,
 //! silent), so the predicate leans wide wherever the port cannot place an
-//! answer exactly: every ancestor world is consulted, and a foreign head
-//! owner whose tail the port cannot rule out declines too. The coverage
-//! it does keep is rung 2.5 missing outright. With `module Foo; module
-//! Digest; end`, `Digest::SHA256` inside `Foo` heads to `Foo::Digest`, has
-//! no `SHA256` there, and falls to step 3, so the reference fires `for
-//! Digest::SHA256`.
+//! answer exactly. Every ancestor world is consulted, and so is every
+//! candidate head owner rather than the one the reference settles on. A
+//! tail hit under any of them declines. The coverage it does keep is rung
+//! 2.5 missing outright. With `module Foo; module Digest; end`,
+//! `Digest::SHA256` inside `Foo` heads to `Foo::Digest`, has no `SHA256`
+//! there, and falls to step 3, so the reference fires `for Digest::SHA256`.
+//!
+//! The class-guard resolver (`Narrowing.resolve_class_name_lexically`, used
+//! by `is_a?` and `case`/`when`) has a shorter ladder: step 1 accepts only a
+//! known class, and there is no step 2. It still runs the step-2.5 walk,
+//! whose head consults the ancestors and whose last segment accepts only a
+//! class. [`Typer::toplevel_class_guard_preempted`] is that ladder, so `when
+//! Logger` under `include Lib` still narrows to the bundled `Logger` on both
+//! engines.
 //!
 //! Not modelled (declines stay as before): an RBS-only mixin's own ancestry
 //! (`mixin_ancestry_stop?`, upstream #1698). `constant_scope_names` drops
@@ -102,37 +105,54 @@ impl Typer<'_> {
         let Some((head, rest)) = name.split_once("::") else {
             return false;
         };
-        let Some(owner) = self.foreign_path_head_owner(head, &nesting, &ancestors) else {
-            return false;
-        };
-        // The owner is not the top-level `head`, so any hit for the next
+        // The reference takes ONE head owner: the first nesting hit, else
+        // the first ancestor hit in whichever order `bounded_agreed_hit`
+        // settles on. The port cannot always tell which order that is, so
+        // every foreign candidate owner is tried, and a tail hit under any of
+        // them declines. The decline set is then a superset of the one-owner
+        // walk's.
+        //
+        // A foreign owner is not the top-level `head`, so any hit for the next
         // segment walks somewhere other than the bundled path. A miss there
         // and in the owner's ancestors ends the walk (nil), and step 3
         // answers with the bundled class.
-        let next = rest.split("::").next().unwrap_or(rest);
+        let mut segments = rest.split("::");
+        let next = segments.next().unwrap_or(rest);
+        let next_is_last = segments.next().is_none();
         let hit = |scope: &str| {
             let candidate = format!("{scope}::{next}");
-            self.const_candidate_bound(&candidate) || self.const_namespace_known(&candidate)
+            if guard && next_is_last {
+                // The guard walk's `known` is `class_known_to_scope?`: a
+                // value constant there (`Lib::Digest::SHA256 = 1`) does
+                // not stop it.
+                self.const_class_known(&candidate)
+            } else {
+                self.const_candidate_bound(&candidate) || self.const_namespace_known(&candidate)
+            }
         };
-        hit(&owner) || self.const_ancestor_scopes(&owner).iter().any(|a| hit(a))
+        self.foreign_path_head_owners(head, &nesting, &ancestors)
+            .iter()
+            .any(|owner| hit(owner) || self.const_ancestor_scopes(owner).iter().any(|a| hit(a)))
     }
 
-    /// `path_head_owner` restricted to answers other than the top-level
-    /// `head`. The first nesting entry, innermost first, then the first
-    /// ancestor scope whose `<scope>::<head>` can own constants. `None` when
-    /// the head resolves at the top level (or nowhere): then rung 2.5 walks
-    /// the bundled path itself, or nothing.
-    fn foreign_path_head_owner(
+    /// `path_head_owner`'s candidates other than the top-level `head`:
+    /// every nesting entry (innermost first) and then every ancestor scope
+    /// whose `<scope>::<head>` can own constants. The reference picks the
+    /// first one in its settled order. Empty when the head resolves only at
+    /// the top level (or nowhere): then rung 2.5 walks the bundled path
+    /// itself, or nothing.
+    fn foreign_path_head_owners(
         &self,
         head: &str,
         nesting: &[String],
         ancestors: &[String],
-    ) -> Option<String> {
+    ) -> Vec<String> {
         nesting
             .iter()
             .map(|entry| format!("{entry}::{head}"))
             .chain(ancestors.iter().map(|a| format!("{a}::{head}")))
-            .find(|candidate| self.const_namespace_known(candidate))
+            .filter(|candidate| self.const_namespace_known(candidate))
+            .collect()
     }
 
     /// `constant_type_at` answers for `candidate`: a class registry or
