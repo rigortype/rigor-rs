@@ -6824,10 +6824,14 @@ impl Builder {
     /// class's own and inherited singleton members, every extended module's
     /// instance surface, and finally `Class` / `Module`'s instance surface.
     fn singleton_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
-        if old == "new" {
+        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
+        // A class object always has `new` (`Class#new`); a module object does
+        // not (rigor-rs#290), so `alias self.make self.new` on a module walks
+        // the surface like any other original and fails the singleton build
+        // (`UnknownMethodAliasError`) as on the reference.
+        if old == "new" && !is_module {
             return true;
         }
-        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
         let mut seen: HashSet<&'static str> = HashSet::new();
         let mut cur = Some(qual);
         while let Some(k) = cur {

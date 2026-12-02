@@ -143,3 +143,24 @@ fn alias_of_own_prepend_fails() {
     assert!(idx.class_has_singleton_method("A", "zzz"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#290: a module object has no `Class#new`, so `alias self.make
+/// self.new` on a module fails its singleton build (`UnknownMethodAliasError`)
+/// and its singleton calls decline; the same alias on a class is buildable.
+#[test]
+fn module_alias_of_self_new_fails_singleton_side() {
+    let (idx, dir) = load("modnewalias", "module A\n  alias self.make self.new\nend\n");
+    assert!(idx.class_has_singleton_method("A", "zzz"), "module singleton side must decline");
+    assert!(idx.class_has_singleton_method("A", "new"), "module singleton side must decline");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load("clsnewalias", "class A\n  alias self.make self.new\nend\n");
+    assert!(!idx.class_has_singleton_method("A", "zzz"), "class singleton side still witnesses");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: a module whose own singleton declares `new` aliases it fine.
+    let (idx, dir) = load("modownnew", "module A\n  def self.new: () -> Integer\n  alias self.make self.new\nend\n");
+    assert!(!idx.class_has_singleton_method("A", "zzz"), "buildable module still witnesses");
+    assert!(idx.class_has_singleton_method("A", "make"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
