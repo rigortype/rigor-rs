@@ -3310,11 +3310,6 @@ fn control_tail_types(
             out.push(interner.nil());
             return true;
         };
-        // An arm whose tail follows a statement that always leaves is dead
-        // code: the reference types it in a scope the replay cannot reproduce.
-        if body[..body.len() - 1].iter().any(|&s| typer.always_exits(ast, s)) {
-            return false;
-        }
         // The arm's own writes bind before its tail is read.
         let arm = typer.bind_statements_into(ast, env, &body[..body.len() - 1], interner);
         control_tail_types(ast, typer, index, class_name, fqns, tail, &arm, interner, out)
