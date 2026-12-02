@@ -782,6 +782,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 method,
                 args,
                 block_body,
+                block_span,
                 safe_nav,
                 ..
             } = self.ast.get(current).clone()
@@ -799,7 +800,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                     _ => None,
                 };
             }
-            if !args.is_empty() || !block_body.is_empty() {
+            if !args.is_empty() || block_span.is_some() || !block_body.is_empty() {
                 return None;
             }
             suffixes.push(method);
@@ -1802,9 +1803,10 @@ pub(crate) fn has_opaque_write(ast: &LoweredAst, node: NodeId) -> bool {
     }
 }
 
-/// Local names written anywhere under `node` (`OperandEffects.written_variables`'s
-/// lowered-tree analogue). Used only by the evaluator's `ran_edge`; writes in
-/// scope barriers are conservatively included, as in S4's operand scan.
+/// Variable names written anywhere under `node` (`OperandEffects.written_variables`'s
+/// lowered-tree analogue). Used by the evaluator's `ran_edge` overlay veto
+/// and by untyped-rejoin's arm-write test; writes in scope barriers are
+/// conservatively included, as in S4's operand scan.
 pub(crate) fn written_variables(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
         match ast.get(node) {

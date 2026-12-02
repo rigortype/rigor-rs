@@ -870,6 +870,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.defer(node, DeferredKind::NarrowingEdges);
         }
         let mut joined = self.reduce_scopes_with_nil_injection(&live);
+        // The reference passes the whole When/Else clause nodes to
+        // UntypedRejoin: a write inside a code-running `when` test is an arm
+        // write and suppresses rejoin exactly like a write in the body.
         let arms: Vec<NodeId> = branches
             .iter()
             .chain(else_body.iter())

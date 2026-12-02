@@ -34,3 +34,18 @@ if rewritten.is_a?(Animal)
 end
 after_rewritten = rewritten
 after_rewritten
+
+cond_written = make_value
+case cond_written
+when String
+  cw_string = cond_written
+  cw_string
+when (cond_written = nil)
+  cw_write = cond_written
+  cw_write
+else
+  cw_else = cond_written
+  cw_else
+end
+cw_after = cond_written
+cw_after
