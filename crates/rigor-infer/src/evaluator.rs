@@ -288,6 +288,44 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
     }
 
+    /// `UntypedRejoin.apply` (untyped_rejoin.rb:43): when a branch merge
+    /// turned an originally untyped local into a union that still has a
+    /// Dynamic member, the merge is read as the original untyped binding —
+    /// unless an arm wrote the local, in which case the union is a real
+    /// write union rather than merely a rejoined narrowing.
+    fn untyped_rejoin(&self, joined: &Scope, entry: &Scope, arms: &[NodeId]) -> Scope {
+        let mut written = HashSet::new();
+        for &arm in arms {
+            written.extend(written_variables(self.ast, arm));
+        }
+        let mut replacements = Vec::new();
+        for (name, joined_ty) in joined.local_entries() {
+            let Some(entry_ty) = entry.local(&name) else {
+                continue;
+            };
+            if !self.untyped_type(entry_ty) || written.contains(&name) {
+                continue;
+            }
+            let Type::Union(members) = self.interner.get(joined_ty) else {
+                continue;
+            };
+            if members
+                .iter()
+                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)))
+            {
+                replacements.push((name, entry_ty));
+            }
+        }
+        joined.with_rejoined_locals(&replacements)
+    }
+
+    fn untyped_type(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Dynamic(facet) => *facet == self.interner.top(),
+            _ => false,
+        }
+    }
+
     /// `ran_edge` (`statement_evaluator.rb:4428`): run the whole operator's
     /// narrowing analysis over the post-right scope, then overlay only ivar and
     /// global entries the operator did not itself write. Local writes are
@@ -485,9 +523,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `eval_if` / `eval_unless` (statement_evaluator.rb:2289/:2331). The
-    /// branch-join mechanics are ported, and `eval_with_edges` now supplies
-    /// S5's truthy/falsey entries. What remains deferred is the reference's
-    /// post-join untyped-rejoin side table, not the edge narrowing itself.
+    /// branch-join mechanics are ported, `eval_with_edges` supplies S5's
+    /// truthy/falsey entries, and the post-join untyped rejoin is the small
+    /// local-only correction the reference applies at the same merge.
     fn eval_if(
         &mut self,
         node: NodeId,
@@ -497,7 +535,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         is_unless: bool,
         scope: &Scope,
     ) -> (TypeId, Scope) {
-        let (pred_type, _post_pred, truthy_scope, falsey_scope) =
+        let (pred_type, post_pred, truthy_scope, falsey_scope) =
             self.eval_with_edges(predicate, scope);
 
         let guard = version_guard::guard_truthiness(self.ast, predicate);
@@ -572,11 +610,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return (result_type, else_scope);
         }
 
-        self.defer(node, DeferredKind::UntypedRejoin);
-        (
-            result_type,
-            then_scope.join_with_nil_injection(&else_scope, self.interner),
-        )
+        let joined = then_scope.join_with_nil_injection(&else_scope, self.interner);
+        let arms: Vec<NodeId> = then_body
+            .iter()
+            .chain(else_body.iter())
+            .copied()
+            .collect();
+        (result_type, self.untyped_rejoin(&joined, &post_pred, &arms))
     }
 
     /// `branch_terminates?(node.subsequent, else_type)`: an `elsif` is the
@@ -829,8 +869,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if predicate.is_some() && !subject_narrowing_complete {
             self.defer(node, DeferredKind::NarrowingEdges);
         }
-        self.defer(node, DeferredKind::UntypedRejoin);
         let mut joined = self.reduce_scopes_with_nil_injection(&live);
+        let arms: Vec<NodeId> = branches
+            .iter()
+            .chain(else_body.iter())
+            .copied()
+            .collect();
+        joined = self.untyped_rejoin(&joined, &post_pred, &arms);
         if saw_pattern {
             joined = joined.with_declined();
         }
@@ -970,8 +1015,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if !self.right_operand_dead(node, left_type, is_and) {
             result_type = combinator_union(self.interner, result_type, right_type);
         }
-        self.defer(node, DeferredKind::UntypedRejoin);
         let joined_scope = left_scope.join_with_nil_injection(&right_scope, self.interner);
+        let joined_scope = self.untyped_rejoin(&joined_scope, &left_scope, &[right]);
         if !edges {
             return (
                 result_type,

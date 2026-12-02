@@ -302,13 +302,16 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             method,
             args,
             block_body,
+            block_span,
             safe_nav,
             ..
         } = self.ast.get(node).clone()
         else {
             return Analysis::Unsupported;
         };
-        if !block_body.is_empty() {
+        // `node.block` in the reference is presence, not a nonempty body: an
+        // empty literal block also makes the receiver's value unknowable.
+        if block_span.is_some() || !block_body.is_empty() {
             return Analysis::Identity;
         }
 
@@ -477,6 +480,17 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 )
             }
             _ => {
+                // `write_receiver_as_read` rewrites only the RECEIVER of a
+                // predicate call. The argument of `===` is not rewritten, so
+                // unlike `case (x = v)` a write here is not a narrowable slot.
+                if matches!(
+                    self.ast.get(arg),
+                    Node::LocalVariableWrite { .. }
+                        | Node::InstanceVariableWrite { .. }
+                        | Node::VariableWrite { .. }
+                ) {
+                    return Analysis::Identity;
+                }
                 let Some(class_name) = self.lexical_class_name(receiver) else {
                     return Analysis::Identity;
                 };
@@ -853,8 +867,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                     current,
                 })
             }
-            Node::VariableRead { name, .. } | Node::VariableWrite { name, .. }
-                if name.starts_with('$') && kinds.global =>
+            Node::VariableRead { name, .. } if name.starts_with('$') && kinds.global =>
             {
                 let name = name.clone();
                 let current = match scope.global(&name) {
@@ -1098,7 +1111,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         positive: bool,
     ) -> TypeId {
         let Some(ruby_class) = self.constant_class_name(ty) else {
-            return if positive { ty } else { ty };
+            return ty;
         };
         if positive {
             if self.subclass_of(ruby_class, class_name, exact) {
@@ -1692,12 +1705,13 @@ pub(crate) fn stable_chain_address(
         method,
         args,
         block_body,
+        block_span,
         ..
     } = ast.get(chain).clone()
     else {
         return None;
     };
-    if !args.is_empty() || !block_body.is_empty() {
+    if !args.is_empty() || block_span.is_some() || !block_body.is_empty() {
         return None;
     }
     match ast.get(root) {
@@ -1806,6 +1820,20 @@ pub(crate) fn written_variables(ast: &LoweredAst, node: NodeId) -> HashSet<Strin
             Node::VariableWrite { name, value, .. } => {
                 out.insert(name.clone());
                 visit(ast, *value, out);
+            }
+            Node::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                out.extend(bound.into_iter().map(|(name, _)| name));
+                visit(ast, *value, out);
+                for &target_expr in target_exprs {
+                    visit(ast, target_expr, out);
+                }
             }
             shaped => {
                 for child in crate::evaluator::children_of(shaped) {

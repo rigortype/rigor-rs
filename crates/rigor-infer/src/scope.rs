@@ -313,6 +313,32 @@ impl Scope {
             .collect()
     }
 
+    /// Snapshot of the local bindings, for `UntypedRejoin`'s candidate scan.
+    pub(crate) fn local_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .locals
+            .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
+    /// `Scope#with_rejoined_locals`: replace only the named joined bindings.
+    /// Unlike `with_local` this is not a write, so no fact or chain narrowing
+    /// is invalidated.
+    pub(crate) fn with_rejoined_locals(&self, bindings: &[(String, TypeId)]) -> Self {
+        if bindings.is_empty() {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        for (name, ty) in bindings {
+            fields.locals.insert(Name::from(name.as_str()), *ty);
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// The flat env the legacy [`crate::Typer::type_of`] reads. The reference's
     /// `Scope#type_of` reads one scope; the port's expression typer still takes
     /// a legacy map, so the shadow evaluator materialises one at each pure
