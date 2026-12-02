@@ -827,8 +827,7 @@ pub(crate) fn check_argument_type_mismatch(
             let name = source.class_name_for_id(class)?;
             // Upstream #1456 `unauthoritative_inherited_signature?`: on an open
             // receiver only a signature the class DECLARES itself is trusted.
-            if (crate::call_receiver::open_receiver(index, name)
-                || source.ruby_library_reopen(index, name))
+            if unbounded_receiver_surface(index, source, name)
                 && !index.singleton_declared_own(name, method)
             {
                 return None;
@@ -845,8 +844,7 @@ pub(crate) fn check_argument_type_mismatch(
             if !(index.knows_class(&name) || (qualified && index.knows_qualified_class(&name))) {
                 return None;
             }
-            if (crate::call_receiver::open_receiver(index, &name)
-                || source.ruby_library_reopen(index, &name))
+            if unbounded_receiver_surface(index, source, &name)
                 && index
                     .declaring_ancestor(&name, method)
                     .is_none_or(|owner| strip_root(owner) != strip_root(&name))
@@ -902,6 +900,23 @@ receiver_classes: Some(vec![class_name]),
         method_name: Some(method.to_string()),
         project_definition_site: None,
     })
+}
+
+/// The reference's `unbounded_receiver_surface?` as
+/// `unauthoritative_inherited_signature?` asks it: an open receiver, a
+/// project-only reopen of a Ruby library class, or a SYNTHESIZED stub (a
+/// name project `sig/` only references, `synthesized_stub_receiver?`). On
+/// such a receiver only a signature the class declares itself is trusted.
+/// The stub arm became reachable for namespaced receivers with #817 (a
+/// Ruby-only `App::Config` referenced from `sig/` read `Object#open`).
+fn unbounded_receiver_surface(
+    index: &CoreIndex,
+    source: &rigor_infer::SourceIndex,
+    name: &str,
+) -> bool {
+    crate::call_receiver::open_receiver(index, name)
+        || source.ruby_library_reopen(index, name)
+        || index.is_synthesized_stub(strip_root(name))
 }
 
 /// rigor-rs#817: a namespaced receiver name (`A::X`). The short-key overload

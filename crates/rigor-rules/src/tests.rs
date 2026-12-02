@@ -5555,6 +5555,27 @@ fn issue_817_qualified_receiver_signatures() {
     );
 }
 
+/// rigor-rs#817 review: a name project `sig/` only REFERENCES is a synthesized
+/// stub, and the reference trusts no inherited signature on it
+/// (`unauthoritative_inherited_signature?` via `synthesized_stub_receiver?`):
+/// `Object#open` / `Kernel#load` / `Object#is_a?` must not decide a call on a
+/// Ruby-only `App::Config` (nor the toplevel `Config` twin). The control is a
+/// DECLARED member-less sig class, which keeps its inherited signatures.
+#[test]
+fn issue_817_synthesized_stub_receiver_trusts_no_inherited_signature() {
+    let sig = "module App\n  class User\n    def config: () -> App::Config\n  end\n\
+               \x20 class Svc\n  end\nend\n\
+               class TUser\n  def config: () -> Config\nend\n";
+    let src = b"module App\n  class Config\n    def open(name) = name\n  end\nend\n\
+                class Config\n  def open(name) = name\nend\n\
+                App::Config.new.open(1)\nApp::User.new.config.open(1)\nApp::Config.new.is_a?(1)\n\
+                Config.new.open(1)\nApp::Svc.new.load(1)\n";
+    assert_eq!(
+        atm_messages_with_sig("issue817stub", sig, src),
+        vec!["argument type mismatch at parameter `filename' of `load' on App::Svc: expected String, got 1"]
+    );
+}
+
 /// rigor-rs#492 (upstream #2013) — a `define_method` / `alias` / `attr_*`
 /// after the parent's `def` gives the name a visibility the walk cannot
 /// read, so the override's inherited visibility is not provable and the
