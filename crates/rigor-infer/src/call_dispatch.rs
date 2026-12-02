@@ -878,16 +878,31 @@ impl<'i> Typer<'i> {
                 if let Some((ret, nilable)) =
                     self.index.receiver_method_return(&src_name, method)
                 {
-                    if nilable {
-                        return interner.untyped();
-                    }
+                    let core_nilable = nilable && self.index.class_id(ret).is_some();
                     if let Some(class_id) = self
                         .index
                         .class_id(ret)
                         .or_else(|| self.source.class_id(ret))
                     {
-                        return interner
+                        let nominal = interner
                             .intern(Type::Nominal { class: class_id, args: vec![] });
+                        // A core-class `T?` return is the same `T | nil`
+                        // carrier the core-RBS arm above mints: union
+                        // dispatch keeps a typo on the whole union silent,
+                        // the non-nil retry types a defined chained call,
+                        // and the nilable-source pass can prove
+                        // `call.possible-nil-receiver`. A project-class
+                        // nilable return still declines to Dynamic (the
+                        // pre-existing conservative answer).
+                        if core_nilable {
+                            return rigor_types::Algebra::join(interner, nominal, interner.nil());
+                        }
+                        if !nilable {
+                            return nominal;
+                        }
+                    }
+                    if nilable {
+                        return interner.untyped();
                     }
                 }
             }

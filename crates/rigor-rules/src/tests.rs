@@ -3316,6 +3316,108 @@ fn bundled_stdlib_new_instance_stays_lenient_with_sig_loaded() {
     assert!(run_with_widget_sig("pathname", b"Pathname.new(\"a\").spni\n").is_empty());
 }
 
+/// Analyze `src` against a caller-supplied project `sig/t.rbs`, returning
+/// every diagnostic (the project-sig helpers above filter to one rule).
+fn run_with_project_sig(label: &str, rbs: &str, src: &[u8]) -> Vec<Diagnostic> {
+    let dir = std::env::temp_dir()
+        .join(format!("rigor-rules-projsig-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp sig dir");
+    std::fs::write(dir.join("t.rbs"), rbs).expect("write sig");
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let ast = lower(&parse(src));
+    let refs = [&ast];
+    let source = rigor_infer::SourceIndex::build_project(&refs, &index);
+    let mut interner = Interner::new();
+    let diags = analyze_with_source(&ast, &mut interner, &index, &source);
+    let _ = std::fs::remove_dir_all(&dir);
+    diags
+}
+
+/// rigor-rs#286: an RBS attr reader types the receiver of the next call.
+#[test]
+fn project_sig_attr_reader_types_chained_receiver() {
+    let diags = run_with_project_sig(
+        "attr-reader-chain",
+        "class Plain\n  attr_reader s: String\nend\n",
+        b"Plain.new.s.spni\n",
+    );
+    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `spni' for String");
+}
+
+/// rigor-rs#286: an accessor's writer carries the declared parameter type.
+#[test]
+fn project_sig_attr_writer_checks_argument_type() {
+    let diags = run_with_project_sig(
+        "attr-writer-atm",
+        "class Plain\n  attr_accessor s: String\nend\n",
+        b"p = Plain.new; p.s = 1\n",
+    );
+    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_ARGUMENT_TYPE_MISMATCH);
+    assert_eq!(
+        diags[0].message,
+        "argument type mismatch at parameter `s' of `s=' on Plain: expected String, got 1"
+    );
+}
+
+/// rigor-rs#286: a nilable attr return seeds `call.possible-nil-receiver`,
+/// while a method absent on both union arms stays silent.
+#[test]
+fn project_sig_nilable_attr_receiver_fires_possible_nil() {
+    let sig = "class Plain\n  attr_reader n: String?\nend\n";
+    let diags = run_with_project_sig(
+        "attr-nilable",
+        sig,
+        b"x = Plain.new.n; x.upcase\n",
+    );
+    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+    assert_eq!(
+        diags[0].message,
+        "possible nil receiver: `upcase' is undefined on NilClass"
+    );
+
+    assert!(
+        run_with_project_sig("attr-nilable-typo", sig, b"x = Plain.new.n; x.spni\n").is_empty(),
+        "a typo absent on both union arms must stay silent"
+    );
+}
+
+/// rigor-rs#286: bundled-RBS attributes use the same typing path. The
+/// nilable accessor return seeds `call.possible-nil-receiver` through a local,
+/// while a typo absent on both union arms stays silent.
+#[test]
+fn bundled_nilable_attr_receiver_fires_possible_nil() {
+    let diags = run(b"x = Logger::Formatter.new.datetime_format; x.upcase\n");
+    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+    assert_eq!(
+        diags[0].message,
+        "possible nil receiver: `upcase' is undefined on NilClass"
+    );
+
+    assert!(
+        run(b"x = Logger::Formatter.new.datetime_format; x.spni\n").is_empty(),
+        "a typo absent on both union arms must stay silent"
+    );
+}
+
+/// rigor-rs#286: `attr_reader self.x` types the singleton reader.
+#[test]
+fn project_sig_singleton_attr_reader_types_chained_receiver() {
+    let diags = run_with_project_sig(
+        "attr-singleton",
+        "class Plain\n  attr_reader self.k: Integer\nend\n",
+        b"Plain.k.spni\n",
+    );
+    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `spni' for Integer");
+}
+
 /// rigor-rs#450: `run_with_widget_sig` with a caller-supplied `sig/t.rbs`.
 /// Returns `(1-based line, receiver_type)` of each undefined-method diagnostic.
 fn run_with_sig(label: &str, rbs: &str, src: &[u8]) -> Vec<(u32, Option<String>)> {
