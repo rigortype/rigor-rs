@@ -320,8 +320,14 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             "nil?" | "!" | "is_a?" | "kind_of?" | "instance_of?" | "==="
         );
         let builtin = match method.as_str() {
-            "nil?" if args.is_empty() => self.analyse_nil_predicate(receiver, scope),
-            "!" if args.is_empty() && !safe_nav => self.analyse(receiver, scope).reverse(),
+            // A safe-navigated `nil?` is not the ordinary nil predicate: a
+            // nil receiver skips the call and makes the whole expression
+            // falsey, so the falsey edge must keep that nil fragment. The
+            // generic safe-navigation proof below is the reference's reading
+            // of the direct form; a chained `.nil?` still reaches
+            // `analyse_safe_nav_chain`.
+            "nil?" if args.is_empty() && !safe_nav => self.analyse_nil_predicate(receiver, scope),
+            "!" if args.is_empty() => self.analyse(receiver, scope).reverse(),
             "is_a?" | "kind_of?" => {
                 self.analyse_class_predicate(node, receiver, &args, scope, false)
             }
@@ -358,7 +364,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
 
     /// `x.nil?` on any receiver slot (`analyse_nil_predicate`, narrowing.rb:3677).
     fn analyse_nil_predicate(&mut self, receiver: NodeId, scope: &Scope) -> Analysis {
-        let Some(slot) = self.receiver_slot(receiver, scope, SlotMask::ALL) else {
+        let Some(slot) = self.predicate_receiver_slot(receiver, scope, SlotMask::ALL) else {
             return Analysis::Identity;
         };
         let nil = self.narrow_nil(slot.current);
@@ -381,7 +387,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         scope: &Scope,
         exact: bool,
     ) -> Analysis {
-        if args.len() != 1 {
+        if args.len() != 1 || self.parenthesized_read(receiver) {
             return Analysis::Identity;
         }
         let Some(class_name) = self.rooted_class_predicate_name(args[0], node) else {
@@ -414,7 +420,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 )
             }
             _ => {
-                let Some(slot) = self.receiver_slot(receiver, scope, SlotMask::CLASS_GUARD) else {
+                let Some(slot) = self.predicate_receiver_slot(receiver, scope, SlotMask::CLASS_GUARD) else {
                     return Analysis::Identity;
                 };
                 self.class_slot_scopes(scope, &slot, &class_name, exact)
@@ -454,6 +460,9 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             return Analysis::Identity;
         }
         let arg = args[0];
+        if self.parenthesized_read(arg) {
+            return Analysis::Identity;
+        }
         let _ = node; // the receiver shape, not the call span, drives the forms below
         match self.ast.get(arg) {
             Node::LocalVariableRead { name, .. } => {
@@ -494,7 +503,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 let Some(class_name) = self.lexical_class_name(receiver) else {
                     return Analysis::Identity;
                 };
-                let Some(slot) = self.receiver_slot(arg, scope, SlotMask::CLASS_GUARD) else {
+                let Some(slot) = self.predicate_receiver_slot(arg, scope, SlotMask::CLASS_GUARD) else {
                     return Analysis::Identity;
                 };
                 self.class_slot_scopes(scope, &slot, &class_name, false)
@@ -618,8 +627,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         }
         let tail = *body.last().expect("non-empty body");
         let (truthy, falsey, supported) = self.analysed_edges(tail, scope);
-        let env = scope.type_env();
-        let ty = self.typer.type_of(self.ast, tail, &env, self.interner);
+        let ty = self.type_of_node(tail, scope);
         match self.predicate_certainty(ty) {
             Some(true) => OptionalEdges {
                 truthy: Some(truthy),
@@ -657,8 +665,8 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             } => {
                 1 + [*predicate]
                     .into_iter()
-                    .chain(then_body.iter().copied())
-                    .chain(else_body.iter().copied())
+                    .chain(then_body.last().copied())
+                    .chain(else_body.last().copied())
                     .map(|child| self.conditional_guard_height(child))
                     .max()
                     .unwrap_or(0)
@@ -718,7 +726,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 Analysis::Edges(truthy, falsey)
             }
         };
-        let Some(slot) = self.receiver_slot(receiver, scope, SlotMask::ALL) else {
+        let Some(slot) = self.predicate_receiver_slot(receiver, scope, SlotMask::ALL) else {
             return unchanged(truthy, falsey);
         };
         let non_nil = self.narrow_non_nil(slot.current);
@@ -796,7 +804,11 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 return match self.ast.get(receiver) {
                     Node::LocalVariableRead { .. }
                     | Node::VariableRead { .. }
-                    | Node::ConstantRead { .. } => Some((receiver, suffixes)),
+                    | Node::ConstantRead { .. }
+                        if !self.parenthesized_read(receiver) =>
+                    {
+                        Some((receiver, suffixes))
+                    }
                     _ => None,
                 };
             }
@@ -835,9 +847,57 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     /// The scope with the receiver slot narrowed to its non-nil fragment, or
     /// `None` when the receiver is not a slot or no nil can be removed.
     fn non_nil_slot_scope(&mut self, receiver: NodeId, scope: &Scope) -> Option<Scope> {
-        let slot = self.receiver_slot(receiver, scope, SlotMask::ALL)?;
+        let slot = self.predicate_receiver_slot(receiver, scope, SlotMask::ALL)?;
         let non_nil = self.narrow_non_nil(slot.current);
         (non_nil != slot.current).then(|| self.narrow_slot(scope, &slot, non_nil, false))
+    }
+
+    /// `receiver_slot` for a predicate receiver/argument. Unlike
+    /// `analyse_parentheses`, `receiver_slot` does not see through `(x)` in
+    /// the reference; write receivers are the exception because
+    /// `write_receiver_as_read` unwraps them before dispatch.
+    fn predicate_receiver_slot(
+        &mut self,
+        node: NodeId,
+        scope: &Scope,
+        kinds: SlotMask,
+    ) -> Option<ReceiverSlot> {
+        // `write_receiver_as_read` accepts compound local/ivar writes as well
+        // as plain ones (`x ||= v`, `@x += v`). The rewrite is a predicate
+        // receiver exception only: `receiver_slot` itself still sees reads,
+        // and `case_subject_slot`'s write forms are plain writes alone.
+        match self.ast.get(node) {
+            Node::LocalVariableOpWrite { name, .. } if kinds.local => {
+                return scope.local(name).map(|current| ReceiverSlot {
+                    kind: SlotKind::Local,
+                    name: name.clone(),
+                    current,
+                });
+            }
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } if kinds.ivar => {
+                return scope.ivar(&write.name).map(|current| ReceiverSlot {
+                    kind: SlotKind::Ivar,
+                    name: write.name.clone(),
+                    current,
+                });
+            }
+            _ => {}
+        }
+        if self.parenthesized_read(node) {
+            return None;
+        }
+        self.receiver_slot(node, scope, kinds)
+    }
+
+    fn parenthesized_read(&self, node: NodeId) -> bool {
+        self.ast.paren_unwrapped(node)
+            && matches!(
+                self.ast.get(node),
+                Node::LocalVariableRead { .. } | Node::VariableRead { .. } | Node::ConstantRead { .. }
+            )
     }
 
     /// `receiver_slot` (`narrowing.rb:1209`). A local/ivar must be bound. An
@@ -1421,7 +1481,11 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         else {
             return None;
         };
-        if *dynamic_base || name.is_empty() {
+        // Unlike the literal/range class table, `static_class_name` does not
+        // unwrap parentheses in the reference: `x.is_a?((String))` is not a
+        // class-guard shape there. The lowering unwraps the node but keeps
+        // that provenance bit.
+        if *dynamic_base || name.is_empty() || self.ast.paren_unwrapped(node) {
             None
         } else {
             Some((name.to_string(), *rooted))
@@ -1629,11 +1693,28 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         // Object/BasicObject are open surfaces, and the modules already in
         // String/Symbol ancestry are read as their String/Symbol parts rather
         // than kept whole (`converts_with_to_str?`, narrowing.rb:3019).
-        if matches!(class.as_str(), "Object" | "BasicObject" | "Kernel" | "Comparable") {
+        if matches!(class.as_str(), "Object" | "BasicObject") {
             return false;
         }
         if self.is_module(&class) {
-            // Any other module may be included by the object that matches.
+            if self
+                .typer
+                .source
+                .project_declares_method_through_ancestors(self.typer.file_key, &class, "to_str")
+                || self.typer.index.class_has_method(&class, "to_str")
+            {
+                return true;
+            }
+            // String/Symbol ancestry modules are read as their String and
+            // Symbol parts; any other module may be included by the object
+            // that matches (`module_declares_to_str?`).
+            return !matches!(class.as_str(), "Kernel" | "Comparable");
+        }
+        if self
+            .typer
+            .source
+            .project_declares_method_through_ancestors(self.typer.file_key, &class, "to_str")
+        {
             return true;
         }
         self.typer.index.class_has_method(&class, "to_str")
@@ -1716,6 +1797,7 @@ pub(crate) fn stable_chain_address(
         return None;
     }
     match ast.get(root) {
+        _ if ast.paren_unwrapped(root) => None,
         Node::LocalVariableRead { name, .. } => {
             Some((ChainReceiverKind::Local, name.clone(), method))
         }
@@ -1796,7 +1878,8 @@ pub(crate) fn type_of_in_scope(
 /// as a conservative rebind of the slot they are reasoning about.
 pub(crate) fn has_opaque_write(ast: &LoweredAst, node: NodeId) -> bool {
     match ast.get(node) {
-        Node::MultiWrite { .. } | Node::UnmodeledWrite { .. } => true,
+        Node::MultiWrite { targets, .. } => targets.has_unmodeled_target(),
+        Node::UnmodeledWrite { .. } => true,
         shaped => crate::evaluator::children_of(shaped)
             .into_iter()
             .any(|child| has_opaque_write(ast, child)),
@@ -1822,6 +1905,14 @@ pub(crate) fn written_variables(ast: &LoweredAst, node: NodeId) -> HashSet<Strin
             Node::VariableWrite { name, value, .. } => {
                 out.insert(name.clone());
                 visit(ast, *value, out);
+            }
+            Node::UnmodeledWrite {
+                names, ivar_write, ..
+            } => {
+                out.extend(names.iter().cloned());
+                if let Some(write) = ivar_write {
+                    out.insert(write.name.clone());
+                }
             }
             Node::MultiWrite {
                 targets,

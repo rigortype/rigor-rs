@@ -209,3 +209,26 @@ else
   non_nil_arm = x
   non_nil_arm
 end
+
+paren_bare = flag ? "s" : nil
+if (paren_bare)
+  paren_bare_pos = paren_bare
+  paren_bare_pos
+else
+  paren_bare_neg = paren_bare
+  paren_bare_neg
+end
+
+safe_nil = flag ? "s" : nil
+if safe_nil&.nil?
+else
+  safe_nil_falsey = safe_nil
+  safe_nil_falsey
+end
+if safe_nil&.!
+  safe_not_truthy = safe_nil
+  safe_not_truthy
+else
+  safe_not_falsey = safe_nil
+  safe_not_falsey
+end
