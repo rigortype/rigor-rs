@@ -833,11 +833,16 @@ pub(crate) fn check_argument_type_mismatch(
             {
                 return None;
             }
-            let ov = index.singleton_method_overloads(name, method)?;
+            let ov = if is_qualified(name) {
+                index.qualified_singleton_method_overloads(name, method)?
+            } else {
+                index.singleton_method_overloads(name, method)?
+            };
             (name.to_string(), ov.to_vec())
         } else {
             let name = concrete_class_name(interner, index, source, recv_ty)?;
-            if !index.knows_class(&name) {
+            let qualified = is_qualified(&name);
+            if !(index.knows_class(&name) || (qualified && index.knows_qualified_class(&name))) {
                 return None;
             }
             if (crate::call_receiver::open_receiver(index, &name)
@@ -848,7 +853,11 @@ pub(crate) fn check_argument_type_mismatch(
             {
                 return None;
             }
-            let ov = index.method_overloads(&name, method)?;
+            let ov = if qualified {
+                index.qualified_method_overloads(&name, method)?
+            } else {
+                index.method_overloads(&name, method)?
+            };
             (name, ov.to_vec())
         };
     if overloads.is_empty() {
@@ -893,6 +902,13 @@ receiver_classes: Some(vec![class_name]),
         method_name: Some(method.to_string()),
         project_definition_site: None,
     })
+}
+
+/// rigor-rs#817: a namespaced receiver name (`A::X`). The short-key overload
+/// tables key it by its leaf, merged with every same-leaf class, so its
+/// signatures are read from the qualified registry instead.
+fn is_qualified(name: &str) -> bool {
+    strip_root(name).contains("::")
 }
 
 /// A class name without its root `::` (reference `strip_root`).
