@@ -145,6 +145,27 @@ A staged fixture (sig/ or collection) runs BOTH tools with `chdir` into the
 staged tmpdir, so they see an identical project layout — no per-tool config
 divergence.
 
+## Cluster repro rows
+
+`harness/clusters/<name>/` is the absorbed-issue corpus for a cluster epic:
+`<N>.rb` is one repro row for issue `N`, `<N>-<k>.rb` numbers several, and
+`manifest.json` carries the frozen issue list plus rows deliberately skipped
+(with the reason) rather than measured on the wrong input. Run
+`python3 harness/clusters/run.py <name>` (for the flow cluster,
+`python3 harness/clusters/run.py flow`); it probes each row through
+`harness/probe.py -f`, so the comparison is the full diagnostic tuple including
+the message plus the exit code, then tables each issue as `all-match`,
+`diverges`, `no-row` or `skipped`. `all-match` requires every row to be
+measured and match; if some rows were skipped and none diverged, the issue
+is `skipped`. `--json` emits the epic-comment form. The
+runner exits non-zero only for a harness error — oracle divergence is the data
+the cluster slices are meant to close. A row needing project layout records
+`# probe-project: <dir>` in its header, which the runner passes to probe.py as
+`--dir` instead of hand-rolling either engine. Rows are copied from the issue;
+when the recorded tuple implies a receiver binding or metasyntactic literal the
+issue itself omits, the row adds only that minimum and says so in its header,
+otherwise the row is skipped rather than measuring the wrong input.
+
 ## Divergence registry
 
 `harness/divergence-registry.yml` lists excused `extra` entries per ADR-0011.
