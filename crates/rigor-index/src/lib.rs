@@ -762,6 +762,13 @@ impl CoreIndex {
         self.data.qualified_singleton_method_overloads(qname, method)
     }
 
+    /// The declared type-parameter names of `class` in order (`Array` ⇒
+    /// `["E"]`, `Hash` ⇒ `["K", "V"]`), or `None` when unknown/non-generic.
+    /// Used to instantiate a generic receiver's method-return type variables.
+    pub fn class_type_param_names(&self, class: &str) -> Option<&[&'static str]> {
+        self.data.class_type_param_names(class)
+    }
+
     /// Whether an RBS parameter type provably admits a `nil` argument
     /// (conservative-true; only a proven rejection returns `false`). The nil
     /// channel of `call.argument-type-mismatch` fires when this is `false`.
