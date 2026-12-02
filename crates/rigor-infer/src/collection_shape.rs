@@ -557,7 +557,9 @@ impl<'i> Typer<'i> {
                     let changed = self.coll_join_changed(ast, ctx, begin_span, mark);
                     self.coll_join_envs_delta(&exit, &rerun, &changed, interner)
                 };
-            } else if !Self::coll_arm_terminates(ast, &cl.body) {
+            } else if !crate::exits::body_terminates_with(ast, &cl.body, || {
+                crate::exits::collection_body_proves_bot(self, ast, &cl.body)
+            }) {
                 exit = {
                     let changed = self.coll_join_changed(ast, ctx, begin_span, mark);
                     self.coll_join_envs_delta(&exit, &arm, &changed, interner)
@@ -964,86 +966,6 @@ impl<'i> Typer<'i> {
             let changed = self.coll_join_changed(ast, ctx, case_span, mark);
             self.coll_join_envs_delta(&acc, &e, &changed, interner)
         };
-    }
-
-    /// Whether a rescue arm's post-scope joins the post-`begin` flow at all —
-    /// the syntactic half of the reference's `branch_terminates?`
-    /// (`statement_evaluator.rb:5061`, on `branch_unconditionally_exits?`
-    /// :5027): `false` (the arm stays LIVE) for an empty body, and otherwise
-    /// decided by the LAST statement — `return`, `next` or `break` (bare or
-    /// valued), a receiverless `raise`/`throw`/`exit`/`abort`/`fail`
-    /// (`EXIT_CALL_NAMES`), a statement sequence's tail, or an `if`/`elsif`/
-    /// `else` chain whose EVERY terminal exits (an all-diverging `if` types
-    /// `bot` upstream, which the reference's second half catches — the chain's
-    /// own `else` arm is an `ElseNode` the syntactic walk declines).
-    ///
-    /// What stays deliberately live: a `case`/`when`, a `retry`/`redo` (the
-    /// retry's `bot` type needs `eval_retried_begin`'s widened re-entry, which
-    /// this pass does not model), a nested `begin`/`rescue`, and the `Bot`-type
-    /// half in general (an arm ending in a helper that always raises). Every
-    /// miss lands the same way: the arm is joined where the reference dropped
-    /// it — one MORE joined scope can only widen a carrier away, never mint
-    /// one, so the wrong answer is always silence.
-    ///
-    /// An associated function rather than a method: it reads nothing but the
-    /// arena, and clippy 1.88 flags a `self` only the recursion uses
-    /// (`only_used_in_recursion`).
-    pub(crate) fn coll_arm_terminates(ast: &LoweredAst, body: &[NodeId]) -> bool {
-        let Some(&tail) = body.last() else {
-            return false;
-        };
-        match ast.get(tail) {
-            Node::Return { .. } => true,
-            Node::Other { jump: Some(kind), .. }
-            | Node::Statements { kind: StatementsKind::Jump(kind), .. } => {
-                matches!(kind, JumpKind::Next | JumpKind::Break)
-            }
-            Node::Statements { body, kind: StatementsKind::Sequence, .. } => {
-                Self::coll_arm_terminates(ast, body)
-            }
-            // A `ParenthesesNode` tail recurses into the wrapped body in the
-            // reference — and a clause-less `BeginRescue` is exactly where
-            // parens (and `begin … end` without `rescue`, whose bot-typed exit
-            // value catches it upstream) lower.
-            Node::BeginRescue { main_body, clauses, .. } => {
-                clauses.is_empty() && Self::coll_arm_terminates(ast, main_body)
-            }
-            Node::If { then_body, else_body, .. } => {
-                !else_body.is_empty()
-                    && Self::coll_arm_terminates(ast, then_body)
-                    && Self::coll_arm_terminates(ast, else_body)
-            }
-            // `eval_case` unions every branch's exit type with the else's, so
-            // the arm dies on `Bot` exactly when every path diverges. A
-            // `case/when` without `else` still types the miss path
-            // `Constant[nil]` (`eval_case_else`); a `case/in` without `else`
-            // drops it (`unmatched_pattern_result`, issue #1122) — the union
-            // is `bot` the moment every pattern arm exits. `in` arms lower to
-            // clause-less `BeginRescue` carriers, `when` arms to `Node::When`;
-            // that split is how the two shapes tell apart here.
-            Node::Case { branches, else_body, .. } => {
-                let when_style =
-                    branches.iter().any(|&b| matches!(ast.get(b), Node::When { .. }));
-                let else_exits = if when_style {
-                    !else_body.is_empty() && Self::coll_arm_terminates(ast, else_body)
-                } else {
-                    else_body.is_empty() || Self::coll_arm_terminates(ast, else_body)
-                };
-                else_exits
-                    && !branches.is_empty()
-                    && branches.iter().all(|&b| match ast.get(b) {
-                        Node::When { body, .. } => Self::coll_arm_terminates(ast, body),
-                        Node::BeginRescue { main_body, clauses, .. } => {
-                            clauses.is_empty() && Self::coll_arm_terminates(ast, main_body)
-                        }
-                        _ => false,
-                    })
-            }
-            Node::Call { receiver: None, method, .. } => {
-                matches!(method.as_str(), "raise" | "throw" | "exit" | "abort" | "fail")
-            }
-            _ => false,
-        }
     }
 
     /// The type a `rescue => e` binds `e` to inside the arm — the reference's

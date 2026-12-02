@@ -21,8 +21,10 @@ epics name them.
   class_narrowing / guard_suppression / dead exit sites and class_narrowing's
   `BeginRescue` arm have two paths; an edit there must keep
   `s2b_if_join_arm_drops_follow_the_reference` green in both switch states.
-  Turning it on waits on #1078 (chain mention kill + fix-confirmation);
-  S2c #1079 deletes legacy predicates only after that.
+  Turning it on waits on #1078 (chain mention kill + fix-confirmation).
+  The legacy `class_narrowing` / `dead` exit predicates and flag off-path
+  still need deletion after that re-enable: S2c #1079 is closed, but its
+  landed independent subset did not delete them.
 - **Retry-edge residuals**: take #1031 (`eval_retried_begin` wholesale)
   BEFORE piecemeal. Local/ivar replay now sits under the decline overlay —
   do not drop the overlay until alias/block/`||=` are absorbed. Remaining:

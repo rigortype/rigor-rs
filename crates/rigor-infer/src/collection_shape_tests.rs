@@ -497,6 +497,33 @@ fn coll_rescue_dead_arm_keeps_primary_fires() {
     );
 }
 
+#[test]
+fn coll_rescue_bot_evidence_keeps_only_proven_exits_out_of_join() {
+    // A case tail needs Bot evidence, not the syntactic predicate. A missing
+    // when-else yields nil, while the flattened in-else cannot distinguish
+    // no else (Bot on a miss) from an explicit empty else (nil).
+    for (tail, expected) in [
+        ("case c; when 1; raise; else; raise; end", Some("Array")),
+        ("case c; when 1; raise; end", None),
+        ("case c; in Integer; raise; else; raise; end", Some("Array")),
+        ("case c; in Integer; raise; else; end", None),
+    ] {
+        let src = format!(
+            "def f(c); x = [1]; begin; x << 2; rescue; x = [7]; {tail}; end; x.zzz; end"
+        );
+        assert_eq!(snap(src.as_bytes(), "zzz"), expected, "{tail}");
+    }
+    // A helper's last statement is not proof of its return type. Dropping
+    // this rescue arm would report `zzz for [1]`, unlike the reference.
+    assert_eq!(
+        snap(
+            b"def die; return 1 if rand > 0; raise; end\ndef f(c); x = [1]; begin; Kernel.raise if c; rescue; x << 2; die; end; x.zzz; end\n",
+            "zzz",
+        ),
+        None,
+    );
+}
+
 /// A `retry` arm contributes the RE-RUN primary scope
 /// (`eval_retried_begin` → `eval_begin_paths`): the protected body's own
 /// mutation lands again, so the carrier survives. An arm-side mutation

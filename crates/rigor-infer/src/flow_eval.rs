@@ -317,10 +317,6 @@ impl<'i> Typer<'i> {
         let mut returns = Vec::new();
         let split = stmts.len().saturating_sub(1);
         self.replay_statements(ast, &mut env, &stmts[..split], interner, &mut returns);
-        // A tail after a statement that always leaves is dead code.
-        if stmts[..split].last().is_some_and(|&s| self.always_exits(ast, s)) {
-            Self::widen_all(&mut env, interner);
-        }
         let before_tail = env.clone();
         self.replay_statements(ast, &mut env, &stmts[split..], interner, &mut returns);
         (before_tail, returns)
@@ -351,6 +347,13 @@ impl<'i> Typer<'i> {
     ///   `begin` with `else` or `retry`; `case`/`in`;
     /// - a rescue clause / ensure body reads the names the protected body
     ///   writes as `untyped` (the reference's #1837 rule).
+    ///
+    /// The one thing it deliberately does not do is treat the tail after a
+    /// mid-sequence `return` / `raise` / jump as unknowable: the reference's
+    /// `eval_statements` keeps threading the scope through every statement,
+    /// dead tail included. There is no intra-sequence exit predicate to port
+    /// here; writes before AND after the exit bind in exactly the order they
+    /// appear, and sig-gen reads them.
     fn replay_statements(
         &self,
         ast: &LoweredAst,
@@ -359,7 +362,7 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
         returns: &mut Vec<(NodeId, TypeId)>,
     ) {
-        for (idx, &stmt) in stmts.iter().enumerate() {
+        for &stmt in stmts.iter() {
             let marks = self.def_local_marks(ast);
             let span = ast.get(stmt).span();
             let guards = self.typed_decision_reads(&marks, env, span, interner);
@@ -451,25 +454,6 @@ impl<'i> Typer<'i> {
             if last_line_sequenced {
                 self.forget_last_line_reader(ast, stmt, env, interner);
             }
-            // Code after a statement that always leaves (`return`, `raise`,
-            // `break`) is unreachable: the reference types it in a scope the
-            // replay cannot reproduce, so it reads every local as unknown.
-            if idx + 1 < stmts.len() && self.always_exits(ast, stmt) {
-                Self::widen_all(env, interner);
-            }
-        }
-    }
-
-    /// Whether `stmt` always leaves its sequence: `return`, a jump, or a
-    /// receiver-less `raise` / `exit` / `abort` / `throw` / `fail`.
-    pub fn always_exits(&self, ast: &LoweredAst, stmt: NodeId) -> bool {
-        match ast.get(stmt) {
-            Node::Return { .. } | Node::Other { jump: Some(_), .. } => true,
-            Node::Statements { kind: StatementsKind::Jump(_), .. } => true,
-            Node::Call { receiver: None, method, .. } => {
-                matches!(method.as_str(), "raise" | "fail" | "exit" | "abort" | "throw")
-            }
-            _ => false,
         }
     }
 
