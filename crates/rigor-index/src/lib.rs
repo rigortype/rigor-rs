@@ -741,6 +741,27 @@ impl CoreIndex {
         self.data.singleton_method_overloads(class, method)
     }
 
+    /// rigor-rs#817: [`Self::method_overloads`] over the QUALIFIED registry,
+    /// for a namespaced receiver (`A::X`). See
+    /// [`rbs::CoreData::qualified_method_overloads`].
+    pub fn qualified_method_overloads(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<&[OverloadSignature]> {
+        self.data.qualified_method_overloads(qname, method)
+    }
+
+    /// rigor-rs#817: [`Self::singleton_method_overloads`] over the QUALIFIED
+    /// registry. See [`rbs::CoreData::qualified_singleton_method_overloads`].
+    pub fn qualified_singleton_method_overloads(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<&[OverloadSignature]> {
+        self.data.qualified_singleton_method_overloads(qname, method)
+    }
+
     /// Whether an RBS parameter type provably admits a `nil` argument
     /// (conservative-true; only a proven rejection returns `false`). The nil
     /// channel of `call.argument-type-mismatch` fires when this is `false`.

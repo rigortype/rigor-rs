@@ -3985,6 +3985,80 @@ impl CoreData {
         false
     }
 
+    /// rigor-rs#817: the qualified twin of [`Self::method_overloads`] — the
+    /// per-overload shapes of `qname#method`, first definer wins over the
+    /// QUALIFIED instance chain ([`Self::qualified_ancestors`]), resolving
+    /// instance `alias`es. The short-key walk cannot answer for a namespaced
+    /// receiver (`A::X` is keyed `X` there, merged with every same-leaf
+    /// class). `None` unless the chain is COMPLETE: the reference's
+    /// `definition_available?` declines a receiver whose definition cannot
+    /// build (an unresolvable or unbuildable ancestor, a cycle), so a hit on a
+    /// truncated prefix must not answer either.
+    pub fn qualified_method_overloads(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<&[OverloadSignature]> {
+        let (chain, complete) = self.qualified_ancestors(qname);
+        if !complete {
+            return None;
+        }
+        self.qualified_lookup_overloads_on_chain(&chain, method, 0)
+    }
+
+    /// The qualified twin of [`Self::lookup_overloads_on_chain`].
+    fn qualified_lookup_overloads_on_chain(
+        &self,
+        chain: &[&'static str],
+        method: &str,
+        depth: usize,
+    ) -> Option<&[OverloadSignature]> {
+        for anc in chain {
+            if let Some(entry) = self.qualified.get(anc) {
+                if let Some(ov) = entry.method_overloads.get(method) {
+                    return Some(ov.as_slice());
+                }
+            }
+        }
+        if depth >= 16 {
+            return None;
+        }
+        for anc in chain {
+            if let Some(entry) = self.qualified.get(anc) {
+                if let Some(&old) = entry.aliases.get(method) {
+                    if let Some(found) =
+                        self.qualified_lookup_overloads_on_chain(chain, old, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// rigor-rs#817: the qualified twin of
+    /// [`Self::singleton_method_overloads`] — the first entry on the QUALIFIED
+    /// singleton (superclass-only) chain whose own table records `method`.
+    /// `None` unless the chain is complete (see
+    /// [`Self::qualified_method_overloads`]).
+    pub fn qualified_singleton_method_overloads(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<&[OverloadSignature]> {
+        let (chain, complete) = self.qualified_singleton_chain(qname);
+        if !complete {
+            return None;
+        }
+        chain.iter().find_map(|anc| {
+            self.qualified
+                .get(anc)
+                .and_then(|e| e.singleton_method_overloads.get(method))
+                .map(|ov| ov.as_slice())
+        })
+    }
+
     // -- Issue #168: project-signature receiver dispatch --------------------
 
     /// Whether `name` is a type the missing-referenced-type pass SYNTHESIZED
