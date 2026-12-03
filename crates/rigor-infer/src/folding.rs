@@ -551,6 +551,12 @@ fn fold_int(a: i64, method: &str, args: &[Scalar]) -> FoldOutcome {
         if let Some(o) = int_scalar_cmp(&Scalar::Int(a), b) {
             return FoldOutcome::Value(Scalar::Bool(cmp_bool(method, o)));
         }
+        // `Integer#==` answers false for a non-numeric core object rather than
+        // declining to it. Numeric coercions (notably Float) stay outside this
+        // arm; the comparison itself is exact for these disjoint scalar kinds.
+        if method == "==" && matches!(b, Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil) {
+            return FoldOutcome::Value(Scalar::Bool(false));
+        }
     }
 
     // `numeric_blow_up_class` (`constant_folding.rb:1910`) — the operand
@@ -1631,6 +1637,9 @@ fn fold_bigint(d: &str, method: &str, args: &[Scalar]) -> FoldOutcome {
         ("==" | "<" | "<=" | ">" | ">=", [b]) => {
             match int_scalar_cmp(&Scalar::BigInt(d.to_string()), b) {
                 Some(o) => FoldOutcome::Value(Scalar::Bool(cmp_bool(method, o))),
+                None if method == "==" && matches!(b, Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil) => {
+                    FoldOutcome::Value(Scalar::Bool(false))
+                }
                 None => FoldOutcome::Declined,
             }
         }
@@ -3628,8 +3637,8 @@ mod tests {
         assert_eq!(fold(&n, "<<", &[huge.clone()]), None);
         assert_eq!(fold(&n, ">>", &[huge.clone()]), Some(i(0)));
         assert_eq!(fold(&n, ">>", &[big("-99999999999999999999999999999999999999")]), None);
-        // Cross-kind `==` declines (the RBS answer).
-        assert_eq!(fold(&n, "==", &[Scalar::Str("x".into())]), None);
+        // Cross-kind `==` on a non-numeric core scalar is exact false.
+        assert_eq!(fold(&n, "==", &[Scalar::Str("x".into())]), Some(Scalar::Bool(false)));
     }
 
     /// rigor-rs#695 — `+`/`-`/`*` on a `Scalar::BigInt` receiver, or with a
