@@ -389,6 +389,13 @@ pub(crate) fn check_call(
         if typer.source().singleton_def_may_be_declared(name, method) {
             return None;
         }
+        // rigor-rs#813 — `open_names_through_ancestors?` for the singleton
+        // kind: a sideless Forwardable open delegation or a computed
+        // singleton definer anywhere on the class object's project chain
+        // means no singleton name is provably absent.
+        if typer.source().singleton_open_names_through_ancestors(name) {
+            return None;
+        }
         // rigor-rs#666 — `unknown_mixin_includer?`'s singleton half: an
         // `include`/`prepend` on the reopened class naming a module no side
         // declares opens the class object's surface too.

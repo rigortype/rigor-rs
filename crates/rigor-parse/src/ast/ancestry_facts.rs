@@ -79,6 +79,18 @@ pub enum MixinSide {
     Extend,
 }
 
+/// The reference's open-names envelope marks (`DiscoveryIndex`'s
+/// `ENVELOPE_OPEN_NAMES_MARK` and its sided twins): a class-body macro or
+/// computed definer may define methods whose names the syntax does not spell.
+/// `Open` is the sideless Forwardable mark; `Instance` and `Singleton` are the
+/// computed `define_method` / `attr_*` side's own marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpenNamesMark {
+    Open,
+    Instance,
+    Singleton,
+}
+
 /// One unpositioned mixin note: `owners` (candidate qualified names), the side,
 /// and the module names written (or [`WILDCARD`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,13 +243,17 @@ pub struct AncestryFacts {
     /// read in EVERY body of the module (#2997), drawn by an includer
     /// only through the hook edge above.
     pub concern_blocks: Vec<(String, Vec<String>)>,
-    /// SingleForwardable extended in a class/module body: the body's
-    /// delegator calls (`def_delegator(s)` / `delegate`) define SINGLETON
-    /// methods — `(qualified owner, literal names)`, the WILDCARD alone
-    /// for a call whose names no literal spells (rigor-rs#666 review round
-    /// 2; the class-body `extend SingleForwardable; def_delegators :x, :q`
-    /// row — the instance-side `extend Forwardable` spelling keeps firing).
+    /// Forwardable delegator calls whose side settles to the owner's
+    /// SINGLETON surface: `(qualified owner, literal names)` — the
+    /// always-singleton `def_single_*` / `single_delegate` spellings, and
+    /// the ambiguous spellings under `extend SingleForwardable` alone or in
+    /// `class << self` (rigor-rs#666 review round 2, rigor-rs#813). Open
+    /// delegations are not recorded here; they are [`Self::open_names`].
     pub single_forwardable: Vec<(String, Vec<String>)>,
+    /// `(qualified owner, mark)` for a macro or computed definer whose
+    /// methods no table can enumerate — the reference's open-names envelope
+    /// marks. The singleton reader accepts `Open` and `Singleton`.
+    pub open_names: Vec<(String, OpenNamesMark)>,
 }
 
 /// `RequiredFeatures::VENDORED_DIRS`' keys: the features whose vendored gem
@@ -1224,9 +1240,14 @@ struct Census<'pr> {
     /// DIRECT statements (`placeable_hook_statements` — only a direct
     /// `base.extend(X)` is an edge the tables can place).
     hook_frames: Vec<HookCtx>,
-    /// Per declaration: whether the body runs `extend SingleForwardable`
-    /// (its delegator calls then define SINGLETON names).
-    forwardable_stack: Vec<bool>,
+    /// Per owner, the Forwardable modules the walk has met in a bare
+    /// `extend` so far (`MixinAccumulator#forwardable_extends`). The state
+    /// is keyed by owner, not by lexical declaration: a reopen or an eval
+    /// body later in the same file sees the extends written for that owner
+    /// earlier in the walk, while another class's extends never contaminate
+    /// it. The reference settles an ambiguous delegator to the singleton
+    /// side only when the set is exactly `SingleForwardable`.
+    forwardable_extends: std::collections::HashMap<String, ForwardableExtends>,
     /// Per declaration: the module-body concern state
     /// (`record_concern_class_methods`) — `None` for a `class` body, a
     /// module's `Some(ConcernCtx)` otherwise.
@@ -1248,6 +1269,13 @@ struct HookCtx {
 struct ConcernCtx {
     concern: bool,
     class_methods: bool,
+}
+
+/// The Forwardable modules a lexical class body has extended so far.
+#[derive(Clone, Copy, Default)]
+struct ForwardableExtends {
+    instance: bool,
+    singleton: bool,
 }
 
 impl<'pr> Census<'pr> {
@@ -1714,8 +1742,6 @@ impl<'pr> Census<'pr> {
         // inside name nothing only under a genuinely declined enclosure.
         let saved_unnameable =
             std::mem::replace(&mut self.unnameable, if declines { 1 } else { 0 });
-        let saved_forwardable = std::mem::take(&mut self.forwardable_stack);
-        self.forwardable_stack.push(false);
         // `record_concern_class_methods` reads a MODULE body only; a
         // `class` body's blocks stay out (`return unless ModuleNode`).
         let saved_concern = std::mem::take(&mut self.concern_stack);
@@ -1749,7 +1775,6 @@ impl<'pr> Census<'pr> {
                 .push((qualified, vec!["ClassMethods".to_string()]));
         }
         self.concern_stack = saved_concern;
-        self.forwardable_stack = saved_forwardable;
         self.prefix = saved_prefix;
         match saved_decl_prefix {
             Some(Some(s)) => self.decl_prefix = s,
@@ -2464,85 +2489,170 @@ fn prism_int_value(i: &ruby_prism::Integer<'_>) -> Option<i64> {
     }
 }
 
-/// SingleForwardable's delegator macros (review round 2): the literal
-/// method names a body-level call defines on the owner's SINGLETON.
-/// `def_delegator(a, m, ali = m)` defines the alias when one is given;
-/// `def_delegators(a, m…)` defines every name; `delegate m => a` /
-/// `[:m1, :m2] => a` defines the assoc KEYS' names. A name no literal
-/// spells (or an empty list) opens the surface — the WILDCARD alone.
-fn single_forwardable_names(name: &str, args: &[PrismNode<'_>]) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut open = false;
-    let push_symbol = |node: &PrismNode<'_>, names: &mut Vec<String>, open: &mut bool| {
+/// The side a Forwardable macro defines on before the lexical `extend`
+/// settles it (`Source::ForwardableDelegators::AMBIGUOUS`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardableMacroSide {
+    Instance,
+    Singleton,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardableShape {
+    Alias,
+    List,
+    Hash,
+}
+
+/// `Source::ForwardableDelegators::Delegation`: the literal method names a
+/// delegator macro defines, whether its syntax also hides names, and the side
+/// its own spelling selects.
+struct ForwardableDelegation {
+    side: ForwardableMacroSide,
+    names: Vec<String>,
+    open: bool,
+}
+
+/// `Source::ForwardableDelegators.of` — an implicit-self or `self.`
+/// delegator macro call, or `None` for another receiver/shape. Ruby 4.0's
+/// `forwardable.rb` is the oracle: `def_instance_*` / `instance_delegate`
+/// are instance-side, `def_single_*` / `single_delegate` singleton-side, and
+/// `def_delegator(s)` / `delegate` ambiguous. A splat that hides which
+/// argument is the accessor opens the surface without reading the shape.
+fn forwardable_delegation(call: &ruby_prism::CallNode<'_>) -> Option<ForwardableDelegation> {
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
+        return None;
+    }
+    let name = constant_string(call.name().as_slice());
+    let (side, shape) = match name.as_str() {
+        "def_instance_delegator" => (ForwardableMacroSide::Instance, ForwardableShape::Alias),
+        "def_instance_delegators" => (ForwardableMacroSide::Instance, ForwardableShape::List),
+        "instance_delegate" => (ForwardableMacroSide::Instance, ForwardableShape::Hash),
+        "def_single_delegator" => (ForwardableMacroSide::Singleton, ForwardableShape::Alias),
+        "def_single_delegators" => (ForwardableMacroSide::Singleton, ForwardableShape::List),
+        "single_delegate" => (ForwardableMacroSide::Singleton, ForwardableShape::Hash),
+        "def_delegator" => (ForwardableMacroSide::Ambiguous, ForwardableShape::Alias),
+        "def_delegators" => (ForwardableMacroSide::Ambiguous, ForwardableShape::List),
+        "delegate" => (ForwardableMacroSide::Ambiguous, ForwardableShape::Hash),
+        _ => return None,
+    };
+    let args: Vec<PrismNode<'_>> =
+        call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let splats: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.as_splat_node().is_some().then_some(i))
+        .collect();
+    if !splats.is_empty() && (shape != ForwardableShape::List || splats.contains(&0)) {
+        return Some(ForwardableDelegation { side, names: Vec::new(), open: true });
+    }
+    let push_name = |node: &PrismNode<'_>, names: &mut Vec<String>, open: &mut bool| {
         if let Some(n) = super::definitions::literal_symbol_or_string_name(node) {
             names.push(n);
         } else {
             *open = true;
         }
     };
-    match name {
-        "def_delegator" | "def_instance_delegator" => {
-            // `def_delegator(a, m, ali = m)`: the ALIAS is the defined name
-            // when one is given, else the method.
-            match args.get(2).or_else(|| args.get(1)) {
-                Some(a) => push_symbol(a, &mut names, &mut open),
-                None => open = true,
+    let (names, open) = match shape {
+        ForwardableShape::Alias => {
+            if !(2..=3).contains(&args.len()) {
+                return None;
             }
+            let mut names = Vec::new();
+            let mut open = false;
+            push_name(args.last().expect("alias arity"), &mut names, &mut open);
+            (names, open)
         }
-        "def_delegators" | "def_instance_delegators" => {
-            if args.len() < 2 {
-                open = true;
+        ForwardableShape::List => {
+            if args.is_empty() {
+                return None;
             }
+            let mut names = Vec::new();
+            let mut open = false;
             for a in args.iter().skip(1) {
-                push_symbol(a, &mut names, &mut open);
+                push_name(a, &mut names, &mut open);
             }
+            (names, open)
         }
-        // `delegate [:q] => :x` / `delegate q: :x` — the assoc KEYS.
-        _ => {
-            let mut assocs = 0usize;
-            for a in args {
-                if let Some(khash) = a.as_keyword_hash_node() {
-                    for el in khash.elements().iter() {
-                        if let Some(assoc) = el.as_assoc_node() {
-                            assocs += 1;
-                            let key = assoc.key();
-                            if let Some(arr) = key.as_array_node() {
-                                for e in arr.elements().iter() {
-                                    push_symbol(&e, &mut names, &mut open);
-                                }
-                            } else {
-                                push_symbol(&key, &mut names, &mut open);
-                            }
-                        }
-                    }
-                } else if let Some(hash) = a.as_hash_node() {
-                    for el in hash.elements().iter() {
-                        if let Some(assoc) = el.as_assoc_node() {
-                            assocs += 1;
-                            let key = assoc.key();
-                            if let Some(arr) = key.as_array_node() {
-                                for e in arr.elements().iter() {
-                                    push_symbol(&e, &mut names, &mut open);
-                                }
-                            } else {
-                                push_symbol(&key, &mut names, &mut open);
-                            }
-                        }
-                    }
+        ForwardableShape::Hash => {
+            if args.len() != 1 {
+                return None;
+            }
+            let first = args.first().expect("hash arity");
+            let elements: Vec<PrismNode<'_>> = if let Some(hash) = first.as_keyword_hash_node() {
+                hash.elements().iter().collect()
+            } else if let Some(hash) = first.as_hash_node() {
+                hash.elements().iter().collect()
+            } else {
+                return None;
+            };
+            let mut names = Vec::new();
+            let mut open = false;
+            for element in elements {
+                let Some(assoc) = element.as_assoc_node() else {
+                    return Some(ForwardableDelegation { side, names: Vec::new(), open: true });
+                };
+                let key = assoc.key();
+                let key_nodes: Vec<PrismNode<'_>> = if let Some(array) = key.as_array_node() {
+                    array.elements().iter().collect()
                 } else {
+                    vec![key]
+                };
+                let mut key_open = false;
+                let mut key_names = Vec::new();
+                for key in &key_nodes {
+                    push_name(key, &mut key_names, &mut key_open);
+                }
+                if key_open {
                     open = true;
+                } else {
+                    names.extend(key_names);
                 }
             }
-            if assocs == 0 {
-                open = true;
-            }
+            (names, open)
         }
+    };
+    Some(ForwardableDelegation { side, names, open })
+}
+
+/// The bare or rooted `Forwardable` / `SingleForwardable` constant of an
+/// `extend` argument (`Foo::Forwardable` does not count, matching the
+/// reference's `forwardable_module_name`).
+fn forwardable_extend_side(node: &PrismNode<'_>) -> Option<ForwardableMacroSide> {
+    if node.as_constant_read_node().is_none() && !rooted_constant_path(node) {
+        return None;
     }
-    if names.is_empty() || open {
-        vec![WILDCARD.to_string()]
-    } else {
-        names
+    match strict_constant_path_string(node)?.as_str() {
+        "Forwardable" => Some(ForwardableMacroSide::Instance),
+        "SingleForwardable" => Some(ForwardableMacroSide::Singleton),
+        _ => None,
     }
+}
+
+/// Whether a definer's argument list starts with a name that is not a Symbol
+/// or String literal (the reference's `computed_first_name?`).
+fn computed_first_name(args: &[PrismNode<'_>]) -> bool {
+    args.first().is_some_and(|a| super::definitions::literal_symbol_or_string_name(a).is_none())
+}
+
+/// The `attr_*` macro a receiverless or `self.` call spells, directly or as
+/// `send(:attr_accessor, …)` (`attr_macro` in the reference).
+fn attr_macro_kind(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
+        return None;
+    }
+    let name = constant_string(call.name().as_slice());
+    if matches!(name.as_str(), "attr_reader" | "attr_writer" | "attr_accessor") {
+        return Some(name);
+    }
+    if !matches!(name.as_str(), "send" | "__send__" | "public_send") {
+        return None;
+    }
+    let first = call.arguments()?.arguments().iter().next()?;
+    let macro_name = super::definitions::literal_symbol_or_string_name(&first)?;
+    matches!(macro_name.as_str(), "attr_reader" | "attr_writer" | "attr_accessor")
+        .then_some(macro_name)
 }
 
 impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
@@ -2955,39 +3065,64 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 c.concern = true;
             }
         }
-        // `extend SingleForwardable` in a class/module body: the body's
-        // delegator calls define SINGLETON names (SingleForwardable's
-        // `def_delegators` adds to `self`'s singleton, so a class-body
-        // spelling makes a class method — rigor-rs#666 review round 2).
-        if recv.is_none()
-            && self.in_def == 0
-            && name == "extend"
-            && args
-                .first()
-                .and_then(|a| strict_constant_path_string(a))
-                .is_some_and(|raw| raw.trim_start_matches("::") == "SingleForwardable")
-        {
-            if let Some(flag) = self.forwardable_stack.last_mut() {
-                *flag = true;
+        // `note_forwardable_extend` — every bare `extend Forwardable` /
+        // `extend SingleForwardable` argument seen so far decides the side
+        // of the ambiguous delegator spellings. `class << self` does not
+        // need the note: every spelling there is singleton-side.
+        if recv.is_none() && self.in_def == 0 && name == "extend" && !self.frame().singleton {
+            if let Some(owner) = self.self_owner() {
+                if !owner.is_empty() {
+                    let extended = self
+                        .forwardable_extends
+                        .entry(owner.join("::"))
+                        .or_default();
+                    for a in &args {
+                        match forwardable_extend_side(a) {
+                            Some(ForwardableMacroSide::Instance) => extended.instance = true,
+                            Some(ForwardableMacroSide::Singleton) => extended.singleton = true,
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
-        // SingleForwardable's delegator macros at BODY level: the literal
-        // names land on the owner's singleton; a name no literal spells
-        // opens the surface.
-        if recv.is_none()
-            && self.in_def == 0
-            && !self.frame().singleton
-            && self.forwardable_stack.last() == Some(&true)
-            && matches!(
-                name.as_str(),
-                "def_delegator" | "def_delegators" | "def_instance_delegator"
-                    | "def_instance_delegators" | "delegate" | "instance_delegate"
-            )
-        {
-            if let Some(owner) = self.owner() {
-                if !owner.is_empty() {
-                    let names = single_forwardable_names(name.as_str(), &args);
-                    self.out.single_forwardable.push((owner.join("::"), names));
+        // `record_forwardable_methods` (#2793): every delegator macro the
+        // syntax recognises records its literal names on its own side, and
+        // every computed name records the SIDELESS open-names mark. The
+        // ambiguous spellings settle to singleton only inside `class <<
+        // self` or when the body's extends are exactly SingleForwardable;
+        // mixed Forwardable + SingleForwardable and no extend at all are
+        // instance-side (their literal names keep a singleton typo firing,
+        // while a computed one still opens both sides).
+        if self.in_def == 0 {
+            if let Some(delegation) = forwardable_delegation(node) {
+                if let Some(owner) = self.self_owner() {
+                    if !owner.is_empty() {
+                        let extended = self
+                            .forwardable_extends
+                            .get(&owner.join("::"))
+                            .copied()
+                            .unwrap_or_default();
+                        let singleton_side = if self.frame().singleton {
+                            true
+                        } else {
+                            match delegation.side {
+                                ForwardableMacroSide::Singleton => true,
+                                ForwardableMacroSide::Instance => false,
+                                ForwardableMacroSide::Ambiguous => {
+                                    extended.singleton && !extended.instance
+                                }
+                            }
+                        };
+                        if singleton_side && !delegation.names.is_empty() {
+                            self.out
+                                .single_forwardable
+                                .push((owner.join("::"), delegation.names.clone()));
+                        }
+                        if delegation.open {
+                            self.out.open_names.push((owner.join("::"), OpenNamesMark::Open));
+                        }
+                    }
                 }
             }
         }
@@ -3016,40 +3151,86 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 self.out.singleton_mixins.push((owner.clone(), owner.to_vec()));
             }
         }
-        // Forwardable's delegator macros inside a `class << self` body define
-        // names on the class object; one whose NAME argument no literal spells
-        // (an interpolated string, a splat, a local) opens the surface — the
-        // reference's computed-definer reading — so the singleton side takes
-        // the WILDCARD there (`def_delegators :x, *NAMES` silences any
-        // class-object call). The literal names themselves file in the def
-        // walk (`file_call_methods`); this arm only marks the side. The
-        // `def_delegator(a, m, ali = m)` alias form selects ONE name — the
-        // alias when one is given, else the method (`def_delegator :x,
-        // "q#{1}", :r` still defines `r`).
-        if self.frame().singleton
-            && self.in_def == 0
-            && matches!(
-                name.as_str(),
-                "def_delegator" | "def_delegators" | "def_instance_delegator" | "def_instance_delegators"
-            )
-        {
-            let selected: Vec<&PrismNode<'pr>> = if name.ends_with('s') {
-                args.iter().skip(1).collect()
-            } else {
-                match args.get(2).or_else(|| args.get(1)) {
-                    Some(a) => vec![a],
-                    None => Vec::new(),
+        // `record_constant_singleton_definer` and the constant-receiver arm
+        // of `record_open_define_method`: the methods walk cannot resolve a
+        // constant receiver while censusing, so a computed definer marks
+        // EVERY qualified name the spelling can denote from this lexical
+        // prefix (over-marking only withholds a check). Literal constant
+        // receiver names are already credited by the def-attribution walk.
+        if self.in_def == 0 && computed_first_name(&args) {
+            if let Some(r) = recv.as_ref() {
+                if let Some(raw) = strict_constant_path_string(r) {
+                    let candidates = if rooted_constant_path(r) {
+                        vec![raw]
+                    } else {
+                        self.candidates(&raw)
+                    };
+                    let mark = if name == "define_singleton_method" {
+                        Some(OpenNamesMark::Singleton)
+                    } else if name == "define_method" {
+                        Some(OpenNamesMark::Instance)
+                    } else {
+                        None
+                    };
+                    if let Some(mark) = mark {
+                        for candidate in candidates {
+                            self.out.open_names.push((candidate, mark));
+                        }
+                    }
                 }
-            };
-            if selected.is_empty()
-                || selected
-                    .iter()
-                    .any(|a| super::definitions::literal_symbol_or_string_name(a).is_none())
-            {
-                if let Some(owner) = self.self_owner() {
-                    self.out
-                        .singleton_mixins
-                        .push((owner, vec![WILDCARD.to_string()]));
+            }
+        }
+        // `record_open_singleton_definer` / `record_sent_define_method` /
+        // the computed halves of `record_define_method` and
+        // `record_attr_methods`: a computed definer on the lexical self
+        // opens the side a literal definer there would write. In `class <<
+        // self` that is the singleton side; outside it `define_method` and
+        // `attr_*` open the instance side, while `define_singleton_method`
+        // opens the singleton side (and inside `class << self` it defines
+        // on the singleton's own singleton, which nothing names).
+        let lexical_self_call =
+            recv.is_none() || recv.as_ref().is_some_and(|r| r.as_self_node().is_some());
+        if self.in_def == 0 && lexical_self_call {
+            if let Some(owner) = self.self_owner() {
+                if !owner.is_empty() {
+                    let class_name = owner.join("::");
+                    let side_mark = if self.frame().singleton {
+                        OpenNamesMark::Singleton
+                    } else {
+                        OpenNamesMark::Instance
+                    };
+                    if name == "define_singleton_method"
+                        && !self.frame().singleton
+                        && computed_first_name(&args)
+                    {
+                        self.out.open_names.push((class_name.clone(), OpenNamesMark::Singleton));
+                    }
+                    if name == "define_method" && computed_first_name(&args) {
+                        self.out.open_names.push((class_name.clone(), side_mark));
+                    }
+                    if matches!(name.as_str(), "send" | "__send__" | "public_send")
+                        && args
+                            .first()
+                            .and_then(|a| super::definitions::literal_symbol_or_string_name(a))
+                            .as_deref()
+                            == Some("define_method")
+                        && args.get(1..).is_some_and(|rest| computed_first_name(rest))
+                    {
+                        self.out.open_names.push((class_name.clone(), side_mark));
+                    }
+                    if attr_macro_kind(node).is_some() {
+                        let skip = usize::from(matches!(
+                            name.as_str(),
+                            "send" | "__send__" | "public_send"
+                        ));
+                        if args
+                            .iter()
+                            .skip(skip)
+                            .any(|a| super::definitions::literal_symbol_or_string_name(a).is_none())
+                        {
+                            self.out.open_names.push((class_name, side_mark));
+                        }
+                    }
                 }
             }
         }
@@ -3482,7 +3663,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
         ordinary_blocks: 0,
         hook_frames: Vec::new(),
         concern_stack: Vec::new(),
-        forwardable_stack: Vec::new(),
+        forwardable_extends: std::collections::HashMap::new(),
         class_bodies: Vec::new(),
         class_body_calls: std::collections::HashMap::new(),
         class_bodies_read: 0,

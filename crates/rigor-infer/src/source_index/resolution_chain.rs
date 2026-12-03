@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rigor_index::CoreIndex;
-use rigor_parse::{AncestryFacts, MixinSide, MIXIN_UNNAMED, MIXIN_WILDCARD};
+use rigor_parse::{AncestryFacts, MixinSide, OpenNamesMark, MIXIN_UNNAMED, MIXIN_WILDCARD};
 
 /// `?` ([`MIXIN_UNNAMED`]) rides beside `*` ([`MIXIN_WILDCARD`]) in every list
 /// the census writes — `UNNAMED_LIST` is `["*", "?"]` — so a name-reader that
@@ -125,6 +125,9 @@ pub(crate) struct AncestryIndex {
     /// hook_extends`], the reference's `include_hook_edges`), the
     /// WILDCARD (an extend the census cannot place) included.
     pub(crate) hook_extends: HashMap<String, Vec<String>>,
+    /// rigor-rs#813 — `(owner, mark)` open-names envelope facts
+    /// ([`AncestryFacts::open_names`]).
+    open_names: HashSet<(String, OpenNamesMark)>,
 }
 
 /// The `entry::head` probe `eval_constant_receiver_prefix` makes of the
@@ -158,6 +161,7 @@ impl AncestryIndex {
                 }
             }
         }
+        self.open_names.extend(facts.open_names.iter().cloned());
         self.possible.extend(facts.possible_methods.iter().cloned());
         self.contested.extend(facts.contested_visibilities.iter().cloned());
         self.dirty.extend(facts.dirty_owners.iter().cloned());
@@ -1813,6 +1817,89 @@ impl SourceIndex {
             .iter()
             .filter(|a| a.as_str() != class_name)
             .any(|a| self.project_declares_method(file, a, method))
+    }
+
+    /// Whether `owner` carries either mark the singleton-side open-names
+    /// reader accepts: the sideless Forwardable mark or the singleton twin.
+    fn singleton_open_marked(&self, owner: &str) -> bool {
+        self.ancestry.open_names.contains(&(owner.to_string(), OpenNamesMark::Open))
+            || self
+                .ancestry
+                .open_names
+                .contains(&(owner.to_string(), OpenNamesMark::Singleton))
+    }
+
+    /// rigor-rs#813 — `open_names_through_ancestors?(scope, class_name,
+    /// :singleton)`: whether a class on `class_name`'s singleton chain
+    /// carries a sideless or singleton open-names mark. The walk is a union,
+    /// not a first-definer read, so mixin order cannot change the answer:
+    /// the class and its written singleton superclasses are singleton
+    /// levels; each extended or hook-extended module is expanded through its
+    /// INSTANCE chain (the entries a singleton chain draws for `extend M`).
+    /// As in the reference, the mark kind is the QUERY's side, not the
+    /// entry's expansion side — a module's `define_singleton_method(computed)`
+    /// mark therefore silences `C.typo` when `C` extends that module, while
+    /// its instance-side `define_method(computed)` mark does not.
+    ///
+    /// This deliberately does not append the RBS superclass chain: the
+    /// reference's source `ResolutionChain` follows only superclasses the
+    /// project wrote. Probes at the pin: a computed
+    /// `define_singleton_method` in reopened `Numeric` does not silence
+    /// `Integer.zzz`, while one on `Integer` or on a module in its project
+    /// extend closure does. Exhaustion reads open, the safe side for a pure
+    /// silencer.
+    pub fn singleton_open_names_through_ancestors(&self, class_name: &str) -> bool {
+        // `(name, singleton_level)`: singleton levels follow the written
+        // superclass as singleton levels; modules reached through an extend
+        // expand as instance chains (`false`). The pair is the reference's
+        // per-side entry identity for both reachability and the walk budget.
+        let mut queue = vec![(class_name.to_string(), true)];
+        let mut seen: HashSet<(String, bool)> = HashSet::new();
+        while let Some((name, singleton_level)) = queue.pop() {
+            if !seen.insert((name.clone(), singleton_level)) {
+                continue;
+            }
+            if seen.len() > CHAIN_LIMIT {
+                return true;
+            }
+            if self.singleton_open_marked(&name) {
+                return true;
+            }
+            if singleton_level {
+                for raw in self.singleton_raws(&name) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(q) = self.resolve_override_ancestor(&name, &raw) {
+                        queue.push((q, false));
+                    }
+                }
+                for (mixin, raw) in self.singleton_hook_targets(&name) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(q) = self.resolve_override_ancestor(&mixin, &raw) {
+                        queue.push((q, false));
+                    }
+                }
+                if let Some(sup) = self.project_superclass(&name) {
+                    queue.push((sup, true));
+                }
+            } else {
+                for (from, raw) in self.instance_mixin_edges(&name) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(q) = self.resolve_override_ancestor(&from, &raw) {
+                        queue.push((q, false));
+                    }
+                }
+                if let Some(sup) = self.project_superclass(&name) {
+                    queue.push((sup, false));
+                }
+            }
+        }
+        false
     }
 
     /// `source_declared_method?` + `ancestry_declares_method?` for the
