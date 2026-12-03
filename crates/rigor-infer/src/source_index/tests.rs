@@ -2116,6 +2116,26 @@ fn object_mixin_chain_limit_counts_the_owner_entry() {
 }
 
 #[test]
+fn object_mixin_empty_project_module_is_declared_not_opaque() {
+    // rigor-rs#665 — `Inference::ObjectMixins.declared?` counts a
+    // project-declared module even when it is not `known_user` (no def, no
+    // mixin edge): its surface is enumerable and EMPTY, not opaque. Only a
+    // wholly undeclared include answers a bare call as opaque.
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(b"module W1; end\ninclude W1\n", &core);
+    assert!(!idx.object_mixin_may_define(&core, "yy", false));
+    assert!(!idx.object_mixin_may_define(&core, "yy", true));
+
+    let (_b, receiver_form) = build_one(b"module W0; end\nObject.include(W0)\n", &core);
+    assert!(!receiver_form.object_mixin_may_define(&core, "yy", false));
+    assert!(!receiver_form.object_mixin_may_define(&core, "yy", true));
+
+    let (_c, undeclared) = build_one(b"include UnknownW\n", &core);
+    assert!(undeclared.object_mixin_may_define(&core, "yy", false));
+    assert!(!undeclared.object_mixin_may_define(&core, "yy", true));
+}
+
+#[test]
 fn object_mixin_chain_limit_is_one_budget_per_owner() {
     // Every file's top-level `include`s file under the ONE
     // `<toplevel-include>` owner, so two 60-module chains share its budget:
