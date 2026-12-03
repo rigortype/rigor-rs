@@ -5,11 +5,13 @@
 //! the per-node table exists so the shadow-diff harness can compare the new
 //! path with the legacy envs and the pinned oracle.
 //!
-//! The boundary is deliberate: narrowing (S5), loops (S7), exceptions (S9),
-//! blocks/defs (S12) and multi-assign/op-write/operand threading (S13) are not
-//! ad-hoc approximated here. A node outside the straight-line/branch core is
-//! still typed best-effort for the shadow report through the existing
-//! expression typer, but its output scope carries the ADR-0038 decline bit.
+//! The boundary is deliberate: loops (S7), exceptions (S9), blocks/defs
+//! (S12) and multi-assign/op-write/operand threading (S13) are not ad-hoc
+//! approximated here. A node outside the straight-line/branch core is still
+//! typed best-effort for the shadow report through the existing expression
+//! typer, but its output scope carries the ADR-0038 decline bit. S5's
+//! narrowing is edge-sensitive scope refinement in `narrowing.rs`, never a
+//! global type replacement.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,7 +20,10 @@ use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::{
     Typer, exits,
-    scope::{Scope, combinator_union},
+    narrowing::{
+        Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope, written_variables,
+    },
+    scope::{ChainReceiverKind, Scope, combinator_union},
     version_guard,
 };
 
@@ -193,6 +198,171 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         self.deferred.push(DeferredStep { node, kind });
     }
 
+    /// `Narrowing.predicate_scopes` for one already-evaluated predicate. The
+    /// analyser owns shape recognition; unsupported catalogue-exterior shapes
+    /// keep the entry scope here and leave an explicit `narrowing_edges` step.
+    fn predicate_edges(&mut self, node: NodeId, post: &Scope) -> PredicateEdges {
+        let edges = {
+            let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner);
+            narrowing.predicate_scopes(node, post)
+        };
+        if !edges.supported {
+            self.defer(node, DeferredKind::NarrowingEdges);
+        }
+        edges
+    }
+
+    /// `Narrowing.case_when_scopes` through the evaluator's interner. The
+    /// boolean is the shadow port's coverage bit: an unread condition family
+    /// keeps the conservative scopes but remains visible as a defer.
+    fn case_when_scopes(
+        &mut self,
+        subject: NodeId,
+        conditions: &[NodeId],
+        scope: &Scope,
+    ) -> (Scope, Scope, bool) {
+        let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner);
+        narrowing.case_when_scopes(subject, conditions, scope)
+    }
+
+    /// The variable key `when_test_rebinds_subject?` reads. Parentheses around
+    /// a single expression are already unwrapped by lowering.
+    fn case_subject_key(&self, subject: NodeId) -> Option<String> {
+        match self.ast.get(subject) {
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+                Some(name.clone())
+            }
+            Node::InstanceVariableWrite { name, .. } => Some(name.clone()),
+            Node::VariableRead { name, .. } | Node::VariableWrite { name, .. }
+                if (name.starts_with('@') && !name.starts_with("@@")) || name.starts_with('$') =>
+            {
+                Some(name.clone())
+            }
+            Node::ConstantRead {
+                name,
+                dynamic_base,
+                rooted,
+                ..
+            } if !dynamic_base && !name.is_empty() => Some(if *rooted {
+                format!("::{name}")
+            } else {
+                name.to_string()
+            }),
+            _ => None,
+        }
+    }
+
+    /// The binding `when_test_rebinds_subject?` compares before and after a
+    /// test. Constant subjects read the constant-narrowing side table; the
+    /// others read their slot.
+    fn case_subject_binding(&self, subject: NodeId, scope: &Scope) -> Option<TypeId> {
+        match self.ast.get(subject) {
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+                scope.local(name)
+            }
+            Node::InstanceVariableWrite { name, .. } => scope.ivar(name),
+            Node::VariableRead { name, .. } | Node::VariableWrite { name, .. }
+                if name.starts_with('@') && !name.starts_with("@@") =>
+            {
+                scope.ivar(name)
+            }
+            Node::VariableRead { name, .. } | Node::VariableWrite { name, .. }
+                if name.starts_with('$') =>
+            {
+                scope.global(name)
+            }
+            Node::ConstantRead {
+                name,
+                dynamic_base,
+                rooted,
+                ..
+            } if !dynamic_base && !name.is_empty() => {
+                let key = if *rooted {
+                    format!("::{name}")
+                } else {
+                    name.to_string()
+                };
+                scope.constant_narrowing(&key)
+            }
+            _ => None,
+        }
+    }
+
+    /// `UntypedRejoin.apply` (untyped_rejoin.rb:43): when a branch merge
+    /// turned an originally untyped local into a union that still has a
+    /// Dynamic member, the merge is read as the original untyped binding —
+    /// unless an arm wrote the local, in which case the union is a real
+    /// write union rather than merely a rejoined narrowing.
+    fn untyped_rejoin(&self, joined: &Scope, entry: &Scope, arms: &[NodeId]) -> Scope {
+        let mut written = HashSet::new();
+        for &arm in arms {
+            written.extend(written_variables(self.ast, arm));
+        }
+        let mut replacements = Vec::new();
+        for (name, joined_ty) in joined.local_entries() {
+            let Some(entry_ty) = entry.local(&name) else {
+                continue;
+            };
+            if !self.untyped_type(entry_ty) || written.contains(&name) {
+                continue;
+            }
+            let Type::Union(members) = self.interner.get(joined_ty) else {
+                continue;
+            };
+            if members
+                .iter()
+                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)))
+            {
+                replacements.push((name, entry_ty));
+            }
+        }
+        joined.with_rejoined_locals(&replacements)
+    }
+
+    fn untyped_type(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Dynamic(facet) => *facet == self.interner.top(),
+            _ => false,
+        }
+    }
+
+    /// `ran_edge` (`statement_evaluator.rb:4428`): run the whole operator's
+    /// narrowing analysis over the post-right scope, then overlay only ivar and
+    /// global entries the operator did not itself write. Local writes are
+    /// already present in the right operand edge; constants are intentionally
+    /// not part of the reference overlay.
+    fn ran_edge_overlay(
+        &mut self,
+        node: NodeId,
+        is_and: bool,
+        right_edge: &Scope,
+        right_scope: &Scope,
+    ) -> Scope {
+        let edges = self.predicate_edges(node, right_scope);
+        let renarrowed = if is_and { edges.truthy } else { edges.falsey };
+        let written = written_variables(self.ast, node);
+        if has_opaque_write(self.ast, node) {
+            // The lowered tree does not name every non-local operator/multi
+            // write target. Where one is present the reference's
+            // `written.include?` veto cannot be answered exactly; keeping the
+            // right edge unoverlaid is the safe shadow answer, and S13's
+            // operand-threading defer already marks the missing precision.
+            return right_edge.clone();
+        }
+        let mut overlaid = right_edge.clone();
+        for (name, ty) in renarrowed.ivar_entries() {
+            if !written.contains(&name) && overlaid.ivar(&name) != Some(ty) {
+                overlaid = overlaid.with_ivar(&name, ty);
+            }
+        }
+        for (name, ty) in renarrowed.global_entries() {
+            if !written.contains(&name) && overlaid.global(&name) != Some(ty) {
+                overlaid = overlaid.with_global(&name, ty);
+            }
+        }
+        overlaid
+    }
+
     /// `StatementEvaluator#evaluate` (statement_evaluator.rb:447). Record the
     /// entry scope before dispatch, then run the S4 subset of the handler
     /// table. The reference's immutable-evaluator allocation is representation;
@@ -239,8 +409,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // exact and therefore not a decline.
             Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
                 self.defer(node, DeferredKind::ScopeBarriers);
-                let env = scope.type_env();
-                let ty = self.typer.type_of(self.ast, node, &env, self.interner);
+                let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, scope.clone())
             }
             // A constant write does not thread local writes inside its value
@@ -249,8 +418,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // the scope passthrough stays exact while those steps are logged.
             Node::ConstantWrite { .. } => {
                 self.defer(node, DeferredKind::NonLocalWrites);
-                let env = scope.type_env();
-                let ty = self.typer.type_of(self.ast, node, &env, self.interner);
+                let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, scope.clone())
             }
             // `eval_return` / `eval_next` / `eval_break`: the control-transfer
@@ -355,9 +523,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `eval_if` / `eval_unless` (statement_evaluator.rb:2289/:2331). The
-    /// branch-join mechanics are ported; edge narrowing is an explicitly
-    /// deferred S5 input, so truthy and falsey entries are the post-predicate
-    /// scope in this slice.
+    /// branch-join mechanics are ported, `eval_with_edges` supplies S5's
+    /// truthy/falsey entries, and the post-join untyped rejoin is the small
+    /// local-only correction the reference applies at the same merge.
     fn eval_if(
         &mut self,
         node: NodeId,
@@ -367,7 +535,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         is_unless: bool,
         scope: &Scope,
     ) -> (TypeId, Scope) {
-        let (pred_type, _post_pred, truthy_scope, falsey_scope) =
+        let (pred_type, post_pred, truthy_scope, falsey_scope) =
             self.eval_with_edges(predicate, scope);
 
         let guard = version_guard::guard_truthiness(self.ast, predicate);
@@ -442,11 +610,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return (result_type, else_scope);
         }
 
-        self.defer(node, DeferredKind::UntypedRejoin);
-        (
-            result_type,
-            then_scope.join_with_nil_injection(&else_scope, self.interner),
-        )
+        let joined = then_scope.join_with_nil_injection(&else_scope, self.interner);
+        let arms: Vec<NodeId> = then_body
+            .iter()
+            .chain(else_body.iter())
+            .copied()
+            .collect();
+        (result_type, self.untyped_rejoin(&joined, &post_pred, &arms))
     }
 
     /// `branch_terminates?(node.subsequent, else_type)`: an `elsif` is the
@@ -465,8 +635,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `eval_case` (statement_evaluator.rb:2438), for `case`/`when`. Clause
-    /// matching and narrowing are S5; their scope edges are identities here.
-    /// What this slice does port is the part that moves locals: code-running
+    /// matching uses S5's class/regexp/range edge machinery; pattern matching
+    /// still declines. The part that moves locals is ported too: code-running
     /// `when` tests are evaluated in clause order, subjectless conditions run
     /// through the predicate-edge walker, bodies enter from the nil-injected
     /// test-exit join, and branch post-scopes use the reference's Bot filter.
@@ -484,10 +654,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         } else {
             scope.clone()
         };
-        self.defer(node, DeferredKind::NarrowingEdges);
         let mut falsey_scope = post_pred.clone();
         let mut results: Vec<(TypeId, Scope)> = Vec::new();
         let mut saw_pattern = false;
+        // A `case` with a subject owns one extra narrowing mechanism per
+        // `when` clause. The bit stays true only while every such clause is
+        // covered by the S5 catalogue; unread condition families keep their
+        // conservative scopes and re-add the defer marker.
+        let mut subject_narrowing_complete = true;
+        // `subject_when_scopes` returns its `rebound` bit to the case walker:
+        // once one test may have rebound the subject, no LATER clause narrows
+        // it either. This is not per-clause state.
+        let mut subject_rebound = false;
 
         for &branch in branches {
             let shaped = self.ast.get(branch).clone();
@@ -501,36 +679,114 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     if let Some(&first) = conditions.first() {
                         self.table.record(first, &falsey_scope);
                     }
-                    if !conditions.is_empty() {
-                        self.defer(branch, DeferredKind::NarrowingEdges);
-                    }
-
-                    let body_entry = if predicate.is_some() {
-                        if conditions
-                            .iter()
-                            .any(|&condition| self.when_test_runs_code(condition))
+                    let mut clause_covered = true;
+                    let body_entry = if let Some(subject) = predicate {
+                        if subject_rebound
+                            || conditions
+                                .iter()
+                                .any(|&condition| self.when_test_runs_code(condition))
                         {
                             // `subject_when_scopes` (:2562): each test that runs
                             // code is evaluated in order, the body joins their
                             // exits, and the next clause starts from the last exit.
+                            // Class narrowing is then applied over the joined
+                            // body entry and the final after-test scope.
                             let mut after = falsey_scope.clone();
                             let mut test_exits = Vec::new();
+                            let subject_key = self.case_subject_key(subject);
+                            let mut rebound = subject_rebound;
                             for &condition in &conditions {
+                                let before = after.clone();
+                                let before_binding = self.case_subject_binding(subject, &before);
                                 let (_, post_test) = self.evaluate(condition, &after);
                                 after = post_test;
+                                if let Some(key) = subject_key.as_deref() {
+                                    rebound |= before_binding
+                                        != self.case_subject_binding(subject, &after);
+                                    rebound |= written_variables(self.ast, condition).contains(key);
+                                    rebound |= has_opaque_write(self.ast, condition);
+                                    // The exact `InterveningIvarReset` /
+                                    // `GlobalWriterReach` / `GuardRebinding`
+                                    // proofs are later call-effect machinery.
+                                    // Until then any code-running test is a
+                                    // conservative rebind of a non-local or
+                                    // constant subject; locals cannot be
+                                    // rebound through a call.
+                                    rebound |= self.when_test_runs_code(condition)
+                                        && ((key.starts_with('@') && !key.starts_with("@@"))
+                                            || key.starts_with('$')
+                                            || key.starts_with("::")
+                                            || key
+                                                .chars()
+                                                .next()
+                                                .is_some_and(|first| first.is_ascii_uppercase()));
+                                }
                                 test_exits.push(after.clone());
                             }
-                            let body_entry = self.reduce_scopes_with_nil_injection(&test_exits);
-                            falsey_scope = after;
-                            body_entry
+                            subject_rebound = rebound;
+                            let joined_tests = self.reduce_scopes_with_nil_injection(&test_exits);
+                            if rebound {
+                                // A rebound subject is deliberately not
+                                // re-narrowed. The precise may-write side of
+                                // `when_test_rebinds_subject?` still belongs
+                                // to the call-effect machinery, so keep the
+                                // defer marker on every indirect-rebinding
+                                // shape even though the direct-write answer is
+                                // already correct. A global subject is the one
+                                // slot the reference actively forgets here
+                                // (`forget_called_global_subject`).
+                                let (mut body_entry, mut after_test) = (joined_tests, after);
+                                if subject_key.as_deref().is_some_and(|key| key.starts_with('$')) {
+                                    let untyped = self.interner.untyped();
+                                    if let Some(key) = subject_key.as_deref() {
+                                        body_entry = body_entry.with_global(key, untyped);
+                                        after_test = after_test.with_global(key, untyped);
+                                    }
+                                }
+                                falsey_scope = after_test;
+                                clause_covered = false;
+                                body_entry
+                            } else {
+                                let (body_scope, _, body_covered) =
+                                    self.case_when_scopes(subject, &conditions, &joined_tests);
+                                let (_, next_falsey, falsey_covered) =
+                                    self.case_when_scopes(subject, &conditions, &after);
+                                falsey_scope = next_falsey;
+                                clause_covered = body_covered && falsey_covered;
+                                // A non-local subject can be rebindable through
+                                // a call (`InterveningIvarReset`,
+                                // `GlobalWriterReach`, `GuardRebinding`). S5
+                                // narrows the class edges here but does not
+                                // pretend that reachability proof is ported.
+                                if subject_key.as_deref().is_some_and(|key| {
+                                    (key.starts_with('@') && !key.starts_with("@@"))
+                                        || key.starts_with('$')
+                                        || key
+                                            .chars()
+                                            .next()
+                                            .is_some_and(|first| first.is_ascii_uppercase())
+                                        || key.starts_with("::")
+                                }) {
+                                    clause_covered = false;
+                                }
+                                body_scope
+                            }
                         } else {
                             // Code-free tests are not evaluated at all
-                            // (`subject_when_scopes`, :2564-2566).
-                            falsey_scope.clone()
+                            // (`subject_when_scopes`, :2564-2566); the two
+                            // clause edges are exactly `case_when_scopes`.
+                            let (body_scope, next_falsey, covered) =
+                                self.case_when_scopes(subject, &conditions, &falsey_scope);
+                            falsey_scope = next_falsey;
+                            clause_covered = covered;
+                            body_scope
                         }
                     } else {
                         // `subjectless_when_scopes` (:2696): the next clause is
                         // the running falsey edge; the body joins truthy edges.
+                        // Each condition's own `eval_with_edges` carries its
+                        // narrowing support bit, so no extra case-level defer
+                        // is needed for this form.
                         let mut running_falsey = falsey_scope.clone();
                         let mut truthy_edges = Vec::new();
                         for &condition in &conditions {
@@ -546,6 +802,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                             self.reduce_scopes_with_nil_injection(&truthy_edges)
                         }
                     };
+                    if predicate.is_some() && !conditions.is_empty() && !clause_covered {
+                        self.defer(branch, DeferredKind::NarrowingEdges);
+                        subject_narrowing_complete = false;
+                    }
 
                     // `results << sub_eval(branch, body_scope)` records the
                     // When node itself before `eval_when_or_in` threads its body.
@@ -606,8 +866,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if live.is_empty() {
             live = results.iter().map(|(_, scope)| scope.clone()).collect();
         }
-        self.defer(node, DeferredKind::UntypedRejoin);
+        if predicate.is_some() && !subject_narrowing_complete {
+            self.defer(node, DeferredKind::NarrowingEdges);
+        }
         let mut joined = self.reduce_scopes_with_nil_injection(&live);
+        // The reference passes the whole When/Else clause nodes to
+        // UntypedRejoin: a write inside a code-running `when` test is an arm
+        // write and suppresses rejoin exactly like a write in the body.
+        let arms: Vec<NodeId> = branches
+            .iter()
+            .chain(else_body.iter())
+            .copied()
+            .collect();
+        joined = self.untyped_rejoin(&joined, &post_pred, &arms);
         if saw_pattern {
             joined = joined.with_declined();
         }
@@ -657,10 +928,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         (ty, post)
     }
 
-    /// `eval_with_edges` (:4449). S5 owns `Narrowing.predicate_scopes`; in S4
-    /// those edges are the post-scope identity. What is not narrowing — the
-    /// operand-edge construction for an `&&`/`||` whose right side writes or
-    /// jumps — is local-affecting evaluator behaviour and is ported here.
+    /// `eval_with_edges` (:4449). The ordinary path evaluates the operand and
+    /// then asks S5's shadow narrowing analyser for its truthy/falsey edge
+    /// scopes. What is not narrowing — the operand-edge construction for an
+    /// `&&`/`||` whose right side writes or jumps — is evaluator behaviour and
+    /// stays in `and_or_with_edges`.
     fn eval_with_edges(&mut self, node: NodeId, entry: &Scope) -> (TypeId, Scope, Scope, Scope) {
         if self.and_or_right_effects(node) {
             // This path bypasses `evaluate` in the reference, which records the
@@ -670,8 +942,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return self.and_or_with_edges(node, entry, true);
         }
         let (ty, post) = self.evaluate(node, entry);
-        self.defer(node, DeferredKind::NarrowingEdges);
-        (ty, post.clone(), post.clone(), post)
+        let edges = self.predicate_edges(node, &post);
+        (ty, post, edges.truthy, edges.falsey)
     }
 
     /// `and_or_right_effects?` (:4459) on the lowered tree. The port's
@@ -686,9 +958,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `and_or_with_edges` (:4392). With `edges` true the operator returns its
-    /// truthy/falsey edge scopes as well as its ordinary post-scope. In S4 the
-    /// narrowing overlay inside `ran_edge` is an identity, so the ran edge is
-    /// simply the right operand's own truthy (`&&`) or falsey (`||`) edge.
+    /// truthy/falsey edge scopes as well as its ordinary post-scope. The ran
+    /// edge starts from the right operand's own truthy (`&&`) or falsey (`||`)
+    /// edge and applies the reference's ivar/global re-narrowing overlay.
     fn and_or_with_edges(
         &mut self,
         node: NodeId,
@@ -724,6 +996,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         if exits::branch_terminates(self.ast, right, right_type, self.interner) {
             let skipped_scope = if is_and { falsey_left } else { truthy_left };
+            // Only the skipped edge flows on (`a or raise`). The reference
+            // re-runs the whole operator's narrowing over that scope, because
+            // a truthy/falsey fact about the operator can still refine ivars
+            // and globals visible after it.
+            if edges {
+                let narrowed = self.predicate_edges(node, &skipped_scope);
+                return (skipped_type, skipped_scope, narrowed.truthy, narrowed.falsey);
+            }
             return (
                 skipped_type,
                 skipped_scope.clone(),
@@ -738,8 +1018,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if !self.right_operand_dead(node, left_type, is_and) {
             result_type = combinator_union(self.interner, result_type, right_type);
         }
-        self.defer(node, DeferredKind::UntypedRejoin);
         let joined_scope = left_scope.join_with_nil_injection(&right_scope, self.interner);
+        let joined_scope = self.untyped_rejoin(&joined_scope, &left_scope, &[right]);
         if !edges {
             return (
                 result_type,
@@ -749,24 +1029,24 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             );
         }
 
-        // `ran_edge` (:4428): the narrowing overlay can only touch ivars and
-        // globals. Those tables are empty in the S4 shadow seed and narrowing
-        // itself is deferred, so the exact S4 ran edge is the right operand's
-        // own edge. The defer record prevents this simplification going silent.
-        self.defer(node, DeferredKind::NarrowingEdges);
+        // `ran_edge` (:4428): the right operand's own edge is the base; the
+        // whole operator's narrowing can still overlay ivar/global facts it
+        // established without writing their slots.
         if is_and {
+            let truthy = self.ran_edge_overlay(node, true, &truthy_right, &right_scope);
             (
                 result_type,
                 joined_scope,
-                truthy_right,
+                truthy,
                 falsey_left.join_with_nil_injection(&falsey_right, self.interner),
             )
         } else {
+            let falsey = self.ran_edge_overlay(node, false, &falsey_right, &right_scope);
             (
                 result_type,
                 joined_scope,
                 truthy_left.join_with_nil_injection(&truthy_right, self.interner),
-                falsey_right,
+                falsey,
             )
         }
     }
@@ -811,8 +1091,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             | Node::Alias { .. } => self.defer(node, DeferredKind::NonLocalWrites),
             _ => {}
         }
-        let env = scope.type_env();
-        let mut ty = self.typer.type_of(self.ast, node, &env, self.interner);
+        let mut ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
         // `eval_call` types a non-returning callee as Bot. The port's
         // expression typer keeps that dispatch in `exit_call_bot` rather than
         // in `type_of`; using it here is what lets a declined `raise` arm still
@@ -822,14 +1101,38 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         {
             ty = self.interner.bottom();
         }
+        // `IndexedNarrowing.invalidate_chain_after_call`: any direct call
+        // against a stable local/ivar root forgets every chain narrowing for
+        // that root. The read that this call itself made has already been
+        // typed above, which is exactly the reference's ordering.
+        let mut post_scope = scope.clone();
+        if let Node::Call {
+            receiver: Some(receiver),
+            ..
+        } = self.ast.get(node)
+        {
+            match self.ast.get(*receiver) {
+                Node::LocalVariableRead { name, .. } => {
+                    post_scope = post_scope
+                        .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                }
+                Node::VariableRead { name, .. }
+                    if name.starts_with('@') && !name.starts_with("@@") =>
+                {
+                    post_scope = post_scope
+                        .without_method_chain_narrowings_for(ChainReceiverKind::Ivar, name);
+                }
+                _ => {}
+            }
+        }
         let unmodeled = self.unmodeled_construct(node);
         if unmodeled {
             self.declined_interiors.insert(node);
         }
         if unmodeled {
-            (ty, scope.with_declined())
+            (ty, post_scope.with_declined())
         } else {
-            (ty, scope.clone())
+            (ty, post_scope)
         }
     }
 
@@ -955,7 +1258,7 @@ fn propagation_children_of(node: &Node) -> Vec<NodeId> {
 /// Structural children of a lowered node, for table propagation and the
 /// conservative operand scan. Evaluation order is preserved where the lowered
 /// representation exposes it, but this helper is not itself a flow walker.
-fn children_of(node: &Node) -> Vec<NodeId> {
+pub(crate) fn children_of(node: &Node) -> Vec<NodeId> {
     match node {
         Node::Program { body, .. } | Node::Statements { body, .. } => body.clone(),
         Node::LocalVariableWrite { value, .. }
@@ -1068,6 +1371,43 @@ mod tests {
         (interner, ast, evaluation)
     }
 
+    fn evaluate_source_with_seed(
+        src: &str,
+        seed: impl FnOnce(&mut Interner) -> Scope,
+    ) -> (Interner, LoweredAst, Evaluation) {
+        let ast = lower(&parse(src.as_bytes()));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let scopes = lexical_scopes(&ast);
+        let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+        let mut interner = Interner::new();
+        let seed = seed(&mut interner);
+        let mut evaluator = Evaluator {
+            ast: &ast,
+            typer: &typer,
+            interner: &mut interner,
+            table: ScopeTable::default(),
+            deferred: Vec::new(),
+            dead: HashSet::new(),
+            declined_interiors: HashSet::new(),
+        };
+        let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
+        evaluator.propagate(ast.root(), &seed);
+        let Evaluator {
+            table, deferred, ..
+        } = evaluator;
+        (
+            interner,
+            ast,
+            Evaluation {
+                ty,
+                exit,
+                table,
+                deferred,
+            },
+        )
+    }
+
     fn type_leaves(interner: &Interner, ty: TypeId) -> Vec<Type> {
         match interner.get(ty) {
             Type::Union(members) => members
@@ -1104,6 +1444,15 @@ mod tests {
         ast.iter()
             .filter_map(|(id, node)| match node {
                 Node::LocalVariableRead { name: read, .. } if read == name => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn variable_read_nodes(ast: &LoweredAst, name: &str) -> Vec<NodeId> {
+        ast.iter()
+            .filter_map(|(id, node)| match node {
+                Node::VariableRead { name: read, .. } if read == name => Some(id),
                 _ => None,
             })
             .collect()
@@ -1438,5 +1787,58 @@ mod tests {
             .get(read)
             .expect("call operand read propagated");
         assert!(scope.declined(), "call operand interior was not declined");
+    }
+
+    /// S5's slot machinery is not limited to locals: a seeded ivar truthiness
+    /// edge drops nil inside the arm and the narrowing side table is what a
+    /// read in that arm sees.
+    #[test]
+    fn narrowing_refines_a_seeded_ivar_truthiness_edge() {
+        let (interner, ast, evaluation) = evaluate_source_with_seed(
+            "if @x\n  kept = @x\nend\n",
+            |interner| {
+                let nil = interner.nil();
+                let string = interner.intern(Type::Constant(Scalar::Str("s".to_string())));
+                let union = combinator_union(interner, string, nil);
+                Scope::new(interner).with_ivar("@x", union)
+            },
+        );
+        let read = *variable_read_nodes(&ast, "@x")
+            .last()
+            .expect("body reads @x");
+        let scope = evaluation.table.get(read).expect("ivar read propagated");
+        let ty = scope.ivar("@x").expect("@x visible in the truthy arm");
+        assert!(
+            has_constant_str(&interner, ty, "s"),
+            "@x -> {:?}",
+            interner.get(ty)
+        );
+        assert!(!has_nil(&interner, ty), "@x -> {:?}", interner.get(ty));
+    }
+
+    /// The same class-predicate edge applies to a seeded global. The initial
+    /// type is dynamic, so reaching a nominal type at all is evidence that the
+    /// guarded slot edge — not the legacy flat env — produced the row.
+    #[test]
+    fn narrowing_refines_a_seeded_global_class_edge() {
+        let (interner, ast, evaluation) = evaluate_source_with_seed(
+            "if $payload.is_a?(String)\n  kept = $payload\nend\n",
+            |interner| {
+                let dynamic = interner.untyped();
+                Scope::new(interner).with_global("$payload", dynamic)
+            },
+        );
+        let read = *variable_read_nodes(&ast, "$payload")
+            .last()
+            .expect("body reads $payload");
+        let scope = evaluation.table.get(read).expect("global read propagated");
+        let ty = scope
+            .global("$payload")
+            .expect("$payload visible in the positive arm");
+        assert!(
+            matches!(interner.get(ty), Type::Nominal { .. }),
+            "$payload -> {:?}",
+            interner.get(ty)
+        );
     }
 }

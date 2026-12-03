@@ -37,6 +37,24 @@ struct ChainKey {
     method: Name,
 }
 
+/// The root variable kind a stable single-hop chain narrowing is keyed on.
+/// The reference's key also carries the receiver and method names; the enum
+/// is only the public crate boundary for that first field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ChainReceiverKind {
+    Local,
+    Ivar,
+}
+
+impl ChainReceiverKind {
+    fn var(self, name: &str) -> Var {
+        match self {
+            Self::Local => Var::Local(name.into()),
+            Self::Ivar => Var::Ivar(name.into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum GuardKey {
     Ivar(Name),
@@ -48,6 +66,27 @@ enum GuardKey {
 enum BotGuardKey {
     Guard(GuardKey),
     Local(Name),
+}
+
+/// The receiver kinds a class guard can narrow to Bot. `Constant` keys keep
+/// their reference spelling; the others carry their sigil like the binding maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BotGuardSubject {
+    Local,
+    Ivar,
+    Global,
+    Constant,
+}
+
+impl BotGuardSubject {
+    fn key(self, name: &str) -> BotGuardKey {
+        match self {
+            Self::Local => BotGuardKey::Local(name.into()),
+            Self::Ivar => BotGuardKey::Guard(GuardKey::Ivar(name.into())),
+            Self::Global => BotGuardKey::Guard(GuardKey::Global(name.into())),
+            Self::Constant => BotGuardKey::Guard(GuardKey::Constant(name.into())),
+        }
+    }
 }
 
 // FactStore's ordered, unique rows retain only facts equal on both paths.
@@ -219,10 +258,85 @@ impl Scope {
         self.fields.locals.get(name).copied()
     }
 
+    /// `Scope#ivar` / `Scope#cvar` / `Scope#global`. Like the reference, every
+    /// key includes its sigil.
+    pub(crate) fn ivar(&self, name: &str) -> Option<TypeId> {
+        self.fields.ivars.get(name).copied()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cvar(&self, name: &str) -> Option<TypeId> {
+        self.fields.cvars.get(name).copied()
+    }
+
     /// `Scope#global` — needed by the evaluator's `forget_last_line_first?`
     /// gate. Like the reference, the key includes the sigil.
     pub(crate) fn global(&self, name: &str) -> Option<TypeId> {
         self.fields.globals.get(name).copied()
+    }
+
+    /// The type a guard narrowed a constant reference to (`Scope#constant_narrowing`).
+    pub(crate) fn constant_narrowing(&self, key: &str) -> Option<TypeId> {
+        self.fields.constant_narrowings.get(key).copied()
+    }
+
+    /// A single-hop chain narrowing (`Scope#method_chain_narrowing`).
+    pub(crate) fn method_chain_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+    ) -> Option<TypeId> {
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        self.fields.method_chain_narrowings.get(&key).copied()
+    }
+
+    /// Snapshot of the ivar bindings, for the evaluator's `ran_edge` overlay
+    /// (`StatementEvaluator#and_or_with_edges`). Keys carry the `@` sigil.
+    pub(crate) fn ivar_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .ivars
+            .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
+    /// Snapshot of the global bindings, for the same overlay. Keys carry `$`.
+    pub(crate) fn global_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .globals
+            .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
+    /// Snapshot of the local bindings, for `UntypedRejoin`'s candidate scan.
+    pub(crate) fn local_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .locals
+            .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
+    /// `Scope#with_rejoined_locals`: replace only the named joined bindings.
+    /// Unlike `with_local` this is not a write, so no fact or chain narrowing
+    /// is invalidated.
+    pub(crate) fn with_rejoined_locals(&self, bindings: &[(String, TypeId)]) -> Self {
+        if bindings.is_empty() {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        for (name, ty) in bindings {
+            fields.locals.insert(Name::from(name.as_str()), *ty);
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
     }
 
     /// The flat env the legacy [`crate::Typer::type_of`] reads. The reference's
@@ -261,6 +375,196 @@ impl Scope {
             &names,
         );
         fields.locals.insert(name, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_ivar`. As in the reference, binding an ivar drops chain and
+    /// indexed narrowings rooted at the old object plus its provenance marks.
+    /// Guard records are caller-supplied because narrowing and writing use the
+    /// same binding transition but differ in whether they add a record.
+    pub(crate) fn with_ivar(&self, name: &str, ty: TypeId) -> Self {
+        self.bind_ivar(name, ty, None)
+    }
+
+    /// `Scope#with_guarded_ivar`: a class guard's binding, with the pre-guard
+    /// type recorded so later code that may rebind the ivar can restore it.
+    pub(crate) fn with_guarded_ivar(&self, name: &str, ty: TypeId, pre_guard: TypeId) -> Self {
+        self.bind_ivar(name, ty, Some(pre_guard))
+    }
+
+    fn bind_ivar(&self, name: &str, ty: TypeId, pre_guard: Option<TypeId>) -> Self {
+        let name: Name = name.into();
+        let mut fields = self.fields.clone();
+        let var = Var::Ivar(name.clone());
+        fields.indexed_narrowings.retain(|key, _| {
+            key.receiver != var
+                && !matches!(&key.index, Index::KeyExpr { root, .. } if *root == var)
+        });
+        fields
+            .method_chain_narrowings
+            .retain(|key, _| key.receiver != var);
+        fields.declaration_sourced.sourced.remove(&var);
+        fields.published_constant_sourced.remove(&var);
+        fields.ivar_origins.remove(&name);
+        fields.optimistic_ivars.remove(&name);
+        fields
+            .bot_guard_classes
+            .remove(&BotGuardKey::Guard(GuardKey::Ivar(name.clone())));
+        if let Some(pre_guard) = pre_guard {
+            if !fields.guard_records.contains_key(&GuardKey::Ivar(name.clone())) {
+                fields
+                    .guard_records
+                    .insert(GuardKey::Ivar(name.clone()), pre_guard);
+            }
+        }
+        fields.ivars.insert(name, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_cvar` / `Scope#with_global` for the variable kinds whose
+    /// writes the narrowing analyser threads. A global write drops any guard
+    /// record for the same variable; a guard edge uses `with_guarded_global`.
+    pub(crate) fn with_cvar(&self, name: &str, ty: TypeId) -> Self {
+        let mut fields = self.fields.clone();
+        fields.cvars.insert(name.into(), ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    pub(crate) fn with_global(&self, name: &str, ty: TypeId) -> Self {
+        let mut fields = self.fields.clone();
+        let name: Name = name.into();
+        fields.declaration_sourced.sourced.remove(&Var::Global(name.clone()));
+        fields
+            .guard_records
+            .remove(&GuardKey::Global(name.clone()));
+        fields
+            .bot_guard_classes
+            .remove(&BotGuardKey::Guard(GuardKey::Global(name.clone())));
+        fields.globals.insert(name, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_guarded_global`. `record: false` is the frame-local special
+    /// case (`$_`, `$~`, `$!`, `$@`), whose own machinery forgets the binding.
+    pub(crate) fn with_guarded_global(
+        &self,
+        name: &str,
+        ty: TypeId,
+        pre_guard: TypeId,
+        record: bool,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        let name: Name = name.into();
+        fields.declaration_sourced.sourced.remove(&Var::Global(name.clone()));
+        let key = GuardKey::Global(name.clone());
+        if record {
+            if !fields.guard_records.contains_key(&key) {
+                fields.guard_records.insert(key.clone(), pre_guard);
+            }
+        } else {
+            fields.guard_records.remove(&key);
+        }
+        fields
+            .bot_guard_classes
+            .remove(&BotGuardKey::Guard(key));
+        fields.globals.insert(name, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_constant_narrowing`, keyed by the reference's spelling key
+    /// (a rooted path keeps its leading `::`).
+    pub(crate) fn with_constant_narrowing(&self, key: &str, ty: TypeId, pre_guard: TypeId) -> Self {
+        let mut fields = self.fields.clone();
+        let key: Name = key.into();
+        let guard = GuardKey::Constant(key.clone());
+        if !fields.guard_records.contains_key(&guard) {
+            fields.guard_records.insert(guard.clone(), pre_guard);
+        }
+        fields
+            .bot_guard_classes
+            .remove(&BotGuardKey::Guard(guard));
+        fields.constant_narrowings.insert(key, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_bot_guard_classes`: remember which class guard left this
+    /// slot Bot, evidence later unreachable-clause logic reads.
+    pub(crate) fn with_bot_guard_classes(
+        &self,
+        kind: BotGuardSubject,
+        name: &str,
+        class_names: &[String],
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        let key = kind.key(name);
+        let classes = class_names.iter().map(|name| Name::from(name.as_str())).collect();
+        fields.bot_guard_classes.insert(key, classes);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_method_chain_narrowing` for a stable single-hop chain.
+    pub(crate) fn with_method_chain_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+        ty: TypeId,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        fields.method_chain_narrowings.insert(
+            ChainKey {
+                receiver: receiver_kind.var(receiver_name),
+                method: method_name.into(),
+            },
+            ty,
+        );
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#without_method_chain_narrowings_for`: forget every chain fact
+    /// rooted at one local/ivar after a direct intervening call against it.
+    pub(crate) fn without_method_chain_narrowings_for(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+    ) -> Self {
+        let receiver = receiver_kind.var(receiver_name);
+        if !self
+            .fields
+            .method_chain_narrowings
+            .keys()
+            .any(|key| key.receiver == receiver)
+        {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields
+            .method_chain_narrowings
+            .retain(|key, _| key.receiver != receiver);
         Self {
             interner_uid: self.interner_uid,
             fields,
