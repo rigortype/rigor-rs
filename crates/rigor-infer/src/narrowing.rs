@@ -394,7 +394,9 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             return Analysis::Identity;
         };
         match self.ast.get(receiver) {
-            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+            Node::LocalVariableRead { name, .. }
+            | Node::LocalVariableWrite { name, .. }
+            | Node::LocalVariableOpWrite { name, .. } => {
                 let name = name.clone();
                 let Some(current) = scope.local(&name) else {
                     return Analysis::Identity;

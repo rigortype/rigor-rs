@@ -232,3 +232,12 @@ else
   safe_not_falsey = safe_nil
   safe_not_falsey
 end
+
+opwrite_isa = flag ? "s" : nil
+if (opwrite_isa ||= nil).is_a?(String)
+  opwrite_isa_pos = opwrite_isa
+  opwrite_isa_pos
+else
+  opwrite_isa_neg = opwrite_isa
+  opwrite_isa_neg
+end
