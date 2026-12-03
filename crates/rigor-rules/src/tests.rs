@@ -6967,6 +6967,117 @@ fn forwardable_delegators_in_singleton_body_silent() {
     }
 }
 
+/// rigor-rs#813: a reopened class/module whose singleton surface carries an
+/// OPEN delegation or a computed singleton definer cannot enumerate its
+/// singleton methods, so a typo on the class object stays silent. The marks
+/// propagate through the project singleton chain (including the instance
+/// expansion of extended modules) without reaching implicit core ancestors.
+#[test]
+fn reopened_rbs_singleton_open_names_silent() {
+    for src in [
+        // Ambiguous Forwardable spellings are sideless once a name cannot
+        // be enumerated, whichever `extend` spelling settles their literal
+        // side. The marks do not depend on the mixin modules being present.
+        &b"name = :q\nclass Integer\n  extend SingleForwardable\n  def_delegator :@x, name\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nclass Integer\n  extend Forwardable\n  def_delegators :@x, *N\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nclass Integer\n  def_delegators :@x, *N\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nmodule Comparable\n  extend SingleForwardable\n  delegate [*N] => :@x\nend\nComparable.zzz\n"[..],
+        // Always-singleton spellings have no `extend` dependency.
+        &b"name = :q\nclass Integer\n  def_single_delegator :@x, name\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nclass Integer\n  def_single_delegators :@x, *N\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nclass Integer\n  single_delegate [*N] => :@x\nend\nInteger.zzz\n"[..],
+        // The census keeps literal names beside an open delegation, so the
+        // enumerable hit is silent through `singleton_def_may_be_declared`
+        // and an unenumerable typo is silent through the open-names mark.
+        &b"N = [:r]\nclass Integer\n  def_single_delegators :@x, :q, *N\nend\nInteger.q\n"[..],
+        &b"N = [:r]\nclass Integer\n  def_single_delegators :@x, :q, *N\nend\nInteger.zzz\n"[..],
+        // Computed definers are sided on the lexical `self`: a computed
+        // `define_singleton_method`, or a computed `define_method`/attr in
+        // `class << self`, marks the owner's singleton surface.
+        &b"name = :q\nclass Integer\n  define_singleton_method(name) { 1 }\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nclass Integer\n  class << self\n    attr_accessor(*N)\n  end\nend\nInteger.zzz\n"[..],
+        &b"name = :q\nclass Integer\n  class << self\n    define_method(name) { 1 }\n  end\nend\nInteger.zzz\n"[..],
+        &b"name = :q\nclass Integer\n  class << self\n    send(:define_method, name) { 1 }\n  end\nend\nInteger.zzz\n"[..],
+        // The walk follows an extended module's INSTANCE expansion, but the
+        // mark itself is selected by the singleton query's side.
+        &b"name = :q\nmodule M\n  define_singleton_method(name) { 1 }\nend\nclass Integer\n  extend M\nend\nInteger.zzz\n"[..],
+        &b"name = :q\nmodule Inner\n  define_singleton_method(name) { 1 }\nend\nmodule M\n  include Inner\nend\nclass Integer\n  extend M\nend\nInteger.zzz\n"[..],
+        &b"N = [:q]\nmodule Inner\n  extend SingleForwardable\n  def_delegators :@x, *N\nend\nmodule M\n  include Inner\nend\nclass Integer\n  extend M\nend\nInteger.zzz\n"[..],
+        // The project's WRITTEN singleton superclass chain is walked.
+        &b"name = :q\nclass Base\n  define_singleton_method(name) { 1 }\nend\nclass Child < Base; end\nChild.zzz\n"[..],
+        // Eval and reopened bodies contribute to the same owner's census:
+        // the forwardable `extend` state is keyed by owner and ordered by
+        // the walk, not reset at each lexical body.
+        &b"Integer.class_eval do\n  extend SingleForwardable\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
+        &b"Integer.instance_eval do\n  extend SingleForwardable\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
+        &b"name = :q\nInteger.instance_eval do\n  define_singleton_method(name) { 1 }\nend\nInteger.zzz\n"[..],
+        &b"class Integer\n  extend SingleForwardable\nend\nclass Integer\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
+        &b"Integer.class_eval do\n  extend SingleForwardable\nend\nclass Integer\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
+    ] {
+        let diags = run(src);
+        assert!(diags.is_empty(), "expected silent, got {diags:?}");
+    }
+
+    for (src, msg) in [
+        // Enumerable literal delegations do not open the surface.
+        (
+            &b"class Integer\n  extend SingleForwardable\n  def_delegator :@x, :q\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        (
+            &b"class Integer\n  def_single_delegators :@x, :q, :r\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        // Instance-side computed definers do not mark the singleton query.
+        (
+            &b"name = :q\nclass Integer\n  define_method(name) { 1 }\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        (
+            &b"N = [:q]\nclass Integer\n  attr_accessor(*N)\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        (
+            &b"name = :q\nclass Integer\n  send(:define_method, name) { 1 }\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        // `define_singleton_method` inside `class << self` would write the
+        // singleton's own singleton, not the class object's surface.
+        (
+            &b"name = :q\nclass Integer\n  class << self\n    define_singleton_method(name) { 1 }\n  end\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        // Mixed Forwardable + SingleForwardable resolves ambiguous literal
+        // spellings to the instance side upstream.
+        (
+            &b"class Integer\n  extend Forwardable\n  extend SingleForwardable\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
+            "undefined method `q' for singleton(Integer)",
+        ),
+        // An open mark on an implicit RBS superclass does not enter the
+        // project singleton chain.
+        (
+            &b"name = :q\nclass Numeric\n  define_singleton_method(name) { 1 }\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
+        ),
+        // The walk meets an `extend` only where it is written: a delegator
+        // before the `extend SingleForwardable` is instance-side, and one
+        // owner's extends never settle another owner's ambiguous spelling.
+        (
+            &b"class Integer\n  def_delegator :@x, :q\n  extend SingleForwardable\nend\nInteger.q\n"[..],
+            "undefined method `q' for singleton(Integer)",
+        ),
+        (
+            &b"class Integer\n  extend SingleForwardable\nend\nclass String\n  def_delegator :@x, :q\nend\nString.q\n"[..],
+            "undefined method `q' for singleton(String)",
+        ),
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 1, "expected one diagnostic on {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, msg);
+    }
+}
+
 /// Review round 2's blocking shapes — the extends walk's reach and the
 /// adjacent spellings of the round-1 families (rigor-rs#666 round 2).
 #[test]

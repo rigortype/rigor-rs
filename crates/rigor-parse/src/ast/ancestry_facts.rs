@@ -1240,10 +1240,14 @@ struct Census<'pr> {
     /// DIRECT statements (`placeable_hook_statements` — only a direct
     /// `base.extend(X)` is an edge the tables can place).
     hook_frames: Vec<HookCtx>,
-    /// Per declaration: the Forwardable modules the body has run `extend`
-    /// on so far. The reference settles an ambiguous delegator to the
-    /// singleton side only when the set is exactly `SingleForwardable`.
-    forwardable_stack: Vec<ForwardableExtends>,
+    /// Per owner, the Forwardable modules the walk has met in a bare
+    /// `extend` so far (`MixinAccumulator#forwardable_extends`). The state
+    /// is keyed by owner, not by lexical declaration: a reopen or an eval
+    /// body later in the same file sees the extends written for that owner
+    /// earlier in the walk, while another class's extends never contaminate
+    /// it. The reference settles an ambiguous delegator to the singleton
+    /// side only when the set is exactly `SingleForwardable`.
+    forwardable_extends: std::collections::HashMap<String, ForwardableExtends>,
     /// Per declaration: the module-body concern state
     /// (`record_concern_class_methods`) — `None` for a `class` body, a
     /// module's `Some(ConcernCtx)` otherwise.
@@ -1738,8 +1742,6 @@ impl<'pr> Census<'pr> {
         // inside name nothing only under a genuinely declined enclosure.
         let saved_unnameable =
             std::mem::replace(&mut self.unnameable, if declines { 1 } else { 0 });
-        let saved_forwardable = std::mem::take(&mut self.forwardable_stack);
-        self.forwardable_stack.push(ForwardableExtends::default());
         // `record_concern_class_methods` reads a MODULE body only; a
         // `class` body's blocks stay out (`return unless ModuleNode`).
         let saved_concern = std::mem::take(&mut self.concern_stack);
@@ -1773,7 +1775,6 @@ impl<'pr> Census<'pr> {
                 .push((qualified, vec!["ClassMethods".to_string()]));
         }
         self.concern_stack = saved_concern;
-        self.forwardable_stack = saved_forwardable;
         self.prefix = saved_prefix;
         match saved_decl_prefix {
             Some(Some(s)) => self.decl_prefix = s,
@@ -3069,12 +3070,18 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // of the ambiguous delegator spellings. `class << self` does not
         // need the note: every spelling there is singleton-side.
         if recv.is_none() && self.in_def == 0 && name == "extend" && !self.frame().singleton {
-            if let Some(extended) = self.forwardable_stack.last_mut() {
-                for a in &args {
-                    match forwardable_extend_side(a) {
-                        Some(ForwardableMacroSide::Instance) => extended.instance = true,
-                        Some(ForwardableMacroSide::Singleton) => extended.singleton = true,
-                        _ => {}
+            if let Some(owner) = self.self_owner() {
+                if !owner.is_empty() {
+                    let extended = self
+                        .forwardable_extends
+                        .entry(owner.join("::"))
+                        .or_default();
+                    for a in &args {
+                        match forwardable_extend_side(a) {
+                            Some(ForwardableMacroSide::Instance) => extended.instance = true,
+                            Some(ForwardableMacroSide::Singleton) => extended.singleton = true,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -3089,9 +3096,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // while a computed one still opens both sides).
         if self.in_def == 0 {
             if let Some(delegation) = forwardable_delegation(node) {
-                if let Some(owner) = self.owner() {
+                if let Some(owner) = self.self_owner() {
                     if !owner.is_empty() {
-                        let extended = self.forwardable_stack.last().copied().unwrap_or_default();
+                        let extended = self
+                            .forwardable_extends
+                            .get(&owner.join("::"))
+                            .copied()
+                            .unwrap_or_default();
                         let singleton_side = if self.frame().singleton {
                             true
                         } else {
@@ -3151,7 +3162,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         let lexical_self_call =
             recv.is_none() || recv.as_ref().is_some_and(|r| r.as_self_node().is_some());
         if self.in_def == 0 && lexical_self_call {
-            if let Some(owner) = self.owner() {
+            if let Some(owner) = self.self_owner() {
                 if !owner.is_empty() {
                     let class_name = owner.join("::");
                     let side_mark = if self.frame().singleton {
@@ -3623,7 +3634,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
         ordinary_blocks: 0,
         hook_frames: Vec::new(),
         concern_stack: Vec::new(),
-        forwardable_stack: Vec::new(),
+        forwardable_extends: std::collections::HashMap::new(),
         class_bodies: Vec::new(),
         class_body_calls: std::collections::HashMap::new(),
         class_bodies_read: 0,
