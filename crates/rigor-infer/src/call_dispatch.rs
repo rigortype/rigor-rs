@@ -544,6 +544,7 @@ impl<'i> Typer<'i> {
                 // the old any-read decline — the port cannot see which of
                 // its names the value pinned on.
                 let stale_risk = folding::is_nilable_fold(&scalar, method)
+                    && !self.scope_flow_exact.get()
                     && std::iter::once(receiver)
                         .chain(args.iter().copied())
                         .any(|id| match ast.get(id) {

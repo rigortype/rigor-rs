@@ -75,6 +75,7 @@ mod reach_index;
 mod reach_memo;
 mod retry_edge;
 mod scope;
+mod scope_readers;
 mod span_index;
 mod typer;
 
@@ -97,12 +98,13 @@ pub use source_index::{
     UsingExpansion, SOURCE_CLASS_BASE,
 };
 pub use def_local_marks::{body_span, literal_like, DefLocalMarks, ExitKind};
+pub use scope_readers::{scope_readings, ScopeReadings, SCOPE_READERS_SWITCH_DEFAULT};
 pub use typer::Typer;
 
 // ADR-0047 S4 shadow surface. These types are exported only so the dev-only
 // `shadow_diff` binary can compare the evaluator against the legacy envs and
-// the oracle. They are not a production inference API and `check` must not
-// consume them before the S6 switch.
+// the oracle. The raw table remains a dev surface; production rules consume
+// only the narrow `scope_readings` snapshots above.
 #[doc(hidden)]
 pub use evaluator::{evaluate_program, DeferredKind, DeferredStep, Evaluation, ScopeTable};
 #[doc(hidden)]

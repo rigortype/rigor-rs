@@ -283,6 +283,10 @@ struct EnvExprEntry {
     /// (`LocalVariableOpWrite`, `decline_fold_gap`), so it is part of the
     /// context an entry is valid for.
     def_scope: Option<rigor_parse::Span>,
+    /// `Typer::scope_flow_exact` at compute time — a threaded-scope answer
+    /// trusts a `Constant` local the flat file-wide staleness census rejects,
+    /// so it must never satisfy (or be satisfied by) a flat-env caller.
+    scope_flow_exact: bool,
     /// The interner `env`'s ids belong to ([`rigor_types::Interner::uid`]).
     /// A `TypeId` is an index into one interner; under another the
     /// snapshot compares nonsense, so the interner must match before it
@@ -300,10 +304,12 @@ impl EnvExprEntry {
         env_fp: u64,
         env: &crate::TypeEnv,
         def_scope: Option<rigor_parse::Span>,
+        scope_flow_exact: bool,
         interner: u64,
     ) -> bool {
         self.env_fp == env_fp
             && self.def_scope == def_scope
+            && self.scope_flow_exact == scope_flow_exact
             && self.interner == interner
             && self.env.len() == env.len()
             && self
@@ -327,13 +333,14 @@ fn env_expr_entry_hit(
     env_fp: u64,
     env: &crate::TypeEnv,
     def_scope: Option<rigor_parse::Span>,
+    scope_flow_exact: bool,
     interner: u64,
 ) -> Option<ExprHit<TypeOfOut>> {
     let mut found = None;
     let mut i = 0;
     while i < entries.len() {
         let e = &entries[i];
-        if !e.matches(stack, env_fp, env, def_scope, interner) {
+        if !e.matches(stack, env_fp, env, def_scope, scope_flow_exact, interner) {
             i += 1;
             continue;
         }
@@ -1148,6 +1155,7 @@ impl<'i> Typer<'i> {
         let dead = self.current_dead(ast);
         let env_fp = env_fingerprint(env);
         let def_scope = self.def_scope.get();
+        let scope_flow_exact = self.scope_flow_exact.get();
         let key = (id.0, 0usize);
         let hit = {
             let mut memo = self.reach_memo.borrow_mut();
@@ -1169,6 +1177,7 @@ impl<'i> Typer<'i> {
                     env_fp,
                     env,
                     def_scope,
+                    scope_flow_exact,
                     interner_id,
                 ),
                 None => None,
@@ -1225,6 +1234,7 @@ impl<'i> Typer<'i> {
                                 .collect(),
                         ),
                         def_scope,
+                        scope_flow_exact,
                         interner: interner_id,
                         out: out.clone(),
                     },

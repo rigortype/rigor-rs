@@ -1,4 +1,5 @@
-//! The immutable flow scope from ADR-0047. No production reader yet.
+//! The immutable flow scope from ADR-0047. Production readers consume it only
+//! through the narrow S6 snapshot derivation in `scope_readers.rs`.
 
 use std::{hash::Hash, rc::Rc};
 
@@ -235,6 +236,14 @@ struct ScopeFields {
     bot_guard_classes: HashMap<BotGuardKey, Vector<Name>>,
     // ADR-0038/0047: one unmodelled incoming edge poisons dependent evidence.
     declined: bool,
+    // S6 reader metadata: generic calls cannot rebind a Ruby local, so the
+    // whole-scope decline bit is far broader than the evidence a bare-local
+    // reader needs. This set names locals whose OWN binding/refinement may be
+    // missing an effect (an unsupported write carrier, a block-closure write,
+    // operand threading, or an unsupported narrowing). It is port-internal
+    // provenance, not a reference Scope field; the join rule is conservative
+    // union, matching `declined`'s one-poisoned-edge semantics.
+    declined_locals: HashSet<Name>,
 }
 
 #[derive(Clone, Debug)]
@@ -586,6 +595,51 @@ impl Scope {
         self.fields.declined
     }
 
+    /// Whether this local's binding/refinement may be missing an unmodelled
+    /// effect. Unlike `declined`, this is intentionally per-local: a bare
+    /// method call elsewhere cannot rebind a Ruby local, so it must not poison
+    /// every bare-local read that follows it.
+    pub fn local_declined(&self, name: &str) -> bool {
+        self.fields.declined_locals.contains(name)
+    }
+
+    /// Mark one local as unsupported for dependent bare-local readers.
+    pub(crate) fn with_declined_local(&self, name: &str) -> Self {
+        if self.local_declined(name) {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.declined_locals.insert(name.into());
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// Mark several locals unsupported in one transition. Sigilled non-local
+    /// names are ignored: this metadata answers only for bare locals.
+    pub(crate) fn with_declined_locals<I, S>(&self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut fields = self.fields.clone();
+        let before = fields.declined_locals.len();
+        for name in names {
+            let name = name.as_ref();
+            if !name.starts_with('@') && !name.starts_with('$') {
+                fields.declined_locals.insert(name.into());
+            }
+        }
+        if fields.declined_locals.len() == before {
+            return self.clone();
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// `Scope#join` (scope.rb:2646). Only binding keys on both edges survive.
     pub(crate) fn join(&self, other: &Self, types: &mut Interner) -> Self {
         self.assert_same_unit(other, types);
@@ -712,6 +766,7 @@ impl ScopeFields {
                 |a, b| Some(ordered_union(a, b)),
             ),
             declined: self.declined || other.declined,
+            declined_locals: union_set(&self.declined_locals, &other.declined_locals),
         }
     }
 
@@ -776,6 +831,11 @@ impl ScopeFields {
             fields
                 .bot_guard_classes
                 .remove(&BotGuardKey::Local(name.clone()));
+            // A fresh write can re-establish exact evidence for the new
+            // binding. The evaluator re-marks the name when the RHS itself
+            // depended on poisoned evidence or the write carrier was only
+            // partially modelled.
+            fields.declined_locals.remove(name);
         }
     }
 }

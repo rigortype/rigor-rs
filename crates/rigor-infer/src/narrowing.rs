@@ -1838,7 +1838,7 @@ pub(crate) fn constant_key(ast: &LoweredAst, node: NodeId) -> Option<String> {
 /// still does the ordinary dispatch from a flat env; this wrapper adds the
 /// side-table reads S5 writes (constant and stable-chain narrowings, plus
 /// sigilled bindings that may not have entered the flat env through a local
-/// write path). No production consumer calls it.
+/// write path). S6's production readers consume the expressions it types.
 pub(crate) fn type_of_in_scope(
     ast: &LoweredAst,
     typer: &Typer<'_>,
@@ -1871,7 +1871,15 @@ pub(crate) fn type_of_in_scope(
         }
     }
     let env = scope.type_env();
-    typer.type_of(ast, node, &env, interner)
+    // The Scope is the flow authority for local freshness: it widens a
+    // constant carrier at a modeled mutation and replaces it wholesale at a
+    // rebind, unlike the flat file-wide staleness census `type_call` falls
+    // back on. Mark the exactness while this env is typed so the fold can
+    // trust the pin; the memo keys the bit separately from flat-env answers.
+    let prior = typer.scope_flow_exact.replace(true);
+    let ty = typer.type_of(ast, node, &env, interner);
+    typer.scope_flow_exact.set(prior);
+    ty
 }
 
 /// Whether `node` contains a write shape whose target names the lowered tree
