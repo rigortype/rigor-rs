@@ -2505,6 +2505,27 @@ fn hash_has_key_folds_to_bool() {
 }
 
 #[test]
+fn open_shape_key_predicate_types_bool() {
+    // rigor-rs#191: `default=` opens the shape. An undeclared key is no
+    // longer provably absent (and a declared one no longer provably
+    // present-free of the open extras), so `key?` answers the RBS `bool`
+    // union rather than either constant.
+    for method in ["key?", "has_key?", "member?", "include?"] {
+        let src = format!("h = {{ a: 1 }}\nh.default = 0\nv = h.{method}(:b)\n");
+        let ast = lower_src(src.as_bytes());
+        let idx = CoreIndex::new();
+        let typer = Typer::new(&idx);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_env(&ast, &mut i);
+        let call = find_call(&ast, method);
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        let (t, f) = (i.true_(), i.false_());
+        let bool_ty = rigor_types::Algebra::join(&mut i, t, f);
+        assert_eq!(ty, bool_ty, "{method} on an open shape");
+    }
+}
+
+#[test]
 fn hash_values_at_folds_to_tuple_in_arg_order() {
     // `{ a: 1, b: 2 }.values_at(:b, :z, :a)` → Tuple[2, nil, 1].
     let (i, ty) = type_of_projection(b"v = { a: 1, b: 2 }.values_at(:b, :z, :a)\n", "values_at");
