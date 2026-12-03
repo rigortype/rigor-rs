@@ -7,9 +7,11 @@
 //!
 //! The two readers use different trust rules:
 //!
-//! - always-truthy fires only from a non-declined scope. A value-pinned
-//!   constant can be falsified by object mutation or other call effects, so
-//!   the whole-scope ADR-0038 bit is the right bar.
+//! - always-truthy ordinarily fires only from a non-declined scope. A
+//!   value-pinned constant can be falsified by object mutation or other call
+//!   effects, so the whole-scope ADR-0038 bit is the right bar. The narrow
+//!   exception is mutation-proof evidence: immutable scalar constants held in
+//!   unpoisoned bare locals, or constructed entirely at the predicate.
 //! - possible-nil reads a bare local. Ruby method calls cannot rebind that
 //!   local, so the whole-scope bit would decline almost every useful row
 //!   (`eval_call` is deliberately still deferred). The evaluator instead
@@ -19,7 +21,7 @@
 use std::collections::HashMap;
 
 use rigor_parse::{LoweredAst, Node, NodeId};
-use rigor_types::{Interner, TypeId};
+use rigor_types::{Interner, Type, TypeId};
 
 use crate::{Typer, evaluator::evaluate_program, narrowing::type_of_in_scope};
 
@@ -57,14 +59,20 @@ pub fn scope_readings(
                 let Some(scope) = evaluation.table.get(id) else {
                     continue;
                 };
+                let ty = type_of_in_scope(ast, typer, *predicate, scope, interner);
                 // A constant is the strongest evidence in the whole system:
-                // any unmodelled call/mutation edge can falsify it. Declined
-                // scopes therefore remain silent here even when their local
-                // binding happens to look right.
-                if scope.declined() {
+                // any unmodelled call/mutation edge can falsify a mutable
+                // value. Declined scopes therefore remain silent in general.
+                // The two exceptions are evidence mutation cannot invalidate:
+                // a self-contained immutable literal/write, and a bare local
+                // whose constant is an immutable scalar. Ruby calls cannot
+                // rebind that local; the evaluator's per-local poison covers
+                // the constructs that can.
+                if scope.declined()
+                    && !trust_constant_in_declined_scope(ast, *predicate, scope, ty, interner)
+                {
                     continue;
                 }
-                let ty = type_of_in_scope(ast, typer, *predicate, scope, interner);
                 always_truthy_types.insert(id, ty);
             }
             Node::Call {
@@ -100,6 +108,74 @@ pub fn scope_readings(
     ScopeReadings {
         always_truthy_types,
         nil_receiver_arms,
+    }
+}
+
+fn trust_constant_in_declined_scope(
+    ast: &LoweredAst,
+    predicate: NodeId,
+    scope: &crate::Scope,
+    ty: TypeId,
+    interner: &Interner,
+) -> bool {
+    let Type::Constant(scalar) = interner.get(ty) else {
+        return false;
+    };
+    if !matches!(
+        scalar,
+        rigor_types::Scalar::Int(_)
+            | rigor_types::Scalar::BigInt(_)
+            | rigor_types::Scalar::Float(_)
+            | rigor_types::Scalar::Sym(_)
+            | rigor_types::Scalar::Bool(_)
+            | rigor_types::Scalar::Nil
+    ) {
+        return false;
+    }
+    match ast.get(transparent_single(ast, predicate)) {
+        Node::LocalVariableRead { name, .. } => !scope.local_declined(name),
+        shaped => scope_independent_immutable(ast, shaped),
+    }
+}
+
+fn transparent_single(ast: &LoweredAst, node: NodeId) -> NodeId {
+    match ast.get(node) {
+        Node::BeginRescue { body, clauses, .. } if clauses.is_empty() && body.len() == 1 => {
+            transparent_single(ast, body[0])
+        }
+        Node::Statements {
+            body,
+            kind: rigor_parse::StatementsKind::Sequence,
+            ..
+        } if body.len() == 1 => transparent_single(ast, body[0]),
+        _ => node,
+    }
+}
+
+/// A predicate whose constant is constructed entirely at this node and whose
+/// object Ruby cannot mutate in place. Strings, arrays and hashes are
+/// deliberately absent. Writes type as their RHS, so `if x = 1` is covered
+/// here even though the write is a scope effect.
+fn scope_independent_immutable(ast: &LoweredAst, node: &Node) -> bool {
+    match node {
+        Node::IntegerLit { .. }
+        | Node::FloatLit { .. }
+        | Node::SymbolLit { .. }
+        | Node::NilLit { .. }
+        | Node::TrueLit { .. }
+        | Node::FalseLit { .. } => true,
+        Node::LocalVariableWrite { value, .. } => {
+            scope_independent_immutable(ast, ast.get(*value))
+        }
+        Node::BeginRescue { body, clauses, .. } if clauses.is_empty() && body.len() == 1 => {
+            scope_independent_immutable(ast, ast.get(body[0]))
+        }
+        Node::Statements {
+            body,
+            kind: rigor_parse::StatementsKind::Sequence,
+            ..
+        } if body.len() == 1 => scope_independent_immutable(ast, ast.get(body[0])),
+        _ => false,
     }
 }
 
@@ -162,7 +238,6 @@ mod tests {
             .expect("upcase call");
         assert_eq!(readings.nil_receiver_arms.get(&call), Some(&"String"));
         let _ = interner;
-        let _ = has_nil_union;
     }
 
     #[test]
@@ -184,6 +259,21 @@ mod tests {
         // The poison is per-local but flow-wide for x: y inherits it through
         // the safe-navigation assignment, so this row declines as well.
         assert!(!readings.nil_receiver_arms.contains_key(&unguarded));
+    }
+
+    #[test]
+    fn immutable_predicates_survive_an_unrelated_scope_decline() {
+        let src = "while c\nend\nif (1)\nend\ncb = nil\nif cb\n  noop\nend\nif cb\nend\n";
+        let (interner, ast, readings) = readings(src);
+        let ifs: Vec<NodeId> = ast
+            .iter()
+            .filter_map(|(id, node)| matches!(node, Node::If { .. }).then_some(id))
+            .collect();
+        assert_eq!(ifs.len(), 3);
+        assert!(readings.always_truthy_types.contains_key(&ifs[0]));
+        assert!(readings.always_truthy_types.contains_key(&ifs[2]));
+        let ty = readings.always_truthy_types[&ifs[2]];
+        assert!(matches!(interner.get(ty), Type::Constant(Scalar::Nil)));
     }
 
     #[test]

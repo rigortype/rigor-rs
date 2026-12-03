@@ -5,17 +5,19 @@
 //! the per-node table exists so the shadow-diff harness can compare the new
 //! path with the legacy envs and the pinned oracle.
 //!
-//! The boundary is deliberate: loops (S7), exceptions (S9), blocks/defs
-//! (S12) and multi-assign/op-write/operand threading (S13) are not ad-hoc
-//! approximated here. A node outside the straight-line/branch core is still
-//! typed best-effort for the shadow report through the existing expression
-//! typer, but its output scope carries the ADR-0038 decline bit. S5's
-//! narrowing is edge-sensitive scope refinement in `narrowing.rs`, never a
-//! global type replacement.
+//! The boundary is deliberate: loops (S7), exceptions (S9), closure blocks
+//! and lambdas (S12) and multi-assign/op-write/operand threading (S13) are
+//! not ad-hoc approximated here. Def/class/module bodies ARE evaluated under
+//! a fresh local scope because Ruby gives them independent locals; parameter
+//! binding, self, closure capture and writeback remain S12. A node outside
+//! the straight-line/branch core is still typed best-effort for the shadow
+//! report through the existing expression typer, but its output scope carries
+//! the ADR-0038 decline bit. S5's narrowing is edge-sensitive scope
+//! refinement in `narrowing.rs`, never a global type replacement.
 
 use std::collections::{HashMap, HashSet};
 
-use rigor_parse::{Compound, JumpKind, LoweredAst, Node, NodeId, StatementsKind};
+use rigor_parse::{Compound, JumpKind, LoweredAst, Node, NodeId, Span, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::{
@@ -93,7 +95,8 @@ pub enum DeferredKind {
     OperandThreading,
     /// `case`/`in` pattern binding and pattern narrowing.
     PatternBindings,
-    /// Def/class/module/lambda bodies and block entry: a scope barrier S12 owns.
+    /// Lambda bodies and closure block entry, plus the def/class/module body
+    /// machinery S12 still owns (parameters, self, capture and writeback).
     ScopeBarriers,
     /// Constant, ivar, cvar and global write semantics beyond a plain passthrough.
     NonLocalWrites,
@@ -165,6 +168,7 @@ pub fn evaluate_program(
         deferred: Vec::new(),
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
+        unmodeled_writes: collect_unmodeled_writes(ast),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -191,6 +195,10 @@ struct Evaluator<'a, 'i> {
     /// too, because a read after an unevaluated operand write must not inherit
     /// the pre-write entry scope as though it were exact.
     declined_interiors: HashSet<NodeId>,
+    /// Floating pattern/unmodeled write markers by span. They are not
+    /// structural children, so scanning the arena once up front keeps every
+    /// span-containment query out of the evaluator's per-write hot path.
+    unmodeled_writes: Vec<(Span, Vec<String>)>,
 }
 
 impl<'a, 'i> Evaluator<'a, 'i> {
@@ -261,6 +269,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } else {
                 name.to_string()
             }),
+            _ => None,
+        }
+    }
+
+    /// The bare-local spelling of a case subject, when it is one. This is
+    /// deliberately narrower than `case_subject_key`, which also names ivars,
+    /// globals and constants for their own guard tables.
+    fn case_subject_local_name(&self, subject: NodeId) -> Option<String> {
+        match self.ast.get(subject) {
+            Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+                Some(name.clone())
+            }
             _ => None,
         }
     }
@@ -405,7 +425,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 let rhs_reads_poisoned = local_read_names_in(self.ast, value)
                     .iter()
                     .any(|read| post_rhs.local_declined(read));
-                let rhs_writes_name = local_write_names_in(self.ast, value).contains(&name);
+                let mut rhs_writes = local_write_names_in(self.ast, value);
+                rhs_writes.extend(self.span_unmodeled_local_write_names(value));
+                let rhs_writes_name = rhs_writes.contains(&name);
                 let rhs_poisoned_name = post_rhs.local_declined(&name)
                     && (!scope.local_declined(&name) || rhs_writes_name);
                 if rhs_reads_poisoned || rhs_poisoned_name {
@@ -419,13 +441,21 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 else_body,
                 is_unless,
                 ..
-            } => self.eval_if(node, predicate, &then_body, &else_body, is_unless, scope),
+            } => {
+                let (ty, post) = self.eval_if(node, predicate, &then_body, &else_body, is_unless, scope);
+                let hidden = self.span_unmodeled_local_write_names(node);
+                (ty, post.with_declined_locals(hidden.iter()))
+            }
             Node::Case {
                 predicate,
                 branches,
                 else_body,
                 ..
-            } => self.eval_case(node, predicate, &branches, &else_body, scope),
+            } => {
+                let (ty, post) = self.eval_case(node, predicate, &branches, &else_body, scope);
+                let hidden = self.span_unmodeled_local_write_names(node);
+                (ty, post.with_declined_locals(hidden.iter()))
+            }
             Node::Logical {
                 left,
                 right,
@@ -854,6 +884,21 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         self.defer(branch, DeferredKind::NarrowingEdges);
                         subject_narrowing_complete = false;
                     }
+                    let mut body_entry = body_entry;
+                    if !clause_covered {
+                        if let Some(subject) = predicate {
+                            if let Some(name) = self.case_subject_local_name(subject) {
+                                // An unread case condition family may be exactly
+                                // the edge that removes nil in the reference.
+                                // Keep the subject precise only for other
+                                // readers; a dependent bare-local reader must
+                                // decline rather than treat the wide type as
+                                // exact.
+                                body_entry = body_entry.with_declined_local(&name);
+                                falsey_scope = falsey_scope.with_declined_local(&name);
+                            }
+                        }
+                    }
 
                     // `results << sub_eval(branch, body_scope)` records the
                     // When node itself before `eval_when_or_in` threads its body.
@@ -1099,17 +1144,28 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
     }
 
+    /// Floating pattern/unmodeled write locals inside `node`'s span.
+    fn span_unmodeled_local_write_names(&self, node: NodeId) -> HashSet<String> {
+        let span = self.ast.get(node).span();
+        let mut out = HashSet::new();
+        for (write_span, names) in &self.unmodeled_writes {
+            if span.0 <= write_span.0 && write_span.1 <= span.1 {
+                out.extend(names.iter().cloned());
+            }
+        }
+        out
+    }
+
     /// Evaluate a scope-barrier body whose locals are independent of the
-    /// enclosing scope (def/class/module). The body's jumps must not mark the
-    /// enclosing sequence dead; its table entries remain in the shared table.
+    /// enclosing scope (def/class/module). `dead` is propagation metadata keyed
+    /// by node id, not a control-flow state: keeping the body's dead arms is
+    /// exactly what stops propagation from inventing scopes inside them.
     fn eval_fresh_body(&mut self, body: &[NodeId]) {
         if body.is_empty() {
             return;
         }
-        let saved_dead = std::mem::take(&mut self.dead);
         let seed = Scope::new(self.interner);
         let _ = self.eval_statements(body, &seed);
-        self.dead = saved_dead;
     }
 
     /// `right_operand_dead?` (:4473) minus the optimistic-origin veto (a side
@@ -1226,6 +1282,32 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 }
             }
         }
+        // Index TARGETS store through `[]=` without being `IndexWrite` nodes:
+        // `s[0], z = …`, `for s[0] in xs`, and `rescue => s[0]` all mutate the
+        // receiver. The lowered target trees carry exactly those stores. Applying
+        // the widening here is deliberately conservative for a conditional owner
+        // (a loop or rescue may not run): an over-widened carrier only declines
+        // later evidence, while a missed mutation would let a stale constant
+        // mint a false non-nil answer.
+        let index_target_writes = match self.ast.get(node) {
+            Node::MultiWrite { targets, .. } => targets.index_writes(),
+            Node::Loop { index_writes, .. } => index_writes.clone(),
+            Node::BeginRescue { clauses, .. } => clauses
+                .iter()
+                .flat_map(|clause| clause.index_writes.iter().cloned())
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (name, _, _) in index_target_writes {
+            if let Some(binding) = post_scope.local(&name) {
+                if let Some(widened) =
+                    self.typer
+                        .widen_mutated_binding(binding, "[]=", &[], self.interner)
+                {
+                    post_scope = rebind_preserving_decline(&post_scope, &name, widened);
+                }
+            }
+        }
         let unmodeled = self.unmodeled_construct(node);
         if unmodeled {
             self.declined_interiors.insert(node);
@@ -1235,7 +1317,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // can invalidate evidence derived through its receiver. Nothing
             // here poisons unrelated locals.
             let mut effects = local_write_names_in(self.ast, node);
-            effects.extend(unstable_receiver_roots_in(self.ast, node));
+            effects.extend(self.span_unmodeled_local_write_names(node));
+            effects.extend(unstable_receiver_roots_in(
+                self.ast,
+                node,
+                &post_scope,
+                self.typer,
+                self.interner,
+            ));
+            if let Node::Loop { index, .. } = self.ast.get(node) {
+                effects.extend(index.iter().map(|(name, _)| name.clone()));
+            }
             if !effects.is_empty() {
                 post_scope = post_scope.with_declined_locals(effects.iter());
             }
@@ -1415,19 +1507,75 @@ fn root_local_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
     }
 }
 
+fn collect_unmodeled_writes(ast: &LoweredAst) -> Vec<(Span, Vec<String>)> {
+    ast.iter()
+        .filter_map(|(_, shaped)| match shaped {
+            Node::UnmodeledWrite { span, names, .. } if !names.is_empty() => {
+                Some((*span, names.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a Hash/Array receiver can carry the verbatim indexed slot a
+/// compound `||=` records. String is deliberately false (`[]=` splices; the
+/// reference records nothing), unknown carriers are true on the zero-FP side.
+fn indexed_slot_receiver_can_narrow(
+    typer: &Typer<'_>,
+    interner: &Interner,
+    ty: TypeId,
+) -> bool {
+    match interner.get(ty) {
+        Type::Tuple(_) | Type::HashShape(_) => true,
+        Type::Nominal { class, .. } => matches!(
+            typer.index.class_name_for_id(*class),
+            Some("Array" | "Hash")
+        ),
+        Type::Union(members) => members
+            .iter()
+            .any(|&member| indexed_slot_receiver_can_narrow(typer, interner, member)),
+        Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => false,
+        Type::Constant(_) => false,
+        _ => true,
+    }
+}
+
 /// Receiver roots whose element/attribute evidence an unmodelled compound
 /// write can refine. Only `||=` records the narrowing in the reference
 /// (`eval_index_or_write` / attribute compound writes); plain `[]=` widens
 /// and is already modelled through `widen_mutated_binding`.
-fn unstable_receiver_roots_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
-    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+fn unstable_receiver_roots_in(
+    ast: &LoweredAst,
+    node: NodeId,
+    scope: &Scope,
+    typer: &Typer<'_>,
+    interner: &Interner,
+) -> HashSet<String> {
+    fn visit(
+        ast: &LoweredAst,
+        node: NodeId,
+        scope: &Scope,
+        typer: &Typer<'_>,
+        interner: &Interner,
+        out: &mut HashSet<String>,
+    ) {
         match ast.get(node) {
             Node::IndexWrite {
                 receiver: Some(receiver),
                 compound: Compound::Or,
                 ..
+            } => {
+                if let Some(name) = root_local_name(ast, *receiver) {
+                    let can_narrow = scope
+                        .local(&name)
+                        .is_none_or(|ty| indexed_slot_receiver_can_narrow(typer, interner, ty));
+                    if can_narrow {
+                        out.insert(name);
+                    }
+                }
             }
-            | Node::AttrWrite {
+            Node::AttrWrite {
                 receiver: Some(receiver),
                 compound: Compound::Or,
                 ..
@@ -1444,11 +1592,11 @@ fn unstable_receiver_roots_in(ast: &LoweredAst, node: NodeId) -> HashSet<String>
             _ => {}
         }
         for child in children_of(ast.get(node)) {
-            visit(ast, child, out);
+            visit(ast, child, scope, typer, interner, out);
         }
     }
     let mut out = HashSet::new();
-    visit(ast, node, &mut out);
+    visit(ast, node, scope, typer, interner, &mut out);
     out
 }
 
@@ -1462,8 +1610,8 @@ fn rebind_preserving_decline(scope: &Scope, name: &str, ty: TypeId) -> Scope {
     }
 }
 
-/// Children the ScopeIndexer-style propagation may fill. Scope barriers and
-/// jump operands are excluded: their bodies are evaluated under a different
+/// Children the ScopeIndexer-style propagation may fill. Closure barriers and
+/// jump operands are excluded: lambda bodies are evaluated under a different
 /// scope by later slices, and an unevaluated jump argument must stay
 /// "unrecorded" rather than borrowing the jump's entry scope.
 fn propagation_children_of(node: &Node) -> Vec<NodeId> {
@@ -1614,6 +1762,7 @@ mod tests {
             deferred: Vec::new(),
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),
+            unmodeled_writes: collect_unmodeled_writes(&ast),
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
@@ -1933,8 +2082,9 @@ mod tests {
             Node::LocalVariableWrite { name, .. } if name == "x" => Some(id),
             _ => None,
         });
-        // The first write is the outer one; the body's write, if present in the
-        // arena, must not receive the outer scope through propagation.
+        // The first write is the outer one. The body's write IS evaluated,
+        // but under a fresh independent local scope: at its entry no outer `x`
+        // is visible. Ruby def bodies do not close over locals.
         let writes: Vec<NodeId> = ast
             .iter()
             .filter_map(|(id, node)| match node {
@@ -1944,7 +2094,11 @@ mod tests {
             .collect();
         assert!(writes.len() >= 2, "expected inner and outer writes");
         assert!(inner_write.is_some());
-        assert!(evaluation.table.get(writes[1]).is_none());
+        let inner_scope = evaluation
+            .table
+            .get(writes[1])
+            .expect("the independent def body is evaluated");
+        assert!(inner_scope.local("x").is_none());
     }
 
     /// ADR-0038: loops are outside S4 and poison dependent evidence instead of

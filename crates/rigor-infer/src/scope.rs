@@ -1,4 +1,5 @@
-//! The immutable flow scope from ADR-0047. No production reader yet.
+//! The immutable flow scope from ADR-0047. Production readers consume it only
+//! through the narrow S6 snapshot derivation in `scope_readers.rs`.
 
 use std::{hash::Hash, rc::Rc};
 
