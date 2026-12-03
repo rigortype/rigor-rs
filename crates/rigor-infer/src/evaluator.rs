@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rigor_parse::{JumpKind, LoweredAst, Node, NodeId, StatementsKind};
+use rigor_parse::{Compound, JumpKind, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::{
@@ -202,12 +202,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// analyser owns shape recognition; unsupported catalogue-exterior shapes
     /// keep the entry scope here and leave an explicit `narrowing_edges` step.
     fn predicate_edges(&mut self, node: NodeId, post: &Scope) -> PredicateEdges {
-        let edges = {
+        let mut edges = {
             let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner);
             narrowing.predicate_scopes(node, post)
         };
         if !edges.supported {
             self.defer(node, DeferredKind::NarrowingEdges);
+            // Unsupported narrowing is not a whole-scope poison: a bare
+            // implicit call such as `if c` cannot rebind or narrow `x`. It
+            // poisons only locals the unsupported predicate mentions. That
+            // per-local evidence is what the S6 possible-nil reader requires;
+            // treating every `narrowing_edges` defer as global would make the
+            // Scope table useless in exactly the control-flow rows it exists
+            // to serve, while treating it as exact would reopen rows like
+            // `v != nil` where the missing edge narrows nil away.
+            let targets = local_names_in(self.ast, node);
+            if !targets.is_empty() {
+                edges.truthy = edges.truthy.with_declined_locals(targets.iter());
+                edges.falsey = edges.falsey.with_declined_locals(targets.iter());
+            }
         }
         edges
     }
@@ -382,7 +395,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.defer(node, DeferredKind::ForgetAliasedKeyGuards);
                 self.defer(node, DeferredKind::WriteProvenance);
                 let (rhs, post_rhs) = self.evaluate(value, scope);
-                (rhs, post_rhs.with_local(&name, rhs))
+                let mut next = post_rhs.with_local(&name, rhs);
+                // `with_local` intentionally drops the name's poison mark: a
+                // fresh exact write can re-establish exact evidence. Keep or
+                // re-add the mark only when the RHS depended on a poisoned
+                // local, or when evaluation of the RHS itself introduced a
+                // poisoned write/refinement of this same slot (operand
+                // threading, a closure write, or an unsupported narrowing).
+                let rhs_reads_poisoned = local_read_names_in(self.ast, value)
+                    .iter()
+                    .any(|read| post_rhs.local_declined(read));
+                let rhs_writes_name = local_write_names_in(self.ast, value).contains(&name);
+                let rhs_poisoned_name = post_rhs.local_declined(&name)
+                    && (!scope.local_declined(&name) || rhs_writes_name);
+                if rhs_reads_poisoned || rhs_poisoned_name {
+                    next = next.with_declined_local(&name);
+                }
+                (rhs, next)
             }
             Node::If {
                 predicate,
@@ -404,11 +433,30 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 ..
             } => self.eval_and_or(node, left, right, is_and, scope),
             // `eval_def` / `eval_class_or_module` (:4646/:4597) leave the
-            // enclosing scope unchanged. S12 owns body entry, so the body is
-            // neither evaluated nor recorded here; the passthrough itself is
-            // exact and therefore not a decline.
-            Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
+            // enclosing scope unchanged. Ruby gives each body a fresh LOCAL
+            // scope, so evaluate it under one: this is deliberately only the
+            // independence half of S12 (no parameter bindings, self type,
+            // return-value writeback or closure capture), but it keeps the
+            // per-node table honest for the many rule rows inside straight-line
+            // method bodies. Blocks/lambdas still wait for S12 because they DO
+            // capture outer locals.
+            Node::Definition {
+                body,
+                singleton_operand,
+                ..
+            } => {
                 self.defer(node, DeferredKind::ScopeBarriers);
+                let mut post = scope.clone();
+                if let Some(operand) = singleton_operand {
+                    post = self.evaluate(operand, &post).1;
+                }
+                self.eval_fresh_body(&body);
+                let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
+                (ty, post)
+            }
+            Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => {
+                self.defer(node, DeferredKind::ScopeBarriers);
+                self.eval_fresh_body(&body);
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, scope.clone())
             }
@@ -1051,6 +1099,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
     }
 
+    /// Evaluate a scope-barrier body whose locals are independent of the
+    /// enclosing scope (def/class/module). The body's jumps must not mark the
+    /// enclosing sequence dead; its table entries remain in the shared table.
+    fn eval_fresh_body(&mut self, body: &[NodeId]) {
+        if body.is_empty() {
+            return;
+        }
+        let saved_dead = std::mem::take(&mut self.dead);
+        let seed = Scope::new(self.interner);
+        let _ = self.eval_statements(body, &seed);
+        self.dead = saved_dead;
+    }
+
     /// `right_operand_dead?` (:4473) minus the optimistic-origin veto (a side
     /// table S11 owns). Only a genuine Constant left decides, not a Nominal.
     fn right_operand_dead(&mut self, node: NodeId, left_type: TypeId, is_and: bool) -> bool {
@@ -1125,9 +1186,59 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 _ => {}
             }
         }
+        // Receiver mutation is a scope effect even though the rest of
+        // `eval_call` remains deferred. Reusing the legacy type lattice's
+        // widening is deliberate: it is the same type operation the reference
+        // applies, not a second flow env. Index writes take the `[]=` mutator
+        // path (`IndexWriteWidening`). The binding cannot become nil through
+        // mutation, but this widening decides whether later element reads mint
+        // a nil union at all.
+        if let Node::Call {
+            receiver: Some(receiver),
+            method,
+            ..
+        } = self.ast.get(node)
+        {
+            if let Some(name) = root_local_name(self.ast, *receiver) {
+                if let Some(binding) = post_scope.local(&name) {
+                    if let Some(widened) =
+                        self.typer
+                            .widen_mutated_binding(binding, method, &[], self.interner)
+                    {
+                        post_scope = rebind_preserving_decline(&post_scope, &name, widened);
+                    }
+                }
+            }
+        }
+        if let Node::IndexWrite {
+            receiver: Some(receiver),
+            ..
+        } = self.ast.get(node)
+        {
+            if let Some(name) = root_local_name(self.ast, *receiver) {
+                if let Some(binding) = post_scope.local(&name) {
+                    if let Some(widened) =
+                        self.typer
+                            .widen_mutated_binding(binding, "[]=", &[], self.interner)
+                    {
+                        post_scope = rebind_preserving_decline(&post_scope, &name, widened);
+                    }
+                }
+            }
+        }
         let unmodeled = self.unmodeled_construct(node);
         if unmodeled {
             self.declined_interiors.insert(node);
+            // Per-local poisoning is narrower than the whole-scope decline
+            // bit. A write hidden in an operand/block/control carrier can
+            // rebind exactly the locals it writes; an index/attribute write
+            // can invalidate evidence derived through its receiver. Nothing
+            // here poisons unrelated locals.
+            let mut effects = local_write_names_in(self.ast, node);
+            effects.extend(unstable_receiver_roots_in(self.ast, node));
+            if !effects.is_empty() {
+                post_scope = post_scope.with_declined_locals(effects.iter());
+            }
         }
         if unmodeled {
             (ty, post_scope.with_declined())
@@ -1235,16 +1346,129 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 }
 
+/// Every local read/write name syntactically inside `node`, ignoring scope
+/// barriers. This is not a flow analysis; it is the relevance envelope for an
+/// unsupported narrowing. Over-inclusion only declines a reader.
+fn local_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    let mut out = local_read_names_in(ast, node);
+    out.extend(local_write_names_in(ast, node));
+    out
+}
+
+fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+        match ast.get(node) {
+            // Def/class/module bodies do not close over outer locals. Their
+            // reads cannot be narrowed by the outer predicate either.
+            Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+            Node::Definition {
+                singleton_operand, ..
+            } => {
+                if let Some(operand) = singleton_operand {
+                    visit(ast, *operand, out);
+                }
+            }
+            Node::LocalVariableRead { name, .. } => {
+                out.insert(name.clone());
+            }
+            shaped => {
+                for child in children_of(shaped) {
+                    visit(ast, child, out);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    visit(ast, node, &mut out);
+    out
+}
+
+/// Bare-local write targets anywhere under `node`. This reuses the lowering's
+/// conservative write census; non-local sigilled names are filtered by the
+/// caller-facing Scope transition too, but filtering here keeps diagnostics
+/// and tests focused.
+fn local_write_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    written_variables(ast, node)
+        .into_iter()
+        .filter(|name| !name.starts_with('@') && !name.starts_with('$'))
+        .collect()
+}
+
+/// The stable bare-local root of a receiver expression, where lowering makes
+/// one visible. Parentheses are already erased for ordinary expressions; the
+/// transparent one-statement carriers are the only wrapper worth looking
+/// through here.
+fn root_local_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
+    match ast.get(node) {
+        Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
+            Some(name.clone())
+        }
+        Node::BeginRescue { body, clauses, .. } if clauses.is_empty() && body.len() == 1 => {
+            root_local_name(ast, body[0])
+        }
+        Node::Statements {
+            body,
+            kind: StatementsKind::Sequence,
+            ..
+        } if body.len() == 1 => root_local_name(ast, body[0]),
+        _ => None,
+    }
+}
+
+/// Receiver roots whose element/attribute evidence an unmodelled compound
+/// write can refine. Only `||=` records the narrowing in the reference
+/// (`eval_index_or_write` / attribute compound writes); plain `[]=` widens
+/// and is already modelled through `widen_mutated_binding`.
+fn unstable_receiver_roots_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+        match ast.get(node) {
+            Node::IndexWrite {
+                receiver: Some(receiver),
+                compound: Compound::Or,
+                ..
+            }
+            | Node::AttrWrite {
+                receiver: Some(receiver),
+                compound: Compound::Or,
+                ..
+            } => {
+                if let Some(name) = root_local_name(ast, *receiver) {
+                    out.insert(name);
+                }
+            }
+            // Def/class/module bodies cannot write outer locals, but their
+            // compound writes can still be irrelevantly expensive to scan;
+            // skipping them is exact for this outer-effect census. Lambdas
+            // and blocks are deliberately traversed because they capture.
+            Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Definition { .. } => return,
+            _ => {}
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
+    let mut out = HashSet::new();
+    visit(ast, node, &mut out);
+    out
+}
+
+fn rebind_preserving_decline(scope: &Scope, name: &str, ty: TypeId) -> Scope {
+    let poisoned = scope.local_declined(name);
+    let rebound = scope.with_local(name, ty);
+    if poisoned {
+        rebound.with_declined_local(name)
+    } else {
+        rebound
+    }
+}
+
 /// Children the ScopeIndexer-style propagation may fill. Scope barriers and
 /// jump operands are excluded: their bodies are evaluated under a different
 /// scope by later slices, and an unevaluated jump argument must stay
 /// "unrecorded" rather than borrowing the jump's entry scope.
 fn propagation_children_of(node: &Node) -> Vec<NodeId> {
     match node {
-        Node::Definition { .. }
-        | Node::ClassDef { .. }
-        | Node::ModuleDef { .. }
-        | Node::Lambda { .. }
+        Node::Lambda { .. }
         | Node::Return { .. }
         | Node::Statements {
             kind: StatementsKind::Inert | StatementsKind::Jump(_),

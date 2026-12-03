@@ -74,11 +74,24 @@ pub fn analyze_with_source_and_folder(
         .with_lexical_scopes(&scopes)
         .with_file_key(ast.file_key());
     let env = ScopedEnv::build(&typer, ast, interner);
+    // ADR-0047 S6: evaluate the threaded Scope table once and derive the two
+    // switched readers from it. The legacy nilable/flow walkers remain only as
+    // the dark comparison/bisection path; they are not consulted beside Scope
+    // when the switch is on.
+    let scope_readings = if rigor_infer::SCOPE_READERS_SWITCH_DEFAULT {
+        Some(rigor_infer::scope_readings(ast, &typer, interner))
+    } else {
+        None
+    };
     // ADR-0038 Slice 1: the per-call nil-receiver snapshot map (call node id ->
     // non-nil core arm), computed ONCE over the whole program via the threaded
     // flow-eval. `check_nil_receiver` fires from it (block / top-level scopes,
     // not only inside a named `def`).
-    let nil_snaps = typer.nilable_receiver_snapshots(ast, interner);
+    let nil_snaps = if let Some(readings) = scope_readings.as_ref() {
+        readings.nil_receiver_arms.clone()
+    } else {
+        typer.nilable_receiver_snapshots(ast, interner)
+    };
     // Class-narrowing snapshot map (census mechanism 1): call node id -> class
     // name `C` the receiver local was `is_a?`/`case-when` narrowed to (from
     // `Dynamic`/`Top` only). `check_narrowed_call` fires `call.undefined-method`
@@ -493,7 +506,11 @@ pub fn analyze_with_source_and_folder(
     // literal → owned by unreachable-branch; defensive predicate call) and fires
     // when the snapshot is a constant. Loop/block suppression is already baked in
     // (those predicates are absent from the snapshot map).
-    let truthy_snapshots = typer.always_truthy_snapshots(ast, interner);
+    let truthy_snapshots = if let Some(readings) = scope_readings.as_ref() {
+        readings.always_truthy_types.clone()
+    } else {
+        typer.always_truthy_snapshots(ast, interner)
+    };
     for (id, node) in ast.iter() {
         if let Node::If { predicate, .. } = node {
             // Upstream #2036: a `when` test that writes a local is evaluated in
