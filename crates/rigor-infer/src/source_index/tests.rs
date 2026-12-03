@@ -2136,6 +2136,35 @@ fn object_mixin_empty_project_module_is_declared_not_opaque() {
 }
 
 #[test]
+fn object_mixin_receiver_form_edges_are_entries_not_order_opaque() {
+    // The receiver form records the same `discovered_includes` edge as an
+    // in-body `include`, only unpositioned. That order mark is not an opaque
+    // module: an empty target still answers known-not-to-define, while a
+    // target defining the name answers for both receiver forms.
+    let core = CoreIndex::new();
+    let (_a, empty) = build_one(
+        b"module W2; end\nmodule W1; end\nW1.include(W2)\ninclude W1\n",
+        &core,
+    );
+    assert!(!empty.object_mixin_may_define(&core, "yy", false));
+    assert!(!empty.object_mixin_may_define(&core, "yy", true));
+
+    let (_b, defining) = build_one(
+        b"module W2\n  def yy; end\nend\nmodule W1; end\nW1.include(W2)\ninclude W1\n",
+        &core,
+    );
+    assert!(defining.object_mixin_may_define(&core, "yy", false));
+    assert!(defining.object_mixin_may_define(&core, "yy", true));
+
+    // A splat include is not a recorded constant target at all. Its order /
+    // module-set marks do not make the Object-mixin union opaque (the
+    // reference still fires `unresolved-toplevel` on this shape).
+    let (_c, splat) = build_one(b"module W\n  include(*MODS)\nend\ninclude W\n", &core);
+    assert!(!splat.object_mixin_may_define(&core, "yy", false));
+    assert!(!splat.object_mixin_may_define(&core, "yy", true));
+}
+
+#[test]
 fn object_mixin_chain_limit_is_one_budget_per_owner() {
     // Every file's top-level `include`s file under the ONE
     // `<toplevel-include>` owner, so two 60-module chains share its budget:

@@ -55,11 +55,11 @@ pub(crate) struct ObjectMixins {
     /// A walk's per-owner `seen` passed [`CHAIN_LIMIT`]: uncertainty — every
     /// method may be defined, unconditionally.
     cut: bool,
-    /// Some edge spells no name (`include m`, `include(*MODS)`): an unknown
-    /// surface. Answers a bare call only.
-    unnamed: bool,
-    /// Some reached module carries a wildcard include or a hook-dirty edge.
-    /// Answers a bare call only.
+    /// Some reached module carries a hook-dirty edge. Answers a bare call
+    /// only. A wildcard include mark is ORDER-only here (reference
+    /// `MixinAccumulator`: the module SET is unknown only when `?` rides with
+    /// it, and `ObjectMixins` reads the recorded entries rather than either
+    /// mark), so it does not taint this union.
     tainted: bool,
     /// `known_user("Object")` — `Object`'s own `records_name` is asked per
     /// method.
@@ -69,7 +69,10 @@ pub(crate) struct ObjectMixins {
     module_set: HashSet<String>,
     /// Edges resolving to nothing or to a non-`known_user` project module:
     /// `(from, raw, declared)`. Each asks `macro_named` on `declared` and
-    /// `external_may_define` on `(from, raw)` per method.
+    /// the RBS surface of `(from, raw)` per method; with no RBS answer, only
+    /// a wholly undeclared edge is opaque. A body-less project module is
+    /// declared and therefore known NOT to define the method
+    /// (`ObjectMixins.declared?`, rigor-rs#665).
     opaque: Vec<(String, String, Option<String>)>,
     opaque_set: HashSet<(String, String)>,
 }
@@ -1034,16 +1037,15 @@ fn first_definer(
     None
 }
 
-/// `external_lacks?` — true only for an ancestor RBS knows whose declaration
-/// lacks `method`. The spelling resolves against `from`'s lexical nesting,
-/// most qualified first; a name RBS does not know may answer.
-/// Upstream v0.4.2 (#1706) — the [`SourceIndex::object_mixin_may_define`]
-/// answer for an external entry `raw` written from `from`: the first
-/// candidate the bundled RBS declares answers by its method table (a bare
-/// call also reaches a module's singleton function, `include Math; sqrt(2)`);
-/// an entry no candidate declares is OPAQUE, which answers a bare call and
-/// not a call with a receiver (the reference's `EXPLICIT_RECEIVER_SKIP`).
-fn external_may_define(core: &CoreIndex, from: &str, raw: &str, method: &str, explicit: bool) -> bool {
+/// Upstream v0.4.2 (#1706) — the RBS half of an external mixin entry's
+/// answer for `raw` written from `from`. The spelling resolves against
+/// `from`'s lexical nesting, most qualified first; the first candidate the
+/// bundled RBS declares answers by its method table (a bare call also
+/// reaches a module's singleton function, `include Math; sqrt(2)`). `None`
+/// means no candidate's surface is enumerable there. The caller decides
+/// whether `None` is opaque: a project-declared body-less module is not
+/// (`ObjectMixins.declared?`, rigor-rs#665).
+fn external_rbs_answer(core: &CoreIndex, from: &str, raw: &str, method: &str, explicit: bool) -> Option<bool> {
     let raw = raw.strip_prefix("::").unwrap_or(raw);
     let segments: Vec<&str> = from.split("::").collect();
     for i in (0..segments.len()).rev() {
@@ -1063,10 +1065,17 @@ fn external_may_define(core: &CoreIndex, from: &str, raw: &str, method: &str, ex
             // `class_has_singleton_method` also answers `Class`/`Module`
             // methods the reference's own-declaration test excludes: a
             // superset, so it only declines more.
-            return has || (!explicit && core.class_has_singleton_method(&cand, method));
+            return Some(has || (!explicit && core.class_has_singleton_method(&cand, method)));
         }
     }
-    !explicit
+    None
+}
+
+/// `external_may_define` — an entry no candidate declares is OPAQUE, which
+/// answers a bare call and not a call with a receiver (the reference's
+/// `EXPLICIT_RECEIVER_SKIP`).
+fn external_may_define(core: &CoreIndex, from: &str, raw: &str, method: &str, explicit: bool) -> bool {
+    external_rbs_answer(core, from, raw, method, explicit).unwrap_or(!explicit)
 }
 
 impl SourceIndex {
@@ -1119,9 +1128,9 @@ impl SourceIndex {
     /// unresolvable module, whose surface cannot be enumerated.
     ///
     /// A pure SILENCER, conservative on every uncertainty: a project module the
-    /// port cannot chain, a wildcard or hook-dirty entry, and a private or
-    /// singleton-only RBS declaration all answer `true` where the reference may
-    /// not, which only declines more.
+    /// port cannot chain, a hook-dirty entry, and a private or singleton-only
+    /// RBS declaration all answer `true` where the reference may not, which
+    /// only declines more.
     ///
     /// The mixin closure itself is method-independent, so it is collected ONCE
     /// per index ([`Self::collect_object_mixins`], memoised in
@@ -1131,7 +1140,7 @@ impl SourceIndex {
     pub fn object_mixin_may_define(&self, core: &CoreIndex, method: &str, explicit: bool) -> bool {
         let m = self.object_mixins.get_or_init(|| self.collect_object_mixins());
         if m.cut
-            || (!explicit && (m.unnamed || m.tainted))
+            || (!explicit && m.tainted)
             || (m.object_records && self.records_name("Object", method))
         {
             return true;
@@ -1141,7 +1150,8 @@ impl SourceIndex {
             .any(|q| self.records_name(q, method) || self.macro_named(q, method))
             || m.opaque.iter().any(|(from, raw, declared)| {
                 declared.as_deref().is_some_and(|q| self.macro_named(q, method))
-                    || external_may_define(core, from, raw, method, explicit)
+                    || external_rbs_answer(core, from, raw, method, explicit)
+                        .unwrap_or(!explicit && declared.is_none())
             })
     }
 
@@ -1176,9 +1186,22 @@ impl SourceIndex {
             m.object_records = self.known_user("Object");
         }
         if let Some(listed) = self.ancestry.include_listed.get("Object") {
-            for r in listed {
+            for r in listed.iter().filter(|r| !mixin_marker(r)) {
                 if !raws.contains(r) {
                     raws.push(r.clone());
+                }
+            }
+        }
+        // `discovered_includes`: the receiver form (`Object.include(M)`)
+        // records the same edge as an in-body `include M`, only unpositioned
+        // (rigor-rs#665). The unpositioned table's `*` is an ORDER mark, not
+        // another module, so the edge list comes from `written_mixins`.
+        if let Some(written) = self.ancestry.written.get("Object") {
+            for (_, names) in written {
+                for r in names {
+                    if !raws.contains(r) {
+                        raws.push(r.clone());
+                    }
                 }
             }
         }
@@ -1199,10 +1222,10 @@ impl SourceIndex {
     /// [`CHAIN_LIMIT`] exactly as `ResolutionChain`'s `cut_position` counts it
     /// (`""` stands in for the `<toplevel-include>` pseudo-entry, which names
     /// no module the walk can reach). Every method-dependent question is
-    /// deferred: a marker edge sets `unnamed`, a wildcard/hook-dirty module
-    /// sets `tainted`, a known-user module joins `modules`, and an edge
-    /// resolving to nothing or to a non-`known_user` project module joins
-    /// `opaque` (which keeps the `(from, raw)` pair — the per-method
+    /// deferred: a hook-dirty module sets `tainted`, a known-user module
+    /// joins `modules`, and an edge resolving to nothing or to a
+    /// non-`known_user` project module joins `opaque`
+    /// (which keeps the `(from, raw)` pair — the per-method
     /// `external_may_define` needs the writer's lexical scope).
     fn collect_owner_edges(&self, owner: &str, raws: Vec<String>, m: &mut ObjectMixins) {
         // The question is a union over the modules' ancestry, not "which
@@ -1215,7 +1238,10 @@ impl SourceIndex {
         let mut seen: HashSet<String> = [owner.to_string()].into_iter().collect();
         while let Some((from, raw)) = queue.pop() {
             if mixin_marker(&raw) {
-                m.unnamed = true;
+                // `*` / `?` are unpositioned-table marks, not modules Ruby
+                // mixes in. `ObjectMixins` reads the recorded entries, so an
+                // unrecorded `include m` / `include(*MODS)` does not answer
+                // this union (oracle-probed on rigor-rs#665).
                 continue;
             }
             match self.resolve_override_ancestor(&from, &raw) {
@@ -1236,7 +1262,7 @@ impl SourceIndex {
                     // a receiver call skips every unknown module (an
                     // `include('x')` matcher in a spec's `module Concurrent`
                     // body would otherwise silence the whole project).
-                    if self.ancestry.wildcard_include(&q) || self.ancestry.dirty.contains(&q) {
+                    if self.ancestry.dirty.contains(&q) {
                         m.tainted = true;
                     }
                     if m.module_set.insert(q.clone()) {
@@ -1268,10 +1294,15 @@ impl SourceIndex {
             .map(|e| e.includes.clone())
             .unwrap_or_default();
         if let Some(listed) = self.ancestry.include_listed.get(q) {
-            edges.extend(listed.iter().cloned());
+            edges.extend(listed.iter().filter(|r| !mixin_marker(r)).cloned());
         }
         for (_, names) in self.ancestry.groups.get(q).into_iter().flatten() {
             edges.extend(names.iter().cloned());
+        }
+        if let Some(written) = self.ancestry.written.get(q) {
+            for (_, names) in written {
+                edges.extend(names.iter().cloned());
+            }
         }
         edges
     }
