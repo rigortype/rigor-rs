@@ -37,12 +37,9 @@ pub(crate) fn span_hull(ast: &LoweredAst, ids: &[NodeId]) -> Option<rigor_parse:
 // cannot depend on this crate. Re-exported so the existing
 // `crate::flow_writes::…` / `crate::{ARRAY_MUTATORS,…}` paths keep working.
 pub(crate) use rigor_parse::mutators::{
-    ARRAY_MUTATORS, HASH_MUTATORS, STRING_MUTATOR_EMPTY_PRESERVING, STRING_MUTATORS,
-    is_content_mutator, is_shape_mutator,
+    ARRAY_MUTATORS, HASH_LOOKUP_MUTATORS, HASH_MUTATORS, STRING_MUTATOR_EMPTY_PRESERVING,
+    STRING_MUTATORS, is_content_mutator, is_shape_mutator,
 };
-// `HASH_LOOKUP_MUTATORS` is exercised from `tests.rs` only today.
-#[cfg(test)]
-pub(crate) use rigor_parse::mutators::HASH_LOOKUP_MUTATORS;
 
 /// The REBIND half of [`collect_flow_writes`] — local assignments only, with the
 /// in-place-mutation entries left out. The collection-shape pass needs the two
@@ -167,10 +164,11 @@ fn drop_blocked_writes(ast: &LoweredAst, writes: &mut Vec<(rigor_parse::Span, St
 /// turned more of the same shape into oracle silence.
 ///
 /// `HashLookupMutation::MUTATORS` (`default=` / `default_proc=` /
-/// `compare_by_identity`) is deliberately NOT here: upstream keeps a local's
-/// present keys readable through them (`h = { a: 1 }; h.compare_by_identity;
-/// if h[:a]` still fires on the oracle), so widening would be a coverage loss;
-/// their shape-opening half is issue #1280.
+/// `compare_by_identity`) belongs here too: those calls rewrite the carrier's
+/// extra-key policy rather than its pair set. `widen_mutated_binding` mirrors
+/// `HashLookupMutation.widen_shape` — `default=` / `default_proc=` open the
+/// shape in place (present keys keep their values), while an identity-stable
+/// `compare_by_identity` changes nothing and answers `None` there.
 pub(crate) const MUTATOR_METHODS: &[&str] = &[
     // ARRAY mutators
     "<<", "push", "append", "prepend", "unshift", "concat", "insert", "pop", "shift", "delete",
@@ -179,6 +177,8 @@ pub(crate) const MUTATOR_METHODS: &[&str] = &[
     "reverse!", "rotate!", "shuffle!", "slice!",
     // HASH mutators not already listed above
     "store", "merge!", "update", "transform_keys!", "transform_values!",
+    // HASH lookup mutations (they change what a read answers, not the pair set)
+    "default=", "default_proc=", "compare_by_identity",
     // STRING mutators not already listed above
     "setbyte", "bytesplice", "append_as_bytes", "force_encoding", "sub!", "gsub!", "tr!",
     "tr_s!", "delete!", "squeeze!", "succ!", "next!", "upcase!", "downcase!", "capitalize!",

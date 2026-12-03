@@ -86,7 +86,7 @@ fn binding_union_absorbs_only_contained_shapes() {
             key: rigor_types::ShapeKey::Sym("x".into()),
             value,
             optional,
-        }]))
+        }], false))
     };
     let hash_a = hash(&mut t, a, false);
     let hash_ab = hash(&mut t, ab, false);

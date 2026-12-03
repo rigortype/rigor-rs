@@ -176,18 +176,19 @@ impl Typer<'_> {
     }
 
     /// `MutationWidening.widen_hash_shape` (`mutation_widening.rb:729`):
-    /// closed `HashShape` → `Nominal[Hash, [Kunion, Vunion]]`. An empty
-    /// shape degrades to a fully-untyped `Hash`. (The reference's `open?`
-    /// arm has no port counterpart — the interner only mints closed
-    /// shapes.) Values widen their pinning exactly as
+    /// closed `HashShape` → `Nominal[Hash, [Kunion, Vunion]]`. An empty or
+    /// OPEN shape degrades to a fully-untyped `Hash`: an unseen key may hold
+    /// any value (or the default an opened shape reads), which the known
+    /// values cannot bound. Values widen their pinning exactly as
     /// [`Self::widen_tuple_args`]' elements do.
     fn widen_hash_shape_args(
         &self,
         interner: &mut Interner,
         members: &[ShapeMember],
+        open: bool,
         keep_values: bool,
     ) -> Vec<TypeId> {
-        if members.is_empty() {
+        if members.is_empty() || open {
             let u = self.content_untyped(interner);
             return vec![u, u];
         }
@@ -291,8 +292,8 @@ impl Typer<'_> {
                 self.nominal_args(interner, "Array", args)
                     .unwrap_or(ty)
             }
-            Type::HashShape(members) => {
-                let args = self.widen_hash_shape_args(interner, &members.clone(), false);
+            Type::HashShape(members, open) => {
+                let args = self.widen_hash_shape_args(interner, &members.clone(), *open, false);
                 self.nominal_args(interner, "Hash", args).unwrap_or(ty)
             }
             _ => ty,
@@ -455,18 +456,30 @@ impl Typer<'_> {
     }
 
     /// `ContentJoin.hash_shape_key_values` (`content_join.rb:471`):
-    /// `[keys, values]` evidence from a Hash-ish carrier. (No `open` arm —
-    /// the port mints only closed shapes.)
+    /// `[keys, values]` evidence from a Hash-ish carrier. An open shape adds
+    /// an untyped arm to BOTH sides — an unseen key and its value are not
+    /// bounded by the known pairs (`content_join.rb:479`).
     fn hash_shape_key_values(&self, interner: &mut Interner, ty: TypeId) -> (Vec<TypeId>, Vec<TypeId>) {
         match interner.get(ty) {
-            Type::HashShape(members) => {
-                if members.is_empty() {
+            Type::HashShape(members, open) => {
+                let open = *open;
+                if members.is_empty() && !open {
                     (Vec::new(), Vec::new())
                 } else {
                     let members = members.clone();
                     let keys: Vec<ShapeKey> = members.iter().map(|m| m.key.clone()).collect();
-                    let k = self.key_union_for(interner, &keys);
-                    (vec![k], members.iter().map(|m| m.value).collect())
+                    let mut ks = if keys.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![self.key_union_for(interner, &keys)]
+                    };
+                    let mut vs: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                    if open {
+                        let u = self.content_untyped(interner);
+                        ks.push(u);
+                        vs.push(u);
+                    }
+                    (ks, vs)
                 }
             }
             Type::Nominal { class, args }
@@ -552,7 +565,7 @@ impl Typer<'_> {
             Type::Nominal { class, .. } => self.index.class_name_for_id(*class),
             Type::Constant(s) => Some(scalar_class(s)),
             Type::Tuple(_) => Some("Array"),
-            Type::HashShape(_) => Some("Hash"),
+            Type::HashShape(_, _) => Some("Hash"),
             _ => None,
         }
     }
@@ -883,6 +896,57 @@ impl Typer<'_> {
         })
     }
 
+    /// `HashLookupMutation.widen_shape` (`hash_lookup_mutation.rb:35`):
+    /// `default=` / `default_proc=` open a closed shape in place — the known
+    /// pairs and their values survive, but unlisted keys are unknown rather
+    /// than absent. `compare_by_identity` leaves an identity-stable key set
+    /// closed; any other key set widens as a storing mutator does, with a
+    /// `Dynamic[top]` arm on the value side (a read may hit or miss, and a
+    /// default may apply).
+    pub(crate) fn widen_hash_lookup_shape(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        method: &str,
+    ) -> Option<TypeId> {
+        let Type::HashShape(members, open) = interner.get(ty) else {
+            return None;
+        };
+        match method {
+            "default=" | "default_proc=" => {
+                if *open {
+                    None
+                } else {
+                    Some(interner.intern(Type::HashShape(members.clone(), true)))
+                }
+            }
+            "compare_by_identity" => {
+                let sensitive = members.iter().any(|m| Self::identity_sensitive_key(&m.key));
+                if !sensitive {
+                    return None;
+                }
+                let args = self.widen_hash_shape_args(interner, &members.clone(), *open, false);
+                let (key, value) = (args[0], args[1]);
+                let u = self.content_untyped(interner);
+                let value = self.content_union(interner, &[value, u]);
+                self.nominal_args(interner, "Hash", vec![key, value])
+            }
+            _ => None,
+        }
+    }
+
+    /// `HashLookupMutation.identity_stable_key?` inverted: Symbols, the
+    /// `true` / `false` / `nil` singletons and CRuby fixnums keep hitting
+    /// the stored pair under `compare_by_identity`; Strings, heap Floats,
+    /// bignums and unknown keys may not.
+    fn identity_sensitive_key(key: &ShapeKey) -> bool {
+        match key {
+            ShapeKey::Sym(_) | ShapeKey::Bool(_) | ShapeKey::Nil => false,
+            ShapeKey::Int(v) => !((-(1_i64 << 62))..=((1_i64 << 62) - 1)).contains(v),
+            ShapeKey::Str(_) | ShapeKey::BrokenStr(_) | ShapeKey::Float(_) | ShapeKey::Other => true,
+        }
+    }
+
     /// The nominal a literal carrier widens to under `method` — the port of
     /// the `Tuple` / `HashShape` arms of `widen_carrier`, content args
     /// included. `keep` is the resolved `values:` mode (`:keep` under
@@ -901,11 +965,11 @@ impl Typer<'_> {
                 let args = self.widen_tuple_args(interner, &elems, keep);
                 self.nominal_args(interner, "Array", args)
             }
-            Type::HashShape(members) if crate::HASH_MUTATORS.contains(&method) => {
+            Type::HashShape(members, open) if crate::HASH_MUTATORS.contains(&method) => {
                 let members = members.clone();
                 let keep = !VALUE_REWRITING_MUTATORS.contains(&method)
                     || rewrite_keeps_values("Hash", method);
-                let args = self.widen_hash_shape_args(interner, &members, keep);
+                let args = self.widen_hash_shape_args(interner, &members, *open, keep);
                 self.nominal_args(interner, "Hash", args)
             }
             _ => None,
@@ -928,7 +992,7 @@ impl Typer<'_> {
                 let elems = elems.clone();
                 self.join_added_elements(interner, widened, method, arg_types, &elems)
             }
-            Type::HashShape(_) => {
+            Type::HashShape(_, _) => {
                 let (sk, sv) = self.hash_shape_key_values(interner, pre_ty);
                 self.join_added_pairs(interner, widened, method, arg_types, &sk, &sv)
             }
@@ -986,7 +1050,7 @@ impl Typer<'_> {
     /// slots or keys — a `Tuple`/`HashShape`, alone or in a `Union`.
     pub(crate) fn literal_carrier(interner: &Interner, ty: TypeId) -> bool {
         match interner.get(ty) {
-            Type::Tuple(_) | Type::HashShape(_) => true,
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
             Type::Union(members) => members.iter().any(|&m| Self::literal_carrier(interner, m)),
             _ => false,
         }

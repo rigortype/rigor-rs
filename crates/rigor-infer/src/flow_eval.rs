@@ -21,8 +21,8 @@ use crate::dead::DeadOp;
 use crate::flow_writes::{
     collect_indexed_flow, drop_indexed_narrowings, drop_indexed_narrowings_for,
     indexed_narrowing_key, owns_deferred_body,
-    is_content_mutator, literal_send_target, node_child_ids, IndexedFlow, MUTATOR_METHODS,
-    STRING_MUTATORS, writes_within,
+    is_content_mutator, literal_send_target, node_child_ids, IndexedFlow, HASH_LOOKUP_MUTATORS,
+    MUTATOR_METHODS, STRING_MUTATORS, writes_within,
 };
 
 /// The collection interface a receiver-call chain in a `for` collection
@@ -210,10 +210,10 @@ fn key_step(key: &ShapeKey) -> ElementReadStep {
 /// Any other root declines at the first step.
 fn literal_shape_root(interner: &Interner, ty: TypeId) -> bool {
     match interner.get(ty) {
-        Type::Tuple(_) | Type::HashShape(_) => true,
+        Type::Tuple(_) | Type::HashShape(_, _) => true,
         Type::Union(members) => members
             .iter()
-            .any(|&m| matches!(interner.get(m), Type::Tuple(_) | Type::HashShape(_))),
+            .any(|&m| matches!(interner.get(m), Type::Tuple(_) | Type::HashShape(_, _))),
         _ => false,
     }
 }
@@ -1214,7 +1214,7 @@ impl<'i> Typer<'i> {
             },
         };
         let v = interner.get(v_ty);
-        let collection = matches!(v, Type::Tuple(_) | Type::HashShape(_));
+        let collection = matches!(v, Type::Tuple(_) | Type::HashShape(_, _));
         let non_coercible = matches!(
             v,
             Type::Constant(Scalar::Nil | Scalar::Bool(_) | Scalar::Sym(_))
@@ -1272,7 +1272,7 @@ impl<'i> Typer<'i> {
                 Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => true,
                 Type::Constant(_)
                 | Type::Tuple(_)
-                | Type::HashShape(_)
+                | Type::HashShape(_, _)
                 | Type::IntegerRange { .. } => false,
                 Type::Nominal { class, .. } => match self.index.class_name_for_id(*class)? {
                     "NilClass" | "FalseClass" => true,
@@ -1754,7 +1754,7 @@ impl<'i> Typer<'i> {
             Type::Union(ms) | Type::Intersection(ms) | Type::Tuple(ms) => {
                 ms.iter().any(|&m| Self::type_has_decline(interner, m))
             }
-            Type::HashShape(ms) => {
+            Type::HashShape(ms, _) => {
                 ms.iter().any(|m| Self::type_has_decline(interner, m.value))
             }
             Type::Nominal { args, .. } | Type::App { args, .. } => {
@@ -4002,7 +4002,7 @@ impl<'i> Typer<'i> {
                                         == Some(crate::folding::scalar_class(&lit)))
                                         == eq
                                 }
-                                Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_) => !eq,
+                                Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) => !eq,
                                 _ => true,
                             },
                             interner,
@@ -4640,7 +4640,7 @@ impl<'i> Typer<'i> {
 
     fn mutable_member(&self, m: TypeId, interner: &mut Interner) -> bool {
         match interner.get(m) {
-            Type::Tuple(_) | Type::HashShape(_) | Type::DataInstance { .. } => true,
+            Type::Tuple(_) | Type::HashShape(_, _) | Type::DataInstance { .. } => true,
             // A String literal is mutable; every other literal scalar
             // (Integer, Symbol, nil, true/false) is not.
             Type::Constant(rigor_types::Scalar::Str(_) | rigor_types::Scalar::BrokenStr(_)) => true,
@@ -4956,7 +4956,7 @@ impl<'i> Typer<'i> {
                 }
                 widened_any.then(|| interner.intern(Type::Tuple(out)))
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, open) => {
                 let selected: Vec<usize> = match step {
                     ElementReadStep::All => (0..members.len()).collect(),
                     ElementReadStep::Sym(k) => members
@@ -4986,7 +4986,7 @@ impl<'i> Typer<'i> {
                         widened_any = true;
                     }
                 }
-                widened_any.then(|| interner.intern(Type::HashShape(out)))
+                widened_any.then(|| interner.intern(Type::HashShape(out, open)))
             }
             // `widen_union_path`.
             Type::Union(members) => {
@@ -6814,7 +6814,7 @@ impl<'i> Typer<'i> {
                     maybe_nil: false,
                 })
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, false) => {
                 let keys: Vec<TypeId> = members
                     .iter()
                     .map(|m| self.for_shape_key_ty(interner, &m.key))
@@ -6908,7 +6908,7 @@ impl<'i> Typer<'i> {
                 let elem = self.deep_widen_for_self(union, interner);
                 interner.intern(Type::Nominal { class: array, args: vec![elem] })
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, _) => {
                 let Some(hash) = self.index.class_id("Hash") else {
                     return interner.untyped();
                 };
@@ -7068,7 +7068,7 @@ impl<'i> Typer<'i> {
                     rigor_types::Algebra::union(interner, &elements)
                 }
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, false) => {
                 let members = members.clone();
                 let keys: Vec<TypeId> = members
                     .iter()
@@ -9039,7 +9039,10 @@ impl<'i> Typer<'i> {
             // (`Array[1]`, `Hash[Symbol, 1]`, floored open once a store
             // lands) instead of the bare `Nominal` this arm used to mint —
             // the rigor-rs#771 message drift.
-            Type::Tuple(_) | Type::HashShape(_) => {
+            Type::HashShape(_, _) if HASH_LOOKUP_MUTATORS.contains(&method) => {
+                self.widen_hash_lookup_shape(interner, ty, method)
+            }
+            Type::Tuple(_) | Type::HashShape(_, _) => {
                 let widened = self.widened_shape_nominal(interner, ty, method)?;
                 Some(self.join_mutation_content(interner, ty, widened, method, arg_types))
             }

@@ -143,7 +143,7 @@ fn unnamed_mixin_includer(source: &rigor_infer::SourceIndex, class_name: &str) -
 /// of them.
 fn exact_literal_receiver(interner: &Interner, ty: rigor_types::TypeId) -> bool {
     let exact = |t: rigor_types::TypeId| {
-        matches!(interner.get(t), Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_))
+        matches!(interner.get(t), Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_, _))
     };
     match interner.get(ty) {
         Type::Union(members) => members.iter().all(|m| exact(*m)),
@@ -1163,7 +1163,7 @@ receiver_classes: Some(vec![class_name.to_string()]),
 fn literal_seed(interner: &Interner, ty: rigor_types::TypeId) -> bool {
     let mut stack: Vec<rigor_types::TypeId> = match interner.get(ty) {
         Type::Tuple(members) => members.clone(),
-        Type::HashShape(members) => {
+        Type::HashShape(members, false) => {
             if members.iter().any(|m| m.optional) {
                 return false;
             }
@@ -1175,7 +1175,7 @@ fn literal_seed(interner: &Interner, ty: rigor_types::TypeId) -> bool {
         match interner.get(id) {
             Type::Constant(_) => {}
             Type::Tuple(members) => stack.extend(members.iter().copied()),
-            Type::HashShape(members) => {
+            Type::HashShape(members, false) => {
                 if members.iter().any(|m| m.optional) {
                     return false;
                 }
@@ -1300,9 +1300,9 @@ mod literal_seed_tests {
         assert!(!literal_seed(&i, t));
         // HashShape: all-required literal members seed; an optional member —
         // or a non-literal value — does not, nested or at the root.
-        let hs = i.intern(Type::HashShape(vec![member("a", one, false)]));
+        let hs = i.intern(Type::HashShape(vec![member("a", one, false)], false));
         assert!(literal_seed(&i, hs));
-        let hs_opt = i.intern(Type::HashShape(vec![member("a", one, true)]));
+        let hs_opt = i.intern(Type::HashShape(vec![member("a", one, true)], false));
         assert!(!literal_seed(&i, hs_opt));
         let wrapped = i.intern(Type::Tuple(vec![hs_opt]));
         assert!(!literal_seed(&i, wrapped));

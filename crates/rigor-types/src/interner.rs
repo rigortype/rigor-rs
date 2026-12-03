@@ -181,9 +181,14 @@ impl Interner {
                     }
                     None => return x.len().cmp(&y.len()),
                 },
-                (Type::HashShape(x), Type::HashShape(y)) => {
-                    // Member count, then per member: key, optional flag, then
-                    // the value pair — the first differing value decides.
+                (Type::HashShape(x, xopen), Type::HashShape(y, yopen)) => {
+                    // Openness, then member count, then per member: key,
+                    // optional flag, then the value pair — the first differing
+                    // value decides.
+                    let by_open = xopen.cmp(yopen);
+                    if by_open != Ordering::Equal {
+                        return by_open;
+                    }
                     let by_len = x.len().cmp(&y.len());
                     if by_len != Ordering::Equal {
                         return by_len;
@@ -388,17 +393,17 @@ mod tests {
             value,
             optional,
         };
-        let a1 = i.intern(Type::HashShape(vec![member("a", one, false)]));
-        let a2 = i.intern(Type::HashShape(vec![member("a", two, false)]));
-        let b1 = i.intern(Type::HashShape(vec![member("b", one, false)]));
-        let a1_opt = i.intern(Type::HashShape(vec![member("a", one, true)]));
+        let a1 = i.intern(Type::HashShape(vec![member("a", one, false)], false));
+        let a2 = i.intern(Type::HashShape(vec![member("a", two, false)], false));
+        let b1 = i.intern(Type::HashShape(vec![member("b", one, false)], false));
+        let a1_opt = i.intern(Type::HashShape(vec![member("a", one, true)], false));
         assert_eq!(i.cmp(a1, a2), Ordering::Less); // value decides
         assert_eq!(i.cmp(a1, b1), Ordering::Less); // key decides
         assert_eq!(i.cmp(a1, a1_opt), Ordering::Less); // required < optional
         let two_members = i.intern(Type::HashShape(vec![
             member("a", one, false),
             member("b", one, false),
-        ]));
+        ], false));
         assert_eq!(i.cmp(a1, two_members), Ordering::Less); // count leads
 
         // Union: Union tag (14) < Singleton tag (19); members sort pairwise
@@ -467,7 +472,11 @@ mod tests {
             ) => ac.cmp(bc).then_with(|| cmp_slice(i, aargs, bargs)),
             (Type::Singleton(ac), Type::Singleton(bc)) => ac.cmp(bc),
             (Type::Tuple(x), Type::Tuple(y)) => cmp_slice(i, x, y),
-            (Type::HashShape(x), Type::HashShape(y)) => {
+            (Type::HashShape(x, xopen), Type::HashShape(y, yopen)) => {
+                let by_open = xopen.cmp(yopen);
+                if by_open != Ordering::Equal {
+                    return by_open;
+                }
                 let by_len = x.len().cmp(&y.len());
                 if by_len != Ordering::Equal {
                     return by_len;
@@ -583,6 +592,7 @@ mod tests {
                         optional: rng.below(2) == 0,
                     })
                     .collect(),
+                false,
             )),
             4 => i.intern(Type::DataInstance {
                 class: ClassId(rng.below(3) as u32),

@@ -95,7 +95,7 @@ impl<'i> Typer<'i> {
 
     fn is_constant_carrier(interner: &Interner, ty: TypeId) -> bool {
         match interner.get(ty) {
-            Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_) | Type::IntegerRange { .. } => true,
+            Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_, _) | Type::IntegerRange { .. } => true,
             Type::Union(ms) => ms.iter().all(|&m| Self::is_constant_carrier(interner, m)),
             _ => false,
         }
@@ -818,6 +818,22 @@ impl<'i> Typer<'i> {
             // argument's class for its slot, and the reference's
             // `KeywordArguments` / `keywords_last` engagement is unmodeled —
             // the call declines rather than mis-select.
+            // rigor-rs#191 — the reference's `translate_bool` rung for the
+            // Hash key predicates. Their RBS return is the literal type
+            // `bool`, which the flat `method_return` class slot cannot name
+            // and so collapses to `None`; upstream it translates to the union
+            // `true | false` (rendered `bool`). The return is independent of
+            // the key argument and even of arity validation, so a wrong-arity
+            // call still carries `bool` for the chained witness exactly as the
+            // oracle does. A project definition of the name declines the core
+            // answer conservatively (under-emit, never a wrong carrier).
+            if matches!(method, "key?" | "has_key?" | "member?" | "include?")
+                && !self.source.project_defines_method_name(method)
+                && self.rbs_unanimous_bool_return(class_name, method)
+            {
+                let (t, f) = (interner.true_(), interner.false_());
+                return rigor_types::Algebra::join(interner, t, f);
+            }
             if args_plain_positional {
                 if let Some(overloads) = self.index.method_overloads(class_name, method) {
                     if let Some(ty) = self.proven_overload_return(
@@ -1463,6 +1479,21 @@ impl<'i> Typer<'i> {
     /// BLOCK-FREE call site is a single bare nominal — the only shape tier 3's
     /// flat slot can spell faithfully.
     ///
+    /// Whether every retained RBS overload of `class_name#method` writes the
+    /// literal return type `bool`. This is deliberately a small outcome test,
+    /// not a general RBS-type translator: the verbatim forms are already
+    /// resolved over the ancestor chain by `method_overloads`, and unanimity
+    /// makes overload selection immaterial (including wrong-arity calls, whose
+    /// reference value type is still the declared return).
+    fn rbs_unanimous_bool_return(&self, class_name: &str, method: &str) -> bool {
+        self.index
+            .method_overloads(class_name, method)
+            .is_some_and(|overloads| {
+                !overloads.is_empty()
+                    && overloads.iter().all(|o| o.return_form == "bool")
+            })
+    }
+
     /// `true` (keep the flat answer) when the return is non-nilable AND every
     /// candidate declares the same verbatim return. `true` also when the method
     /// retains no overload shapes (nothing to contradict the slot) or when no
@@ -2168,7 +2199,7 @@ impl<'i> Typer<'i> {
             "Integer" => matches!(interner.get(removed), Type::Constant(Scalar::Int(0))),
             "Array" => matches!(interner.get(removed), Type::Tuple(elems) if elems.is_empty()),
             "Hash" => {
-                matches!(interner.get(removed), Type::HashShape(members) if members.is_empty())
+                matches!(interner.get(removed), Type::HashShape(members, false) if members.is_empty())
             }
             _ => return None,
         };

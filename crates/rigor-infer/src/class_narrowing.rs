@@ -2477,7 +2477,7 @@ impl<'i> Typer<'i> {
         // `subclass_of?("Class", …)`) are declined here as unprobed.
         if !matches!(
             interner.get(ty),
-            Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_)
+            Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_, _)
         ) {
             return None;
         }
@@ -2524,7 +2524,7 @@ impl<'i> Typer<'i> {
         // witness to remove.
         let ordering = self.index.class_ordering(carrier, class_name);
         match interner.get(ty) {
-            Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_) => {
+            Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_, _) => {
                 match ordering {
                     ClassOrdering::Subclass | ClassOrdering::Equal => None,
                     // Upstream `6cde8381` (#657 item 2, `v0.3.9`) lifted the
@@ -2940,7 +2940,7 @@ impl<'i> Typer<'i> {
             CaseCond::Class(name) => {
                 if !matches!(
                     interner.get(ty),
-                    Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_)
+                    Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_, _)
                 ) {
                     return false;
                 }

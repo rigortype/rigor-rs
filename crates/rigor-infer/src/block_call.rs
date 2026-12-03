@@ -1455,31 +1455,32 @@ impl<'i> Typer<'i> {
                 };
                 (class, false, args)
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, open) => {
                 let Some(class) = self.index.class_id("Hash") else {
                     return interner.untyped();
                 };
                 // `hash_shape_type_args` — `[union(constant keys),
-                // union(values)]`; an open shape's `untyped` arms have no
-                // port analogue (HashShape carries no open mark).
+                // union(values)]`, with a `Dynamic[top]` arm on BOTH sides
+                // for an open shape's unseen pairs.
                 let args = if members.is_empty() {
                     Vec::new()
                 } else {
-                    let mut keys: Vec<TypeId> = Vec::with_capacity(members.len());
+                    let mut keys: Vec<TypeId> = Vec::with_capacity(members.len() + 1);
                     for m in &members {
                         keys.push(match shape_key_to_scalar(&m.key) {
                             Some(s) => interner.intern(Type::Constant(s)),
                             None => interner.untyped(),
                         });
                     }
-                    let vals: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                    let mut vals: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                    if open {
+                        let u = interner.untyped();
+                        keys.push(u);
+                        vals.push(u);
+                    }
                     vec![
-                        keys.into_iter()
-                            .reduce(|a, b| rigor_types::Algebra::join(interner, a, b))
-                            .expect("non-empty keys"),
-                        vals.into_iter()
-                            .reduce(|a, b| rigor_types::Algebra::join(interner, a, b))
-                            .expect("non-empty values"),
+                        rigor_types::Algebra::union(interner, &keys),
+                        rigor_types::Algebra::union(interner, &vals),
                     ]
                 };
                 (class, false, args)
