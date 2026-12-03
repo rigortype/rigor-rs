@@ -487,9 +487,10 @@ impl SourceIndex {
                     &[],
                 );
             }
-            // SingleForwardable extended in a body: its delegator calls
-            // define SINGLETON names (round 2's class-body row); the
-            // WILDCARD alone opens the surface.
+            // Delegator calls whose side settles to the owner's singleton
+            // surface: their literal names are enumerable here, while a
+            // delegation whose names the syntax hides rides the open-names
+            // census instead.
             for (owner, names) in &facts.single_forwardable {
                 let entry = idx
                     .singleton_methods
