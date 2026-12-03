@@ -169,6 +169,7 @@ pub fn evaluate_program(
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
         unmodeled_writes: collect_unmodeled_writes(ast),
+        unmodeled_effects: HashMap::new(),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -199,6 +200,11 @@ struct Evaluator<'a, 'i> {
     /// structural children, so scanning the arena once up front keeps every
     /// span-containment query out of the evaluator's per-write hot path.
     unmodeled_writes: Vec<(Span, Vec<String>)>,
+    /// Per-local poison an unmodeled node owns, computed once when the node is
+    /// evaluated. Propagation must apply the same poison inside the node: the
+    /// reference evaluates those children in order, but S6 does not, so an
+    /// interior read must not inherit an apparently fresh pre-write local.
+    unmodeled_effects: HashMap<NodeId, HashSet<String>>,
 }
 
 impl<'a, 'i> Evaluator<'a, 'i> {
@@ -473,6 +479,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             Node::Definition {
                 body,
                 singleton_operand,
+                param_names,
                 ..
             } => {
                 self.defer(node, DeferredKind::ScopeBarriers);
@@ -480,13 +487,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 if let Some(operand) = singleton_operand {
                     post = self.evaluate(operand, &post).1;
                 }
-                self.eval_fresh_body(&body);
+                self.eval_fresh_body(&body, &param_names);
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, post)
             }
             Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => {
                 self.defer(node, DeferredKind::ScopeBarriers);
-                self.eval_fresh_body(&body);
+                self.eval_fresh_body(&body, &[]);
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, scope.clone())
             }
@@ -1160,11 +1167,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// enclosing scope (def/class/module). `dead` is propagation metadata keyed
     /// by node id, not a control-flow state: keeping the body's dead arms is
     /// exactly what stops propagation from inventing scopes inside them.
-    fn eval_fresh_body(&mut self, body: &[NodeId]) {
+    fn eval_fresh_body(&mut self, body: &[NodeId], param_names: &[String]) {
         if body.is_empty() {
             return;
         }
-        let seed = Scope::new(self.interner);
+        // Parameters are in scope at the body's first statement. The precise
+        // binding slice (defaults, destructuring, keyword/rest forwarding and
+        // self) is S12, but an absent binding is NOT nil: treating it as one
+        // makes branch nil-injection invent `T | nil` on every conditional
+        // parameter rebind. Dynamic is the zero-FP seed.
+        let mut seed = Scope::new(self.interner);
+        for name in param_names {
+            seed = seed.with_local(name, self.interner.untyped());
+        }
         let _ = self.eval_statements(body, &seed);
     }
 
@@ -1329,7 +1344,21 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 effects.extend(index.iter().map(|(name, _)| name.clone()));
             }
             if !effects.is_empty() {
+                // A write hidden in an operand/call carrier still binds its
+                // target. The evaluator does not know the write's value or
+                // ordering here, but erasing the binding is much worse than
+                // dynamic evidence: nil-injection can otherwise manufacture a
+                // precise nil on the edge where the write never happened
+                // (`unless (last = xs.pop)[1] …; last = nil; end`).
+                for name in &effects {
+                    post_scope = rebind_preserving_decline(
+                        &post_scope,
+                        name,
+                        self.interner.untyped(),
+                    );
+                }
                 post_scope = post_scope.with_declined_locals(effects.iter());
+                self.unmodeled_effects.insert(node, effects);
             }
         }
         if unmodeled {
@@ -1427,8 +1456,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // reads, and S13 owns that ordering. Do not leave a confidently
         // pre-write scope on those reads (review counterexample:
         // `x = 1; arr = [(x = "s"), x]`).
-        let interior = if self.declined_interiors.contains(&node) && !current.declined() {
-            current.with_declined()
+        let interior = if self.declined_interiors.contains(&node) {
+            let mut interior = current.with_declined();
+            if let Some(effects) = self.unmodeled_effects.get(&node) {
+                // Interior reads cannot use the node's pre-write bindings as
+                // though they were post-write evidence. The exact ordering is
+                // part of the deferred construct, so poison every owned write
+                // throughout the interior rather than only at its exit.
+                interior = interior.with_declined_locals(effects.iter());
+            }
+            interior
         } else {
             current.clone()
         };
@@ -1475,15 +1512,140 @@ fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     out
 }
 
-/// Bare-local write targets anywhere under `node`. This reuses the lowering's
-/// conservative write census; non-local sigilled names are filtered by the
-/// caller-facing Scope transition too, but filtering here keeps diagnostics
-/// and tests focused.
+/// Bare-local writes that can affect the scope evaluating `node`. Unlike the
+/// deliberately scope-blind operand census, this relevance scan respects Ruby's
+/// independent def/class/module local scopes and Prism's `block_locals`: a
+/// write to a block-local `|h|` is not a rebind of an outer `h`. Writes in a
+/// lambda or captured block still count — the evaluator cannot know when that
+/// closure runs, so poisoning them is the safe decline.
 fn local_write_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
-    written_variables(ast, node)
-        .into_iter()
-        .filter(|name| !name.starts_with('@') && !name.starts_with('$'))
-        .collect()
+    fn visit(
+        ast: &LoweredAst,
+        node: NodeId,
+        shadowed: &HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        match ast.get(node) {
+            Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+            Node::Definition {
+                singleton_operand, ..
+            } => {
+                if let Some(operand) = singleton_operand {
+                    visit(ast, *operand, shadowed, out);
+                }
+            }
+            Node::LocalVariableWrite { name, value, .. }
+            | Node::LocalVariableOpWrite { name, value, .. } => {
+                if !shadowed.contains(name) {
+                    out.insert(name.clone());
+                }
+                visit(ast, *value, shadowed, out);
+            }
+            Node::UnmodeledWrite { names, .. } => {
+                out.extend(
+                    names
+                        .iter()
+                        .filter(|name| {
+                            !shadowed.contains(*name)
+                                && !name.starts_with('@')
+                                && !name.starts_with('$')
+                        })
+                        .cloned(),
+                );
+            }
+            Node::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                out.extend(
+                    bound
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .filter(|name| !shadowed.contains(name)),
+                );
+                visit(ast, *value, shadowed, out);
+                for &target_expr in target_exprs {
+                    visit(ast, target_expr, shadowed, out);
+                }
+            }
+            Node::Loop {
+                index,
+                predicate,
+                body,
+                ..
+            } => {
+                out.extend(
+                    index
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .filter(|name| !shadowed.contains(name)),
+                );
+                if let Some(predicate) = predicate {
+                    visit(ast, *predicate, shadowed, out);
+                }
+                for &child in body {
+                    visit(ast, child, shadowed, out);
+                }
+            }
+            Node::BeginRescue {
+                body, clauses, ..
+            } => {
+                for &child in body {
+                    visit(ast, child, shadowed, out);
+                }
+                for clause in clauses {
+                    if let Some(name) = &clause.bound_name {
+                        if !shadowed.contains(name) {
+                            out.insert(name.clone());
+                        }
+                    }
+                    for &child in clause.exceptions.iter().chain(&clause.body) {
+                        visit(ast, child, shadowed, out);
+                    }
+                }
+            }
+            Node::Call {
+                receiver,
+                args,
+                block_body,
+                block_locals,
+                ..
+            } => {
+                if let Some(receiver) = receiver {
+                    visit(ast, *receiver, shadowed, out);
+                }
+                for &arg in args {
+                    visit(ast, arg, shadowed, out);
+                }
+                if !block_body.is_empty() {
+                    let mut inner = shadowed.clone();
+                    inner.extend(block_locals.iter().cloned());
+                    for &child in block_body {
+                        visit(ast, child, &inner, out);
+                    }
+                }
+            }
+            Node::Lambda { body, locals, .. } => {
+                let mut inner = shadowed.clone();
+                inner.extend(locals.iter().cloned());
+                for &child in body {
+                    visit(ast, child, &inner, out);
+                }
+            }
+            shaped => {
+                for child in children_of(shaped) {
+                    visit(ast, child, shadowed, out);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    visit(ast, node, &HashSet::new(), &mut out);
+    out
 }
 
 /// The stable bare-local root of a receiver expression, where lowering makes
@@ -1763,6 +1925,7 @@ mod tests {
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),
             unmodeled_writes: collect_unmodeled_writes(&ast),
+            unmodeled_effects: HashMap::new(),
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);

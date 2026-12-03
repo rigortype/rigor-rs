@@ -132,10 +132,77 @@ fn trust_constant_in_declined_scope(
     ) {
         return false;
     }
-    match ast.get(transparent_single(ast, predicate)) {
+    let predicate = transparent_single(ast, predicate);
+    match ast.get(predicate) {
         Node::LocalVariableRead { name, .. } => !scope.local_declined(name),
-        shaped => scope_independent_immutable(ast, shaped),
+        shaped => {
+            scope_independent_immutable(ast, shaped)
+                || immutable_local_inputs_exact(ast, predicate, scope, interner)
+        }
     }
+}
+
+/// Whether every bare local read in this predicate carries an immutable scalar
+/// constant the evaluator still trusts. A method call cannot mutate `1`,
+/// `nil`, `false` or a symbol in place, and Ruby methods cannot rebind the
+/// caller's local. When those inputs are exact, a folded immutable result is
+/// exact even though an unrelated call set the whole-scope decline bit. The
+/// per-local poison remains the guard for writes the evaluator cannot model.
+fn immutable_local_inputs_exact(
+    ast: &LoweredAst,
+    predicate: NodeId,
+    scope: &crate::Scope,
+    interner: &Interner,
+) -> bool {
+    let reads = local_read_names_in_expression(ast, predicate);
+    !reads.is_empty()
+        && reads.iter().all(|name| {
+            if scope.local_declined(name) {
+                return false;
+            }
+            scope.local(name).is_some_and(|ty| {
+                matches!(
+                    interner.get(ty),
+                    Type::Constant(
+                        rigor_types::Scalar::Int(_)
+                            | rigor_types::Scalar::BigInt(_)
+                            | rigor_types::Scalar::Float(_)
+                            | rigor_types::Scalar::Sym(_)
+                            | rigor_types::Scalar::Bool(_)
+                            | rigor_types::Scalar::Nil
+                    )
+                )
+            })
+        })
+}
+
+fn local_read_names_in_expression(ast: &LoweredAst, node: NodeId) -> Vec<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut Vec<String>) {
+        match ast.get(node) {
+            // Def/class/module bodies have independent locals. Lambda/block
+            // bodies are conservative reads: over-inclusion only declines the
+            // immutable exception.
+            Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+            Node::Definition {
+                singleton_operand, ..
+            } => {
+                if let Some(operand) = singleton_operand {
+                    visit(ast, *operand, out);
+                }
+            }
+            Node::LocalVariableRead { name, .. } => out.push(name.clone()),
+            shaped => {
+                for child in crate::evaluator::children_of(shaped) {
+                    visit(ast, child, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(ast, node, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn transparent_single(ast: &LoweredAst, node: NodeId) -> NodeId {
@@ -274,6 +341,69 @@ mod tests {
         assert!(readings.always_truthy_types.contains_key(&ifs[2]));
         let ty = readings.always_truthy_types[&ifs[2]];
         assert!(matches!(interner.get(ty), Type::Constant(Scalar::Nil)));
+    }
+
+    #[test]
+    fn conditional_parameter_rebind_does_not_invent_nil() {
+        let src = "def f(nodes)\n  nodes = [nodes] unless nodes.kind_of? Array\n  nodes.inject(0)\nend\n";
+        let (_interner, ast, readings) = readings(src);
+        let inject = ast
+            .iter()
+            .find(|(_, node)| matches!(node, Node::Call { method, .. } if method == "inject"))
+            .map(|(id, _)| id)
+            .expect("inject call");
+        assert!(!readings.nil_receiver_arms.contains_key(&inject));
+    }
+
+    #[test]
+    fn hidden_predicate_write_does_not_fold_to_nil() {
+        let src = "def f(xs)\n  unless (last = xs.pop)[1].equal?(self)\n    last = nil\n  end\n  if last\n    noop\n  end\nend\n";
+        let (interner, ast, readings) = readings(src);
+        let final_if = ast
+            .iter()
+            .filter_map(|(id, node)| matches!(node, Node::If { .. }).then_some(id))
+            .last()
+            .expect("final if");
+        assert!(
+            !readings
+                .always_truthy_types
+                .get(&final_if)
+                .is_some_and(|ty| matches!(interner.get(*ty), Type::Constant(_)))
+        );
+    }
+
+    #[test]
+    fn writes_inside_an_unmodeled_begin_poison_its_interior() {
+        let src = "def f\n  succeeded = false\n  begin\n    succeeded = true\n  ensure\n    if !succeeded\n      noop\n    end\n  end\nend\n";
+        let (interner, ast, readings) = readings(src);
+        let inner_if = ast
+            .iter()
+            .filter_map(|(id, node)| matches!(node, Node::If { .. }).then_some(id))
+            .last()
+            .expect("inner if");
+        assert!(
+            !readings
+                .always_truthy_types
+                .get(&inner_if)
+                .is_some_and(|ty| matches!(interner.get(*ty), Type::Constant(_)))
+        );
+    }
+
+    #[test]
+    fn rescue_bound_names_are_writes_for_interior_poison() {
+        let src = "def f\n  error = nil\n  begin\n    raise\n  rescue Exception => error\n  end\n  if error\n    noop\n  end\nend\n";
+        let (interner, ast, readings) = readings(src);
+        let final_if = ast
+            .iter()
+            .filter_map(|(id, node)| matches!(node, Node::If { .. }).then_some(id))
+            .last()
+            .expect("final if");
+        assert!(
+            !readings
+                .always_truthy_types
+                .get(&final_if)
+                .is_some_and(|ty| matches!(interner.get(*ty), Type::Constant(_)))
+        );
     }
 
     #[test]
