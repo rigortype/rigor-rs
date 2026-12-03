@@ -1689,7 +1689,7 @@ fn indexed_slot_receiver_can_narrow(
     ty: TypeId,
 ) -> bool {
     match interner.get(ty) {
-        Type::Tuple(_) | Type::HashShape(_) => true,
+        Type::Tuple(_) | Type::HashShape(_, _) => true,
         Type::Nominal { class, .. } => matches!(
             typer.index.class_name_for_id(*class),
             Some("Array" | "Hash")
