@@ -3151,6 +3151,35 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 self.out.singleton_mixins.push((owner.clone(), owner.to_vec()));
             }
         }
+        // `record_constant_singleton_definer` and the constant-receiver arm
+        // of `record_open_define_method`: the methods walk cannot resolve a
+        // constant receiver while censusing, so a computed definer marks
+        // EVERY qualified name the spelling can denote from this lexical
+        // prefix (over-marking only withholds a check). Literal constant
+        // receiver names are already credited by the def-attribution walk.
+        if self.in_def == 0 && computed_first_name(&args) {
+            if let Some(r) = recv.as_ref() {
+                if let Some(raw) = strict_constant_path_string(r) {
+                    let candidates = if rooted_constant_path(r) {
+                        vec![raw]
+                    } else {
+                        self.candidates(&raw)
+                    };
+                    let mark = if name == "define_singleton_method" {
+                        Some(OpenNamesMark::Singleton)
+                    } else if name == "define_method" {
+                        Some(OpenNamesMark::Instance)
+                    } else {
+                        None
+                    };
+                    if let Some(mark) = mark {
+                        for candidate in candidates {
+                            self.out.open_names.push((candidate, mark));
+                        }
+                    }
+                }
+            }
+        }
         // `record_open_singleton_definer` / `record_sent_define_method` /
         // the computed halves of `record_define_method` and
         // `record_attr_methods`: a computed definer on the lexical self

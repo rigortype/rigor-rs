@@ -7011,6 +7011,10 @@ fn reopened_rbs_singleton_open_names_silent() {
         &b"Integer.class_eval do\n  extend SingleForwardable\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
         &b"Integer.instance_eval do\n  extend SingleForwardable\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
         &b"name = :q\nInteger.instance_eval do\n  define_singleton_method(name) { 1 }\nend\nInteger.zzz\n"[..],
+        // A computed definer on a constant receiver over-marks every name
+        // that spelling can denote; the send spelling is not a definer.
+        &b"name = :q\nInteger.define_singleton_method(name) { 1 }\nend\nInteger.zzz\n"[..],
+        &b"name = :q\nclass Other\n  Integer.define_singleton_method(name) { 1 }\nend\nInteger.zzz\n"[..],
         &b"class Integer\n  extend SingleForwardable\nend\nclass Integer\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
         &b"Integer.class_eval do\n  extend SingleForwardable\nend\nclass Integer\n  def_delegator :@x, :q\nend\nInteger.q\n"[..],
     ] {
@@ -7069,6 +7073,12 @@ fn reopened_rbs_singleton_open_names_silent() {
         (
             &b"class Integer\n  extend SingleForwardable\nend\nclass String\n  def_delegator :@x, :q\nend\nString.q\n"[..],
             "undefined method `q' for singleton(String)",
+        ),
+        // `send(:define_singleton_method, …)` is not one of the reference's
+        // computed-definer spellings, even on a constant receiver.
+        (
+            &b"name = :q\nInteger.send(:define_singleton_method, name) { 1 }\nend\nInteger.zzz\n"[..],
+            "undefined method `zzz' for singleton(Integer)",
         ),
     ] {
         let diags = run(src);
