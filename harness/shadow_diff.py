@@ -22,7 +22,11 @@ from collections import Counter, defaultdict
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "reference" / "rigor"
-ORACLE_EXE = REFERENCE / "exe" / "rigor"
+# The stock `type-of` CLI intentionally indexes with plain (unwidened)
+# rescue/ensure clause entries. The shadow evaluator is a model of the check
+# path, whose ScopeIndexer is built with `widen_clauses: true`; this wrapper
+# is the same CLI with only that keyword forced.
+ORACLE_EXE = ROOT / "harness" / "shadow_type_of_check.rb"
 ORACLE_INCLUDES = [
     REFERENCE / "lib",
     REFERENCE / "plugins" / "rigor-rbs-inline" / "lib",
@@ -190,7 +194,7 @@ def main() -> int:
     files = [path for path in files if path.exists()]
     if not files:
         raise SystemExit("shadow_diff: no input files")
-    if not ORACLE_EXE.exists():
+    if not (REFERENCE / "exe" / "rigor").exists():
         raise SystemExit("shadow_diff: reference/rigor submodule is not populated")
 
     binary = build_shadow_binary()

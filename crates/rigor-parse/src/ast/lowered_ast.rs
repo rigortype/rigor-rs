@@ -581,6 +581,17 @@ impl LoweredAst {
             .is_ok()
     }
 
+    /// The fallback span belonging to a rescue-modifier carrier itself.
+    /// Unlike [`Self::in_rescue_modifier_fallback`], this is carrier-precise:
+    /// nested modifiers cannot leak one another's boundary.
+    pub fn rescue_modifier_fallback(&self, id: NodeId) -> Option<Span> {
+        self.carrier_spans
+            .rescue_modifier_fallbacks
+            .iter()
+            .find(|(carrier, _)| *carrier == id.0)
+            .map(|(_, fallback)| *fallback)
+    }
+
     /// Whether `span` sits inside the rescue_expression half of a `rescue`
     /// modifier. The carrier's recovered children flatten both operands, so
     /// consumers that model the fallback's separate error-info frame need

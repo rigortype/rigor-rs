@@ -59,6 +59,7 @@ mod const_preempt;
 mod dead;
 mod def_local_marks;
 mod evaluator;
+mod exception_flow;
 mod exits;
 mod expr_type;
 mod flow_eval;

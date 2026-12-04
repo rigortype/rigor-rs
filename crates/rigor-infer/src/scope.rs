@@ -465,6 +465,117 @@ impl Scope {
         }
     }
 
+    /// `Scope#forget_globals` for one global (`scope.rb:1337`). Unlike a
+    /// write this only removes the binding: the frame-special machinery
+    /// (`$!`/`$@`/`$?`/`$_`) uses it to model a slot that is not observable
+    /// in the frame being entered, not an assignment to it.
+    pub(crate) fn without_global(&self, name: &str) -> Self {
+        if !self.fields.globals.contains_key(name) {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.globals.remove(name);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#forget_error_info`: `$!` and `$@` are not visible outside the
+    /// rescue frame that bound them.
+    pub(crate) fn forget_error_info(&self) -> Self {
+        self.without_global("$!").without_global("$@")
+    }
+
+    /// `Scope#forget_last_status`: `$?` is not visible across a thread or
+    /// exception frame boundary.
+    pub(crate) fn forget_last_status(&self) -> Self {
+        self.without_global("$?")
+    }
+
+    /// `Scope#forget_last_line` (`scope.rb:1301`).
+    pub(crate) fn forget_last_line(&self) -> Self {
+        self.without_global("$_")
+    }
+
+    /// `Scope#untyped_last_line` (`scope.rb:1308`): keep the binding but
+    /// erase its precise value, as a control-transfer path through `ensure`
+    /// does for `$_`.
+    pub(crate) fn untyped_last_line(&self, types: &mut Interner) -> Self {
+        if self.global("$_").is_none() {
+            return self.clone();
+        }
+        // `with_global` is a write transition and drops guard provenance for
+        // the slot. That is the closest port analogue of the reference's
+        // rebuild, and `$_` carries no guard record in practice.
+        self.with_global("$_", types.untyped())
+    }
+
+    /// `Scope#without_ivar_guard` (`scope.rb:1114`): a write of a guarded
+    /// ivar ends the guard's pre-narrowing record while keeping the write's
+    /// ordinary binding transition.
+    pub(crate) fn without_ivar_guard(&self, name: &str) -> Self {
+        let key = GuardKey::Ivar(name.into());
+        if !self.fields.guard_records.contains_key(&key) {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.guard_records.remove(&key);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// Whether any global/constant/ivar guard narrowing is still recorded
+    /// (`Scope#guard_narrowed?`).
+    pub(crate) fn guard_narrowed(&self) -> bool {
+        !self.fields.guard_records.is_empty()
+    }
+
+    /// `Scope#forget_guard_narrowings` (`scope.rb:1187`): past code that may
+    /// rebind the guarded object, each narrowed slot reads as the union of
+    /// its narrowed type and the pre-guard binding, and the guard record is
+    /// gone.
+    pub(crate) fn forget_guard_narrowings(&self, types: &mut Interner) -> Self {
+        if self.fields.guard_records.is_empty() {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        let records: Vec<(GuardKey, TypeId)> = fields
+            .guard_records
+            .iter()
+            .map(|(key, &pre_guard)| (key.clone(), pre_guard))
+            .collect();
+        for (key, pre_guard) in records {
+            match key {
+                GuardKey::Global(name) => {
+                    if let Some(&current) = fields.globals.get(&name) {
+                        let joined = rigor_types::Algebra::union(types, &[pre_guard, current]);
+                        fields.globals.insert(name, joined);
+                    }
+                }
+                GuardKey::Constant(name) => {
+                    if let Some(&current) = fields.constant_narrowings.get(&name) {
+                        let joined = rigor_types::Algebra::union(types, &[pre_guard, current]);
+                        fields.constant_narrowings.insert(name, joined);
+                    }
+                }
+                GuardKey::Ivar(name) => {
+                    if let Some(&current) = fields.ivars.get(&name) {
+                        let joined = rigor_types::Algebra::union(types, &[pre_guard, current]);
+                        fields.ivars.insert(name, joined);
+                    }
+                }
+            }
+        }
+        fields.guard_records.clear();
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// `Scope#with_guarded_global`. `record: false` is the frame-local special
     /// case (`$_`, `$~`, `$!`, `$@`), whose own machinery forgets the binding.
     pub(crate) fn with_guarded_global(

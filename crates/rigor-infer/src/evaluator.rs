@@ -16,15 +16,17 @@
 //! is still typed best-effort for the shadow report through the existing
 //! expression typer, but its output scope carries the ADR-0038 decline bit.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use rigor_parse::{
     Compound, JumpKind, LoopKind, LoweredAst, MultiTarget, Node, NodeId, Span, StatementsKind,
 };
-use rigor_types::{Interner, Scalar, Type, TypeId};
+use rigor_types::{Certainty, Interner, Scalar, Type, TypeId, subtype};
 
 use crate::{
-    Typer, body_fixpoint, exits,
+    Typer, body_fixpoint, exception_flow, exits,
     flow_writes::MUTATOR_METHODS,
     narrowing::{
         Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope, written_variables,
@@ -210,6 +212,8 @@ fn evaluate_program_with_loop_shadow(
         unmodeled_effects: HashMap::new(),
         record_scopes: true,
         loop_shadow,
+        exception_shadow: loop_shadow,
+        raise_frames: Vec::new(),
         next_scope_sink: None,
         break_scope_sink: None,
         break_value_sink: None,
@@ -245,6 +249,72 @@ struct BreakPass {
     values: Vec<TypeId>,
 }
 
+/// One rescue-chain result (`[arm, current]` in the reference), reduced to
+/// the values the join and retry edge consume.
+struct RescueArm {
+    ty: TypeId,
+    scope: Scope,
+    body: Vec<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+enum RetryKind {
+    Local,
+    Ivar,
+}
+
+impl RetryKind {
+    fn entries(self, scope: &Scope) -> Vec<(String, TypeId)> {
+        match self {
+            Self::Local => scope.local_entries(),
+            Self::Ivar => scope.ivar_entries(),
+        }
+    }
+
+    fn binding(self, scope: &Scope, name: &str) -> Option<TypeId> {
+        match self {
+            Self::Local => scope.local(name),
+            Self::Ivar => scope.ivar(name),
+        }
+    }
+
+    fn rebind(self, scope: &Scope, name: &str, ty: TypeId) -> Scope {
+        match self {
+            Self::Local => scope.with_local(name, ty),
+            Self::Ivar => scope.with_ivar(name, ty),
+        }
+    }
+}
+
+/// The flat-body slice belonging to a real begin's `else` clause. Lowering
+/// appends main-body statements, each rescue clause's exceptions and body,
+/// the else statements, and finally the ensure statements.
+fn begin_else_body<'a>(
+    body: &'a [NodeId],
+    main_body: &[NodeId],
+    ensure_body: &[NodeId],
+    clauses: &[rigor_parse::RescueClause],
+) -> &'a [NodeId] {
+    let clause_len: usize = clauses
+        .iter()
+        .map(|clause| clause.exceptions.len() + clause.body.len())
+        .sum();
+    let start = main_body.len() + clause_len;
+    let end = body.len().saturating_sub(ensure_body.len());
+    if start >= end || end > body.len() {
+        &[]
+    } else {
+        &body[start..end]
+    }
+}
+
+fn union_members(interner: &Interner, ty: TypeId) -> Vec<TypeId> {
+    match interner.get(ty) {
+        Type::Union(members) => members.clone(),
+        _ => vec![ty],
+    }
+}
+
 struct Evaluator<'a, 'i> {
     ast: &'a LoweredAst,
     typer: &'a Typer<'i>,
@@ -278,6 +348,13 @@ struct Evaluator<'a, 'i> {
     /// their consumers. With this off they take the pre-S7 default/decline
     /// arm, preserving the production scope readers' current contract.
     loop_shadow: bool,
+    /// S9's exception handlers are harness-shadow-only until S10 chooses
+    /// their consumers. This deliberately shares the production boundary with
+    /// `loop_shadow` today: `evaluate_program` enables both, while the
+    /// production scope-reader evaluation enables neither.
+    exception_shadow: bool,
+    /// The active `with_raise_frame` stack (`RETRY_FRAMES`), innermost last.
+    raise_frames: Vec<exception_flow::RaiseFrame>,
     /// `@next_scope_sink`: scopes at `next`s collected by the loop-body pass
     /// currently evaluating. `None` is the reference's "not collecting".
     next_scope_sink: Option<Vec<(NodeId, Scope)>>,
@@ -489,6 +566,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// Rust threads the scope by value-like immutable clones instead.
     fn evaluate(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
         self.record_entry(node, scope);
+        if !self.raise_frames.is_empty() {
+            let frames = self.raise_frames.clone();
+            exception_flow::record_retry_scope(&frames, node, scope);
+        }
         self.record_evaluate_frame_steps(node, scope);
         let shaped = self.ast.get(node).clone();
         match shaped {
@@ -714,6 +795,41 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 kind,
                 scope,
             ),
+            // `eval_rescue_modifier` (statement_evaluator.rb:4525). The
+            // modifier lowers to a recovered-statements carrier; the
+            // fallback-span table is what lets the evaluator split the two
+            // operand regions again.
+            Node::Statements {
+                body,
+                kind: StatementsKind::Recovered,
+                ..
+            } if self.exception_shadow && self.ast.is_rescue_modifier(node) => {
+                self.eval_rescue_modifier(node, &body, scope)
+            }
+            // Real exception flow. Reused `BeginRescue` carriers (an `else`,
+            // `when`/`in` arm or parenthesized group) have no clauses, no
+            // ensure and `has_else == false`, so they keep their transparent
+            // arms below; only a real begin node reaches this handler.
+            Node::BeginRescue {
+                body,
+                main_body,
+                ensure_body,
+                has_else,
+                clauses,
+                ..
+            } if self.exception_shadow
+                && (!clauses.is_empty() || !ensure_body.is_empty() || has_else) =>
+            {
+                self.eval_begin_node(
+                    node,
+                    &body,
+                    &main_body,
+                    &ensure_body,
+                    has_else,
+                    &clauses,
+                    scope,
+                )
+            }
             Node::BeginRescue { body, clauses, .. }
                 if clauses.is_empty()
                     && (self.ast.is_else_carrier(node) || self.ast.is_paren_carrier(node)) =>
@@ -797,6 +913,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut current = scope.clone();
         for &stmt in body {
             let (ty, post) = self.evaluate(stmt, &current);
+            if !self.raise_frames.is_empty() {
+                let frames = self.raise_frames.clone();
+                exception_flow::record_raise_points(&frames, stmt, &post);
+            }
             result = ty;
             current = post;
         }
@@ -808,6 +928,866 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// produce nil under the entry scope.
     fn eval_branch_or_nil(&mut self, body: &[NodeId], scope: &Scope) -> (TypeId, Scope) {
         self.eval_statements(body, scope)
+    }
+
+    // ------------------------------------------------------------------
+    // F1 S9 exception flow (`eval_begin_node` through `eval_rescue_modifier`)
+    // ------------------------------------------------------------------
+
+    fn sink_positions(&self) -> (Option<usize>, Option<usize>) {
+        (
+            self.next_scope_sink.as_ref().map(Vec::len),
+            self.break_scope_sink.as_ref().map(Vec::len),
+        )
+    }
+
+    /// `ErrorInfo.restore` applied to every jump scope recorded inside an
+    /// exception construct (`restoring_error_info`, statement_evaluator.rb:2758).
+    fn restore_error_info_in_sinks_since(
+        &mut self,
+        entry: &Scope,
+        marks: (Option<usize>, Option<usize>),
+    ) {
+        if let (Some(sink), Some(mark)) = (&mut self.next_scope_sink, marks.0) {
+            for (_, scope) in sink.iter_mut().skip(mark) {
+                *scope = exception_flow::restore_error_info(scope, entry);
+            }
+        }
+        if let (Some(sink), Some(mark)) = (&mut self.break_scope_sink, marks.1) {
+            for (_, scope) in sink.iter_mut().skip(mark) {
+                *scope = exception_flow::restore_error_info(scope, entry);
+            }
+        }
+    }
+
+    fn with_raise_frame<R>(
+        &mut self,
+        edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let depth = self.raise_frames.len();
+        if let Some(edge) = edge {
+            self.raise_frames
+                .push(exception_flow::RaiseFrame::Retry(Rc::clone(edge)));
+        }
+        let result = run(self);
+        self.raise_frames.truncate(depth);
+        result
+    }
+
+    fn forget_last_line_if_may_set(&self, scope: &Scope, body: &[NodeId]) -> Scope {
+        if scope.global("$_").is_some() && self.typer.scan_last_line_setters(self.ast, body) {
+            scope.forget_last_line()
+        } else {
+            scope.clone()
+        }
+    }
+
+    /// `forget_guard_if_rebinds` with the deliberately conservative S9 scan:
+    /// the full `GuardRebinding` callee lattice is outside this slice, so any
+    /// potentially foreign call drops the guard record (the sound side).
+    fn forget_guard_if_rebinds(&mut self, scope: &Scope, body: &[NodeId]) -> Scope {
+        if scope.guard_narrowed() && exception_flow::may_rebind_guards(self.ast, body) {
+            scope.forget_guard_narrowings(self.interner)
+        } else {
+            scope.clone()
+        }
+    }
+
+    /// `eval_begin_node` (statement_evaluator.rb:2736). A begin with no
+    /// rescue chain has no ErrorInfo frame to restore; a retried one enters
+    /// with `$?` forgotten because the retry edge never carries it.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_begin_node(
+        &mut self,
+        _node: NodeId,
+        body: &[NodeId],
+        main_body: &[NodeId],
+        ensure_body: &[NodeId],
+        has_else: bool,
+        clauses: &[rigor_parse::RescueClause],
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let edge = exception_flow::retry_edge_for(self.ast, main_body, clauses);
+        if clauses.is_empty() {
+            return self.eval_begin(body, main_body, ensure_body, has_else, clauses, scope, edge);
+        }
+        let entry = if edge.is_some() && scope.global("$?").is_some() {
+            scope.forget_last_status()
+        } else {
+            scope.clone()
+        };
+        let marks = self.sink_positions();
+        let (ty, after) = self.eval_begin(
+            body,
+            main_body,
+            ensure_body,
+            has_else,
+            clauses,
+            &entry,
+            edge,
+        );
+        self.restore_error_info_in_sinks_since(scope, marks);
+        (ty, exception_flow::restore_error_info(&after, scope))
+    }
+
+    /// `eval_begin` (statement_evaluator.rb:2778): primary path, rescue-chain
+    /// paths, retry widening, live-arm filtering, then ensure layering.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_begin(
+        &mut self,
+        body: &[NodeId],
+        main_body: &[NodeId],
+        ensure_body: &[NodeId],
+        has_else: bool,
+        clauses: &[rigor_parse::RescueClause],
+        scope: &Scope,
+        edge: Option<Rc<RefCell<exception_flow::RetryEdge>>>,
+    ) -> (TypeId, Scope) {
+        let ensure_marks = (!ensure_body.is_empty()).then(|| self.sink_positions());
+        let mut entry = scope.clone();
+        if edge.is_some() {
+            // `LastLine.forget_if_set(scope, node)` over the whole begin, then
+            // the guard-forgetting half for a body that may re-enter.
+            entry = self.forget_last_line_if_may_set(&entry, body);
+            entry = self.forget_guard_if_rebinds(&entry, body);
+        }
+        let rescue_entry = self.rescue_entry_scope(&entry, main_body);
+
+        let (mut primary_type, mut primary_scope) = self.eval_begin_primary_under(
+            main_body,
+            body,
+            ensure_body,
+            has_else,
+            clauses,
+            &entry,
+            edge.as_ref(),
+        );
+        let writes = if edge.is_none() {
+            Some(exception_flow::clause_writes(self.ast, main_body))
+        } else {
+            None
+        };
+        let mut rescue_chain = self.collect_rescue_chain_results(
+            clauses,
+            &rescue_entry,
+            edge.as_ref(),
+            writes.as_ref(),
+        );
+
+        if let Some(edge) = edge.as_ref() {
+            if let Some((retried_type, retried_scope, retried_chain)) = self.eval_retried_begin(
+                body,
+                main_body,
+                ensure_body,
+                has_else,
+                clauses,
+                &entry,
+                edge,
+            ) {
+                primary_type = retried_type;
+                primary_scope = retried_scope;
+                rescue_chain = retried_chain;
+            }
+        }
+
+        let live: Vec<&RescueArm> = rescue_chain
+            .iter()
+            .filter(|arm| {
+                !exits::body_terminates_with(self.ast, &arm.body, || {
+                    matches!(self.interner.get(arm.ty), Type::Bottom)
+                })
+            })
+            .collect();
+        let (exit_type, mut exit_scope) = if live.is_empty() {
+            (primary_type, primary_scope)
+        } else {
+            let mut ty = primary_type;
+            let mut scopes = vec![primary_scope];
+            for arm in live {
+                ty = combinator_union(self.interner, ty, arm.ty);
+                scopes.push(arm.scope.clone());
+            }
+            (ty, self.reduce_scopes_with_nil_injection(&scopes))
+        };
+        if !ensure_body.is_empty() {
+            exit_scope = self.eval_begin_ensure(
+                main_body,
+                body,
+                ensure_body,
+                has_else,
+                clauses,
+                &exit_scope,
+                ensure_marks.unwrap_or((None, None)),
+            );
+        }
+        (exit_type, exit_scope)
+    }
+
+    /// `rescue_entry_scope`: the clause entry forgets a `$_` the protected
+    /// body may set, and guard narrowings the body may rebind.
+    fn rescue_entry_scope(&mut self, entry: &Scope, main_body: &[NodeId]) -> Scope {
+        let forgotten = self.forget_last_line_if_may_set(entry, main_body);
+        self.forget_guard_if_rebinds(&forgotten, main_body)
+    }
+
+    /// `eval_begin_primary_under` (statement_evaluator.rb:3073), including
+    /// raise-point collection and the else clause's replacement value.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_begin_primary_under(
+        &mut self,
+        main_body: &[NodeId],
+        body: &[NodeId],
+        ensure_body: &[NodeId],
+        has_else: bool,
+        clauses: &[rigor_parse::RescueClause],
+        entry: &Scope,
+        edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+    ) -> (TypeId, Scope) {
+        let (body_type, body_scope) = self.with_raise_frame(edge, |evaluator| {
+            evaluator.eval_statements(main_body, entry)
+        });
+        if let Some(edge) = edge {
+            edge.borrow_mut().raise_scopes.push(body_scope.clone());
+        }
+        if has_else {
+            let else_body = begin_else_body(body, main_body, ensure_body, clauses);
+            self.eval_statements(else_body, &body_scope)
+        } else {
+            (body_type, body_scope)
+        }
+    }
+
+    /// `eval_begin_paths` (statement_evaluator.rb:3218): one full pass over
+    /// the primary body and rescue chain from the supplied entry.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_begin_paths(
+        &mut self,
+        body: &[NodeId],
+        main_body: &[NodeId],
+        ensure_body: &[NodeId],
+        has_else: bool,
+        clauses: &[rigor_parse::RescueClause],
+        entry: &Scope,
+        edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+    ) -> (TypeId, Scope, Vec<RescueArm>) {
+        let (primary_type, primary_scope) = self.eval_begin_primary_under(
+            main_body,
+            body,
+            ensure_body,
+            has_else,
+            clauses,
+            entry,
+            edge,
+        );
+        let chain = self.collect_rescue_chain_results(clauses, entry, edge, None);
+        (primary_type, primary_scope, chain)
+    }
+
+    /// `collect_rescue_chain_results` (statement_evaluator.rb:3434). The
+    /// shadow evaluator is the check-path recorder, so when widening changes
+    /// a clause entry the recorded pass is the widened one (`eval_widened_clause`'s
+    /// `widening_recorded?` arm); no second plain pass overwrites it.
+    fn collect_rescue_chain_results(
+        &mut self,
+        clauses: &[rigor_parse::RescueClause],
+        entry: &Scope,
+        edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+        writes: Option<&exception_flow::ClauseWrites>,
+    ) -> Vec<RescueArm> {
+        let mut results = Vec::new();
+        for clause in clauses {
+            let widened = exception_flow::widen_clause_entry(
+                self.ast,
+                entry,
+                writes,
+                &clause.body,
+                self.interner,
+            );
+            let arm_entry_base = widened.as_ref().unwrap_or(entry);
+            let rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
+            let (ty, arm_scope) = self.eval_branch_or_nil(&clause.body, &rescue_scope);
+            if let Some(edge) = edge {
+                if edge.borrow().retrying_arms.contains(&clause.span) {
+                    edge.borrow_mut().retry_scopes.push(arm_scope.clone());
+                }
+            }
+            results.push(RescueArm {
+                ty,
+                scope: arm_scope,
+                body: clause.body.clone(),
+            });
+        }
+        results
+    }
+
+    /// The exception designator union (`rescue_exception_type`): bare rescue
+    /// is `StandardError`; a designator evaluates to a class object
+    /// (`Singleton[C]`) and contributes instances of `C`, while every other
+    /// shape contributes `Dynamic[top]`.
+    fn rescue_exception_type(
+        &mut self,
+        clause: &rigor_parse::RescueClause,
+        scope: &Scope,
+    ) -> TypeId {
+        if clause.exceptions.is_empty() {
+            return self
+                .typer
+                .nominal_or_untyped("StandardError", self.interner);
+        }
+        let mut out = self.interner.bottom();
+        for &exception in &clause.exceptions {
+            let (typed, _) = self.evaluate(exception, scope);
+            let shaped = self.interner.get(typed).clone();
+            let member = match shaped {
+                Type::Singleton(class) => self.interner.intern(Type::Nominal {
+                    class,
+                    args: Vec::new(),
+                }),
+                _ => self.interner.untyped(),
+            };
+            out = combinator_union(self.interner, out, member);
+        }
+        out
+    }
+
+    /// `ErrorInfo.rescue_entry`: `$!` is the rescued exception, `$@` its
+    /// backtrace only when the clause reads it and no veto applies, and `$?`
+    /// is unbound. The class-guard veto is the reference's own scan.
+    fn error_info_entry(
+        &mut self,
+        scope: &Scope,
+        exception_type: TypeId,
+        body: &[NodeId],
+        reference: Option<&str>,
+    ) -> Scope {
+        let mut entered = scope.forget_error_info().forget_last_status();
+        if self.typer.error_info_guarded(self.ast, body, reference) {
+            return entered;
+        }
+        let rescued = self
+            .typer
+            .rescued_error_type(self.ast, exception_type, self.interner);
+        entered = entered.with_global("$!", rescued);
+        if self.typer.error_info_backtrace_read(self.ast, body)
+            && !self.typer.error_info_calls_set_backtrace(self.ast, body)
+            && !self.typer.project_defines_anywhere("backtrace")
+        {
+            let backtrace = self.typer.error_info_backtrace_type(self.interner);
+            entered = entered.with_global("$@", backtrace);
+        }
+        entered
+    }
+
+    /// `bind_rescue_reference` (statement_evaluator.rb:9784), including the
+    /// target-specific local/ivar/global/cvar/index transitions.
+    fn bind_rescue_reference(
+        &mut self,
+        clause: &rigor_parse::RescueClause,
+        scope: &Scope,
+    ) -> Scope {
+        let exception_type = self.rescue_exception_type(clause, scope);
+        let local_reference = match clause.reference {
+            rigor_parse::RescueReference::Local => clause.bound_name.as_deref(),
+            _ => None,
+        };
+        let mut bound = self.error_info_entry(scope, exception_type, &clause.body, local_reference);
+        match (&clause.reference, &clause.bound_name) {
+            (rigor_parse::RescueReference::Local, Some(name)) => {
+                bound = bound.with_local(name, exception_type);
+            }
+            (rigor_parse::RescueReference::Ivar(name), _) => {
+                bound = bound
+                    .with_ivar(name, exception_type)
+                    .without_ivar_guard(name);
+            }
+            (rigor_parse::RescueReference::Global(name), _) => {
+                bound = bound.with_global(name, exception_type);
+            }
+            (rigor_parse::RescueReference::Cvar(name), _) => {
+                bound = bound.with_cvar(name, exception_type);
+            }
+            (rigor_parse::RescueReference::Index, _) => {
+                for (name, _, _) in &clause.index_writes {
+                    if let Some(existing) = bound.local(name) {
+                        if let Some(widened) =
+                            self.typer
+                                .widen_mutated_binding(existing, "[]=", &[], self.interner)
+                        {
+                            bound = rebind_preserving_decline(&bound, name, widened);
+                        }
+                    }
+                }
+            }
+            (rigor_parse::RescueReference::Other, _) => {
+                // The parse layer preserves the target kind but the port has
+                // no binding transition for further Prism target forms. Keep
+                // the bit rather than pretending the arm entry is exact.
+                bound = bound.with_declined();
+            }
+            _ => {}
+        }
+        bound
+    }
+
+    /// `eval_retried_begin` (statement_evaluator.rb:3206). The first widening
+    /// keeps literals; if the closing pass still moves a binding, a second
+    /// widening maps value-pinned and shape carriers to their nominal
+    /// envelopes and the resulting pass is taken as converged.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_retried_begin(
+        &mut self,
+        body: &[NodeId],
+        main_body: &[NodeId],
+        ensure_body: &[NodeId],
+        has_else: bool,
+        clauses: &[rigor_parse::RescueClause],
+        entry: &Scope,
+        edge: &Rc<RefCell<exception_flow::RetryEdge>>,
+    ) -> Option<(TypeId, Scope, Vec<RescueArm>)> {
+        let mut weighed = HashMap::new();
+        let literal = self.widen_entry_for_retry(entry, edge, false, &mut weighed)?;
+
+        let closing = exception_flow::RetryEdge::fresh(edge);
+        let result = self.eval_begin_paths(
+            body,
+            main_body,
+            ensure_body,
+            has_else,
+            clauses,
+            &literal,
+            Some(&closing),
+        );
+        let mut closing_weighed = HashMap::new();
+        if self
+            .widen_entry_for_retry(&literal, &closing, false, &mut closing_weighed)
+            .is_none()
+        {
+            return Some(result);
+        }
+
+        let merged = exception_flow::RetryEdge::merged(edge, &closing);
+        let mut envelope_weighed = HashMap::new();
+        let widened = self
+            .widen_entry_for_retry(entry, &merged, true, &mut envelope_weighed)
+            .unwrap_or_else(|| literal.clone());
+        Some(self.eval_begin_paths(
+            body,
+            main_body,
+            ensure_body,
+            has_else,
+            clauses,
+            &widened,
+            None,
+        ))
+    }
+
+    /// `widen_entry_for_retry` (statement_evaluator.rb:3235). Returns `None`
+    /// when no re-entered binding moved.
+    fn widen_entry_for_retry(
+        &mut self,
+        entry: &Scope,
+        edge: &Rc<RefCell<exception_flow::RetryEdge>>,
+        envelope: bool,
+        weighed: &mut HashMap<String, HashSet<TypeId>>,
+    ) -> Option<Scope> {
+        let (raise_scopes, retry_scopes, body_writes) = {
+            let edge = edge.borrow();
+            (
+                edge.raise_scopes.clone(),
+                edge.retry_scopes.clone(),
+                edge.body_writes.clone(),
+            )
+        };
+        let mut widened = entry.clone();
+        let mut changed = false;
+        for scope in &retry_scopes {
+            let (next, did) = self.absorb_retry_rebinds(
+                widened,
+                scope,
+                entry,
+                &body_writes,
+                false,
+                envelope,
+                weighed,
+            );
+            widened = next;
+            changed |= did;
+        }
+        for scope in &raise_scopes {
+            let (next, did) = self.absorb_retry_rebinds(
+                widened,
+                scope,
+                entry,
+                &body_writes,
+                true,
+                envelope,
+                weighed,
+            );
+            widened = next;
+            changed |= did;
+        }
+        changed.then_some(widened)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn absorb_retry_rebinds(
+        &mut self,
+        accumulator: Scope,
+        post_scope: &Scope,
+        entry: &Scope,
+        body_writes: &HashSet<String>,
+        bound_on_entry: bool,
+        envelope: bool,
+        weighed: &mut HashMap<String, HashSet<TypeId>>,
+    ) -> (Scope, bool) {
+        let mut changed = false;
+        let mut acc = self.absorb_retry_kind_rebinds(
+            accumulator,
+            post_scope,
+            entry,
+            body_writes,
+            bound_on_entry,
+            envelope,
+            weighed,
+            RetryKind::Local,
+            &mut changed,
+        );
+        acc = self.absorb_retry_kind_rebinds(
+            acc,
+            post_scope,
+            entry,
+            body_writes,
+            bound_on_entry,
+            envelope,
+            weighed,
+            RetryKind::Ivar,
+            &mut changed,
+        );
+        (acc, changed)
+    }
+
+    /// One half of `absorb_retry_rebinds` (`:local` or `:ivar`).
+    #[allow(clippy::too_many_arguments)]
+    fn absorb_retry_kind_rebinds(
+        &mut self,
+        mut accumulator: Scope,
+        post_scope: &Scope,
+        entry: &Scope,
+        body_writes: &HashSet<String>,
+        bound_on_entry: bool,
+        envelope: bool,
+        weighed: &mut HashMap<String, HashSet<TypeId>>,
+        kind: RetryKind,
+        changed: &mut bool,
+    ) -> Scope {
+        let mut names = BTreeSet::new();
+        for (name, _) in kind.entries(entry) {
+            names.insert(name);
+        }
+        if !bound_on_entry {
+            for (name, _) in kind.entries(post_scope) {
+                names.insert(name);
+            }
+        }
+        for name in names {
+            let Some(post) = kind.binding(post_scope, &name) else {
+                continue;
+            };
+            let pre = kind.binding(entry, &name);
+            let seen = weighed.entry(name.clone()).or_default();
+            if !seen.insert(post) || pre == Some(post) {
+                continue;
+            }
+            let current = kind.binding(&accumulator, &name);
+            if current.is_some_and(|current| self.retry_binding_accepted(current, post))
+                || (current.is_none() && body_writes.contains(&name))
+            {
+                continue;
+            }
+            let widened = self.retry_widened_type(current, post, kind, envelope);
+            accumulator = kind.rebind(&accumulator, &name, widened);
+            *changed = true;
+        }
+        accumulator
+    }
+
+    /// `retry_binding_accepted?`: Dynamic anywhere in the edge type can be
+    /// any value and is covered only by an accumulated Dynamic member;
+    /// otherwise the port uses the static subtype relation as its acceptance
+    /// approximation (the gradual `Acceptance` lattice is not yet ported).
+    fn retry_binding_accepted(&self, current: TypeId, post: TypeId) -> bool {
+        if self.carries_dynamic(post) {
+            return union_members(self.interner, current)
+                .iter()
+                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)));
+        }
+        current == post || subtype(self.interner, post, current).certainty == Certainty::Yes
+    }
+
+    fn carries_dynamic(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Dynamic(_) => true,
+            Type::Union(members) => members.iter().any(|&member| self.carries_dynamic(member)),
+            Type::Nominal { args, .. } => args.iter().any(|&arg| self.carries_dynamic(arg)),
+            Type::Tuple(elements) => elements
+                .iter()
+                .any(|&element| self.carries_dynamic(element)),
+            Type::HashShape(members, _) => members
+                .iter()
+                .any(|member| self.carries_dynamic(member.value)),
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                self.carries_dynamic(*base)
+            }
+            _ => false,
+        }
+    }
+
+    /// `retry_widened_type` (statement_evaluator.rb:3411). A local introduced
+    /// only inside a retrying arm is nil on the first entry; an ivar's first
+    /// value is unknown and therefore takes the rebind alone.
+    fn retry_widened_type(
+        &mut self,
+        current: Option<TypeId>,
+        post: TypeId,
+        kind: RetryKind,
+        envelope: bool,
+    ) -> TypeId {
+        let rebind = if envelope {
+            self.nominal_envelope_for(post)
+        } else {
+            post
+        };
+        let Some(current) = current else {
+            return if matches!(kind, RetryKind::Ivar) {
+                rebind
+            } else {
+                combinator_union(self.interner, self.interner.nil(), rebind)
+            };
+        };
+        let joined = combinator_union(self.interner, current, rebind);
+        if envelope {
+            self.nominal_envelope_for(joined)
+        } else {
+            joined
+        }
+    }
+
+    /// `nominal_envelope_for` (statement_evaluator.rb:3427): constants widen
+    /// to their class nominal except nil/true/false, and literal collection
+    /// carriers erase through the shared mutation widening. Union members are
+    /// widened individually.
+    fn nominal_envelope_for(&mut self, ty: TypeId) -> TypeId {
+        let members = union_members(self.interner, ty);
+        let mut out = self.interner.bottom();
+        for member in members {
+            let widened = self.nominal_envelope_member(member);
+            out = combinator_union(self.interner, out, widened);
+        }
+        out
+    }
+
+    fn nominal_envelope_member(&mut self, member: TypeId) -> TypeId {
+        match self.interner.get(member).clone() {
+            Type::Constant(scalar) => {
+                let class_name = match scalar {
+                    Scalar::Nil | Scalar::Bool(_) => return member,
+                    Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
+                    Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
+                    Scalar::Sym(_) => "Symbol",
+                    Scalar::Float(_) => "Float",
+                };
+                self.typer.nominal_or_untyped(class_name, self.interner)
+            }
+            Type::Tuple(_) | Type::HashShape(_, _) => self
+                .typer
+                .shape_erased_nominal(self.interner, member)
+                .unwrap_or(member),
+            _ => member,
+        }
+    }
+
+    /// `eval_begin_ensure` + `eval_ensure` (statement_evaluator.rb:2819/:3474).
+    /// The widened pass is the recorded one because exception-state reads in
+    /// the clause may observe a raise path; the scope returned to the code
+    /// after the begin is always the plain exit-scope pass — that code runs
+    /// only when the begin and its ensure completed normally.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_begin_ensure(
+        &mut self,
+        main_body: &[NodeId],
+        body: &[NodeId],
+        ensure_body: &[NodeId],
+        has_else: bool,
+        clauses: &[rigor_parse::RescueClause],
+        exit_scope: &Scope,
+        marks: (Option<usize>, Option<usize>),
+    ) -> Scope {
+        self.carry_jumps_through_ensure(ensure_body, marks);
+
+        let mut sources = main_body.to_vec();
+        if has_else {
+            sources.extend(
+                begin_else_body(body, main_body, ensure_body, clauses)
+                    .iter()
+                    .copied(),
+            );
+        }
+        for clause in clauses {
+            sources.extend(clause.exceptions.iter().copied());
+            sources.extend(clause.body.iter().copied());
+        }
+        let writes = exception_flow::clause_writes(self.ast, &sources);
+        let widened = exception_flow::widen_clause_entry(
+            self.ast,
+            exit_scope,
+            Some(&writes),
+            ensure_body,
+            self.interner,
+        );
+        if let Some(widened) = widened {
+            // Populate the per-node table from the widened entry, then run
+            // the plain continuation pass without overwriting those entries.
+            self.eval_ensure_body(ensure_body, &widened);
+            self.evaluate_ensure_unrecorded(ensure_body, exit_scope).1
+        } else {
+            self.eval_ensure_body(ensure_body, exit_scope).1
+        }
+    }
+
+    fn evaluate_ensure_unrecorded(&mut self, body: &[NodeId], scope: &Scope) -> (TypeId, Scope) {
+        let previous = self.record_scopes;
+        self.record_scopes = false;
+        let result = self.eval_ensure_body(body, scope);
+        self.record_scopes = previous;
+        result
+    }
+
+    /// The `EnsureNode` handler proper: error info and last status are
+    /// forgotten on entry, a bound `$_` enters as untyped, and each is
+    /// restored on the fall-through exit under the reference's rules.
+    fn eval_ensure_body(&mut self, body: &[NodeId], scope: &Scope) -> (TypeId, Scope) {
+        let mut entry = scope.forget_error_info().forget_last_status();
+        let line = scope.global("$_");
+        if line.is_some() {
+            entry = entry.untyped_last_line(self.interner);
+        }
+        let (ty, after) = self.eval_statements(body, &entry);
+        let mut after = after;
+        if let Some(line_type) = line {
+            let keeps_line = after
+                .global("$_")
+                .is_some_and(|ty| exception_flow::is_untyped(self.interner, ty))
+                && !self.typer.scan_last_line_setters(self.ast, body);
+            if keeps_line {
+                after = after.with_global("$_", line_type);
+            }
+        }
+        let mut restored = exception_flow::restore_error_info(&after, scope);
+        if let Some(status) = scope.global("$?") {
+            restored = restored.with_global("$?", status);
+        }
+        (ty, restored)
+    }
+
+    /// `carry_jumps_through_ensure`: a next/break recorded inside a begin
+    /// leaves only after the ensure has run, so each collected jump scope is
+    /// carried through the clause without overwriting the fall-through's
+    /// per-node records.
+    fn carry_jumps_through_ensure(
+        &mut self,
+        ensure_body: &[NodeId],
+        marks: (Option<usize>, Option<usize>),
+    ) {
+        if let Some(mark) = marks.0 {
+            self.carry_one_sink_through_ensure(ensure_body, mark, true);
+        }
+        if let Some(mark) = marks.1 {
+            self.carry_one_sink_through_ensure(ensure_body, mark, false);
+        }
+    }
+
+    fn carry_one_sink_through_ensure(&mut self, ensure_body: &[NodeId], mark: usize, next: bool) {
+        let len = if next {
+            self.next_scope_sink.as_ref().map(Vec::len).unwrap_or(0)
+        } else {
+            self.break_scope_sink.as_ref().map(Vec::len).unwrap_or(0)
+        };
+        for index in mark..len {
+            let (jump, jump_scope) = if next {
+                self.next_scope_sink.as_ref().unwrap()[index].clone()
+            } else {
+                self.break_scope_sink.as_ref().unwrap()[index].clone()
+            };
+            let (_, after) = self.evaluate_ensure_unrecorded(ensure_body, &jump_scope);
+            if next {
+                if let Some(sink) = &mut self.next_scope_sink {
+                    sink[index] = (jump, after);
+                }
+            } else if let Some(sink) = &mut self.break_scope_sink {
+                sink[index] = (jump, after);
+            }
+        }
+    }
+
+    /// `eval_rescue_modifier` (statement_evaluator.rb:4525) as far as the
+    /// lowered recovery carrier exposes the two operands. For the ordinary
+    /// form the carrier has one recovered node per side and this is the
+    /// reference shape; a composite operand lowered as several recoverable
+    /// children is evaluated as that ordered operand sequence, which is the
+    /// explicit recovery-carrier approximation rather than a silently
+    /// declined rescue edge.
+    fn eval_rescue_modifier(
+        &mut self,
+        node: NodeId,
+        body: &[NodeId],
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let fallback_span = self.ast.rescue_modifier_fallback(node);
+        let mut expression = Vec::new();
+        let mut fallback = Vec::new();
+        for &child in body {
+            let span = self.ast.get(child).span();
+            if fallback_span.is_some_and(|fallback| fallback.0 <= span.0 && span.1 <= fallback.1) {
+                fallback.push(child);
+            } else {
+                expression.push(child);
+            }
+        }
+        // Pure literals are not recoverable children, so a fallback such as
+        // `rescue nil` can have no lowered node at all. That is not a missing
+        // edge: the literal has no scope effect, and evaluating the empty
+        // recovered slice is exactly the no-write fallback path. What the
+        // arena cannot reconstruct is the operand VALUE tree, so the
+        // modifier's type below is deliberately untyped rather than a false
+        // precise union assembled from recovered fragments.
+
+        let marks = self.sink_positions();
+        let (expression_type, after_expression) = self.eval_statements(&expression, scope);
+        let writes = exception_flow::clause_writes(self.ast, &expression);
+        let joined = scope.join_with_nil_injection(&after_expression, self.interner);
+        let widened = exception_flow::widen_clause_entry(
+            self.ast,
+            &joined,
+            Some(&writes),
+            &fallback,
+            self.interner,
+        )
+        .unwrap_or_else(|| joined.clone());
+        let standard_error = self
+            .typer
+            .nominal_or_untyped("StandardError", self.interner);
+        let arm_entry = self.error_info_entry(&widened, standard_error, &fallback, None);
+        let (fallback_type, after_rescue) = self.eval_statements(&fallback, &arm_entry);
+        let after = if exits::branch_unconditionally_exits_body(self.ast, &fallback) {
+            after_expression.clone()
+        } else {
+            after_expression.join_with_nil_injection(&after_rescue, self.interner)
+        };
+        let _ = (expression_type, fallback_type);
+        let ty = self.interner.untyped();
+        self.restore_error_info_in_sinks_since(scope, marks);
+        (ty, exception_flow::restore_error_info(&after, scope))
     }
 
     /// `eval_next` / `eval_break` (statement_evaluator.rb:9562/:9594), reduced
@@ -3808,6 +4788,8 @@ mod tests {
             unmodeled_effects: HashMap::new(),
             record_scopes: true,
             loop_shadow: true,
+            exception_shadow: true,
+            raise_frames: Vec::new(),
             next_scope_sink: None,
             break_scope_sink: None,
             break_value_sink: None,
@@ -4435,4 +5417,162 @@ end
         );
     }
 
+
+    #[test]
+    fn rescue_joins_the_primary_and_live_arm_scopes() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "x = \"a\"\nbegin\n  x = \"b\"\n  raise\nrescue\n  x = \"t\"\nend\nx\n",
+        );
+        let x = local_type(&evaluation, "x").expect("x bound after begin");
+        assert!(
+            has_constant_str(&interner, x, "b"),
+            "primary write joins: {:?}",
+            interner.get(x)
+        );
+        assert!(
+            has_constant_str(&interner, x, "t"),
+            "rescue write joins: {:?}",
+            interner.get(x)
+        );
+        assert!(
+            !has_constant_str(&interner, x, "a"),
+            "the entry was overwritten on both live paths"
+        );
+    }
+
+    #[test]
+    fn rescue_clause_entry_widens_a_mentioned_body_write() {
+        let (interner, ast, evaluation) =
+            evaluate_source("y = \"a\"\nbegin\n  y = \"b\"\n  raise\nrescue\n  y\nend\n");
+        let read = *read_nodes(&ast, "y").last().expect("rescue reads y");
+        let scope = evaluation.table.get(read).expect("rescue read recorded");
+        let y = scope.local("y").expect("y visible in rescue");
+        assert!(
+            has_dynamic(&interner, y),
+            "a body write the clause mentions enters as Dynamic[top]: {:?}",
+            interner.get(y)
+        );
+    }
+
+    #[test]
+    fn rescue_clause_keeps_a_single_unmentioned_body_write_for_the_join() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("x = \"a\"\nbegin\n  x = \"b\"\n  raise\nrescue\n  nil\nend\nx\n");
+        let x = local_type(&evaluation, "x").expect("x bound after begin");
+        assert!(
+            has_constant_str(&interner, x, "a"),
+            "the rescue path keeps entry"
+        );
+        assert!(
+            has_constant_str(&interner, x, "b"),
+            "the primary path keeps the body write"
+        );
+    }
+
+    #[test]
+    fn rescue_reference_binds_the_exception_inside_the_clause() {
+        let (interner, ast, evaluation) =
+            evaluate_source("begin\n  raise\nrescue => e\n  e\nend\ne\n");
+        let inside = *read_nodes(&ast, "e").first().expect("clause reads e");
+        let scope = evaluation.table.get(inside).expect("clause read recorded");
+        let e = scope.local("e").expect("e bound in the clause");
+        assert!(
+            has_nominal(&interner, e, "StandardError", &CoreIndex::new()),
+            "bare rescue binds StandardError: {:?}",
+            interner.get(e)
+        );
+        let after = local_type(&evaluation, "e").expect("e observable after begin");
+        assert!(
+            has_nil(&interner, after),
+            "the no-raise primary path nil-injects e"
+        );
+        assert!(has_nominal(
+            &interner,
+            after,
+            "StandardError",
+            &CoreIndex::new()
+        ));
+    }
+
+    #[test]
+    fn nonlocal_rescue_reference_threads_through_an_alias() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("begin\n  raise\nrescue => @err\n  x = @err\nend\nx\n");
+        let x = local_type(&evaluation, "x").expect("x bound after begin");
+        assert!(has_nominal(
+            &interner,
+            x,
+            "StandardError",
+            &CoreIndex::new()
+        ));
+        assert!(has_nil(&interner, x), "the primary path nil-injects x");
+    }
+
+    #[test]
+    fn ensure_layers_only_its_own_writes_on_the_joined_exit() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "x = \"a\"\ny = nil\nbegin\n  x = \"b\"\n  raise\nrescue\n  x = \"t\"\nensure\n  y = \"n\"\nend\nx\ny\n",
+        );
+        let x = local_type(&evaluation, "x").expect("x bound after begin");
+        assert!(has_constant_str(&interner, x, "b"));
+        assert!(has_constant_str(&interner, x, "t"));
+        let y = local_type(&evaluation, "y").expect("y bound after begin");
+        assert!(
+            has_constant_str(&interner, y, "n"),
+            "ensure write survives: {:?}",
+            interner.get(y)
+        );
+    }
+
+    #[test]
+    fn retry_widening_converges_a_compounding_counter_to_its_envelope() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "tries = 0\nbegin\n  tries += 1\n  raise\nrescue\n  retry\nend\ntries\n",
+        );
+        let tries = local_type(&evaluation, "tries").expect("tries bound after begin");
+        assert!(
+            has_nominal(&interner, tries, "Integer", &CoreIndex::new()),
+            "retry widening reaches the Integer envelope: {:?}",
+            interner.get(tries)
+        );
+        assert!(
+            !has_constant_int(&interner, tries, 0),
+            "the first-pass pin did not survive"
+        );
+    }
+
+    #[test]
+    fn rescue_modifier_joins_the_expression_and_fallback_edges() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("u = \"x\"\nv = (u = \"s\") rescue \"f\"\nu\n");
+        let u = local_type(&evaluation, "u").expect("u bound after rescue modifier");
+        assert!(
+            has_constant_str(&interner, u, "s"),
+            "expression write survives"
+        );
+        assert!(
+            has_constant_str(&interner, u, "x"),
+            "fallback edge keeps the entry binding"
+        );
+    }
+
+    #[test]
+    fn begin_restores_the_entry_error_info_frame() {
+        let outer = Type::Constant(Scalar::Str("outer".to_string()));
+        let (interner, _ast, evaluation) =
+            evaluate_source_with_seed("begin\n  raise\nrescue => e\n  e\nend\n", |interner| {
+                let outer = interner.intern(outer.clone());
+                Scope::new(interner).with_global("$!", outer)
+            });
+        let restored = evaluation
+            .exit
+            .global("$!")
+            .expect("$! is restored after the begin");
+        assert_eq!(
+            interner.get(restored),
+            &Type::Constant(Scalar::Str("outer".to_string())),
+            "the rescue frame's $! does not escape the begin"
+        );
+        assert_eq!(evaluation.exit.global("$@"), None);
+    }
 }

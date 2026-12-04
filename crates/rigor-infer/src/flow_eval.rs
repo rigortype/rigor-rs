@@ -7650,7 +7650,7 @@ impl<'i> Typer<'i> {
 
     /// The lowered forms of `LastLine.may_set?`. Use syntax, not liveness:
     /// the oracle checks possible setters even in an arm that folds away.
-    fn scan_last_line_setters(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
+    pub(crate) fn scan_last_line_setters(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
         self.scan_last_line_setters_mode(ast, body, true)
     }
 
@@ -7906,7 +7906,7 @@ impl<'i> Typer<'i> {
     /// an `Exception` instance contributes `Dynamic[top]` — a module with a
     /// custom `===`, a non-exception class, or an unresolved name may match
     /// something outside the nominal class.
-    fn rescued_error_type(&self, ast: &LoweredAst, exception: TypeId, interner: &mut Interner) -> TypeId {
+    pub(crate) fn rescued_error_type(&self, ast: &LoweredAst, exception: TypeId, interner: &mut Interner) -> TypeId {
         let members: Vec<TypeId> = match interner.get(exception) {
             Type::Union(members) => members.clone(),
             _ => vec![exception],
@@ -8008,7 +8008,7 @@ impl<'i> Typer<'i> {
         }
     }
 
-    fn error_info_backtrace_type(&self, interner: &mut Interner) -> TypeId {
+    pub(crate) fn error_info_backtrace_type(&self, interner: &mut Interner) -> TypeId {
         let string = self.nominal_or_untyped("String", interner);
         match self.index.class_id("Array") {
             Some(class) => interner.intern(Type::Nominal { class, args: vec![string] }),
@@ -8019,7 +8019,7 @@ impl<'i> Typer<'i> {
     /// `ErrorInfo.guarded?` over the lowered clause body: `$!` (or the
     /// clause's `=> e`, the same object) under a class guard the port does
     /// not narrow jointly means the bound `$!` would contradict the guard.
-    fn error_info_guarded(&self, ast: &LoweredAst, body: &[NodeId], reference: Option<&str>) -> bool {
+    pub(crate) fn error_info_guarded(&self, ast: &LoweredAst, body: &[NodeId], reference: Option<&str>) -> bool {
         let mut pending = body.to_vec();
         while let Some(id) = pending.pop() {
             let node = ast.get(id);
@@ -8051,7 +8051,7 @@ impl<'i> Typer<'i> {
         }
     }
 
-    fn error_info_backtrace_read(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
+    pub(crate) fn error_info_backtrace_read(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
         let mut pending = body.to_vec();
         while let Some(id) = pending.pop() {
             let node = ast.get(id);
@@ -8063,7 +8063,7 @@ impl<'i> Typer<'i> {
         false
     }
 
-    fn error_info_calls_set_backtrace(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
+    pub(crate) fn error_info_calls_set_backtrace(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
         let mut pending = body.to_vec();
         while let Some(id) = pending.pop() {
             let node = ast.get(id);
