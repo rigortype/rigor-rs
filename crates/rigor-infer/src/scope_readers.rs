@@ -23,13 +23,23 @@ use std::collections::HashMap;
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, Type, TypeId};
 
-use crate::{Typer, evaluator::evaluate_program_without_loop_shadow, narrowing::type_of_in_scope};
+use crate::{
+    Typer,
+    evaluator::{evaluate_program, evaluate_program_without_loop_shadow},
+    narrowing::type_of_in_scope,
+};
 
 /// Compile-time owner of the S6 switch. Unlike the dark S2b exit-evaluator
 /// switch, this one is default-on: the legacy walkers remain in the tree for
 /// comparison and bisection, but production readers must not consult them
 /// while this is `true`.
 pub const SCOPE_READERS_SWITCH_DEFAULT: bool = true;
+
+/// Compile-time owner of the S8 switch: production scope readers evaluate
+/// with the S7 loop machine (`evaluate_program`) rather than the pre-S7
+/// declined/default loop arm. Default-on like the S6 switch; the const-false
+/// path is the bisection/fallback comparison only.
+pub const LOOP_READERS_SWITCH_DEFAULT: bool = true;
 
 /// The two snapshot tables production rules consume. Both are keyed exactly
 /// like their legacy predecessors: always-truthy by the `if`/`unless` node,
@@ -46,14 +56,27 @@ pub fn scope_readings(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> ScopeReadings {
-    let evaluation = evaluate_program_without_loop_shadow(ast, typer, interner);
+    let evaluation = if LOOP_READERS_SWITCH_DEFAULT {
+        evaluate_program(ast, typer, interner)
+    } else {
+        evaluate_program_without_loop_shadow(ast, typer, interner)
+    };
     let mut always_truthy_types = HashMap::new();
     let mut nil_receiver_arms = HashMap::new();
 
     for (id, node) in ast.iter() {
         match node {
             Node::If { predicate, .. } => {
-                if lexically_in_iterated_or_deferred(ast, *predicate) {
+                // The reference never reports always-truthy inside a loop
+                // body either (probed: `x = 1; while c; if x; end; end` and
+                // the loop-invariant `d` twin are both silent on the oracle),
+                // so the iterated-body exclusion stays unconditional under
+                // the switch. What the loop machine changes is the scope at
+                // positions inside or after the loop, not this reachability
+                // envelope.
+                if lexically_in_iterated(ast, *predicate)
+                    || lexically_in_deferred_closure(ast, *predicate)
+                {
                     continue;
                 }
                 let Some(scope) = evaluation.table.get(id) else {
@@ -246,23 +269,33 @@ fn scope_independent_immutable(ast: &LoweredAst, node: &Node) -> bool {
     }
 }
 
-/// The same syntactic exclusion the legacy always-truthy walker applied:
-/// predicates inside a loop body or a block/lambda body are not read as
-/// straight-line scope facts. This is a reachability envelope only, not flow
-/// evidence; copying it here keeps the rule's ownership of the gate explicit.
-fn lexically_in_iterated_or_deferred(ast: &LoweredAst, id: NodeId) -> bool {
+/// The syntactic exclusion the legacy always-truthy walker applied to loop
+/// bodies. S8's loop machine evaluates the converged body exactly as the
+/// reference's `BodyFixpoint` passes do, so with [`LOOP_READERS_SWITCH_DEFAULT`]
+/// on these predicates are read from the table like any other; the envelope
+/// remains only for the const-false fallback path.
+fn lexically_in_iterated(ast: &LoweredAst, id: NodeId) -> bool {
     let (start, _) = ast.get(id).span();
     ast.iterated_body_spans()
         .iter()
         .any(|&(s, e)| s < start && start < e)
-        || ast.iter().any(|(_, n)| match n {
-            Node::Call {
-                block_span: Some((s, e)),
-                ..
-            } => *s < start && start < *e,
-            Node::Lambda { span: (s, e), .. } => *s < start && start < *e,
-            _ => false,
-        })
+}
+
+/// The syntactic exclusion the legacy always-truthy walker applied to
+/// block/lambda bodies: closure scope is S12 machinery the evaluator still
+/// defers, so these predicates are not read as straight-line scope facts.
+/// This is a reachability envelope only, not flow evidence; copying it here
+/// keeps the rule's ownership of the gate explicit.
+fn lexically_in_deferred_closure(ast: &LoweredAst, id: NodeId) -> bool {
+    let (start, _) = ast.get(id).span();
+    ast.iter().any(|(_, n)| match n {
+        Node::Call {
+            block_span: Some((s, e)),
+            ..
+        } => *s < start && start < *e,
+        Node::Lambda { span: (s, e), .. } => *s < start && start < *e,
+        _ => false,
+    })
 }
 
 #[cfg(test)]
