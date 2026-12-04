@@ -45,26 +45,6 @@ fn embedded_load_is_non_stub_and_method_parity() {
 /// loads in EVERY run. Without them rigor-rs's surface is strictly weaker
 /// than the oracle's and reports methods the oracle resolves — measured on
 /// rigor-survey as `::DidYouMean.formatter`.
-
-/// The Hash key-predicate overloads keep their verbatim `bool` return form —
-/// the shred rigor-infer reads to answer the reference's `true | false`
-/// (`bool`) carrier instead of collapsing the non-class return to Dynamic.
-#[test]
-fn hash_key_predicates_retain_bool_return_form() {
-    let idx = CoreData::load();
-    for method in ["key?", "has_key?", "member?", "include?"] {
-        let overloads = idx
-            .method_overloads("Hash", method)
-            .unwrap_or_else(|| panic!("Hash#{method} overloads"));
-        assert!(!overloads.is_empty());
-        assert!(
-            overloads.iter().all(|o| o.return_form == "bool"),
-            "Hash#{method} return forms: {:?}",
-            overloads.iter().map(|o| &o.return_form).collect::<Vec<_>>()
-        );
-    }
-}
-
 #[test]
 fn embedded_overlay_is_loaded() {
     assert!(
@@ -86,6 +66,25 @@ fn embedded_overlay_is_loaded() {
         !EMBEDDED_RBS.iter().any(|(p, _)| p.contains("overlay/vendored_gem_sigs/prism")),
         "prism supplement must stay out of the overlay"
     );
+}
+
+/// The Hash key-predicate overloads keep their verbatim `bool` return form —
+/// the shred rigor-infer reads to answer the reference's `true | false`
+/// (`bool`) carrier instead of collapsing the non-class return to Dynamic.
+#[test]
+fn hash_key_predicates_retain_bool_return_form() {
+    let idx = CoreData::load();
+    for method in ["key?", "has_key?", "member?", "include?"] {
+        let overloads = idx
+            .method_overloads("Hash", method)
+            .unwrap_or_else(|| panic!("Hash#{method} overloads"));
+        assert!(!overloads.is_empty());
+        assert!(
+            overloads.iter().all(|o| o.return_form == "bool"),
+            "Hash#{method} return forms: {:?}",
+            overloads.iter().map(|o| &o.return_form).collect::<Vec<_>>()
+        );
+    }
 }
 
 /// The `e59b7b89` re-sync's three new `data/core_overlay/` files parse (a
