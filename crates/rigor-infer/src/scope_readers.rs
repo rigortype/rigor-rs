@@ -23,7 +23,11 @@ use std::collections::HashMap;
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, Type, TypeId};
 
-use crate::{Typer, evaluator::evaluate_program_without_loop_shadow, narrowing::type_of_in_scope};
+use crate::{
+    Typer,
+    evaluator::{LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program, evaluate_program_without_loop_shadow},
+    narrowing::type_of_in_scope,
+};
 
 /// Compile-time owner of the S6 switch. Unlike the dark S2b exit-evaluator
 /// switch, this one is default-on: the legacy walkers remain in the tree for
@@ -46,14 +50,42 @@ pub fn scope_readings(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> ScopeReadings {
-    let evaluation = evaluate_program_without_loop_shadow(ast, typer, interner);
+    let evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
+        evaluate_program(ast, typer, interner)
+    } else {
+        evaluate_program_without_loop_shadow(ast, typer, interner)
+    };
+    // ADR-0047 S8 — the nil receiver stays on the pre-S7 evaluation for
+    // now: the loop machine types content mutation inside a loop faithfully
+    // (an `"abc" | String` carrier union, oracle-exact for the carrier), and
+    // the element reads downstream of it decline to `Dynamic` where the
+    // pre-S7 over-widening accidentally produced the reference's nil-union.
+    // That precision is S11a's union `[]` dispatch joined with S11c's
+    // content join — until those land, flipping this reader is a coverage
+    // regression on the `for s[0] in …` family (probed against the oracle;
+    // see the string_index tests). The reader keeps the dark evaluation's
+    // evidence, which is exactly what master produced.
+    let nil_evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
+        Some(evaluate_program_without_loop_shadow(ast, typer, interner))
+    } else {
+        None
+    };
     let mut always_truthy_types = HashMap::new();
     let mut nil_receiver_arms = HashMap::new();
 
     for (id, node) in ast.iter() {
         match node {
             Node::If { predicate, .. } => {
-                if lexically_in_iterated_or_deferred(ast, *predicate) {
+                // The reference never reports always-truthy inside a loop
+                // body either (probed: `x = 1; while c; if x; end; end` and
+                // the loop-invariant `d` twin are both silent on the oracle),
+                // so the iterated-body exclusion stays unconditional under
+                // the switch. What the loop machine changes is the scope at
+                // positions inside or after the loop, not this reachability
+                // envelope.
+                if lexically_in_iterated(ast, *predicate)
+                    || lexically_in_deferred_closure(ast, *predicate)
+                {
                     continue;
                 }
                 let Some(scope) = evaluation.table.get(id) else {
@@ -82,10 +114,11 @@ pub fn scope_readings(
                 let Node::LocalVariableRead { name, .. } = ast.get(*receiver) else {
                     continue;
                 };
-                let Some(scope) = evaluation
+                let nil_table = nil_evaluation.as_ref().unwrap_or(&evaluation);
+                let Some(scope) = nil_table
                     .table
                     .get(id)
-                    .or_else(|| evaluation.table.get(*receiver))
+                    .or_else(|| nil_table.table.get(*receiver))
                 else {
                     continue;
                 };
@@ -246,23 +279,32 @@ fn scope_independent_immutable(ast: &LoweredAst, node: &Node) -> bool {
     }
 }
 
-/// The same syntactic exclusion the legacy always-truthy walker applied:
-/// predicates inside a loop body or a block/lambda body are not read as
-/// straight-line scope facts. This is a reachability envelope only, not flow
-/// evidence; copying it here keeps the rule's ownership of the gate explicit.
-fn lexically_in_iterated_or_deferred(ast: &LoweredAst, id: NodeId) -> bool {
+/// The syntactic exclusion the legacy always-truthy walker applied to loop
+/// bodies. Probing the oracle shows the reference itself never fires
+/// always-truthy inside a loop body, so this reachability envelope is
+/// reference behaviour, not a port limitation, and stays under the S8 switch.
+fn lexically_in_iterated(ast: &LoweredAst, id: NodeId) -> bool {
     let (start, _) = ast.get(id).span();
     ast.iterated_body_spans()
         .iter()
         .any(|&(s, e)| s < start && start < e)
-        || ast.iter().any(|(_, n)| match n {
-            Node::Call {
-                block_span: Some((s, e)),
-                ..
-            } => *s < start && start < *e,
-            Node::Lambda { span: (s, e), .. } => *s < start && start < *e,
-            _ => false,
-        })
+}
+
+/// The syntactic exclusion the legacy always-truthy walker applied to
+/// block/lambda bodies: closure scope is S12 machinery the evaluator still
+/// defers, so these predicates are not read as straight-line scope facts.
+/// This is a reachability envelope only, not flow evidence; copying it here
+/// keeps the rule's ownership of the gate explicit.
+fn lexically_in_deferred_closure(ast: &LoweredAst, id: NodeId) -> bool {
+    let (start, _) = ast.get(id).span();
+    ast.iter().any(|(_, n)| match n {
+        Node::Call {
+            block_span: Some((s, e)),
+            ..
+        } => *s < start && start < *e,
+        Node::Lambda { span: (s, e), .. } => *s < start && start < *e,
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -308,8 +350,35 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_narrowing_poisons_only_the_relevant_local() {
+    fn equality_narrowing_is_supported_now() {
+        // `!=` against a singleton literal is in the ported catalogue, so
+        // the guard narrows instead of poisoning: the guarded call reads
+        // `x` as exactly `1` (the oracle agrees — it reports the
+        // undefined-method there), and `y` reads nil-able through the
+        // safe-navigation assignment exactly as the oracle's
+        // possible-nil-receiver does.
         let src = "x = c ? 1 : nil\nif x != nil\n  x.upcase\nend\ny = x&.to_s\ny.upcase\n";
+        let (_interner, ast, readings) = readings(src);
+        let mut upcase_calls = ast
+            .iter()
+            .filter(|(_, node)| matches!(node, Node::Call { method, .. } if method == "upcase"));
+        let guarded = upcase_calls
+            .next()
+            .map(|(id, _)| id)
+            .expect("guarded upcase");
+        let unguarded = upcase_calls
+            .next()
+            .map(|(id, _)| id)
+            .expect("safe-nav upcase");
+        assert!(!readings.nil_receiver_arms.contains_key(&guarded));
+        assert!(readings.nil_receiver_arms.contains_key(&unguarded));
+    }
+
+    #[test]
+    fn unsupported_narrowing_poisons_only_the_relevant_local() {
+        // `respond_to?` is outside the ported catalogue, so the guard still
+        // poisons `x` exactly as `!=` did before equality narrowing landed.
+        let src = "x = c ? 1 : nil\nif x.respond_to?(:upcase)\n  x.upcase\nend\ny = x&.to_s\ny.upcase\n";
         let (_interner, ast, readings) = readings(src);
         let mut upcase_calls = ast
             .iter()

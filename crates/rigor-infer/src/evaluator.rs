@@ -33,6 +33,13 @@ use crate::{
     version_guard,
 };
 
+/// Compile-time owner of the F1 S8 switch (#1146): production loop consumers
+/// read the evaluator's converged loop scopes instead of the legacy loop-cap
+/// / loop_edges / jump-loop overlay machinery. Default-on like the S6
+/// reader switch; the const-false path keeps the pre-S8 wiring only for
+/// bisection and review comparison.
+pub const LOOP_CONSUMERS_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -278,6 +285,23 @@ struct Evaluator<'a, 'i> {
     break_scope_sink: Option<Vec<(NodeId, Scope)>>,
     /// `BREAK_VALUE_SINK`: values those `break`s carry out of the loop.
     break_value_sink: Option<Vec<(NodeId, TypeId)>>,
+}
+
+/// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
+/// loop-consumer census: receiverless, `self.`, `Kernel.` or `::Kernel.`.
+pub(crate) fn kernel_loop_receiver_node(ast: &LoweredAst, receiver: Option<NodeId>) -> bool {
+    match receiver {
+        None => true,
+        Some(id) => match ast.get(id) {
+            Node::SelfExpr { .. } => true,
+            Node::ConstantRead {
+                name,
+                dynamic_base: false,
+                ..
+            } => name.as_ref() == "Kernel",
+            _ => false,
+        },
+    }
 }
 
 impl<'a, 'i> Evaluator<'a, 'i> {
@@ -884,18 +908,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// `BlockCallTiming.kernel_loop?` on the lowered receiver: receiverless,
     /// `self.`, `Kernel.` or `::Kernel.`.
     fn kernel_loop_receiver(&self, receiver: Option<NodeId>) -> bool {
-        match receiver {
-            None => true,
-            Some(id) => match self.ast.get(id) {
-                Node::SelfExpr { .. } => true,
-                Node::ConstantRead {
-                    name,
-                    dynamic_base: false,
-                    ..
-                } => name.as_ref() == "Kernel",
-                _ => false,
-            },
-        }
+        kernel_loop_receiver_node(self.ast, receiver)
     }
 
     /// The `Kernel#loop` block seam. The reference does NOT classify this
@@ -1315,7 +1328,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             jumps,
             content_mutated,
         );
-        let (_, _, record_breaks, record_values) =
+        let (_, recorded_body, record_breaks, record_values) =
             self.loop_iteration(body, &entry, jumps, true, true);
         if jumps.breaks.is_some() {
             break_pass.entry = Some(converged_entry_bindings);
@@ -1325,6 +1338,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut post_loop = base_scope.clone();
         for (name, ty) in &converged {
             post_loop = self.bind_capture(&post_loop, name, *ty);
+            // `bind_capture` is a `with_local`, which deliberately clears the
+            // name's poison for a fresh exact write. The converged binding is
+            // not that: it was derived inside passes whose own evidence may
+            // be poisoned, so the per-local mark the converged record pass
+            // carries rides the overlay (`x = y` under a poisoned `y` keeps
+            // `x` unverifiable past the loop — the leniency the oracle shows
+            // on the unknown-class conjunct chain).
+            if recorded_body.local_declined(name) {
+                post_loop = post_loop.with_declined_local(name);
+            }
         }
         post_loop = self.loop_content_writeback(node, post_loop, content_mutated);
         let (arms, values) = self.loop_break_arms(

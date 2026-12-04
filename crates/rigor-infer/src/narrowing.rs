@@ -333,9 +333,14 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             }
             "instance_of?" => self.analyse_class_predicate(node, receiver, &args, scope, true),
             "===" => self.analyse_case_equality_predicate(node, receiver, &args, scope),
-            "==" | "!=" => self
-                .analyse_safe_nav_chain_equality(node, receiver, &args, scope, &method)
-                .unwrap_or(Analysis::Unsupported),
+            "==" | "!=" => {
+                match self.analyse_equality_predicate(receiver, &args, scope, &method) {
+                    Analysis::Identity | Analysis::Unsupported => self
+                        .analyse_safe_nav_chain_equality(node, receiver, &args, scope, &method)
+                        .unwrap_or(Analysis::Unsupported),
+                    edges => edges,
+                }
+            }
             _ => Analysis::Unsupported,
         };
         if matches!(builtin, Analysis::Edges(_, _) | Analysis::PartialEdges(_, _)) {
@@ -360,6 +365,199 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         } else {
             Analysis::Unsupported
         }
+    }
+
+    /// `x == lit` / `x != lit` on a bare local against a trusted literal
+    /// (`analyse_equality_predicate`, narrowing.rb:2340). The peer must be a
+    /// literal NODE — `equality_local_literal` reads no other shape, so a
+    /// pinned-local peer narrows nothing — and Float literals are excluded
+    /// from `static_literal_type` outright (`1.0 == 1` is true in Ruby, so
+    /// trusting the pinned value would mis-narrow). The reference also
+    /// records an equality FACT for relational reasoning across later
+    /// predicates; the port has no fact store yet, so only the scope edges
+    /// are ported — the facts never change these two scopes themselves.
+    fn analyse_equality_predicate(
+        &mut self,
+        receiver: NodeId,
+        args: &[NodeId],
+        scope: &Scope,
+        equality: &str,
+    ) -> Analysis {
+        if args.len() != 1 {
+            return Analysis::Identity;
+        }
+        let Some((name, literal)) = self.equality_local_literal(receiver, args[0]) else {
+            return Analysis::Identity;
+        };
+        let Some(current) = scope.local(&name) else {
+            return Analysis::Identity;
+        };
+        let positive = self.narrow_equal(current, &literal);
+        let negative = self.narrow_not_equal(current, &literal);
+        let (truthy, falsey) = if equality == "==" {
+            (positive, negative)
+        } else {
+            (negative, positive)
+        };
+        Analysis::Edges(
+            scope.with_local(&name, truthy),
+            scope.with_local(&name, falsey),
+        )
+    }
+
+    /// `(local name, literal)` for `local == lit` or `lit == local`
+    /// (`equality_local_literal`, narrowing.rb:2551).
+    fn equality_local_literal(&mut self, left: NodeId, right: NodeId) -> Option<(String, Scalar)> {
+        if let Node::LocalVariableRead { name, .. } = self.ast.get(left) {
+            if let Some(literal) = self.static_literal_scalar(right) {
+                return Some((name.clone(), literal));
+            }
+        }
+        let Node::LocalVariableRead { name, .. } = self.ast.get(right) else {
+            return None;
+        };
+        let literal = self.static_literal_scalar(left)?;
+        Some((name.clone(), literal))
+    }
+
+    /// The literal node shapes `static_literal_type` reads
+    /// (narrowing.rb:2560): Integer/String/Symbol/true/false/nil literal
+    /// nodes — never a Float, never anything `scope.type_of` would have to
+    /// compute. Every class in the trusted list is covered by construction,
+    /// so no separate `trusted_equality_literal?` check is needed.
+    fn static_literal_scalar(&mut self, node: NodeId) -> Option<Scalar> {
+        match self.ast.get(node) {
+            Node::IntegerLit { .. }
+            | Node::StringLit { .. }
+            | Node::SymbolLit { .. }
+            | Node::TrueLit { .. }
+            | Node::FalseLit { .. }
+            | Node::NilLit { .. } => crate::reach::literal_scalar(self.ast, node),
+            _ => None,
+        }
+    }
+
+    /// `narrow_equal` (narrowing.rb:207): singleton literals narrow any
+    /// carrier memberwise; other trusted literals narrow only an already
+    /// finite trusted-literal domain.
+    fn narrow_equal(&mut self, ty: TypeId, literal: &Scalar) -> TypeId {
+        if matches!(literal, Scalar::Nil | Scalar::Bool(_)) {
+            self.narrow_singleton_equal(ty, literal, true)
+        } else if self.finite_trusted_literal_domain(ty) {
+            self.narrow_finite_equal(ty, literal, true)
+        } else {
+            ty
+        }
+    }
+
+    /// `narrow_not_equal` (narrowing.rb:222).
+    fn narrow_not_equal(&mut self, ty: TypeId, literal: &Scalar) -> TypeId {
+        if matches!(literal, Scalar::Nil | Scalar::Bool(_)) {
+            self.narrow_singleton_equal(ty, literal, false)
+        } else if self.finite_trusted_literal_domain(ty) {
+            self.narrow_finite_equal(ty, literal, false)
+        } else {
+            ty
+        }
+    }
+
+    /// `finite_trusted_literal_domain?` (narrowing.rb:1029): Bot, a trusted
+    /// Constant, or a union whose members all qualify. (Float Constants are
+    /// not trusted equality literals, so they break the domain.)
+    fn finite_trusted_literal_domain(&mut self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Bottom => true,
+            Type::Constant(scalar) => !matches!(scalar, Scalar::Float(_)),
+            Type::Union(members) => {
+                let members = members.clone();
+                members
+                    .iter()
+                    .all(|&member| self.finite_trusted_literal_domain(member))
+            }
+            _ => false,
+        }
+    }
+
+    /// `narrow_finite_equal` / `narrow_finite_not_equal` (narrowing.rb:1040):
+    /// memberwise literal equality over a finite domain. The `eq` flag is
+    /// the polarity: positive keeps the equal members, negative drops them.
+    fn narrow_finite_equal(&mut self, ty: TypeId, literal: &Scalar, eq: bool) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Bottom => ty,
+            Type::Constant(scalar) => {
+                if (scalar == *literal) == eq {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_finite_equal(member, literal, eq))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            _ => {
+                if eq {
+                    self.interner.bottom()
+                } else {
+                    ty
+                }
+            }
+        }
+    }
+
+    /// `narrow_singleton_equal` / `narrow_singleton_not_equal`
+    /// (narrowing.rb:1054,1071): nil/true/false narrow memberwise over any
+    /// carrier — a Nominal keeps iff its class is the singleton's
+    /// (`singleton_nominal_matches?`), shapes and class objects drop on the
+    /// positive edge (`narrow_singleton_equal_other`), and everything else
+    /// flows through unchanged.
+    fn narrow_singleton_equal(&mut self, ty: TypeId, literal: &Scalar, eq: bool) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(scalar) => {
+                if (scalar == *literal) == eq {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::Nominal { .. } => {
+                let matches = self.singleton_nominal_matches(ty, literal);
+                if matches == eq {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_singleton_equal(member, literal, eq))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) => {
+                if eq {
+                    self.interner.bottom()
+                } else {
+                    ty
+                }
+            }
+            _ => ty,
+        }
+    }
+
+    /// `singleton_nominal_matches?` (narrowing.rb:1084).
+    fn singleton_nominal_matches(&mut self, ty: TypeId, literal: &Scalar) -> bool {
+        let expected = match literal {
+            Scalar::Nil => "NilClass",
+            Scalar::Bool(true) => "TrueClass",
+            Scalar::Bool(false) => "FalseClass",
+            _ => return false,
+        };
+        self.nominal_class_name(ty).as_deref() == Some(expected)
     }
 
     /// `x.nil?` on any receiver slot (`analyse_nil_predicate`, narrowing.rb:3677).
@@ -441,8 +639,28 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let truthy = self.narrow_class(slot.current, class_name, exact);
         let falsey = self.narrow_not_class(slot.current, class_name, exact);
         let truthy_scope = self.narrow_guarded_slot(scope, slot, truthy);
-        let truthy_scope =
+        let mut truthy_scope =
             self.record_bot_guard(truthy_scope, slot, truthy, &[class_name.to_string()]);
+        // A guard the ordering answers `:unknown` for WIDENS a precise
+        // binding to `Dynamic[top]` (narrowing.rb #533: "the guard destroyed
+        // the old knowledge"). The reference then never lets a later
+        // conjunct's narrowing manufacture diagnostics precision back out of
+        // that untyped — `y.is_a?(Unresolved) && y.is_a?(Integer)` reads `y`
+        // leniently in the body, so the oracle is silent where a plain
+        // `Integer` narrowing would fire (probed on the oracle; the gradual
+        // provenance machinery behind it is its own slice). The evaluator's
+        // approximation is the per-local poison it already owns: the widened
+        // binding keeps the honest `Dynamic[top]`, but dependent bare-local
+        // readers decline exactly as the reference's leniency declines.
+        if slot.kind == SlotKind::Local
+            && !matches!(
+                self.interner.get(slot.current),
+                Type::Dynamic(_) | Type::Top | Type::Bottom
+            )
+            && matches!(self.interner.get(truthy), Type::Dynamic(_))
+        {
+            truthy_scope = truthy_scope.with_declined_local(&slot.name);
+        }
         let falsey_scope = self.narrow_guarded_slot(scope, slot, falsey);
         Analysis::Edges(truthy_scope, falsey_scope)
     }
@@ -971,7 +1189,19 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         guarded: bool,
     ) -> Scope {
         match slot.kind {
-            SlotKind::Local => scope.with_local(&slot.name, ty),
+            SlotKind::Local => {
+                let narrowed = scope.with_local(&slot.name, ty);
+                // A narrowing derives from the binding it reads, so it cannot
+                // vouch for a local an earlier edge already could not: the
+                // per-local poison rides the narrowed binding. This is what
+                // keeps the unknown-class widening's leniency alive through a
+                // conjunct chain (`y.is_a?(Unresolved) && y.is_a?(Integer)`).
+                if scope.local_declined(&slot.name) {
+                    narrowed.with_declined_local(&slot.name)
+                } else {
+                    narrowed
+                }
+            }
             SlotKind::Ivar if guarded => {
                 if ty == slot.current {
                     scope.clone()
