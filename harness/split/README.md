@@ -88,7 +88,11 @@ script also warns about constructs whose meaning moves with the file:
    - `verify_move.py origin/master crates/C/src` must report nothing
      UNEXPECTED, **and every printed `scaffold` row must be read**. A row is
      accepted by its place, not its meaning: a changed `use` line can point
-     a name at a different item, and swapped lines leave no row;
+     a name at a different item, and swapped lines leave no row. Impl outer
+     attributes are also paired with their impl header: a wrapper may copy a
+     pair the base already had, but adding one to another impl or dropping it
+     from the source impl is `UNEXPECTED` even when the raw attribute line
+     count still balances;
    - `cargo test -p C -- --list` must be identical to the base;
    - the rustdoc warning set must be identical;
    - `harness/gate.sh` must pass;
