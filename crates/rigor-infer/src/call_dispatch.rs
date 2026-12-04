@@ -1485,7 +1485,11 @@ impl<'i> Typer<'i> {
     /// resolved over the ancestor chain by `method_overloads`, and unanimity
     /// makes overload selection immaterial (including wrong-arity calls, whose
     /// reference value type is still the declared return).
-    fn rbs_unanimous_bool_return(&self, class_name: &str, method: &str) -> bool {
+    pub(crate) fn rbs_unanimous_bool_return(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> bool {
         self.index
             .method_overloads(class_name, method)
             .is_some_and(|overloads| {

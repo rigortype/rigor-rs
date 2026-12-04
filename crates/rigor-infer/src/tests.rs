@@ -2561,7 +2561,7 @@ fn open_shape_mutation_carrier_and_read_semantics() {
 }
 
 #[test]
-fn open_shape_declared_key_also_types_bool_and_union_shapes_project_memberwise() {
+fn open_shape_declared_key_also_types_bool_and_union_shapes_answer_rbs_bool() {
     // The reference's `hash_has_key?` declines an open shape wholesale, so
     // even a declared key answers the RBS `bool`, not `true`.
     let idx = CoreIndex::new();
@@ -2577,8 +2577,9 @@ fn open_shape_declared_key_also_types_bool_and_union_shapes_project_memberwise()
         assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f), "key?({key})");
     }
 
-    // A union of closed and open shapes projects the shape fold memberwise:
-    // `false | bool` normalizes back to `bool`.
+    // A union of closed and open shapes is not the exact shape fold at all:
+    // ShapeDispatch has no Union handler upstream, so `RbsDispatch` erases
+    // each member and answers `bool`.
     let ast = lower_src(b"h = nil\nv = h.key?(:b)\n");
     let mut i = Interner::new();
     let one = i.intern(Type::Constant(Scalar::Int(1)));
@@ -2593,6 +2594,36 @@ fn open_shape_declared_key_also_types_bool_and_union_shapes_project_memberwise()
     let ty = typer.type_of(&ast, call, &env, &mut i);
     let (t, f) = (i.true_(), i.false_());
     assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f));
+
+    // Even when EVERY closed member declares the key, the union answer is the
+    // erased RBS `bool`, not memberwise `true | true`. `dig` has no union
+    // envelope in the port today and declines rather than unioning the exact
+    // member values (`1 | 2` was a port-only diagnostic carrier).
+    let two = i.intern(Type::Constant(Scalar::Int(2)));
+    let other_member = ShapeMember {
+        key: ShapeKey::Sym("a".into()),
+        value: two,
+        optional: false,
+    };
+    let other_closed = i.intern(Type::HashShape(vec![other_member], false));
+    let declared_union = rigor_types::Algebra::union(&mut i, &[closed, other_closed]);
+    env.insert("h".into(), declared_union);
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let (t, f) = (i.true_(), i.false_());
+    assert_eq!(
+        ty,
+        rigor_types::Algebra::join(&mut i, t, f),
+        "declared key on every union member"
+    );
+
+    let dig_ast = lower_src(b"h = nil\nv = h.dig(:a)\n");
+    let dig_call = find_call(&dig_ast, "dig");
+    let dig_ty = typer.type_of(&dig_ast, dig_call, &env, &mut i);
+    assert!(
+        matches!(i.get(dig_ty), Type::Dynamic(_)),
+        "union dig must decline, got {:?}",
+        i.get(dig_ty)
+    );
 }
 
 #[test]

@@ -1049,6 +1049,13 @@ impl<'i> Typer<'i> {
     ///   no-default overload each); `fetch(k, d)` joins the default's type
     ///   (`[T] (int, T) -> (Elem | T)`, `[X] (K, X) -> (V | X)`).
     ///
+    /// The Hash key predicates (`key?` / `has_key?` / `member?` / `include?`)
+    /// are the bool-returning half of the same union dispatch: every member's
+    /// erased receiver class must resolve the method to a unanimous verbatim
+    /// RBS `bool`. This is deliberately not the memberwise shape fold — a
+    /// union of closed shapes answers `bool` even when every member declares
+    /// the key.
+    ///
     /// `None` (decline) for every other method or arity — the count forms
     /// (`first(n)`, `min(n)`, `sample(n)`) answer arrays — and whenever a
     /// member contributes nothing.
@@ -1065,6 +1072,32 @@ impl<'i> Typer<'i> {
             return None;
         };
         let members = members.clone();
+
+        // The key predicates are the bool-returning half of the reference's
+        // `dispatch_union`: each member erases to its RBS receiver (a
+        // HashShape to `Hash[K, V]`, a Tuple to `Array[E]`, a constant to its
+        // scalar class) and every member must resolve the method to a
+        // unanimous verbatim `bool`. In particular a union of Hash shapes
+        // answers `bool` even when one member's exact shape fold would prove
+        // a key present or absent — ShapeDispatch never sees the union. As
+        // with the single-receiver rung, a project definition of the name
+        // declines the core answer conservatively.
+        if matches!(method, "key?" | "has_key?" | "member?" | "include?")
+            && args.len() == 1
+        {
+            if self.source.project_defines_method_name(method) {
+                return None;
+            }
+            for &member in &members {
+                let class_name = self.index.class_name_of(interner, member)?;
+                if !self.rbs_unanimous_bool_return(class_name, method) {
+                    return None;
+                }
+            }
+            let (t, f) = (interner.true_(), interner.false_());
+            return Some(rigor_types::Algebra::join(interner, t, f));
+        }
+
         let array_only = match (method, args.len()) {
             ("first" | "last" | "sample" | "min" | "max", 0) | ("at" | "slice", 1) => true,
             ("fetch", 1 | 2) => false,
@@ -2659,26 +2692,13 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        // Composite-receiver projection, restricted to shape members: a
-        // receiver typed `HashShape | HashShape` (a conditional literal is
-        // the common spelling) dispatches the same static projection
-        // memberwise and unions the answers; any declining member declines
-        // the whole fold, exactly as the reference's composite receiver tier
-        // refuses a partial answer. The member bound mirrors
-        // `COMPOSITE_PROJECTION_MEMBERS`.
-        if let Type::Union(arms) = interner.get(recv_ty) {
-            let arms = arms.clone();
-            if arms.len() > 8
-                || !arms.iter().all(|&arm| matches!(interner.get(arm), Type::HashShape(_, _)))
-            {
-                return None;
-            }
-            let mut answers = Vec::with_capacity(arms.len());
-            for arm in arms {
-                answers.push(self.fold_hash_shape_projection(arm, method, ast, args, env, interner)?);
-            }
-            return Some(self.union_members(answers, interner));
-        }
+        // A union receiver does NOT project this exact fold memberwise.
+        // ShapeDispatch has no Union handler upstream: the union is answered
+        // later by `RbsDispatch.dispatch_union`, which erases each member to
+        // `Hash[K, V]` before translating the method's RBS return. Projecting
+        // the exact fold here returned `true` / `false` / member values where
+        // the oracle answers `bool` or declines, and those constants fed
+        // port-only always-truthy and undefined-method diagnostics.
         let (members, open) = match interner.get(recv_ty) {
             Type::HashShape(m, open) => (m.clone(), *open),
             _ => return None,
