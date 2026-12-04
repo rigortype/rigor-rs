@@ -1098,7 +1098,7 @@ impl<'i> Typer<'i> {
     fn coll_carrier(&self, interner: &Interner, ty: TypeId) -> Option<&'static str> {
         match interner.get(ty) {
             Type::Tuple(_) => Some("Array"),
-            Type::HashShape(_) => Some("Hash"),
+            Type::HashShape(_, _) => Some("Hash"),
             Type::Nominal { .. } => self.coll_nominal_carrier(interner, ty),
             _ => None,
         }
@@ -1138,7 +1138,7 @@ impl<'i> Typer<'i> {
     ) -> Option<&'static str> {
         match interner.get(ty) {
             Type::Tuple(_) if ARRAY_MUTATORS.contains(&method) => Some("Array"),
-            Type::HashShape(_) if HASH_MUTATORS.contains(&method) => Some("Hash"),
+            Type::HashShape(_, _) if HASH_MUTATORS.contains(&method) => Some("Hash"),
             Type::Nominal { .. } => match self.coll_nominal_carrier(interner, ty)? {
                 "Array" if ARRAY_MUTATORS.contains(&method) => Some("Array"),
                 "Hash" if HASH_MUTATORS.contains(&method) => Some("Hash"),
@@ -1400,6 +1400,7 @@ impl<'i> Typer<'i> {
     /// direction only).
     pub(crate) fn coll_value_members(&self, interner: &mut Interner, ty: TypeId) -> Vec<TypeId> {
         let mut out: Vec<TypeId> = Vec::new();
+        let untyped = interner.untyped();
         match interner.get(ty) {
             Type::Nominal { args, .. } => {
                 for &a in args.clone().iter() {
@@ -1418,7 +1419,11 @@ impl<'i> Typer<'i> {
                     Self::push_unique(&mut out, e);
                 }
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, open) => {
+                let open = *open;
+                if open {
+                    Self::push_unique(&mut out, untyped);
+                }
                 for m in members.clone().iter() {
                     // `key_union_for` (`content_join.rb:510`): `true`/`false`/
                     // `nil` keys keep the constant carrier, every other
@@ -1719,7 +1724,7 @@ impl<'i> Typer<'i> {
     /// for, or `None` when it is neither.
     fn coll_union_class(&self, interner: &Interner, ty: TypeId) -> Option<&'static str> {
         match interner.get(ty) {
-            Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_) => {
+            Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_, _) => {
                 self.coll_carrier(interner, ty)
             }
             Type::Union(members) => {

@@ -18,11 +18,14 @@ fn mutator_tables_match_the_pinned_reference() {
     // 35 at `e59b7b89`; v0.4.2 added Ruby 4.1's seven bit operations (#1691).
     assert_eq!(STRING_MUTATORS.len(), 42);
     assert_eq!(HASH_LOOKUP_MUTATORS.len(), 3);
-    // The local-widening set is exactly Array ∪ Hash ∪ String — the
-    // `HashLookupMutation` names stay out (see `MUTATOR_METHODS`).
+    // The local-widening set is exactly Array ∪ Hash ∪ HashLookup ∪ String.
+    // The lookup names do not widen to a bare nominal: `default=` opens
+    // the shape in place, and an identity-stable `compare_by_identity` is a
+    // no-op inside `widen_mutated_binding`.
     let union: std::collections::BTreeSet<&str> = ARRAY_MUTATORS
         .iter()
         .chain(HASH_MUTATORS)
+        .chain(HASH_LOOKUP_MUTATORS)
         .chain(STRING_MUTATORS)
         .copied()
         .collect();
@@ -31,7 +34,7 @@ fn mutator_tables_match_the_pinned_reference() {
     assert_eq!(widening.len(), MUTATOR_METHODS.len(), "MUTATOR_METHODS repeats a name");
     assert_eq!(widening, union);
     for m in HASH_LOOKUP_MUTATORS {
-        assert!(!MUTATOR_METHODS.contains(m));
+        assert!(MUTATOR_METHODS.contains(m));
         assert!(is_shape_mutator(m), "{m} is a SHAPE_MUTATORS member");
     }
     assert!(union.iter().all(|m| is_shape_mutator(m)));
@@ -1014,7 +1017,7 @@ fn element_read_mutations_rebuild_the_carrier() {
     };
     let elem_of = |i: &Interner, ty: TypeId| -> Option<TypeId> {
         match i.get(ty) {
-            Type::HashShape(ms) => ms.first().map(|m| m.value),
+            Type::HashShape(ms, false) => ms.first().map(|m| m.value),
             Type::Tuple(es) => es.first().copied(),
             _ => None,
         }
@@ -1264,7 +1267,7 @@ fn folded_if_arm_mutations_land_the_reference_answer() {
     // (`ElementReadWidening.widen_element_read`): the shape survives with
     // only `:a`'s element widened.
     let (env, i) = env_of(b"h = {a: []}\nif true\n  h[:a] << 1\nend\nh.w\n");
-    let Type::HashShape(ms) = i.get(*env.get("h").unwrap()).clone() else {
+    let Type::HashShape(ms, false) = i.get(*env.get("h").unwrap()).clone() else {
         panic!("expected a HashShape, got {:?}", i.get(*env.get("h").unwrap()))
     };
     assert_eq!(ms.len(), 1);
@@ -1303,7 +1306,7 @@ fn folded_if_else_and_nested_arm_mutations_land() {
     // The same carrier landing widens a slot mutation's shape the way a
     // straight-line `h[:a] << 1` does.
     let (env, i) = env_of(b"h = {a: []}\nif false\nelse\n  h[:a] << 1\nend\nh.w\n");
-    let Type::HashShape(ms) = i.get(*env.get("h").unwrap()).clone() else {
+    let Type::HashShape(ms, false) = i.get(*env.get("h").unwrap()).clone() else {
         panic!("expected a HashShape, got {:?}", i.get(*env.get("h").unwrap()))
     };
     assert_eq!(ms.len(), 1);
@@ -2298,7 +2301,7 @@ fn find_hash(ast: &LoweredAst) -> NodeId {
 
 fn hash_members(ty: &Type) -> &[ShapeMember] {
     match ty {
-        Type::HashShape(m) => m,
+        Type::HashShape(m, false) => m,
         other => panic!("expected HashShape, got {other:?}"),
     }
 }
@@ -2505,6 +2508,168 @@ fn hash_has_key_folds_to_bool() {
 }
 
 #[test]
+fn open_shape_key_predicate_types_bool() {
+    // rigor-rs#191: `default=` opens the shape. An undeclared key is no
+    // longer provably absent (and a declared one no longer provably
+    // present-free of the open extras), so `key?` answers the RBS `bool`
+    // union rather than either constant.
+    for method in ["key?", "has_key?", "member?", "include?"] {
+        let src = format!("h = {{ a: 1 }}\nh.default = 0\nv = h.{method}(:b)\n");
+        let ast = lower_src(src.as_bytes());
+        let idx = CoreIndex::new();
+        let typer = Typer::new(&idx);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let call = find_call(&ast, method);
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        let (t, f) = (i.true_(), i.false_());
+        let bool_ty = rigor_types::Algebra::join(&mut i, t, f);
+        assert_eq!(ty, bool_ty, "{method} on an open shape");
+    }
+}
+
+#[test]
+fn open_shape_mutation_carrier_and_read_semantics() {
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let ast = lower_src(b"h = { a: 1 }\nh.default = 0\nh.w\n");
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let h = *env.get("h").expect("h bound");
+    let Type::HashShape(members, true) = i.get(h) else {
+        panic!("default= must open the shape, got {:?}", i.get(h))
+    };
+    assert_eq!(members.len(), 1, "opening preserves the known pairs");
+    let rendered = rigor_types::describe_named(&i, h, &|c| idx.class_name_for_id(c).map(str::to_string));
+    assert_eq!(rendered, "{ a: 1, ... }");
+
+    // A present key still reads its pinned value; an undeclared key reads
+    // Dynamic[top], never Constant[nil].
+    for (key, want_constant) in [(":a", true), (":b", false)] {
+        let src = format!("h = {{ a: 1 }}\nh.default = 0\nv = h[{key}]\n");
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let call = find_call(&ast, "[]");
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        if want_constant {
+            assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+        } else {
+            assert!(matches!(i.get(ty), Type::Dynamic(_)), "open miss must be untyped");
+        }
+    }
+}
+
+#[test]
+fn open_shape_declared_key_also_types_bool_and_union_shapes_answer_rbs_bool() {
+    // The reference's `hash_has_key?` declines an open shape wholesale, so
+    // even a declared key answers the RBS `bool`, not `true`.
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    for key in [":a", ":b"] {
+        let src = format!("h = {{ a: 1 }}\nh.default_proc = proc {{ |hash, k| hash[k] = [] }}\nv = h.key?({key})\n");
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let call = find_call(&ast, "key?");
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        let (t, f) = (i.true_(), i.false_());
+        assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f), "key?({key})");
+    }
+
+    // A union of closed and open shapes is not the exact shape fold at all:
+    // ShapeDispatch has no Union handler upstream, so `RbsDispatch` erases
+    // each member and answers `bool`.
+    let ast = lower_src(b"h = nil\nv = h.key?(:b)\n");
+    let mut i = Interner::new();
+    let one = i.intern(Type::Constant(Scalar::Int(1)));
+    let member = ShapeMember { key: ShapeKey::Sym("a".into()), value: one, optional: false };
+    let closed = i.intern(Type::HashShape(vec![member.clone()], false));
+    let open = i.intern(Type::HashShape(vec![member], true));
+    let union = rigor_types::Algebra::union(&mut i, &[closed, open]);
+    assert!(matches!(i.get(union), Type::Union(_)), "union collapsed to {:?}", i.get(union));
+    let mut env = TypeEnv::new();
+    env.insert("h".into(), union);
+    let call = find_call(&ast, "key?");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let (t, f) = (i.true_(), i.false_());
+    assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f));
+
+    // Even when EVERY closed member declares the key, the union answer is the
+    // erased RBS `bool`, not memberwise `true | true`. `dig` has no union
+    // envelope in the port today and declines rather than unioning the exact
+    // member values (`1 | 2` was a port-only diagnostic carrier).
+    let two = i.intern(Type::Constant(Scalar::Int(2)));
+    let other_member = ShapeMember {
+        key: ShapeKey::Sym("a".into()),
+        value: two,
+        optional: false,
+    };
+    let other_closed = i.intern(Type::HashShape(vec![other_member], false));
+    let declared_union = rigor_types::Algebra::union(&mut i, &[closed, other_closed]);
+    env.insert("h".into(), declared_union);
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let (t, f) = (i.true_(), i.false_());
+    assert_eq!(
+        ty,
+        rigor_types::Algebra::join(&mut i, t, f),
+        "declared key on every union member"
+    );
+
+    let dig_ast = lower_src(b"h = nil\nv = h.dig(:a)\n");
+    let dig_call = find_call(&dig_ast, "dig");
+    let dig_ty = typer.type_of(&dig_ast, dig_call, &env, &mut i);
+    assert!(
+        matches!(i.get(dig_ty), Type::Dynamic(_)),
+        "union dig must decline, got {:?}",
+        i.get(dig_ty)
+    );
+}
+
+#[test]
+fn hash_key_predicate_on_nominal_or_computed_key_uses_rbs_bool() {
+    // The shape fold owns only literal-key precision. Once the receiver is a
+    // nominal Hash (here a manually bound one), or the key is computed, the
+    // reference's RBS layer still answers `bool`; the flat return-class table
+    // must not collapse that non-class return to Dynamic.
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let ast = lower_src(b"h = nil\nk = nil\nv = h.key?(k)\n");
+    let mut i = Interner::new();
+    let hash = i
+        .intern(Type::Nominal { class: idx.class_id("Hash").unwrap(), args: vec![] });
+    let mut env = TypeEnv::new();
+    env.insert("h".into(), hash);
+    env.insert("k".into(), i.untyped());
+    let call = find_call(&ast, "key?");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let (t, f) = (i.true_(), i.false_());
+    assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f));
+}
+
+#[test]
+fn compare_by_identity_key_stability() {
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    // Symbol keys are identity-stable: `compare_by_identity` changes no
+    // read, so the closed shape survives.
+    let ast = lower_src(b"h = { a: 1 }\nh.compare_by_identity\nh.w\n");
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let h = *env.get("h").expect("h bound");
+    assert!(matches!(i.get(h), Type::HashShape(_, false)));
+
+    // String keys are identity-sensitive: the carrier widens like a storing
+    // mutation, with a Dynamic[top] arm on the value side.
+    let ast = lower_src(b"h = { \"k\" => 1 }\nh.compare_by_identity\nh.w\n");
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let h = *env.get("h").expect("h bound");
+    let rendered = rigor_types::describe_named(&i, h, &|c| idx.class_name_for_id(c).map(str::to_string));
+    assert_eq!(rendered, "Hash[String, Dynamic[top] | Integer]");
+}
+
+#[test]
 fn hash_values_at_folds_to_tuple_in_arg_order() {
     // `{ a: 1, b: 2 }.values_at(:b, :z, :a)` → Tuple[2, nil, 1].
     let (i, ty) = type_of_projection(b"v = { a: 1, b: 2 }.values_at(:b, :z, :a)\n", "values_at");
@@ -2554,7 +2719,7 @@ fn hash_invert_declines_on_value_collision() {
     // A duplicate VALUE would alias under inversion → decline (falls to RBS,
     // not a folded HashShape).
     let (i, ty) = type_of_projection(b"v = { a: 1, b: 1 }.invert\n", "invert");
-    assert!(!matches!(i.get(ty), Type::HashShape(_)), "collision must not fold to a HashShape");
+    assert!(!matches!(i.get(ty), Type::HashShape(_, false)), "collision must not fold to a HashShape");
 }
 
 #[test]

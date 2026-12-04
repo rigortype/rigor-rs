@@ -1023,10 +1023,10 @@ fn union(types: &mut Interner, left: TypeId, right: TypeId) -> TypeId {
     // Common case: no nesting; avoid copying a flattened set before Algebra::union.
     if !matches!(
         types.get(left),
-        Type::Union(_) | Type::Tuple(_) | Type::HashShape(_)
+        Type::Union(_) | Type::Tuple(_) | Type::HashShape(_, _)
     ) && !matches!(
         types.get(right),
-        Type::Union(_) | Type::Tuple(_) | Type::HashShape(_)
+        Type::Union(_) | Type::Tuple(_) | Type::HashShape(_, _)
     ) {
         if left == types.top() || right == types.top() {
             return types.top();
@@ -1049,7 +1049,7 @@ fn union(types: &mut Interner, left: TypeId, right: TypeId) -> TypeId {
         .iter()
         .copied()
         .filter(|&member| {
-            !matches!(types.get(member), Type::Tuple(_) | Type::HashShape(_))
+            !matches!(types.get(member), Type::Tuple(_) | Type::HashShape(_, _))
                 || !members
                     .iter()
                     .any(|&wider| absorbed(types, member, wider) && !absorbed(types, wider, member))
@@ -1069,8 +1069,9 @@ fn absorbed(types: &Interner, narrow: TypeId, wide: TypeId) -> bool {
         (Type::Tuple(a), Type::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| absorbed(types, x, y))
         }
-        (Type::HashShape(a), Type::HashShape(b)) => {
-            a.len() == b.len()
+        (Type::HashShape(a, aopen), Type::HashShape(b, bopen)) => {
+            aopen == bopen
+                && a.len() == b.len()
                 && a.iter().all(|x| {
                     b.iter().any(|y| {
                         x.key == y.key

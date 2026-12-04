@@ -2949,7 +2949,7 @@ fn nested_pinned_literal(interner: &Interner, ty: TypeId, nested: bool) -> bool 
             }
             Type::Union(ms) => stack.extend(ms.iter().map(|&m| (m, nested))),
             Type::Tuple(es) => stack.extend(es.iter().map(|&e| (e, true))),
-            Type::HashShape(ms) => stack.extend(ms.iter().map(|m| (m.value, true))),
+            Type::HashShape(ms, _) => stack.extend(ms.iter().map(|m| (m.value, true))),
             Type::Nominal { args, .. } => stack.extend(args.iter().map(|&a| (a, true))),
             _ => {}
         }
@@ -2994,7 +2994,7 @@ fn narrows_collection_to_shape(declared: &str, interner: &Interner, inferred: Ty
     if !GENERIC_COLLECTION_CLASSES.contains(&declared) {
         return false;
     }
-    matches!(interner.get(inferred), Type::Tuple(_) | Type::HashShape(_))
+    matches!(interner.get(inferred), Type::Tuple(_) | Type::HashShape(_, _))
 }
 
 /// The reference `computed_literal_tightening?`: the inferred type is a
@@ -3162,7 +3162,7 @@ fn composite_holds_unsound(interner: &Interner, index: &CoreIndex, ty: TypeId) -
                 Slot::Inert
             }
         }
-        Type::Tuple(_) | Type::HashShape(_) => Slot::Descend,
+        Type::Tuple(_) | Type::HashShape(_, _) => Slot::Descend,
         _ => Slot::Inert,
     };
     // `any` over the Tuple/HashShape tree on an explicit stack: an inferred
@@ -3179,7 +3179,7 @@ fn composite_holds_unsound(interner: &Interner, index: &CoreIndex, ty: TypeId) -
                     }
                 }
             }
-            Type::HashShape(members) => {
+            Type::HashShape(members, _) => {
                 for m in members {
                     match slot(m.value) {
                         Slot::Hit => return true,

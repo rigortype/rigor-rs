@@ -68,6 +68,25 @@ fn embedded_overlay_is_loaded() {
     );
 }
 
+/// The Hash key-predicate overloads keep their verbatim `bool` return form —
+/// the shred rigor-infer reads to answer the reference's `true | false`
+/// (`bool`) carrier instead of collapsing the non-class return to Dynamic.
+#[test]
+fn hash_key_predicates_retain_bool_return_form() {
+    let idx = CoreData::load();
+    for method in ["key?", "has_key?", "member?", "include?"] {
+        let overloads = idx
+            .method_overloads("Hash", method)
+            .unwrap_or_else(|| panic!("Hash#{method} overloads"));
+        assert!(!overloads.is_empty());
+        assert!(
+            overloads.iter().all(|o| o.return_form == "bool"),
+            "Hash#{method} return forms: {:?}",
+            overloads.iter().map(|o| &o.return_form).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The `e59b7b89` re-sync's three new `data/core_overlay/` files parse (a
 /// parse failure drops the WHOLE file silently in `Builder::ingest`), and
 /// `hash_rbs3.rbs` stays out: the reference loads it only on the rbs `< 4.0`

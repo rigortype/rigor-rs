@@ -107,7 +107,7 @@ impl<'i> Typer<'i> {
                         optional: false,
                     })
                     .collect();
-                interner.intern(Type::HashShape(ms))
+                interner.intern(Type::HashShape(ms, false))
             }
             // Range types to `Nominal[Range]` so witnessing resolves against
             // Range's RBS (an `IntegerRange` would erase to `Integer`).
@@ -1049,6 +1049,13 @@ impl<'i> Typer<'i> {
     ///   no-default overload each); `fetch(k, d)` joins the default's type
     ///   (`[T] (int, T) -> (Elem | T)`, `[X] (K, X) -> (V | X)`).
     ///
+    /// The Hash key predicates (`key?` / `has_key?` / `member?` / `include?`)
+    /// are the bool-returning half of the same union dispatch: every member's
+    /// erased receiver class must resolve the method to a unanimous verbatim
+    /// RBS `bool`. This is deliberately not the memberwise shape fold — a
+    /// union of closed shapes answers `bool` even when every member declares
+    /// the key.
+    ///
     /// `None` (decline) for every other method or arity — the count forms
     /// (`first(n)`, `min(n)`, `sample(n)`) answer arrays — and whenever a
     /// member contributes nothing.
@@ -1065,6 +1072,32 @@ impl<'i> Typer<'i> {
             return None;
         };
         let members = members.clone();
+
+        // The key predicates are the bool-returning half of the reference's
+        // `dispatch_union`: each member erases to its RBS receiver (a
+        // HashShape to `Hash[K, V]`, a Tuple to `Array[E]`, a constant to its
+        // scalar class) and every member must resolve the method to a
+        // unanimous verbatim `bool`. In particular a union of Hash shapes
+        // answers `bool` even when one member's exact shape fold would prove
+        // a key present or absent — ShapeDispatch never sees the union. As
+        // with the single-receiver rung, a project definition of the name
+        // declines the core answer conservatively.
+        if matches!(method, "key?" | "has_key?" | "member?" | "include?")
+            && args.len() == 1
+        {
+            if self.source.project_defines_method_name(method) {
+                return None;
+            }
+            for &member in &members {
+                let class_name = self.index.class_name_of(interner, member)?;
+                if !self.rbs_unanimous_bool_return(class_name, method) {
+                    return None;
+                }
+            }
+            let (t, f) = (interner.true_(), interner.false_());
+            return Some(rigor_types::Algebra::join(interner, t, f));
+        }
+
         let array_only = match (method, args.len()) {
             ("first" | "last" | "sample" | "min" | "max", 0) | ("at" | "slice", 1) => true,
             ("fetch", 1 | 2) => false,
@@ -1158,12 +1191,16 @@ impl<'i> Typer<'i> {
                     self.union_members(elems, interner)
                 })
             }
-            Type::HashShape(members) => {
-                let values: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+            Type::HashShape(members, open) => {
+                let open = *open;
+                let mut values: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                if open && !values.is_empty() {
+                    values.push(interner.untyped());
+                }
                 Some(if values.is_empty() {
                     interner.untyped()
                 } else {
-                    self.union_members(values, interner)
+                    rigor_types::Algebra::union(interner, &values)
                 })
             }
             Type::Nominal { class, args } => {
@@ -1285,7 +1322,7 @@ impl<'i> Typer<'i> {
                     interner,
                 )
             }
-            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_) => {
+            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) => {
                 interner.intern(Type::Bottom)
             }
             _ => ty,
@@ -1497,7 +1534,7 @@ impl<'i> Typer<'i> {
             Type::Constant(_)
             | Type::Nominal { .. }
             | Type::Tuple(_)
-            | Type::HashShape(_)
+            | Type::HashShape(_, _)
             | Type::IntegerRange { .. }
             | Type::Singleton(_)
             | Type::DataInstance { .. } => Some(true),
@@ -1843,7 +1880,7 @@ impl<'i> Typer<'i> {
                         shape.push(ShapeMember { key, value, optional: false });
                     }
                 }
-                interner.intern(Type::HashShape(shape))
+                interner.intern(Type::HashShape(shape, false))
             }
             ConstWriteLiteral::Frozen(inner) => self.intern_const_write_literal_at(inner, false, interner),
         }
@@ -2136,7 +2173,7 @@ impl<'i> Typer<'i> {
                         optional: *optional,
                     })
                     .collect();
-                Some(interner.intern(Type::HashShape(members)))
+                Some(interner.intern(Type::HashShape(members, false)))
             }
             S::Intersection(members) => {
                 // `translate_intersection` — the FIRST member carrying static
@@ -2257,7 +2294,7 @@ impl<'i> Typer<'i> {
             }
             i += 2;
         }
-        interner.intern(Type::HashShape(members))
+        interner.intern(Type::HashShape(members, false))
     }
 
     /// Type a `.new` call's result as an INSTANCE of the named class — shared by
@@ -2608,12 +2645,13 @@ impl<'i> Typer<'i> {
 
     /// The value type a `HashShape` member holds under a `[]`/`dig`/`values_at`
     /// read: its declared value for a required key, `value | nil` for an optional
-    /// key, and `Constant[nil]` for a missing key (Ruby's `Hash#[]` / `#dig`
-    /// return nil, not a raise). rigor-rs never builds optional members today, so
-    /// the optional arm is defensive parity with the reference `hash_dig_step`.
+    /// key, `Constant[nil]` for a key a CLOSED shape proves absent, and
+    /// `Dynamic[top]` for an undeclared key of an OPEN shape (it may read a
+    /// default or an unseen pair), matching the reference `hash_dig_step`.
     fn hash_read_step(
         &self,
         members: &[ShapeMember],
+        open: bool,
         key: &ShapeKey,
         interner: &mut Interner,
     ) -> TypeId {
@@ -2624,6 +2662,7 @@ impl<'i> Typer<'i> {
                 let nil = interner.intern(Type::Constant(Scalar::Nil));
                 rigor_types::Algebra::join(interner, value, nil)
             }
+            None if open => interner.untyped(),
             None => interner.intern(Type::Constant(Scalar::Nil)),
         }
     }
@@ -2637,9 +2676,13 @@ impl<'i> Typer<'i> {
     /// value-pinned scalar KEY argument (`static_shape_key?`); a non-literal key
     /// declines. Key identity is `ShapeKey` equality = Ruby `Hash#eql?`.
     ///
-    /// Missing-key policy matches the runtime: `[]`/`dig`/`values_at` surface
-    /// `Constant[nil]`, while `fetch` (no default, no block) DECLINES on a miss
-    /// because Ruby raises `KeyError` — we prefer the conservative RBS answer.
+    /// Missing-key policy matches the reference: on a CLOSED shape
+    /// `[]`/`dig`/`values_at` surface `Constant[nil]`, while `fetch` (no
+    /// default, no block) declines on a miss because Ruby raises `KeyError`.
+    /// On an OPEN shape an undeclared key is unknown rather than absent, so all
+    /// four read the `Dynamic[top]` step. The reference declines the exact
+    /// `key?` fold for the whole open shape — even a declared key — so the
+    /// RBS `bool` union answers there.
     pub(crate) fn fold_hash_shape_projection(
         &self,
         recv_ty: TypeId,
@@ -2649,8 +2692,15 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        let members = match interner.get(recv_ty) {
-            Type::HashShape(m) => m.clone(),
+        // A union receiver does NOT project this exact fold memberwise.
+        // ShapeDispatch has no Union handler upstream: the union is answered
+        // later by `RbsDispatch.dispatch_union`, which erases each member to
+        // `Hash[K, V]` before translating the method's RBS return. Projecting
+        // the exact fold here returned `true` / `false` / member values where
+        // the oracle answers `bool` or declines, and those constants fed
+        // port-only always-truthy and undefined-method diagnostics.
+        let (members, open) = match interner.get(recv_ty) {
+            Type::HashShape(m, open) => (m.clone(), *open),
             _ => return None,
         };
 
@@ -2661,10 +2711,10 @@ impl<'i> Typer<'i> {
             "[]" | "fetch" if args.len() == 1 => {
                 let key = self.hash_arg_key(ast, args[0], env, interner)?;
                 let present = members.iter().any(|m| m.key == key);
-                if method == "fetch" && !present {
+                if method == "fetch" && !present && !open {
                     return None;
                 }
-                Some(self.hash_read_step(&members, &key, interner))
+                Some(self.hash_read_step(&members, open, &key, interner))
             }
 
             // `h.dig(k, …)` — a chain of static keys. Each step reads the key
@@ -2673,15 +2723,18 @@ impl<'i> Typer<'i> {
             // ends the chain, anything else declines.
             "dig" if !args.is_empty() => {
                 let key = self.hash_arg_key(ast, args[0], env, interner)?;
-                let step = self.hash_read_step(&members, &key, interner);
+                let step = self.hash_read_step(&members, open, &key, interner);
                 if args.len() == 1 {
                     return Some(step);
                 }
-                if matches!(interner.get(step), Type::HashShape(_)) {
+                if matches!(interner.get(step), Type::HashShape(_, _)) {
                     return self
                         .fold_hash_shape_projection(step, "dig", ast, &args[1..], env, interner);
                 }
                 if matches!(interner.get(step), Type::Constant(Scalar::Nil)) {
+                    return Some(step);
+                }
+                if matches!(interner.get(step), Type::Dynamic(_)) {
                     return Some(step);
                 }
                 None
@@ -2691,6 +2744,20 @@ impl<'i> Typer<'i> {
             // statically known key set.
             "has_key?" | "key?" | "member?" | "include?" if args.len() == 1 => {
                 let key = self.hash_arg_key(ast, args[0], env, interner)?;
+                if open {
+                    // Open membership is unknowable even for a declared key:
+                    // the reference's shape fold declines here and the RBS
+                    // `bool` tier answers below. Returning `None` (rather
+                    // than minting the same bool early) keeps that tier's
+                    // project-redefinition decline intact.
+                    return None;
+                }
+                // The reference folds only a closed shape with no optional
+                // keys; an optional declared key may be absent at runtime, so
+                // its exact answer is the RBS `bool`, not `true`.
+                if members.iter().any(|m| m.optional) {
+                    return None;
+                }
                 let present = members.iter().any(|m| m.key == key);
                 Some(interner.intern(Type::Constant(Scalar::Bool(present))))
             }
@@ -2703,14 +2770,14 @@ impl<'i> Typer<'i> {
                     keys.push(self.hash_arg_key(ast, a, env, interner)?);
                 }
                 let vals: Vec<TypeId> =
-                    keys.iter().map(|k| self.hash_read_step(&members, k, interner)).collect();
+                    keys.iter().map(|k| self.hash_read_step(&members, open, k, interner)).collect();
                 Some(interner.intern(Type::Tuple(vals)))
             }
 
             // `h.slice(k, …)` — a sub-shape of the requested keys that are
             // present, in ARGUMENT order (Ruby `Hash#slice` semantics); missing
             // keys are silently omitted, duplicates deduped.
-            "slice" if !args.is_empty() => {
+            "slice" if !args.is_empty() && !open => {
                 let mut keys = Vec::with_capacity(args.len());
                 for &a in args {
                     keys.push(self.hash_arg_key(ast, a, env, interner)?);
@@ -2724,25 +2791,25 @@ impl<'i> Typer<'i> {
                         out.push(m.clone());
                     }
                 }
-                Some(interner.intern(Type::HashShape(out)))
+                Some(interner.intern(Type::HashShape(out, false)))
             }
 
             // `h.except(k, …)` — the receiver shape minus the named keys, keeping
             // RECEIVER order; keys not present are ignored.
-            "except" if !args.is_empty() => {
+            "except" if !args.is_empty() && !open => {
                 let mut excluded = Vec::with_capacity(args.len());
                 for &a in args {
                     excluded.push(self.hash_arg_key(ast, a, env, interner)?);
                 }
                 let out: Vec<ShapeMember> =
                     members.iter().filter(|m| !excluded.contains(&m.key)).cloned().collect();
-                Some(interner.intern(Type::HashShape(out)))
+                Some(interner.intern(Type::HashShape(out, false)))
             }
 
             // `h.invert` — swap keys and values. Folds only when every value is a
             // `Constant` usable as a key; a duplicate value would alias under
             // inversion, so a collision DECLINES (matching the reference).
-            "invert" if args.is_empty() => {
+            "invert" if args.is_empty() && !open => {
                 let mut out: Vec<ShapeMember> = Vec::with_capacity(members.len());
                 for m in &members {
                     let vs = match interner.get(m.value) {
@@ -2757,7 +2824,7 @@ impl<'i> Typer<'i> {
                     let new_val = interner.intern(Type::Constant(orig));
                     out.push(ShapeMember { key: new_key, value: new_val, optional: false });
                 }
-                Some(interner.intern(Type::HashShape(out)))
+                Some(interner.intern(Type::HashShape(out, false)))
             }
 
             _ => None,
@@ -3155,10 +3222,10 @@ impl<'i> Typer<'i> {
         };
         let arg_ty = self.type_of(ast, *only, env, interner);
         match interner.get(arg_ty).clone() {
-            Type::HashShape(_) => Some(arg_ty),
-            Type::Constant(Scalar::Nil) => Some(interner.intern(Type::HashShape(vec![]))),
+            Type::HashShape(_, _) => Some(arg_ty),
+            Type::Constant(Scalar::Nil) => Some(interner.intern(Type::HashShape(vec![], false))),
             Type::Tuple(elems) if elems.is_empty() => {
-                Some(interner.intern(Type::HashShape(vec![])))
+                Some(interner.intern(Type::HashShape(vec![], false)))
             }
             _ => None,
         }

@@ -857,7 +857,7 @@ impl CoreIndex {
             // `describe_named`. Any core-modeled Array/Hash/Integer method stays
             // silent, so this only ever witnesses a genuinely-absent method.
             Type::Tuple(_) => Some("Array"),
-            Type::HashShape(_) => Some("Hash"),
+            Type::HashShape(_, _) => Some("Hash"),
             Type::IntegerRange { .. } => Some("Integer"),
             // Refinement/difference carriers erase to their base nominal for
             // dispatch and witnessing (the reference's `erase_to_rbs` and

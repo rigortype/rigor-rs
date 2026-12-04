@@ -27,10 +27,10 @@ pub const HASH_MUTATORS: &[&str] = &[
 
 /// `reference/rigor/lib/rigor/inference/hash_lookup_mutation.rb:22` verbatim —
 /// the Hash methods that change what a READ of the pairs answers without
-/// changing the pair set. Upstream keeps them off [`HASH_MUTATORS`] on purpose
-/// (`HashLookupMutation.widen_shape` opens a shape instead of widening it to a
-/// nominal — issue #1280, not ported: a local's shape is left as-is here). Read
-/// only through [`is_shape_mutator`], the constant-mutation census.
+/// changing the pair set. Upstream keeps them off [`HASH_MUTATORS`] on purpose:
+/// `HashLookupMutation.widen_shape` opens a shape instead of widening it to a
+/// nominal. `rigor-infer` reads the table both for the constant-mutation census
+/// and for that shape-opening widening.
 pub const HASH_LOOKUP_MUTATORS: &[&str] = &["default=", "default_proc=", "compare_by_identity"];
 
 /// `reference/rigor/lib/rigor/inference/string_mutation.rb:25` verbatim — the

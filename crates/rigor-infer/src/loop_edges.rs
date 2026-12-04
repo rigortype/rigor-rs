@@ -724,7 +724,7 @@ impl<'i> Typer<'i> {
                 .source
                 .class_name_for_id(*class)
                 .map(|n| self.index.class_has_singleton_method(n, method)),
-            Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_) => self
+            Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_, _) => self
                 .index
                 .class_name_of(interner, ty)
                 .map(|n| self.index.class_has_method(n, method)),
@@ -772,7 +772,7 @@ impl<'i> Typer<'i> {
             // `is_a?` as `Array` (`while h.is_a?(Unknown); end` keeps `[]`
             // at `h.frob`, rigor-rs#454 review).
             Type::Tuple(_) => Some("Array".to_string()),
-            Type::HashShape(_) => Some("Hash".to_string()),
+            Type::HashShape(_, _) => Some("Hash".to_string()),
             Type::Constant(_) | Type::Nominal { .. } => {
                 self.index.class_name_of(interner, ty).map(|s| s.to_string())
             }
@@ -849,7 +849,7 @@ impl<'i> Typer<'i> {
             (ClassOrdering::Subclass | ClassOrdering::Equal, false)
                 if matches!(
                     interner.get(ty),
-                    Type::Tuple(_) | Type::HashShape(_) | Type::Constant(_)
+                    Type::Tuple(_) | Type::HashShape(_, _) | Type::Constant(_)
                 ) =>
             {
                 Edge::Empty
@@ -898,7 +898,7 @@ impl<'i> Typer<'i> {
     fn truthiness(&self, interner: &Interner, ty: TypeId) -> Option<bool> {
         match interner.get(ty) {
             Type::Constant(s) => Some(!matches!(s, Scalar::Nil | Scalar::Bool(false))),
-            Type::Tuple(_) | Type::HashShape(_) | Type::Singleton(_) => Some(true),
+            Type::Tuple(_) | Type::HashShape(_, _) | Type::Singleton(_) => Some(true),
             Type::Nominal { .. } => self.nominal_excludes(interner, ty, "FalseClass")
                 .then(|| self.nominal_excludes(interner, ty, "NilClass"))
                 .and_then(|ok| ok.then_some(true)),
@@ -911,7 +911,7 @@ impl<'i> Typer<'i> {
     fn nilness(&self, interner: &Interner, ty: TypeId) -> Option<bool> {
         match interner.get(ty) {
             Type::Constant(s) => Some(matches!(s, Scalar::Nil)),
-            Type::Tuple(_) | Type::HashShape(_) | Type::Singleton(_) => Some(false),
+            Type::Tuple(_) | Type::HashShape(_, _) | Type::Singleton(_) => Some(false),
             Type::Nominal { .. } => self.nominal_excludes(interner, ty, "NilClass").then_some(false),
             _ => None,
         }

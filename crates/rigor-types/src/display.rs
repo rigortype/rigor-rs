@@ -75,11 +75,11 @@ fn named_node<'m>(
             }
         }
 
-        Type::HashShape(members) => {
-            if members.is_empty() {
+        Type::HashShape(members, open) => {
+            if members.is_empty() && !open {
                 "{}".to_string()
             } else {
-                let inner: Vec<String> = members
+                let mut inner: Vec<String> = members
                     .iter()
                     .map(|m| {
                         let opt = if m.optional { "?" } else { "" };
@@ -87,6 +87,9 @@ fn named_node<'m>(
                         format!("{opt}{key} {}", at(m.value))
                     })
                     .collect();
+                if *open {
+                    inner.push("...".to_string());
+                }
                 format!("{{ {} }}", inner.join(", "))
             }
         }
@@ -147,7 +150,7 @@ fn named_children(ty: &Type, out: &mut Vec<TypeId>) {
         Type::Tuple(elems) | Type::Union(elems) | Type::Intersection(elems) => {
             out.extend_from_slice(elems)
         }
-        Type::HashShape(ms) => out.extend(ms.iter().map(|m| m.value)),
+        Type::HashShape(ms, _) => out.extend(ms.iter().map(|m| m.value)),
         Type::DataInstance { members, .. } => out.extend(members.iter().map(|(_, t)| *t)),
         Type::Difference { base, removed } => {
             out.push(*base);
@@ -447,7 +450,7 @@ fn expand_named_stream_node(
         Type::Tuple(elements) => {
             push_children_sequence(stack, Cow::Borrowed("["), elements, ", ", "]");
         }
-        Type::HashShape(members) => push_named_hash_shape(stack, members),
+        Type::HashShape(members, open) => push_named_hash_shape(stack, members, *open),
         Type::IntegerRange { min, max } => {
             push_owned(stack, named_integer_range(*min, *max));
         }
@@ -495,12 +498,18 @@ fn expand_named_stream_node(
     }
 }
 
-fn push_named_hash_shape(stack: &mut Vec<RenderTask>, members: &[ShapeMember]) {
-    if members.is_empty() {
+fn push_named_hash_shape(stack: &mut Vec<RenderTask>, members: &[ShapeMember], open: bool) {
+    if members.is_empty() && !open {
         push_text(stack, "{}");
         return;
     }
     push_text(stack, " }");
+    if open {
+        push_text(stack, "...");
+        if !members.is_empty() {
+            push_text(stack, ", ");
+        }
+    }
     for (index, member) in members.iter().enumerate().rev() {
         stack.push(RenderTask::Node(member.value));
         let optional = if member.optional { "?" } else { "" };
@@ -600,7 +609,7 @@ fn expand_named_difference_stream(
                     }
                     rendered_canonical = true;
                 }
-                "Hash" if matches!(i.get(removed), Type::HashShape(members) if members.is_empty()) =>
+                "Hash" if matches!(i.get(removed), Type::HashShape(members, false) if members.is_empty()) =>
                 {
                     match (args.first(), args.get(1)) {
                         (Some(&key), Some(&value)) => {
@@ -656,7 +665,8 @@ fn expand_erase_stream_node(
         Type::Tuple(elements) => {
             push_children_sequence(stack, Cow::Borrowed("["), elements, ", ", "]");
         }
-        Type::HashShape(members) => expand_erase_hash_shape_stream(i, members, resolve, stack),
+        Type::HashShape(_, true) => push_text(stack, "Hash[top, top]"),
+        Type::HashShape(members, false) => expand_erase_hash_shape_stream(i, members, resolve, stack),
         Type::IntegerRange { .. } => push_text(stack, "Integer"),
         Type::Union(members) => {
             if members.len() == 1 {
@@ -775,7 +785,7 @@ fn expand_internal_stream_node(i: &Interner, id: TypeId, stack: &mut Vec<RenderT
         Type::Tuple(elements) => {
             push_children_sequence(stack, Cow::Borrowed("Tuple["), elements, ", ", "]");
         }
-        Type::HashShape(members) => push_internal_hash_shape(stack, members),
+        Type::HashShape(members, open) => push_internal_hash_shape(stack, members, *open),
         Type::IntegerRange { min, max } => {
             let lo = min.map(|v| v.to_string()).unwrap_or_default();
             let hi = max.map(|v| v.to_string()).unwrap_or_default();
@@ -843,8 +853,14 @@ fn expand_internal_stream_node(i: &Interner, id: TypeId, stack: &mut Vec<RenderT
     }
 }
 
-fn push_internal_hash_shape(stack: &mut Vec<RenderTask>, members: &[ShapeMember]) {
+fn push_internal_hash_shape(stack: &mut Vec<RenderTask>, members: &[ShapeMember], open: bool) {
     push_text(stack, "}");
+    if open {
+        push_text(stack, "...");
+        if !members.is_empty() {
+            push_text(stack, ", ");
+        }
+    }
     for (index, member) in members.iter().enumerate().rev() {
         stack.push(RenderTask::Node(member.value));
         let optional = if member.optional { "?" } else { "" };
@@ -921,7 +937,8 @@ fn erase_node<'m>(
             }
         }
 
-        Type::HashShape(members) => erase_hash_shape(i, members, resolve, at),
+        Type::HashShape(_, true) => "Hash[top, top]".to_string(),
+        Type::HashShape(members, false) => erase_hash_shape(i, members, resolve, at),
 
         // A refined integer range generalizes to the nominal `Integer` (the RBS
         // has no `int<lo, hi>` spelling).
@@ -963,7 +980,7 @@ fn erase_children(ty: &Type, out: &mut Vec<TypeId>) {
     match ty {
         Type::Nominal { args, .. } => out.extend_from_slice(args),
         Type::Tuple(elems) | Type::Union(elems) => out.extend_from_slice(elems),
-        Type::HashShape(ms) => out.extend(ms.iter().map(|m| m.value)),
+        Type::HashShape(ms, _) => out.extend(ms.iter().map(|m| m.value)),
         Type::Intersection(ms) => out.extend(ms.first()),
         Type::Difference { base, .. } | Type::Refined { base, .. } => out.push(*base),
         _ => {}
@@ -1001,12 +1018,11 @@ fn erase_union<'m>(members: &[TypeId], at: &'m dyn Fn(TypeId) -> &'m str) -> Str
     uniq_join(erased)
 }
 
-/// A `HashShape` erased (reference `HashShape#erase_to_rbs`). rigor-rs only ever
-/// builds a value-pinned `HashShape` from static keys (an open / splat hash
-/// degrades to the `Hash` nominal upstream), so it is always effectively
-/// *closed*: an empty shape erases to `{}`; a shape with any non-symbol key
-/// generalizes to `Hash[K, V]` (RBS record keys must be symbols); an all-symbol
-/// shape keeps the record spelling `{ key: T, ?opt: T }`.
+/// A closed `HashShape` erased (reference `HashShape#erase_to_rbs`): an empty
+/// shape erases to `{}`; a shape with any non-symbol key generalizes to
+/// `Hash[K, V]` (RBS record keys must be symbols); an all-symbol shape keeps
+/// the record spelling `{ key: T, ?opt: T }`. The open-shape arm is handled
+/// before this helper and erases to the reference's `Hash[top, top]`.
 #[cfg(test)]
 fn erase_hash_shape<'m>(
     i: &Interner,
@@ -1452,7 +1468,7 @@ fn difference_canonical_name<'m>(
                 None => "non-empty-array".to_string(),
             }
         }),
-        "Hash" => matches!(i.get(removed), Type::HashShape(ms) if ms.is_empty()).then(|| {
+        "Hash" => matches!(i.get(removed), Type::HashShape(ms, false) if ms.is_empty()).then(|| {
             match (args.first(), args.get(1)) {
                 (Some(&k), Some(&v)) => format!("non-empty-hash[{}, {}]", at(k), at(v)),
                 _ => "non-empty-hash".to_string(),
@@ -1559,14 +1575,17 @@ fn describe_node<'m>(i: &Interner, id: TypeId, at: &'m dyn Fn(TypeId) -> &'m str
             format!("Tuple[{}]", inner.join(", "))
         }
 
-        Type::HashShape(members) => {
-            let inner: Vec<String> = members
+        Type::HashShape(members, open) => {
+            let mut inner: Vec<String> = members
                 .iter()
                 .map(|m| {
                     let opt = if m.optional { "?" } else { "" };
                     format!("{}{} => {}", shape_key(&m.key), opt, at(m.value))
                 })
                 .collect();
+            if *open {
+                inner.push("...".to_string());
+            }
             format!("{{{}}}", inner.join(", "))
         }
 
@@ -1902,11 +1921,25 @@ mod named_tests {
                 value: int,
                 optional: true,
             },
-        ]));
+        ], false));
         assert_eq!(
             describe_named(&i, shape, &resolver),
             "{ name: Integer, ?age: Integer }"
         );
+    }
+
+    #[test]
+    fn open_hash_shape_describes_with_ellipsis() {
+        let mut i = Interner::new();
+        let one = i.int(1);
+        let shape = i.intern(Type::HashShape(vec![ShapeMember {
+            key: ShapeKey::Sym("a".to_string()),
+            value: one,
+            optional: false,
+        }], true));
+        assert_eq!(describe_named(&i, shape, &resolver), "{ a: 1, ... }");
+        let empty_open = i.intern(Type::HashShape(vec![], true));
+        assert_eq!(describe_named(&i, empty_open, &resolver), "{ ... }");
     }
 
     #[test]
@@ -1959,7 +1992,7 @@ mod named_tests {
                 value: one,
                 optional: false,
             },
-        ]));
+        ], false));
         assert_eq!(
             describe_named(&i, shape, &resolver),
             "{ a: 1, \"k\" => 2, 3 => 3, 1.5 => :v, true => 1, nil => 2, ?:\"a-b\" => 1, ok?: 1 }"
@@ -2089,13 +2122,25 @@ mod erase_tests {
                 value: int,
                 optional: true,
             },
-        ]));
+        ], false));
         assert_eq!(
             erase_to_rbs_named(&i, rec, &resolver),
             "{ name: Integer, ?age: Integer }"
         );
-        let empty_hash = i.intern(Type::HashShape(vec![]));
+        let empty_hash = i.intern(Type::HashShape(vec![], false));
         assert_eq!(erase_to_rbs_named(&i, empty_hash, &resolver), "{}");
+    }
+
+    #[test]
+    fn open_hash_shape_erases_to_top_top_hash() {
+        let mut i = Interner::new();
+        let one = i.int(1);
+        let shape = i.intern(Type::HashShape(vec![ShapeMember {
+            key: ShapeKey::Sym("a".to_string()),
+            value: one,
+            optional: false,
+        }], true));
+        assert_eq!(erase_to_rbs_named(&i, shape, &resolver), "Hash[top, top]");
     }
 
     #[test]
@@ -2107,7 +2152,7 @@ mod erase_tests {
             key: ShapeKey::Str("k".to_string()),
             value: two,
             optional: false,
-        }]));
+        }], false));
         assert_eq!(
             erase_to_rbs_named(&i, str_keyed, &resolver),
             "Hash[String, 2]"
@@ -2139,7 +2184,7 @@ mod erase_tests {
                 value: three,
                 optional: false,
             },
-        ]));
+        ], false));
         assert_eq!(
             erase_to_rbs_named(&i, bool_nil, &resolver),
             "Hash[false | nil | true, 1 | 2 | 3]"
@@ -2160,7 +2205,7 @@ mod erase_tests {
                 value: sf,
                 optional: false,
             },
-        ]));
+        ], false));
         assert_eq!(
             erase_to_rbs_named(&i, int_float, &resolver),
             "Hash[Float | Integer, :f | :i]"
@@ -2306,7 +2351,7 @@ mod depth_tests {
                 value: int,
                 optional: true,
             },
-        ]));
+        ], false));
         assert_eq!(
             describe_named(&i, shape, &resolver),
             "{ a: Array[[[1]]], ?b?: 1 }"
@@ -2428,7 +2473,7 @@ mod depth_tests {
             args: vec![],
         });
         let empty_tuple = i.intern(Type::Tuple(vec![]));
-        let empty_shape = i.intern(Type::HashShape(vec![]));
+        let empty_shape = i.intern(Type::HashShape(vec![], false));
         let array = i.intern(Type::Nominal {
             class: ClassId(3),
             args: vec![int],
@@ -2512,7 +2557,7 @@ mod depth_tests {
                         value: pick(&pool, next()),
                         optional: step % 3 == 0,
                     },
-                ]),
+                ], false),
                 4 => {
                     let a = pick(&pool, next());
                     let b = pick(&pool, next());

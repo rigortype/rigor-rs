@@ -1063,7 +1063,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                     .collect();
                 self.union_members(narrowed)
             }
-            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_) => self.interner.bottom(),
+            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) => self.interner.bottom(),
             _ => ty,
         }
     }
@@ -1159,7 +1159,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 self.union_members(narrowed)
             }
             Type::Tuple(_) => self.narrow_shape_class(ty, "Array", class_name, exact, positive),
-            Type::HashShape(_) => self.narrow_shape_class(ty, "Hash", class_name, exact, positive),
+            Type::HashShape(_, _) => self.narrow_shape_class(ty, "Hash", class_name, exact, positive),
             Type::Singleton(_) => self.narrow_singleton_class(ty, class_name, exact, positive),
             Type::Dynamic(_) | Type::Top if positive => self.nominal_or_untyped(class_name),
             _ => ty,
@@ -1727,7 +1727,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             Type::Constant(Scalar::Nil) => false,
             Type::Constant(_) => true,
             Type::Nominal { .. } => self.nominal_class_name(ty).as_deref() != Some("NilClass"),
-            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_) => true,
+            Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) => true,
             Type::Union(members) => members
                 .clone()
                 .iter()

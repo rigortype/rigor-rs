@@ -254,9 +254,11 @@ pub enum Type {
     Constant(Scalar),
     /// Per-position array shape (`Tuple[Constant[1], Constant["a"]]`).
     Tuple(Vec<TypeId>),
-    /// Per-key hash shape. Members preserve openness and optional/present-nil
-    /// distinction (see [`ShapeMember`]).
-    HashShape(Vec<ShapeMember>),
+    /// Per-key hash shape. The second field is the extra-key policy: `true`
+    /// means OPEN (unlisted keys may exist, as after `Hash#default=`), `false`
+    /// closed. Members preserve the optional/present-nil distinction (see
+    /// [`ShapeMember`]).
+    HashShape(Vec<ShapeMember>, bool),
     /// A bounded integer range. `None` bound means open in that direction.
     IntegerRange { min: Option<i64>, max: Option<i64> },
     /// A base type restricted by a refinement predicate.
@@ -297,7 +299,7 @@ impl Type {
             Type::IntegerRange { .. } => 3,
             Type::Nominal { .. } => 4,
             Type::Tuple(_) => 5,
-            Type::HashShape(_) => 6,
+            Type::HashShape(_, _) => 6,
             Type::DataInstance { .. } => 7,
             Type::Refined { .. } => 8,
             Type::App { .. } => 9,
