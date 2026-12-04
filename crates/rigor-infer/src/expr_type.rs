@@ -2746,11 +2746,11 @@ impl<'i> Typer<'i> {
                 let key = self.hash_arg_key(ast, args[0], env, interner)?;
                 if open {
                     // Open membership is unknowable even for a declared key:
-                    // the reference's shape fold declines and the RBS `bool`
-                    // answers. Answer that same union here so composite
-                    // shape-only receivers keep a memberwise projection.
-                    let (t, f) = (interner.true_(), interner.false_());
-                    return Some(rigor_types::Algebra::join(interner, t, f));
+                    // the reference's shape fold declines here and the RBS
+                    // `bool` tier answers below. Returning `None` (rather
+                    // than minting the same bool early) keeps that tier's
+                    // project-redefinition decline intact.
+                    return None;
                 }
                 // The reference folds only a closed shape with no optional
                 // keys; an optional declared key may be absent at runtime, so
