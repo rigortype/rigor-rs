@@ -1681,6 +1681,64 @@ end
 }
 
 #[test]
+fn const_path_dynamic_base_defs_file_under_span_context() {
+    // Issue #188 — a `def` in the parent expression of a constant-path
+    // write is still a child the reference's def walk reaches. It files
+    // under the enclosing def-owner: top level here, the eval receiver in
+    // an eval block, and the reopened class in a class body.
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"(def dyn_const_path_top = 1; Object)::Foo = 1\n",
+        &core,
+    );
+    assert!(idx.is_toplevel_def(None, "dyn_const_path_top"));
+
+    let (_b, idx2) = build_one(
+        b"class String\n  (def dyn_const_path_class = 1; Object)::Foo = 1\nend\n",
+        &core,
+    );
+    assert!(idx2.project_declares_method(None, "String", "dyn_const_path_class"));
+
+    let (_c, idx3) = build_one(
+        b"String.class_eval do\n  (def dyn_const_path_eval = 1; Object)::Foo = 1\nend\n",
+        &core,
+    );
+    assert!(idx3.project_declares_method(None, "String", "dyn_const_path_eval"));
+
+    // Under `instance_eval` the same carrier binds on the receiver's
+    // singleton, never its instance surface.
+    let (_d, idx4) = build_one(
+        b"String.instance_eval do\n  (def dyn_const_path_ieval = 1; Object)::Foo = 1\nend\n",
+        &core,
+    );
+    assert!(idx4
+        .singleton_methods
+        .get("String")
+        .is_some_and(|m| m.contains("dyn_const_path_ieval")));
+    assert!(!idx4.project_declares_method(None, "String", "dyn_const_path_ieval"));
+
+    // The compound path-write forms evaluate the same dynamic base.
+    for op in ["||=", "&&=", "+="] {
+        let src = format!("(def dyn_const_path_op = 1; Object)::Foo {op} 1\n");
+        let (_o, idx_op) = build_one(src.as_bytes(), &core);
+        assert!(
+            idx_op.is_toplevel_def(None, "dyn_const_path_op"),
+            "dynamic base def must file for {op}"
+        );
+    }
+
+    // A class/module inside the base is a fresh owner, not the enclosing
+    // one: recovering the definition-bearing node whole is what keeps its
+    // `def` out of `<toplevel>`.
+    let (_e, idx5) = build_one(
+        b"(class HiddenConstPath; def hidden_const_path_m = 1; end; Object)::Foo = 1\n",
+        &core,
+    );
+    assert!(!idx5.is_toplevel_def(None, "hidden_const_path_m"));
+    assert!(idx5.project_declares_method(None, "HiddenConstPath", "hidden_const_path_m"));
+}
+
+#[test]
 fn rooted_class_header_resets_lexical_prefix() {
     // `Source::ConstantPath.declaration_prefix` — a `::`-rooted header
     // RESETS the body's lexical prefix to the header's own name:
