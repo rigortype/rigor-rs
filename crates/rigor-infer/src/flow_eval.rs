@@ -10671,7 +10671,7 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
         // whose own value holds a loop is too (`x = loop { break }` — its
         // binding downstream is the loop machine's answer, not the legacy
         // expression typer's).
-        let mut note_write = |census: &mut LoopCensus, name: &str, has_loop: bool| {
+        let note_write = |census: &mut LoopCensus, name: &str, has_loop: bool| {
             if in_loop || has_loop {
                 census.carried.insert(name.to_string());
             }
