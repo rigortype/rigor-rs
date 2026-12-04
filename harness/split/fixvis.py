@@ -50,11 +50,13 @@ def parent_of(modfile):
 
 
 def read_lines(path):
-    return open(path).read().split("\n")
+    with open(path) as f:
+        return f.read().split("\n")
 
 
 def write_lines(path, L):
-    open(path, "w").write("\n".join(L))
+    with open(path, "w") as f:
+        f.write("\n".join(L))
 
 
 def defined(modfile):
@@ -175,25 +177,94 @@ def add_imports(modfile, prefix, names):
     print(f"  import {prefix}::" + (added[0] if len(added) == 1 else "{" + ", ".join(added) + "}"))
 
 
-def remove_import(path, name, line=None):
-    """Drop `name` (a bare name or a full path, as rustc words it) from the
-    private top-level use item on `line` (the warning's line; any item holding
-    the name when `line` is None). False when no such item holds it."""
+def remove_imports(path, entries):
+    """Drop several names from one private top-level use item in one rewrite.
+
+    `entries` are `(name, line)` pairs as rustc worded and located them. They
+    must belong to the same use item; pruning groups them that way so several
+    removals cannot invalidate each other's line numbers halfway through.
+    Returns the rustc-worded names actually removed.
+    """
+    if not entries:
+        return []
     L = read_lines(path)
-    last = name.split("::")[-1]
+    line = entries[0][1]
     for s, e, vis in splitlib.use_items(path):
-        if vis != "-" or (line is not None and not s <= line <= e):
+        if vis != "-" or not s <= line <= e:
             continue
         p = splitlib.parse_use("\n".join(L[s - 1:e]))
-        if not p or last not in p[1]:
-            continue
+        if not p:
+            return []
         prefix, names = p
-        if "::" in name and f"{prefix}::{last}" != name and not (prefix is None and name == last):
-            continue
-        rest = [n for n in names if n != last]
+        rest = list(names)
+        removed = []
+        for name, _ in entries:
+            last = name.split("::")[-1]
+            if last not in names or last not in rest:
+                continue
+            if "::" in name and f"{prefix}::{last}" != name:
+                continue
+            rest.remove(last)
+            removed.append(name)
+        if not removed:
+            return []
         replace_use(path, s, e, splitlib.fmt_use(prefix, rest) if rest else "")
-        return True
-    return False
+        return removed
+    return []
+
+
+def import_groups(candidates):
+    """Group `(file, name, line)` prune candidates by their use item.
+
+    The groups come back bottom-up within each file. Editing a lower use item
+    cannot move the lines of an unprocessed upper one, and all names inside
+    one multi-line item are removed in the same rewrite.
+    """
+    uses_by_file = {}
+    groups = {}
+    for f, name, line in candidates:
+        if f not in uses_by_file:
+            uses_by_file[f] = splitlib.use_items(f)
+        owner = next(((s, e) for s, e, vis in uses_by_file[f]
+                      if vis == "-" and s <= line <= e), None)
+        key = (f, owner or (line, line))
+        groups.setdefault(key, []).append((name, line))
+    ordered = sorted(groups.items(), key=lambda item: (item[0][0], -item[0][1][0], -item[0][1][1]))
+    for _, entries in ordered:
+        entries.sort(key=lambda entry: (-entry[1], entry[0]))
+    return ordered
+
+
+def unused_import_entries(m):
+    """`(name, span)` for every import named by one unused_imports message."""
+    if m["level"] != "warning" or splitlib.code(m) != "unused_imports" or not m["spans"]:
+        return []
+    names = splitlib.backticked(m["message"])
+    # rustc gives one span per unused name, in the message's order
+    spans = m["spans"] if len(m["spans"]) == len(names) else [splitlib.primary_span(m)] * len(names)
+    return [(n, sp) for n, sp in zip(names, spans) if sp]
+
+
+def unused_import_key(name, sp):
+    f = os.path.abspath(os.path.join(splitlib.REPO, sp["file_name"]))
+    return f, name, sp["line_start"]
+
+
+def unused_import_counts(msgs):
+    """(file, name, line) -> the number of cargo targets reporting it."""
+    counts = {}
+    for m in msgs:
+        for name, sp in unused_import_entries(m):
+            key = unused_import_key(name, sp)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def one_build_only(m, counts):
+    """True when exactly one cargo target reported every import in `m`."""
+    entries = unused_import_entries(m)
+    return bool(entries) and all(counts.get(unused_import_key(name, sp)) == 1
+                                 for name, sp in entries)
 
 
 def errors(crate):
@@ -256,31 +327,38 @@ def fix(crate, modfile, prefix, parent):
 
 def prune(crate, modfile, parent, modname):
     for _ in range(10):
-        warns = {}   # (file, name, line) -> number of targets reporting it unused
-        for m in splitlib.cargo_messages(crate):
-            if m["level"] != "warning" or splitlib.code(m) != "unused_imports" or not m["spans"]:
-                continue
-            names = splitlib.backticked(m["message"])
-            # rustc gives one span per unused name, in the message's order
-            spans = m["spans"] if len(m["spans"]) == len(names) else [splitlib.primary_span(m)] * len(names)
-            for n, sp in zip(names, spans):
-                f = os.path.abspath(os.path.join(splitlib.REPO, sp["file_name"]))
-                key = (f, n, sp["line_start"])
-                warns[key] = warns.get(key, 0) + 1
+        warns = unused_import_counts(splitlib.cargo_messages(crate))
         changed = False
+        candidates = []
+        drop_glob = False
         for (f, n, line), times in sorted(warns.items()):
-            if f == modfile and times >= 2 and remove_import(f, n, line):
-                print(f"  prune {n}")
+            if times < 2:
+                continue
+            if f == parent and n == f"{modname}::*":
+                drop_glob = True
+            elif f in (modfile, parent):
+                candidates.append((f, n, line))
+
+        # Every candidate's line was computed before this round's first edit.
+        # Apply independent use items bottom-up, and all names in one item in a
+        # single rewrite, so a removal cannot make a later line number stale.
+        for (f, _span), entries in import_groups(candidates):
+            for n in remove_imports(f, entries):
+                if f == parent:
+                    print(f"  prune {n} from {splitlib.rel(f)} (unused in every target)")
+                else:
+                    print(f"  prune {n}")
                 changed = True
-            elif f == parent and times >= 2 and n == f"{modname}::*":
-                L = read_lines(f)
-                if f"pub(crate) use {modname}::*;" in L:
-                    L.remove(f"pub(crate) use {modname}::*;")
-                    write_lines(f, L)
-                    print(f"  drop unused re-export {modname}::* from {splitlib.rel(f)}")
-                    changed = True
-            elif f == parent and times >= 2 and remove_import(f, n, line):
-                print(f"  prune {n} from {splitlib.rel(f)} (unused in every target)")
+
+        # The glob is a pub(crate) use rather than one of the private use
+        # items remove_imports edits. It is one exact line written by
+        # split_mod, so removing it after the grouped imports is line-safe.
+        if drop_glob:
+            L = read_lines(parent)
+            if f"pub(crate) use {modname}::*;" in L:
+                L.remove(f"pub(crate) use {modname}::*;")
+                write_lines(parent, L)
+                print(f"  drop unused re-export {modname}::* from {splitlib.rel(parent)}")
                 changed = True
         if not changed:
             return
@@ -301,16 +379,17 @@ def main():
     if a.prune and not errors(a.crate):
         prune(a.crate, modfile, parent, modname)
     msgs = splitlib.cargo_messages(a.crate)
+    unused_counts = unused_import_counts(msgs)
     for m in msgs:
         if m["level"] not in ("error", "warning"):
             continue
         sp = splitlib.primary_span(m)
         hint = ""
-        if splitlib.code(m) == "unused_imports" and sp and os.path.abspath(
-                os.path.join(splitlib.REPO, sp["file_name"])) == parent:
+        if (splitlib.code(m) == "unused_imports" and sp and one_build_only(m, unused_counts)
+                and os.path.abspath(os.path.join(splitlib.REPO, sp["file_name"])) == parent):
             hint = "  <- unused in one build only: if the tests need it, move it with testimports.py"
-        elif splitlib.code(m) == "unused_imports" and sp and os.path.abspath(
-                os.path.join(splitlib.REPO, sp["file_name"])) == modfile:
+        elif (splitlib.code(m) == "unused_imports" and sp and one_build_only(m, unused_counts)
+                and os.path.abspath(os.path.join(splitlib.REPO, sp["file_name"])) == modfile):
             hint = "  <- unused in one build only (cfg-gated code?): gate the import or the module by hand"
         print(m["level"].upper(), splitlib.code(m), m["message"],
               sp and f"{sp['file_name']}:{sp['line_start']}", hint)

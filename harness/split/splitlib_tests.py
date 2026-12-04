@@ -33,7 +33,7 @@ impl S {
             with open(path, "w") as f:
                 f.write(src)
             imp = next(r for r in splitlib.items(path) if r.kind == "impl")
-            self.assertEqual(splitlib.impl_attr_lines(src.split("\n"), imp), [5, 6, 7, 8])
+            self.assertEqual(splitlib.impl_attr_lines(imp), [5, 6, 7, 8])
 
     def test_explicit_doc_attributes_are_not_copied(self):
         src = """#[doc = "generated docs"]
@@ -47,7 +47,7 @@ impl S {
             with open(path, "w") as f:
                 f.write(src)
             imp = next(r for r in splitlib.items(path) if r.kind == "impl")
-            self.assertEqual(splitlib.impl_attr_lines(src.split("\n"), imp), [2])
+            self.assertEqual(splitlib.impl_attr_lines(imp), [2])
 
 
 class IgnoredTests(unittest.TestCase):

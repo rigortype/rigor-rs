@@ -89,7 +89,7 @@ def tag_lines_and_impl_pairs(path):
                 tags[i] = "impl-frame"
             if L[r.end - 1].strip() == "}" or r.end == r.brace:
                 tags[r.end - 1] = "impl-frame"
-            attr_lines = splitlib.impl_attr_lines(L, r)
+            attr_lines = splitlib.impl_attr_lines(r)
             for n in attr_lines:
                 tags[n - 1] = "impl-attr"
             header = "\n".join(L[r.kw - 1:r.brace])

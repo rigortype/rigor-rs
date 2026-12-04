@@ -125,7 +125,7 @@ def main():
                          "move it whole with impl:TYPE, or split that line first")
         # Outer attributes (`#[cfg(test)]`, `#[allow(…)]`) govern every method
         # in the block, so each wrapper carries a copy; docs stay behind.
-        attrs = [L[i - 1] for i in splitlib.impl_attr_lines(L, imp)]
+        attrs = [L[i - 1] for i in splitlib.impl_attr_lines(imp)]
         body = []
         for n, (gs, r) in enumerate(ms):
             body += chunk(gs, r.end, n == 0)

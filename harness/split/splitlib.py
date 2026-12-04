@@ -224,14 +224,12 @@ def ignored(paths):
     return [orig for rel, orig in pairs if rel in ignored_rels]
 
 
-def impl_attr_lines(L, imp):
+def impl_attr_lines(imp):
     """An impl's non-doc outer attribute lines (1-based).
 
     rsitems reports the exact spans syn parsed, so block docs and plain
-    comments in the attribute area are never mistaken for attributes. `L` is
-    kept in the signature for the callers that already have the file in memory.
+    comments in the attribute area are never mistaken for attributes.
     """
-    del L  # the parsed spans, not the text shape, decide what is an attribute
     lines = set()
     for start, end in imp.attr_spans:
         lines.update(range(start, min(end, imp.kw - 1) + 1))
