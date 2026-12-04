@@ -34,11 +34,16 @@ class Item:
     is the written visibility (`pub`, `pub(crate)`, …) or `-`; `kw`/`brace`
     locate an impl's `impl` keyword and body `{` (0 for other rows)."""
 
-    def __init__(self, depth, kind, name, start, end, parent, vis="-", kw=0, brace=0):
+    def __init__(self, depth, kind, name, start, end, parent, vis="-", kw=0, brace=0,
+                 attr_spans="-"):
         self.depth, self.kind, self.name = int(depth), kind, name
         self.start, self.end, self.parent, self.vis = int(start), int(end), int(parent), vis
         # impls only: the `impl` keyword line and the body's opening-brace line
         self.kw, self.brace = int(kw), int(brace)
+        # non-doc outer attribute line spans, as closed 1-based ranges
+        self.attr_spans = [] if attr_spans == "-" else [
+            tuple(int(x) for x in span.split("-", 1)) for span in attr_spans.split(",")
+        ]
 
     def __repr__(self):
         return f"Item({self.depth} {self.kind} {self.name} {self.start}-{self.end} {self.vis})"
@@ -202,18 +207,35 @@ def fmt_use(prefix, names, width=100):
 
 def ignored(paths):
     """The subset of `paths` git would ignore (repo or global excludes): a
-    new file there is silently skipped by `git add`."""
+    new file there is silently skipped by `git add`.
+
+    Callers pass paths in their own cwd's terms (split_mod commonly runs from
+    the directory being split), while `git check-ignore` runs at the repo root.
+    Normalise through absolute paths so the two cwd interpretations cannot
+    drift apart. The returned paths keep the caller's original spelling.
+    """
     if not paths:
         return []
-    p = subprocess.run(["git", "check-ignore", "--stdin"], input="\n".join(paths), text=True,
-                       capture_output=True, cwd=REPO)
-    return [l for l in p.stdout.splitlines() if l]
+    repo = os.path.realpath(REPO)
+    pairs = [(os.path.relpath(os.path.realpath(os.path.abspath(p)), repo), p) for p in paths]
+    p = subprocess.run(["git", "check-ignore", "--stdin"], input="\n".join(rel for rel, _ in pairs),
+                       text=True, capture_output=True, cwd=repo)
+    ignored_rels = set(p.stdout.splitlines())
+    return [orig for rel, orig in pairs if rel in ignored_rels]
 
 
 def impl_attr_lines(L, imp):
-    """An impl's outer attribute lines (1-based), docs and comments excluded."""
-    return [i for i in range(imp.start, imp.kw)
-            if L[i - 1].strip() and not L[i - 1].lstrip().startswith("//")]
+    """An impl's non-doc outer attribute lines (1-based).
+
+    rsitems reports the exact spans syn parsed, so block docs and plain
+    comments in the attribute area are never mistaken for attributes. `L` is
+    kept in the signature for the callers that already have the file in memory.
+    """
+    del L  # the parsed spans, not the text shape, decide what is an attribute
+    lines = set()
+    for start, end in imp.attr_spans:
+        lines.update(range(start, min(end, imp.kw - 1) + 1))
+    return sorted(lines)
 
 
 def rel(path):

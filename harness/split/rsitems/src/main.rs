@@ -4,7 +4,7 @@
 //! top-level `impl` block:
 //!
 //! ```text
-//! depth  kind  name  start_line  end_line  parent_start_line  vis  kw_line  brace_line
+//! depth  kind  name  start_line  end_line  parent_start_line  vis  kw_line  brace_line  attr_spans
 //! ```
 //!
 //! `depth` is 0 for a top-level item and 1 for an impl item (whose
@@ -15,7 +15,9 @@
 //! visibility (`pub`, `pub(crate)`, …) or `-` when it has none. For an impl,
 //! `kw_line` is the line of its `impl` keyword and `brace_line` the line of
 //! the `{` that opens its body (so lines `start..kw_line` are its outer
-//! attributes and docs); both are 0 for every other row.
+//! attributes and docs); both are 0 for every other row. `attr_spans` is a
+//! comma-separated list of the item's non-doc outer attribute line ranges
+//! (`start-end`), or `-` when it has none.
 //!
 //! `rsitems FILE --literals` prints every literal that spans lines:
 //!
@@ -33,7 +35,12 @@ fn lines(s: proc_macro2::Span) -> (usize, usize) {
 }
 
 fn first_line(attrs: &[syn::Attribute], default: usize) -> usize {
-    attrs.iter().map(|a| a.span().start().line).chain(std::iter::once(default)).min().unwrap()
+    attrs
+        .iter()
+        .map(|a| a.span().start().line)
+        .chain(std::iter::once(default))
+        .min()
+        .unwrap()
 }
 
 fn tokens(t: &impl quote::ToTokens) -> String {
@@ -44,6 +51,22 @@ fn vis(v: &syn::Visibility) -> String {
     match v {
         syn::Visibility::Inherited => "-".into(),
         v => tokens(v),
+    }
+}
+
+fn attr_spans(attrs: &[syn::Attribute]) -> String {
+    let spans = attrs
+        .iter()
+        .filter(|a| !a.path().is_ident("doc"))
+        .map(|a| {
+            let span = a.span();
+            format!("{}-{}", span.start().line, span.end().line)
+        })
+        .collect::<Vec<_>>();
+    if spans.is_empty() {
+        "-".into()
+    } else {
+        spans.join(",")
     }
 }
 
@@ -75,9 +98,11 @@ fn describe(it: &Item) -> (&'static str, String, &[syn::Attribute]) {
         Item::Mod(x) => ("mod", x.ident.to_string(), &x.attrs),
         Item::Trait(x) => ("trait", x.ident.to_string(), &x.attrs),
         Item::Use(x) => ("use", "-".into(), &x.attrs),
-        Item::Macro(x) => {
-            ("macro", x.ident.as_ref().map_or("-".into(), |i| i.to_string()), &x.attrs)
-        }
+        Item::Macro(x) => (
+            "macro",
+            x.ident.as_ref().map_or("-".into(), |i| i.to_string()),
+            &x.attrs,
+        ),
         Item::Impl(x) => {
             let name = match &x.trait_ {
                 Some((_, path, _)) => format!("{} for {}", tokens(path), tokens(&x.self_ty)),
@@ -95,10 +120,17 @@ fn print_items(file: &syn::File) {
         let (s, e) = lines(it.span());
         let s = first_line(attrs, s);
         let (kw, brace) = match it {
-            Item::Impl(x) => (x.impl_token.span.start().line, x.brace_token.span.open().start().line),
+            Item::Impl(x) => (
+                x.impl_token.span.start().line,
+                x.brace_token.span.open().start().line,
+            ),
             _ => (0, 0),
         };
-        println!("0\t{kind}\t{name}\t{s}\t{e}\t0\t{}\t{kw}\t{brace}", item_vis(it));
+        println!(
+            "0\t{kind}\t{name}\t{s}\t{e}\t0\t{}\t{kw}\t{brace}\t{}",
+            item_vis(it),
+            attr_spans(attrs)
+        );
         if let Item::Impl(imp) = it {
             for ii in &imp.items {
                 let (kind, name, attrs, v) = match ii {
@@ -108,7 +140,11 @@ fn print_items(file: &syn::File) {
                     _ => ("other", "-".into(), &[][..], "-".into()),
                 };
                 let (is, ie) = lines(ii.span());
-                println!("1\t{kind}\t{name}\t{}\t{ie}\t{s}\t{v}\t0\t0", first_line(attrs, is));
+                println!(
+                    "1\t{kind}\t{name}\t{}\t{ie}\t{s}\t{v}\t0\t0\t{}",
+                    first_line(attrs, is),
+                    attr_spans(attrs)
+                );
             }
         }
     }
