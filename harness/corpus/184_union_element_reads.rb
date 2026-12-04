@@ -45,6 +45,17 @@ a2&.first.zzz                # for 1 | 2 — nil-free receiver, plain dispatch
 a7 = c ? [1] : ARGV
 a7.first.zzz                 # for 1 | String — Array nominal member
 
+# A non-scalar-literal hash key still contributes the generic Hash member's
+# value arm, and a scalar non-verbatim member dispatches its own RBS `[]`.
+r13 = c ? { (0..1) => 1 } : { b: 2 }
+r13[0..1].zzz                # for 1 | 2
+u14 = c ? [1] : 2
+u14[0].zzz                   # for 1 | Integer
+
+# `ARGV[0]` types String, so it does not select Array's Range overload.
+a15 = c ? [1] : [2]
+a15[ARGV[0]].zzz             # for 1 | 2
+
 # --- declines ----------------------------------------------------------------
 
 # The count / pair / slice forms answer arrays, not the element.
@@ -64,7 +75,11 @@ h10 = c ? { a: 1 } : { b: 2 }
 h10.min.zzz                  # silent both sides
 h10.at(0).zzz                # silent both sides — undefined on Hash
 
-# A non-verbatim or empty member declines the whole read.
+# A truly imprecise index, and one typed as a Range, still decline the read.
+a15[eval("0")].zzz          # silent both sides — imprecise argument
+a15[0..1].zzz                # silent both sides — Range overload
+
+# A non-answering or empty member declines the whole read.
 a11 = c ? [1] : "s"
 a11.first.zzz                # silent both sides
 a12 = c ? [] : [2]

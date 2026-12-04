@@ -1,0 +1,3 @@
+class Widget
+  def self.make: () -> (Array[Integer] | Array[String])
+end
