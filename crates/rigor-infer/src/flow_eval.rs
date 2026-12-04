@@ -6508,7 +6508,7 @@ impl<'i> Typer<'i> {
     /// not a decline: `for x in coll` on an unresolvable `coll` binds `x`
     /// to `Dynamic[top]` on the oracle, which is what keeps a later `x.m`
     /// SILENT there (rigor-rs#998).
-    fn for_element_ty(
+    pub(crate) fn for_element_ty(
         &self,
         ast: &LoweredAst,
         env: &TypeEnv,
@@ -7058,7 +7058,7 @@ impl<'i> Typer<'i> {
     /// a `Hash` nominal or `HashShape` its `[k, v]` pair (`for x in {k: 1}`
     /// binds `[:k, 1]` on the oracle), an `IntegerRange` `Integer`;
     /// anything else declines to `Dynamic[top]`.
-    fn collection_element_ty(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
+    pub(crate) fn collection_element_ty(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
         match interner.get(ty) {
             Type::Tuple(elements) => {
                 let elements = elements.clone();
