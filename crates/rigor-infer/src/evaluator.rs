@@ -1,27 +1,31 @@
-//! The ADR-0047 threaded-scope evaluator core, in shadow.
+//! The ADR-0047 threaded-scope evaluator core.
 //!
 //! S4 ports the reference `StatementEvaluator`'s straight-line statement
-//! threading and branch joins only. No production consumer reads this module;
-//! the per-node table exists so the shadow-diff harness can compare the new
-//! path with the legacy envs and the pinned oracle.
+//! threading and branch joins; S5 adds edge-sensitive narrowing; S7 adds the
+//! loop machine in shadow. The production scope readers already consume the
+//! pre-S7 statement table, so [`evaluate_program_without_loop_shadow`] keeps
+//! loops on their old declined/default path until S8 switches consumers. The
+//! fully shadowed [`evaluate_program`] is what the shadow-diff harness
+//! compares with the legacy envs and the pinned oracle.
 //!
-//! The boundary is deliberate: loops (S7), exceptions (S9), closure blocks
-//! and lambdas (S12) and multi-assign/op-write/operand threading (S13) are
-//! not ad-hoc approximated here. Def/class/module bodies ARE evaluated under
-//! a fresh local scope because Ruby gives them independent locals; parameter
-//! binding, self, closure capture and writeback remain S12. A node outside
-//! the straight-line/branch core is still typed best-effort for the shadow
-//! report through the existing expression typer, but its output scope carries
-//! the ADR-0038 decline bit. S5's narrowing is edge-sensitive scope
-//! refinement in `narrowing.rs`, never a global type replacement.
+//! The remaining boundary is deliberate: exceptions (S9), closure blocks and
+//! lambdas (S12) and operand threading (S13) are not ad-hoc approximated
+//! here. Def/class/module bodies ARE evaluated under a fresh local scope
+//! because Ruby gives them independent locals; parameter binding, self,
+//! closure capture and writeback remain S12. A node outside the ported core
+//! is still typed best-effort for the shadow report through the existing
+//! expression typer, but its output scope carries the ADR-0038 decline bit.
 
 use std::collections::{HashMap, HashSet};
 
-use rigor_parse::{Compound, JumpKind, LoweredAst, Node, NodeId, Span, StatementsKind};
+use rigor_parse::{
+    Compound, JumpKind, LoopKind, LoweredAst, MultiTarget, Node, NodeId, Span, StatementsKind,
+};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::{
-    Typer, exits,
+    Typer, body_fixpoint, exits,
+    flow_writes::MUTATOR_METHODS,
     narrowing::{
         Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope, written_variables,
     },
@@ -91,6 +95,9 @@ pub enum DeferredKind {
     AndOrRightEffects,
     /// `UntypedRejoin.apply` after a branch/case join.
     UntypedRejoin,
+    /// Slice-C content writeback (`loop_content_writeback` / the block
+    /// counterpart), owned by F1 S11c rather than the S7 rebind fixpoint.
+    ContentJoin,
     /// `thread_operand` / `OperandWalk` for writes and jumps inside operands (S13).
     OperandThreading,
     /// `case`/`in` pattern binding and pattern narrowing.
@@ -125,6 +132,7 @@ impl DeferredKind {
             Self::NarrowingEdges => "narrowing_edges",
             Self::AndOrRightEffects => "and_or_right_effects",
             Self::UntypedRejoin => "untyped_rejoin",
+            Self::ContentJoin => "content_join",
             Self::OperandThreading => "operand_threading",
             Self::PatternBindings => "pattern_bindings",
             Self::ScopeBarriers => "scope_barriers",
@@ -159,6 +167,29 @@ pub fn evaluate_program(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
+    evaluate_program_with_loop_shadow(ast, typer, interner, true)
+}
+
+/// The production scope-reader evaluation. S6's readers consume the
+/// statement/branch scope table, but S7's loop machine is still dark there:
+/// enabling it for production is S8's consumer switch. Keeping the old
+/// declined/default arm for loops is what makes this slice neutral outside
+/// the shadow-diff harness even though the evaluator now has a production
+/// reader for earlier slices.
+pub(crate) fn evaluate_program_without_loop_shadow(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+) -> Evaluation {
+    evaluate_program_with_loop_shadow(ast, typer, interner, false)
+}
+
+fn evaluate_program_with_loop_shadow(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+    loop_shadow: bool,
+) -> Evaluation {
     let seed = Scope::new(interner);
     let mut evaluator = Evaluator {
         ast,
@@ -170,6 +201,11 @@ pub fn evaluate_program(
         declined_interiors: HashSet::new(),
         unmodeled_writes: collect_unmodeled_writes(ast),
         unmodeled_effects: HashMap::new(),
+        record_scopes: true,
+        loop_shadow,
+        next_scope_sink: None,
+        break_scope_sink: None,
+        break_value_sink: None,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -179,6 +215,27 @@ pub fn evaluate_program(
         table: evaluator.table,
         deferred: evaluator.deferred,
     }
+}
+
+/// The jump nodes that target one loop body (`JumpTargets`). The sets are
+/// node-id membership filters for the sinks, matching the reference's
+/// identity-keyed maps. `redoes` is only a presence bit: a redo re-enters the
+/// body without re-testing the predicate.
+#[derive(Clone, Default)]
+struct LoopJumps {
+    nexts: Option<HashSet<NodeId>>,
+    breaks: Option<HashSet<NodeId>>,
+    redoes: bool,
+}
+
+/// The most recent fixpoint pass's break arms (`break_pass` in the reference).
+/// When the converged binding equals the recorded entry, the arms are reused;
+/// otherwise one unrecorded pass from the converged binding supplies them.
+#[derive(Default)]
+struct BreakPass {
+    entry: Option<HashMap<String, TypeId>>,
+    arms: Vec<Scope>,
+    values: Vec<TypeId>,
 }
 
 struct Evaluator<'a, 'i> {
@@ -205,6 +262,22 @@ struct Evaluator<'a, 'i> {
     /// reference evaluates those children in order, but S6 does not, so an
     /// interior read must not inherit an apparently fresh pre-write local.
     unmodeled_effects: HashMap<NodeId, HashSet<String>>,
+    /// Whether `evaluate` records entry scopes. The reference's unrecorded
+    /// passes (a jump argument, a capped loop's extra converged pass) still
+    /// evaluate side effects but must not overwrite the display/index scopes
+    /// of the recorded pass.
+    record_scopes: bool,
+    /// S7's loop/compound-write handlers are shadow-only until S8 switches
+    /// their consumers. With this off they take the pre-S7 default/decline
+    /// arm, preserving the production scope readers' current contract.
+    loop_shadow: bool,
+    /// `@next_scope_sink`: scopes at `next`s collected by the loop-body pass
+    /// currently evaluating. `None` is the reference's "not collecting".
+    next_scope_sink: Option<Vec<(NodeId, Scope)>>,
+    /// `BREAK_SINK`: scopes at `break`s collected for a loop continuation.
+    break_scope_sink: Option<Vec<(NodeId, Scope)>>,
+    /// `BREAK_VALUE_SINK`: values those `break`s carry out of the loop.
+    break_value_sink: Option<Vec<(NodeId, TypeId)>>,
 }
 
 impl<'a, 'i> Evaluator<'a, 'i> {
@@ -333,29 +406,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// unless an arm wrote the local, in which case the union is a real
     /// write union rather than merely a rejoined narrowing.
     fn untyped_rejoin(&self, joined: &Scope, entry: &Scope, arms: &[NodeId]) -> Scope {
-        let mut written = HashSet::new();
-        for &arm in arms {
-            written.extend(written_variables(self.ast, arm));
-        }
-        let mut replacements = Vec::new();
-        for (name, joined_ty) in joined.local_entries() {
-            let Some(entry_ty) = entry.local(&name) else {
-                continue;
-            };
-            if !self.untyped_type(entry_ty) || written.contains(&name) {
-                continue;
-            }
-            let Type::Union(members) = self.interner.get(joined_ty) else {
-                continue;
-            };
-            if members
-                .iter()
-                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)))
-            {
-                replacements.push((name, entry_ty));
-            }
-        }
-        joined.with_rejoined_locals(&replacements)
+        self.untyped_rejoin_except(joined, entry, arms, &HashSet::new())
     }
 
     fn untyped_type(&self, ty: TypeId) -> bool {
@@ -402,12 +453,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         overlaid
     }
 
+    fn record_entry(&mut self, node: NodeId, scope: &Scope) {
+        if self.record_scopes {
+            self.table.record(node, scope);
+        }
+    }
+
     /// `StatementEvaluator#evaluate` (statement_evaluator.rb:447). Record the
     /// entry scope before dispatch, then run the S4 subset of the handler
     /// table. The reference's immutable-evaluator allocation is representation;
     /// Rust threads the scope by value-like immutable clones instead.
     fn evaluate(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
-        self.table.record(node, scope);
+        self.record_entry(node, scope);
         self.record_evaluate_frame_steps(node, scope);
         let shaped = self.ast.get(node).clone();
         match shaped {
@@ -506,28 +563,150 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, scope.clone())
             }
-            // `eval_return` / `eval_next` / `eval_break`: the control-transfer
-            // value is Bot. S4 has no live sink consumer, but the sink boundary
-            // is recorded instead of giving the jump an ad-hoc scope effect.
+            // `eval_return`: the control-transfer value is Bot. The method
+            // return sink is block/def machinery outside this slice, so it
+            // stays an explicit defer.
             Node::Return { .. } => {
                 self.defer(node, DeferredKind::JumpSinks);
                 (self.interner.bottom(), scope.clone())
             }
+            // `eval_next` / `eval_break` and the redo/retry carriers. Loop
+            // passes install the next/break scope and break-value sinks they
+            // consume; outside those passes the sinks are simply absent, as in
+            // the reference. The jump itself never mutates the downstream
+            // scope and its flow value is Bot.
             Node::Other {
-                jump: Some(JumpKind::Next | JumpKind::Break),
+                jump: Some(kind @ (JumpKind::Next | JumpKind::Break)),
                 ..
-            }
-            | Node::Statements {
-                kind: StatementsKind::Jump(_),
+            } => self.eval_jump(node, kind, &[], scope),
+            Node::Statements {
+                body,
+                kind: StatementsKind::Jump(kind),
                 ..
-            } => {
-                self.defer(node, DeferredKind::JumpSinks);
-                (self.interner.bottom(), scope.clone())
+            } => self.eval_jump(node, kind, &body, scope),
+            // Statement-level multiple assignment. `MultiTargetBinder` owns
+            // the tuple/union decomposition; the evaluator threads the RHS
+            // and target expressions, then applies the ordered local
+            // bindings. Non-local target writeback (ivar/index/attribute) is
+            // still the explicit deferred machinery its kind names.
+            Node::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } if self.loop_shadow => {
+                self.defer(node, DeferredKind::WriteProvenance);
+                let (rhs, post_rhs) = self.evaluate(value, scope);
+                let mut post = post_rhs;
+                for &target_expr in &target_exprs {
+                    post = self.evaluate(target_expr, &post).1;
+                }
+                if targets.has_unmodeled_target() {
+                    self.defer(node, DeferredKind::NonLocalWrites);
+                }
+                for (name, ty) in crate::multi_target_binder::bind(&targets, rhs, self.interner) {
+                    post = post.with_local(&name, ty);
+                }
+                // Index targets store through `[]=` after the destructuring
+                // bindings land (`eval_multi_write`:2218). Reuse the same
+                // receiver widening the pre-S7 default arm applied.
+                post = self.widen_for_index_writes(post, &targets.index_writes());
+                (rhs, post)
             }
+            // `eval_local_variable_operator_write`: the compound write's own
+            // value is the operator result, and the local rebinds to it. The
+            // provenance/implicit-call side effects remain explicit defers.
+            Node::LocalVariableOpWrite { name, op, value, .. } if self.loop_shadow => {
+                self.defer(node, DeferredKind::WriteProvenance);
+                // `compound_eval` reads the target's CURRENT binding before
+                // the RHS runs (`current_type_for`); an `x op= (x = v)` RHS
+                // cannot rewrite the operator's left operand.
+                let entry = scope.local(&name).unwrap_or_else(|| self.interner.untyped());
+                let (rhs, post_rhs) = self.evaluate(value, scope);
+                let env = post_rhs.type_env();
+                let result = self.typer.op_write_result(
+                    self.ast,
+                    node,
+                    entry,
+                    &op,
+                    value,
+                    rhs,
+                    &env,
+                    self.interner,
+                );
+                (result, rebind_preserving_decline(&post_rhs, &name, result))
+            }
+            // Plain ivar writes are part of the loop fixpoint's tracked state
+            // (`loop_body_ivar_writes`). The mark/origin side tables remain
+            // deferred non-local-write machinery; the binding transition
+            // itself is the reference's `eval_ivar_write` core.
+            Node::InstanceVariableWrite { name, value, .. } if self.loop_shadow => {
+                self.defer(node, DeferredKind::NonLocalWrites);
+                self.defer(node, DeferredKind::WriteProvenance);
+                let (rhs, post_rhs) = self.evaluate(value, scope);
+                (rhs, post_rhs.with_ivar(&name, rhs))
+            }
+            Node::Call {
+                receiver,
+                method,
+                args,
+                block_body,
+                block_span,
+                block_locals,
+                block_params,
+                block_param_clause,
+                ..
+            } if self.loop_shadow
+                && method == "loop"
+                && args.is_empty()
+                && block_span.is_some()
+                && self.kernel_loop_receiver(receiver) =>
+            {
+                self.eval_kernel_loop(
+                    node,
+                    receiver,
+                    &block_body,
+                    &block_locals,
+                    &block_params,
+                    block_param_clause,
+                    scope,
+                )
+            }
+            Node::Loop {
+                predicate,
+                body,
+                index,
+                index_target,
+                index_writes,
+                kind,
+                ..
+            } if self.loop_shadow => self.eval_loop_node(
+                node,
+                predicate,
+                &body,
+                &index,
+                index_target.as_ref(),
+                &index_writes,
+                kind,
+                scope,
+            ),
             Node::BeginRescue { body, clauses, .. }
                 if clauses.is_empty()
                     && (self.ast.is_else_carrier(node) || self.ast.is_paren_carrier(node)) =>
             {
+                self.eval_statements(&body, scope)
+            }
+            // A `begin`/`end` with no rescue, else or ensure clause is
+            // control-flow-transparent: it neither catches nor adds an edge.
+            // This matters for `begin … end while`, whose loop body is this
+            // wrapper. Real rescue/ensure edges remain S9's explicit defer.
+            Node::BeginRescue {
+                body,
+                clauses,
+                ensure_body,
+                has_else: false,
+                ..
+            } if self.loop_shadow && clauses.is_empty() && ensure_body.is_empty() => {
                 self.eval_statements(&body, scope)
             }
             _ => self.eval_default(node, scope),
@@ -605,6 +784,1278 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// produce nil under the entry scope.
     fn eval_branch_or_nil(&mut self, body: &[NodeId], scope: &Scope) -> (TypeId, Scope) {
         self.eval_statements(body, scope)
+    }
+
+    /// `eval_next` / `eval_break` (statement_evaluator.rb:9562/:9594), reduced
+    /// to the sinks loop evaluation installs in S7. A jump's own flow value is
+    /// Bot and its downstream scope is unchanged; the escaping value/scope is
+    /// visible only to the construct collecting it.
+    fn eval_jump(
+        &mut self,
+        node: NodeId,
+        kind: JumpKind,
+        args: &[NodeId],
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        match kind {
+            JumpKind::Next => {
+                if self.next_scope_sink.is_some() {
+                    let jump_scope = self.jump_scope(args, scope);
+                    if let Some(sink) = &mut self.next_scope_sink {
+                        sink.push((node, jump_scope));
+                    }
+                }
+            }
+            JumpKind::Break => {
+                let collect_scope = self.break_scope_sink.is_some();
+                let collect_value = self.break_value_sink.is_some();
+                let jump_scope = collect_scope.then(|| self.jump_scope(args, scope));
+                let value = collect_value.then(|| self.jump_value_type(args, scope));
+                if let Some(scope) = jump_scope {
+                    if let Some(sink) = &mut self.break_scope_sink {
+                        sink.push((node, scope));
+                    }
+                }
+                if let Some(value) = value {
+                    if let Some(sink) = &mut self.break_value_sink {
+                        sink.push((node, value));
+                    }
+                }
+            }
+            // `redo` affects the loop-pass entry rule; it has no value or
+            // continuation sink of its own. `retry` is S9's exception edge.
+            JumpKind::Redo | JumpKind::Retry => {}
+        }
+        (self.interner.bottom(), scope.clone())
+    }
+
+    /// `jump_scope` (:9571): thread the jump arguments without recording their
+    /// interior scopes, then discard that continuation for straight-line flow.
+    fn jump_scope(&mut self, args: &[NodeId], scope: &Scope) -> Scope {
+        args.iter().fold(scope.clone(), |acc, &arg| {
+            self.evaluate_unrecorded(arg, &acc).1
+        })
+    }
+
+    /// `jump_value_type` (:9621). Each argument is typed independently under
+    /// the jump's entry scope; a multi-value jump packs a Tuple.
+    fn jump_value_type(&mut self, args: &[NodeId], scope: &Scope) -> TypeId {
+        match args {
+            [] => self.interner.nil(),
+            [one] => self.evaluate_unrecorded(*one, scope).0,
+            many => {
+                let values: Vec<TypeId> = many
+                    .iter()
+                    .map(|&arg| self.evaluate_unrecorded(arg, scope).0)
+                    .collect();
+                self.interner.intern(Type::Tuple(values))
+            }
+        }
+    }
+
+    /// Evaluate with `on_enter` suppressed. This is a dynamic flag rather than
+    /// a separate evaluator object, but it has the same contract: nested
+    /// evaluation does not overwrite the scopes the recorded pass owns.
+    fn evaluate_unrecorded(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
+        let previous = self.record_scopes;
+        self.record_scopes = false;
+        let result = self.evaluate(node, scope);
+        self.record_scopes = previous;
+        result
+    }
+
+    /// `loop_jumps` (:3749): the `next`/`break` sets and `redo` bit for jumps
+    /// targeting this loop body. Nested loops, lambda/block bodies, defs and
+    /// class bodies retarget jumps and are boundaries of the scan.
+    fn loop_jumps(&self, body: &[NodeId]) -> LoopJumps {
+        let mut nexts = HashSet::new();
+        let mut breaks = HashSet::new();
+        let mut redoes = false;
+        for &stmt in body {
+            collect_targeting_jumps(self.ast, stmt, &mut nexts, &mut breaks, &mut redoes);
+        }
+        LoopJumps {
+            nexts: (!nexts.is_empty()).then_some(nexts),
+            breaks: (!breaks.is_empty()).then_some(breaks),
+            redoes,
+        }
+    }
+
+    /// `BlockCallTiming.kernel_loop?` on the lowered receiver: receiverless,
+    /// `self.`, `Kernel.` or `::Kernel.`.
+    fn kernel_loop_receiver(&self, receiver: Option<NodeId>) -> bool {
+        match receiver {
+            None => true,
+            Some(id) => match self.ast.get(id) {
+                Node::SelfExpr { .. } => true,
+                Node::ConstantRead {
+                    name,
+                    dynamic_base: false,
+                    ..
+                } => name.as_ref() == "Kernel",
+                _ => false,
+            },
+        }
+    }
+
+    /// The `Kernel#loop` block seam. The reference does NOT classify this
+    /// receiverless/private-Kernel call as `:non_escaping`, so ADR-56's
+    /// write-back fixpoint does not run for it: captured rebinds are floored
+    /// as an unknown block capture. What this seam still owns for S7 is the
+    /// invocation itself — parameter entry, `next` exits, `break` values and
+    /// the stop-iteration-aware loop value — plus an explicit defer for the
+    /// block/content machinery that remains outside this slice.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_kernel_loop(
+        &mut self,
+        node: NodeId,
+        receiver: Option<NodeId>,
+        block_body: &[NodeId],
+        block_locals: &[String],
+        block_params: &[(String, rigor_parse::BlockParamKind)],
+        block_param_clause: bool,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let mut post_operands = scope.clone();
+        if let Some(receiver) = receiver {
+            post_operands = self.evaluate(receiver, &post_operands).1;
+        }
+
+        let mut entry = post_operands.clone();
+        if block_param_clause {
+            // Optional defaults are evaluated by the callee on every
+            // iteration; that binder is S12 machinery. Keep every parameter
+            // gradual rather than inventing nil for those slots.
+            self.defer(node, DeferredKind::ScopeBarriers);
+        }
+        for (name, kind) in block_params {
+            use rigor_parse::BlockParamKind as K;
+            let untyped = self.interner.untyped();
+            let ty = match kind {
+                // `Kernel#loop`'s block parameter type is the dispatcher's
+                // untyped answer, not nil: the oracle keeps `loop { |x| x }`
+                // Dynamic even though CRuby happens to pass no argument.
+                K::Rest => self
+                    .typer
+                    .nominal_args(self.interner, "Array", vec![untyped])
+                    .unwrap_or(untyped),
+                K::Local => continue,
+                K::SelfArg
+                | K::SelfOpt
+                | K::DestructuredSelfArg
+                | K::RequiredArg
+                | K::OptionalArg
+                | K::PostArg
+                | K::Other
+                | K::ImplicitRest
+                | K::Keyword
+                | K::KwRest
+                | K::Block => untyped,
+            };
+            entry = entry.with_local(name, ty);
+        }
+
+        let jumps = self.loop_jumps(block_body);
+        let (_, _invocation_exit, _break_scopes, break_values) =
+            self.loop_iteration(block_body, &entry, &jumps, true, false);
+
+        // `record_closure_escape_if_any` + `drop_captured_narrowing` for the
+        // reference's `:unknown` classification. Only outer locals already
+        // bound at the call are captures; `block_locals` (including a local
+        // first written in the block) never leak into the continuation.
+        let mut continuation = post_operands.clone();
+        let captured = captured_block_rebind_names(self.ast, block_body, &post_operands, block_locals);
+        let untyped = self.interner.untyped();
+        for name in &captured {
+            continuation = self.bind_capture(&continuation, name, untyped);
+        }
+        let content_mutated = content_mutated_locals_in(self.ast, block_body);
+        let mut content_captures: Vec<String> = content_mutated
+            .iter()
+            .filter(|name| {
+                !block_locals.iter().any(|shadow| shadow == *name)
+                    && post_operands.local(name).is_some()
+            })
+            .cloned()
+            .collect();
+        content_captures.sort();
+        content_captures.dedup();
+        if !content_captures.is_empty() {
+            self.defer(node, DeferredKind::ContentJoin);
+            for name in &content_captures {
+                continuation = continuation.with_local(name, untyped);
+            }
+        }
+
+        // `self.loop` is syntactically in the reference's Kernel spelling,
+        // but receiver dispatch does not prove the private-Kernel `bot`
+        // declaration there. The oracle therefore keeps the unknown
+        // completion arm even for a parameterless StopIteration-free body
+        // (`self.loop { break 2 }` is `2 | Dynamic[top]`), unlike the
+        // receiverless/`Kernel.`/`::Kernel.` spellings.
+        let explicit_self = receiver.is_some_and(|id| matches!(self.ast.get(id), Node::SelfExpr { .. }));
+        let base = if explicit_self || self.kernel_loop_may_complete(block_body, block_param_clause) {
+            self.interner.untyped()
+        } else {
+            self.interner.bottom()
+        };
+        let ty = break_values
+            .into_iter()
+            .fold(base, |acc, value| combinator_union(self.interner, acc, value));
+        (ty, continuation)
+    }
+
+    /// `BlockCallTiming.loop_may_complete?`: the declared `bot` holds only
+    /// for a parameterless body that provably cannot raise StopIteration.
+    /// The scan mirrors the reference's whitelist on the lowered shapes.
+    fn kernel_loop_may_complete(&self, body: &[NodeId], block_param_clause: bool) -> bool {
+        block_param_clause
+            || body
+                .iter()
+                .any(|&stmt| may_raise_stop_iteration(self.ast, stmt))
+    }
+
+    /// Dispatch the lowered loop forms. `while`/`until` share `eval_loop`;
+    /// `for` is the reference's separate non-fixpoint continuation.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_loop_node(
+        &mut self,
+        node: NodeId,
+        predicate: Option<NodeId>,
+        body: &[NodeId],
+        index: &[(String, Span)],
+        index_target: Option<&MultiTarget>,
+        index_writes: &rigor_parse::IndexWrites,
+        kind: LoopKind,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        match kind {
+            LoopKind::While { .. } | LoopKind::Until { .. } => {
+                let Some(predicate) = predicate else {
+                    self.defer(node, DeferredKind::ControlFlowEdges);
+                    let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
+                    return (ty, scope.with_declined());
+                };
+                self.eval_while_until(node, predicate, body, kind, scope)
+            }
+            LoopKind::For => {
+                let Some(collection) = predicate else {
+                    self.defer(node, DeferredKind::ControlFlowEdges);
+                    let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
+                    return (ty, scope.with_declined());
+                };
+                self.eval_for(node, collection, body, index, index_target, index_writes, scope)
+            }
+        }
+    }
+
+    /// `eval_loop` (:3524) for `while`/`until`, without the receiver-content
+    /// writeback owned by S11c. The single pass still contributes everything
+    /// the shadow evaluator already models; the fixpoint overlays only the
+    /// rebound bindings it corrects.
+    fn eval_while_until(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let post_pred = self.loop_predicate_scope(node, predicate, body, scope);
+        if body.is_empty() {
+            return (
+                self.interner.nil(),
+                self.narrow_loop_exit_edge(node, predicate, body, kind, &post_pred),
+            );
+        }
+
+        let jumps = self.loop_jumps(body);
+        let content_mutated = content_mutated_locals_in(self.ast, body);
+        let (body_scope, first_breaks, first_values) =
+            self.single_pass(node, predicate, body, kind, &post_pred, &jumps, &content_mutated);
+        let base_scope = post_pred.join_with_nil_injection(&body_scope, self.interner);
+        let (names, body_first) = self.loop_rebound_names(body, &post_pred);
+
+        if names.is_empty() {
+            let fast = self.loop_content_writeback(node, base_scope, &content_mutated);
+            return (
+                self.loop_value(node, predicate, kind, first_values),
+                self.loop_exit(node, predicate, body, kind, &post_pred, &fast),
+            );
+        }
+
+        let (mut post_loop, values) = self.converged_loop_scope(
+            node,
+            predicate,
+            body,
+            kind,
+            &post_pred,
+            &base_scope,
+            &names,
+            &body_first,
+            &jumps,
+            &content_mutated,
+        );
+        if matches!(
+            kind,
+            LoopKind::While {
+                begin_modifier: true
+            } | LoopKind::Until {
+                begin_modifier: true
+            }
+        ) {
+            post_loop = self.join_break_scopes(&post_loop, &first_breaks, &names);
+        }
+        post_loop = self.loop_exit(node, predicate, body, kind, &post_pred, &post_loop);
+        let mut all_values = first_values;
+        all_values.extend(values);
+        (self.loop_value(node, predicate, kind, all_values), post_loop)
+    }
+
+    /// `loop_predicate_scope` (:3613) plus `widen_predicate_pins`. The LastLine
+    /// and guard-forgetting side tables are S11 machinery; where a bound `$_`
+    /// makes the first one observable, the missing step is explicit.
+    fn loop_predicate_scope(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        scope: &Scope,
+    ) -> Scope {
+        if scope.global("$_").is_some() {
+            self.defer(node, DeferredKind::ForgetLastLineFirst);
+        }
+        let (_, post_pred) = self.evaluate(predicate, scope);
+        self.widen_predicate_pins(predicate, body, post_pred)
+    }
+
+    /// `widen_predicate_pins` (:3641): a predicate write whose later evaluation
+    /// can differ because it reads itself or a body-written variable loses its
+    /// value pin before the loop passes begin.
+    fn widen_predicate_pins(&mut self, predicate: NodeId, body: &[NodeId], post_pred: Scope) -> Scope {
+        let written = written_variables(self.ast, predicate);
+        if written.is_empty() {
+            return post_pred;
+        }
+        let reads = read_variables_in(self.ast, predicate);
+        let mut body_writes = HashSet::new();
+        for &stmt in body {
+            body_writes.extend(written_variables(self.ast, stmt));
+        }
+        let reads_body_written = reads.iter().any(|name| body_writes.contains(name));
+        let varying: HashSet<String> = if reads_body_written {
+            written
+        } else {
+            written.intersection(&reads).cloned().collect()
+        };
+
+        varying.iter().fold(post_pred, |acc, name| {
+            let Some(current) = self.bound_type(&acc, name) else {
+                return acc;
+            };
+            let widened = self.typer.widen_value_pinned(current, self.interner);
+            if widened == current {
+                acc
+            } else {
+                self.bind_capture(&acc, name, widened)
+            }
+        })
+    }
+
+    /// `single_pass` (:3652). A begin-modifier body, and a body a `redo`
+    /// targets, enters once from the unnarrowed post-predicate scope; every
+    /// other pass enters on the predicate's loop-entry edge.
+    #[allow(clippy::too_many_arguments)]
+    fn single_pass(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        post_pred: &Scope,
+        jumps: &LoopJumps,
+        content_mutated: &HashSet<String>,
+    ) -> (Scope, Vec<Scope>, Vec<TypeId>) {
+        let begin_modifier = matches!(
+            kind,
+            LoopKind::While {
+                begin_modifier: true
+            } | LoopKind::Until {
+                begin_modifier: true
+            }
+        );
+        let entry = if begin_modifier || jumps.redoes {
+            post_pred.clone()
+        } else {
+            self.loop_pass_entry(
+                node,
+                predicate,
+                kind,
+                post_pred,
+                &HashMap::new(),
+                &HashSet::new(),
+                jumps,
+                content_mutated,
+            )
+        };
+        let (_, iteration_exit, breaks, values) =
+            self.loop_iteration(body, &entry, jumps, true, true);
+        (iteration_exit, breaks, values)
+    }
+
+    /// `loop_iteration` (:3768): evaluate the body once, join every targeting
+    /// `next` scope into the iteration exit with nil injection, and return the
+    /// targeting break scopes/values beside it.
+    fn loop_iteration(
+        &mut self,
+        body: &[NodeId],
+        entry: &Scope,
+        jumps: &LoopJumps,
+        recorded: bool,
+        nil_inject_next: bool,
+    ) -> (TypeId, Scope, Vec<Scope>, Vec<TypeId>) {
+        let previous_record = self.record_scopes;
+        if !recorded {
+            self.record_scopes = false;
+        }
+        let previous_next = std::mem::replace(
+            &mut self.next_scope_sink,
+            jumps.nexts.as_ref().map(|_| Vec::new()),
+        );
+        let collect_breaks = jumps.breaks.is_some();
+        let previous_break_scopes = if collect_breaks {
+            Some(self.break_scope_sink.replace(Vec::new()))
+        } else {
+            None
+        };
+        let previous_break_values = if collect_breaks {
+            Some(self.break_value_sink.replace(Vec::new()))
+        } else {
+            None
+        };
+
+        let (tail_type, mut exit_scope) = self.eval_statements(body, entry);
+
+        let next_entries = self.next_scope_sink.take().unwrap_or_default();
+        self.next_scope_sink = previous_next;
+        let (break_entries, value_entries) = if collect_breaks {
+            let scopes = self.break_scope_sink.take().unwrap_or_default();
+            let values = self.break_value_sink.take().unwrap_or_default();
+            if let Some(previous) = previous_break_scopes {
+                self.break_scope_sink = previous;
+            }
+            if let Some(previous) = previous_break_values {
+                self.break_value_sink = previous;
+            }
+            (scopes, values)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.record_scopes = previous_record;
+
+        let breaks = jump_entries_scoped(self.ast, break_entries, jumps.breaks.as_ref());
+        let values = jump_entries_typed(self.ast, value_entries, jumps.breaks.as_ref());
+        if let Some(targets) = jumps.nexts.as_ref() {
+            for (jump, next_scope) in next_entries {
+                if targets.contains(&jump) {
+                    exit_scope = if nil_inject_next {
+                        exit_scope.join_with_nil_injection(&next_scope, self.interner)
+                    } else {
+                        exit_scope.join(&next_scope, self.interner)
+                    };
+                }
+            }
+        }
+        (tail_type, exit_scope, breaks, values)
+    }
+
+    /// `converged_loop_scope` (:3659): overlay the capped rebind fixpoint on
+    /// the single-pass join, then recover the converged pass's break arms.
+    #[allow(clippy::too_many_arguments)]
+    fn converged_loop_scope(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        post_pred: &Scope,
+        base_scope: &Scope,
+        names: &[String],
+        body_first: &HashSet<String>,
+        jumps: &LoopJumps,
+        content_mutated: &HashSet<String>,
+    ) -> (Scope, Vec<TypeId>) {
+        let (converged, mut break_pass) = self.loop_rebind_fixpoint(
+            node,
+            predicate,
+            body,
+            kind,
+            post_pred,
+            names,
+            body_first,
+            jumps,
+            content_mutated,
+        );
+        // `record_converged_loop_body` (:3917): the pass the scope table keeps
+        // is one run from the converged assumptions, not the fixpoint's last
+        // intermediate/capped pass. It also refreshes the break-pass record,
+        // exactly as the reference's shared mutable record does.
+        let converged_entry_bindings: HashMap<String, TypeId> = converged
+            .iter()
+            .filter(|(name, _)| !body_first.contains(*name))
+            .map(|(name, ty)| (name.clone(), *ty))
+            .collect();
+        let entry = self.loop_pass_entry(
+            node,
+            predicate,
+            kind,
+            post_pred,
+            &converged,
+            body_first,
+            jumps,
+            content_mutated,
+        );
+        let (_, _, record_breaks, record_values) =
+            self.loop_iteration(body, &entry, jumps, true, true);
+        if jumps.breaks.is_some() {
+            break_pass.entry = Some(converged_entry_bindings);
+            break_pass.arms = record_breaks;
+            break_pass.values = record_values;
+        }
+        let mut post_loop = base_scope.clone();
+        for (name, ty) in &converged {
+            post_loop = self.bind_capture(&post_loop, name, *ty);
+        }
+        post_loop = self.loop_content_writeback(node, post_loop, content_mutated);
+        let (arms, values) = self.loop_break_arms(
+            node,
+            predicate,
+            body,
+            kind,
+            post_pred,
+            &converged,
+            body_first,
+            jumps,
+            content_mutated,
+            &break_pass,
+        );
+        (self.join_break_scopes(&post_loop, &arms, names), values)
+    }
+
+    /// `loop_rebind_fixpoint` (:3928): seed pre-existing names from the
+    /// post-predicate scope and body-first names with nil, then run the shared
+    /// capped BodyFixpoint port.
+    #[allow(clippy::too_many_arguments)]
+    fn loop_rebind_fixpoint(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        post_pred: &Scope,
+        names: &[String],
+        body_first: &HashSet<String>,
+        jumps: &LoopJumps,
+        content_mutated: &HashSet<String>,
+    ) -> (HashMap<String, TypeId>, BreakPass) {
+        let nil = self.interner.nil();
+        let seed: HashMap<String, TypeId> = names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    self.bound_type(post_pred, name).unwrap_or(nil),
+                )
+            })
+            .collect();
+        let mut machine = LoopFixpointMachine {
+            evaluator: self,
+            node,
+            predicate,
+            body: body.to_vec(),
+            kind,
+            post_pred: post_pred.clone(),
+            names: names.to_vec(),
+            body_first: body_first.clone(),
+            jumps: jumps.clone(),
+            content_mutated: content_mutated.clone(),
+            break_pass: BreakPass::default(),
+        };
+        let result = body_fixpoint::converge(&mut machine, names, &seed);
+        (result, machine.break_pass)
+    }
+
+    /// `loop_pass_entry` (:4018): overlay the running assumptions of
+    /// pre-existing names, then apply the predicate edge on which the body
+    /// runs. Body-first locals stay unbound on entry; their nil seed is only
+    /// the zero-iteration join constituent.
+    #[allow(clippy::too_many_arguments)]
+    fn loop_pass_entry(
+        &mut self,
+        _node: NodeId,
+        predicate: NodeId,
+        kind: LoopKind,
+        post_pred: &Scope,
+        bindings: &HashMap<String, TypeId>,
+        body_first: &HashSet<String>,
+        jumps: &LoopJumps,
+        content_mutated: &HashSet<String>,
+    ) -> Scope {
+        let mut entry = post_pred.clone();
+        for (name, ty) in bindings {
+            if !body_first.contains(name) {
+                entry = self.bind_capture(&entry, name, *ty);
+            }
+        }
+        // `loop_content_entry`'s unknown-store widening is S11c. Until it
+        // lands, poison exactly the content-mutated locals rather than
+        // presenting first-pass mutation evidence as a converged answer.
+        entry = entry.with_declined_locals(content_mutated.iter());
+        let edges = self.predicate_edges(predicate, &entry);
+        let edge = match kind {
+            LoopKind::While { .. } => edges.truthy,
+            LoopKind::Until { .. } => edges.falsey,
+            LoopKind::For => unreachable!("for has no predicate-entry edge"),
+        };
+        // A redo re-enters without re-testing the predicate. The only extra
+        // reference effect here is LastLine forgetting (S11b); recording the
+        // jump itself is enough for S7's sink surface.
+        let _ = jumps.redoes;
+        edge
+    }
+
+    /// `loop_break_arms` (:3815): reuse the final pass's arms when that pass
+    /// ran from the converged assumptions; otherwise evaluate one unrecorded
+    /// pass from them. Only loop-body breaks need the pass in S7 — the
+    /// method-return sink is S12 machinery.
+    #[allow(clippy::too_many_arguments)]
+    fn loop_break_arms(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        post_pred: &Scope,
+        converged: &HashMap<String, TypeId>,
+        body_first: &HashSet<String>,
+        jumps: &LoopJumps,
+        content_mutated: &HashSet<String>,
+        break_pass: &BreakPass,
+    ) -> (Vec<Scope>, Vec<TypeId>) {
+        if jumps.breaks.is_none() {
+            return (Vec::new(), Vec::new());
+        }
+        let converged_entry: HashMap<String, TypeId> = converged
+            .iter()
+            .filter(|(name, _)| !body_first.contains(*name))
+            .map(|(name, ty)| (name.clone(), *ty))
+            .collect();
+        if break_pass.entry.as_ref() == Some(&converged_entry) {
+            return (break_pass.arms.clone(), break_pass.values.clone());
+        }
+        let entry = self.loop_pass_entry(
+            node,
+            predicate,
+            kind,
+            post_pred,
+            converged,
+            body_first,
+            jumps,
+            content_mutated,
+        );
+        let (_, _, arms, values) = self.loop_iteration(body, &entry, jumps, false, true);
+        (arms, values)
+    }
+
+    /// `join_break_scopes` (:3848): recover body-written bindings from every
+    /// break path without overwriting a Dynamic floor.
+    fn join_break_scopes(&mut self, continuation: &Scope, breaks: &[Scope], names: &[String]) -> Scope {
+        if breaks.is_empty() || names.is_empty() {
+            return continuation.clone();
+        }
+        let mut result = continuation.clone();
+        for break_scope in breaks {
+            for name in names {
+                let Some(break_value) = self.bound_type(break_scope, name) else {
+                    continue;
+                };
+                let current = self.bound_type(&result, name);
+                if current.is_some_and(|ty| self.untyped_type(ty)) {
+                    continue;
+                }
+                let joined = match current {
+                    Some(current) => combinator_union(self.interner, current, break_value),
+                    None => break_value,
+                };
+                result = self.bind_capture(&result, name, joined);
+            }
+        }
+        result
+    }
+
+    /// The reference's `loop_content_writeback` boundary. S11c owns the join;
+    /// S7 keeps the single-pass mutation effects already modelled but marks
+    /// exactly the affected locals as unsupported evidence.
+    fn loop_content_writeback(
+        &mut self,
+        node: NodeId,
+        post_loop: Scope,
+        content_mutated: &HashSet<String>,
+    ) -> Scope {
+        if content_mutated.is_empty() {
+            return post_loop;
+        }
+        self.defer(node, DeferredKind::ContentJoin);
+        post_loop.with_declined_locals(content_mutated.iter())
+    }
+
+    /// `loop_exit` (:3693): untyped-rejoin narrowed locals, then apply the
+    /// loop-exit predicate edge.
+    fn loop_exit(
+        &mut self,
+        node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        post_pred: &Scope,
+        post_loop: &Scope,
+    ) -> Scope {
+        let mut arms = vec![predicate];
+        arms.extend(body.iter().copied());
+        let rejoined = self.untyped_rejoin(post_loop, post_pred, &arms);
+        self.narrow_loop_exit_edge(node, predicate, body, kind, &rejoined)
+    }
+
+    /// `narrow_loop_exit_edge` (:3699). A break anywhere under the body is the
+    /// reference's conservative bail, even when it targets a nested construct.
+    fn narrow_loop_exit_edge(
+        &mut self,
+        _node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        kind: LoopKind,
+        post_loop: &Scope,
+    ) -> Scope {
+        if body
+            .iter()
+            .any(|&stmt| contains_jump_kind(self.ast, stmt, JumpKind::Break))
+        {
+            return post_loop.clone();
+        }
+        let edges = self.predicate_edges(predicate, post_loop);
+        match kind {
+            LoopKind::While { .. } => edges.falsey,
+            LoopKind::Until { .. } => edges.truthy,
+            LoopKind::For => post_loop.clone(),
+        }
+    }
+
+    /// `loop_value` (:3619): `while`/`until` is nil on the predicate edge and
+    /// unions every collected break value. An endless predicate keeps only the
+    /// break values.
+    fn loop_value(
+        &mut self,
+        _node: NodeId,
+        predicate: NodeId,
+        kind: LoopKind,
+        break_values: Vec<TypeId>,
+    ) -> TypeId {
+        let nil = self.interner.nil();
+        if break_values.is_empty() {
+            return nil;
+        }
+        let mut values = break_values;
+        if !self.endless_loop_predicate(predicate, kind) {
+            values.insert(0, nil);
+        }
+        values.into_iter().reduce(|acc, ty| combinator_union(self.interner, acc, ty)).unwrap_or(nil)
+    }
+
+    fn endless_loop_predicate(&self, predicate: NodeId, kind: LoopKind) -> bool {
+        matches!(
+            (kind, self.ast.get(predicate)),
+            (LoopKind::Until { .. }, Node::FalseLit { .. } | Node::NilLit { .. })
+                | (LoopKind::While { .. }, Node::TrueLit { .. })
+        )
+    }
+
+    /// Names the loop fixpoint tracks (`loop_rebound_names`): locals written
+    /// anywhere under the body, partitioned into pre-existing and body-first,
+    /// plus already-bound instance variables the body writes.
+    fn loop_rebound_names(&self, body: &[NodeId], post_pred: &Scope) -> (Vec<String>, HashSet<String>) {
+        let mut pre_existing = Vec::new();
+        let mut body_first = Vec::new();
+        for name in loop_local_write_names(self.ast, body) {
+            if pre_existing.contains(&name) || body_first.contains(&name) {
+                continue;
+            }
+            if post_pred.local(&name).is_some() {
+                pre_existing.push(name);
+            } else {
+                body_first.push(name);
+            }
+        }
+
+        let mut names = pre_existing;
+        if !post_pred.ivar_entries().is_empty() {
+            for name in loop_ivar_write_names(self.ast, body) {
+                if post_pred.ivar(&name).is_some() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        let first_set: HashSet<String> = body_first.iter().cloned().collect();
+        names.extend(body_first);
+        (names, first_set)
+    }
+
+    /// `eval_for` (:4077). `for` has no rebind fixpoint: its single body pass
+    /// is the continuation, with next exits joined, break bindings recovered,
+    /// and nil injection for the zero-iteration path.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_for(
+        &mut self,
+        node: NodeId,
+        collection: NodeId,
+        body: &[NodeId],
+        index: &[(String, Span)],
+        index_target: Option<&MultiTarget>,
+        index_writes: &rigor_parse::IndexWrites,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let (coll_type, post_coll) = self.evaluate(collection, scope);
+        if index_target.is_none() && index.is_empty() && index_writes.is_empty() {
+            // `for @x / @@x / $x / obj.attr in xs`: the reference binds or
+            // writer-widens those non-local targets, but the lowering keeps
+            // no target tree for them.
+            self.defer(node, DeferredKind::NonLocalWrites);
+        }
+        let env = post_coll.type_env();
+        let element_type = self
+            .typer
+            .for_element_ty(self.ast, &env, collection, self.interner);
+        let mut body_entry = self.bind_for_index(node, index_target, element_type, &post_coll);
+        let content_mutated = content_mutated_locals_in(self.ast, body);
+        if !content_mutated.is_empty() {
+            self.defer(node, DeferredKind::ContentJoin);
+            body_entry = body_entry.with_declined_locals(content_mutated.iter());
+        }
+        body_entry = self.widen_for_index_writes(body_entry, index_writes);
+
+        let collection_may_mutate = !index_writes.is_empty()
+            || body
+                .iter()
+                .any(|&stmt| may_contain_collection_mutation(self.ast, stmt));
+        if body.is_empty() {
+            let continuation = post_coll.join_with_nil_injection(&body_entry, self.interner);
+            return (
+                self.for_value(
+                    node,
+                    collection,
+                    coll_type,
+                    &continuation,
+                    body,
+                    index,
+                    collection_may_mutate,
+                    Vec::new(),
+                ),
+                continuation,
+            );
+        }
+
+        let jumps = self.loop_jumps(body);
+        let (_, body_scope, breaks, mut values) =
+            self.loop_iteration(body, &body_entry, &jumps, true, true);
+        values.extend(self.later_for_pass_values(body, &body_entry, &body_scope, &jumps));
+        let mut continuation = post_coll.join_with_nil_injection(&body_scope, self.interner);
+        let (pre_existing, body_first) = self.loop_body_local_writes(body, &post_coll);
+        let mut names = pre_existing;
+        names.extend(body_first);
+        continuation = self.join_break_scopes(&continuation, &breaks, &names);
+        let mut index_names: Vec<String> = index.iter().map(|(name, _)| name.clone()).collect();
+        index_names.extend(names.iter().cloned());
+        continuation = self.for_exit(&post_coll, continuation, body, &index_names);
+        (
+            self.for_value(
+                node,
+                collection,
+                coll_type,
+                &continuation,
+                body,
+                index,
+                collection_may_mutate,
+                values,
+            ),
+            continuation,
+        )
+    }
+
+    /// `bind_for_index` for the local-binding shapes the lowered arena names.
+    /// Index/attribute/non-local targets remain explicit non-local-write
+    /// machinery; their `[]=` widening is applied separately.
+    fn bind_for_index(
+        &mut self,
+        node: NodeId,
+        index_target: Option<&MultiTarget>,
+        element_type: TypeId,
+        post_coll: &Scope,
+    ) -> Scope {
+        let Some(target) = index_target else {
+            return post_coll.clone();
+        };
+        let mut scope = post_coll.clone();
+        match target {
+            MultiTarget::Local { name, .. } => scope.with_local(name, element_type),
+            MultiTarget::Nested(targets) => {
+                // Prism gives a bare `for *a in xs` index as a SplatNode,
+                // not a MultiTargetNode. The lowering represents it as this
+                // rest-only tree; unlike the general destructuring binder,
+                // `bind_for_splat_index` does NOT distribute a union element
+                // — a union is the Dynamic floor as a whole.
+                if targets.lefts.is_empty() && targets.rights.is_empty() {
+                    if let Some(MultiTarget::Local { name, .. }) = targets.rest.as_deref() {
+                        let rest = self.bare_for_splat_rest_type(element_type);
+                        return scope.with_local(name, rest);
+                    }
+                }
+                for (name, ty) in crate::multi_target_binder::bind(targets, element_type, self.interner) {
+                    scope = scope.with_local(&name, ty);
+                }
+                scope
+            }
+            MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {
+                self.defer(node, DeferredKind::NonLocalWrites);
+                scope
+            }
+        }
+    }
+
+    /// `MultiTargetBinder.decompose_slots` as `bind_for_splat_index` calls
+    /// it (`wrap_single: false`): a Tuple element's exact rest tuple, an
+    /// `Array[T]` element's `Array[T]`, and anything else — a union
+    /// included — the Dynamic floor.
+    fn bare_for_splat_rest_type(&mut self, element_type: TypeId) -> TypeId {
+        match self.interner.get(element_type).clone() {
+            Type::Tuple(elements) => self.interner.intern(Type::Tuple(elements)),
+            Type::Nominal { class, args } => {
+                if self.typer.index.class_name_for_id(class) == Some("Array") && args.len() == 1 {
+                    let element = args[0];
+                    if matches!(self.interner.get(element), Type::Dynamic(_) | Type::Top) {
+                        self.interner.untyped()
+                    } else {
+                        self.typer
+                            .nominal_args(self.interner, "Array", vec![element])
+                            .unwrap_or_else(|| self.interner.untyped())
+                    }
+                } else {
+                    self.interner.untyped()
+                }
+            }
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.bare_for_splat_rest_type(base)
+            }
+            _ => self.interner.untyped(),
+        }
+    }
+
+    /// Apply the `[]=` receiver widening an index target performs. The
+    /// binder's stored-value channel is still deferred non-local-write
+    /// machinery, so the evidence pair is unknown; crucially it is NOT empty,
+    /// because an empty argument list asks the widening for its pre-store
+    /// shape and would keep an over-precise closed `Hash[Symbol, Integer]`.
+    fn widen_for_index_writes(
+        &mut self,
+        mut scope: Scope,
+        index_writes: &rigor_parse::IndexWrites,
+    ) -> Scope {
+        for (name, _, _) in index_writes {
+            if let Some(binding) = scope.local(name) {
+                if let Some(widened) = self
+                    .typer
+                    .widen_mutated_binding(binding, "[]=", &[None, None], self.interner)
+                {
+                    scope = rebind_preserving_decline(&scope, name, widened);
+                }
+            }
+        }
+        scope
+    }
+
+    /// `for` writes no fixpoint, so UntypedRejoin reads the collection/body as
+    /// its arm set. The index target is syntactically a write even though the
+    /// lowered tree stores it outside the arena.
+    fn for_exit(
+        &mut self,
+        post_coll: &Scope,
+        continuation: Scope,
+        body: &[NodeId],
+        extra_written: &[String],
+    ) -> Scope {
+        let mut written = HashSet::new();
+        for &stmt in body {
+            written.extend(written_variables(self.ast, stmt));
+        }
+        written.extend(extra_written.iter().cloned());
+        self.untyped_rejoin_except(&continuation, post_coll, body, &written)
+    }
+
+    /// `later_for_pass_values` (:4139): when a break is present, one unrecorded
+    /// pass from widened entry+exit bindings collects values reachable only on
+    /// later iterations. The continuation itself remains the first pass's.
+    fn later_for_pass_values(
+        &mut self,
+        body: &[NodeId],
+        body_entry: &Scope,
+        body_scope: &Scope,
+        jumps: &LoopJumps,
+    ) -> Vec<TypeId> {
+        if jumps.breaks.is_none() {
+            return Vec::new();
+        }
+        let (names, body_first) = self.loop_rebound_names(body, body_entry);
+        let mut bindings = HashMap::new();
+        for name in names {
+            if body_first.contains(&name) {
+                continue;
+            }
+            let mut parts = Vec::new();
+            if let Some(ty) = self.bound_type(body_entry, &name) {
+                parts.push(ty);
+            }
+            if let Some(ty) = self.bound_type(body_scope, &name) {
+                parts.push(ty);
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            let joined = parts
+                .into_iter()
+                .reduce(|acc, ty| combinator_union(self.interner, acc, ty))
+                .expect("non-empty parts");
+            bindings.insert(
+                name,
+                self.typer.widen_value_pinned(joined, self.interner),
+            );
+        }
+        if bindings.is_empty() {
+            return Vec::new();
+        }
+        let mut entry = body_entry.clone();
+        for (name, ty) in &bindings {
+            entry = self.bind_capture(&entry, name, *ty);
+        }
+        self.loop_iteration(body, &entry, jumps, false, true).3
+    }
+
+    /// `loop_body_local_writes`'s partition, exposed for the `for` continuation
+    /// where no fixpoint consumes the body-first set separately.
+    fn loop_body_local_writes(&self, body: &[NodeId], base_scope: &Scope) -> (Vec<String>, Vec<String>) {
+        let mut pre_existing = Vec::new();
+        let mut body_first = Vec::new();
+        for name in loop_local_write_names(self.ast, body) {
+            if pre_existing.contains(&name) || body_first.contains(&name) {
+                continue;
+            }
+            if base_scope.local(&name).is_some() {
+                pre_existing.push(name);
+            } else {
+                body_first.push(name);
+            }
+        }
+        (pre_existing, body_first)
+    }
+
+    /// `for_value` (:4163): core `each` answers its receiver unless a
+    /// `break` value joins it. When the body may mutate the collection the
+    /// answer is the reference's shape-erased collection rather than the
+    /// literal shape; DeepErasure's element-alias half remains S11c machinery
+    /// and is explicitly deferred through `ContentJoin` where its local
+    /// mutation envelope is visible.
+    #[allow(clippy::too_many_arguments)]
+    fn for_value(
+        &mut self,
+        node: NodeId,
+        collection: NodeId,
+        coll_type: TypeId,
+        continuation: &Scope,
+        body: &[NodeId],
+        index: &[(String, Span)],
+        collection_may_mutate: bool,
+        break_values: Vec<TypeId>,
+    ) -> TypeId {
+        let each_value = if self.each_answers_self(coll_type) {
+            self.for_collection_after(
+                node,
+                collection,
+                coll_type,
+                continuation,
+                body,
+                index,
+                collection_may_mutate,
+            )
+        } else {
+            self.interner.untyped()
+        };
+        break_values
+            .into_iter()
+            .fold(each_value, |acc, value| combinator_union(self.interner, acc, value))
+    }
+
+    /// `for_collection_after` (:4178), without DeepErasure's element-alias
+    /// widening. A mutation-capable body erases tuple/hash shapes and value
+    /// pins; when the collection is an unrebound local or ivar, its
+    /// continuation binding joins as the second evidence arm.
+    #[allow(clippy::too_many_arguments)]
+    fn for_collection_after(
+        &mut self,
+        node: NodeId,
+        collection: NodeId,
+        coll_type: TypeId,
+        continuation: &Scope,
+        body: &[NodeId],
+        index: &[(String, Span)],
+        may_mutate: bool,
+    ) -> TypeId {
+        if !may_mutate {
+            return coll_type;
+        }
+        self.defer(node, DeferredKind::ContentJoin);
+        let mut types = vec![self.shape_erased_collection(coll_type)];
+        if let Some(name) = self.for_collection_variable(collection, body, index) {
+            if let Some(bound) = self.bound_type(continuation, &name) {
+                types.push(self.shape_erased_collection(bound));
+            }
+        }
+        types
+            .into_iter()
+            .reduce(|acc, ty| combinator_union(self.interner, acc, ty))
+            .unwrap_or(coll_type)
+    }
+
+    /// `for_collection_variable` (:4210): the local/ivar being iterated, only
+    /// while neither the index nor the body rebinds that variable itself.
+    fn for_collection_variable(
+        &self,
+        collection: NodeId,
+        body: &[NodeId],
+        index: &[(String, Span)],
+    ) -> Option<String> {
+        let name = match self.ast.get(collection) {
+            Node::LocalVariableRead { name, .. } => name.clone(),
+            Node::VariableRead { name, .. } if name.starts_with('@') && !name.starts_with("@@") => {
+                name.clone()
+            }
+            _ => return None,
+        };
+        if index.iter().any(|(written, _)| *written == name) {
+            return None;
+        }
+        let mut written = HashSet::new();
+        for &stmt in body {
+            written.extend(written_variables(self.ast, stmt));
+        }
+        (!written.contains(&name)).then_some(name)
+    }
+
+    /// `shape_erased_collection` (:4222) for the port's carriers. Tuple and
+    /// HashShape erase to nominal Array/Hash with value pins widened;
+    /// refinements erase through their base and unions erase memberwise.
+    fn shape_erased_collection(&mut self, ty: TypeId) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Tuple(_) | Type::HashShape(_, _) => self
+                .typer
+                .shape_erased_nominal(self.interner, ty)
+                .unwrap_or(ty),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.shape_erased_collection(base)
+            }
+            Type::Union(members) => {
+                let erased: Vec<TypeId> = members
+                    .into_iter()
+                    .map(|member| self.shape_erased_collection(member))
+                    .collect();
+                erased
+                    .into_iter()
+                    .reduce(|acc, member| combinator_union(self.interner, acc, member))
+                    .unwrap_or(ty)
+            }
+            _ => ty,
+        }
+    }
+
+    /// `each_answers_self?` (:4311). Tuple/HashShape carriers and the core
+    /// nominal Array/Hash/Range are self-returning; unions must agree.
+    fn each_answers_self(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Nominal { class, .. } => matches!(
+                self.typer.index.class_name_for_id(*class),
+                Some("Array" | "Hash" | "Range")
+            ),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => self.each_answers_self(*base),
+            Type::Union(members) => members.iter().all(|&member| self.each_answers_self(member)),
+            _ => false,
+        }
+    }
+
+    /// `CapturedLocals.bound_type` for the names the loop machinery tracks.
+    fn bound_type(&self, scope: &Scope, name: &str) -> Option<TypeId> {
+        if name.starts_with('$') {
+            scope.global(name)
+        } else if name.starts_with("@@") {
+            scope.cvar(name)
+        } else if name.starts_with('@') {
+            scope.ivar(name)
+        } else {
+            scope.local(name)
+        }
+    }
+
+    /// `CapturedLocals.bind` without the optimistic/declaration marks S11 owns.
+    fn bind_capture(&mut self, scope: &Scope, name: &str, ty: TypeId) -> Scope {
+        if name.starts_with('$') {
+            scope.with_global(name, ty)
+        } else if name.starts_with("@@") {
+            scope.with_cvar(name, ty)
+        } else if name.starts_with('@') {
+            scope.with_ivar(name, ty)
+        } else {
+            scope.with_local(name, ty)
+        }
+    }
+
+    /// `untyped_rejoin` with an explicit extra-written set for writes the
+    /// lowered arena keeps structurally rather than as nodes (a `for` index).
+    fn untyped_rejoin_except(
+        &self,
+        joined: &Scope,
+        entry: &Scope,
+        arms: &[NodeId],
+        extra_written: &HashSet<String>,
+    ) -> Scope {
+        let mut written = extra_written.clone();
+        for &arm in arms {
+            written.extend(written_variables(self.ast, arm));
+        }
+        let mut replacements = Vec::new();
+        for (name, joined_ty) in joined.local_entries() {
+            let Some(entry_ty) = entry.local(&name) else {
+                continue;
+            };
+            if !self.untyped_type(entry_ty) || written.contains(&name) {
+                continue;
+            }
+            let Type::Union(members) = self.interner.get(joined_ty) else {
+                continue;
+            };
+            if members
+                .iter()
+                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)))
+            {
+                replacements.push((name, entry_ty));
+            }
+        }
+        joined.with_rejoined_locals(&replacements)
     }
 
     /// `eval_if` / `eval_unless` (statement_evaluator.rb:2289/:2331). The
@@ -762,7 +2213,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     // the node downstream rules read, even though S5 will own
                     // the edge that produced it.
                     if let Some(&first) = conditions.first() {
-                        self.table.record(first, &falsey_scope);
+                        self.record_entry(first, &falsey_scope);
                     }
                     let mut clause_covered = true;
                     let body_entry = if let Some(subject) = predicate {
@@ -909,7 +2360,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
                     // `results << sub_eval(branch, body_scope)` records the
                     // When node itself before `eval_when_or_in` threads its body.
-                    self.table.record(branch, &body_entry);
+                    self.record_entry(branch, &body_entry);
                     let result = self.eval_statements(&body, &body_entry);
                     results.push(result);
                 }
@@ -919,13 +2370,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     // and the lowered tree cannot distinguish an absent from an
                     // empty `case`/`in` else, so the whole construct declines.
                     if let Some(&pattern) = body.first() {
-                        self.table.record(pattern, &falsey_scope);
+                        self.record_entry(pattern, &falsey_scope);
                     }
                     self.defer(branch, DeferredKind::PatternBindings);
                     saw_pattern = true;
                     let arm_body = body.get(1..).unwrap_or(&[]);
                     let declined_entry = falsey_scope.with_declined();
-                    self.table.record(branch, &declined_entry);
+                    self.record_entry(branch, &declined_entry);
                     let result = self.eval_statements(arm_body, &declined_entry);
                     results.push(result);
                 }
@@ -1037,7 +2488,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if self.and_or_right_effects(node) {
             // This path bypasses `evaluate` in the reference, which records the
             // operator explicitly before dispatching (`:4455`).
-            self.table.record(node, entry);
+            self.record_entry(node, entry);
             self.defer(node, DeferredKind::AndOrRightEffects);
             return self.and_or_with_edges(node, entry, true);
         }
@@ -1472,6 +2923,412 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         for child in propagation_children_of(self.ast.get(node)) {
             self.propagate(child, &interior);
         }
+    }
+}
+
+/// The `FixpointMachine` a loop body evaluation exposes to the shared
+/// BodyFixpoint port. The machine owns no evaluator state of its own; it only
+/// carries the loop-shaped context the reference passes through
+/// `loop_body_exit_bindings`.
+struct LoopFixpointMachine<'e, 'a, 'i> {
+    evaluator: &'e mut Evaluator<'a, 'i>,
+    node: NodeId,
+    predicate: NodeId,
+    body: Vec<NodeId>,
+    kind: LoopKind,
+    post_pred: Scope,
+    names: Vec<String>,
+    body_first: HashSet<String>,
+    jumps: LoopJumps,
+    content_mutated: HashSet<String>,
+    break_pass: BreakPass,
+}
+
+impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
+    fn union(&mut self, left: TypeId, right: TypeId) -> TypeId {
+        combinator_union(self.evaluator.interner, left, right)
+    }
+
+    fn widen_value_pinned(&mut self, ty: TypeId) -> TypeId {
+        self.evaluator
+            .typer
+            .widen_value_pinned(ty, self.evaluator.interner)
+    }
+
+    fn untyped(&mut self) -> TypeId {
+        self.evaluator.interner.untyped()
+    }
+
+    fn evaluate_body(&mut self, bindings: &HashMap<String, TypeId>) -> HashMap<String, TypeId> {
+        let entry_bindings: HashMap<String, TypeId> = bindings
+            .iter()
+            .filter(|(name, _)| !self.body_first.contains(*name))
+            .map(|(name, ty)| (name.clone(), *ty))
+            .collect();
+        self.break_pass.entry = Some(entry_bindings);
+
+        let entry = self.evaluator.loop_pass_entry(
+            self.node,
+            self.predicate,
+            self.kind,
+            &self.post_pred,
+            bindings,
+            &self.body_first,
+            &self.jumps,
+            &self.content_mutated,
+        );
+        let (_, exit_scope, breaks, values) =
+            self.evaluator
+                .loop_iteration(&self.body, &entry, &self.jumps, true, true);
+        self.break_pass.arms = breaks;
+        self.break_pass.values = values;
+
+        self.names
+            .iter()
+            .filter_map(|name| {
+                self.evaluator
+                    .bound_type(&exit_scope, name)
+                    .map(|ty| (name.clone(), ty))
+            })
+            .collect()
+    }
+}
+
+/// Captured outer names an unknown block rebinds, reduced to the binding
+/// kinds S7 tracks. Prism's `block_locals` already excludes a captured outer
+/// local, so any write to a name in that list is block-scoped rather than a
+/// rebind. Nested-block shadowing and foreign-self ivar resolution remain
+/// conservative: over-inclusion only floors a capture.
+fn captured_block_rebind_names(
+    ast: &LoweredAst,
+    body: &[NodeId],
+    base_scope: &Scope,
+    block_locals: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in loop_local_write_names(ast, body) {
+        if block_locals.contains(&name)
+            || base_scope.local(&name).is_none()
+            || out.contains(&name)
+        {
+            continue;
+        }
+        out.push(name);
+    }
+    for name in loop_ivar_write_names(ast, body) {
+        if base_scope.ivar(&name).is_some() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// `BlockCallTiming.may_raise_stop_iteration?` on lowered nodes. A whitelist
+/// node still scans its children; anything else may dispatch user/core code
+/// and therefore may raise.
+fn may_raise_stop_iteration(ast: &LoweredAst, node: NodeId) -> bool {
+    let free_shape = match ast.get(node) {
+        Node::Statements { .. }
+        | Node::Other {
+            jump: Some(JumpKind::Next | JumpKind::Break | JumpKind::Redo),
+            ..
+        }
+        | Node::LocalVariableRead { .. }
+        | Node::LocalVariableWrite { .. }
+        | Node::InstanceVariableWrite { .. }
+        | Node::StringLit { .. }
+        | Node::SymbolLit { .. }
+        | Node::NilLit { .. }
+        | Node::TrueLit { .. }
+        | Node::FalseLit { .. }
+        | Node::IntegerLit { .. }
+        | Node::FloatLit { .. }
+        | Node::RationalLit { .. }
+        | Node::ImaginaryLit { .. }
+        | Node::If { .. }
+        | Node::Logical { .. }
+        | Node::ArrayLit { .. }
+        | Node::Return { .. }
+        | Node::SelfExpr { .. } => true,
+        Node::VariableRead { name, .. } => name.starts_with('@') && !name.starts_with("@@"),
+        _ => false,
+    };
+    if !free_shape {
+        return true;
+    }
+    children_of(ast.get(node))
+        .into_iter()
+        .any(|child| may_raise_stop_iteration(ast, child))
+}
+
+/// `JumpTargets` on the lowered tree. `node` itself is already below the
+/// construct being scanned, so a loop/lambda/def/class node is always a
+/// boundary. A call's receiver and arguments remain in the enclosing control
+/// flow, but its literal block retargets jumps and is not descended into.
+fn collect_targeting_jumps(
+    ast: &LoweredAst,
+    node: NodeId,
+    nexts: &mut HashSet<NodeId>,
+    breaks: &mut HashSet<NodeId>,
+    redoes: &mut bool,
+) {
+    match ast.get(node) {
+        Node::Loop { .. }
+        | Node::Lambda { .. }
+        | Node::Definition { .. }
+        | Node::ClassDef { .. }
+        | Node::ModuleDef { .. } => return,
+        Node::Other {
+            jump: Some(JumpKind::Next),
+            ..
+        } => {
+            nexts.insert(node);
+        }
+        Node::Other {
+            jump: Some(JumpKind::Break),
+            ..
+        } => {
+            breaks.insert(node);
+        }
+        Node::Statements {
+            kind: StatementsKind::Jump(kind),
+            ..
+        } => match kind {
+            JumpKind::Next => {
+                nexts.insert(node);
+            }
+            JumpKind::Break => {
+                breaks.insert(node);
+            }
+            JumpKind::Redo => *redoes = true,
+            JumpKind::Retry => {}
+        },
+        _ => {}
+    }
+
+    for child in jump_target_children(ast.get(node)) {
+        collect_targeting_jumps(ast, child, nexts, breaks, redoes);
+    }
+}
+
+fn jump_target_children(node: &Node) -> Vec<NodeId> {
+    match node {
+        Node::Call {
+            receiver, args, ..
+        } => receiver.iter().copied().chain(args.iter().copied()).collect(),
+        Node::Loop { .. }
+        | Node::Lambda { .. }
+        | Node::Definition { .. }
+        | Node::ClassDef { .. }
+        | Node::ModuleDef { .. } => Vec::new(),
+        shaped => children_of(shaped),
+    }
+}
+
+/// Variable reads (locals plus sigilled variables) anywhere under `node`.
+/// This is the lowered analogue of the portion of `OperandEffects.
+/// read_variables` the loop predicate-pin rule needs.
+fn read_variables_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+        match ast.get(node) {
+            Node::LocalVariableRead { name, .. } | Node::VariableRead { name, .. } => {
+                out.insert(name.clone());
+            }
+            Node::LocalVariableOpWrite { name, .. } => {
+                out.insert(name.clone());
+            }
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } if write.rereads => {
+                out.insert(write.name.clone());
+            }
+            _ => {}
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
+    let mut out = HashSet::new();
+    visit(ast, node, &mut out);
+    out
+}
+
+fn jump_entries_scoped(
+    _ast: &LoweredAst,
+    entries: Vec<(NodeId, Scope)>,
+    targets: Option<&HashSet<NodeId>>,
+) -> Vec<Scope> {
+    let Some(targets) = targets else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(node, scope)| targets.contains(&node).then_some(scope))
+        .collect()
+}
+
+fn jump_entries_typed(
+    _ast: &LoweredAst,
+    entries: Vec<(NodeId, TypeId)>,
+    targets: Option<&HashSet<NodeId>>,
+) -> Vec<TypeId> {
+    let Some(targets) = targets else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(node, ty)| targets.contains(&node).then_some(ty))
+        .collect()
+}
+
+/// Conservative any-`break` scan for `loop_body_breaks?`. Unlike the targeting
+/// scan this deliberately crosses loop/block boundaries: the reference bails
+/// on every BreakNode under the body, even one that cannot target this loop.
+fn contains_jump_kind(ast: &LoweredAst, node: NodeId, kind: JumpKind) -> bool {
+    let matched = match ast.get(node) {
+        Node::Other { jump, .. } => *jump == Some(kind),
+        Node::Statements {
+            kind: StatementsKind::Jump(jump),
+            ..
+        } => *jump == kind,
+        _ => false,
+    };
+    matched
+        || children_of(ast.get(node))
+            .into_iter()
+            .any(|child| contains_jump_kind(ast, child, kind))
+}
+
+/// Every local-write name under a loop body in pre-order. The reference's
+/// loop scan has no introduced-name filter: a loop body shares the surrounding
+/// scope, and nested blocks may capture outer locals. Multi-write, op-write,
+/// unmodeled write and nested-`for` index forms count as writes.
+fn loop_local_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
+    fn push(out: &mut Vec<String>, name: &str) {
+        if !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+    }
+
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut Vec<String>) {
+        match ast.get(node) {
+            Node::LocalVariableWrite { name, .. } | Node::LocalVariableOpWrite { name, .. } => {
+                push(out, name);
+            }
+            Node::MultiWrite { targets, .. } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                for (name, _) in bound {
+                    push(out, &name);
+                }
+            }
+            Node::UnmodeledWrite { names, .. } => {
+                for name in names {
+                    push(out, name);
+                }
+            }
+            Node::Loop { index, .. } => {
+                for (name, _) in index {
+                    push(out, name);
+                }
+            }
+            _ => {}
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    for &stmt in body {
+        visit(ast, stmt, &mut out);
+    }
+    out
+}
+
+/// Instance-variable writes under a loop body, in pre-order.
+fn loop_ivar_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
+    fn push(out: &mut Vec<String>, name: &str) {
+        if !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+    }
+
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut Vec<String>) {
+        match ast.get(node) {
+            Node::InstanceVariableWrite { name, .. } => push(out, name),
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } => push(out, &write.name),
+            _ => {}
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    for &stmt in body {
+        visit(ast, stmt, &mut out);
+    }
+    out
+}
+
+/// Locals whose collection contents a loop body may mutate in place. This is
+/// only the relevance envelope for the missing S11c writeback, so it is
+/// deliberately conservative and crosses closure boundaries.
+fn content_mutated_locals_in(ast: &LoweredAst, body: &[NodeId]) -> HashSet<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+        match ast.get(node) {
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                ..
+            } if MUTATOR_METHODS.contains(&method.as_str()) => {
+                if let Some(name) = root_local_name(ast, *receiver) {
+                    out.insert(name);
+                }
+            }
+            Node::IndexWrite {
+                receiver: Some(receiver),
+                ..
+            } => {
+                if let Some(name) = root_local_name(ast, *receiver) {
+                    out.insert(name);
+                }
+            }
+            Node::Loop { index_writes, .. } => {
+                out.extend(index_writes.iter().map(|(name, _, _)| name.clone()));
+            }
+            _ => {}
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
+    let mut out = HashSet::new();
+    for &stmt in body {
+        visit(ast, stmt, &mut out);
+    }
+    out
+}
+
+/// Conservative `for_may_mutate?`: a call, write, or target store may reach
+/// the iterated collection. Precision-erasing shape machinery is outside S7;
+/// this bit keeps the loop value on the safe Dynamic side when it may matter.
+fn may_contain_collection_mutation(ast: &LoweredAst, node: NodeId) -> bool {
+    match ast.get(node) {
+        Node::Call { .. }
+        | Node::IndexWrite { .. }
+        | Node::AttrWrite { .. }
+        | Node::MultiWrite { .. }
+        | Node::LocalVariableOpWrite { .. }
+        | Node::UnmodeledWrite { .. } => true,
+        shaped => children_of(shaped)
+            .into_iter()
+            .any(|child| may_contain_collection_mutation(ast, child)),
     }
 }
 
@@ -1926,6 +3783,11 @@ mod tests {
             declined_interiors: HashSet::new(),
             unmodeled_writes: collect_unmodeled_writes(&ast),
             unmodeled_effects: HashMap::new(),
+            record_scopes: true,
+            loop_shadow: true,
+            next_scope_sink: None,
+            break_scope_sink: None,
+            break_value_sink: None,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
@@ -1966,6 +3828,12 @@ mod tests {
             .any(|leaf| matches!(leaf, Type::Constant(Scalar::Str(got)) if got == want))
     }
 
+    fn has_constant_sym(interner: &Interner, ty: TypeId, want: &str) -> bool {
+        type_leaves(interner, ty)
+            .iter()
+            .any(|leaf| matches!(leaf, Type::Constant(Scalar::Sym(got)) if got == want))
+    }
+
     fn has_nil(interner: &Interner, ty: TypeId) -> bool {
         type_leaves(interner, ty)
             .iter()
@@ -1974,6 +3842,154 @@ mod tests {
 
     fn local_type(evaluation: &Evaluation, name: &str) -> Option<TypeId> {
         evaluation.exit.local(name)
+    }
+
+    fn has_constant_bool(interner: &Interner, ty: TypeId) -> bool {
+        type_leaves(interner, ty).iter().any(|leaf| {
+            matches!(leaf, Type::Constant(Scalar::Bool(_)))
+        })
+    }
+
+    fn has_dynamic(interner: &Interner, ty: TypeId) -> bool {
+        type_leaves(interner, ty)
+            .iter()
+            .any(|leaf| matches!(leaf, Type::Dynamic(_)))
+    }
+
+    fn has_nominal(interner: &Interner, ty: TypeId, want: &str, index: &CoreIndex) -> bool {
+        type_leaves(interner, ty).iter().any(|leaf| {
+            matches!(leaf, Type::Nominal { class, .. } if index.class_name_for_id(*class) == Some(want))
+        })
+    }
+
+    #[test]
+    fn while_body_first_local_is_nil_injected() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "while flag\n  y = 1\nend\ny\n",
+        );
+        let y = local_type(&evaluation, "y").expect("y bound after while");
+        assert!(has_constant_int(&interner, y, 1), "y keeps the body write");
+        assert!(has_nil(&interner, y), "the zero-iteration path adds nil");
+    }
+
+    #[test]
+    fn while_rebind_fixpoint_widens_a_compounding_counter() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "d = 1\nwhile flag\n  d += 2\nend\nd\n",
+        );
+        let d = local_type(&evaluation, "d").expect("d bound after while");
+        assert!(has_nominal(&interner, d, "Integer", &CoreIndex::new()), "counter converged at Integer");
+        assert!(!has_constant_int(&interner, d, 1), "the stale first-pass pin did not survive");
+        assert!(!has_dynamic(&interner, d), "bounded arithmetic must not floor to Dynamic");
+    }
+
+    #[test]
+    fn while_structural_compounding_hits_the_cap() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "y = []\nwhile flag\n  y = [y]\nend\ny\n",
+        );
+        let y = local_type(&evaluation, "y").expect("y bound after while");
+        assert!(has_dynamic(&interner, y), "still-moving shape floors to Dynamic[top]");
+    }
+
+    #[test]
+    fn next_scope_joins_the_iteration_exit() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "w = 0\nwhile flag\n  if other\n    w = 1\n    next\n  end\nend\nw\n",
+        );
+        let w = local_type(&evaluation, "w").expect("w bound after while");
+        assert!(has_constant_int(&interner, w, 0), "zero-iteration/fall-through binding remains");
+        assert!(has_constant_int(&interner, w, 1), "next-path binding joins");
+    }
+
+    #[test]
+    fn break_scope_joins_the_loop_continuation() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "flag = false\nwhile cond\n  flag = true\n  break\nend\nflag\n",
+        );
+        let flag = local_type(&evaluation, "flag").expect("flag bound after while");
+        assert!(has_constant_bool(&interner, flag), "break-path boolean survives");
+    }
+
+    #[test]
+    fn break_value_is_the_loop_value() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "v = while true\n  break 3\nend\nv\n",
+        );
+        let v = local_type(&evaluation, "v").expect("v bound");
+        assert!(has_constant_int(&interner, v, 3), "break value is the loop's value");
+        assert!(!has_nil(&interner, v), "an endless loop's normal nil is absent");
+    }
+
+    #[test]
+    fn while_exit_applies_the_falsey_predicate_edge() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "x = cond ? \"s\" : nil\nwhile x.nil?\nend\nx\n",
+        );
+        let x = local_type(&evaluation, "x").expect("x bound after while");
+        assert!(!has_nil(&interner, x), "while exits only when x.nil? is falsey: {:?}", type_leaves(&interner, x));
+        assert!(has_constant_str(&interner, x, "s"));
+    }
+
+    #[test]
+    fn break_suppresses_loop_exit_narrowing() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "x = cond ? \"s\" : nil\nwhile x.nil?\n  break\nend\nx\n",
+        );
+        let x = local_type(&evaluation, "x").expect("x bound after while");
+        assert!(has_nil(&interner, x), "break means the exit edge is not a proof");
+    }
+
+    #[test]
+    fn break_arms_come_from_the_converged_pass() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "found = nil
+seen = false
+while flag
+  if seen
+    found = :second
+    break
+  end
+  seen = true
+end
+found
+",
+        );
+        let found = local_type(&evaluation, "found").expect("found bound after while");
+        assert!(has_nil(&interner, found), "the zero-iteration path remains");
+        assert!(
+            has_constant_sym(&interner, found, "second"),
+            "the arm only the converged pass reaches joins the continuation: {:?}",
+            type_leaves(&interner, found)
+        );
+    }
+
+    #[test]
+    fn next_path_rebinds_a_tracked_ivar() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            r#"@w = "s"
+while flag
+  if other
+    @w = 1
+    next
+  end
+end
+"#,
+        );
+        let w = evaluation.exit.ivar("@w").expect("@w bound after while");
+        assert!(has_constant_str(&interner, w, "s"), "the pre-loop/fall-through arm remains");
+        assert!(has_constant_int(&interner, w, 1), "the next-path ivar rebind joins");
+    }
+
+    #[test]
+    fn for_index_is_element_typed_and_nil_injected() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "for x in [1, \"s\"]\nend\nx\n",
+        );
+        let x = local_type(&evaluation, "x").expect("x bound after for");
+        assert!(has_constant_int(&interner, x, 1));
+        assert!(has_constant_str(&interner, x, "s"));
+        assert!(has_nil(&interner, x), "zero iterations leave x unbound");
     }
 
     fn read_nodes(ast: &LoweredAst, name: &str) -> Vec<NodeId> {
@@ -2056,7 +4072,7 @@ mod tests {
         let x = local_type(&evaluation, "x").expect("x survives the join");
         assert!(has_constant_int(&interner, x, 1));
         assert!(has_constant_str(&interner, x, "a"));
-        assert!(!has_nil(&interner, x), "x -> {:?}", interner.get(x));
+        assert!(!has_nil(&interner, x), "x -> {:?}", type_leaves(&interner, x));
     }
 
     /// `live_branch_for_if`: `if true` elides the dead arm completely; `if false`
@@ -2096,7 +4112,7 @@ mod tests {
             "x -> {:?}",
             interner.get(x)
         );
-        assert!(!has_nil(&interner, x), "x -> {:?}", interner.get(x));
+        assert!(!has_nil(&interner, x), "x -> {:?}", type_leaves(&interner, x));
     }
 
     /// The operand-edge half of `eval_with_edges`: a write in the RHS of `&&`
@@ -2179,7 +4195,7 @@ mod tests {
             "x -> {:?}",
             interner.get(x)
         );
-        assert!(has_nil(&interner, x), "x -> {:?}", interner.get(x));
+        assert!(has_nil(&interner, x), "x -> {:?}", type_leaves(&interner, x));
     }
 
     /// `unless` swaps the truthy/falsey arm entries but uses the same join.
@@ -2226,7 +4242,7 @@ mod tests {
             "x -> {:?}",
             interner.get(x)
         );
-        assert!(has_nil(&interner, x), "x -> {:?}", interner.get(x));
+        assert!(has_nil(&interner, x), "x -> {:?}", type_leaves(&interner, x));
     }
 
     /// `eval_def` leaves the enclosing scope unchanged. S4 does not enter the
@@ -2264,21 +4280,34 @@ mod tests {
         assert!(inner_scope.local("x").is_none());
     }
 
-    /// ADR-0038: loops are outside S4 and poison dependent evidence instead of
-    /// guessing loop edges.
+    /// Production scope readers still consume the pre-S7 loop boundary; the
+    /// loop machine itself is shadow-only until S8 flips its consumers.
     #[test]
-    fn unsupported_loop_sets_the_decline_bit() {
-        let (_interner, _ast, evaluation) = evaluate_source("x = 1\nwhile flag\n  x = 2\nend\nx\n");
-        assert!(evaluation.exit.declined());
+    fn production_evaluation_keeps_the_loop_machine_dark() {
+        let src = "x = 1\nwhile flag\n  x = 2\nend\nx\n";
+        let ast = lower(&parse(src.as_bytes()));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let scopes = lexical_scopes(&ast);
+        let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+        let mut interner = Interner::new();
+        let production = evaluate_program_without_loop_shadow(&ast, &typer, &mut interner);
+        assert!(production.exit.declined());
         assert!(
-            evaluation
+            production
                 .deferred
                 .iter()
                 .any(|step| step.kind == DeferredKind::ControlFlowEdges)
-                || evaluation
-                    .deferred
-                    .iter()
-                    .any(|step| step.kind == DeferredKind::ForgetImplicitCallGuards)
+        );
+
+        let mut shadow_interner = Interner::new();
+        let shadow = evaluate_program(&ast, &typer, &mut shadow_interner);
+        assert!(
+            !shadow
+                .deferred
+                .iter()
+                .any(|step| step.kind == DeferredKind::ControlFlowEdges),
+            "the shadow loop arm must not fall back to the pre-S7 decline"
         );
     }
 
@@ -2382,4 +4411,5 @@ mod tests {
             interner.get(ty)
         );
     }
+
 }

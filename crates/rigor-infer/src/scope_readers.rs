@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, Type, TypeId};
 
-use crate::{Typer, evaluator::evaluate_program, narrowing::type_of_in_scope};
+use crate::{Typer, evaluator::evaluate_program_without_loop_shadow, narrowing::type_of_in_scope};
 
 /// Compile-time owner of the S6 switch. Unlike the dark S2b exit-evaluator
 /// switch, this one is default-on: the legacy walkers remain in the tree for
@@ -46,7 +46,7 @@ pub fn scope_readings(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> ScopeReadings {
-    let evaluation = evaluate_program(ast, typer, interner);
+    let evaluation = evaluate_program_without_loop_shadow(ast, typer, interner);
     let mut always_truthy_types = HashMap::new();
     let mut nil_receiver_arms = HashMap::new();
 

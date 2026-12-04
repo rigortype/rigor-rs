@@ -51,6 +51,7 @@ pub mod version_guard;
 
 mod array_conversion;
 mod block_call;
+mod body_fixpoint;
 mod call_dispatch;
 mod class_narrowing;
 mod collection_shape;

@@ -947,6 +947,30 @@ impl Typer<'_> {
         }
     }
 
+    /// `MutationWidening.widen_tuple` / `widen_hash_shape` at their default
+    /// `values: :widen` mode, independent of a particular mutator. This is
+    /// the shape-erasure operation `for_collection_after` applies when a
+    /// loop body may have changed the collection it iterated.
+    pub(crate) fn shape_erased_nominal(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+    ) -> Option<TypeId> {
+        match interner.get(ty) {
+            Type::Tuple(elems) => {
+                let elems = elems.clone();
+                let args = self.widen_tuple_args(interner, &elems, false);
+                self.nominal_args(interner, "Array", args)
+            }
+            Type::HashShape(members, open) => {
+                let members = members.clone();
+                let args = self.widen_hash_shape_args(interner, &members, *open, false);
+                self.nominal_args(interner, "Hash", args)
+            }
+            _ => None,
+        }
+    }
+
     /// The nominal a literal carrier widens to under `method` — the port of
     /// the `Tuple` / `HashShape` arms of `widen_carrier`, content args
     /// included. `keep` is the resolved `values:` mode (`:keep` under
