@@ -2656,6 +2656,7 @@ impl<'i> Typer<'i> {
                     retry_edges: crate::retry_edge::RetryEdges::default(),
                     retrying_spans: Vec::new(),
                     reader_spans: Vec::new(),
+                    loop_scopes: None,
                 }
             }
         };
@@ -2823,6 +2824,31 @@ impl<'i> Typer<'i> {
             }
         }
         let record_guards = self.collect_record_guards(ast, &indexed);
+        // ADR-0047 S8: one evaluation with the loop machine on serves every
+        // loop-carried read. The census walks the file once either way, so a
+        // loop-free file never pays for the evaluation.
+        let loop_scopes = if crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT {
+            let census = loop_census(ast);
+            if census.has_loops {
+                let evaluation = crate::evaluator::evaluate_program(ast, self, interner);
+                let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
+                    .table
+                    .iter()
+                    .map(|(id, _)| (ast.get(id).span(), id))
+                    .collect();
+                spans.sort_by_key(|(span, _)| span.0);
+                Some(LoopScopes {
+                    table: evaluation.table,
+                    spans,
+                    names: census.carried,
+                    closure_spans: census.closure_spans,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         CheckFlow {
             env,
             boundaries,
@@ -2839,6 +2865,7 @@ impl<'i> Typer<'i> {
             retry_edges,
             retrying_spans,
             reader_spans,
+            loop_scopes,
         }
     }
 
@@ -3142,7 +3169,104 @@ impl<'i> Typer<'i> {
     /// or `module` body get the flat env, and so does a site with no
     /// recorded effect at or after its statement — the replayed env is then
     /// byte-identical to the flat one.
+    /// [`Self::check_env_at`] plus the ADR-0047 S8 loop-consumer splice:
+    /// a loop-carried local/ivar at a non-closure site reads the evaluator's
+    /// converged scope rather than the replay's loop overlays. Everything
+    /// else — non-carried names, closure interiors, positions the evaluator
+    /// never reached — keeps the legacy answer bit-for-bit.
     pub fn check_env_at<'f>(
+        &self,
+        ast: &LoweredAst,
+        flow: &'f CheckFlow,
+        site: rigor_parse::Span,
+        interner: &mut Interner,
+    ) -> Cow<'f, TypeEnv> {
+        let base = self.check_env_at_legacy(ast, flow, site, interner);
+        let Some(loop_scopes) = flow.loop_scopes.as_ref() else {
+            return base;
+        };
+        // A non-`Kernel#loop` closure interior: the evaluator did not
+        // evaluate there, so its propagated entries are the creation scope,
+        // not an entry scope. The legacy closure handling owns these sites
+        // until S12.
+        if loop_scopes
+            .closure_spans
+            .iter()
+            .any(|&(s, e)| s < site.0 && site.1 <= e)
+        {
+            return base;
+        }
+        let Some(scope) = loop_scopes.scope_at(site) else {
+            return base;
+        };
+        let untyped = interner.untyped();
+        let mut env = base.into_owned();
+        let mut touched: Vec<&str> = Vec::new();
+        for name in &loop_scopes.names {
+            let (binding, declined) = if name.starts_with("@@") {
+                (scope.cvar(name), false)
+            } else if name.starts_with('@') {
+                (scope.ivar(name), false)
+            } else if name.starts_with('$') {
+                (scope.global(name), false)
+            } else {
+                (scope.local(name), scope.local_declined(name))
+            };
+            // A poisoned local declines rather than trust either answer: the
+            // evaluator cannot vouch for the binding, and the replay's loop
+            // overlays are exactly what this switch retires. The one exception
+            // mirrors the S6 reader discipline (`trust_constant_in_declined_scope`):
+            // an immutable scalar constant is narrowing-invariant — narrowing
+            // never rebinds the local, mutation cannot rewrite it in place, and
+            // no supported or unsupported edge refines `1` into anything but
+            // `1` or a dead edge — so the poison (almost always an opaque loop
+            // predicate that merely reads the local) is not evidence against it.
+            let ty = if declined {
+                match binding {
+                    Some(ty) if immutable_scalar_constant(interner, ty) => Some(ty),
+                    // A poisoned binding is the evaluator saying it cannot
+                    // vouch — there is no evaluator evidence to read. Where
+                    // the replay still carries a PRECISE binding, that
+                    // binding is the oracle-verified legacy narrowing
+                    // walkers' answer, and dropping it to untyped is a pure
+                    // coverage loss against master (`while y.eql?(1)` — an
+                    // opaque, catalogue-exterior predicate — poisons the
+                    // locals it merely reads, although both edges unchanged
+                    // IS the reference's exact answer there). Keeping it can
+                    // never be worse than master; where the legacy overlay
+                    // was genuinely corrupt the row simply stays open for
+                    // the narrowing-catalogue slices. Only a declined or
+                    // absent legacy binding falls to untyped.
+                    _ => match env.get(name.as_str()).copied() {
+                        Some(legacy)
+                            if !matches!(
+                                interner.get(legacy),
+                                Type::Dynamic(_) | Type::Top
+                            ) =>
+                        {
+                            continue
+                        }
+                        _ => Some(untyped),
+                    },
+                }
+            } else {
+                binding
+            };
+            let Some(ty) = ty else { continue };
+            if env.get(name.as_str()).copied() != Some(ty) {
+                env.insert(std::rc::Rc::from(name.as_str()), ty);
+                touched.push(name.as_str());
+            }
+        }
+        // The splice is not a rebind event in the program — it is a better
+        // answer for the same binding — so the indexed-narrowing keys the
+        // replay derived keep their positional validity (their side table is
+        // S11a's to port, not this slice's to invalidate).
+        let _ = touched;
+        Cow::Owned(env)
+    }
+
+    fn check_env_at_legacy<'f>(
         &self,
         ast: &LoweredAst,
         flow: &'f CheckFlow,
@@ -10459,6 +10583,299 @@ impl FlowEffects {
     }
 }
 
+/// ADR-0047 S8 (#1146): the evaluator's converged per-node scopes plus the
+/// lookup data [`Typer::check_env_at`] needs to read loop-carried locals
+/// from the threaded-`Scope` table instead of the legacy loop overlays.
+/// This is the consumer switch the slice exists for: the evaluator is the
+/// single port of `StatementEvaluator`'s loop machine, so a binding whose
+/// type depends on loop control flow is read from its table rather than
+/// re-derived per consumer.
+pub(crate) struct LoopScopes {
+    /// The evaluator's per-node entry scopes (loop machine on).
+    table: crate::evaluator::ScopeTable,
+    /// `(span, node)` per table entry, sorted by span start — the
+    /// innermost-container lookup [`Self::scope_at`] scans.
+    spans: Vec<(rigor_parse::Span, NodeId)>,
+    /// Loop-carried names: locals/ivars written inside a loop predicate or
+    /// body (a `for` index included), written inside a `Kernel#loop` block,
+    /// or assigned by a write whose value subtree contains a loop. Names a
+    /// non-`Kernel#loop` closure also writes are excluded: captured write-back
+    /// is S12 machinery the evaluator does not run for those blocks, so the
+    /// legacy floor is the more truthful answer there.
+    names: std::collections::HashSet<String>,
+    /// Non-`Kernel#loop` block/lambda body spans. The evaluator does not
+    /// evaluate those interiors (S12), so a use site inside one must not
+    /// read a propagated scope as though it were exact.
+    closure_spans: Vec<rigor_parse::Span>,
+}
+
+impl LoopScopes {
+    /// The innermost table entry whose span contains `site`. Entries are
+    /// sorted by start and a parent's span never begins after its child's,
+    /// so scanning backward from the greatest start ≤ `site.0` finds the
+    /// innermost container first; anything earlier is a disjoint sibling.
+    fn scope_at(&self, site: rigor_parse::Span) -> Option<&crate::Scope> {
+        let idx = self.spans.partition_point(|(s, _)| s.0 <= site.0);
+        for (span, id) in self.spans[..idx].iter().rev() {
+            if span.1 >= site.1 {
+                return self.table.get(*id);
+            }
+        }
+        None
+    }
+}
+
+/// The loop-consumer census behind [`LoopScopes`]. `carried` and
+/// `closure_spans` feed the splice; `has_loops` lets a loop-free file skip
+/// the evaluation entirely.
+struct LoopCensus {
+    carried: std::collections::HashSet<String>,
+    closure_written: std::collections::HashSet<String>,
+    closure_spans: Vec<rigor_parse::Span>,
+    has_loops: bool,
+}
+
+/// Whether this call is the `Kernel#loop` invocation seam the evaluator
+/// models: `loop`/`Kernel.loop`/`self.loop` with a literal block.
+fn kernel_loop_block_call(ast: &LoweredAst, node: &Node) -> bool {
+    match node {
+        Node::Call {
+            receiver,
+            method,
+            args,
+            block_span,
+            ..
+        } => {
+            method == "loop"
+                && args.is_empty()
+                && block_span.is_some()
+                && crate::evaluator::kernel_loop_receiver_node(ast, *receiver)
+        }
+        _ => false,
+    }
+}
+
+/// Walk the whole file once for [`LoopCensus`]. Writes count as loop-carried
+/// only where the evaluator's loop machine can see them: inside a loop
+/// predicate/body, inside a `Kernel#loop` block, or on a write whose value
+/// itself contains a loop. `def` bodies are independent scopes their own
+/// readers own; non-`Kernel#loop` closures are capture machinery (S12), so
+/// every name written inside one anywhere — nested loops included — is
+/// subtracted from the census at the end.
+fn loop_census(ast: &LoweredAst) -> LoopCensus {
+    use rigor_parse::Node as N;
+    fn visit(ast: &LoweredAst, id: NodeId, in_loop: bool, census: &mut LoopCensus) -> bool {
+        let mut subtree_has_loop = false;
+        let node = ast.get(id);
+        // Records one write target: inside a loop it is loop-carried; a write
+        // whose own value holds a loop is too (`x = loop { break }` — its
+        // binding downstream is the loop machine's answer, not the legacy
+        // expression typer's).
+        let mut note_write = |census: &mut LoopCensus, name: &str, has_loop: bool| {
+            if in_loop || has_loop {
+                census.carried.insert(name.to_string());
+            }
+        };
+        match node {
+            N::Loop {
+                predicate,
+                body,
+                index,
+                index_target,
+                ..
+            } => {
+                census.has_loops = true;
+                subtree_has_loop = true;
+                // `index` names the raw target spellings, including `s[0]`-style
+                // element stores. Those do not rebind the local — they mutate
+                // through `[]=` — so they are indexed-narrowing side-table
+                // territory (S11a), not loop-carried bindings. Only the plain
+                // local targets of `index_target` belong to the census.
+                let _ = index;
+                if let Some(target) = index_target {
+                    let mut bound = Vec::new();
+                    target.collect_bound_names(&mut bound);
+                    for (name, _) in bound {
+                        census.carried.insert(name);
+                    }
+                }
+                if let Some(p) = predicate {
+                    visit(ast, *p, true, census);
+                }
+                for &stmt in body {
+                    visit(ast, stmt, true, census);
+                }
+            }
+            N::LocalVariableWrite { name, value, .. }
+            | N::LocalVariableOpWrite { name, value, .. }
+            | N::VariableWrite { name, value, .. }
+            | N::InstanceVariableWrite { name, value, .. } => {
+                let inner = visit(ast, *value, in_loop, census);
+                note_write(census, name, inner);
+            }
+            N::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } => {
+                let mut inner = visit(ast, *value, in_loop, census);
+                for &target_expr in target_exprs {
+                    inner |= visit(ast, target_expr, in_loop, census);
+                }
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                for (name, _) in bound {
+                    note_write(census, &name, inner);
+                }
+            }
+            N::UnmodeledWrite {
+                names, ivar_write, ..
+            } => {
+                if in_loop {
+                    census.carried.extend(names.iter().cloned());
+                    if let Some(write) = ivar_write {
+                        census.carried.insert(write.name.clone());
+                    }
+                }
+                for child in crate::evaluator::children_of(node) {
+                    visit(ast, child, in_loop, census);
+                }
+            }
+            // A `def` body is an independent local scope; `check_env_at` never
+            // serves its interior, so its writes are irrelevant to the census.
+            N::Definition { .. } => {}
+            N::Lambda { span, body, .. } => {
+                census.closure_spans.push(*span);
+                for &stmt in body {
+                    collect_closure_writes(ast, stmt, &mut census.closure_written);
+                }
+            }
+            N::Call {
+                receiver,
+                args,
+                block_body,
+                block_span,
+                ..
+            } => {
+                for part in receiver.iter().chain(args.iter()) {
+                    visit(ast, *part, in_loop, census);
+                }
+                if kernel_loop_block_call(ast, node) {
+                    census.has_loops = true;
+                    subtree_has_loop = true;
+                    for &stmt in block_body {
+                        visit(ast, stmt, true, census);
+                    }
+                } else {
+                    if let Some(bs) = block_span {
+                        if !block_body.is_empty() {
+                            census.closure_spans.push(*bs);
+                        }
+                    }
+                    for &stmt in block_body {
+                        collect_closure_writes(ast, stmt, &mut census.closure_written);
+                    }
+                }
+            }
+            // A name merely READ inside a loop is census-relevant too: the
+            // legacy loop overlays widen predicate/body reads they cannot
+            // model (`x = 1; while x < 10; break; end; x.frob` reads
+            // `Dynamic[top]` there while the evaluator keeps the oracle's
+            // `1`), and an unreadable write never corrupts what was never
+            // written.
+            N::LocalVariableRead { name, .. } | N::VariableRead { name, .. } => {
+                if in_loop {
+                    census.carried.insert(name.clone());
+                }
+            }
+            shaped => {
+                for child in crate::evaluator::children_of(shaped) {
+                    if visit(ast, child, in_loop, census) {
+                        subtree_has_loop = true;
+                    }
+                }
+            }
+        }
+        subtree_has_loop
+    }
+
+    /// Every write inside a closure body, at any depth, is capture
+    /// write-back territory the evaluator declines for non-`Kernel#loop`
+    /// blocks. Nested loops and defs do not change that: the name's outer
+    /// binding is exactly what the legacy floor already declines.
+    fn collect_closure_writes(ast: &LoweredAst, id: NodeId, out: &mut std::collections::HashSet<String>) {
+        let node = ast.get(id);
+        match node {
+            N::Definition { .. } => {}
+            N::LocalVariableWrite { name, value, .. }
+            | N::LocalVariableOpWrite { name, value, .. }
+            | N::VariableWrite { name, value, .. }
+            | N::InstanceVariableWrite { name, value, .. } => {
+                out.insert(name.clone());
+                collect_closure_writes(ast, *value, out);
+            }
+            N::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                out.extend(bound.into_iter().map(|(name, _)| name));
+                collect_closure_writes(ast, *value, out);
+                for &target_expr in target_exprs {
+                    collect_closure_writes(ast, target_expr, out);
+                }
+            }
+            N::UnmodeledWrite {
+                names, ivar_write, ..
+            } => {
+                out.extend(names.iter().cloned());
+                if let Some(write) = ivar_write {
+                    out.insert(write.name.clone());
+                }
+                for child in crate::evaluator::children_of(node) {
+                    collect_closure_writes(ast, child, out);
+                }
+            }
+            shaped => {
+                for child in crate::evaluator::children_of(shaped) {
+                    collect_closure_writes(ast, child, out);
+                }
+            }
+        }
+    }
+
+    let mut census = LoopCensus {
+        carried: std::collections::HashSet::new(),
+        closure_written: std::collections::HashSet::new(),
+        closure_spans: Vec::new(),
+        has_loops: false,
+    };
+    visit(ast, ast.root(), false, &mut census);
+    census.carried.retain(|name| !census.closure_written.contains(name));
+    census
+}
+
+/// Whether `ty` is a single immutable scalar constant (`1`, `:s`, `true`,
+/// `nil`, …). Strings, arrays and hashes are deliberately absent: Ruby can
+/// mutate those in place, so their constant pin is falsifiable evidence.
+fn immutable_scalar_constant(interner: &Interner, ty: TypeId) -> bool {
+    matches!(
+        interner.get(ty),
+        Type::Constant(
+            rigor_types::Scalar::Int(_)
+                | rigor_types::Scalar::BigInt(_)
+                | rigor_types::Scalar::Float(_)
+                | rigor_types::Scalar::Sym(_)
+                | rigor_types::Scalar::Bool(_)
+                | rigor_types::Scalar::Nil
+        )
+    )
+}
+
 /// The flat check env plus the data [`Typer::check_env_at`] needs to
 /// reconstruct the scope a use site was ENTERED from — the port of the
 /// reference's per-node scope index (`OperandWalk`, upstream rigor#1310 /
@@ -10528,6 +10945,10 @@ pub struct CheckFlow {
     /// tables, so they force positional replay exactly as a later rebind
     /// does.
     reader_spans: Vec<rigor_parse::Span>,
+    /// ADR-0047 S8: the evaluator's converged loop scopes for the
+    /// loop-carried-name splice. `None` when the file has no loops at all
+    /// (the splice could never change an answer) or the S8 switch is off.
+    loop_scopes: Option<LoopScopes>,
 }
 
 /// One span-escaped node for [`Typer::check_env_at`] (rigor-rs#492).

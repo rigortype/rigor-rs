@@ -25,7 +25,7 @@ use rigor_types::{Interner, Type, TypeId};
 
 use crate::{
     Typer,
-    evaluator::{evaluate_program, evaluate_program_without_loop_shadow},
+    evaluator::{LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program, evaluate_program_without_loop_shadow},
     narrowing::type_of_in_scope,
 };
 
@@ -34,12 +34,6 @@ use crate::{
 /// comparison and bisection, but production readers must not consult them
 /// while this is `true`.
 pub const SCOPE_READERS_SWITCH_DEFAULT: bool = true;
-
-/// Compile-time owner of the S8 switch: production scope readers evaluate
-/// with the S7 loop machine (`evaluate_program`) rather than the pre-S7
-/// declined/default loop arm. Default-on like the S6 switch; the const-false
-/// path is the bisection/fallback comparison only.
-pub const LOOP_READERS_SWITCH_DEFAULT: bool = true;
 
 /// The two snapshot tables production rules consume. Both are keyed exactly
 /// like their legacy predecessors: always-truthy by the `if`/`unless` node,
@@ -56,10 +50,25 @@ pub fn scope_readings(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> ScopeReadings {
-    let evaluation = if LOOP_READERS_SWITCH_DEFAULT {
+    let evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
         evaluate_program(ast, typer, interner)
     } else {
         evaluate_program_without_loop_shadow(ast, typer, interner)
+    };
+    // ADR-0047 S8 — the nil receiver stays on the pre-S7 evaluation for
+    // now: the loop machine types content mutation inside a loop faithfully
+    // (an `"abc" | String` carrier union, oracle-exact for the carrier), and
+    // the element reads downstream of it decline to `Dynamic` where the
+    // pre-S7 over-widening accidentally produced the reference's nil-union.
+    // That precision is S11a's union `[]` dispatch joined with S11c's
+    // content join — until those land, flipping this reader is a coverage
+    // regression on the `for s[0] in …` family (probed against the oracle;
+    // see the string_index tests). The reader keeps the dark evaluation's
+    // evidence, which is exactly what master produced.
+    let nil_evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
+        Some(evaluate_program_without_loop_shadow(ast, typer, interner))
+    } else {
+        None
     };
     let mut always_truthy_types = HashMap::new();
     let mut nil_receiver_arms = HashMap::new();
@@ -105,10 +114,11 @@ pub fn scope_readings(
                 let Node::LocalVariableRead { name, .. } = ast.get(*receiver) else {
                     continue;
                 };
-                let Some(scope) = evaluation
+                let nil_table = nil_evaluation.as_ref().unwrap_or(&evaluation);
+                let Some(scope) = nil_table
                     .table
                     .get(id)
-                    .or_else(|| evaluation.table.get(*receiver))
+                    .or_else(|| nil_table.table.get(*receiver))
                 else {
                     continue;
                 };
@@ -270,10 +280,9 @@ fn scope_independent_immutable(ast: &LoweredAst, node: &Node) -> bool {
 }
 
 /// The syntactic exclusion the legacy always-truthy walker applied to loop
-/// bodies. S8's loop machine evaluates the converged body exactly as the
-/// reference's `BodyFixpoint` passes do, so with [`LOOP_READERS_SWITCH_DEFAULT`]
-/// on these predicates are read from the table like any other; the envelope
-/// remains only for the const-false fallback path.
+/// bodies. Probing the oracle shows the reference itself never fires
+/// always-truthy inside a loop body, so this reachability envelope is
+/// reference behaviour, not a port limitation, and stays under the S8 switch.
 fn lexically_in_iterated(ast: &LoweredAst, id: NodeId) -> bool {
     let (start, _) = ast.get(id).span();
     ast.iterated_body_spans()
@@ -341,8 +350,35 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_narrowing_poisons_only_the_relevant_local() {
+    fn equality_narrowing_is_supported_now() {
+        // `!=` against a singleton literal is in the ported catalogue, so
+        // the guard narrows instead of poisoning: the guarded call reads
+        // `x` as exactly `1` (the oracle agrees — it reports the
+        // undefined-method there), and `y` reads nil-able through the
+        // safe-navigation assignment exactly as the oracle's
+        // possible-nil-receiver does.
         let src = "x = c ? 1 : nil\nif x != nil\n  x.upcase\nend\ny = x&.to_s\ny.upcase\n";
+        let (_interner, ast, readings) = readings(src);
+        let mut upcase_calls = ast
+            .iter()
+            .filter(|(_, node)| matches!(node, Node::Call { method, .. } if method == "upcase"));
+        let guarded = upcase_calls
+            .next()
+            .map(|(id, _)| id)
+            .expect("guarded upcase");
+        let unguarded = upcase_calls
+            .next()
+            .map(|(id, _)| id)
+            .expect("safe-nav upcase");
+        assert!(!readings.nil_receiver_arms.contains_key(&guarded));
+        assert!(readings.nil_receiver_arms.contains_key(&unguarded));
+    }
+
+    #[test]
+    fn unsupported_narrowing_poisons_only_the_relevant_local() {
+        // `respond_to?` is outside the ported catalogue, so the guard still
+        // poisons `x` exactly as `!=` did before equality narrowing landed.
+        let src = "x = c ? 1 : nil\nif x.respond_to?(:upcase)\n  x.upcase\nend\ny = x&.to_s\ny.upcase\n";
         let (_interner, ast, readings) = readings(src);
         let mut upcase_calls = ast
             .iter()
