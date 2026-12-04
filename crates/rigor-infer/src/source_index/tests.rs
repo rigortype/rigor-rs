@@ -1716,6 +1716,26 @@ fn const_path_dynamic_base_defs_file_under_span_context() {
         .get("String")
         .is_some_and(|m| m.contains("dyn_const_path_ieval")));
     assert!(!idx4.project_declares_method(None, "String", "dyn_const_path_ieval"));
+
+    // The compound path-write forms evaluate the same dynamic base.
+    for op in ["||=", "&&=", "+="] {
+        let src = format!("(def dyn_const_path_op = 1; Object)::Foo {op} 1\n");
+        let (_o, idx_op) = build_one(src.as_bytes(), &core);
+        assert!(
+            idx_op.is_toplevel_def(None, "dyn_const_path_op"),
+            "dynamic base def must file for {op}"
+        );
+    }
+
+    // A class/module inside the base is a fresh owner, not the enclosing
+    // one: recovering the definition-bearing node whole is what keeps its
+    // `def` out of `<toplevel>`.
+    let (_e, idx5) = build_one(
+        b"(class HiddenConstPath; def hidden_const_path_m = 1; end; Object)::Foo = 1\n",
+        &core,
+    );
+    assert!(!idx5.is_toplevel_def(None, "hidden_const_path_m"));
+    assert!(idx5.project_declares_method(None, "HiddenConstPath", "hidden_const_path_m"));
 }
 
 #[test]

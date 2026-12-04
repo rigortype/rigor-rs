@@ -242,6 +242,12 @@ fn collect_recoverable<'pr>(
         /// Depth of `while`/`until`/`for` bodies the walk is inside —
         /// see [`Recovered::inside_loop`].
         inside_loop: u32,
+        /// Depth of constant-path write TARGETS the walk is inside
+        /// (`(expr)::K = v`). The reference's def-attribution walk reaches
+        /// a `def` in the dynamic base through the write's ordinary child
+        /// list; recovering definition-bearing nodes there keeps the same
+        /// reachability without making every wrapper's scopes owned.
+        const_path_target: u32,
     }
     impl<'pr> Collector<'_, 'pr> {
         fn push(&mut self, node: PrismNode<'pr>) {
@@ -1081,21 +1087,83 @@ fn collect_recoverable<'pr>(
         // `c = [1]; super { def q; c = [1]; c.nope; end }` is silent on the
         // oracle, and the flattened `c.nope` used to read the outer `[1]`).
         fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            // A dynamic constant-path base evaluates before the write, and
+            // the reference's `rigor_each_child` def-attribution walk reaches
+            // a `def` there. Recover it whole so its owned lowering lands in
+            // the arena; the def walk/orphan pass then attributes it under
+            // the enclosing owner instead of losing it with the unmodeled
+            // path write (rigor-rs#188).
+            if self.const_path_target > 0 {
+                self.push(node.as_node());
+                return;
+            }
             self.fresh_scope(&node.locals(), |c| ruby_prism::visit_def_node(c, node));
         }
         fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            if self.const_path_target > 0 {
+                self.push(node.as_node());
+                return;
+            }
             self.fresh_scope(&node.locals(), |c| ruby_prism::visit_class_node(c, node));
         }
         fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            if self.const_path_target > 0 {
+                self.push(node.as_node());
+                return;
+            }
             self.fresh_scope(&node.locals(), |c| ruby_prism::visit_module_node(c, node));
         }
         fn visit_singleton_class_node(
             &mut self,
             node: &ruby_prism::SingletonClassNode<'pr>,
         ) {
+            if self.const_path_target > 0 {
+                self.push(node.as_node());
+                return;
+            }
             self.fresh_scope(&node.locals(), |c| {
                 ruby_prism::visit_singleton_class_node(c, node)
             });
+        }
+        // Constant-path writes are unmodeled, but their target's dynamic
+        // base is still evaluated. Visit the target with the marker above so
+        // definition-bearing nodes in it are recovered whole; the value keeps
+        // the ordinary recovery rules.
+        fn visit_constant_path_write_node(
+            &mut self,
+            node: &ruby_prism::ConstantPathWriteNode<'pr>,
+        ) {
+            self.const_path_target += 1;
+            self.visit(&node.target().as_node());
+            self.const_path_target -= 1;
+            self.visit(&node.value());
+        }
+        fn visit_constant_path_or_write_node(
+            &mut self,
+            node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
+        ) {
+            self.const_path_target += 1;
+            self.visit(&node.target().as_node());
+            self.const_path_target -= 1;
+            self.visit(&node.value());
+        }
+        fn visit_constant_path_and_write_node(
+            &mut self,
+            node: &ruby_prism::ConstantPathAndWriteNode<'pr>,
+        ) {
+            self.const_path_target += 1;
+            self.visit(&node.target().as_node());
+            self.const_path_target -= 1;
+            self.visit(&node.value());
+        }
+        fn visit_constant_path_operator_write_node(
+            &mut self,
+            node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
+        ) {
+            self.const_path_target += 1;
+            self.visit(&node.target().as_node());
+            self.const_path_target -= 1;
+            self.visit(&node.value());
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             if self.suppress_calls {
@@ -1157,6 +1225,7 @@ fn collect_recoverable<'pr>(
         dead: u32::from(marks.dead),
         closure: u32::from(marks.closure),
         inside_loop: u32::from(marks.inside_loop),
+        const_path_target: 0,
     };
     // Visit the wrapper's CHILDREN (not the wrapper itself), so we don't re-handle
     // the unhandled root. The default `visit` dispatches the root to its own
