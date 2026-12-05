@@ -1727,12 +1727,72 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// otherwise the port uses the static subtype relation as its acceptance
     /// approximation (the gradual `Acceptance` lattice is not yet ported).
     fn retry_binding_accepted(&self, current: TypeId, post: TypeId) -> bool {
-        if self.carries_dynamic(post) {
-            return union_members(self.interner, current)
-                .iter()
-                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)));
+        self.gradual_accepts(current, post)
+    }
+
+    /// The yes half of the reference's gradual `Acceptance` relation, in the
+    /// fragment retry widening needs. Dynamic is gradual in EITHER direction
+    /// at a boundary, union-self is existential, union-other is universal,
+    /// and nominal/shape type arguments compare covariantly. This is what
+    /// lets `Array[1 | Dynamic]` accept a later `Array[1 | Dynamic | 2]`
+    /// without forcing the second, shape-erasing envelope pass.
+    fn gradual_accepts(&self, formal: TypeId, actual: TypeId) -> bool {
+        if formal == actual
+            || matches!(self.interner.get(actual), Type::Bottom | Type::Dynamic(_))
+            || matches!(self.interner.get(formal), Type::Top | Type::Dynamic(_))
+            || subtype(self.interner, actual, formal).certainty == Certainty::Yes
+        {
+            return true;
         }
-        current == post || subtype(self.interner, post, current).certainty == Certainty::Yes
+        if let Type::Union(members) = self.interner.get(actual).clone() {
+            return members
+                .iter()
+                .all(|&member| self.gradual_accepts(formal, member));
+        }
+        if let Type::Union(members) = self.interner.get(formal).clone() {
+            return members
+                .iter()
+                .any(|&member| self.gradual_accepts(member, actual));
+        }
+        match (self.interner.get(formal).clone(), self.interner.get(actual).clone()) {
+            (
+                Type::Nominal {
+                    class: formal_class,
+                    args: formal_args,
+                },
+                Type::Nominal {
+                    class: actual_class,
+                    args: actual_args,
+                },
+            ) if formal_class == actual_class => {
+                if formal_args.is_empty() {
+                    return true;
+                }
+                formal_args.len() == actual_args.len()
+                    && formal_args
+                        .iter()
+                        .zip(actual_args.iter())
+                        .all(|(&formal_arg, &actual_arg)| self.gradual_accepts(formal_arg, actual_arg))
+            }
+            (Type::Nominal { class, args }, Type::Tuple(elements))
+                if self.typer.index.class_name_for_id(class) == Some("Array") =>
+            {
+                args.is_empty()
+                    || elements
+                        .iter()
+                        .all(|&element| self.gradual_accepts(args[0], element))
+            }
+            (Type::Tuple(formal_elements), Type::Tuple(actual_elements)) => {
+                formal_elements.len() == actual_elements.len()
+                    && formal_elements
+                        .iter()
+                        .zip(actual_elements.iter())
+                        .all(|(&formal_element, &actual_element)| {
+                            self.gradual_accepts(formal_element, actual_element)
+                        })
+            }
+            _ => false,
+        }
     }
 
     fn carries_dynamic(&self, ty: TypeId) -> bool {
@@ -5948,6 +6008,24 @@ end
         assert!(
             !has_constant_int(&interner, tries, 0),
             "the first-pass pin did not survive"
+        );
+    }
+
+    #[test]
+    fn retry_gradual_acceptance_preserves_the_literal_carrier() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "c = [1]\nbegin\n  d = c\n  d.nope\nrescue\n  c << 2\n  retry\nend\nc\n",
+        );
+        let c = local_type(&evaluation, "c").expect("c bound after begin");
+        let shaped = interner.get(c).clone();
+        let Type::Union(members) = shaped else {
+            panic!("c keeps the literal pass as a union, not the erased envelope: {shaped:?}");
+        };
+        assert!(
+            members
+                .iter()
+                .any(|&member| matches!(interner.get(member), Type::Tuple(_))),
+            "Array[1 | Dynamic] accepting the retry edge must not erase the original tuple: {members:?}"
         );
     }
 
