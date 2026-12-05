@@ -2217,17 +2217,16 @@ impl<'i> Typer<'i> {
                 true
             }
             Node::MultiWrite { targets, value, .. } => {
+                // Destructuring is not a plain value copy: even when the RHS
+                // types bot the target slots do not inherit that proof
+                // (rigor-rs#1070: `b, = a; b` keeps the rescue arm live on
+                // the oracle). Treat the write as an overwriting non-bot.
                 let nested = local_writes_in(ast, *value);
-                let bot = self.stmt_bot_tracked(ast, *value, bot_locals, seen);
                 for n in &nested {
                     bot_locals.remove(n);
                 }
                 for (name, _) in targets.bound_names() {
-                    if bot {
-                        bot_locals.insert(name);
-                    } else {
-                        bot_locals.remove(&name);
-                    }
+                    bot_locals.remove(&name);
                 }
                 true
             }
@@ -2741,6 +2740,18 @@ impl<'i> Typer<'i> {
 /// counting a shape rather than missing it.
 fn local_writes_in(ast: &LoweredAst, root: NodeId) -> HashSet<String> {
     let mut out = HashSet::new();
+    let root_span = ast.get(root).span();
+    // Pattern binds and regexp named captures lower as floating
+    // `UnmodeledWrite` markers rather than structural children. Scan them by
+    // span as well as walking the arena; over-clearing is the sound side of
+    // this bot proof.
+    for (_, node) in ast.iter() {
+        if let Node::UnmodeledWrite { names, span, .. } = node {
+            if root_span.0 <= span.0 && span.1 <= root_span.1 {
+                out.extend(names.iter().cloned());
+            }
+        }
+    }
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         let node = ast.get(id);

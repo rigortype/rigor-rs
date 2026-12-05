@@ -1460,7 +1460,10 @@ fn live_rescue_arm_writes_join_post_begin_scope() {
     for (defn, want) in [
         ("def g(a) = a; ", "\"a\""),
         ("def g(a); z = a; z; end; ", "\"a\""),
-        ("def g(a); b, = a; b; end; ", "\"a\""),
+        // Destructuring and named captures overwrite the parameter's bot
+        // with live values; tuple element reads propagate it.
+        ("def g(a); b, = a; b; end; ", "\"a\" | \"e\""),
+        ("def g(a); /(?<a>b)/ =~ \"b\"; a; end; ", "\"a\" | \"e\""),
         ("def g(a); [a][0]; end; ", "\"a\""),
         ("def g(a); if rand > 0; a; else; a; end; end; ", "\"a\""),
         // The tuple itself is a value even when one element is bot; only
