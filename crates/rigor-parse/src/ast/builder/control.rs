@@ -6,7 +6,8 @@ use crate::ast::{LoopKind, RescueReference};
 use crate::ast::multi_target::is_last_line_target;
 
 use super::{
-    case_arm_exits, constant_string, for_index_writes, literal_truthiness, pattern_bound_locals,
+    case_arm_exits, collect_recoverable_children, constant_string, for_index_writes,
+    literal_truthiness, pattern_bound_locals,
     rescue_reference_index_writes, span_of, unconditional_exit, Builder, Node, NodeId, RescueClause,
     Span, UNMATCHED,
 };
@@ -504,6 +505,24 @@ impl<'src> Builder<'src> {
                     exceptions.push(id);
                 }
                 let mut clause_body = Vec::new();
+                // The exception reference evaluates before the clause body:
+                // `rescue => h[:e]` reads `h` and its key expressions, then
+                // stores through `[]=`. The target itself has no owned node,
+                // so recover those expressions into the arm in evaluation
+                // order. Besides making the receiver witnessable (an unknown
+                // toplevel `h` is a call), their operand effects enter the
+                // arm scope exactly as the reference's binder evaluates them.
+                if !arm_dead {
+                    if let Some(reference) = r.reference() {
+                        let recovered =
+                            collect_recoverable_children(&reference, self.recovery_marks());
+                        if !recovered.is_empty() {
+                            let ids = self.lower_recovered(recovered);
+                            body.extend(ids.iter().copied());
+                            clause_body.extend(ids.iter().copied());
+                        }
+                    }
+                }
                 if let Some(s) = r.statements() {
                     let ids = if arm_dead && keyword_begin {
                         self.lower_body_discarded(&s.body())
@@ -513,7 +532,7 @@ impl<'src> Builder<'src> {
                         self.lower_body(&s.body())
                     };
                     body.extend(ids.iter().copied());
-                    clause_body = ids;
+                    clause_body.extend(ids);
                 }
                 // A dead arm's `=> target` carries no scope either — record
                 // its span so an index-target write there stays blocked.

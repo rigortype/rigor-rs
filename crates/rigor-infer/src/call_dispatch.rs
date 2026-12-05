@@ -318,6 +318,19 @@ impl<'i> Typer<'i> {
             }
         }
 
+        // `dispatch_union` memberwise-erases array carriers for `+` too:
+        // inside a union the Tuple shape-concatenation tier is not what runs —
+        // each member dispatches as `Array[E]`, so the result is the nominal
+        // array of the joined receiver/argument elements. This is the edge a
+        // retrying `d = c; d += [2]` re-entered pass needs: without it the
+        // widened `Array[…] | [1]` receiver cannot type the rebind at all and
+        // the whole exception scope collapses to Dynamic.
+        if method == "+" && args.len() == 1 && args_plain_positional {
+            if let Some(ty) = self.union_array_concat(ast, args[0], recv_ty, env, interner) {
+                return ty;
+            }
+        }
+
         // rigor-rs#863 — the other element reads on a verbatim-carrier
         // UNION (`fetch`, `first`, `last`, `at`, `slice`, `sample`, `min`,
         // `max`): the same `dispatch_union` erasure answers the element /

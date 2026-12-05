@@ -150,6 +150,12 @@ pub struct Typer<'i> {
     /// `dead_cache` (one Typer, one file, one thread — the `RefCell` is
     /// sound).
     pub(crate) sigilled_writes: RefCell<Option<(usize, SigilledWrites)>>,
+    /// Memoized S8/S10 consumer evaluations, keyed by AST identity. The
+    /// check env, scope readers and the transitional narrowing/collection
+    /// consumers must read ONE evaluator walk; evaluating the same threaded
+    /// scope machine once per pass would multiply the file cost.
+    pub(crate) consumer_evaluations:
+        RefCell<std::collections::HashMap<usize, std::rc::Rc<crate::evaluator::Evaluation>>>,
     /// Whether each protected `begin` body may set its frame's `$_`
     /// (rigor-rs#1012). A long rescue body can ask at every diagnostic site;
     /// scan its protected body only once per AST, and only if `$_` is bound.
@@ -249,7 +255,7 @@ impl<'i> Typer<'i> {
         source: &'i SourceIndex,
         folder: Option<&'i (dyn folding::RubyFolder + Sync)>,
     ) -> Self {
-        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
+        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
     }
 
     /// C1: attach the CURRENT FILE's lexical class/module scopes (from
@@ -324,6 +330,27 @@ impl<'i> Typer<'i> {
         let table = std::rc::Rc::new(crate::flow_writes::sigilled_flow_writes(ast));
         *self.sigilled_writes.borrow_mut() = Some((key, table.clone()));
         table
+    }
+
+    /// The memoized S8/S10 evaluator walk production consumers share. The
+    /// interner is append-only, so the stored `TypeId`s remain valid as later
+    /// typing mints more types.
+    pub(crate) fn consumer_evaluation(
+        &self,
+        ast: &rigor_parse::LoweredAst,
+        interner: &mut rigor_types::Interner,
+    ) -> std::rc::Rc<crate::evaluator::Evaluation> {
+        let key = ast.uid() as usize;
+        if let Some(evaluation) = self.consumer_evaluations.borrow().get(&key) {
+            return evaluation.clone();
+        }
+        let evaluation = std::rc::Rc::new(crate::evaluator::evaluate_program_for_consumers(
+            ast, self, interner,
+        ));
+        self.consumer_evaluations
+            .borrow_mut()
+            .insert(key, evaluation.clone());
+        evaluation
     }
 
     /// [`Self::enclosing_prefix`], falling back to scopes computed from `ast`

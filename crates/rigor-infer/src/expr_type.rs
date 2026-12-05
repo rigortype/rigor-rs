@@ -1028,11 +1028,170 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
+        // A constant String member may fold its own `[]` when the whole
+        // union is still one dispatch owner (`"abc" | "q"`). Outside that
+        // shape the memberwise lattice has to be narrower: fixture 179's
+        // oracle-measured collection/String rows decline the read as a
+        // whole, even though scalar/String unions still dispatch.
+        let string_member = |member: TypeId| {
+            self.index.class_name_of(interner, member) == Some("String")
+        };
+        let uniform_string_members = members.iter().all(|&member| string_member(member));
+        // Oracle-measured mixed-carrier rows: `[1] | "s"` and
+        // `{a: 1} | "s"` decline `recv[0]` as a whole, while `1 | "s"`
+        // still dispatches both scalar receivers. A collection member is
+        // therefore the hard stop for a string member outside a uniform
+        // String union; answering the string half memberwise here is a
+        // false positive on the next chained call (fixture 179).
+        if !uniform_string_members
+            && members.iter().any(|&member| string_member(member))
+            && members
+                .iter()
+                .any(|&member| self.index_read_collection_member(member, interner))
+        {
+            return None;
+        }
         let mut parts = Vec::with_capacity(members.len());
         for &m in &members {
-            parts.push(self.index_read_member_envelope("[]", m, interner)?);
+            parts.push(self.union_index_read_member(
+                ast,
+                arg,
+                m,
+                uniform_string_members,
+                env,
+                interner,
+            )?);
         }
         Some(self.union_members(parts, interner))
+    }
+
+    /// One union member's `[]` answer. A value-pinned String member keeps
+    /// the literal index fold (`"q"[0]` is `"q"`, not merely `String?`):
+    /// `dispatch_union` joins that member's answer with the nominal arm's
+    /// optional one, which is exactly what distinguishes `"abc" | "q"`
+    /// (non-nil element constants) from `"abc" | String` (still possibly
+    /// nil). Unpinned or unfolded cases fall back to the erased nilable
+    /// envelope.
+    fn union_index_read_member(
+        &self,
+        ast: &LoweredAst,
+        arg: NodeId,
+        member: TypeId,
+        uniform_string_members: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if uniform_string_members
+            && let Type::Constant(scalar @ (Scalar::Str(_) | Scalar::BrokenStr(_))) =
+            interner.get(member).clone()
+        {
+            if let Some(arg_scalars) = self.pin_arg_scalars(ast, &[arg], env, interner) {
+                match crate::folding::fold_outcome(&scalar, "[]", &arg_scalars) {
+                    crate::folding::FoldOutcome::Value(folded) => {
+                        return Some(interner.intern(Type::Constant(folded)));
+                    }
+                    crate::folding::FoldOutcome::Unrepresentable => {
+                        return Some(interner.untyped());
+                    }
+                    crate::folding::FoldOutcome::Widened(class) => {
+                        return Some(self.nominal_or_untyped(class, interner));
+                    }
+                    crate::folding::FoldOutcome::Tuple(_) | crate::folding::FoldOutcome::Declined => {}
+                }
+            }
+        }
+        self.index_read_member_envelope("[]", member, interner)
+    }
+
+    /// `dispatch_union` for `Array#+` on an array-carrier union. Unlike the
+    /// single-receiver Tuple projection, a tuple MEMBER of a union erases to
+    /// `Array[E]` before dispatch upstream, so the answer is always the
+    /// nominal array whose content joins the receiver and argument element
+    /// envelopes. Every receiver member and the argument must be arrayish;
+    /// one non-array member declines the whole dispatch, as `dispatch_union`
+    /// does when any member declines.
+    pub(crate) fn union_array_concat(
+        &self,
+        ast: &LoweredAst,
+        arg: NodeId,
+        ty: TypeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Type::Union(members) = interner.get(ty) else {
+            return None;
+        };
+        let members = members.clone();
+        if self.source.project_defines_method_name("+") {
+            return None;
+        }
+        let mut content = interner.bottom();
+        for member in members {
+            let element = self.arrayish_element_envelope(member, interner)?;
+            content = rigor_types::Algebra::join(interner, content, element);
+        }
+        // This union dispatch is intentional only for a mutation-widened
+        // receiver (`Array[1 | Dynamic] | [1]`): there the dynamic element
+        // already covers whatever the concatenated array contributes, and
+        // the reference's retry acceptance keeps that envelope instead of
+        // re-adding the argument's literal element. An ordinary union of
+        // literal tuples has no such evidence and keeps declining — the
+        // safe side for a construct whose upstream union dispatch is not
+        // otherwise ported.
+        if !Self::type_carries_dynamic(content, interner) {
+            return None;
+        }
+        let arg_ty = self.type_of(ast, arg, env, interner);
+        self.arrayish_element_envelope(arg_ty, interner)?;
+        let class = self.index.class_id("Array")?;
+        Some(interner.intern(Type::Nominal {
+            class,
+            args: vec![content],
+        }))
+    }
+
+    fn type_carries_dynamic(ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Dynamic(_) => true,
+            Type::Union(members) => members
+                .iter()
+                .any(|&member| Self::type_carries_dynamic(member, interner)),
+            Type::Nominal { args, .. } => args
+                .iter()
+                .any(|&arg| Self::type_carries_dynamic(arg, interner)),
+            Type::Tuple(elements) => elements
+                .iter()
+                .any(|&element| Self::type_carries_dynamic(element, interner)),
+            Type::HashShape(members, _) => members
+                .iter()
+                .any(|member| Self::type_carries_dynamic(member.value, interner)),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                Self::type_carries_dynamic(*base, interner)
+            }
+            _ => false,
+        }
+    }
+
+    /// The erased element envelope of one arrayish carrier. An empty shape
+    /// or bare nominal contributes `untyped`, the unbound `Elem` of the RBS
+    /// erasure; union constituents are already split by the caller.
+    fn arrayish_element_envelope(&self, ty: TypeId, interner: &mut Interner) -> Option<TypeId> {
+        match interner.get(ty) {
+            Type::Tuple(elements) => Some(if elements.is_empty() {
+                interner.untyped()
+            } else {
+                self.union_members(elements.clone(), interner)
+            }),
+            Type::Nominal { class, args } => {
+                let is_array = self.index.class_name_for_id(*class) == Some("Array");
+                let first = args.first().copied();
+                is_array.then(|| first.unwrap_or_else(|| interner.untyped()))
+            }
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.arrayish_element_envelope(*base, interner)
+            }
+            _ => None,
+        }
     }
 
     /// rigor-rs#863 — the element reads besides `[]` on a verbatim-carrier
@@ -1154,6 +1313,26 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// Whether a union member is a collection carrier whose `[]` overloads
+    /// do not combine with a scalar String member in the reference's union
+    /// dispatch. Refinements and differences resolve through their base.
+    #[allow(clippy::only_used_in_recursion)]
+    fn index_read_collection_member(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Nominal { class, .. } => matches!(
+                self.index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class)),
+                Some("Array" | "Hash")
+            ),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.index_read_collection_member(*base, interner)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a union member is a Tuple or an `Array` nominal — the member
     /// kinds whose `[]` overload choice depends on the argument — resolving
     /// refinements and differences through their base, as
@@ -1202,6 +1381,15 @@ impl<'i> Typer<'i> {
             {
                 Some(self.nominal_or_untyped("Integer", interner))
             }
+            // `dispatch_union` erases a String member to the same `String#[]`
+            // receiver as a bare String nominal. That core signature is
+            // `String?`, so the member contributes the optional answer rather
+            // than declining the whole union to `Dynamic` — the shape the
+            // post-`rescue => s[0]` carrier union produces.
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) if method == "[]" => {
+                let string = self.nominal_or_untyped("String", interner);
+                Some(rigor_types::Algebra::join(interner, string, interner.nil()))
+            }
             Type::Tuple(elems) => {
                 let elems = elems.clone();
                 Some(if elems.is_empty() {
@@ -1227,6 +1415,14 @@ impl<'i> Typer<'i> {
                     .index
                     .class_name_for_id(*class)
                     .or_else(|| self.source.class_name_for_id(*class));
+                if name == Some("String") && method == "[]" {
+                    let string = self.nominal_or_untyped("String", interner);
+                    return Some(rigor_types::Algebra::join(
+                        interner,
+                        string,
+                        interner.nil(),
+                    ));
+                }
                 let idx = match name {
                     Some("Array") => Some(0),
                     Some("Hash") => Some(1),

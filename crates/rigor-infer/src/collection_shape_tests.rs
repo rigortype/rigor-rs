@@ -716,111 +716,26 @@ fn coll_nested_retry_walk_budget_declines() {
     assert_eq!(snap(&src, "zark"), None);
 }
 
-/// rigor-rs#972 — a site inside a retrying `begin` that the retry edge
-/// reaches with a write the walk saw out of order declines: the body's own
-/// later write (`raise_scopes`), a retrying clause's later write, and the
-/// `else` after a retrying clause's write are all reference-silent. A write
-/// that runs before the site in the same sequence keeps the snap, and so do
-/// the sites after the `begin` (the walk's exit scope is unchanged).
+/// S10 — a retrying `begin` no longer owns a collection-shape decline
+/// table. At an exception-affected site an exception-carried receiver yields
+/// to the evaluator Scope the direct receiver rule reads; the transitional
+/// snapshot walker must not re-enter with its stale single-pass answer.
 #[test]
-fn coll_retry_edge_reads_decline_inside_the_begin() {
-    for src in [
-        "def f\n  c = [1]\n  begin\n    c.nope\n    c = [2]\n  rescue\n    retry\n  end\nend\n",
-        "def f\n  c = [1]\n  begin\n    c.nope\n    c << 2\n  rescue\n    retry\n  end\nend\n",
-        "def f\n  c = [1]\n  begin\n    raise\n  rescue\n    c.nope\n    c << 2\n    retry\n  end\nend\n",
-        "def f\n  c = [1]\n  begin\n    raise\n  rescue\n    c = [2]\n    retry\n  else\n    c.nope\n  end\nend\n",
-        "def f\n  c = [1]\n  begin\n    c.nope\n  rescue\n    c << 2\n    retry if rand > 0\n  end\nend\n",
-    ] {
-        assert_eq!(snap(src.as_bytes(), "nope"), None, "{src}");
-    }
-    for src in [
-        "def f\n  c = [1]\n  begin\n    c = [2]\n    c.nope\n  rescue\n    c = [3]\n    retry\n  end\nend\n",
-        "def f\n  c = [1]\n  begin\n    c << 2\n    c.nope\n  rescue\n    retry\n  end\nend\n",
-        "def f\n  c = [1]\n  begin\n    c.nope\n  rescue ArgumentError\n    retry\n  rescue\n    c = [5]\n  end\nend\n",
-    ] {
-        assert_eq!(snap(src.as_bytes(), "nope"), Some("Array"), "{src}");
-    }
-    let after = "def f\n  c = [1]\n  begin\n    c << 1\n    c.nope\n  rescue\n    c << 2\n    retry\n  end\n  c.zark\nend\n";
-    assert_eq!(snap(after.as_bytes(), "nope"), None);
-    assert_eq!(snap(after.as_bytes(), "zark"), Some("Array"));
-}
-
-/// rigor-rs#987 — a derived local (`d = c`) of a local the retry edge
-/// reaches, and a local an index write stores through on the edge, decline
-/// inside the `begin`; the index-written one also widens past it. Each row is
-/// silent on the oracle.
-#[test]
-fn coll_retry_edge_derived_and_index_writes_decline() {
-    let wrap = |body: &str| format!("def f\n{}\nend\n", body.replace("; ", "\n"));
+fn coll_exception_carried_receivers_yield_to_scope() {
     for (body, method) in [
+        ("c = [1]; begin; c.nope; c = [2]; rescue; retry; end", "nope"),
         ("c = [1]; begin; d = c; d.nope; rescue; c << 2; retry; end", "nope"),
-        ("d = [1]; begin; c = d; c.nope; rescue; d << 2; retry; end", "nope"),
-        ("c = [1]; begin; d = c; e = d; e.nope; rescue; c << 2; retry; end", "nope"),
         ("d = [\"a\"]; begin; d[0] = 9; d.zork; rescue; retry; end", "zork"),
-        ("d = [\"a\"]; begin; raise; rescue; d[0] = 9; d.zork; retry; end", "zork"),
-        ("h = {a: 1}; begin; h.store(:b, \"s\"); h.zork; rescue; retry; end", "zork"),
-        ("d = [\"a\"]; begin; d[0] ||= 9; rescue; retry; end; d.zork", "zork"),
-        ("d = [\"a\"]; begin; d[0] = 9; rescue; retry; end; d.zork", "zork"),
-    ] {
-        let src = wrap(body);
-        assert_eq!(snap(src.as_bytes(), method), None, "{src}");
-    }
-    // Controls the reference still fires: a derived local with no edge write
-    // to its source, a fresh rebind after the derived one, an in-order
-    // mutation, and a rebind past the index-written `begin`.
-    for (body, method) in [
-        ("c = [1]; begin; d = c; d.nope; rescue; retry; end", "nope"),
-        ("c = [1]; begin; d = c; d = [7]; d.nope; rescue; c << 2; retry; end", "nope"),
-        ("c = [1]; begin; c << 2; c.nope; rescue; retry; end", "nope"),
-        ("d = [\"a\"]; begin; d[0] = 9; rescue; retry; end; d = [5]; d.zork", "zork"),
-    ] {
-        let src = wrap(body);
-        assert_eq!(snap(src.as_bytes(), method), Some("Array"), "{src}");
-    }
-}
-
-/// rigor-rs#1000 — a kill holds only until the next derived write to the
-/// same local: `d = [0]` kills the edge, but the second pass binds `d` from
-/// the widened entry again at `d = c`, so a read after it still declines.
-/// The kill keeps its cover when every derived write runs before it, or
-/// sits in a holder-element arm the read's path never takes.
-#[test]
-fn coll_retry_edge_kill_holds_only_until_next_derived_write() {
-    let wrap = |body: &str| format!("def f\n{}\nend\n", body.replace("; ", "\n"));
-    // Silent on the oracle: a derived write between the kill and the read.
-    for (body, method) in [
-        // The issue row: `d = [0]` stays a kill, but `d = c` rebinds `d`
-        // from the widened entry on the second pass.
         ("c = [1]; begin; d = [0]; d = c; d.nope; rescue; c << 2; retry; end", "nope"),
-        // The derived write in an arm of an element before the read.
-        ("x = ENV[\"K\"]; c = [1]; begin; d = [0]; if x; d = c; end; d.nope; rescue; c << 2; retry; end", "nope"),
-        // …a derived masgn between kill and read counts too.
-        ("c = [1]; begin; d = [0]; d, e = c, 1; d.nope; rescue; c << 2; retry; end", "nope"),
-        // The LAST kill-shaped write is derived: kill, derived, read.
-        ("c = [1]; begin; d = c; d = [0]; d = c; d.nope; rescue; c << 2; retry; end", "nope"),
     ] {
-        let src = wrap(body);
+        let src = body.replace("; ", "\n") + "\n";
         assert_eq!(snap(src.as_bytes(), method), None, "{src}");
     }
-    // A derived OP-write (`d += c` is not kill-shaped) breaks the kill the
-    // same way; the oracle renders `Array[0 | Dynamic[top]]`, a shape the
-    // port cannot produce, so it declines.
-    let src = wrap("c = [1]; begin; d = [0]; d += c; d.nope; rescue; c << 2; retry; end");
-    assert_eq!(snap(src.as_bytes(), "nope"), None, "{src}");
-    // The oracle still fires: every derived write is before the kill, or a
-    // fresh rebind lands between the derived write and the read.
-    for (body, method) in [
-        ("c = [1]; begin; d = c; d = [0]; d.nope; rescue; c << 2; retry; end", "nope"),
-        ("c = [1]; begin; d = [0]; d = c; d = [2]; d.nope; rescue; c << 2; retry; end", "nope"),
-        // A read before the derived write keeps the kill's binding…
-        ("c = [1]; begin; d = [0]; d.nope; d = c; rescue; c << 2; retry; end", "nope"),
-        // …and a derived write in a sibling arm of the read's holder never
-        // runs on the read's path.
-        ("x = ENV[\"K\"]; c = [1]; begin; d = [0]; x ? (d.nope) : (d = c); rescue; c << 2; retry; end", "nope"),
-    ] {
-        let src = wrap(body);
-        assert_eq!(snap(src.as_bytes(), method), Some("Array"), "{src}");
-    }
+
+    // A receiver no exception construct carries still uses the transitional
+    // walker, including at a position after the `begin`.
+    let src = b"c = [1]\nbegin\n  raise\nrescue\n  retry\nend\nc.zark\n";
+    assert_eq!(snap(src, "zark"), Some("Array"));
 }
 
 /// A mutation AFTER the rescued `begin` widens the joined union memberwise

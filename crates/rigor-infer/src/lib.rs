@@ -76,7 +76,6 @@ mod range_fold;
 mod record_guards;
 mod reach_index;
 mod reach_memo;
-mod retry_edge;
 mod scope;
 mod scope_readers;
 mod span_index;

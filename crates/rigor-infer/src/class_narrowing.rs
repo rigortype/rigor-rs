@@ -553,6 +553,19 @@ impl<'i> Typer<'i> {
         ast: &LoweredAst,
         interner: &mut Interner,
     ) -> ClassNarrowing {
+        let flow = self.build_toplevel_check_flow(ast, interner);
+        self.class_narrowing_pass_with_flow(ast, interner, &flow)
+    }
+
+    /// [`Self::class_narrowing_pass`] with the file's already-built check
+    /// flow. The driver uses this entry point so exception-affected snapshot
+    /// evidence yields to the same Scope evaluation the check env reads.
+    pub fn class_narrowing_pass_with_flow(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        flow: &crate::CheckFlow,
+    ) -> ClassNarrowing {
         let mut out = ClassNarrowing::default();
         let body = match ast.get(ast.root()) {
             Node::Program { body, .. } => body.clone(),
@@ -571,6 +584,20 @@ impl<'i> Typer<'i> {
         self.class_flow_scope(
             ast, &body, &mut tenv, &mut cenv, &coarse, &writes, interner, &mut out, true,
         );
+        // S10: at an exception-affected site the threaded Scope owns an
+        // exception-carried receiver. A precise Scope answer is already read
+        // by the direct receiver rule; a declined one is not evidence this
+        // single-pass rescue walker may replace. Outside that region the
+        // transitional narrowing walker remains authoritative.
+        out.calls.retain(|&id, _| {
+            let Node::Call { receiver: Some(receiver), span, .. } = ast.get(id) else {
+                return true;
+            };
+            let Node::LocalVariableRead { name, .. } = ast.get(*receiver) else {
+                return true;
+            };
+            !(flow.exception_carries(name) && flow.exception_scope_at(*span).is_some())
+        });
         out
     }
 

@@ -103,7 +103,8 @@ pub fn analyze_with_source_and_folder(
     // surface, so the reference emits NOTHING at those sites — measured across
     // `undefined-method`, `wrong-arity` and `argument-type-mismatch` — and the
     // whole call site is skipped rather than one rule.
-    let narrowing = typer.class_narrowing_pass(ast, interner);
+    let narrowing =
+        typer.class_narrowing_pass_with_flow(ast, interner, env.check_flow());
     let class_snaps = narrowing.calls;
     let mut dead_calls = narrowing.dead;
     // Upstream `1be2fd0b`: a constant receiver under a guard on the same
@@ -116,7 +117,8 @@ pub fn analyze_with_source_and_folder(
     // (literal seed, mutator-widened kept nominal, or tier-folded chain result)
     // dispatches on. `check_collection_call` fires `call.undefined-method` from
     // it — and ONLY that rule, same envelope as the class-narrowing map.
-    let coll_snaps = typer.collection_shape_snapshots(ast, interner);
+    let coll_snaps =
+        typer.collection_shape_snapshots_with_flow(ast, interner, env.check_flow());
 
     // rigor-rs#328 — the reference emits each file's diagnostics grouped by
     // RULE STAGE, not positionally: the converged walk's per-node rows first
