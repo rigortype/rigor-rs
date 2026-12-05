@@ -654,8 +654,9 @@ impl<'i> Typer<'i> {
                         // `is_a?`'s is — `lexical_class_name` keeps the
                         // de-rooted spelling unconditionally, so `::Stat`
                         // still narrows to the (unknown) `Stat` nominal:
-                        // `class_edge` resolves it through the rooted
-                        // fallback below (rigor-rs#672).
+                        // the shared resolver keeps it resolved but
+                        // unmintable, so `class_edge` treats it as
+                        // unorderable (rigor-rs#672).
                         let operand = self.class_operand(ast, r, span, OperandKind::CaseEq);
                         if matches!(operand, OperandResolution::Dynamic { .. })
                             && matches!(subject, Subject::Const(..))
@@ -663,8 +664,28 @@ impl<'i> Typer<'i> {
                             (Edge::Keep, Edge::Keep)
                         } else {
                             atom2(
-                                self.class_edge(ast, r, span, OperandKind::CaseEq, false, ty, true, interner, nil_safe_nav),
-                                self.class_edge(ast, r, span, OperandKind::CaseEq, false, ty, false, interner, nil_safe_nav),
+                                self.class_edge(
+                                    ast,
+                                    r,
+                                    span,
+                                    OperandKind::CaseEq,
+                                    false,
+                                    ty,
+                                    true,
+                                    interner,
+                                    nil_safe_nav,
+                                ),
+                                self.class_edge(
+                                    ast,
+                                    r,
+                                    span,
+                                    OperandKind::CaseEq,
+                                    false,
+                                    ty,
+                                    false,
+                                    interner,
+                                    nil_safe_nav,
+                                ),
                             )
                         }
                     }
