@@ -39,6 +39,7 @@ use std::collections::{HashMap, HashSet};
 use rigor_parse::{ConstName, LoopKind, LoweredAst, Node, NodeId, Span, StatementsKind};
 use rigor_types::{Interner, Type, TypeId};
 
+use crate::class_operand::OperandKind;
 use crate::loop_edges::{Edge, Subject};
 use crate::{TypeEnv, Typer};
 
@@ -163,6 +164,7 @@ impl Walk<'_, '_> {
                 self.ast,
                 cond,
                 use_span,
+                OperandKind::CaseEq,
                 false,
                 ty,
                 true,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::ruby_prism::ParseResult;
 use crate::LineIndex;
 
-use super::{collect_ancestry_facts, AncestryFacts, collect_const_mutations, collect_const_writes, Builder, ConstMutation, ConstWrite, Node, NodeId, Span, StatementsKind};
+use super::{collect_ancestry_facts, AncestryFacts, collect_const_mutations, collect_const_writes, Builder, ConstMutation, ConstName, ConstWrite, Node, NodeId, Span, StatementsKind};
 
 /// Monotonic source of [`FileKey::Anonymous`]. One `lower()` call == one
 /// pathless input, so a process-global counter gives every such lowering a
@@ -534,6 +534,25 @@ impl LoweredAst {
     /// (rigor-rs#363 review).
     pub fn next_arg_spans(&self) -> &[(Span, Span)] {
         &self.carrier_spans.next_args
+    }
+
+    /// The statically renderable constant name of `id` — the lowering's
+    /// analogue of the reference's `static_class_name`
+    /// (`inference/narrowing.rb`). `None` for every operand that helper reads
+    /// as nil: a non-constant node, a dynamic base (`k::C`, `self::C`), an
+    /// empty lenient render, or a constant the lowering unwrapped out of a
+    /// single-statement parentheses node. `rooted` is deliberately not a
+    /// staticness condition: `::C` is still a static spelling, and the
+    /// caller's resolver decides what the root marker means.
+    pub fn static_const(&self, id: NodeId) -> Option<ConstName> {
+        let Node::ConstantRead { name, dynamic_base, self_anchored, .. } = self.get(id) else {
+            return None;
+        };
+        (!name.is_empty()
+            && !*dynamic_base
+            && !*self_anchored
+            && !self.paren_unwrapped(id))
+        .then(|| name.clone())
     }
 
     /// Whether `id` is a node a `(e)` single-statement parens unwrapped to —

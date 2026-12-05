@@ -2286,6 +2286,27 @@ fn constant_path_chain_lowers_each_level_with_uniform_flags() {
     }
 }
 
+/// rigor-rs#709: `static_const` is the lowering's single syntactic sniff for
+/// the reference's `static_class_name`: rootedness is not dynamic, while a
+/// dynamic/self base or an unwrapped single-statement parentheses node is not
+/// a static spelling.
+#[test]
+fn static_const_accepts_only_static_unparenthesised_spellings() {
+    fn names(src: &str) -> Vec<String> {
+        let ast = lower(&crate::parse(src.as_bytes()));
+        ast.iter()
+            .filter_map(|(id, _)| ast.static_const(id).map(|n| n.to_string()))
+            .collect()
+    }
+
+    assert_eq!(names("A::B::C\n"), ["A", "A::B", "A::B::C"]);
+    assert_eq!(names("::A::B\n"), ["A", "A::B"]);
+    assert_eq!(names("k::A::B\n"), Vec::<String>::new());
+    assert_eq!(names("self::A\n"), Vec::<String>::new());
+    assert_eq!(names("(A)\n"), Vec::<String>::new());
+    assert_eq!(names("x\n"), Vec::<String>::new());
+}
+
 #[test]
 fn modifier_if_chain_lowers_each_link() {
     // rigor-rs#424: `1 if x if x…` is two Prism levels per link. Walking the
