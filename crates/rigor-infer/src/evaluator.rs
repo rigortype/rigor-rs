@@ -904,9 +904,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 args,
                 block_body,
                 block_span,
+                block_locals,
                 ..
             } if self.loop_shadow => {
-                self.eval_call_operands(node, receiver, &method, &args, &block_body, block_span, scope)
+                self.eval_call_operands(
+                    node,
+                    receiver,
+                    &method,
+                    &args,
+                    &block_body,
+                    block_span,
+                    &block_locals,
+                    scope,
+                )
             }
             Node::Loop {
                 predicate,
@@ -4023,6 +4033,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         args: &[NodeId],
         block_body: &[NodeId],
         block_span: Option<Span>,
+        block_locals: &[String],
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let mut post_scope = scope.clone();
@@ -4041,6 +4052,30 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if block_span.is_none() {
             for &expr in block_body {
                 post_scope = self.evaluate(expr, &post_scope).1;
+            }
+        } else if !block_body.is_empty() {
+            // A literal closure is not entered by this evaluator (S12), but
+            // its captured writes can still rebind outer locals when the
+            // callee invokes the block. The pre-operand evaluator reached
+            // this conservatism through `unmodeled_construct`; keep it here
+            // too, or the operand walk would otherwise look more precise
+            // than the reference and let a stale pre-block constant fold a
+            // later predicate. Prism's block-local list already excludes a
+            // captured outer local, so it is exactly the shadow set.
+            let shadowed: HashSet<String> = block_locals.iter().cloned().collect();
+            let mut captured_writes = HashSet::new();
+            for &child in block_body {
+                collect_local_write_names_in(self.ast, child, &shadowed, &mut captured_writes);
+            }
+            if !captured_writes.is_empty() {
+                for name in &captured_writes {
+                    post_scope = rebind_preserving_decline(
+                        &post_scope,
+                        name,
+                        self.interner.untyped(),
+                    );
+                }
+                post_scope = post_scope.with_declined_locals(captured_writes.iter());
             }
         }
 
@@ -4813,6 +4848,17 @@ fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
 /// lambda or captured block still count — the evaluator cannot know when that
 /// closure runs, so poisoning them is the safe decline.
 fn local_write_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    let mut out = HashSet::new();
+    collect_local_write_names_in(ast, node, &HashSet::new(), &mut out);
+    out
+}
+
+fn collect_local_write_names_in(
+    ast: &LoweredAst,
+    node: NodeId,
+    shadowed: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
     fn visit(
         ast: &LoweredAst,
         node: NodeId,
@@ -4937,9 +4983,7 @@ fn local_write_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
             }
         }
     }
-    let mut out = HashSet::new();
-    visit(ast, node, &HashSet::new(), &mut out);
-    out
+    visit(ast, node, shadowed, out);
 }
 
 /// The binding slot a sigiled or bare variable name occupies. Names in the

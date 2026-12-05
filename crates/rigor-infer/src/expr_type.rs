@@ -1028,9 +1028,39 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
+        // A constant String member may fold its own `[]` when the whole
+        // union is still one dispatch owner (`"abc" | "q"`). Outside that
+        // shape the memberwise lattice has to be narrower: fixture 179's
+        // oracle-measured collection/String rows decline the read as a
+        // whole, even though scalar/String unions still dispatch.
+        let string_member = |member: TypeId| {
+            self.index.class_name_of(interner, member) == Some("String")
+        };
+        let uniform_string_members = members.iter().all(|&member| string_member(member));
+        // Oracle-measured mixed-carrier rows: `[1] | "s"` and
+        // `{a: 1} | "s"` decline `recv[0]` as a whole, while `1 | "s"`
+        // still dispatches both scalar receivers. A collection member is
+        // therefore the hard stop for a string member outside a uniform
+        // String union; answering the string half memberwise here is a
+        // false positive on the next chained call (fixture 179).
+        if !uniform_string_members
+            && members.iter().any(|&member| string_member(member))
+            && members
+                .iter()
+                .any(|&member| self.index_read_collection_member(member, interner))
+        {
+            return None;
+        }
         let mut parts = Vec::with_capacity(members.len());
         for &m in &members {
-            parts.push(self.union_index_read_member(ast, arg, m, env, interner)?);
+            parts.push(self.union_index_read_member(
+                ast,
+                arg,
+                m,
+                uniform_string_members,
+                env,
+                interner,
+            )?);
         }
         Some(self.union_members(parts, interner))
     }
@@ -1047,10 +1077,12 @@ impl<'i> Typer<'i> {
         ast: &LoweredAst,
         arg: NodeId,
         member: TypeId,
+        uniform_string_members: bool,
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        if let Type::Constant(scalar @ (Scalar::Str(_) | Scalar::BrokenStr(_))) =
+        if uniform_string_members
+            && let Type::Constant(scalar @ (Scalar::Str(_) | Scalar::BrokenStr(_))) =
             interner.get(member).clone()
         {
             if let Some(arg_scalars) = self.pin_arg_scalars(ast, &[arg], env, interner) {
@@ -1276,6 +1308,26 @@ impl<'i> Typer<'i> {
                 .any(|&m| self.index_arg_declines_union_read(m, interner)),
             Type::Refined { base, .. } | Type::Difference { base, .. } => {
                 self.index_arg_declines_union_read(*base, interner)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a union member is a collection carrier whose `[]` overloads
+    /// do not combine with a scalar String member in the reference's union
+    /// dispatch. Refinements and differences resolve through their base.
+    #[allow(clippy::only_used_in_recursion)]
+    fn index_read_collection_member(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Nominal { class, .. } => matches!(
+                self.index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class)),
+                Some("Array" | "Hash")
+            ),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.index_read_collection_member(*base, interner)
             }
             _ => false,
         }
