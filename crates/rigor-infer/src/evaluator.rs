@@ -173,6 +173,9 @@ pub struct Evaluation {
     pub exit: Scope,
     pub table: ScopeTable,
     pub deferred: Vec<DeferredStep>,
+    /// Whether each real rescue clause contributes a live exit scope to its
+    /// begin's join (`live_rescue_results`). Keyed by the lowered clause span.
+    pub rescue_live: HashMap<rigor_parse::Span, bool>,
 }
 
 /// Evaluate `ast`'s root in shadow from an empty S3 scope. `typer` is the
@@ -269,6 +272,7 @@ fn evaluate_program_with_shadow(
         record_scopes: true,
         loop_shadow,
         exception_shadow,
+        rescue_live: HashMap::new(),
         raise_frames: Vec::new(),
         next_scope_sink: None,
         break_scope_sink: None,
@@ -281,6 +285,7 @@ fn evaluate_program_with_shadow(
         exit,
         table: evaluator.table,
         deferred: evaluator.deferred,
+        rescue_live: evaluator.rescue_live,
     }
 }
 
@@ -311,6 +316,7 @@ struct RescueArm {
     ty: TypeId,
     scope: Scope,
     body: Vec<NodeId>,
+    span: Span,
 }
 
 #[derive(Clone, Copy)]
@@ -410,6 +416,10 @@ struct Evaluator<'a, 'i> {
     /// `evaluate_program_without_exception_shadow`, which keeps the S8 loop
     /// machine but leaves this flag off.
     exception_shadow: bool,
+    /// Live-exit answers for real rescue clauses, recorded when the
+    /// evaluator's `live_rescues` filter runs. Dead-position construction
+    /// reads these instead of replaying a second approximation.
+    rescue_live: HashMap<Span, bool>,
     /// The active `with_raise_frame` stack (`RETRY_FRAMES`), innermost last.
     raise_frames: Vec<exception_flow::RaiseFrame>,
     /// `@next_scope_sink`: scopes at `next`s collected by the loop-body pass
@@ -1162,7 +1172,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     ) -> (TypeId, Scope) {
         let edge = exception_flow::retry_edge_for(self.ast, main_body, clauses);
         if clauses.is_empty() {
-            return self.eval_begin(body, main_body, ensure_body, has_else, clauses, scope, edge);
+            return self.eval_begin(_node, body, main_body, ensure_body, has_else, clauses, scope, edge);
         }
         let entry = if edge.is_some() && scope.global("$?").is_some() {
             scope.forget_last_status()
@@ -1171,6 +1181,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         };
         let marks = self.sink_positions();
         let (ty, after) = self.eval_begin(
+            _node,
             body,
             main_body,
             ensure_body,
@@ -1188,6 +1199,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     #[allow(clippy::too_many_arguments)]
     fn eval_begin(
         &mut self,
+        _node: NodeId,
         body: &[NodeId],
         main_body: &[NodeId],
         ensure_body: &[NodeId],
@@ -1255,6 +1267,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 })
             })
             .collect();
+        let live_spans: HashSet<Span> = live.iter().map(|arm| arm.span).collect();
+        for clause in clauses {
+            self.rescue_live
+                .insert(clause.span, live_spans.contains(&clause.span));
+        }
         let (exit_type, mut exit_scope) = if live.is_empty() {
             (primary_type, primary_scope)
         } else {
@@ -1398,6 +1415,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 ty,
                 scope: arm_scope,
                 body: clause.body.clone(),
+                span: clause.span,
             });
         }
         results
@@ -5104,6 +5122,7 @@ mod tests {
             record_scopes: true,
             loop_shadow: true,
             exception_shadow: true,
+            rescue_live: HashMap::new(),
             raise_frames: Vec::new(),
             next_scope_sink: None,
             break_scope_sink: None,
@@ -5112,7 +5131,10 @@ mod tests {
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
         let Evaluator {
-            table, deferred, ..
+            table,
+            deferred,
+            rescue_live,
+            ..
         } = evaluator;
         (
             interner,
@@ -5122,6 +5144,7 @@ mod tests {
                 exit,
                 table,
                 deferred,
+                rescue_live,
             },
         )
     }
@@ -5650,25 +5673,26 @@ end
         );
     }
 
-    /// Reads inside an operand whose writes S13 has not threaded are marked
-    /// declined. The entry scope may still hold the pre-write binding; the
-    /// decline bit is what keeps that shadow row from masquerading as exact.
+    /// Reads inside an operand see the writes that precede them in Ruby's
+    /// evaluation order. This is the operand-order half of S13 the exception
+    /// re-walk needs; method-body effects still decline the call's exit scope
+    /// after every operand has run.
     #[test]
-    fn operand_write_interiors_propagate_the_decline_bit() {
+    fn operand_write_interiors_thread_in_order() {
         let (interner, ast, evaluation) = evaluate_source("x = 1\narr = [(x = \"s\"), x]\n");
         let read = *read_nodes(&ast, "x")
             .last()
             .expect("the second operand reads x");
         let scope = evaluation.table.get(read).expect("operand read propagated");
-        assert!(scope.declined(), "operand interior was not declined");
+        assert!(!scope.declined(), "pure container operand was declined");
         let x = scope.local("x").expect("x visible at the operand read");
         assert!(
-            has_constant_int(&interner, x, 1),
-            "the shadow row exposes the pre-write binding only under the decline bit: {:?}",
+            has_constant_str(&interner, x, "s"),
+            "the operand read sees the preceding write: {:?}",
             interner.get(x)
         );
 
-        let (_interner, ast, evaluation) = evaluate_source("x = 1\nfoo((x = 2), x)\n");
+        let (interner, ast, evaluation) = evaluate_source("x = 1\nfoo((x = 2), x)\n");
         let read = *read_nodes(&ast, "x")
             .last()
             .expect("the second call operand reads x");
@@ -5676,7 +5700,12 @@ end
             .table
             .get(read)
             .expect("call operand read propagated");
-        assert!(scope.declined(), "call operand interior was not declined");
+        let x = scope.local("x").expect("x visible at the call operand read");
+        assert!(
+            has_constant_int(&interner, x, 2),
+            "the call operand read sees the preceding argument write: {:?}",
+            interner.get(x)
+        );
     }
 
     /// S5's slot machinery is not limited to locals: a seeded ivar truthiness

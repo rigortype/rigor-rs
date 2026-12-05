@@ -428,6 +428,25 @@ impl DeadPositions {
         !self.folded.is_empty()
     }
 
+    /// Replace the rescue-liveness half with the evaluator's
+    /// `live_rescues` answers. The walker still owns the folded/dead-span
+    /// tables; S10 only moves the exception-control-flow judgment across.
+    /// Keys are original clause spans, while `RescueArm::span` is clipped at
+    /// the next clause/else/ensure boundary, so the clause start is the
+    /// stable join key.
+    pub(crate) fn with_evaluator_rescue_live(
+        &self,
+        live: &std::collections::HashMap<Span, bool>,
+    ) -> Self {
+        let mut out = self.clone();
+        for arm in &mut out.rescue {
+            if let Some((_, is_live)) = live.iter().find(|(span, _)| span.0 == arm.span.0) {
+                arm.live = *is_live;
+            }
+        }
+        out
+    }
+
     /// Whether any real `rescue` clause exists — its sites need the
     /// boundary replay (the arm's own bindings and `=> e`), not the flat
     /// env (`rescue => e; e.w` fires `w for StandardError` on the oracle).
