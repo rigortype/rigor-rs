@@ -4462,6 +4462,47 @@ fn atm_silent_faithful_gate_on_interface_alias_param() {
     assert!(atm_diags(b"\"a\" + 5\n").is_empty());
 }
 
+/// rigor-rs#812: a single-overload `type` alias is no longer gradual when its
+/// expansion carries static evidence. The reference's translator expands the
+/// alias before acceptance, so `type mystring = String` rejects an Integer;
+/// the core `string` alias stays silent because its `_ToStr` interface arm is
+/// gradual in the SINGLE-overload channel.
+#[test]
+fn atm_single_overload_static_type_alias_fires() {
+    let sig = "type mystring = String\n\nclass Plain\n  def take: (mystring x) -> void\nend\n";
+    let diags = run_with_project_sig("atm-static-alias", sig, b"Plain.new.take(1)\n");
+    let atm: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_ARGUMENT_TYPE_MISMATCH)
+        .collect();
+    assert_eq!(atm.len(), 1, "expected one ATM, got {diags:?}");
+    assert_eq!(
+        atm[0].message,
+        "argument type mismatch at parameter `x' of `take' on Plain: expected String, got 1"
+    );
+    assert!(run_with_project_sig("atm-static-alias-ok", sig, b"Plain.new.take(\"x\")\n")
+        .iter()
+        .all(|d| d.rule_id != CALL_ARGUMENT_TYPE_MISMATCH));
+}
+
+/// rigor-rs#812: the class object is itself an instance of `Class` (a module
+/// object of `Module`), so the singleton ATM surface includes the base
+/// instance methods. `Module#method_defined?` is multi-overload at the pin,
+/// and its `interned` / `Symbol | string` params reject an Integer.
+#[test]
+fn atm_singleton_base_surface_method_defined_fires() {
+    let src = b"String.method_defined?(1)\n";
+    let d = atm_diags(src);
+    assert_eq!(d.len(), 1, "expected one ATM, got {d:?}");
+    assert_eq!(&src[d[0].start_offset..d[0].end_offset], b"1");
+    assert_eq!(d[0].receiver_type.as_deref(), Some("String"));
+    assert_eq!(
+        d[0].message,
+        "argument type mismatch at `method_defined?' on String: expected Symbol | ::string | interned, got 1"
+    );
+    assert!(atm_diags(b"String.method_defined?(:x)\n").is_empty());
+}
+
 #[test]
 fn atm_silent_non_plain_positional_args() {
     // A splat / bare-keyword argument makes the call non-plain-positional;
