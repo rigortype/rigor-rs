@@ -44,8 +44,12 @@ pub(crate) enum OperandResolution {
     /// self-anchored base, an empty lenient render, or a parenthesised
     /// operand. `parenthesized` is retained because the reference's unread
     /// `ParenthesesNode` guards nothing at all, while some dynamic operands
-    /// still widen a local carrier in the legacy edge walkers.
-    Dynamic { parenthesized: bool },
+    /// still widen a local carrier in the legacy edge walkers. `rooted`
+    /// remains visible even when the spelling is unread: the legacy
+    /// predicate edge walker gave a rooted unread operand the no-scopes
+    /// answer, and this neutral consolidation preserves that pre-existing
+    /// quirk rather than smuggling in a behaviour fix.
+    Dynamic { parenthesized: bool, rooted: bool },
     /// A static spelling resolved at the use site.
     Resolved {
         /// The qualified key the port's lexical approximation resolves to,
@@ -87,10 +91,10 @@ impl Typer<'_> {
     ) -> OperandResolution {
         let parenthesized = ast.paren_unwrapped(id);
         let Node::ConstantRead { rooted, .. } = ast.get(id) else {
-            return OperandResolution::Dynamic { parenthesized };
+            return OperandResolution::Dynamic { parenthesized, rooted: false };
         };
         let Some(name) = ast.static_const(id) else {
-            return OperandResolution::Dynamic { parenthesized };
+            return OperandResolution::Dynamic { parenthesized, rooted: *rooted };
         };
         let name = name.as_str();
         if *rooted {

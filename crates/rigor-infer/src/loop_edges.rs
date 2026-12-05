@@ -618,6 +618,17 @@ impl<'i> Typer<'i> {
                         // subject either; a local still declines through
                         // `class_edge` exactly as it did before.
                         if matches!(operand, OperandResolution::Declined)
+                            // Pre-#1179 legacy semantics, preserved because
+                            // this consolidation is diagnostic-neutral: a
+                            // ROOTED but unread operand (the reachable shape
+                            // is `(::C)`) took the same no-scopes keep. The
+                            // oracle deads the truthy edge of
+                            // `nil&.is_a?((::C))`; that pre-existing FP is a
+                            // recorded follow-up, not fixed in this slice.
+                            || matches!(
+                                operand,
+                                OperandResolution::Dynamic { rooted: true, .. }
+                            )
                             || (matches!(operand, OperandResolution::Dynamic { .. })
                                 && matches!(subject, Subject::Const(..)))
                         {
@@ -816,10 +827,10 @@ impl<'i> Typer<'i> {
             // is — except a provably-nil `&.` carrier, whose truthy edge is
             // still dead (`nil&.is_a?` is `nil`). A non-parenthesised dynamic
             // operand is merely undecidable here.
-            OperandResolution::Dynamic { parenthesized: true } => {
+            OperandResolution::Dynamic { parenthesized: true, .. } => {
                 return if nil_safe_nav && edge { Edge::Empty } else { Edge::Keep };
             }
-            OperandResolution::Dynamic { parenthesized: false } => return Edge::Other,
+            OperandResolution::Dynamic { parenthesized: false, .. } => return Edge::Other,
         };
         if !mintable {
             // A guard constant the walk cannot mint a class for
