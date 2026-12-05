@@ -763,20 +763,27 @@ impl<'i> Typer<'i> {
             {
                 return projected;
             }
-            // ADR-109 (rigor-rs#130): `i.clamp(1..9)` on a bare `Integer` /
-            // `Float` — #861's unbounded-clamp fold, or the RBS
-            // `(Range[A]) -> (self | A)` it falls back to
-            // (`Typer::clamp_range_type`). A bounded or value-pinned
-            // receiver keeps its own folds upstream and is left alone here,
-            // and a project `def clamp` in any form declines the answer.
+            // ADR-109 (rigor-rs#130): `i.clamp(1..9)` / `i.clamp(1, 9)`
+            // on a bare `Integer` / `Float` — #861's unbounded-clamp fold,
+            // or the RBS `(Range[A]) -> (self | A)` it falls back to
+            // (`Typer::clamp_range_type` / `clamp_pair_type`; the scalar-pair
+            // half answers only Integer receivers until a Float range carrier
+            // exists). A bounded or value-pinned receiver keeps its own folds
+            // upstream and is left alone here, and a project `def clamp` in
+            // any form declines the answer.
             if method == "clamp" && args_plain_positional {
-                if let ([only], Type::Nominal { args: type_args, .. }) =
-                    (args, interner.get(recv_ty))
-                {
+                if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
                     if type_args.is_empty() && !self.source.project_defines_method_name(method) {
-                        if let Some(ty) =
-                            self.clamp_range_type(class_name, ast, *only, env, interner)
-                        {
+                        let folded = match args {
+                            [only] => {
+                                self.clamp_range_type(class_name, ast, *only, env, interner)
+                            }
+                            [lo, hi] => self.clamp_pair_type(
+                                class_name, ast, *lo, *hi, env, interner,
+                            ),
+                            _ => None,
+                        };
+                        if let Some(ty) = folded {
                             return ty;
                         }
                     }

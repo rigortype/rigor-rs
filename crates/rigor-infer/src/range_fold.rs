@@ -130,6 +130,48 @@ impl<'i> Typer<'i> {
         })
     }
 
+    /// `i.clamp(min, max)` on a bare `Integer` receiver, the two-scalar half
+    /// of #861's `try_fold_unbounded_clamp` (`fold_unbounded_clamp_pair`).
+    /// Both bounds must pin to small Integer constants; `clamp` then returns
+    /// inside the bracket whatever the receiver's own value is. As upstream's
+    /// `build_integer_range`, a one-point bracket collapses to its Constant.
+    ///
+    /// A reversed bracket is the fold's decline: the RBS `(self | A)` answer
+    /// is still wholly Integer for an Integer receiver and Integer bounds, so
+    /// the bare class is its exact erasure (`Integer[1] | Integer[9] |
+    /// Integer` absorbs to `Integer` — the reference prints the members for
+    /// precision, but the dispatch surface is the same). A Bignum, a Float or
+    /// nil bound, and anything the port cannot pin decline whole: a mixed
+    /// bracket's union contains non-Integer values, and bare `Integer` there
+    /// would invent witnesses the reference's union does not have.
+    pub(crate) fn clamp_pair_type(
+        &self,
+        class_name: &str,
+        ast: &LoweredAst,
+        lo_arg: NodeId,
+        hi_arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if class_name != "Integer" {
+            return None;
+        }
+        let (Endpoint::Int(lo), Endpoint::Int(hi)) = (
+            self.range_endpoint(ast, lo_arg, env, interner)?,
+            self.range_endpoint(ast, hi_arg, env, interner)?,
+        ) else {
+            return None;
+        };
+        if lo > hi {
+            return Some(self.nominal_or_untyped("Integer", interner));
+        }
+        Some(if lo == hi {
+            interner.intern(Type::Constant(Scalar::Int(lo)))
+        } else {
+            interner.intern(Type::IntegerRange { min: Some(lo), max: Some(hi) })
+        })
+    }
+
     /// `i.clamp(range)` on a bare `Integer` / `Float` receiver (`class_name`),
     /// where every present end of the literal `arg` is a value of the
     /// receiver's own class.
@@ -287,6 +329,38 @@ mod tests {
         assert_eq!(ty_of_last_call("5.clamp(1..9)\n"), UNTYPED);
     }
 
+    #[test]
+    fn clamp_over_an_integer_scalar_pair() {
+        // #861's `fold_unbounded_clamp_pair`: the bounded bracket, and the
+        // constant for a one-point one.
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1, 9)\n"), "(1..9)");
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(-3, -1)\n"), "(-3..-1)");
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(1, 1)\n"), "Constant[1]");
+        // The fold declines a reversed bracket; the RBS `self | A` erases to
+        // the bare class because every member is an Integer.
+        assert_eq!(ty_of_last_call("Integer.sqrt(5).clamp(9, 1)\n"), INTEGER);
+    }
+
+    #[test]
+    fn clamp_pair_declines_mixed_float_bignum_and_unpinned_bounds() {
+        for src in [
+            // A mixed bracket's union contains Float values; bare Integer is
+            // not a sound erasure of it.
+            "Integer.sqrt(5).clamp(1.0, 9.0)\n",
+            "Integer.sqrt(5).clamp(1, 9.0)\n",
+            // The two-scalar form has no nil one-sided spelling.
+            "Integer.sqrt(5).clamp(nil, 9)\n",
+            // Bignum endpoints do not fit the port's i64 IntegerRange.
+            "Integer.sqrt(5).clamp(2**70, 2**71)\n",
+            // An unpinned end is not a static bracket.
+            "def c(x)\n  Integer.sqrt(5).clamp(1, x)\nend\n",
+            // A valid Float bracket needs the missing Float range carrier.
+            "rand.clamp(1.0, 2.0)\n",
+        ] {
+            assert_eq!(ty_of_last_call(src), UNTYPED, "{src}");
+        }
+    }
+
     /// A project `def rand` / `def clamp` in any form stands in for a
     /// redefinition: the folds decline.
     #[test]
@@ -297,6 +371,10 @@ mod tests {
         );
         assert_eq!(
             ty_of_last_call("class Integer\n  def clamp(r) = r\nend\nInteger.sqrt(5).clamp(1..9)\n"),
+            UNTYPED
+        );
+        assert_eq!(
+            ty_of_last_call("class Integer\n  def clamp(a, b) = a\nend\nInteger.sqrt(5).clamp(1, 9)\n"),
             UNTYPED
         );
     }
