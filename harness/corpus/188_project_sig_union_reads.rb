@@ -20,3 +20,11 @@ x5.slice(0).zzz              # for Integer | String
 
 x6 = Widget.make
 x6.sample.zzz                # for Integer | String
+
+# The no-arg call selects the one compatible overload (`multi`) and empty
+# optional positionals do not defeat it (`opt`).
+x7 = Widget.multi
+x7[0].zzz                    # for Integer | String
+
+x8 = Widget.opt
+x8[0].zzz                    # for Integer | String

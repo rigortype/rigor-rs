@@ -728,13 +728,13 @@ impl<'i> Typer<'i> {
             // that substitution (and the overload set also carries the Range
             // slice), so answer the one proven case the union-read residual
             // needs: a plain positional, value-pinned Integer index. A Range
-            // or imprecise index keeps the existing decline; a project body
-            // for `[]` may answer instead of the core signature.
+            // or imprecise index keeps the existing decline. A project reopen
+            // of `Array#[]` does not displace the core signature on this
+            // dispatch path (probed against the reference).
             if method == "[]"
                 && args_plain_positional
                 && args.len() == 1
                 && class_name == "Array"
-                && !self.source.project_defines_method_name("[]")
             {
                 let elem = match interner.get(recv_ty) {
                     Type::Nominal { args: type_args, .. } if type_args.len() == 1 => {
@@ -1688,28 +1688,30 @@ impl<'i> Typer<'i> {
         no_args: bool,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        // A union return is invisible to the flat head-class slot. When the
-        // one no-arg overload is unambiguous, lower it through the same
-        // retained structural translator the RBS constant declarations use;
-        // `Array[Integer] | Array[String]` then keeps both type arguments,
-        // which the union element-read dispatch consumes member-wise.
+        // A union return is invisible to the flat head-class slot. When
+        // exactly one overload admits the no-arg call, lower it through the
+        // same retained structural translator the RBS constant declarations
+        // use; `Array[Integer] | Array[String]` then keeps both type
+        // arguments, which the union element-read dispatch consumes
+        // member-wise. Optional and rest positionals admit an empty call,
+        // while required positionals/keywords, trailing positionals and a
+        // required block do not.
         if no_args {
             if let Some(overloads) = self
                 .index
                 .qualified_singleton_method_overloads(qualified, method)
             {
-                if let [ov] = overloads {
-                    if ov.required_positionals.is_empty()
-                        && ov.optional_positionals.is_empty()
-                        && !ov.has_rest_positionals
+                let mut compatible = overloads.iter().filter(|ov| {
+                    ov.required_positionals.is_empty()
                         && !ov.has_trailing_positionals
                         && !ov.has_required_keywords
                         && !ov.block_required
-                        && matches!(
-                            &ov.return_shape,
-                            rigor_index::RbsConstantShape::Union(_)
-                        )
-                    {
+                });
+                if let (Some(ov), None) = (compatible.next(), compatible.next()) {
+                    if matches!(
+                        &ov.return_shape,
+                        rigor_index::RbsConstantShape::Union(_)
+                    ) {
                         if let Some(ty) = self.intern_const_shape(&ov.return_shape, interner)
                         {
                             return Some(ty);

@@ -1,3 +1,6 @@
 class Widget
   def self.make: () -> (Array[Integer] | Array[String])
+  def self.multi: () -> (Array[Integer] | Array[String])
+                | (Integer) -> Array[Integer]
+  def self.opt: (?Integer) -> (Array[Integer] | Array[String])
 end

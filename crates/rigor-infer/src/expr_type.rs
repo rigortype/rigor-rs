@@ -1195,10 +1195,10 @@ impl<'i> Typer<'i> {
         match interner.get(ty) {
             // `dispatch_union` dispatches every member, not only the verbatim
             // carriers: an Integer constant answers `Integer#[] -> Integer`.
-            // The other element reads do not exist on Integer, and a project
-            // reopening of `[]` may answer instead, so both decline whole.
-            Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
-                if method == "[]" && !self.source.project_defines_method_name("[]") =>
+            // The other element reads do not exist on Integer. A project
+            // reopening does not displace the core signature on this path
+            // (probed), so no project-definition guard applies here.
+            Type::Constant(Scalar::Int(_) | Scalar::BigInt(_)) if method == "[]" =>
             {
                 Some(self.nominal_or_untyped("Integer", interner))
             }

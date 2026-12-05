@@ -42,6 +42,20 @@
       "column": 11,
       "severity": "error",
       "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 27,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 30,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
     }
   ]
 }
