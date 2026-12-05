@@ -678,9 +678,10 @@ impl<'i> Typer<'i> {
             // assoc with a static Symbol/String key: `{ a: 1 }` → `{ a: 1 }`,
             // `{}` → the empty `HashShape{}`. `class_name_of(HashShape)` erases to
             // `Hash`, so a typo'd method (`{ a: 1 }.fetchh`) still flags via the
-            // real Hash RBS — the shape only sharpens the DISPLAY. A `**`splat, a
-            // non-static (dynamic / integer) key, or a duplicate key degrades to
-            // the bare `Hash` nominal (`all_assoc == false` short-circuits it).
+            // real Hash RBS — the shape only sharpens the DISPLAY. An assoc whose
+            // key is not a value-pinned scalar degrades to the reference's generic
+            // `Hash[K, V]`; a `**`splat or keyword hash (`all_assoc == false`) stays
+            // the bare `Hash` nominal in this slice.
             Node::HashLit { elements, all_assoc, .. } => {
                 if *all_assoc {
                     let elem_ids = elements.clone();
@@ -992,8 +993,10 @@ impl<'i> Typer<'i> {
     /// `Hash[K,V]` / `Array[E]` (`hash_shape_type_args` /
     /// `tuple_type_args`), `[]` answers the value arm, and the results
     /// union. `Some` only when EVERY member contributes — a union holding a
-    /// non-verbatim member (`[1] | "s"`, `[1] | 2`) declines whole, as
-    /// `dispatch_union` declines when any member's dispatch does.
+    /// non-verbatim member (`[1] | "s"`) declines whole, as `dispatch_union`
+    /// declines when any member's dispatch does. A scalar Integer member is
+    /// the one dispatched non-carrier: it answers the core `Integer#[]`
+    /// return class.
     ///
     /// The argument selects the `[]` overload upstream: with any
     /// Tuple/`Array` member in the union, a `Range` or unresolved
@@ -1027,7 +1030,7 @@ impl<'i> Typer<'i> {
         }
         let mut parts = Vec::with_capacity(members.len());
         for &m in &members {
-            parts.push(self.index_read_member_envelope(m, interner)?);
+            parts.push(self.index_read_member_envelope("[]", m, interner)?);
         }
         Some(self.union_members(parts, interner))
     }
@@ -1118,7 +1121,7 @@ impl<'i> Typer<'i> {
         }
         let mut parts = Vec::with_capacity(members.len() + 1);
         for &m in &members {
-            parts.push(self.index_read_member_envelope(m, interner)?);
+            parts.push(self.index_read_member_envelope(method, m, interner)?);
         }
         if method == "fetch" && args.len() == 2 {
             parts.push(self.type_of(ast, args[1], env, interner));
@@ -1176,13 +1179,29 @@ impl<'i> Typer<'i> {
     /// (`hash_shape_type_args`), a `Hash`/`Array` nominal its value /
     /// element type argument — `untyped` when the member carries no
     /// element type to contribute (empty shape, bare nominal), matching the
-    /// unbound `Elem` the erased `[]` signature returns upstream. A
-    /// refinement or difference resolves through its base, as
-    /// [`Self::verbatim_slot`]'s `class_name_of` erasure does. Every other
-    /// carrier declines.
+    /// unbound `Elem` the erased `[]` signature returns upstream. A scalar
+    /// Integer member contributes the `Integer` class for `[]` alone — the
+    /// core bit-reference signature — while the other element reads have no
+    /// such member on Integer. A refinement or difference resolves through
+    /// its base, as [`Self::verbatim_slot`]'s `class_name_of` erasure does.
+    /// Every other carrier declines.
     #[allow(clippy::only_used_in_recursion)]
-    fn index_read_member_envelope(&self, ty: TypeId, interner: &mut Interner) -> Option<TypeId> {
+    fn index_read_member_envelope(
+        &self,
+        method: &str,
+        ty: TypeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
         match interner.get(ty) {
+            // `dispatch_union` dispatches every member, not only the verbatim
+            // carriers: an Integer constant answers `Integer#[] -> Integer`.
+            // The other element reads do not exist on Integer, and a project
+            // reopening of `[]` may answer instead, so both decline whole.
+            Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
+                if method == "[]" && !self.source.project_defines_method_name("[]") =>
+            {
+                Some(self.nominal_or_untyped("Integer", interner))
+            }
             Type::Tuple(elems) => {
                 let elems = elems.clone();
                 Some(if elems.is_empty() {
@@ -1216,7 +1235,7 @@ impl<'i> Typer<'i> {
                 Some(args.get(idx).copied().unwrap_or_else(|| interner.untyped()))
             }
             Type::Refined { base, .. } | Type::Difference { base, .. } => {
-                self.index_read_member_envelope(*base, interner)
+                self.index_read_member_envelope(method, *base, interner)
             }
             _ => None,
         }
@@ -2108,7 +2127,7 @@ impl<'i> Typer<'i> {
     /// [`Self::intern_const_shape_leaf`]).
     ///
     /// [`RbsConstantShape::Unknown`]: rigor_index::RbsConstantShape::Unknown
-    fn intern_const_shape(
+    pub(crate) fn intern_const_shape(
         &self,
         shape: &rigor_index::RbsConstantShape,
         interner: &mut Interner,
@@ -2260,10 +2279,13 @@ impl<'i> Typer<'i> {
 
     /// Build a value-pinned [`Type::HashShape`] from an all-assoc hash literal's
     /// flat `[k, v, k, v, …]` element list (guaranteed even by `all_assoc`), or
-    /// fall back to the bare `Hash` nominal. A faithful port of the reference's
-    /// `static_hash_shape_for`: every key must be a value-pinned scalar literal
-    /// (Symbol / String / Integer / Float / true / false / nil — the reference's
-    /// `HashShape::ALLOWED_KEY_CLASSES`); a non-static key degrades to `Hash`.
+    /// fall back to the reference's generic `Hash[K, V]` literal type. A
+    /// faithful port of the reference's `static_hash_shape_for`: every key must
+    /// be a value-pinned scalar literal (Symbol / String / Integer / Float /
+    /// true / false / nil — the reference's `HashShape::ALLOWED_KEY_CLASSES`).
+    /// A non-static key degrades to `Hash[union(keys), union(values)]`
+    /// (`generic_hash_pairs_for`); `**`splats and bare keyword hashes never reach
+    /// this helper and keep the port's pre-existing bare-`Hash` decline.
     ///
     /// Duplicate keys are LAST-WINS, matching the runtime (`{ a: 1, a: 2 }` keeps
     /// `a: 2`): the key keeps its FIRST insertion position while the value comes
@@ -2281,8 +2303,9 @@ impl<'i> Typer<'i> {
         let mut i = 0;
         while i + 1 < elem_ids.len() {
             let Some(key) = static_shape_key_of_node(ast.get(elem_ids[i])) else {
-                // A dynamic / non-scalar key can't pin a shape slot.
-                return self.nominal_or_untyped("Hash", interner);
+                // A dynamic / non-scalar key can't pin a shape slot, but its
+                // key and value still bind the generic Hash type arguments.
+                return self.generic_hash_literal_type(ast, elem_ids, env, interner);
             };
             let value = self.type_of(ast, elem_ids[i + 1], env, interner);
             // Last-wins: an existing key keeps its FIRST position, takes the LAST
@@ -2295,6 +2318,30 @@ impl<'i> Typer<'i> {
             i += 2;
         }
         interner.intern(Type::HashShape(members, false))
+    }
+
+    /// `generic_hash_pairs_for` (`expression_typer.rb`): the non-shape hash
+    /// literal's `Hash[union(keys), union(values)]` carrier. `elem_ids` is the
+    /// flat assoc list, so every entry contributes its own key and value type;
+    /// the port's `all_assoc == false` forms (a splat or keyword hash) are not
+    /// modelled here and stay bare upstream of the caller.
+    fn generic_hash_literal_type(
+        &self,
+        ast: &LoweredAst,
+        elem_ids: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let mut keys = Vec::with_capacity(elem_ids.len() / 2);
+        let mut values = Vec::with_capacity(elem_ids.len() / 2);
+        for pair in elem_ids.chunks_exact(2) {
+            keys.push(self.type_of(ast, pair[0], env, interner));
+            values.push(self.type_of(ast, pair[1], env, interner));
+        }
+        let key = rigor_types::Algebra::union(interner, &keys);
+        let value = rigor_types::Algebra::union(interner, &values);
+        self.nominal_args(interner, "Hash", vec![key, value])
+            .unwrap_or_else(|| interner.untyped())
     }
 
     /// Type a `.new` call's result as an INSTANCE of the named class — shared by

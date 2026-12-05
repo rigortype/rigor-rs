@@ -626,7 +626,7 @@ impl RbsReturnShape {
 /// sweep that gives an RBS-only decl class (`RBS::Unnamed::ENVClass`,
 /// `Gem::Requirement`) a `ClassId`, so the interned `Nominal`/`Singleton`
 /// round-trips to its display name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RbsConstantShape {
     /// A concrete class instance with retained args: `Float`,
     /// `Array[String]` ⇒ `ClassInstance("Array", [ClassInstance("String", [])])`.
@@ -767,6 +767,12 @@ pub struct OverloadSignature {
     /// string, so an unreadable return never *agrees* with anything — the
     /// conservative direction.
     pub return_form: String,
+    /// The same return type lowered to the structural shape the constant
+    /// translator already retains. `return_form` remains the equality key the
+    /// overload-join consumers read; this tree is additive for callers that
+    /// must mint a union or a parameterized class rather than only compare
+    /// erased heads.
+    pub return_shape: RbsConstantShape,
 }
 
 /// Sentinel for a return type that is only knowable at the CALL SITE: a block
@@ -7443,6 +7449,7 @@ impl Builder {
         let (ret, nilable, ret_instance, ret_self, ret_void, ret_bot) = flat_type_return(ty, ctx);
         let param = retained_param_type(ty, code, ctx, enclosing, b);
         let return_form = normalized_written_form(ty, code, 0);
+        let retained_return_shape = retained_const_type(ty, ctx, enclosing, b);
         let overload = |writer_half: bool| OverloadSignature {
             required_positionals: if writer_half { vec![param.clone()] } else { Vec::new() },
             optional_positionals: Vec::new(),
@@ -7456,6 +7463,7 @@ impl Builder {
             block_required: false,
             type_param_bounds: Vec::new(),
             return_form: return_form.clone(),
+            return_shape: retained_return_shape.clone(),
         };
         let tuple_ret = match ty {
             Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
@@ -10069,6 +10077,7 @@ fn method_overloads(
             block_required: mt.block().is_some_and(|b| b.required()),
             type_param_bounds: bounds,
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
+            return_shape: retained_const_type(&ft.return_type(), ctx, enclosing, b),
         });
     }
     out

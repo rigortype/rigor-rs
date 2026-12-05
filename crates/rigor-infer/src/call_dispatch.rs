@@ -184,9 +184,14 @@ impl<'i> Typer<'i> {
                 // rigor-rs#450: a project-sig declaration answers ahead of
                 // the body fold, resolved lexically — `T.one` inside `module
                 // A` reads `A::T`'s signature, not a toplevel `T`'s fold.
-                if let Some(ty) =
-                    self.project_sig_singleton_return(ast, receiver, name, method, interner)
-                {
+                if let Some(ty) = self.project_sig_singleton_return(
+                    ast,
+                    receiver,
+                    name,
+                    method,
+                    args.is_empty(),
+                    interner,
+                ) {
                     return ty;
                 }
                 if let Some(scalar) = self.source.const_singleton_literal(name, method) {
@@ -303,9 +308,10 @@ impl<'i> Typer<'i> {
             // single-member path owns those) and never `Dynamic`. This is
             // also the `current` half `slot_stored_type` reads for the
             // `h[k] ||= v` record, which `verbatim_slot?` already admits for
-            // every-member-verbatim unions. A union holding any
-            // non-verbatim member declines whole — as `dispatch_union`
-            // declines when any member does — falling through to the same
+            // every-member-verbatim unions. A union holding a non-verbatim
+            // member declines whole — as `dispatch_union` declines when any
+            // member does — apart from the scalar Integer member's core
+            // `Integer#[]` dispatch; otherwise it falls through to the same
             // tiers that decline today.
             if let Some(ty) = self.union_index_read(ast, args[0], recv_ty, env, interner) {
                 return ty;
@@ -412,9 +418,12 @@ impl<'i> Typer<'i> {
                 if self.index.is_qualified_project_sig_class(class_name)
                     && self.index.project_sig_chain_ok(class_name)
                 {
-                    if let Some(ty) =
-                        self.project_sig_singleton_answer(class_name, method, interner)
-                    {
+                    if let Some(ty) = self.project_sig_singleton_answer(
+                        class_name,
+                        method,
+                        args.is_empty(),
+                        interner,
+                    ) {
                         return ty;
                     }
                 }
@@ -714,6 +723,35 @@ impl<'i> Typer<'i> {
 
         // Tier 3 (-ish): resolve receiver class -> method return class.
         if let Some(class_name) = self.index.class_name_of(interner, recv_ty) {
+            // `Array[E]#[]` binds the receiver's element type variable on the
+            // `(int)` overload. The port's flat return table cannot represent
+            // that substitution (and the overload set also carries the Range
+            // slice), so answer the one proven case the union-read residual
+            // needs: a plain positional, value-pinned Integer index. A Range
+            // or imprecise index keeps the existing decline; a project body
+            // for `[]` may answer instead of the core signature.
+            if method == "[]"
+                && args_plain_positional
+                && args.len() == 1
+                && class_name == "Array"
+                && !self.source.project_defines_method_name("[]")
+            {
+                let elem = match interner.get(recv_ty) {
+                    Type::Nominal { args: type_args, .. } if type_args.len() == 1 => {
+                        Some(type_args[0])
+                    }
+                    _ => None,
+                };
+                if let Some(elem) = elem {
+                    let arg_ty = self.type_of(ast, args[0], env, interner);
+                    if matches!(
+                        interner.get(arg_ty),
+                        Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
+                    ) {
+                        return elem;
+                    }
+                }
+            }
             // Reference `MethodDispatcher::ShapeDispatch` (`shape_dispatch.rb`)
             // refinement projections: `Integer#to_s` / `#inspect` (and
             // `Float#to_s`) answer the `decimal-int-string` /
@@ -1611,6 +1649,7 @@ impl<'i> Typer<'i> {
         receiver: NodeId,
         name: &str,
         method: &str,
+        no_args: bool,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let Node::ConstantRead { dynamic_base, self_anchored, rooted, .. } = ast.get(receiver) else {
@@ -1632,7 +1671,7 @@ impl<'i> Typer<'i> {
         if self.refined_class_object_method(ast, site, &qualified, method) {
             return None;
         }
-        self.project_sig_singleton_answer(&qualified, method, interner)
+        self.project_sig_singleton_answer(&qualified, method, no_args, interner)
     }
 
     /// The project-`sig/` answer for `qualified.method`, shared by the
@@ -1646,8 +1685,39 @@ impl<'i> Typer<'i> {
         &self,
         qualified: &str,
         method: &str,
+        no_args: bool,
         interner: &mut Interner,
     ) -> Option<TypeId> {
+        // A union return is invisible to the flat head-class slot. When the
+        // one no-arg overload is unambiguous, lower it through the same
+        // retained structural translator the RBS constant declarations use;
+        // `Array[Integer] | Array[String]` then keeps both type arguments,
+        // which the union element-read dispatch consumes member-wise.
+        if no_args {
+            if let Some(overloads) = self
+                .index
+                .qualified_singleton_method_overloads(qualified, method)
+            {
+                if let [ov] = overloads {
+                    if ov.required_positionals.is_empty()
+                        && ov.optional_positionals.is_empty()
+                        && !ov.has_rest_positionals
+                        && !ov.has_trailing_positionals
+                        && !ov.has_required_keywords
+                        && !ov.block_required
+                        && matches!(
+                            &ov.return_shape,
+                            rigor_index::RbsConstantShape::Union(_)
+                        )
+                    {
+                        if let Some(ty) = self.intern_const_shape(&ov.return_shape, interner)
+                        {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(shapes) = self.index.receiver_singleton_tuple_return(qualified, method) {
             return Some(self.intern_rbs_tuple(&shapes, interner));
         }
