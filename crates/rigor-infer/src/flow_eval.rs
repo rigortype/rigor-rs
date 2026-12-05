@@ -3284,6 +3284,13 @@ impl<'i> Typer<'i> {
         let mut env = base.into_owned();
         let mut touched: Vec<&str> = Vec::new();
         for name in &loop_scopes.names {
+            // Same `GlobalWriterReach` gap as the exception splice below:
+            // a loop-carried global a `def` writes can change across a call
+            // after the loop, so the converged Scope binding is not exact
+            // evidence there.
+            if name.starts_with('$') && loop_scopes.def_written_globals.contains(name) {
+                continue;
+            }
             let (binding, declined) = if name.starts_with("@@") {
                 (scope.cvar(name), false)
             } else if name.starts_with('@') {

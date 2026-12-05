@@ -2475,12 +2475,18 @@ fn exception_closure_mutation_does_not_leave_stale_literal() {
 
 #[test]
 fn exception_def_written_global_keeps_legacy_answer() {
-    // `foo` may write `$g`; until GlobalWriterReach is ported, the
-    // exception splice must not present the pre-call joined union as exact.
+    // `foo` may write `$g`; until GlobalWriterReach is ported, neither the
+    // exception splice nor the loop splice may present the pre-call joined
+    // union as exact.
     let src = b"$g = 1\ndef foo\n  $g = \"s\"\nend\nbegin\n  $g = 2\nrescue\nend\nfoo\n$g.nope\n";
     assert!(
         run(src).iter().all(|d| d.rule_id != CALL_UNDEFINED_METHOD),
         "a def-written global must not keep the pre-call exception union"
+    );
+    let looped = b"$g = 1\ndef foo\n  $g = \"s\"\nend\nwhile x\n  $g = 2\nend\nfoo\n$g.nope\n";
+    assert!(
+        run(looped).iter().all(|d| d.rule_id != CALL_UNDEFINED_METHOD),
+        "a def-written global must not keep the pre-call loop union"
     );
 }
 
