@@ -54,6 +54,7 @@ mod block_call;
 mod body_fixpoint;
 mod call_dispatch;
 mod class_narrowing;
+mod class_operand;
 mod collection_shape;
 mod const_preempt;
 mod dead;

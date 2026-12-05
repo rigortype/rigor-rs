@@ -15,6 +15,7 @@ use crate::{
     collect_flow_writes, indexed_flow_writes,
     widen_flow_writes, TypeEnv, Typer,
 };
+use crate::class_operand::{OperandKind, OperandResolution};
 use crate::flow_writes::{is_shape_mutator, writes_within};
 use crate::reach_index::ReachIndex;
 
@@ -2569,54 +2570,14 @@ impl<'i> Typer<'i> {
         id: NodeId,
         use_span: rigor_parse::Span,
     ) -> Option<String> {
-        let Node::ConstantRead { name, dynamic_base, rooted, .. } = ast.get(id) else {
-            return None;
-        };
-        // A dynamic base (`k::String`, `self::String`, `self.class::String`)
-        // is not a static class: the trailing name is a lenient render, and
-        // the reference's `static_class_name` returns nil (rigor-rs#670). So
-        // does a PARENTHESED operand: `static_class_name` reads the
-        // `ParenthesesNode` itself and answers nil for it (`when (C)` narrows
-        // neither edge upstream — rigor-rs#820), so the id the lowering
-        // unwrapped stays unread in every `lexical_class_name` position this
-        // resolves (`when` condition, `===` receiver).
-        if name.is_empty() || *dynamic_base || ast.paren_unwrapped(id) {
-            return None;
+        // rigor-rs#709: the static/dynamic/rooted sniff and the lexical
+        // shadow walk live in `class_operand`; this consumer keeps only its
+        // own FP-safe mint gate (a project/ancestor shadow never narrows a
+        // Dynamic subject to a project nominal).
+        match self.class_operand(ast, id, use_span, OperandKind::CaseEq) {
+            OperandResolution::Resolved { class, shadowed: false, .. } => Some(class),
+            _ => None,
         }
-        if *rooted {
-            // `lexical_class_name`'s rooted arm keeps the de-rooted spelling
-            // UN-WALKED — `when ::Stat` inside `class File` names top-level
-            // `Stat`, never `File::Stat` (rigor-rs#672). Only a ONE-SEGMENT
-            // top-level project class shadows it: `knows_class`'s leaf key
-            // used to shadow `::M` for a nested `class A; class M`, and
-            // `discovered_decls`'s qualified keys would shadow
-            // `::Outer::Inner` — both are names the rooted operand narrows
-            // to on the oracle (rigor-rs#672 rounds 6–7).
-            if !name.contains("::") && self.source.knows_discovered_decl(name) {
-                return None;
-            }
-            return Some(name.to_string());
-        }
-        let prefix = self.enclosing_prefix(use_span);
-        if self.source.constant_shadowed(name, prefix) {
-            return None;
-        }
-        let resolved = self.resolve_constant_as_written(name, prefix, false);
-        // rigor-rs#817: a spelling left as written names the top level, which
-        // the path walk can preempt through an ancestor head (`include Lib`
-        // with a project `Lib::Digest::SHA256`). The reference narrows to that
-        // other class, so the bundled one is not this guard's class. A bare
-        // name keeps the top level: the guard ladder has no ancestor rung.
-        if resolved == *name
-            && self.toplevel_class_guard_preempted(
-                name,
-                prefix,
-                &self.enclosing_ns_boundaries(use_span),
-            )
-        {
-            return None;
-        }
-        Some(resolved)
     }
 
     /// [`Typer::resolved_static_constant`] for the `is_a?`/`instance_of?` arm,
@@ -2631,58 +2592,13 @@ impl<'i> Typer<'i> {
         id: NodeId,
         use_span: rigor_parse::Span,
     ) -> Option<(String, bool)> {
-        let Node::ConstantRead { name, dynamic_base, rooted, .. } = ast.get(id) else {
-            return None;
-        };
-        // `is_a?((C))` is silent upstream: `rooted_class_predicate_name`
-        // walks the same `static_class_name`, which reads the
-        // `ParenthesesNode` — not the constant — and answers nil
-        // (rigor-rs#820).
-        if name.is_empty() || *dynamic_base || ast.paren_unwrapped(id) {
-            return None;
+        // rigor-rs#709: `class_operand` owns the static spelling, rooted
+        // known-class gate and lexical shadow walk. This adapter keeps the
+        // legacy `(class, mintable)` shape used by the narrowing facts.
+        match self.class_operand(ast, id, use_span, OperandKind::Predicate) {
+            OperandResolution::Resolved { class, mintable, .. } => Some((class, mintable)),
+            OperandResolution::Declined | OperandResolution::Dynamic { .. } => None,
         }
-        if *rooted {
-            // `rooted_class_predicate_name` (upstream #614, rigor-rs#672): a
-            // `::C` operand names the TOP level only — `is_a?(::Stat)` inside
-            // `class File` never narrows to `File::Stat`. It answers `C` when
-            // `class_known_to_scope?` holds — the RBS registry / project
-            // `sig/` (`constant_names_a_known_class`) OR an in-source class
-            // (`knows_discovered_class`, the `discovered_classes` analogue:
-            // `class`/`module` and meta-new writes like `Foo = Struct.new`)
-            // — and DECLINES outright (nil → no fact) when neither surface
-            // owns the name.
-            //
-            // The bundled answer wins the ORDER (rigor-rs#714):
-            // `class_known_to_scope?` is an OR, so an in-source declaration
-            // cannot veto a name the RBS also declares — dependabot's
-            // `module Bundler; class Source; class Git` monkey patch must not
-            // demote `instance_of?(::Bundler::Source::Git)` to assert-only,
-            // or the then-arm loses every row the reference's narrowing
-            // fires. The assert-only demotion stays for names ONLY the
-            // project declares (the unrooted arm's lexical-shadow
-            // `mintable: false`), and `knows_class`'s leaf key stays out of
-            // both arms (`class A; class M` never shadows `::M`,
-            // rigor-rs#672 round 6).
-            if self.constant_names_a_known_class(name) {
-                return Some((name.to_string(), true));
-            }
-            if self.source.knows_discovered_class(name) {
-                return Some((name.to_string(), false));
-            }
-            return None;
-        }
-        let prefix = self.enclosing_prefix(use_span);
-        let resolved = self.resolve_constant_as_written(name, prefix, false);
-        // rigor-rs#817: the preempted top-level spelling is a shadow too (see
-        // `resolved_static_constant`).
-        let shadowed = self.source.constant_shadowed(name, prefix)
-            || (resolved == *name
-                && self.toplevel_class_guard_preempted(
-                    name,
-                    prefix,
-                    &self.enclosing_ns_boundaries(use_span),
-                ));
-        Some((resolved, !shadowed))
     }
 
     /// Resolve a guard constant's SOURCE SPELLING to the qualified key it names,
@@ -2753,25 +2669,17 @@ impl<'i> Typer<'i> {
         use_span: rigor_parse::Span,
     ) -> CaseCond {
         match ast.get(id) {
-            Node::ConstantRead { name, dynamic_base, rooted, .. } => {
-                // `(C)` is UNREAD — `lexical_class_name`'s
-                // `static_class_name` answers nil for the `ParenthesesNode`
-                // itself (rigor-rs#820). The literal arms below stay
-                // paren-transparent by contrast: `when_condition_class`'s
-                // other two sources (`case_equality_target_class`, the
-                // nil/true/false table) and the integer paths all
-                // `unwrap_parens` before they read.
-                if name.is_empty() || *dynamic_base || ast.paren_unwrapped(id) {
-                    return CaseCond::Unread;
-                }
+            Node::ConstantRead { .. } => {
                 // `lexical_class_name` — resolved at the use site's prefix
-                // and NEVER declined: the MEET side reads a class target
-                // where the mint gate would decline a project shadow.
-                if *rooted {
-                    CaseCond::Class(name.to_string())
-                } else {
-                    let prefix = self.enclosing_prefix(use_span);
-                    CaseCond::Class(self.resolve_constant_as_written(name, prefix, false))
+                // and NEVER declined on a project shadow: the MEET side reads
+                // a class target where the Dynamic-subject mint gate would
+                // decline it. The static/parenthesis/rooted sniff itself is
+                // the shared resolver (rigor-rs#709).
+                match self.class_operand(ast, id, use_span, OperandKind::CaseEq) {
+                    OperandResolution::Resolved { class, .. } => CaseCond::Class(class),
+                    OperandResolution::Declined | OperandResolution::Dynamic { .. } => {
+                        CaseCond::Unread
+                    }
                 }
             }
             Node::NilLit { .. } => CaseCond::Class("NilClass".to_string()),

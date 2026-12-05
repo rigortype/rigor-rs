@@ -25,6 +25,7 @@ use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use std::rc::Rc;
 
+use crate::class_operand::{OperandKind, OperandResolution};
 use crate::Typer;
 
 /// One edge's effect on a local's carrier `T`.
@@ -610,12 +611,15 @@ impl<'i> Typer<'i> {
                         // (`rooted_class_predicate_name` answers nil → the
                         // reference builds NO scopes, so the local keeps its
                         // carrier on BOTH edges — rigor-rs#672).
-                        if self.guard_constant(ast, *c, span).is_none()
-                            && (matches!(subject, Subject::Const(..))
-                                || matches!(
-                                    ast.get(*c),
-                                    Node::ConstantRead { rooted: true, .. }
-                                ))
+                        let operand = self.class_operand(ast, *c, span, OperandKind::Predicate);
+                        // A rooted operand nothing owns builds NO scopes on
+                        // the reference, so the carrier survives on both
+                        // edges. A dynamic operand cannot narrow a constant
+                        // subject either; a local still declines through
+                        // `class_edge` exactly as it did before.
+                        if matches!(operand, OperandResolution::Declined)
+                            || (matches!(operand, OperandResolution::Dynamic { .. })
+                                && matches!(subject, Subject::Const(..)))
                         {
                             (Edge::Keep, Edge::Keep)
                         } else {
@@ -624,6 +628,7 @@ impl<'i> Typer<'i> {
                                     ast,
                                     *c,
                                     span,
+                                    OperandKind::Predicate,
                                     method == "instance_of?",
                                     ty,
                                     true,
@@ -634,6 +639,7 @@ impl<'i> Typer<'i> {
                                     ast,
                                     *c,
                                     span,
+                                    OperandKind::Predicate,
                                     method == "instance_of?",
                                     ty,
                                     false,
@@ -650,18 +656,15 @@ impl<'i> Typer<'i> {
                         // still narrows to the (unknown) `Stat` nominal:
                         // `class_edge` resolves it through the rooted
                         // fallback below (rigor-rs#672).
-                        if self.guard_constant(ast, r, span).is_none()
-                            && !matches!(
-                                ast.get(r),
-                                Node::ConstantRead { rooted: true, .. }
-                            )
+                        let operand = self.class_operand(ast, r, span, OperandKind::CaseEq);
+                        if matches!(operand, OperandResolution::Dynamic { .. })
                             && matches!(subject, Subject::Const(..))
                         {
                             (Edge::Keep, Edge::Keep)
                         } else {
                             atom2(
-                                self.class_edge(ast, r, span, false, ty, true, interner, nil_safe_nav),
-                                self.class_edge(ast, r, span, false, ty, false, interner, nil_safe_nav),
+                                self.class_edge(ast, r, span, OperandKind::CaseEq, false, ty, true, interner, nil_safe_nav),
+                                self.class_edge(ast, r, span, OperandKind::CaseEq, false, ty, false, interner, nil_safe_nav),
                             )
                         }
                     }
@@ -756,6 +759,7 @@ impl<'i> Typer<'i> {
         ast: &LoweredAst,
         class_node: NodeId,
         use_span: Span,
+        kind: OperandKind,
         exact: bool,
         ty: TypeId,
         edge: bool,
@@ -778,40 +782,23 @@ impl<'i> Typer<'i> {
             }
             _ => None,
         };
-        let (class, mintable) = match self.guard_constant(ast, class_node, use_span) {
-            Some(x) => x,
-            // `guard_constant` declines a rooted `::C` nothing owns only for
-            // `is_a?`'s `rooted_class_predicate_name` — and that caller
-            // early-returns `Keep` above. Whoever reaches here (`===` /
-            // `case`) follows `lexical_class_name`, which keeps the
-            // de-rooted spelling unconditionally (rigor-rs#672).
-            //
-            // A PARENThesised operand declines it too (`when (C)`, `(C)
-            // === x`, `x.is_a?((C))` — `static_class_name` reads the
-            // `ParenthesesNode` and answers nil, rigor-rs#820) — but where
-            // a rooted decline is unorderable, an UNREAD operand guards
-            // nothing at all: the carrier survives on whichever edge this
-            // is, so `Keep`, not `Other` — except a provably-nil `&.`
-            // carrier, whose truthy edge is still dead (`nil&.is_a?` is
-            // `nil`).
-            None if ast.paren_unwrapped(class_node) => {
+        let (class, mintable) = match self.class_operand(ast, class_node, use_span, kind) {
+            OperandResolution::Resolved { class, mintable, .. } => (class, mintable),
+            // A rooted predicate operand nothing owns builds no scopes on the
+            // reference. Its caller normally keeps both edges before reaching
+            // here; keeping here too makes this total for direct `case`
+            // consumers without re-deriving the rooted sniff.
+            OperandResolution::Declined => return Edge::Keep,
+            // A parenthesised operand is UNREAD (`static_class_name` reads
+            // the `ParenthesesNode` and answers nil, rigor-rs#820): it guards
+            // nothing at all, so the carrier survives on whichever edge this
+            // is — except a provably-nil `&.` carrier, whose truthy edge is
+            // still dead (`nil&.is_a?` is `nil`). A non-parenthesised dynamic
+            // operand is merely undecidable here.
+            OperandResolution::Dynamic { parenthesized: true } => {
                 return if nil_safe_nav && edge { Edge::Empty } else { Edge::Keep };
             }
-            None => match ast.get(class_node) {
-                Node::ConstantRead { name, dynamic_base: false, rooted: true, .. }
-                    if !name.is_empty() =>
-                {
-                    // Unorderable: a rooted `===`/`when` spelling that
-                    // `guard_constant` declined is not a known top-level
-                    // class. Minting it (`mintable: true`) lets
-                    // `class_ordering` treat the leaf as a nested RBS class
-                    // (`Stat` → `File::Stat`) and prove a false Disjoint,
-                    // so `x = [1]; case x; when ::Stat; …; end; x.foo`
-                    // fired after the guard (rigor-rs#672).
-                    (name.to_string(), false)
-                }
-                _ => return Edge::Other,
-            },
+            OperandResolution::Dynamic { parenthesized: false } => return Edge::Other,
         };
         if !mintable {
             // A guard constant the walk cannot mint a class for

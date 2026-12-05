@@ -47,22 +47,9 @@ use std::rc::Rc;
 use rigor_parse::{LoweredAst, Node, NodeId, Span};
 use rigor_types::Interner;
 
+use crate::class_operand::{OperandKind, OperandResolution};
 use crate::flow_writes::{indexed_narrowing_key, IndexedFlow};
 use crate::{TypeEnv, Typer};
-
-/// Which reference function resolves a rooted `::C` class operand
-/// (rigor-rs#672):
-/// - `Predicate` — `rooted_class_predicate_name` (`is_a?` / `kind_of?` /
-///   `instance_of?`): a rooted operand answers `C` only when the top-level
-///   class is known, and the guard DECLINES otherwise.
-/// - `CaseEq` — `lexical_class_name` (`===` / `case` / `in`): the de-rooted
-///   spelling is kept unconditionally, so a rooted static spelling is always
-///   a class operand.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum RootedOperand {
-    Predicate,
-    CaseEq,
-}
 
 /// One local a guard rebinds, with the extent its record drop covers.
 pub(crate) struct RecordGuard {
@@ -144,7 +131,7 @@ impl<'i> Typer<'i> {
                                 Node::BeginRescue { body, .. } => body
                                     .first()
                                     .filter(|&&p| {
-                                        self.static_guard_class(ast, p, RootedOperand::CaseEq)
+                                        self.static_guard_class(ast, p, OperandKind::CaseEq)
                                     })
                                     .map(|&p| ast.get(p).span().1),
                                 _ => None,
@@ -266,14 +253,14 @@ impl<'i> Typer<'i> {
                 ("!", []) => self.guarded_locals_into(ast, *r, out),
                 ("is_a?" | "kind_of?" | "instance_of?", [c]) => {
                     if let Some(name) = local(*r) {
-                        if self.static_guard_class(ast, *c, RootedOperand::Predicate) {
+                        if self.static_guard_class(ast, *c, OperandKind::Predicate) {
                             out.push(name);
                         }
                     }
                 }
                 ("===", [a]) => {
                     if let Some(name) = local(*a) {
-                        let receiver_guards = self.static_guard_class(ast, *r, RootedOperand::CaseEq)
+                        let receiver_guards = self.static_guard_class(ast, *r, OperandKind::CaseEq)
                             || matches!(ast.get(*r), Node::RegexpLit { .. } | Node::Range { .. });
                         if receiver_guards {
                             out.push(name);
@@ -289,30 +276,17 @@ impl<'i> Typer<'i> {
     /// Whether `id` is a class operand the reference's class guard narrows
     /// through: a static constant spelling (`static_class_name`), judged by
     /// `kind`'s rooted rule (rigor-rs#672).
-    fn static_guard_class(&self, ast: &LoweredAst, id: NodeId, kind: RootedOperand) -> bool {
-        let Node::ConstantRead { name, dynamic_base, self_anchored, rooted, .. } = ast.get(id) else {
-            return false;
-        };
-        // A parenthesised operand is not a static spelling either:
-        // `static_class_name` reads the `ParenthesesNode` and answers nil, so
-        // `x.is_a?((C))` / `(C) === x` guard nothing upstream (rigor-rs#820).
-        if name.is_empty() || *dynamic_base || *self_anchored || ast.paren_unwrapped(id) {
-            return false;
-        }
-        if !*rooted {
-            return true;
-        }
-        match kind {
-            RootedOperand::CaseEq => true,
-            RootedOperand::Predicate => {
-                // `class_known_to_scope?`: the RBS registry / project `sig/`
-                // or an in-source top-level class — `class`/`module`
-                // (`knows_class`) or a meta-new write (`Foo = Struct.new`,
-                // `discovered_classes`' other half).
-                self.constant_names_a_known_class(name)
-                    || self.source.knows_discovered_class(name)
-            }
-        }
+    fn static_guard_class(&self, ast: &LoweredAst, id: NodeId, kind: OperandKind) -> bool {
+        // Record invalidation needs only whether the operand is a class the
+        // selected reference entry point reads at all. The operand's own span
+        // is the use span here: an unrooted spelling resolves or falls back
+        // rather than declining, so the lexical answer never changes this
+        // boolean; the rooted known-class gate is position-independent.
+        let use_span = ast.get(id).span();
+        matches!(
+            self.class_operand(ast, id, use_span, kind),
+            OperandResolution::Resolved { .. }
+        )
     }
 
     /// [`RecordGuard`]s applied to the env a site reads: every record a
