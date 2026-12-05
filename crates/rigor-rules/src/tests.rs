@@ -4503,6 +4503,38 @@ fn atm_singleton_base_surface_method_defined_fires() {
     assert!(atm_diags(b"String.method_defined?(:x)\n").is_empty());
 }
 
+/// The same base-surface row through the QUALIFIED singleton-overload lookup:
+/// a namespaced project-sig class object is still a `Class` instance.
+#[test]
+fn atm_project_sig_qualified_singleton_base_surface_method_defined_fires() {
+    let sig = "module App\n  class Svc\n  end\nend\n";
+    let diags = run_with_project_sig(
+        "atm-qualified-method-defined",
+        sig,
+        b"App::Svc.method_defined?(1)\n",
+    );
+    let atm: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_ARGUMENT_TYPE_MISMATCH)
+        .collect();
+    assert_eq!(atm.len(), 1, "expected one ATM, got {diags:?}");
+    assert_eq!(atm[0].receiver_type.as_deref(), Some("App::Svc"));
+    assert_eq!(
+        atm[0].message,
+        "argument type mismatch at `method_defined?' on App::Svc: expected Symbol | ::string | interned, got 1"
+    );
+}
+
+/// A module object is an instance of `Module`, not `Class`; the fallback must
+/// read the module object's own base chain rather than blindly using `Class`.
+#[test]
+fn atm_module_object_base_surface_method_defined_fires() {
+    let d = atm_diags(b"Math.method_defined?(1)\n");
+    assert_eq!(d.len(), 1, "expected one ATM, got {d:?}");
+    assert_eq!(d[0].receiver_type.as_deref(), Some("Math"));
+    assert!(atm_diags(b"Math.method_defined?(:x)\n").is_empty());
+}
+
 #[test]
 fn atm_silent_non_plain_positional_args() {
     // A splat / bare-keyword argument makes the call non-plain-positional;
