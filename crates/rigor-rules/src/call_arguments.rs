@@ -162,22 +162,26 @@ fn argument_check_eligible(ov: &OverloadSignature) -> bool {
 
 /// Whether a parameter type is FAITHFULLY translatable to a concrete class check
 /// with NO interface degradation — the gate the single-overload non-nil channel
-/// needs so it matches the reference's `translate_param_type` → `Acceptance`
-/// (which degrades a `type` alias / `interface` param to `untyped` ⇒ skip). A
+/// needs so it matches the reference's `translate_param_type` → `Acceptance`. A
 /// `ClassInstance` (`String`) is faithful; a union of faithful members is; a
-/// bare `Alias` (`string`) / `Interface` (`_ToStr`) / `Other` is NOT (the
-/// translator would hand the acceptance engine a `Dynamic`, which never refutes,
-/// so `"abc".center("s")` — param `int` — stays silent). `Optional(T)` translates
-/// to `union(T, nil)` (`translate_optional`) — never Dynamic — so it is faithful
-/// exactly when its inner type is (an unfaithful inner yields a Dynamic union
-/// member that gradually admits everything, so declining there is outcome-equal).
+/// bare `Interface` (`_ToStr`) / `Other` is NOT (the translator would hand the
+/// acceptance engine a `Dynamic`, which never refutes, so `"abc".center("s")` —
+/// param `int`, whose expansion contains `_ToInt` — stays silent). At the
+/// v0.4.8 pin the reference's translator expands a `type` alias before
+/// translating it (#529), so `Alias` is admitted here and
+/// [`translated_param_accepts`] decides the expansion: an interface or
+/// unresolvable alias still answers gradual-accept, while `type mine = String`
+/// carries the static evidence that rejects an Integer (rigor-rs#812).
+/// `Optional(T)` translates to `union(T, nil)` (`translate_optional`) — never
+/// Dynamic — so it is faithful exactly when its inner type is (an unfaithful
+/// inner yields a Dynamic union member that gradually admits everything, so
+/// declining there is outcome-equal).
 fn is_faithful_param(t: &RetainedParamType) -> bool {
     match t {
-        RetainedParamType::ClassInstance(..) => true,
+        RetainedParamType::ClassInstance(..) | RetainedParamType::Alias(..) => true,
         RetainedParamType::Union(members) => members.iter().all(is_faithful_param),
         RetainedParamType::Optional(inner) => is_faithful_param(inner),
-        RetainedParamType::Alias(..)
-        | RetainedParamType::Interface(..)
+        RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => false,
@@ -590,14 +594,48 @@ fn translated_param_accepts(
     param: &RetainedParamType,
     arg_class: &str,
 ) -> bool {
+    translated_param_accepts_depth(index, param, arg_class, 0)
+}
+/// The depth-bounded worker for [`translated_param_accepts`]. This is the
+/// single-overload channel's translation semantics, not the multi-overload
+/// `rbs_type_accepts_arg?` walk: a `type` alias expands (with its generic
+/// arguments substituted, matching the reference loader's `expand_type_alias`),
+/// while an `Interface` translates to `untyped` and therefore accepts. That
+/// distinction is load-bearing — `type mine = String` rejects `1`, while core
+/// `string`/`int` keep their interface arm gradual and do not (rigor-rs#812).
+fn translated_param_accepts_depth(
+    index: &CoreIndex,
+    param: &RetainedParamType,
+    arg_class: &str,
+    depth: usize,
+) -> bool {
     match param {
         RetainedParamType::Optional(inner) => {
-            arg_class == "NilClass" || translated_param_accepts(index, inner, arg_class)
+            arg_class == "NilClass" || translated_param_accepts_depth(index, inner, arg_class, depth)
         }
         RetainedParamType::Union(members) => members
             .iter()
-            .any(|m| translated_param_accepts(index, m, arg_class)),
-        _ => index.param_accepts_arg_class(param, arg_class),
+            .any(|m| translated_param_accepts_depth(index, m, arg_class, depth)),
+        RetainedParamType::Alias(name, args) => {
+            if depth >= 8 {
+                return true;
+            }
+            match expand_alias(name, args, index) {
+                Some(expanded) => {
+                    translated_param_accepts_depth(index, &expanded, arg_class, depth + 1)
+                }
+                None => true,
+            }
+        }
+        RetainedParamType::ClassInstance(..) => index.param_accepts_arg_class(param, arg_class),
+        // Still-conservative shapes: an interface is the reference translator's
+        // `untyped`; tuple/record/proc/singleton/bool heads are #812's remaining
+        // structural-acceptance slice and must keep admitting here until they
+        // are modeled rather than borrowing the multi-overload class walk.
+        RetainedParamType::Interface(..)
+        | RetainedParamType::Variable(_)
+        | RetainedParamType::Tuple(_)
+        | RetainedParamType::Other(_) => true,
     }
 }
 

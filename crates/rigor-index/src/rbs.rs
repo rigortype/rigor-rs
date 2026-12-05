@@ -4056,12 +4056,38 @@ impl CoreData {
         if !complete {
             return None;
         }
-        chain.iter().find_map(|anc| {
+        if let Some(ov) = chain.iter().find_map(|anc| {
             self.qualified
                 .get(anc)
                 .and_then(|e| e.singleton_method_overloads.get(method))
                 .map(|ov| ov.as_slice())
-        })
+        }) {
+            return Some(ov);
+        }
+
+        // The qualified twin of [`Self::singleton_method_overloads`]'s base
+        // fallback (rigor-rs#812): a namespaced project class object is still
+        // a `Class` instance, so `App::Svc.method_defined?` reaches
+        // `Module#method_defined?`. Decline when any own-surface member or an
+        // unresolved/unbuildable `extend` may shadow that base method.
+        if self.qualified_singleton_on_chain(&chain, method, 0) {
+            return None;
+        }
+        let mut surface_complete = complete;
+        for &anc in &chain {
+            if let Some(entry) = self.qualified.get(anc) {
+                for (w, ctx) in &entry.extends_written {
+                    if !self.extend_surface_complete(w, ctx) {
+                        surface_complete = false;
+                    }
+                }
+            }
+        }
+        if !surface_complete {
+            return None;
+        }
+        let is_module = self.qualified.get(qname).is_some_and(|e| e.is_module);
+        self.base_singleton_method_overloads(is_module, method)
     }
 
     // -- Issue #168: project-signature receiver dispatch --------------------
@@ -4838,7 +4864,37 @@ impl CoreData {
             }
             cur = entry.superclass;
         }
-        None
+
+        // A class object is itself an instance of `Class` (a module object of
+        // `Module`), so after the class's own singleton surface the ATM lookup
+        // falls through to that base INSTANCE surface — `String.method_defined?`
+        // reads `Module#method_defined?` here (rigor-rs#812). The fallback is
+        // admitted only when the own singleton surface is complete and does not
+        // otherwise declare the method: an `extend`ed module, singleton alias,
+        // or attr-generated method may sit between the own chain and the base
+        // surface in Ruby's lookup order, and guessing past it can invert the
+        // zero-FP side.
+        let (found_on_own_surface, own_surface_complete) = self.singleton_lookup(class_name, method);
+        if found_on_own_surface || !own_surface_complete {
+            return None;
+        }
+        let is_module = self.classes.get(class_name).is_some_and(|e| e.is_module);
+        self.base_singleton_method_overloads(is_module, method)
+    }
+
+    /// The base-instance overloads a class or module object sees as an object:
+    /// `Class` for a class object, `Module` for a module object (Ruby's
+    /// `String.class == Class`, `Math.class == Module`). `method_overloads`
+    /// then walks the ordinary instance ancestry (`Class < Module < Object`,
+    /// or `Module < Object`). `None` on the substrate's own conservative
+    /// declines — never a guess.
+    fn base_singleton_method_overloads(
+        &self,
+        receiver_is_module: bool,
+        method: &str,
+    ) -> Option<&[OverloadSignature]> {
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        self.method_overloads(base, method)
     }
 
     /// The right-hand side of a `type` alias, one level deep, or `None` if the
