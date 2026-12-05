@@ -1285,7 +1285,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             );
             let arm_entry_base = widened.as_ref().unwrap_or(entry);
             let rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
-            let (ty, arm_scope) = self.eval_branch_or_nil(&clause.body, &rescue_scope);
+            // `retry_scope_recorder` (:3269): the entry scope of each `retry`
+            // the chain reaches is a scope control carries back into the
+            // primary body. The edge frame stays installed over the arm for
+            // exactly that record — it cannot record raise points here,
+            // because the frame holds only primary-body nodes.
+            let (ty, arm_scope) = self.with_raise_frame(edge, None, |evaluator| {
+                evaluator.eval_branch_or_nil(&clause.body, &rescue_scope)
+            });
             if let Some(edge) = edge {
                 if edge.borrow().retrying_arms.contains(&clause.span) {
                     edge.borrow_mut().retry_scopes.push(arm_scope.clone());
