@@ -1937,6 +1937,29 @@ fn block_param_shadows_outer_local_in_value_position() {
     );
 }
 
+/// rigor-rs#493: at file scope, a captured local written anywhere inside an
+/// unentered `super` closure reads `Dynamic[top]` throughout that closure on
+/// the reference (`closure_scope`). The widening is structural: a use after
+/// the closure still reads the outer binding, and a captured use in a closure
+/// that does not write the local must still fire.
+#[test]
+fn unentered_super_closure_widened_written_capture_at_top_level() {
+    assert!(run(b"c = [1]; super { c.nope; c = [2] }\n").is_empty());
+    assert!(run(b"x = true; c = [1]; super { if x; c.nope; c = [2]; end }\n").is_empty());
+    assert!(run(b"c = [1]; super { c.nope; [1].each { c = [2] } }\n").is_empty());
+    assert!(run(b"c = [1]; super(-> { c.nope; c = [2] })\n").is_empty());
+    assert!(run(b"c = [1]; super() { c.nope; c = [2] }\n").is_empty());
+
+    let diags = run(b"c = [1]; super { c.nope }\n");
+    assert_eq!(diags.len(), 1, "a closure that writes `c` nowhere must still fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+
+    let diags = run(b"c = [1]; super { c.nope; c = [2] }; c.nope\n");
+    assert_eq!(diags.len(), 1, "only the use after the closure may fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for [1]");
+}
+
 #[test]
 fn dead_assignment_nested_def_isolation() {
     // An OUTER write read only by an INNER def is a closure capture? No — a

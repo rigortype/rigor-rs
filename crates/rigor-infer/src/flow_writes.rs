@@ -1173,6 +1173,23 @@ pub fn closure_shadow_scopes(ast: &LoweredAst) -> Vec<(HashSet<NodeId>, Vec<Stri
     scopes
 }
 
+/// Every UNENTERED-closure widening scope — `(structural body descendants,
+/// widened names)` — for use-site lookups outside the flow passes
+/// (rigor-rs#493). A `super` / forwarding-`super` block, or a lambda in a
+/// never-evaluated operand, rebinds every enclosing local it writes to
+/// `Dynamic[top]` in the reference's `closure_scope`. The lowering records
+/// those names on each outermost recovered child; the widening applies to
+/// that child's whole structural subtree, exactly like
+/// [`closure_shadow_scopes`]'s bound-name shadow.
+pub fn closure_widened_scopes(ast: &LoweredAst) -> Vec<(HashSet<NodeId>, Vec<String>)> {
+    ast.iter()
+        .filter_map(|(id, _)| {
+            let widened = ast.closure_widened_names(id);
+            (!widened.is_empty()).then(|| (descendants_of(ast, &[id]), widened.to_vec()))
+        })
+        .collect()
+}
+
 /// The local names a literal block binds — `block_locals` ∪ `block_params`
 /// ([`closure_shadow_scopes`]'s name set), for the flow passes that seed a
 /// block body's env from the outer bindings: a bound name must not carry its

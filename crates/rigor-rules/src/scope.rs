@@ -109,12 +109,20 @@ pub(crate) fn span_within(inner: rigor_parse::Span, outer: rigor_parse::Span) ->
 /// rows decline where the reference would fire on the parameter's element
 /// type. Membership is STRUCTURAL (`closure_shadow_scopes`, the #166 heredoc
 /// lesson), not span containment.
+///
+/// rigor-rs#493 adds the unentered-closure half of the same scope index: a
+/// `super` / forwarding-`super` block, or a lambda in a never-evaluated
+/// operand, rebinds every enclosing local it writes to `Dynamic[top]`
+/// (`closure_scope`). Those names are not closure locals, but the use-site
+/// floor is the same, so their structural scopes ride the same table
+/// (`closure_widened_scopes`).
 pub(crate) struct ScopedEnv {
     flow: rigor_infer::CheckFlow,
     gate_top: rigor_infer::TypeEnv,
     empty: rigor_infer::TypeEnv,
     method_bodies: Vec<rigor_parse::Span>,
-    /// `(body descendant ids, bound names)` per literal block/lambda.
+    /// `(body descendant ids, shadowed names)` per literal block/lambda and
+    /// per unentered closure's recovered children.
     closures: Vec<(std::collections::HashSet<rigor_parse::NodeId>, Vec<String>)>,
     /// Every local a `when` test writes ([`case_condition_writes`]).
     case_condition_writes: Vec<CaseConditionWrite>,
@@ -124,13 +132,15 @@ pub(crate) struct ScopedEnv {
 impl ScopedEnv {
     pub(crate) fn build(typer: &Typer, ast: &LoweredAst, interner: &mut Interner) -> Self {
         let method_bodies = rigor_infer::method_body_spans(ast);
+        let mut closures = rigor_infer::closure_shadow_scopes(ast);
+        closures.extend(rigor_infer::closure_widened_scopes(ast));
         ScopedEnv {
             flow: typer.build_toplevel_check_flow(ast, interner),
             gate_top: typer.build_toplevel_env(ast, interner),
             empty: rigor_infer::TypeEnv::new(),
             case_condition_writes: case_condition_writes(ast, &method_bodies),
             method_bodies,
-            closures: rigor_infer::closure_shadow_scopes(ast),
+            closures,
             untyped: interner.untyped(),
         }
     }
