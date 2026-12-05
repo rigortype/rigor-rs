@@ -1,0 +1,61 @@
+{
+  "fixture": "harness/corpus/188_project_sig_union_reads.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 7,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 10,
+      "column": 13,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 13,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 16,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 19,
+      "column": 13,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 22,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 27,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 30,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    }
+  ]
+}
