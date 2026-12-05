@@ -691,6 +691,40 @@ impl Scope {
         }
     }
 
+    /// Whether the scope carries any indexed or method-chain narrowing fact —
+    /// the `begin_fact_collector` gate (statement_evaluator.rb:3043): no facts,
+    /// no raise-point filtering to do.
+    pub(crate) fn has_indexed_or_chain_facts(&self) -> bool {
+        !self.fields.indexed_narrowings.is_empty() || !self.fields.method_chain_narrowings.is_empty()
+    }
+
+    /// `clause_fact_scope` (statement_evaluator.rb:3028, issue #2691): a fact
+    /// the entry scope holds survives into a rescue clause only where EVERY
+    /// scope the body can raise from still binds the identical type. TypeId
+    /// equality is the interned analogue of the reference's `equal?` — a
+    /// re-narrowed or re-joined fact is a new object and drops, the
+    /// conservative side.
+    pub(crate) fn raise_fact_filtered(&self, raise_scopes: &[Scope]) -> Self {
+        if !self.has_indexed_or_chain_facts() {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.indexed_narrowings.retain(|key, ty| {
+            raise_scopes
+                .iter()
+                .all(|point| point.fields.indexed_narrowings.get(key) == Some(ty))
+        });
+        fields.method_chain_narrowings.retain(|key, ty| {
+            raise_scopes
+                .iter()
+                .all(|point| point.fields.method_chain_narrowings.get(key) == Some(ty))
+        });
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// ADR-0038's decline bit. S4 sets it when evaluation reaches a construct
     /// outside the straight-line/branch core rather than inventing its edges.
     pub(crate) fn with_declined(&self) -> Self {

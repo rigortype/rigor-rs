@@ -170,13 +170,31 @@ pub struct Evaluation {
 
 /// Evaluate `ast`'s root in shadow from an empty S3 scope. `typer` is the
 /// existing expression typer used where the reference's default arm reads
-/// `scope.type_of`; it is not a consumer of the new table.
+/// `scope.type_of`; it is not a consumer of the new table. This is the
+/// SHADOW HARNESS entry point: every shadow machine (loops, exceptions) is
+/// on. Production consumers must not call it — since S8 they share the loop
+/// machine through [`evaluate_program_without_exception_shadow`], and S9's
+/// exception flow is theirs only when S10 switches them.
 pub fn evaluate_program(
     ast: &LoweredAst,
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
-    evaluate_program_with_loop_shadow(ast, typer, interner, true)
+    evaluate_program_with_shadow(ast, typer, interner, true, true)
+}
+
+/// The production scope-reader evaluation under the S8 loop-consumer
+/// switch: the loop machine is on (S8 switched those consumers) but the
+/// exception machine stays dark — S9 is `Kind: neutral`, so a `begin` /
+/// rescue modifier still takes the pre-S9 declined/default arm here exactly
+/// as it does on master. S10 owns flipping `exception_shadow` for these
+/// readers.
+pub(crate) fn evaluate_program_without_exception_shadow(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+) -> Evaluation {
+    evaluate_program_with_shadow(ast, typer, interner, true, false)
 }
 
 /// The production scope-reader evaluation. S6's readers consume the
@@ -190,14 +208,15 @@ pub(crate) fn evaluate_program_without_loop_shadow(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
-    evaluate_program_with_loop_shadow(ast, typer, interner, false)
+    evaluate_program_with_shadow(ast, typer, interner, false, false)
 }
 
-fn evaluate_program_with_loop_shadow(
+fn evaluate_program_with_shadow(
     ast: &LoweredAst,
     typer: &Typer<'_>,
     interner: &mut Interner,
     loop_shadow: bool,
+    exception_shadow: bool,
 ) -> Evaluation {
     let seed = Scope::new(interner);
     let mut evaluator = Evaluator {
@@ -212,7 +231,7 @@ fn evaluate_program_with_loop_shadow(
         unmodeled_effects: HashMap::new(),
         record_scopes: true,
         loop_shadow,
-        exception_shadow: loop_shadow,
+        exception_shadow,
         raise_frames: Vec::new(),
         next_scope_sink: None,
         break_scope_sink: None,
@@ -963,6 +982,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     fn with_raise_frame<R>(
         &mut self,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+        collector: Option<&Rc<RefCell<exception_flow::BodyRaiseScopes>>>,
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let depth = self.raise_frames.len();
@@ -970,9 +990,45 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.raise_frames
                 .push(exception_flow::RaiseFrame::Retry(Rc::clone(edge)));
         }
+        if let Some(collector) = collector {
+            self.raise_frames
+                .push(exception_flow::RaiseFrame::Body(Rc::clone(collector)));
+        }
         let result = run(self);
         self.raise_frames.truncate(depth);
         result
+    }
+
+    /// `begin_fact_collector` (statement_evaluator.rb:3043, issue #2691): the
+    /// raise-point set one primary-body evaluation collects for the clause
+    /// entry's fact filter, or `None` when there is no rescue clause, no
+    /// body, or no indexed/method-chain fact a raise-point write could
+    /// invalidate. The frame walk is skipped unless a fact could drop, so a
+    /// `begin` whose entry binds none pays nothing.
+    fn begin_fact_collector(
+        &self,
+        main_body: &[NodeId],
+        has_rescue: bool,
+        entry: &Scope,
+        edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+    ) -> Option<Rc<RefCell<exception_flow::BodyRaiseScopes>>> {
+        if !has_rescue || main_body.is_empty() || !entry.has_indexed_or_chain_facts() {
+            return None;
+        }
+        let frame = if let Some(edge) = edge {
+            edge.borrow().frame.clone()
+        } else {
+            let mut frame = HashSet::new();
+            let mut writes = HashSet::new();
+            for &stmt in main_body {
+                exception_flow::walk_primary_frame(self.ast, stmt, true, &mut frame, &mut writes);
+            }
+            frame
+        };
+        Some(Rc::new(RefCell::new(exception_flow::BodyRaiseScopes {
+            frame,
+            raise_scopes: Vec::new(),
+        })))
     }
 
     fn forget_last_line_if_may_set(&self, scope: &Scope, body: &[NodeId]) -> Scope {
@@ -1053,6 +1109,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             entry = self.forget_guard_if_rebinds(&entry, body);
         }
         let rescue_entry = self.rescue_entry_scope(&entry, main_body);
+        let collector = self.begin_fact_collector(main_body, !clauses.is_empty(), &rescue_entry, edge.as_ref());
 
         let (mut primary_type, mut primary_scope) = self.eval_begin_primary_under(
             main_body,
@@ -1062,17 +1119,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             clauses,
             &entry,
             edge.as_ref(),
+            collector.as_ref(),
         );
         let writes = if edge.is_none() {
             Some(exception_flow::clause_writes(self.ast, main_body))
         } else {
             None
         };
+        let raise_scopes = collector.as_ref().map(|c| c.borrow().raise_scopes.clone());
         let mut rescue_chain = self.collect_rescue_chain_results(
             clauses,
             &rescue_entry,
             edge.as_ref(),
             writes.as_ref(),
+            raise_scopes.as_deref(),
         );
 
         if let Some(edge) = edge.as_ref() {
@@ -1143,12 +1203,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         clauses: &[rigor_parse::RescueClause],
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
+        collector: Option<&Rc<RefCell<exception_flow::BodyRaiseScopes>>>,
     ) -> (TypeId, Scope) {
-        let (body_type, body_scope) = self.with_raise_frame(edge, |evaluator| {
+        let (body_type, body_scope) = self.with_raise_frame(edge, collector, |evaluator| {
             evaluator.eval_statements(main_body, entry)
         });
         if let Some(edge) = edge {
             edge.borrow_mut().raise_scopes.push(body_scope.clone());
+        }
+        if let Some(collector) = collector {
+            collector.borrow_mut().raise_scopes.push(body_scope.clone());
         }
         if has_else {
             let else_body = begin_else_body(body, main_body, ensure_body, clauses);
@@ -1171,6 +1235,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
     ) -> (TypeId, Scope, Vec<RescueArm>) {
+        let collector = self.begin_fact_collector(main_body, !clauses.is_empty(), entry, edge);
         let (primary_type, primary_scope) = self.eval_begin_primary_under(
             main_body,
             body,
@@ -1179,8 +1244,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             clauses,
             entry,
             edge,
+            collector.as_ref(),
         );
-        let chain = self.collect_rescue_chain_results(clauses, entry, edge, None);
+        let raise_scopes = collector.as_ref().map(|c| c.borrow().raise_scopes.clone());
+        let chain = self.collect_rescue_chain_results(clauses, entry, edge, None, raise_scopes.as_deref());
         (primary_type, primary_scope, chain)
     }
 
@@ -1194,7 +1261,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
         writes: Option<&exception_flow::ClauseWrites>,
+        raise_scopes: Option<&[Scope]>,
     ) -> Vec<RescueArm> {
+        // Issue #2691's `clause_fact_scope`: the entry keeps only the indexed
+        // and method-chain facts every raise point of the primary body still
+        // binds verbatim — a write on a branch that then raises never reaches
+        // the body's exit scope, so the fall-through exit alone cannot filter.
+        let filtered;
+        let entry = if let Some(raise_scopes) = raise_scopes {
+            filtered = entry.raise_fact_filtered(raise_scopes);
+            &filtered
+        } else {
+            entry
+        };
         let mut results = Vec::new();
         for clause in clauses {
             let widened = exception_flow::widen_clause_entry(
@@ -1637,7 +1716,21 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             sources.extend(clause.exceptions.iter().copied());
             sources.extend(clause.body.iter().copied());
         }
-        let writes = exception_flow::clause_writes(self.ast, &sources);
+        let mut writes = exception_flow::clause_writes(self.ast, &sources);
+        // The reference census walks each whole RescueNode, whose `=>`
+        // target is a write node (`rescue => e` writes `e`). The lowered
+        // clause keeps the target as metadata rather than a node, so count
+        // the local/ivar reference writes here — a name the ensure mentions
+        // then widens exactly as the reference widens it.
+        for clause in clauses {
+            if let Some(name) = &clause.bound_name {
+                writes.count_write(name);
+            }
+            if let rigor_parse::RescueReference::Ivar(name) = &clause.reference {
+                writes.count_write(name);
+            }
+        }
+        writes.finish();
         let widened = exception_flow::widen_clause_entry(
             self.ast,
             exit_scope,

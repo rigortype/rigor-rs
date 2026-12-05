@@ -255,7 +255,7 @@ fn collect_retries(ast: &LoweredAst, node: NodeId, found: &mut HashSet<NodeId>) 
 /// lambdas are outside the primary frame (their locals can shadow), while
 /// their writes still count: a block may rebind an outer local. Defs and
 /// class/module bodies run nothing here.
-fn walk_primary_frame(
+pub(crate) fn walk_primary_frame(
     ast: &LoweredAst,
     node: NodeId,
     in_frame: bool,
@@ -370,16 +370,31 @@ impl ClauseWrites {
 /// `ClauseWidening.writes` over lowered statement lists. Nested defs and
 /// class/module bodies are scope boundaries; blocks are not, because a block
 /// may rebind an outer local.
+impl ClauseWrites {
+    /// One extra write of `name` the lowered tree does not carry as a node —
+    /// a rescue clause's `=>` reference target, which the reference census
+    /// sees because Prism's RescueNode holds the target node.
+    pub(crate) fn count_write(&mut self, name: &str) {
+        self.names.insert(name.to_string());
+        *self.counts.entry(name.to_string()).or_insert(0) += 1;
+    }
+
+    /// Recompute the repeated-write set after [`Self::count_write`] additions.
+    pub(crate) fn finish(&mut self) {
+        self.repeated = self
+            .counts
+            .iter()
+            .filter_map(|(name, count)| (*count > 1).then_some(name.clone()))
+            .collect();
+    }
+}
+
 pub(crate) fn clause_writes(ast: &LoweredAst, sources: &[NodeId]) -> ClauseWrites {
     let mut writes = ClauseWrites::default();
     for &source in sources {
         count_clause_writes(ast, source, &mut writes);
     }
-    writes.repeated = writes
-        .counts
-        .iter()
-        .filter_map(|(name, count)| (*count > 1).then_some(name.clone()))
-        .collect();
+    writes.finish();
     writes
 }
 

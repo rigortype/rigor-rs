@@ -25,7 +25,10 @@ use rigor_types::{Interner, Type, TypeId};
 
 use crate::{
     Typer,
-    evaluator::{LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program, evaluate_program_without_loop_shadow},
+    evaluator::{
+        LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_without_exception_shadow,
+        evaluate_program_without_loop_shadow,
+    },
     narrowing::type_of_in_scope,
 };
 
@@ -51,7 +54,7 @@ pub fn scope_readings(
     interner: &mut Interner,
 ) -> ScopeReadings {
     let evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
-        evaluate_program(ast, typer, interner)
+        evaluate_program_without_exception_shadow(ast, typer, interner)
     } else {
         evaluate_program_without_loop_shadow(ast, typer, interner)
     };
