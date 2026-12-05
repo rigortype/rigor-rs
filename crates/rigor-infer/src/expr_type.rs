@@ -1138,7 +1138,7 @@ impl<'i> Typer<'i> {
         // literal tuples has no such evidence and keeps declining — the
         // safe side for a construct whose upstream union dispatch is not
         // otherwise ported.
-        if !self.type_carries_dynamic(content, interner) {
+        if !Self::type_carries_dynamic(content, interner) {
             return None;
         }
         let arg_ty = self.type_of(ast, arg, env, interner);
@@ -1150,23 +1150,23 @@ impl<'i> Typer<'i> {
         }))
     }
 
-    fn type_carries_dynamic(&self, ty: TypeId, interner: &Interner) -> bool {
+    fn type_carries_dynamic(ty: TypeId, interner: &Interner) -> bool {
         match interner.get(ty) {
             Type::Dynamic(_) => true,
             Type::Union(members) => members
                 .iter()
-                .any(|&member| self.type_carries_dynamic(member, interner)),
+                .any(|&member| Self::type_carries_dynamic(member, interner)),
             Type::Nominal { args, .. } => args
                 .iter()
-                .any(|&arg| self.type_carries_dynamic(arg, interner)),
+                .any(|&arg| Self::type_carries_dynamic(arg, interner)),
             Type::Tuple(elements) => elements
                 .iter()
-                .any(|&element| self.type_carries_dynamic(element, interner)),
+                .any(|&element| Self::type_carries_dynamic(element, interner)),
             Type::HashShape(members, _) => members
                 .iter()
-                .any(|member| self.type_carries_dynamic(member.value, interner)),
+                .any(|member| Self::type_carries_dynamic(member.value, interner)),
             Type::Refined { base, .. } | Type::Difference { base, .. } => {
-                self.type_carries_dynamic(*base, interner)
+                Self::type_carries_dynamic(*base, interner)
             }
             _ => false,
         }

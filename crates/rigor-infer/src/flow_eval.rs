@@ -10800,10 +10800,13 @@ fn collect_retry_derived_orders(
         .filter(|(span, ..)| retry_span.0 <= span.0 && span.1 <= retry_span.1)
         .map(|(_, name, ..)| name.clone())
         .collect();
-    edge_names.extend(indexed.alias_mutations.iter().filter_map(|mutation| {
-        (retry_span.0 <= mutation.span.0 && mutation.span.1 <= retry_span.1)
-            .then(|| mutation.name.clone())
-    }));
+    edge_names.extend(
+        indexed
+            .alias_mutations
+            .iter()
+            .filter(|mutation| retry_span.0 <= mutation.span.0 && mutation.span.1 <= retry_span.1)
+            .map(|mutation| mutation.name.clone()),
+    );
     if edge_names.is_empty() {
         return RetryDerivedOrders::default();
     }
