@@ -2824,12 +2824,45 @@ impl<'i> Typer<'i> {
             }
         }
         let record_guards = self.collect_record_guards(ast, &indexed);
-        // ADR-0047 S8: one evaluation with the loop machine on serves every
-        // loop-carried read. The census walks the file once either way, so a
-        // loop-free file never pays for the evaluation.
-        let loop_scopes = if crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT {
+        // ADR-0047 S8/S10: one evaluator walk serves both loop-carried and
+        // exception-carried reads. Each census walks the file once either
+        // way, so a file with neither construct never pays for evaluation.
+        let loop_scopes = if crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT
+            || crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT
+        {
             let census = loop_census(ast);
-            if census.has_loops {
+            let exceptions = if crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT {
+                let mutation_writes: Vec<(rigor_parse::Span, String)> = effects.mutations
+                    .iter()
+                    .map(|(span, name, ..)| (*span, name.clone()))
+                    .collect();
+                let sigilled_writes = self.sigilled_writes(ast);
+                exception_census(
+                    ast,
+                    &effects.rebinds,
+                    &mutation_writes,
+                    sigilled_writes.as_slice(),
+                    &census.closure_spans,
+                )
+            } else {
+                ExceptionCensus {
+                    names: HashSet::new(),
+                    spans: Vec::new(),
+                }
+            };
+            // A captured write inside a non-`Kernel#loop` closure is S12
+            // write-back machinery the evaluator still does not run. As in
+            // the loop census, those names stay with the legacy answer
+            // rather than reading a scope the closure never updated.
+            let mut exceptions = exceptions;
+            for name in &census.closure_written {
+                exceptions.names.remove(name);
+            }
+            let use_loops =
+                crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT && census.has_loops;
+            let use_exceptions = crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT
+                && !exceptions.spans.is_empty();
+            if use_loops || use_exceptions {
                 let evaluation = crate::evaluator::evaluate_program_for_consumers(ast, self, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
                     .table
@@ -2840,7 +2873,17 @@ impl<'i> Typer<'i> {
                 Some(LoopScopes {
                     table: evaluation.table,
                     spans,
-                    names: census.carried,
+                    names: if use_loops { census.carried } else { HashSet::new() },
+                    exception_names: if use_exceptions {
+                        exceptions.names
+                    } else {
+                        HashSet::new()
+                    },
+                    exception_spans: if use_exceptions {
+                        exceptions.spans
+                    } else {
+                        Vec::new()
+                    },
                     closure_spans: census.closure_spans,
                 })
             } else {
@@ -3256,6 +3299,52 @@ impl<'i> Typer<'i> {
             if env.get(name.as_str()).copied() != Some(ty) {
                 env.insert(std::rc::Rc::from(name.as_str()), ty);
                 touched.push(name.as_str());
+            }
+        }
+        // S10: inside or downstream of a modeled exception construct, the
+        // exception-carried names read the same Scope table. The decline
+        // discipline is the loop splice's: a poisoned local has no evaluator
+        // evidence, but a precise legacy binding may still be an
+        // oracle-verified narrowing answer, so only absent/dynamic legacy
+        // falls to untyped. Sigilled names have no per-local poison bit yet;
+        // their modeled writes and mutations update the binding itself.
+        let exception_site = loop_scopes.exception_spans.iter().any(|&(s, e)| {
+            (s <= site.0 && site.1 <= e) || e <= site.0
+        });
+        if exception_site {
+            for name in &loop_scopes.exception_names {
+                let (binding, declined) = if name.starts_with("@@") {
+                    (scope.cvar(name), false)
+                } else if name.starts_with('@') {
+                    (scope.ivar(name), false)
+                } else if name.starts_with('$') {
+                    (scope.global(name), false)
+                } else {
+                    (scope.local(name), scope.local_declined(name))
+                };
+                let ty = if declined {
+                    match binding {
+                        Some(ty) if immutable_scalar_constant(interner, ty) => Some(ty),
+                        _ => match env.get(name.as_str()).copied() {
+                            Some(legacy)
+                                if !matches!(
+                                    interner.get(legacy),
+                                    Type::Dynamic(_) | Type::Top
+                                ) =>
+                            {
+                                continue
+                            }
+                            _ => Some(untyped),
+                        },
+                    }
+                } else {
+                    binding
+                };
+                let Some(ty) = ty else { continue };
+                if env.get(name.as_str()).copied() != Some(ty) {
+                    env.insert(std::rc::Rc::from(name.as_str()), ty);
+                    touched.push(name.as_str());
+                }
             }
         }
         // The splice is not a rebind event in the program — it is a better
@@ -10591,7 +10680,8 @@ impl FlowEffects {
 /// type depends on loop control flow is read from its table rather than
 /// re-derived per consumer.
 pub(crate) struct LoopScopes {
-    /// The evaluator's per-node entry scopes (loop machine on).
+    /// The evaluator's per-node entry scopes (loop machine on, and exception
+    /// machine on when S10's switch is enabled).
     table: crate::evaluator::ScopeTable,
     /// `(span, node)` per table entry, sorted by span start — the
     /// innermost-container lookup [`Self::scope_at`] scans.
@@ -10603,6 +10693,15 @@ pub(crate) struct LoopScopes {
     /// is S12 machinery the evaluator does not run for those blocks, so the
     /// legacy floor is the more truthful answer there.
     names: std::collections::HashSet<String>,
+    /// Exception-carried names: locals/ivars/cvars/globals a real
+    /// begin/rescue/ensure or rescue modifier writes or mutates, plus the
+    /// error-info/last-line slots exception evaluation restores. These are
+    /// the only bindings S10 lets the Scope table override; unrelated names
+    /// remain with the legacy replay and its side tables.
+    exception_names: std::collections::HashSet<String>,
+    /// Spans of the real exception constructs. A site inside one, or after
+    /// one in program order, reads the exception-carried names from Scope.
+    exception_spans: Vec<rigor_parse::Span>,
     /// Non-`Kernel#loop` block/lambda body spans. The evaluator does not
     /// evaluate those interiors (S12), so a use site inside one must not
     /// read a propagated scope as though it were exact.
@@ -10633,6 +10732,107 @@ struct LoopCensus {
     closure_written: std::collections::HashSet<String>,
     closure_spans: Vec<rigor_parse::Span>,
     has_loops: bool,
+}
+
+/// The exception-consumer census behind [`LoopScopes`]. A name enters only
+/// through an effect the evaluator's begin/rescue walk can see: a write or
+/// receiver mutation inside a real exception construct, the non-local
+/// reference a rescue clause binds, or one of the error-info slots the walk
+/// restores. Sites inside a construct, and sites program-order after one,
+/// read those names from the Scope table.
+struct ExceptionCensus {
+    names: std::collections::HashSet<String>,
+    spans: Vec<rigor_parse::Span>,
+}
+
+/// Whether this node is exception flow the evaluator models, rather than a
+/// reused `BeginRescue` carrier (`else`/`when`/`in`/`parens`) or a plain
+/// `begin … end` with no rescue/ensure/else arm.
+fn real_exception_construct(ast: &LoweredAst, id: NodeId) -> bool {
+    match ast.get(id) {
+        Node::BeginRescue {
+            clauses,
+            ensure_body,
+            has_else,
+            ..
+        } => !clauses.is_empty() || !ensure_body.is_empty() || *has_else,
+        Node::Statements {
+            kind: StatementsKind::Recovered,
+            ..
+        } => ast.is_rescue_modifier(id),
+        _ => false,
+    }
+}
+
+/// Build [`ExceptionCensus`]. `rebinds` and `mutations` are already the
+/// evaluator's flowable censuses; `sigilled` is the top-level sigilled-write
+/// census. Exception constructs inside a `def`/class/module body or a
+/// closure belong to that body/closure's own (still unported) evaluation,
+/// not to the top-level continuation splice.
+fn exception_census(
+    ast: &LoweredAst,
+    rebinds: &[(rigor_parse::Span, String)],
+    mutations: &[(rigor_parse::Span, String)],
+    sigilled: &[(rigor_parse::Span, String)],
+    closure_spans: &[rigor_parse::Span],
+) -> ExceptionCensus {
+    let within = |inner: rigor_parse::Span, outer: rigor_parse::Span| {
+        outer.0 <= inner.0 && inner.1 <= outer.1
+    };
+    let mut independent: Vec<rigor_parse::Span> = closure_spans.to_vec();
+    independent.extend(ast.iter().filter_map(|(_, node)| match node {
+        Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
+            Some(node.span())
+        }
+        _ => None,
+    }));
+
+    let mut exception_nodes = Vec::new();
+    for (id, node) in ast.iter() {
+        if !real_exception_construct(ast, id) {
+            continue;
+        }
+        let span = node.span();
+        if independent.iter().any(|outer| within(span, *outer)) {
+            continue;
+        }
+        exception_nodes.push((id, span));
+    }
+
+    let mut names = std::collections::HashSet::new();
+    for (_, ex) in &exception_nodes {
+        for (span, name) in rebinds.iter().chain(mutations).chain(sigilled) {
+            if within(*span, *ex) {
+                names.insert(name.clone());
+            }
+        }
+    }
+    // `rescue => e` only creates a slot the splice needs when the reference
+    // is non-local (`@e`/`@@e`/`$e`): local references are visible only in
+    // the arm and never reach the legacy flat env as a stale post-construct
+    // binding. The error-info/last-line slots are restored by every modeled
+    // exception construct, so their names join the census whenever one
+    // exists at top level.
+    if !exception_nodes.is_empty() {
+        for name in ["$!", "$@", "$?", "$_"] {
+            names.insert(name.to_string());
+        }
+    }
+    for (id, _) in &exception_nodes {
+        if let Node::BeginRescue { clauses, .. } = ast.get(*id) {
+            for clause in clauses {
+                if let Some(name) = clause.bound_name.as_deref() {
+                    if name.starts_with('@') || name.starts_with('$') {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ExceptionCensus {
+        names,
+        spans: exception_nodes.into_iter().map(|(_, span)| span).collect(),
+    }
 }
 
 /// Whether this call is the `Kernel#loop` invocation seam the evaluator

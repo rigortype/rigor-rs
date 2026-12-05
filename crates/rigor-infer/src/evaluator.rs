@@ -660,6 +660,26 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 }
                 (rhs, next)
             }
+            // Literal containers are operand containers in the reference:
+            // every element evaluates left to right, so a write inside one
+            // is not a hidden effect. Hash literals lower key then value
+            // into one flat list, which is already source order here.
+            Node::ArrayLit { elements, .. } | Node::HashLit { elements, .. } => {
+                let mut post = scope.clone();
+                for element in elements {
+                    post = self.evaluate(element, &post).1;
+                }
+                let ty = type_of_in_scope(self.ast, self.typer, node, &post, self.interner);
+                (ty, post)
+            }
+            Node::Range { left, right, .. } => {
+                let mut post = scope.clone();
+                for endpoint in [left, right].into_iter().flatten() {
+                    post = self.evaluate(endpoint, &post).1;
+                }
+                let ty = type_of_in_scope(self.ast, self.typer, node, &post, self.interner);
+                (ty, post)
+            }
             Node::If {
                 predicate,
                 then_body,
@@ -808,6 +828,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 let (rhs, post_rhs) = self.evaluate(value, scope);
                 (rhs, post_rhs.with_ivar(&name, rhs))
             }
+            // `eval_cvar_write` / `eval_global_write`
+            // (statement_evaluator.rb:1559/:1566): the plain write's binding
+            // transition is exactly the RHS type. Provenance, optimistic
+            // marks and guard invalidation stay side-table defers; recording
+            // the binding is what exception re-evaluation needs for sigilled
+            // names whose writes are re-run in source order.
+            Node::VariableWrite { name, value, .. } if self.loop_shadow => {
+                self.defer(node, DeferredKind::NonLocalWrites);
+                self.defer(node, DeferredKind::WriteProvenance);
+                let (rhs, post_rhs) = self.evaluate(value, scope);
+                let post = if name.starts_with("@@") {
+                    post_rhs.with_cvar(&name, rhs)
+                } else if name.starts_with('$') {
+                    post_rhs.with_global(&name, rhs)
+                } else {
+                    post_rhs
+                };
+                (rhs, post)
+            }
             Node::Call {
                 receiver,
                 method,
@@ -833,6 +872,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     block_param_clause,
                     scope,
                 )
+            }
+            // `eval_call` still owns method-body effects, implicit guard
+            // invalidation and closure entry, but its OPERAND order is not
+            // optional machinery: the receiver and arguments evaluate left
+            // to right before the call's receiver mutation/return edge. A
+            // retry re-walk depends on that order for rows such as
+            // `p(d = c, d = [2]); d.nope`. Literal block bodies remain S12
+            // capture machinery and are not entered here; a `&expr`
+            // block-pass is an operand (`block_span` is `None`) and evaluates
+            // after the positional arguments.
+            Node::Call {
+                receiver,
+                method,
+                args,
+                block_body,
+                block_span,
+                ..
+            } if self.loop_shadow => {
+                self.eval_call_operands(node, receiver, &method, &args, &block_body, block_span, scope)
             }
             Node::Loop {
                 predicate,
@@ -1432,15 +1490,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 bound = bound.with_cvar(name, exception_type);
             }
             (rigor_parse::RescueReference::Index, _) => {
+                // The store is `receiver[key] = exception`: the key expression
+                // is not represented in the lowered target table, but the
+                // stored value is exactly the rescue designator's instance
+                // type. Keeping it as content evidence is what stops a
+                // widened Hash/Array carrier from reading as its pre-store
+                // literal after the arm.
                 for (name, _, _) in &clause.index_writes {
-                    if let Some(existing) = bound.local(name) {
-                        if let Some(widened) =
-                            self.typer
-                                .widen_mutated_binding(existing, "[]=", &[], self.interner)
-                        {
-                            bound = rebind_preserving_decline(&bound, name, widened);
-                        }
-                    }
+                    bound = self.widen_variable_binding(
+                        bound,
+                        name,
+                        "[]=",
+                        &[None, Some(exception_type)],
+                    );
                 }
             }
             (rigor_parse::RescueReference::Other, _) => {
@@ -2910,16 +2972,32 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         index_writes: &rigor_parse::IndexWrites,
     ) -> Scope {
         for (name, _, _) in index_writes {
-            if let Some(binding) = scope.local(name) {
-                if let Some(widened) = self
-                    .typer
-                    .widen_mutated_binding(binding, "[]=", &[None, None], self.interner)
-                {
-                    scope = rebind_preserving_decline(&scope, name, widened);
-                }
-            }
+            scope = self.widen_variable_binding(scope, name, "[]=", &[None, None]);
         }
         scope
+    }
+
+    /// Apply the reference's receiver-content widening to whichever variable
+    /// kind the bare root names. The type operation is kind-independent;
+    /// only the binding slot differs. Locals keep their per-local poison bit
+    /// through the rebind.
+    fn widen_variable_binding(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+    ) -> Scope {
+        let Some(binding) = variable_binding(&scope, name) else {
+            return scope;
+        };
+        let Some(widened) = self
+            .typer
+            .widen_mutated_binding(binding, method, arg_types, self.interner)
+        else {
+            return scope;
+        };
+        rebind_variable(&scope, name, widened)
     }
 
     /// `for` writes no fixpoint, so UntypedRejoin reads the collection/body as
@@ -3786,6 +3864,76 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if is_and { !truthy } else { truthy }
     }
 
+    /// The operand-order half of `eval_call`. This deliberately does not
+    /// enter literal block bodies: captured write-back is S12's machine, and
+    /// the consumers that read this table exclude names written through such
+    /// a closure. What this arm must not leave unordered is the call's own
+    /// receiver/argument evaluation — retry re-runs those writes in source
+    /// order on every pass.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_call_operands(
+        &mut self,
+        node: NodeId,
+        receiver: Option<NodeId>,
+        method: &str,
+        args: &[NodeId],
+        block_body: &[NodeId],
+        block_span: Option<Span>,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let mut post_scope = scope.clone();
+        if let Some(receiver) = receiver {
+            post_scope = self.evaluate(receiver, &post_scope).1;
+        }
+        let mut arg_types = Vec::with_capacity(args.len());
+        for &arg in args {
+            let (ty, post) = self.evaluate(arg, &post_scope);
+            arg_types.push(Some(ty));
+            post_scope = post;
+        }
+        // With no literal `BlockNode` span, a nonempty `block_body` is the
+        // lowered reachability handle for a `&expr` block-pass. That
+        // expression is an operand of the call and evaluates after `args`.
+        if block_span.is_none() {
+            for &expr in block_body {
+                post_scope = self.evaluate(expr, &post_scope).1;
+            }
+        }
+
+        // `IndexedNarrowing.invalidate_chain_after_call`: the call's own read
+        // has happened by this point; later reads cannot keep a chain fact
+        // derived through the same stable root.
+        if let Some(receiver) = receiver {
+            match self.ast.get(receiver) {
+                Node::LocalVariableRead { name, .. } => {
+                    post_scope = post_scope
+                        .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                }
+                Node::VariableRead { name, .. }
+                    if name.starts_with('@') && !name.starts_with("@@") =>
+                {
+                    post_scope = post_scope
+                        .without_method_chain_narrowings_for(ChainReceiverKind::Ivar, name);
+                }
+                _ => {}
+            }
+            if let Some(name) = root_variable_name(self.ast, receiver) {
+                post_scope = self.widen_variable_binding(post_scope, &name, method, &arg_types);
+            }
+        }
+
+        let ty = if self.typer.exit_call_bot(self.ast, node) {
+            self.interner.bottom()
+        } else {
+            type_of_in_scope(self.ast, self.typer, node, &post_scope, self.interner)
+        };
+        // Method-body effects and implicit guard invalidation remain
+        // unevaluated (`EvalCall` is recorded by the evaluate frame). The
+        // whole-scope decline records that missing judgment without erasing
+        // the operand bindings this walk did evaluate exactly.
+        (ty, post_scope.with_declined())
+    }
+
     /// The default arm of `evaluate` (:455): type through the existing
     /// expression typer and leave the scope unchanged when the node is pure in
     /// the S4 subset. Anything whose evaluation order or scope effects are
@@ -3862,15 +4010,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             ..
         } = self.ast.get(node)
         {
-            if let Some(name) = root_local_name(self.ast, *receiver) {
-                if let Some(binding) = post_scope.local(&name) {
-                    if let Some(widened) =
-                        self.typer
-                            .widen_mutated_binding(binding, method, &[], self.interner)
-                    {
-                        post_scope = rebind_preserving_decline(&post_scope, &name, widened);
-                    }
-                }
+            if let Some(name) = root_variable_name(self.ast, *receiver) {
+                post_scope = self.widen_variable_binding(post_scope, &name, method, &[]);
             }
         }
         if let Node::IndexWrite {
@@ -3878,15 +4019,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             ..
         } = self.ast.get(node)
         {
-            if let Some(name) = root_local_name(self.ast, *receiver) {
-                if let Some(binding) = post_scope.local(&name) {
-                    if let Some(widened) =
-                        self.typer
-                            .widen_mutated_binding(binding, "[]=", &[], self.interner)
-                    {
-                        post_scope = rebind_preserving_decline(&post_scope, &name, widened);
-                    }
-                }
+            if let Some(name) = root_variable_name(self.ast, *receiver) {
+                post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
             }
         }
         // Index TARGETS store through `[]=` without being `IndexWrite` nodes:
@@ -3906,18 +4040,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             _ => Vec::new(),
         };
         for (name, _, _) in index_target_writes {
-            if let Some(binding) = post_scope.local(&name) {
-                if let Some(widened) =
-                    self.typer
-                        .widen_mutated_binding(binding, "[]=", &[], self.interner)
-                {
-                    post_scope = rebind_preserving_decline(&post_scope, &name, widened);
-                }
-            }
+            post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
         }
         let unmodeled = self.unmodeled_construct(node);
         if unmodeled {
             self.declined_interiors.insert(node);
+            // A sigiled operator/and/or write whose RHS lowering is not
+            // represented still rebinds its slot. The value is unknown here,
+            // so erase it rather than letting the pre-write binding leak
+            // through exception re-evaluation as though the write never ran.
+            if let Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } = self.ast.get(node)
+            {
+                post_scope = rebind_variable(&post_scope, &write.name, self.interner.untyped());
+            }
             // Per-local poisoning is narrower than the whole-scope decline
             // bit. A write hidden in an operand/block/control carrier can
             // rebind exactly the locals it writes; an index/attribute write
@@ -4646,6 +4784,34 @@ fn local_write_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     out
 }
 
+/// The binding slot a sigiled or bare variable name occupies. Names in the
+/// lowered arena already carry their sigils; a plain name is a local.
+fn variable_binding(scope: &Scope, name: &str) -> Option<TypeId> {
+    if name.starts_with("@@") {
+        scope.cvar(name)
+    } else if name.starts_with('@') {
+        scope.ivar(name)
+    } else if name.starts_with('$') {
+        scope.global(name)
+    } else {
+        scope.local(name)
+    }
+}
+
+/// Rebind the slot [`variable_binding`] reads. Local rebinds preserve the
+/// evaluator's per-local poison bit; non-local writes have no per-name poison
+/// yet and rely on the binding transition itself being modelled.
+fn rebind_variable(scope: &Scope, name: &str, ty: TypeId) -> Scope {
+    if name.starts_with("@@") {
+        scope.with_cvar(name, ty)
+    } else if name.starts_with('@') {
+        scope.with_ivar(name, ty)
+    } else if name.starts_with('$') {
+        scope.with_global(name, ty)
+    } else {
+        rebind_preserving_decline(scope, name, ty)
+    }
+}
 /// The stable bare-local root of a receiver expression, where lowering makes
 /// one visible. Parentheses are already erased for ordinary expressions; the
 /// transparent one-statement carriers are the only wrapper worth looking
@@ -4665,6 +4831,17 @@ fn root_local_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
         } if body.len() == 1 => root_local_name(ast, body[0]),
         _ => None,
     }
+}
+
+/// [`root_local_name`], widened to a sigiled receiver read (`@x`, `@@c`,
+/// `$g`). Receiver mutation widens the object named by any of those slots in
+/// the reference; keeping the scan local-only would leave the pre-mutation
+/// type visible after exception re-evaluation.
+fn root_variable_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
+    if let Node::VariableRead { name, .. } = ast.get(node) {
+        return Some(name.clone());
+    }
+    root_local_name(ast, node)
 }
 
 fn collect_unmodeled_writes(ast: &LoweredAst) -> Vec<(Span, Vec<String>)> {

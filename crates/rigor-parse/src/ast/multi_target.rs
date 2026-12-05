@@ -325,7 +325,7 @@ fn lower_multi_target<'pr>(
             },
         ));
         return MultiTarget::Index {
-            receivers: mutated_local_reads(&t.receiver(), 0),
+            receivers: mutated_variable_reads(&t.receiver(), 0),
             span: span_of(&t.location()),
             key: index_target_key(&t),
         };
@@ -357,12 +357,25 @@ pub(crate) fn is_last_line_target(node: &PrismNode<'_>) -> bool {
 /// An ivar / classvar / global / call receiver names no local binding here (the
 /// flow passes widen by local name only), and the depth cap mirrors
 /// `WALK_DEPTH_CAP`.
-fn mutated_local_reads(node: &PrismNode<'_>, depth: u8) -> Vec<String> {
+fn mutated_variable_reads(node: &PrismNode<'_>, depth: u8) -> Vec<String> {
     const WALK_DEPTH_CAP: u8 = 6;
     if depth > WALK_DEPTH_CAP {
         return Vec::new();
     }
     if let Some(r) = node.as_local_variable_read_node() {
+        return vec![constant_string(r.name().as_slice())];
+    }
+    // The receiver of an index target can be sigilled exactly as it can be a
+    // local: `rescue => @h[:e]` stores through `@h.[]=`, so the store must
+    // invalidate/widen the ivar binding too. Prism's sigil is part of the
+    // name bytes, which is the same spelling the lowered arena uses.
+    if let Some(r) = node.as_instance_variable_read_node() {
+        return vec![constant_string(r.name().as_slice())];
+    }
+    if let Some(r) = node.as_class_variable_read_node() {
+        return vec![constant_string(r.name().as_slice())];
+    }
+    if let Some(r) = node.as_global_variable_read_node() {
         return vec![constant_string(r.name().as_slice())];
     }
     if node.as_it_local_variable_read_node().is_some() {
@@ -379,20 +392,20 @@ fn mutated_local_reads(node: &PrismNode<'_>, depth: u8) -> Vec<String> {
         return vec![constant_string(name.as_slice())];
     }
     if let Some(p) = node.as_parentheses_node() {
-        return p.body().map(|b| mutated_local_reads(&b, depth + 1)).unwrap_or_default();
+        return p.body().map(|b| mutated_variable_reads(&b, depth + 1)).unwrap_or_default();
     }
     if let Some(s) = node.as_statements_node() {
         return s
             .body()
             .iter()
             .last()
-            .map(|b| mutated_local_reads(&b, depth + 1))
+            .map(|b| mutated_variable_reads(&b, depth + 1))
             .unwrap_or_default();
     }
     if let Some(e) = node.as_else_node() {
         return e
             .statements()
-            .map(|s| mutated_local_reads(&s.as_node(), depth + 1))
+            .map(|s| mutated_variable_reads(&s.as_node(), depth + 1))
             .unwrap_or_default();
     }
     if let Some(i) = node.as_if_node() {
@@ -402,7 +415,7 @@ fn mutated_local_reads(node: &PrismNode<'_>, depth: u8) -> Vec<String> {
         ]
         .into_iter()
         .flatten()
-        .flat_map(|b| mutated_local_reads(&b, depth + 1))
+        .flat_map(|b| mutated_variable_reads(&b, depth + 1))
         .collect();
     }
     if let Some(u) = node.as_unless_node() {
@@ -412,19 +425,19 @@ fn mutated_local_reads(node: &PrismNode<'_>, depth: u8) -> Vec<String> {
         ]
         .into_iter()
         .flatten()
-        .flat_map(|b| mutated_local_reads(&b, depth + 1))
+        .flat_map(|b| mutated_variable_reads(&b, depth + 1))
         .collect();
     }
     if let Some(o) = node.as_or_node() {
         return [o.left(), o.right()]
             .into_iter()
-            .flat_map(|b| mutated_local_reads(&b, depth + 1))
+            .flat_map(|b| mutated_variable_reads(&b, depth + 1))
             .collect();
     }
     if let Some(a) = node.as_and_node() {
         return [a.left(), a.right()]
             .into_iter()
-            .flat_map(|b| mutated_local_reads(&b, depth + 1))
+            .flat_map(|b| mutated_variable_reads(&b, depth + 1))
             .collect();
     }
     Vec::new()
@@ -438,7 +451,7 @@ fn mutated_local_reads(node: &PrismNode<'_>, depth: u8) -> Vec<String> {
 /// `stable_receiver` keys on the node KIND, so only a bare
 /// `LocalVariableReadNode` qualifies — a write receiver (`(buf ||= {})[:k]`),
 /// a parenthesised read, or an `it` read declines even though
-/// [`mutated_local_reads`] names a local for it — and only the FIRST index
+/// [`mutated_variable_reads`] names a local for it — and only the FIRST index
 /// argument addresses the store (`h[:a, :b] = …` still drops `(h, :a)`).
 fn index_target_key(t: &ruby_prism::IndexTargetNode<'_>) -> Option<IndexTargetKey> {
     t.receiver().as_local_variable_read_node()?;
@@ -516,7 +529,7 @@ pub(crate) fn for_index_writes(
         let key = index_target_key(&t);
         return (
             Vec::new(),
-            mutated_local_reads(&t.receiver(), 0)
+            mutated_variable_reads(&t.receiver(), 0)
                 .into_iter()
                 .map(|r| (r, span_of(&t.location()), key.clone()))
                 .collect(),
@@ -530,7 +543,7 @@ pub(crate) fn for_index_writes(
             let key = index_target_key(&t);
             return (
                 Vec::new(),
-                mutated_local_reads(&t.receiver(), 0)
+                mutated_variable_reads(&t.receiver(), 0)
                     .into_iter()
                     .map(|r| (r, span_of(&t.location()), key.clone()))
                     .collect(),
@@ -573,7 +586,7 @@ pub(crate) fn rescue_reference_index_writes(reference: &PrismNode<'_>) -> IndexW
     match reference.as_index_target_node() {
         Some(t) => {
             let key = index_target_key(&t);
-            mutated_local_reads(&t.receiver(), 0)
+            mutated_variable_reads(&t.receiver(), 0)
                 .into_iter()
                 .map(|r| (r, span_of(&t.location()), key.clone()))
                 .collect()
