@@ -1460,7 +1460,12 @@ fn live_rescue_arm_writes_join_post_begin_scope() {
     for (defn, want) in [
         ("def g(a) = a; ", "\"a\""),
         ("def g(a); z = a; z; end; ", "\"a\""),
+        ("def g(a); b, = a; b; end; ", "\"a\""),
+        ("def g(a); [a][0]; end; ", "\"a\""),
         ("def g(a); if rand > 0; a; else; a; end; end; ", "\"a\""),
+        // The tuple itself is a value even when one element is bot; only
+        // the read of that element is.
+        ("def g(a); [a]; end; ", "\"a\" | \"e\""),
         ("def g(a); a.upcase; end; ", "\"a\" | \"e\""),
         ("def g(a); z = a; z.upcase; end; ", "\"a\" | \"e\""),
         // A write the proof cannot model exactly may replace the

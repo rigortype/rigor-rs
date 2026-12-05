@@ -2340,6 +2340,31 @@ impl<'i> Typer<'i> {
             } if *attribute_write && !*safe_nav => {
                 args.last().is_some_and(|&v| self.stmt_bot_tracked(ast, v, bot_locals, seen))
             }
+            // A tuple element read propagates the element's bot (`[a][0]`),
+            // while the tuple itself stays a value. Keep the proof to a
+            // literal non-negative index inside the literal's extent.
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                args,
+                safe_nav: false,
+                ..
+            } if method == "[]" => {
+                let element = match ast.get(*receiver) {
+                    Node::ArrayLit { elements, .. } if args.len() == 1 => {
+                        match ast.get(args[0]) {
+                            Node::IntegerLit { value: Some(index), .. } if *index >= 0 => {
+                                elements.get(*index as usize).copied()
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                element.is_some_and(|element| {
+                    self.stmt_bot_tracked(ast, element, bot_locals, seen)
+                }) || self.exit_call_bot_seen(ast, id, seen)
+            }
             Node::Call { .. } => self.exit_call_bot_seen(ast, id, seen),
             _ => false,
         }
