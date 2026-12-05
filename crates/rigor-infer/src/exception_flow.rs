@@ -336,9 +336,8 @@ fn collect_retry_write_name(node: &Node, writes: &mut HashSet<String>) {
                 if let Some(name) = &clause.bound_name {
                     insert(name);
                 }
-                match &clause.reference {
-                    rigor_parse::RescueReference::Ivar(name) => insert(name),
-                    _ => {}
+                if let rigor_parse::RescueReference::Ivar(name) = &clause.reference {
+                    insert(name);
                 }
             }
         }
