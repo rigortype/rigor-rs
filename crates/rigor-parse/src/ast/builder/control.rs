@@ -2,7 +2,7 @@
 //! the conditionals, `case`, the loops, `begin`/`rescue`/`ensure`, and `and`/`or`.
 
 use crate::ruby_prism::Node as PrismNode;
-use crate::ast::LoopKind;
+use crate::ast::{LoopKind, RescueReference};
 use crate::ast::multi_target::is_last_line_target;
 
 use super::{
@@ -547,10 +547,26 @@ impl<'src> Builder<'src> {
                     .as_ref()
                     .map(|s| s.location().start_offset())
                     .unwrap_or_else(|| r.location().end_offset());
+                let reference = r.reference().map_or(RescueReference::None, |reference| {
+                    if reference.as_local_variable_target_node().is_some() {
+                        RescueReference::Local
+                    } else if let Some(target) = reference.as_instance_variable_target_node() {
+                        RescueReference::Ivar(constant_string(target.name().as_slice()))
+                    } else if let Some(target) = reference.as_global_variable_target_node() {
+                        RescueReference::Global(constant_string(target.name().as_slice()))
+                    } else if let Some(target) = reference.as_class_variable_target_node() {
+                        RescueReference::Cvar(constant_string(target.name().as_slice()))
+                    } else if reference.as_index_target_node().is_some() {
+                        RescueReference::Index
+                    } else {
+                        RescueReference::Other
+                    }
+                });
                 clauses.push(RescueClause {
                     exceptions,
                     body: clause_body,
                     bound_name,
+                    reference,
                     sets_last_line: r.reference().as_ref().is_some_and(is_last_line_target),
                     index_writes,
                     span: (r.location().start_offset(), clause_end),

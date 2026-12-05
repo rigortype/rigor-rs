@@ -6,6 +6,28 @@ use super::{
     ParamShape, Span, Visibility,
 };
 
+/// The target of a rescue clause's `=>` capture. The reference's
+/// `bind_rescue_reference` has a distinct binding transition for each target
+/// kind; the lowered clause keeps the kind because the target itself is not
+/// part of the clause body's statement list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RescueReference {
+    None,
+    /// `rescue => e` (the name is also in [`RescueClause::bound_name`]).
+    Local,
+    /// `rescue => @e`.
+    Ivar(String),
+    /// `rescue => $e` (including the special `$_`).
+    Global(String),
+    /// `rescue => @@e`.
+    Cvar(String),
+    /// `rescue => h[:e]`; the `[]=` stores are in [`RescueClause::index_writes`].
+    Index,
+    /// Any further Prism target shape. Treated as unmodeled rather than as a
+    /// local capture.
+    Other,
+}
+
 /// One `rescue` clause of a `begin`/`def` rescue chain, in chain order — the
 /// per-clause structure `flow.shadowed-rescue-clause` compares. `exceptions` are
 /// the lowered exception-designator node ids (`rescue A, B` → two ids; a bare
@@ -31,6 +53,11 @@ pub struct RescueClause {
     /// `String → C` drift. Populated only from a real `BeginNode` rescue chain
     /// (empty for the reused carriers).
     pub bound_name: Option<String>,
+    /// The non-local target shape of `=>`, when one is present. Kept additive
+    /// beside `bound_name` (the local special case existing consumers read) so
+    /// exception flow can bind ivar/global/cvar captures with the reference's
+    /// target-specific transition.
+    pub reference: RescueReference,
     /// `rescue => $_` sets the frame's last-line global.
     pub sets_last_line: bool,
     /// The `[]=` stores an index-target reference performs — `rescue => h[:e]`

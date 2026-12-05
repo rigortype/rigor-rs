@@ -63,7 +63,10 @@ pub use rebind_sites::{RebindDef, RebindFacts, RebindReceiver, RebindRow, Rebind
 pub(crate) use constants::*;
 pub use element_mutation::ElementReadStep;
 pub use lowered_ast::{lower, lower_with_key, FileKey, LoweredAst};
-pub use node::{Compound, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind, RescueClause, StatementsKind};
+pub use node::{
+    Compound, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind, RescueClause, RescueReference,
+    StatementsKind,
+};
 pub(crate) use builder::*;
 
 /// A dense handle into [`LoweredAst::nodes`]. Cheap to copy; stable for the

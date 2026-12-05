@@ -25,7 +25,7 @@ pub use line_index::LineIndex;
 pub use ast::{
     lower, lower_with_key, AncestryFacts, BlockParamKind, ConstName, NameNode, NameTrie, GATED_FEATURES, MixinSide, OpenNamesMark, UnpositionedMixin, MIXIN_WILDCARD, MIXIN_UNNAMED, ConstMutation, ConstWrite, ConstWriteHashKey, ConstWriteLiteral, ElementReadStep, FileKey, HashKey, HashKeyTag,
     Compound, IndexTargetKey, IndexWrites, IvarWrite, JumpKind, LoopKind, LoweredAst, MethodBody, MultiTarget, MultiTargets, Node,
-    NodeId, OpWriteKind, ParamShape, RebindFacts, RebindReceiver, RebindSite, REBIND_METHOD_OBJECT_CALLS, RescueClause,
+    NodeId, OpWriteKind, ParamShape, RebindFacts, RebindReceiver, RebindSite, REBIND_METHOD_OBJECT_CALLS, RescueClause, RescueReference,
     Span, StatementsKind, Visibility,
 };
 
