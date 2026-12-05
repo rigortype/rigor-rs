@@ -65,10 +65,10 @@ impl RetryEdge {
     }
 }
 
-/// One active raise-point frame (`with_raise_frame`). S9 has no separate
-/// consumer for `BodyRaiseScopes`' indexed-fact filtering yet, but the frame
-/// shape is represented so that addition does not require another evaluator
-/// plumbing change.
+/// One active raise-point frame (`with_raise_frame`): a retry edge, which
+/// carries every rebind a retry can re-enter with, or a `BodyRaiseScopes`,
+/// which the clause entry's fact filter (`raise_fact_filtered`, issue #2691)
+/// intersects over.
 #[derive(Clone)]
 pub(crate) enum RaiseFrame {
     Retry(Rc<RefCell<RetryEdge>>),
@@ -99,10 +99,10 @@ impl RaiseFrame {
 }
 
 /// Raise-point collection independent of retry widening
-/// (`BodyRaiseScopes`, statement_evaluator.rb:3128). Currently constructed
-/// only where the evaluator needs the same frame shape; retained for the
-/// indexed/method-chain fact filter that a later completeness pass can port
-/// without changing `eval_statements` again.
+/// (`BodyRaiseScopes`, statement_evaluator.rb:3128): the post-scope of each
+/// statement of the primary body's frame plus the scope it ends with, the
+/// set `clause_fact_scope` intersects the rescue entry's indexed and
+/// method-chain facts over.
 #[derive(Debug)]
 pub(crate) struct BodyRaiseScopes {
     pub(crate) frame: HashSet<NodeId>,

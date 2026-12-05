@@ -368,9 +368,10 @@ struct Evaluator<'a, 'i> {
     /// arm, preserving the production scope readers' current contract.
     loop_shadow: bool,
     /// S9's exception handlers are harness-shadow-only until S10 chooses
-    /// their consumers. This deliberately shares the production boundary with
-    /// `loop_shadow` today: `evaluate_program` enables both, while the
-    /// production scope-reader evaluation enables neither.
+    /// their consumers. `evaluate_program` (the shadow harness and the tests)
+    /// enables them; the production scope readers go through
+    /// `evaluate_program_without_exception_shadow`, which keeps the S8 loop
+    /// machine but leaves this flag off.
     exception_shadow: bool,
     /// The active `with_raise_frame` stack (`RETRY_FRAMES`), innermost last.
     raise_frames: Vec<exception_flow::RaiseFrame>,
