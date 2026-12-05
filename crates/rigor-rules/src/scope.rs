@@ -145,6 +145,13 @@ impl ScopedEnv {
         }
     }
 
+    /// The check-flow authority the caller already built. Snapshot passes
+    /// being transitioned to Scope use it to read the same evaluator walk as
+    /// the use-site env instead of evaluating the file again.
+    pub(crate) fn check_flow(&self) -> &rigor_infer::CheckFlow {
+        &self.flow
+    }
+
     /// The locals a `when` test wrote before `site`, in `site`'s local scope
     /// and not since rebound ([`case_condition_writes`], upstream
     /// #1484/#1961/#2036): the port reads each as `Dynamic[top]`.

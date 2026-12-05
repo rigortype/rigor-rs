@@ -2902,6 +2902,21 @@ pub(crate) fn toplevel_alias_links(
                 may_be_locals(ast, *value, &mut sources);
                 out.extend(sources.into_iter().map(|s| (*span, name.clone(), s)));
             }
+            // A direct sigilled copy (`$h = $g`, `@x = c`, and either side
+            // a local) makes the local reachable through an object the
+            // named-local census cannot itself mutate. The reference keeps
+            // the sigil out of its local link table and instead counts the
+            // write value as handed-on; keyed by name, the same adjacency is
+            // the conservative top-level slice here.
+            Node::VariableWrite { name, value, span, .. }
+            | Node::InstanceVariableWrite { name, value, span, .. } => {
+                let mut sources = Vec::new();
+                may_be_locals(ast, *value, &mut sources);
+                if let Node::VariableRead { name: source, .. } = ast.get(*value) {
+                    sources.push(source.clone());
+                }
+                out.extend(sources.into_iter().map(|s| (*span, name.clone(), s)));
+            }
             Node::MultiWrite {
                 targets, value, span, ..
             } => {
@@ -2967,12 +2982,6 @@ pub(crate) struct IndexedFlow {
     /// reference's `SCOPE_BODY_NODES`, whose writes are another scope's
     /// ([`widen_clause_entry`], upstream #1837).
     pub scope_spans: Vec<rigor_parse::Span>,
-    /// rigor-rs#393 — `(begin span, local)` for every local a retrying
-    /// `begin` rebinds or mutates on its retry edge (the protected body or a
-    /// retrying clause). The check flow alone fills it
-    /// (`Typer::retry_edge_index_drops`); every other consumer leaves it
-    /// empty.
-    pub retry_drops: Vec<(rigor_parse::Span, String)>,
     /// Upstream #2677 copy links `bound = source` (see
     /// [`toplevel_alias_links`]). Filled by the check flow after the dead
     /// filter; empty for every other consumer.

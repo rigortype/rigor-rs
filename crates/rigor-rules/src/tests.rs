@@ -2422,6 +2422,74 @@ fn always_truthy_loop_nested_fold_silent() {
     );
 }
 
+#[test]
+fn always_truthy_captured_closure_write_silent() {
+    // The operand-order call walk does not enter a literal closure (S12),
+    // but the closure can rebind a captured outer local when the callee
+    // invokes it. The pre-block `nil` is therefore not exact evidence.
+    let src = b"found = nil\n[1].each { |x| found = x if x > 1 }\nif found\n  noop\nend\n";
+    assert!(
+        always_truthy(src).is_empty(),
+        "a captured closure write must poison the pre-block constant"
+    );
+}
+
+#[test]
+fn always_truthy_retry_only_rescue_write_silent() {
+    // net-ssh's key loader: every path through this retrying rescue jumps,
+    // so the arm has no live exit edge, but `prompter ||= …` still runs
+    // before `retry` re-enters the protected body. Retry widening must not
+    // let the entry nil survive as exact evidence.
+    let src = b"prompter = nil\nbegin\n  load_key\nrescue\n  if encrypted\n    prompter ||= start_prompt\n    retry\n  else\n    raise\n  end\nend\nif prompter\n  noop\nend\n";
+    assert!(
+        always_truthy(src).is_empty(),
+        "a dead retrying arm's rescue-only write must poison the entry constant"
+    );
+}
+
+#[test]
+fn always_truthy_dynamic_retry_reentry_silent() {
+    // `conn` is written in the protected body too, so retry widening
+    // deliberately does not bind the arm's Dynamic re-entry onto the edge:
+    // the body can raise before assigning it. The reference's
+    // `carries_dynamic?` gate is what keeps the `if conn` predicate from
+    // folding to the entry nil.
+    let src = b"conn = nil\nbegin\n  conn ||= open_conn\n  conn.work\nrescue\n  conn.close if conn\n  retry\nend\n";
+    assert!(
+        always_truthy(src).is_empty(),
+        "a Dynamic retry re-entry must widen rather than keep the entry constant"
+    );
+}
+
+#[test]
+fn exception_closure_mutation_does_not_leave_stale_literal() {
+    // The evaluator does not enter the `File.foreach` block, but the block
+    // can mutate the captured accumulator. The empty tuple must not survive
+    // the exception splice as exact evidence.
+    let src = b"lines = []\nbegin\n  File.foreach(\"x\") { |l| lines << l }\nrescue Errno::ENOENT\nend\nlines.first.upcase\n";
+    assert!(
+        run(src).iter().all(|d| d.rule_id != CALL_UNDEFINED_METHOD),
+        "a captured mutation receiver must not keep its pre-block literal"
+    );
+}
+
+#[test]
+fn exception_def_written_global_keeps_legacy_answer() {
+    // `foo` may write `$g`; until GlobalWriterReach is ported, neither the
+    // exception splice nor the loop splice may present the pre-call joined
+    // union as exact.
+    let src = b"$g = 1\ndef foo\n  $g = \"s\"\nend\nbegin\n  $g = 2\nrescue\nend\nfoo\n$g.nope\n";
+    assert!(
+        run(src).iter().all(|d| d.rule_id != CALL_UNDEFINED_METHOD),
+        "a def-written global must not keep the pre-call exception union"
+    );
+    let looped = b"$g = 1\ndef foo\n  $g = \"s\"\nend\nwhile x\n  $g = 2\nend\nfoo\n$g.nope\n";
+    assert!(
+        run(looped).iter().all(|d| d.rule_id != CALL_UNDEFINED_METHOD),
+        "a def-written global must not keep the pre-call loop union"
+    );
+}
+
 // -- call.unresolved-toplevel -----------------------------------------
 //
 // An implicit-self call at TOPLEVEL (outside any class/module) whose name

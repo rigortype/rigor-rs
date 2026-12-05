@@ -19,6 +19,7 @@
 //!   reader requires the receiver local itself to be unpoisoned.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, Type, TypeId};
@@ -26,8 +27,7 @@ use rigor_types::{Interner, Type, TypeId};
 use crate::{
     Typer,
     evaluator::{
-        LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_without_exception_shadow,
-        evaluate_program_without_loop_shadow,
+        LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_without_loop_shadow_for_consumers,
     },
     narrowing::type_of_in_scope,
 };
@@ -54,9 +54,9 @@ pub fn scope_readings(
     interner: &mut Interner,
 ) -> ScopeReadings {
     let evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
-        evaluate_program_without_exception_shadow(ast, typer, interner)
+        typer.consumer_evaluation(ast, interner)
     } else {
-        evaluate_program_without_loop_shadow(ast, typer, interner)
+        Rc::new(evaluate_program_without_loop_shadow_for_consumers(ast, typer, interner))
     };
     // ADR-0047 S8 — the nil receiver stays on the pre-S7 evaluation for
     // now: the loop machine types content mutation inside a loop faithfully
@@ -69,7 +69,7 @@ pub fn scope_readings(
     // see the string_index tests). The reader keeps the dark evaluation's
     // evidence, which is exactly what master produced.
     let nil_evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
-        Some(evaluate_program_without_loop_shadow(ast, typer, interner))
+        Some(Rc::new(evaluate_program_without_loop_shadow_for_consumers(ast, typer, interner)))
     } else {
         None
     };
@@ -132,7 +132,7 @@ pub fn scope_readings(
                 let Some(non_nil) = typer.non_nil_fragment(ty, interner) else {
                     continue;
                 };
-                let Some(class_name) = typer.index.class_name_of(interner, non_nil) else {
+                let Some(class_name) = uniform_class_name_of(typer.index, interner, non_nil) else {
                     continue;
                 };
                 nil_receiver_arms.insert(id, class_name);
@@ -145,6 +145,29 @@ pub fn scope_readings(
         always_truthy_types,
         nil_receiver_arms,
     }
+}
+
+/// The dispatch class of a type whose union members all erase to one core
+/// class. This is intentionally local to the possible-nil reader: the rule
+/// needs `String | nil`'s non-nil arm even when that arm is spelled
+/// `Constant[String] | Nominal[String]`, while undefined-method must not
+/// treat an arbitrary same-erasure union as one dispatch owner.
+fn uniform_class_name_of(
+    index: &rigor_index::CoreIndex,
+    interner: &Interner,
+    ty: TypeId,
+) -> Option<&'static str> {
+    if let Some(class) = index.class_name_of(interner, ty) {
+        return Some(class);
+    }
+    let Type::Union(members) = interner.get(ty) else {
+        return None;
+    };
+    let mut members = members.iter();
+    let first = uniform_class_name_of(index, interner, *members.next()?)?;
+    members
+        .all(|&member| uniform_class_name_of(index, interner, member) == Some(first))
+        .then_some(first)
 }
 
 fn trust_constant_in_declined_scope(

@@ -428,6 +428,25 @@ impl DeadPositions {
         !self.folded.is_empty()
     }
 
+    /// Replace the rescue-liveness half with the evaluator's
+    /// `live_rescues` answers. The walker still owns the folded/dead-span
+    /// tables; S10 only moves the exception-control-flow judgment across.
+    /// Keys are original clause spans, while `RescueArm::span` is clipped at
+    /// the next clause/else/ensure boundary, so the clause start is the
+    /// stable join key.
+    pub(crate) fn with_evaluator_rescue_live(
+        &self,
+        live: &std::collections::HashMap<Span, bool>,
+    ) -> Self {
+        let mut out = self.clone();
+        for arm in &mut out.rescue {
+            if let Some((_, is_live)) = live.iter().find(|(span, _)| span.0 == arm.span.0) {
+                arm.live = *is_live;
+            }
+        }
+        out
+    }
+
     /// Whether any real `rescue` clause exists — its sites need the
     /// boundary replay (the arm's own bindings and `=> e`), not the flat
     /// env (`rescue => e; e.w` fires `w for StandardError` on the oracle).
@@ -2198,17 +2217,16 @@ impl<'i> Typer<'i> {
                 true
             }
             Node::MultiWrite { targets, value, .. } => {
+                // Destructuring is not a plain value copy: even when the RHS
+                // types bot the target slots do not inherit that proof
+                // (rigor-rs#1070: `b, = a; b` keeps the rescue arm live on
+                // the oracle). Treat the write as an overwriting non-bot.
                 let nested = local_writes_in(ast, *value);
-                let bot = self.stmt_bot_tracked(ast, *value, bot_locals, seen);
                 for n in &nested {
                     bot_locals.remove(n);
                 }
                 for (name, _) in targets.bound_names() {
-                    if bot {
-                        bot_locals.insert(name);
-                    } else {
-                        bot_locals.remove(&name);
-                    }
+                    bot_locals.remove(&name);
                 }
                 true
             }
@@ -2320,6 +2338,31 @@ impl<'i> Typer<'i> {
                 ..
             } if *attribute_write && !*safe_nav => {
                 args.last().is_some_and(|&v| self.stmt_bot_tracked(ast, v, bot_locals, seen))
+            }
+            // A tuple element read propagates the element's bot (`[a][0]`),
+            // while the tuple itself stays a value. Keep the proof to a
+            // literal non-negative index inside the literal's extent.
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                args,
+                safe_nav: false,
+                ..
+            } if method == "[]" => {
+                let element = match ast.get(*receiver) {
+                    Node::ArrayLit { elements, .. } if args.len() == 1 => {
+                        match ast.get(args[0]) {
+                            Node::IntegerLit { value: Some(index), .. } if *index >= 0 => {
+                                elements.get(*index as usize).copied()
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                element.is_some_and(|element| {
+                    self.stmt_bot_tracked(ast, element, bot_locals, seen)
+                }) || self.exit_call_bot_seen(ast, id, seen)
             }
             Node::Call { .. } => self.exit_call_bot_seen(ast, id, seen),
             _ => false,
@@ -2697,6 +2740,18 @@ impl<'i> Typer<'i> {
 /// counting a shape rather than missing it.
 fn local_writes_in(ast: &LoweredAst, root: NodeId) -> HashSet<String> {
     let mut out = HashSet::new();
+    let root_span = ast.get(root).span();
+    // Pattern binds and regexp named captures lower as floating
+    // `UnmodeledWrite` markers rather than structural children. Scan them by
+    // span as well as walking the arena; over-clearing is the sound side of
+    // this bot proof.
+    for (_, node) in ast.iter() {
+        if let Node::UnmodeledWrite { names, span, .. } = node {
+            if root_span.0 <= span.0 && span.1 <= root_span.1 {
+                out.extend(names.iter().cloned());
+            }
+        }
+    }
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         let node = ast.get(id);

@@ -312,9 +312,12 @@ fn index_target_receivers_walk_branching_expressions() {
         .map(|(n, _, _)| n)
         .collect();
     assert_eq!(writes, ["a", "b"]);
-    // An ivar receiver names no local — a strict decline, still `Index`.
+    // A direct sigilled receiver names its sigilled slot (`@h[:k] = v`
+    // widens `@h` exactly as a local receiver does); the target still binds
+    // no local.
     let t = multi_targets(b"@h[:k], z = 1, 2\n");
-    assert!(t.index_writes().is_empty());
+    assert_eq!(t.index_writes().len(), 1);
+    assert_eq!(t.index_writes()[0].0, "@h");
     assert!(matches!(t.lefts[0], MultiTarget::Index { .. }));
 }
 

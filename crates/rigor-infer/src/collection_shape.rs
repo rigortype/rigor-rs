@@ -12,7 +12,7 @@ use rigor_types::{ClassId, Interner, ShapeKey, Type, TypeId};
 
 use crate::flow_writes::writes_within;
 use crate::{
-    block_bound_names, collect_content_mutations, collect_flow_writes, collect_rebind_writes,
+    block_bound_names, collect_flow_writes, collect_rebind_writes,
     indexed_flow_writes, rebound_within, span_hull, widen_flow_writes, TypeEnv, Typer,
     ARRAY_MUTATORS, HASH_MUTATORS,
 };
@@ -93,6 +93,19 @@ impl<'i> Typer<'i> {
         ast: &LoweredAst,
         interner: &mut Interner,
     ) -> HashMap<NodeId, CollSnap> {
+        let flow = self.build_toplevel_check_flow(ast, interner);
+        self.collection_shape_snapshots_with_flow(ast, interner, &flow)
+    }
+
+    /// [`Self::collection_shape_snapshots`] with the file's already-built
+    /// check flow. The driver uses this entry point so the S10 exception
+    /// filter reads the same Scope evaluation the check env uses.
+    pub fn collection_shape_snapshots_with_flow(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        flow: &crate::CheckFlow,
+    ) -> HashMap<NodeId, CollSnap> {
         let mut out = HashMap::new();
         let body = match ast.get(ast.root()) {
             Node::Program { body, .. } => body.clone(),
@@ -104,7 +117,6 @@ impl<'i> Typer<'i> {
         // own span filter; the order is not semantic — rigor-rs#424).
         writes.sort_by_key(|(w, _)| w.0);
         let rebinds = collect_rebind_writes(ast);
-        let content_mutations = collect_content_mutations(ast);
         let ctx = CollCtx {
             writes: &writes,
             rebinds: &rebinds,
@@ -124,34 +136,22 @@ impl<'i> Typer<'i> {
                 !bailed.iter().any(|b| b.0 <= s.0 && s.1 <= b.1)
             });
         }
-        // rigor-rs#972 — a receiver read inside a retrying `begin` that the
-        // retry edge reaches with a write this walk saw out of order, or not
-        // at all: the retry re-run (`coll_flow_begin_rescue`) replays the
-        // body over the retrying arm's post-scope only, so it misses the
-        // body's own later writes (`raise_scopes`), and a clause or `else`
-        // is walked once over the plain entry. The reference reads the
-        // join of the entry and every scope on the edge; the site declines
-        // ([`crate::retry_edge`]). Sites after the `begin` keep the walk's
-        // exit scope.
-        let edges = crate::retry_edge::RetryEdges::build(
-            self,
-            ast,
-            writes.iter().map(|(w, n)| (*w, n.as_str())),
-            &rebinds,
-            content_mutations.iter().map(|(w, n)| (*w, n.as_str())),
-            |_| true,
-        );
-        if !edges.is_empty() {
-            out.retain(|&id, _| {
-                let Node::Call { receiver: Some(r), .. } = ast.get(id) else {
-                    return true;
-                };
-                match ast.get(*r) {
-                    Node::LocalVariableRead { name, span } => !edges.declines(*span, name),
-                    _ => true,
-                }
-            });
-        }
+        // S10: inside or downstream of an exception construct, the threaded
+        // Scope is the authority for an exception-carried receiver. This
+        // transitional walker still owns the rest of the file, but its
+        // single-pass rescue/replay approximation must not re-enter through
+        // the snapshot fallback: where Scope is precise the direct receiver
+        // rule fires first, and where Scope declines there is no zero-FP
+        // collection evidence left to add.
+        out.retain(|&id, _| {
+            let Node::Call { receiver: Some(r), span, .. } = ast.get(id) else {
+                return true;
+            };
+            let Node::LocalVariableRead { name, .. } = ast.get(*r) else {
+                return true;
+            };
+            !(flow.exception_carries(name) && flow.exception_scope_at(*span).is_some())
+        });
         out
     }
 
@@ -565,14 +565,6 @@ impl<'i> Typer<'i> {
                     self.coll_join_envs_delta(&exit, &arm, &changed, interner)
                 };
             }
-        }
-        // rigor-rs#987 — a local the retry edge stores through an index
-        // write leaves the `begin` bound to the retry passes' join, which
-        // this walk does not model (`d = ["a"]; begin; d[0] = 9; rescue;
-        // retry; end; d.zork` is silent on the oracle): it widens.
-        let u = interner.untyped();
-        for name in crate::retry_edge::edge_index_write_locals(self, ast, id) {
-            coll_env_insert(ctx, &mut exit, &name, u);
         }
         *tenv = exit;
         // `ensure` runs on the joined exit scope and its effects apply
