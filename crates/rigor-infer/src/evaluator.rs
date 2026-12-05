@@ -27,7 +27,7 @@ use rigor_types::{Certainty, Interner, Scalar, Type, TypeId, subtype};
 
 use crate::{
     Typer, body_fixpoint, exception_flow, exits,
-    flow_writes::MUTATOR_METHODS,
+    flow_writes::{IndexedFlow, MUTATOR_METHODS},
     narrowing::{
         Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope, written_variables,
     },
@@ -264,6 +264,7 @@ fn evaluate_program_with_shadow(
         typer,
         interner,
         table: ScopeTable::default(),
+        indexed: crate::flow_writes::collect_indexed_flow(ast),
         deferred: Vec::new(),
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
@@ -382,6 +383,11 @@ struct Evaluator<'a, 'i> {
     typer: &'a Typer<'i>,
     interner: &'a mut Interner,
     table: ScopeTable,
+    /// The file's static indexed/copy-link census. Exception re-evaluation
+    /// mutates through aliases as well as through the receiver spelling, and
+    /// the table's memo makes the reach query proportional to the mutation
+    /// sites rather than to every re-entered begin pass.
+    indexed: IndexedFlow,
     deferred: Vec<DeferredStep>,
     /// Roots of arms a decidable predicate proved dead. Propagation must not
     /// synthesize scopes for them: in the reference they are never evaluated
@@ -2996,6 +3002,62 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// Apply the reference's receiver-content widening to whichever variable
+    /// Mutation widening at a real call site. The direct receiver widens
+    /// first; upstream `AliasMutationFloor` then floors every copy link that
+    /// may hold the same object, with one unknown store of the site's own
+    /// arity. This is what lets a retry re-enter through `d = c` after the
+    /// rescue mutated the shared object through `d`.
+    #[allow(clippy::too_many_arguments)]
+    fn widen_variable_binding_at(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+        span: Span,
+        part_only: bool,
+    ) -> Scope {
+        let mut out = self.widen_variable_binding(scope, name, method, arg_types);
+        if self.indexed.non_floorable.contains(&span) {
+            return out;
+        }
+        if !MUTATOR_METHODS.contains(&method) {
+            return out;
+        }
+        let reached = crate::flow_writes::alias_reach_memo(self.ast, &self.indexed, name, span);
+        if reached.is_empty() {
+            return out;
+        }
+        let unknown_args = self
+            .typer
+            .unknown_store_arg_types(self.ast, &self.indexed, span, method, self.interner);
+        for other in reached.iter() {
+            let Some(pre) = variable_binding(&out, other) else {
+                continue;
+            };
+            if part_only && !self.typer.mutable_parts(pre, self.interner) {
+                continue;
+            }
+            let Some(widened) = self
+                .typer
+                .widen_mutated_binding(pre, method, &unknown_args, self.interner)
+            else {
+                continue;
+            };
+            let floored = if crate::mutation_content::VALUE_PRESERVING_MUTATORS.contains(&method)
+                && !Typer::literal_carrier(self.interner, pre)
+            {
+                widened
+            } else {
+                self.typer.gradual_content(self.interner, widened)
+            };
+            if floored != pre {
+                out = rebind_variable(&out, other, floored);
+            }
+        }
+        out
+    }
+
     /// kind the bare root names. The type operation is kind-independent;
     /// only the binding slot differs. Locals keep their per-local poison bit
     /// through the rebind.
@@ -3936,7 +3998,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 _ => {}
             }
             if let Some(name) = root_variable_name(self.ast, receiver) {
-                post_scope = self.widen_variable_binding(post_scope, &name, method, &arg_types);
+                let span = self.ast.get(node).span();
+                post_scope = self.widen_variable_binding_at(
+                    post_scope, &name, method, &arg_types, span, false,
+                );
             }
         }
 
@@ -5114,6 +5179,7 @@ mod tests {
             typer: &typer,
             interner: &mut interner,
             table: ScopeTable::default(),
+            indexed: crate::flow_writes::collect_indexed_flow(&ast),
             deferred: Vec::new(),
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),
@@ -5882,6 +5948,24 @@ end
         assert!(
             !has_constant_int(&interner, tries, 0),
             "the first-pass pin did not survive"
+        );
+    }
+
+    #[test]
+    fn retry_alias_mutation_floors_the_copied_source() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "c = [1]\nbegin\n  d = c\n  d.nope\nrescue\n  e = d\n  e << 2\n  retry\nend\nc\n",
+        );
+        let c = local_type(&evaluation, "c").expect("c bound after begin");
+        assert!(
+            has_nominal(&interner, c, "Array", &CoreIndex::new()),
+            "the mutation through e reaches c's object: {:?}",
+            interner.get(c)
+        );
+        assert!(
+            !matches!(interner.get(c), Type::Tuple(_)),
+            "the original tuple cannot survive a mutation of its copy: {:?}",
+            interner.get(c)
         );
     }
 

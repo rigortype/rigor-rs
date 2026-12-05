@@ -4813,7 +4813,7 @@ impl<'i> Typer<'i> {
     /// container (Tuple, HashShape, literal or nominal `String`/`Array`/
     /// `Hash`/`Set`) or an untyped member. A `Tuple[1]` whose elements are
     /// all immutable scalars answers false.
-    fn mutable_parts(&self, ty: TypeId, interner: &mut Interner) -> bool {
+    pub(crate) fn mutable_parts(&self, ty: TypeId, interner: &mut Interner) -> bool {
         self.coll_value_members(interner, ty)
             .iter()
             .any(|&m| self.mutable_member(m, interner))
@@ -9048,7 +9048,7 @@ impl<'i> Typer<'i> {
     /// store contributes through the alias floor: the site's own ARITY,
     /// every argument `Dynamic[top]` (with the `[]=` splat nil-mark for
     /// a non-plain call), since nothing at the call says what was stored.
-    fn unknown_store_arg_types(
+    pub(crate) fn unknown_store_arg_types(
         &self,
         ast: &LoweredAst,
         indexed: &IndexedFlow,
