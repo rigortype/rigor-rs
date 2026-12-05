@@ -1203,11 +1203,24 @@ impl<'i> Typer<'i> {
                 .filter(|n| matches!(*n, "String" | "Integer" | "Float")),
             _ => None,
         };
+        let array_union = |ty: TypeId| match interner.get(ty) {
+            Type::Union(members) => members.iter().all(|&member| {
+                matches!(interner.get(member), Type::Tuple(_))
+                    || matches!(interner.get(member), Type::Nominal { class, .. }
+                        if self.index.class_name_for_id(*class) == Some("Array"))
+            }),
+            _ => false,
+        };
         let (entry_class, entry_pinned) = match interner.get(entry) {
             Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => ("String", true),
             Type::Constant(Scalar::Int(_) | Scalar::BigInt(_)) => ("Integer", true),
             Type::Constant(Scalar::Float(_)) => ("Float", true),
             Type::Tuple(_) => ("Array", false),
+            // `dispatch_union` owns an array-carrier union: no memberwise
+            // literal concatenation runs there, so the erased `Array#+`
+            // answer is exact rather than the precision guess this table is
+            // otherwise avoiding.
+            Type::Union(_) if array_union(entry) => ("Array", false),
             _ => match plain_nominal(entry) {
                 Some(n) => (n, false),
                 None => return false,
@@ -2654,6 +2667,7 @@ impl<'i> Typer<'i> {
                     ifs: Vec::new(),
                     record_guards: Vec::new(),
                     retrying_spans: Vec::new(),
+                    retry_derived_orders: HashMap::new(),
                     reader_spans: Vec::new(),
                     loop_scopes: None,
                 }
@@ -2830,8 +2844,18 @@ impl<'i> Typer<'i> {
             };
             let use_loops =
                 crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT && census.has_loops;
+            // A retrying begin inside a literal closure still needs the
+            // closure-interior decline overlay even though the exception
+            // census correctly excludes the construct from the top-level
+            // Scope splice.
+            let closure_retry = retrying_spans.iter().any(|&retry| {
+                census
+                    .closure_spans
+                    .iter()
+                    .any(|&(s, e)| s < retry.0 && retry.1 <= e)
+            });
             let use_exceptions = crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT
-                && !exceptions.spans.is_empty();
+                && (!exceptions.spans.is_empty() || closure_retry);
             if use_loops || use_exceptions {
                 let evaluation = self.consumer_evaluation(ast, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
@@ -2877,6 +2901,10 @@ impl<'i> Typer<'i> {
                 dead.with_evaluator_rescue_live(&scopes.evaluation.rescue_live),
             );
         }
+        let retry_derived_orders = retrying_spans
+            .iter()
+            .map(|&span| (span, collect_retry_derived_orders(ast, &effects, &indexed, span)))
+            .collect();
         CheckFlow {
             env,
             boundaries,
@@ -2891,6 +2919,7 @@ impl<'i> Typer<'i> {
             ifs: self.collect_if_edges(ast),
             record_guards,
             retrying_spans,
+            retry_derived_orders,
             reader_spans,
             loop_scopes,
         }
@@ -3216,12 +3245,36 @@ impl<'i> Typer<'i> {
         // evaluate there, so its propagated entries are the creation scope,
         // not an entry scope. The legacy closure handling owns these sites
         // until S12.
-        if loop_scopes
+        if let Some(&(closure_start, closure_end)) = loop_scopes
             .closure_spans
             .iter()
-            .any(|&(s, e)| s < site.0 && site.1 <= e)
+            .find(|&&(s, e)| s < site.0 && site.1 <= e)
         {
-            return base;
+            // Literal closure bodies are S12 capture machinery, so the
+            // evaluator has no scope to splice here. A retrying begin inside
+            // the closure still makes an in-place receiver mutation
+            // unbounded across re-entry; without that judgment the legacy
+            // closure replay serves the pre-retry literal inside the begin
+            // itself. Decline only the mutated root, and only once the
+            // retrying construct can have run. Rebinds keep their exact
+            // in-order write rows (`begin; c = [2]; c.nope; …`).
+            let mut env = base.into_owned();
+            let untyped = interner.untyped();
+            for &retry_span in &flow.retrying_spans {
+                let inside_closure = closure_start < retry_span.0 && retry_span.1 <= closure_end;
+                let reached = (retry_span.0 <= site.0 && site.1 <= retry_span.1)
+                    || retry_span.1 <= site.0;
+                if !inside_closure || !reached {
+                    continue;
+                }
+                for (write_span, name, ..) in &flow.effects.mutations {
+                    if retry_span.0 <= write_span.0 && write_span.1 <= retry_span.1 {
+                        env.insert(std::rc::Rc::from(name.as_str()), untyped);
+                        drop_indexed_narrowings(&mut env, name);
+                    }
+                }
+            }
+            return Cow::Owned(env);
         }
         let Some(scope) = loop_scopes.scope_at(site) else {
             return base;
@@ -3298,7 +3351,16 @@ impl<'i> Typer<'i> {
             site,
         );
         if exception_site {
+            let retry_derived_declines = retry_derived_declines(flow, site);
             for name in &loop_scopes.exception_names {
+                if retry_derived_declines.contains(name) {
+                    if env.get(name.as_str()).copied() != Some(untyped) {
+                        env.insert(std::rc::Rc::from(name.as_str()), untyped);
+                        touched.push(name.as_str());
+                    }
+                    drop_indexed_narrowings(&mut env, name);
+                    continue;
+                }
                 // Closure write-back is still outside the evaluator (S12).
                 // A closure-written exception name has no exact answer in
                 // either env, so decline it outright instead of reviving the
@@ -3332,8 +3394,30 @@ impl<'i> Typer<'i> {
                                 && span.1 <= retry_span.1
                         })
                 });
-                if retry_writes_name {
+                // An element-path mutation (`d[0] << 2`) does not rebind the
+                // root on one straight-line pass — the reference keeps even a
+                // declining element rebuild's binding there. Under `retry`
+                // the same element is re-entered after the mutation, so the
+                // pre-edge tuple element is no longer a stable answer at all:
+                // decline the root rather than witness on its first-pass
+                // shape (`d = [c]; d[0].nope; …; d[0] << 2; retry`).
+                let retry_part_mutates_name = flow.retrying_spans.iter().any(|&retry_span| {
+                    flow.indexed.alias_mutations.iter().any(|mutation| {
+                        mutation.part_only
+                            && mutation.name == *name
+                            && retry_span.0 <= mutation.span.0
+                            && mutation.span.1 <= retry_span.1
+                    })
+                });
+                if retry_writes_name || retry_part_mutates_name {
                     drop_indexed_narrowings(&mut env, name);
+                }
+                if retry_part_mutates_name {
+                    if env.get(name.as_str()).copied() != Some(untyped) {
+                        env.insert(std::rc::Rc::from(name.as_str()), untyped);
+                        touched.push(name.as_str());
+                    }
+                    continue;
                 }
                 let (binding, declined) = if name.starts_with("@@") {
                     (scope.cvar(name), false)
@@ -10635,6 +10719,191 @@ fn exception_site_reaches(
         .any(|&(s, e)| (s <= site.0 && site.1 <= e) || e <= site.0)
 }
 
+#[derive(Default)]
+struct RetryDerivedOrders {
+    fresh: HashMap<String, Vec<usize>>,
+    derived: HashMap<String, Vec<usize>>,
+}
+
+fn retry_read_names(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+    match ast.get(node) {
+        Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+        Node::Definition { singleton_operand, .. } => {
+            if let Some(operand) = singleton_operand {
+                retry_read_names(ast, *operand, out);
+            }
+        }
+        Node::LocalVariableRead { name, .. } | Node::VariableRead { name, .. } => {
+            out.insert(name.clone());
+        }
+        shaped => {
+            for child in crate::evaluator::children_of(shaped) {
+                retry_read_names(ast, child, out);
+            }
+        }
+    }
+}
+
+// Whether this expression's RESULT object is freshly constructed even
+// when its evaluation contains an edge-derived write. `d = [d = c]`
+// does not make `d` itself the edge object: the array is allocated again
+// on every pass, and the evaluator can carry its widened element type.
+// The same holds for a sequence ending in a fresh literal (`d = (d = c;
+// [2])`). A call result (`c.first`, `c.dup`) is not fresh evidence.
+fn retry_fresh_literal_result(ast: &LoweredAst, node: NodeId) -> bool {
+    match ast.get(node) {
+        Node::ArrayLit { .. }
+        | Node::HashLit { .. }
+        | Node::StringLit { .. }
+        | Node::SymbolLit { .. }
+        | Node::IntegerLit { .. }
+        | Node::FloatLit { .. }
+        | Node::NilLit { .. }
+        | Node::TrueLit { .. }
+        | Node::FalseLit { .. } => true,
+        Node::Statements { body, .. } => body
+            .last()
+            .is_some_and(|tail| retry_fresh_literal_result(ast, *tail)),
+        // Parentheses reuse the BeginRescue carrier in the lowering. With no
+        // rescue/else/ensure arms they are a transparent sequence, so their
+        // value is their tail's value.
+        Node::BeginRescue {
+            main_body,
+            ensure_body,
+            has_else: false,
+            clauses,
+            ..
+        } if clauses.is_empty() && ensure_body.is_empty() => main_body
+            .last()
+            .is_some_and(|tail| retry_fresh_literal_result(ast, *tail)),
+        Node::LocalVariableWrite { value, .. }
+        | Node::InstanceVariableWrite { value, .. }
+        | Node::VariableWrite { value, .. } => retry_fresh_literal_result(ast, *value),
+        _ => false,
+    }
+}
+
+/// The fresh/derived write order table for one retrying begin, computed
+/// once per file. A fresh overwriting write (`d = [0]`) keeps its answer
+/// only until the next write derived from a name the edge mutates (`d = c`):
+/// on the re-entered pass that derived write reads the widened object again,
+/// so the earlier fresh value is not a fixed point.
+fn collect_retry_derived_orders(
+    ast: &LoweredAst,
+    effects: &FlowEffects,
+    indexed: &IndexedFlow,
+    retry_span: rigor_parse::Span,
+) -> RetryDerivedOrders {
+    let mut edge_names: HashSet<String> = effects
+        .mutations
+        .iter()
+        .filter(|(span, ..)| retry_span.0 <= span.0 && span.1 <= retry_span.1)
+        .map(|(_, name, ..)| name.clone())
+        .collect();
+    edge_names.extend(indexed.alias_mutations.iter().filter_map(|mutation| {
+        (retry_span.0 <= mutation.span.0 && mutation.span.1 <= retry_span.1)
+            .then(|| mutation.name.clone())
+    }));
+    if edge_names.is_empty() {
+        return RetryDerivedOrders::default();
+    }
+
+    let mut writes = Vec::new();
+    for (_, node) in ast.iter() {
+        let (span, name, value, plain) = match node {
+            Node::LocalVariableWrite { span, name, value, .. }
+            | Node::InstanceVariableWrite { span, name, value, .. }
+            | Node::VariableWrite { span, name, value, .. } => (*span, name, *value, true),
+            Node::LocalVariableOpWrite { span, name, value, .. } => {
+                (*span, name, *value, false)
+            }
+            _ => continue,
+        };
+        if retry_span.0 <= span.0 && span.1 <= retry_span.1 {
+            writes.push((span, name.clone(), value, plain));
+        }
+    }
+    // Writes complete in RHS-then-target order. A nested `d = c` inside
+    // `d = [d = c]` therefore precedes the outer fresh write even though
+    // the outer write's span starts first.
+    let ifs: Vec<(rigor_parse::Span, rigor_parse::Span)> = ast
+        .iter()
+        .filter_map(|(_, node)| match node {
+            Node::If { span, predicate, .. } if retry_span.0 <= span.0 && span.1 <= retry_span.1 => {
+                Some((*span, ast.get(*predicate).span()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut ordered_writes = Vec::with_capacity(writes.len());
+    for (span, name, value, plain) in writes {
+        // A write in an `if` arm runs after the predicate even when the
+        // modifier form spells the arm before it (`d = [2] if (d = c)`).
+        // Use the enclosing conditional's end as that write's order key.
+        let mut order = span.1;
+        for (if_span, predicate_span) in &ifs {
+            if if_span.0 <= span.0
+                && span.1 <= if_span.1
+                && !(predicate_span.0 <= span.0 && span.1 <= predicate_span.1)
+            {
+                order = order.max(if_span.1);
+            }
+        }
+        ordered_writes.push((order, name, value, plain));
+    }
+    ordered_writes.sort_by_key(|(order, ..)| *order);
+
+    let mut out = RetryDerivedOrders::default();
+    for (order, name, value, plain) in ordered_writes {
+        let mut reads = HashSet::new();
+        retry_read_names(ast, value, &mut reads);
+        let fresh_result = retry_fresh_literal_result(ast, value);
+        let is_derived = !fresh_result && reads.iter().any(|read| edge_names.contains(read));
+        if is_derived {
+            edge_names.insert(name.clone());
+            out.derived.entry(name).or_default().push(order);
+        } else if plain && !reads.contains(&name) {
+            out.fresh.entry(name).or_default().push(order);
+        }
+    }
+    out
+}
+
+/// Names whose read at `site` must decline under the retry edge's
+/// kill/derived-write rule. A read before the derived write keeps the
+/// precise scope, which is the statement-sequence half of the reference's
+/// kill rule.
+fn retry_derived_declines(flow: &CheckFlow, site: rigor_parse::Span) -> HashSet<String> {
+    let mut declined = HashSet::new();
+    for &retry_span in &flow.retrying_spans {
+        if !(retry_span.0 <= site.0 && site.1 <= retry_span.1) && retry_span.1 > site.0 {
+            continue;
+        }
+        let Some(orders) = flow.retry_derived_orders.get(&retry_span) else {
+            continue;
+        };
+        for (name, derived_starts) in &orders.derived {
+            let Some(fresh_starts) = orders.fresh.get(name) else {
+                continue;
+            };
+            let latest_derived = derived_starts
+                .iter()
+                .copied()
+                .filter(|start| *start < site.0)
+                .max();
+            let latest_fresh = fresh_starts
+                .iter()
+                .copied()
+                .filter(|start| *start < site.0)
+                .max();
+            if matches!((latest_fresh, latest_derived), (Some(fresh), Some(derived)) if fresh < derived) {
+                declined.insert(name.clone());
+            }
+        }
+    }
+    declined
+}
+
 impl LoopScopes {
     /// The innermost table entry whose span contains `site`. Entries are
     /// sorted by start and a parent's span never begins after its child's,
@@ -11109,6 +11378,10 @@ pub struct CheckFlow {
     /// Every retrying `begin`'s span. Interior sites reconstruct from
     /// the pre-begin env (PR #1040 review).
     retrying_spans: Vec<rigor_parse::Span>,
+    /// Per-retrying-begin fresh/derived write order tables. Computed once:
+    /// answering the same question per call site would otherwise multiply
+    /// the exception splice by the file's node count.
+    retry_derived_orders: HashMap<rigor_parse::Span, RetryDerivedOrders>,
     /// Top-level statements that may run a plain last-line reader. Their
     /// continuation effect (`$_` forgotten) is invisible to the write
     /// tables, so they force positional replay exactly as a later rebind

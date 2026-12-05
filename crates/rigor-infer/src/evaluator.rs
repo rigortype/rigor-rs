@@ -3078,7 +3078,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         part_only: bool,
     ) -> Scope {
         let mut out = self.widen_variable_binding(scope, name, method, arg_types);
-        if self.indexed.non_floorable.contains(&span) {
+        // `non_floorable` marks a mixed receiver (`(c ? f : @a) << x`)
+        // upstream cannot attribute. A DIRECT sigilled receiver is not that
+        // case for the slice's keyed adjacency: the sigil write is exactly
+        // what handed the local's object on, so the mutation must reach it.
+        if self.indexed.non_floorable.contains(&span) && !name.starts_with('@') && !name.starts_with('$') {
             return out;
         }
         if !MUTATOR_METHODS.contains(&method) {
