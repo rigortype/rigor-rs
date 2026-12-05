@@ -7734,7 +7734,7 @@ impl<'i> Typer<'i> {
     /// the ordinary write and join logic: `$_ = "x"` rebinds precisely and a
     /// conditional write already widens, while a bare `gets` proves nothing
     /// about the line it may have read.
-    fn scan_last_line_reader_setters(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
+    pub(crate) fn scan_last_line_reader_setters(&self, ast: &LoweredAst, body: &[NodeId]) -> bool {
         self.scan_last_line_setters_mode(ast, body, false)
     }
 

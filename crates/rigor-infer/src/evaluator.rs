@@ -4065,6 +4065,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         }
 
+        // A C reader (`gets`/`readline`, and `foreach` around its yields)
+        // leaves the frame's `$_` unbound when the call is not itself the
+        // predicate that binds the line. The scan is the reference's
+        // call/closure half only: an explicit `$_ = v` operand has already
+        // bound precisely and must not be erased here.
+        if post_scope.global("$_").is_some()
+            && self.typer.scan_last_line_reader_setters(self.ast, &[node])
+        {
+            post_scope = post_scope.forget_last_line();
+        }
+
         let ty = if self.typer.exit_call_bot(self.ast, node) {
             self.interner.bottom()
         } else {
