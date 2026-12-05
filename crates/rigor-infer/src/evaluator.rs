@@ -1299,6 +1299,39 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
             (ty, self.reduce_scopes_with_nil_injection(&scopes))
         };
+        // A retrying arm whose every path jumps (`retry`/`raise`) has no
+        // live exit edge, so the ordinary rescue join drops its writes.
+        // Those writes still happen before control re-enters the protected
+        // body. Retry widening tracks a name the protected body also writes;
+        // a rescue-only write is outside that machine (`prompter ||= …;
+        // retry` in net-ssh's key loader). Do not let the entry constant
+        // survive as exact evidence: erase and poison just those names.
+        if let Some(edge) = edge.as_ref() {
+            let (retrying_dead, body_writes) = {
+                let edge = edge.borrow();
+                (edge.retrying_arms.clone(), edge.body_writes.clone())
+            };
+            let mut rescue_only_writes = HashSet::new();
+            for clause in clauses {
+                if !retrying_dead.contains(&clause.span) || live_spans.contains(&clause.span) {
+                    continue;
+                }
+                for &stmt in &clause.body {
+                    rescue_only_writes.extend(local_write_names_in(self.ast, stmt));
+                }
+            }
+            rescue_only_writes.retain(|name| !body_writes.contains(name));
+            if !rescue_only_writes.is_empty() {
+                for name in &rescue_only_writes {
+                    exit_scope = rebind_preserving_decline(
+                        &exit_scope,
+                        name,
+                        self.interner.untyped(),
+                    );
+                }
+                exit_scope = exit_scope.with_declined_locals(rescue_only_writes.iter());
+            }
+        }
         if !ensure_body.is_empty() {
             exit_scope = self.eval_begin_ensure(
                 main_body,

@@ -2422,6 +2422,31 @@ fn always_truthy_loop_nested_fold_silent() {
     );
 }
 
+#[test]
+fn always_truthy_captured_closure_write_silent() {
+    // The operand-order call walk does not enter a literal closure (S12),
+    // but the closure can rebind a captured outer local when the callee
+    // invokes it. The pre-block `nil` is therefore not exact evidence.
+    let src = b"found = nil\n[1].each { |x| found = x if x > 1 }\nif found\n  noop\nend\n";
+    assert!(
+        always_truthy(src).is_empty(),
+        "a captured closure write must poison the pre-block constant"
+    );
+}
+
+#[test]
+fn always_truthy_retry_only_rescue_write_silent() {
+    // net-ssh's key loader: every path through this retrying rescue jumps,
+    // so the arm has no live exit edge, but `prompter ||= …` still runs
+    // before `retry` re-enters the protected body. The rescue-only write is
+    // outside retry widening's protected-body rebind table.
+    let src = b"prompter = nil\nbegin\n  load_key\nrescue\n  if encrypted\n    prompter ||= start_prompt\n    retry\n  else\n    raise\n  end\nend\nif prompter\n  noop\nend\n";
+    assert!(
+        always_truthy(src).is_empty(),
+        "a dead retrying arm's rescue-only write must poison the entry constant"
+    );
+}
+
 // -- call.unresolved-toplevel -----------------------------------------
 //
 // An implicit-self call at TOPLEVEL (outside any class/module) whose name
