@@ -2884,6 +2884,7 @@ impl<'i> Typer<'i> {
                         Vec::new()
                     },
                     closure_written: census.closure_written,
+                    def_written_globals: census.def_written_globals,
                     closure_spans: census.closure_spans,
                 })
             } else {
@@ -3359,6 +3360,13 @@ impl<'i> Typer<'i> {
                         touched.push(name.as_str());
                     }
                     drop_indexed_narrowings(&mut env, name);
+                    continue;
+                }
+                // `GlobalWriterReach` is still outside the evaluator. A
+                // global any `def` writes can change across a later call, so
+                // the joined exception Scope is not evidence for it; keep
+                // the legacy env rather than revive the pre-call union.
+                if name.starts_with('$') && loop_scopes.def_written_globals.contains(name) {
                     continue;
                 }
                 // Closure write-back is still outside the evaluator (S12).
@@ -10695,6 +10703,12 @@ pub(crate) struct LoopScopes {
     /// one is also exception-carried the splice declines it rather than
     /// trusting either the unentered Scope or the stale replay.
     closure_written: std::collections::HashSet<String>,
+    /// Globals written anywhere inside a `def`. The evaluator does not yet
+    /// port `GlobalWriterReach`, so a call after an exception construct can
+    /// reach that writer and invalidate the joined Scope binding. Keeping
+    /// the legacy answer for exactly those globals is conservative and
+    /// narrow; ordinary globals still use Scope.
+    def_written_globals: std::collections::HashSet<String>,
     /// Non-`Kernel#loop` block/lambda body spans. The evaluator does not
     /// evaluate those interiors (S12), so a use site inside one must not
     /// read a propagated scope as though it were exact.
@@ -10930,6 +10944,7 @@ struct LoopCensus {
     carried: std::collections::HashSet<String>,
     closure_written: std::collections::HashSet<String>,
     closure_spans: Vec<rigor_parse::Span>,
+    def_written_globals: std::collections::HashSet<String>,
     has_loops: bool,
 }
 
@@ -11255,11 +11270,43 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
         carried: std::collections::HashSet::new(),
         closure_written: std::collections::HashSet::new(),
         closure_spans: Vec::new(),
+        def_written_globals: std::collections::HashSet::new(),
         has_loops: false,
     };
     visit(ast, ast.root(), false, &mut census);
+    for (_, node) in ast.iter() {
+        if let N::Definition { body, .. } = node {
+            for &stmt in body {
+                collect_global_writes_in_def(ast, stmt, &mut census.def_written_globals);
+            }
+        }
+    }
     census.carried.retain(|name| !census.closure_written.contains(name));
     census
+}
+
+/// Every global write inside a method body, without trying to decide whether
+/// a particular call reaches that method. This is deliberately broader than
+/// `GlobalWriterReach`: until that resolver is ported, over-declining exactly
+/// those globals is the zero-FP side.
+fn collect_global_writes_in_def(
+    ast: &LoweredAst,
+    id: NodeId,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let node = ast.get(id);
+    match node {
+        Node::VariableWrite { name, .. } if name.starts_with('$') => {
+            out.insert(name.clone());
+        }
+        Node::UnmodeledWrite { names, .. } => {
+            out.extend(names.iter().filter(|name| name.starts_with('$')).cloned());
+        }
+        _ => {}
+    }
+    for child in crate::evaluator::children_of(node) {
+        collect_global_writes_in_def(ast, child, out);
+    }
 }
 
 /// Whether `ty` is a single immutable scalar constant (`1`, `:s`, `true`,

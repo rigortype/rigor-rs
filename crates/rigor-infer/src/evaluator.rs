@@ -1299,39 +1299,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
             (ty, self.reduce_scopes_with_nil_injection(&scopes))
         };
-        // A retrying arm whose every path jumps (`retry`/`raise`) has no
-        // live exit edge, so the ordinary rescue join drops its writes.
-        // Those writes still happen before control re-enters the protected
-        // body. Retry widening tracks a name the protected body also writes;
-        // a rescue-only write is outside that machine (`prompter ||= …;
-        // retry` in net-ssh's key loader). Do not let the entry constant
-        // survive as exact evidence: erase and poison just those names.
-        if let Some(edge) = edge.as_ref() {
-            let (retrying_dead, body_writes) = {
-                let edge = edge.borrow();
-                (edge.retrying_arms.clone(), edge.body_writes.clone())
-            };
-            let mut rescue_only_writes = HashSet::new();
-            for clause in clauses {
-                if !retrying_dead.contains(&clause.span) || live_spans.contains(&clause.span) {
-                    continue;
-                }
-                for &stmt in &clause.body {
-                    rescue_only_writes.extend(local_write_names_in(self.ast, stmt));
-                }
-            }
-            rescue_only_writes.retain(|name| !body_writes.contains(name));
-            if !rescue_only_writes.is_empty() {
-                for name in &rescue_only_writes {
-                    exit_scope = rebind_preserving_decline(
-                        &exit_scope,
-                        name,
-                        self.interner.untyped(),
-                    );
-                }
-                exit_scope = exit_scope.with_declined_locals(rescue_only_writes.iter());
-            }
-        }
         if !ensure_body.is_empty() {
             exit_scope = self.eval_begin_ensure(
                 main_body,
@@ -1759,8 +1726,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 continue;
             }
             let widened = self.retry_widened_type(current, post, kind, envelope);
+            let before = kind.binding(&accumulator, &name);
             accumulator = kind.rebind(&accumulator, &name, widened);
-            *changed = true;
+            // `return nil if widened == widening.entry`: the only mutations
+            // this absorption performs are these rebinds, so a same-type
+            // rebind is not a moved edge and must not force the envelope
+            // pass. This is also what keeps a retried literal join at its
+            // least fixed point instead of erasing it to a nominal.
+            *changed |= kind.binding(&accumulator, &name) != before;
         }
         accumulator
     }
@@ -1770,6 +1743,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// otherwise the port uses the static subtype relation as its acceptance
     /// approximation (the gradual `Acceptance` lattice is not yet ported).
     fn retry_binding_accepted(&self, current: TypeId, post: TypeId) -> bool {
+        // A post carrying Dynamic anywhere could be any value; only a
+        // current union member that is itself Dynamic covers it. In
+        // particular `Array[Integer]` does NOT accept `Array[untyped]`
+        // here even though the gradual outer relation accepts that way —
+        // keeping it would claim the elements were still integers.
+        if self.carries_dynamic(post) {
+            return union_members(self.interner, current)
+                .iter()
+                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)));
+        }
         self.gradual_accepts(current, post)
     }
 
@@ -4100,6 +4083,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             for &child in block_body {
                 collect_local_write_names_in(self.ast, child, &shadowed, &mut captured_writes);
             }
+            // Pattern binds and regexp named captures are floating
+            // `UnmodeledWrite` markers rather than structural writes. Limit
+            // them to the literal block's own span: non-block operands have
+            // already been evaluated precisely above. Subtract the block's
+            // shadow set as well.
+            if let Some(block_span) = block_span {
+                for (write_span, names) in &self.unmodeled_writes {
+                    if block_span.0 <= write_span.0 && write_span.1 <= block_span.1 {
+                        captured_writes.extend(
+                            names.iter().filter(|name| !shadowed.contains(*name)).cloned(),
+                        );
+                    }
+                }
+            }
             if !captured_writes.is_empty() {
                 for name in &captured_writes {
                     post_scope = rebind_preserving_decline(
@@ -4109,6 +4106,43 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     );
                 }
                 post_scope = post_scope.with_declined_locals(captured_writes.iter());
+            }
+
+            // A captured receiver can also be mutated in place (`lines << l`,
+            // `out[k] = v`) without any rebind for the write scan to see.
+            // Apply the same widening the mutation would have applied in the
+            // enclosing frame, with unknown stored content, and poison the
+            // root: the callee may invoke the block zero or many times.
+            let mut mutations = Vec::new();
+            for &child in block_body {
+                collect_closure_mutation_receivers_in(
+                    self.ast,
+                    child,
+                    &shadowed,
+                    &mut mutations,
+                );
+            }
+            mutations.sort();
+            mutations.dedup();
+            for (name, method, span, part_only) in mutations {
+                let unknown_args = self.typer.unknown_store_arg_types(
+                    self.ast,
+                    &self.indexed,
+                    span,
+                    &method,
+                    self.interner,
+                );
+                post_scope = self.widen_variable_binding_at(
+                    post_scope,
+                    &name,
+                    &method,
+                    &unknown_args,
+                    span,
+                    part_only,
+                );
+                if !name.starts_with('@') && !name.starts_with('$') {
+                    post_scope = post_scope.with_declined_local(&name);
+                }
             }
         }
 
@@ -5017,6 +5051,99 @@ fn collect_local_write_names_in(
         }
     }
     visit(ast, node, shadowed, out);
+}
+
+/// Mutation receivers inside an unentered closure body, as
+/// `(root, method, mutation span, part-only)`. The scan threads block-local
+/// shadow sets the way `collect_local_write_names_in` does: a block parameter
+/// or closure-first local of the same name is not the outer capture. Nested
+/// closures capture too, so only def/class/module bodies are barriers here.
+fn collect_closure_mutation_receivers_in(
+    ast: &LoweredAst,
+    node: NodeId,
+    shadowed: &HashSet<String>,
+    out: &mut Vec<(String, String, Span, bool)>,
+) {
+    let shaped = ast.get(node);
+    match shaped {
+        Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => return,
+        Node::Call {
+            receiver,
+            method,
+            args,
+            block_body,
+            block_locals,
+            span,
+            ..
+        } => {
+            if MUTATOR_METHODS.contains(&method.as_str())
+                && let Some(receiver) = receiver
+                && let Some(name) = root_variable_name(ast, *receiver)
+                && !shadowed.contains(&name)
+            {
+                out.push((name, method.clone(), *span, false));
+            }
+            if let Some(receiver) = receiver {
+                collect_closure_mutation_receivers_in(ast, *receiver, shadowed, out);
+            }
+            for &arg in args {
+                collect_closure_mutation_receivers_in(ast, arg, shadowed, out);
+            }
+            let mut inner = shadowed.clone();
+            inner.extend(block_locals.iter().cloned());
+            for &child in block_body {
+                collect_closure_mutation_receivers_in(ast, child, &inner, out);
+            }
+            return;
+        }
+        Node::Lambda { body, locals, .. } => {
+            let mut inner = shadowed.clone();
+            inner.extend(locals.iter().cloned());
+            for &child in body {
+                collect_closure_mutation_receivers_in(ast, child, &inner, out);
+            }
+            return;
+        }
+        Node::IndexWrite {
+            receiver: Some(receiver),
+            span,
+            ..
+        } => {
+            if let Some(name) = root_variable_name(ast, *receiver)
+                && !shadowed.contains(&name)
+            {
+                out.push((name, "[]=".to_string(), *span, false));
+            }
+        }
+        Node::MultiWrite { targets, span, .. } => {
+            for (name, write_span, _) in targets.index_writes() {
+                if !shadowed.contains(&name) {
+                    out.push((name, "[]=".to_string(), write_span, false));
+                }
+            }
+            let _ = span;
+        }
+        Node::Loop { index_writes, .. } => {
+            for (name, write_span, _) in index_writes {
+                if !shadowed.contains(name) {
+                    out.push((name.clone(), "[]=".to_string(), *write_span, false));
+                }
+            }
+        }
+        Node::BeginRescue { clauses, .. } => {
+            for clause in clauses {
+                for (name, write_span, _) in &clause.index_writes {
+                    if !shadowed.contains(name) {
+                        out.push((name.clone(), "[]=".to_string(), *write_span, false));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in children_of(shaped) {
+        collect_closure_mutation_receivers_in(ast, child, shadowed, out);
+    }
 }
 
 /// The binding slot a sigiled or bare variable name occupies. Names in the
