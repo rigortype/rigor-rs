@@ -3311,6 +3311,30 @@ impl<'i> Typer<'i> {
                     drop_indexed_narrowings(&mut env, name);
                     continue;
                 }
+                // Exception re-evaluation can rebind or mutate the receiver
+                // after the replay learned an `x[key]` fact. The Scope table
+                // carries the root binding but not the indexed side table
+                // (S11). Only a RETRYING construct invalidates the record
+                // wholesale: a plain rescue/ensure arm is one joined edge,
+                // and the reference keeps the arm's re-recorded slot there.
+                let retry_writes_name = flow.retrying_spans.iter().any(|&retry_span| {
+                    flow.effects
+                        .rebinds
+                        .iter()
+                        .any(|(span, write_name)| {
+                            write_name == name
+                                && retry_span.0 <= span.0
+                                && span.1 <= retry_span.1
+                        })
+                        || flow.effects.mutations.iter().any(|(span, write_name, ..)| {
+                            write_name == name
+                                && retry_span.0 <= span.0
+                                && span.1 <= retry_span.1
+                        })
+                });
+                if retry_writes_name {
+                    drop_indexed_narrowings(&mut env, name);
+                }
                 let (binding, declined) = if name.starts_with("@@") {
                     (scope.cvar(name), false)
                 } else if name.starts_with('@') {
@@ -3323,7 +3347,11 @@ impl<'i> Typer<'i> {
                 let ty = if declined {
                     match binding {
                         Some(ty) if immutable_scalar_constant(interner, ty) => Some(ty),
-                        _ => match env.get(name.as_str()).copied() {
+                        // A retrying construct is exactly where the legacy
+                        // replay's precise answer is the stale pre-edge one:
+                        // the decline table that used to suppress it is gone,
+                        // so the evaluator's decline wins over the replay.
+                        _ if !retry_writes_name => match env.get(name.as_str()).copied() {
                             Some(legacy)
                                 if !matches!(
                                     interner.get(legacy),
@@ -3334,6 +3362,7 @@ impl<'i> Typer<'i> {
                             }
                             _ => Some(untyped),
                         },
+                        _ => Some(untyped),
                     }
                 } else {
                     binding
@@ -3343,17 +3372,12 @@ impl<'i> Typer<'i> {
                     env.insert(std::rc::Rc::from(name.as_str()), ty);
                     touched.push(name.as_str());
                 }
-                // Exception re-evaluation can rebind or mutate the receiver
-                // after the replay learned an `x[key]` fact. The Scope table
-                // carries the root binding but not the indexed side table
-                // (S11), so those facts cannot survive this splice.
-                drop_indexed_narrowings(&mut env, name);
             }
         }
         // The splice is not a rebind event in the program — it is a better
         // answer for the same binding. Loop-only names keep the replay's
-        // indexed-narrowing keys positional; exception-carried ones drop
-        // theirs above until S11 ports the side table.
+        // indexed-narrowing keys positional; retry-written exception names
+        // drop theirs above until S11 ports the side table.
         let _ = touched;
         Cow::Owned(env)
     }
