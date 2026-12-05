@@ -42,6 +42,13 @@ use crate::{
 /// bisection and review comparison.
 pub const LOOP_CONSUMERS_SWITCH_DEFAULT: bool = true;
 
+/// Compile-time owner of the F1 S10 switch (#1148): production exception
+/// consumers read the evaluator's begin/rescue/ensure scopes instead of the
+/// legacy replay and retry-decline evidence. Default-on like the earlier
+/// consumer switches; the const-false path remains only for bisection and
+/// review comparison while the legacy walkers are being retired.
+pub const EXCEPTION_CONSUMERS_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -197,6 +204,24 @@ pub(crate) fn evaluate_program_without_exception_shadow(
     evaluate_program_with_shadow(ast, typer, interner, true, false)
 }
 
+/// The production evaluation honoring both consumer switches. S8 owns the
+/// loop half; S10 owns the exception half. This helper keeps the two flags
+/// composed in one place rather than letting each call site pick a matrix
+/// entry.
+pub(crate) fn evaluate_program_for_consumers(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+) -> Evaluation {
+    evaluate_program_with_shadow(
+        ast,
+        typer,
+        interner,
+        LOOP_CONSUMERS_SWITCH_DEFAULT,
+        EXCEPTION_CONSUMERS_SWITCH_DEFAULT,
+    )
+}
+
 /// The production scope-reader evaluation. S6's readers consume the
 /// statement/branch scope table, but S7's loop machine is still dark there:
 /// enabling it for production is S8's consumer switch. Keeping the old
@@ -209,6 +234,18 @@ pub(crate) fn evaluate_program_without_loop_shadow(
     interner: &mut Interner,
 ) -> Evaluation {
     evaluate_program_with_shadow(ast, typer, interner, false, false)
+}
+
+/// The deliberately loop-dark nil-receiver evaluation, with the exception
+/// machine still governed by S10's consumer switch. S8 documented why the
+/// nil reader cannot yet take loop scopes; that limitation is independent
+/// of begin/rescue/ensure positions.
+pub(crate) fn evaluate_program_without_loop_shadow_for_consumers(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+) -> Evaluation {
+    evaluate_program_with_shadow(ast, typer, interner, false, EXCEPTION_CONSUMERS_SWITCH_DEFAULT)
 }
 
 fn evaluate_program_with_shadow(

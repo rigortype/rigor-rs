@@ -2830,7 +2830,7 @@ impl<'i> Typer<'i> {
         let loop_scopes = if crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT {
             let census = loop_census(ast);
             if census.has_loops {
-                let evaluation = crate::evaluator::evaluate_program_without_exception_shadow(ast, self, interner);
+                let evaluation = crate::evaluator::evaluate_program_for_consumers(ast, self, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
                     .table
                     .iter()

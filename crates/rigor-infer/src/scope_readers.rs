@@ -26,8 +26,8 @@ use rigor_types::{Interner, Type, TypeId};
 use crate::{
     Typer,
     evaluator::{
-        LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_without_exception_shadow,
-        evaluate_program_without_loop_shadow,
+        LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_for_consumers,
+        evaluate_program_without_loop_shadow_for_consumers,
     },
     narrowing::type_of_in_scope,
 };
@@ -54,9 +54,9 @@ pub fn scope_readings(
     interner: &mut Interner,
 ) -> ScopeReadings {
     let evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
-        evaluate_program_without_exception_shadow(ast, typer, interner)
+        evaluate_program_for_consumers(ast, typer, interner)
     } else {
-        evaluate_program_without_loop_shadow(ast, typer, interner)
+        evaluate_program_without_loop_shadow_for_consumers(ast, typer, interner)
     };
     // ADR-0047 S8 — the nil receiver stays on the pre-S7 evaluation for
     // now: the loop machine types content mutation inside a loop faithfully
@@ -69,7 +69,7 @@ pub fn scope_readings(
     // see the string_index tests). The reader keeps the dark evaluation's
     // evidence, which is exactly what master produced.
     let nil_evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
-        Some(evaluate_program_without_loop_shadow(ast, typer, interner))
+        Some(evaluate_program_without_loop_shadow_for_consumers(ast, typer, interner))
     } else {
         None
     };
