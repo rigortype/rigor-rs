@@ -680,8 +680,8 @@ impl<'i> Typer<'i> {
             // `Hash`, so a typo'd method (`{ a: 1 }.fetchh`) still flags via the
             // real Hash RBS — the shape only sharpens the DISPLAY. An assoc whose
             // key is not a value-pinned scalar degrades to the reference's generic
-            // `Hash[K, V]`; a `**`splat or keyword hash (`all_assoc == false`) stays
-            // the bare `Hash` nominal in this slice.
+            // `Hash[K, V]`; a `**`splat (`all_assoc == false`) stays the bare
+            // `Hash` nominal in this slice.
             Node::HashLit { elements, all_assoc, .. } => {
                 if *all_assoc {
                     let elem_ids = elements.clone();
@@ -2284,8 +2284,8 @@ impl<'i> Typer<'i> {
     /// be a value-pinned scalar literal (Symbol / String / Integer / Float /
     /// true / false / nil — the reference's `HashShape::ALLOWED_KEY_CLASSES`).
     /// A non-static key degrades to `Hash[union(keys), union(values)]`
-    /// (`generic_hash_pairs_for`); `**`splats and bare keyword hashes never reach
-    /// this helper and keep the port's pre-existing bare-`Hash` decline.
+    /// (`generic_hash_pairs_for`); `**`splats never reach this helper and keep
+    /// the port's pre-existing bare-`Hash` decline.
     ///
     /// Duplicate keys are LAST-WINS, matching the runtime (`{ a: 1, a: 2 }` keeps
     /// `a: 2`): the key keeps its FIRST insertion position while the value comes
@@ -2323,8 +2323,8 @@ impl<'i> Typer<'i> {
     /// `generic_hash_pairs_for` (`expression_typer.rb`): the non-shape hash
     /// literal's `Hash[union(keys), union(values)]` carrier. `elem_ids` is the
     /// flat assoc list, so every entry contributes its own key and value type;
-    /// the port's `all_assoc == false` forms (a splat or keyword hash) are not
-    /// modelled here and stay bare upstream of the caller.
+    /// the port's `all_assoc == false` splat form is not modelled here and
+    /// stays bare upstream of the caller.
     fn generic_hash_literal_type(
         &self,
         ast: &LoweredAst,
