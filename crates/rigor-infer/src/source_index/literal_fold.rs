@@ -1026,6 +1026,17 @@ fn qualified_bodies(
             if name.is_empty() {
                 return;
             }
+            // K4 (#1184): the same rooted reset as [`walk_fold_defs`] — the
+            // owners `decline_superseded_singletons` matches against the
+            // folded defs' `owner` must key the same name, or a later
+            // `undef_method` / `define_singleton_method` inside `module
+            // Outer; class ::Rooted` missed the `Rooted` def and a stale
+            // literal folded (PR #1199 review, finding 1).
+            let parent_qual: &str = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                ""
+            } else {
+                parent_qual
+            };
             let qualified = qualify_str(parent_qual, name);
             let child_written = if *rooted {
                 WrittenChain::default()
