@@ -845,7 +845,8 @@ pub(crate) fn collect_literal_constants(
             // entry, not `Float` + `Sub` (rigor-rs#878 review; see
             // [`collect_lexical_scopes`]).
             //
-            // K4 (#1184), switch ON: a `::`-rooted header RESETS the
+            // K4 (#1184), behind `DECL_SITE_NESTING_CONST_SWITCH` (OFF until
+            // the K5 read ladder): a `::`-rooted header RESETS the
             // harvest prefix (`Source::ConstantPath.declaration_prefix`,
             // the reference's `walk_typed_declaration?`): `K = 9` inside
             // `module Outer; class ::Rooted` files under `Rooted::K`, a
@@ -854,7 +855,7 @@ pub(crate) fn collect_literal_constants(
             // body's `Module.nesting` keeps `Outer` as a live rung in the
             // K1 table (`const_resolver::nesting`); this candidate-prefix
             // walk models the write's CREF, which the reset re-anchors.
-            let child_prefix = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+            let child_prefix = if rigor_parse::DECL_SITE_NESTING_CONST_SWITCH && *rooted {
                 vec![name.clone()]
             } else {
                 let mut p = prefix.to_vec();

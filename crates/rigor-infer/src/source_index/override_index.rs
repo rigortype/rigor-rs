@@ -388,10 +388,32 @@ pub(crate) fn collect_override_classes(
     prefix: &[String],
     out: &mut Vec<HarvestedOverrideClass>,
 ) {
+    walk_override_classes(ast, node, prefix, prefix, out);
+}
+
+/// [`collect_override_classes`]' walk. `prefix` is the DECLARATION-site
+/// prefix (K4, #1184: a `::`-rooted header resets it, so the row's
+/// `qualified` key and every nested row's key follow
+/// `Source::ConstantPath.declaration_prefix`); `lex_prefix` is master's
+/// lexical peel, which never resets. `decl_ns` keeps reading `lex_prefix`:
+/// it feeds `nested_constant_namespaces` / `toplevel_constants`, the
+/// constant-READ shadow gate, whose use-site chain
+/// ([`collect_lexical_scopes`]) is still the flat peel until the K5 read
+/// ladder. Keying `decl_ns` by the reset prefix made `class String`
+/// inside `module Outer; class ::Rooted` shadow nothing the read side
+/// consults, so `String.new.zz` there typed as core `String` and fired an
+/// oracle-silent `call.undefined-method`.
+fn walk_override_classes(
+    ast: &LoweredAst,
+    node: NodeId,
+    prefix: &[String],
+    lex_prefix: &[String],
+    out: &mut Vec<HarvestedOverrideClass>,
+) {
     match ast.get(node) {
         Node::Program { body, .. } | Node::Statements { body, .. } => {
             for &child in body {
-                collect_override_classes(ast, child, prefix, out);
+                walk_override_classes(ast, child, prefix, lex_prefix, out);
             }
         }
         Node::ClassDef {
@@ -411,9 +433,9 @@ pub(crate) fn collect_override_classes(
             }
             // K4 (#1184), switch ON: a `::`-rooted header RESETS the walk's
             // prefix (`Source::ConstantPath.declaration_prefix`, the
-            // reference's `decl_body_context`): the override row, its
-            // `decl_ns` and the body's recursion key under the re-anchored
-            // name, so `class C; class ::Y; include M` files `M` on the
+            // reference's `decl_body_context`): the override row and the
+            // body's recursion key under the re-anchored name (`decl_ns`
+            // keeps the lexical peel — see [`walk_override_classes`]), so `class C; class ::Y; include M` files `M` on the
             // TOPLEVEL `Y` Ruby reopens — not on `C::Y`, where it merged
             // with the lexically nested declaration and fired a subclass
             // the mixin never reached (#968).
@@ -427,7 +449,7 @@ pub(crate) fn collect_override_classes(
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(base, name),
+                decl_ns: decl_namespace(lex_prefix, name),
                 superclass: superclass_path.clone(),
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -445,8 +467,13 @@ pub(crate) fn collect_override_classes(
                 p.push(name.clone());
                 p
             };
+            let child_lex = {
+                let mut p = lex_prefix.to_vec();
+                p.push(name.clone());
+                p
+            };
             for &child in body {
-                collect_override_classes(ast, child, &child_prefix, out);
+                walk_override_classes(ast, child, &child_prefix, &child_lex, out);
             }
         }
         Node::ModuleDef {
@@ -474,7 +501,7 @@ pub(crate) fn collect_override_classes(
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(base, name),
+                decl_ns: decl_namespace(lex_prefix, name),
                 superclass: None,
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -494,8 +521,13 @@ pub(crate) fn collect_override_classes(
                 p.push(name.clone());
                 p
             };
+            let child_lex = {
+                let mut p = lex_prefix.to_vec();
+                p.push(name.clone());
+                p
+            };
             for &child in body {
-                collect_override_classes(ast, child, &child_prefix, out);
+                walk_override_classes(ast, child, &child_prefix, &child_lex, out);
             }
         }
         // Any other node: a nested class/module only appears as a DIRECT body
