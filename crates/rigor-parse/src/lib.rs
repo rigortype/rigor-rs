@@ -34,6 +34,27 @@ pub use ast::constant_path::{
     qualified_name_or_nil, render, rooted, self_anchored, LoweredConstantPath,
 };
 
+/// K4 (rigor-rs#1184, epic #1180, cluster `const`): whether the
+/// declaration-site censuses key a `::`-rooted header by its re-anchored
+/// name — `Source::ConstantPath.declaration_prefix`'s reset — instead of
+/// the enclosing lexical peel.
+///
+/// ON (the default), the constant-write and mutation censuses
+/// (`ast::constants`), the C5 literal harvest, the override-class /
+/// lexical-scope walks and the fold-def owner
+/// (`rigor-infer/src/source_index`) file `class ::Rooted` written inside
+/// `module Outer` under `Rooted`, keeping `Outer` out of the KEY while the
+/// K1 nesting table (`rigor-infer::const_resolver::nesting`) keeps it on
+/// the recorded `Module.nesting` ladder for the read-ladder slices (K5+).
+/// OFF is master's pre-switch behaviour (the peel, with a rooted header's
+/// bare writes censused `uncertain`).
+///
+/// The reference has no flag: it is declaration-site everywhere
+/// (`decl_body_context`, `scope_indexer.rb:13475`). The flag exists for the
+/// cluster's switch contract (#1069): a switch that fails review twice
+/// lands with it off.
+pub const DECL_SITE_NESTING_SWITCH: bool = true;
+
 /// Parse Ruby source with Prism. The borrowed result is lowered into an owned,
 /// `NodeId`-indexed AST ([`ast::lower`]) before inference (ADR-0012).
 pub fn parse(source: &[u8]) -> ruby_prism::ParseResult<'_> {

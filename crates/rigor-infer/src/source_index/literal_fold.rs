@@ -804,6 +804,18 @@ pub(crate) fn walk_fold_defs(
             if name.is_empty() {
                 return;
             }
+            // K4 (#1184), switch ON: a `::`-rooted header RESETS the fold
+            // walk's qualified owner exactly as its written-name chain
+            // already resets (`declaration_prefix`, the comment below) —
+            // the definer tables (#141) and the registry key the re-anchored
+            // name, so a literal-tail def inside `module Outer; class
+            // ::Rooted` files under `Rooted` where `Rooted.new.m` resolves
+            // it, not under the `Outer::Rooted` no call site spells.
+            let parent_qual: &str = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                ""
+            } else {
+                parent_qual
+            };
             let qualified = qualify_str(parent_qual, name);
             // The reference's `qualified_prefix` holds each declaration's
             // WRITTEN name as one element (`module A::V` pushes `"A::V"`,

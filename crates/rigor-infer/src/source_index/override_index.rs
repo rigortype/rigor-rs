@@ -396,6 +396,7 @@ pub(crate) fn collect_override_classes(
         }
         Node::ClassDef {
             name,
+            rooted,
             superclass_path,
             methods,
             method_visibilities,
@@ -408,12 +409,25 @@ pub(crate) fn collect_override_classes(
             if name.is_empty() {
                 return;
             }
-            let qualified = qualify(prefix, name);
+            // K4 (#1184), switch ON: a `::`-rooted header RESETS the walk's
+            // prefix (`Source::ConstantPath.declaration_prefix`, the
+            // reference's `decl_body_context`): the override row, its
+            // `decl_ns` and the body's recursion key under the re-anchored
+            // name, so `class C; class ::Y; include M` files `M` on the
+            // TOPLEVEL `Y` Ruby reopens — not on `C::Y`, where it merged
+            // with the lexically nested declaration and fired a subclass
+            // the mixin never reached (#968).
+            let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                &[]
+            } else {
+                prefix
+            };
+            let qualified = qualify(base, name);
             let mut methods = methods.to_vec();
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(prefix, name),
+                decl_ns: decl_namespace(base, name),
                 superclass: superclass_path.clone(),
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -427,7 +441,7 @@ pub(crate) fn collect_override_classes(
             // scope names — `class Float::Sub` contributes `Float::Sub`,
             // not `Float` + `Sub` (see [`collect_lexical_scopes`]).
             let child_prefix = {
-                let mut p = prefix.to_vec();
+                let mut p = base.to_vec();
                 p.push(name.clone());
                 p
             };
@@ -437,6 +451,7 @@ pub(crate) fn collect_override_classes(
         }
         Node::ModuleDef {
             name,
+            rooted,
             methods,
             method_visibilities,
             module_function_visibilities,
@@ -448,12 +463,18 @@ pub(crate) fn collect_override_classes(
             if name.is_empty() {
                 return;
             }
-            let qualified = qualify(prefix, name);
+            // K4 (#1184): the rooted reset above, for the module arm.
+            let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                &[]
+            } else {
+                prefix
+            };
+            let qualified = qualify(base, name);
             let mut methods = methods.to_vec();
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(prefix, name),
+                decl_ns: decl_namespace(base, name),
                 superclass: None,
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -469,7 +490,7 @@ pub(crate) fn collect_override_classes(
             // scope names — `class Float::Sub` contributes `Float::Sub`,
             // not `Float` + `Sub` (see [`collect_lexical_scopes`]).
             let child_prefix = {
-                let mut p = prefix.to_vec();
+                let mut p = base.to_vec();
                 p.push(name.clone());
                 p
             };
@@ -679,7 +700,7 @@ fn collect_lexical_scopes(
                 collect_lexical_scopes(ast, child, prefix, out);
             }
         }
-        Node::ClassDef { name, body, span, .. } | Node::ModuleDef { name, body, span, .. } => {
+        Node::ClassDef { name, rooted, body, span, .. } | Node::ModuleDef { name, rooted, body, span, .. } => {
             if name.is_empty() {
                 return; // un-namable (dynamic constant / `class << self`) ⇒ skip.
             }
@@ -690,7 +711,21 @@ fn collect_lexical_scopes(
             // `DIG` inside `class Float::Sub`, an oracle-silent FP). The
             // qualified name is unchanged: `qualify(&["Float::Sub"], x)` ==
             // `qualify(&["Float", "Sub"], x)`.
-            let mut segs = prefix.to_vec();
+            //
+            // K4 (#1184), switch ON: a `::`-rooted header RESETS the use-site
+            // candidate prefix (`declaration_prefix`) — a read inside
+            // `module Outer; class ::Rooted` consults `Rooted::X` first,
+            // exactly as the K1-declared `HeaderNestings` body's innermost
+            // rung. The `Outer` rung stays recorded on the K1 nesting ladder
+            // for the read-ladder slices (K5); this flat candidate chain
+            // cannot carry a second rung without inventing the
+            // `Rooted::Outer::X` candidate no Ruby lookup produces.
+            let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                &[]
+            } else {
+                prefix
+            };
+            let mut segs = base.to_vec();
             segs.push(name.clone());
             out.push((*span, segs.clone()));
             for &child in body {
