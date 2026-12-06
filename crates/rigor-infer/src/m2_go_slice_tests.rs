@@ -24,8 +24,9 @@ fn singleton_rbs_return_types_time_now() {
     // Core-table return resolves to the core Nominal directly
     // (`describe` renders a Nominal by id: Integer = Class<1>).
     assert_eq!(ty_of_last_recv_call(b"s = Integer.sqrt(4)\n"), "Class<1>");
-    // Divergent overloads (Regexp.last_match) stay Dynamic on THIS path.
-    assert_eq!(ty_of_last_recv_call(b"m = Regexp.last_match(2)\n"), "Dynamic[top]");
+    // Divergent overloads (`Random.rand`) stay Dynamic on THIS path.
+    // (`Regexp.last_match` now answers through its own fold, S11b #1150.)
+    assert_eq!(ty_of_last_recv_call(b"m = Random.rand(2)\n"), "Dynamic[top]");
 }
 
 /// Issue #118 — upstream #521 (`3d5dddbb`) in the GENERIC receiver

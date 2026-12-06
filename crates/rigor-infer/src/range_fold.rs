@@ -203,7 +203,8 @@ impl<'i> Typer<'i> {
     }
 
     /// `i.clamp(min, max)` on a bare `Integer` receiver, the two-scalar half
-    /// of #861's `try_fold_unbounded_clamp` (`fold_unbounded_clamp_pair`).    /// Both bounds must pin to small Integer constants; `clamp` then returns
+    /// of #861's `try_fold_unbounded_clamp` (`fold_unbounded_clamp_pair`).
+    /// Both bounds must pin to small Integer constants; `clamp` then returns
     /// inside the bracket whatever the receiver's own value is. As upstream's
     /// `build_integer_range`, a one-point bracket collapses to its Constant.
     ///

@@ -258,6 +258,13 @@ struct CarrierSpans {
     /// [`DeadPositions::mutation_reaches`]:
     ///     rigor_infer::dead::DeadPositions::mutation_reaches
     next_args: Vec<(Span, Span)>,
+    /// Spans of every bare-regexp condition (`if /re/`, Prism's
+    /// `MatchLastLineNode` / `InterpolatedMatchLastLineNode`), sorted. The
+    /// lowering keeps no distinct node for them, but they run a match
+    /// against `$_` and so rebind the frame's match globals
+    /// (`MatchRebinding::LAST_LINE_MATCHES`). See
+    /// [`LoweredAst::is_match_last_line`].
+    match_last_line: Vec<Span>,
     /// Line-start table for this file's source (rigor-rs#642). Lives behind
     /// the `CarrierSpans` box so it does not inflate `LoweredAst`.
     line_index: Arc<LineIndex>,
@@ -525,6 +532,13 @@ impl LoweredAst {
     /// keeps the record in-body — rigor-rs#363 review).
     pub fn scanned_inert_spans(&self) -> &[Span] {
         &self.carrier_spans.scanned_inert
+    }
+
+    /// Whether `span` is exactly a bare-regexp condition's (`if /re/`,
+    /// `MatchLastLineNode` / `InterpolatedMatchLastLineNode`): a match
+    /// against `$_` that rebinds the frame's match globals.
+    pub fn is_match_last_line(&self, span: Span) -> bool {
+        self.carrier_spans.match_last_line.binary_search(&span).is_ok()
     }
 
     /// The `(argument, owning body)` span pairs of valued `next`s under
@@ -822,6 +836,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         block_break_locals_only: builder.block_break_locals_only_spans,
         iterated_bodies: builder.iterated_body_spans,
         next_args: builder.next_arg_spans,
+        match_last_line: collect_match_last_line_spans(&root_prism),
         line_index: Arc::new(LineIndex::from_starts(builder.line_starts, source.len())),
         uid: NEXT_AST_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     });
@@ -861,4 +876,28 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         }),
         ancestry_facts,
     }
+}
+
+/// The sorted spans of every `MatchLastLineNode` /
+/// `InterpolatedMatchLastLineNode` (a bare `/re/` condition) in the file.
+fn collect_match_last_line_spans(root: &crate::ruby_prism::Node<'_>) -> Vec<Span> {
+    use crate::ruby_prism::{self, Visit};
+    struct Walk(Vec<Span>);
+    impl<'pr> Visit<'pr> for Walk {
+        fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
+            self.0.push(super::span_of(&node.location()));
+            ruby_prism::visit_match_last_line_node(self, node);
+        }
+        fn visit_interpolated_match_last_line_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
+        ) {
+            self.0.push(super::span_of(&node.location()));
+            ruby_prism::visit_interpolated_match_last_line_node(self, node);
+        }
+    }
+    let mut walk = Walk(Vec::new());
+    walk.visit(root);
+    walk.0.sort_unstable();
+    walk.0
 }

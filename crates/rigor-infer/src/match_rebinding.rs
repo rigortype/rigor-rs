@@ -206,12 +206,14 @@ pub(crate) fn root_call(ast: &LoweredAst, node: NodeId) -> bool {
         receiver,
         method,
         block_span,
+        block_body,
         ..
     } = ast.get(node)
     else {
         return false;
     };
-    if block_span.is_none() {
+    // `!node.block.nil?`: a literal block or a `&expr` block argument.
+    if block_span.is_none() && block_body.is_empty() {
         return false;
     }
     root_constant_name(ast, *receiver).is_some_and(|name| {
@@ -223,10 +225,11 @@ pub(crate) fn root_call(ast: &LoweredAst, node: NodeId) -> bool {
 
 /// `FreshFrameBlocks.any_frame_child?` (fresh_frame_blocks.rb:64): ask `f`
 /// for every child of `node` that runs in the frame `node` runs in — any
-/// child but a root call's own literal block, whose children run in a
-/// frame of their own. A root `&expr` argument's expression still runs
-/// here (Ruby evaluates it before the thread starts), so a root block-pass
-/// expression's children are descended into.
+/// child but a root call's own literal block, whose statements run in a
+/// frame of their own and are skipped whole. A root `&expr` argument's
+/// expression still runs here (Ruby evaluates it before the thread
+/// starts); the port's `root_call` needs a literal block, so a block-pass
+/// call is never a root here and its expression is an ordinary child.
 fn any_frame_child(ast: &LoweredAst, node: NodeId, f: &mut dyn FnMut(NodeId) -> bool) -> bool {
     let root_span = if root_call(ast, node) {
         let Node::Call { block_span, .. } = ast.get(node) else {
@@ -236,29 +239,20 @@ fn any_frame_child(ast: &LoweredAst, node: NodeId, f: &mut dyn FnMut(NodeId) -> 
     } else {
         None
     };
-    let mut found = false;
-    for child in crate::evaluator::children_of(ast.get(node)) {
+    // Stops at the first true answer, as the reference's `found ||=` does.
+    crate::evaluator::children_of(ast.get(node)).into_iter().any(|child| {
         let is_root_block = root_span.is_some_and(|(start, end)| {
             let span = ast.get(child).span();
             start <= span.0 && span.1 <= end
         });
-        if !is_root_block {
-            found |= f(child);
-        } else {
-            for inner in crate::evaluator::children_of(ast.get(child)) {
-                found |= f(inner);
-            }
-        }
-    }
-    found
+        !is_root_block && f(child)
+    })
 }
 
 // ---------------------------------------------------------------------------
 // `Operands` (operands.rb)
 // ---------------------------------------------------------------------------
 
-/// `Operands.keep_literal?` (operands.rb:199): a literal that cannot be or
-/// run a Regexp.
 /// `Operands.keep_literal?` (operands.rb:199): a literal that cannot be or
 /// run a Regexp. Shared with `narrowing`'s when-clause reading.
 pub(crate) fn is_keep_literal(node: &Node) -> bool {
@@ -707,7 +701,18 @@ fn matching_node(
     interner: &mut Interner,
 ) -> bool {
     match ast.get(node) {
-        Node::Call { .. } => call_matches(ast, node, scope, typer, interner),
+        // The call, or its `&expr` block argument (`BlockArgumentNode` →
+        // `block_argument_may_match?`), which the lowering folds into the
+        // call. A root call's `&expr` expression is reached by the frame
+        // walk instead (`any_frame_child?`).
+        Node::Call { .. } => {
+            call_matches(ast, node, scope, typer, interner)
+                || (!root_call(ast, node)
+                    && match block_of(ast, node) {
+                        BlockOf::Pass(expr) => block_argument_may_match(ast, expr),
+                        _ => false,
+                    })
+        }
         Node::Case { predicate, branches, .. } => {
             // `case_matches?` (match_rebinding.rb:145): a `case` WITH a
             // subject runs `condition === subject` for each `when`
@@ -721,6 +726,19 @@ fn matching_node(
                 })
             })
         }
+        // The `GLOBAL_WRITES` / `LAST_LINE_MATCHES` arms and an `in` /
+        // `=>` pattern's value, which lowers through recovered carriers
+        // (a regexp value inside counts through the pattern scan).
+        _ => matching_shape(ast, node),
+    }
+}
+
+
+/// The scope-free arms of `matching_node?`: a `$~` write in any spelling
+/// (`GLOBAL_WRITES`), a bare `/re/` condition (`LAST_LINE_MATCHES`), and
+/// the pattern scan.
+fn matching_shape(ast: &LoweredAst, node: NodeId) -> bool {
+    match ast.get(node) {
         Node::VariableWrite { name, .. } => name == "$~",
         // `GLOBAL_WRITES` (match_rebinding.rb:71) includes the operator /
         // or / and write spellings, which lower as an `UnmodeledWrite`
@@ -729,8 +747,32 @@ fn matching_node(
             ivar_write: Some(write),
             ..
         } => write.name == "$~",
-        // An `in` / `=>` pattern's value lowers through recovered carriers;
-        // a regexp value inside counts through the pattern scan.
+        // `LAST_LINE_MATCHES`: a bare `/re/` condition matches against `$_`.
+        Node::Other { span, .. }
+        | Node::Statements {
+            kind: StatementsKind::Recovered,
+            span,
+            ..
+        } if ast.is_match_last_line(*span) => true,
+        Node::Other { .. }
+        | Node::Statements {
+            kind: StatementsKind::Recovered,
+            ..
+        } if carrier_sigilled_write(ast, node) == Some("$~") => true,
+        // `GlobalVariableTargetNode` — the masgn, `for` index and `rescue
+        // =>` spellings, which the lowering keeps as target flags.
+        Node::MultiWrite { targets, .. } if targets.sets_match_data() => true,
+        Node::Loop {
+            index_target: Some(target),
+            ..
+        } if target.sets_match_data() => true,
+        Node::BeginRescue { clauses, .. }
+            if clauses.iter().any(|c| {
+                matches!(&c.reference, rigor_parse::RescueReference::Global(name) if name == "$~")
+            }) =>
+        {
+            true
+        }
         _ => pattern_matches(ast, node),
     }
 }
@@ -817,9 +859,10 @@ pub(crate) fn block_may_match(
     interner: &mut Interner,
 ) -> bool {
     if root_call(ast, node) {
-        return call_block_body(ast.get(node))
-            .iter()
-            .any(|&expr| value_may_rebind(ast, expr, Some(scope), frame, typer, interner));
+        // A root block runs with a slot of its own; only a root `&expr`'s
+        // expression runs here, first.
+        return matches!(block_of(ast, node), BlockOf::Pass(Some(expr))
+            if value_may_rebind(ast, expr, Some(scope), frame, typer, interner));
     }
     match block_of(ast, node) {
         BlockOf::Literal(body) => body
@@ -875,11 +918,43 @@ pub(crate) fn value_may_rebind(
         // block runs inside the call, in this frame), never reading the
         // block scan for the call's own name.
         Node::Call { .. } => {
-            scope.is_some_and(|scope| {
+            if scope.is_some_and(|scope| {
                 named_rebinds(ast, node, scope, typer, interner)
                     || sent_rebinds_if_send(ast, node, scope, typer, interner)
-            }) || any_frame_child(ast, node, &mut |child| {
-                value_may_rebind(ast, child, scope, frame, typer, interner)
+            }) {
+                return true;
+            }
+            // The call's block is a child the reference asks on its own
+            // terms: a literal (non-root) block through `may_match?` on its
+            // body, a `&expr` through `block_argument_may_match?`
+            // (`matching_node?`'s `BlockArgumentNode` arm). The lowering
+            // folds both into the call's `block_body`.
+            let block = if root_call(ast, node) {
+                BlockOf::None
+            } else {
+                block_of(ast, node)
+            };
+            match &block {
+                BlockOf::Pass(expr) if block_argument_may_match(ast, *expr) => return true,
+                BlockOf::Literal(body) => {
+                    if let Some(scope) = scope {
+                        if body
+                            .iter()
+                            .any(|&stmt| may_match(ast, stmt, scope, frame, typer, interner))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let literal_block = match &block {
+                BlockOf::Literal(body) if scope.is_some() => body.clone(),
+                _ => Vec::new(),
+            };
+            any_frame_child(ast, node, &mut |child| {
+                !literal_block.contains(&child)
+                    && value_may_rebind(ast, child, scope, frame, typer, interner)
             })
         }
         _ => {
@@ -941,8 +1016,7 @@ fn matching_node_shape_only(ast: &LoweredAst, node: NodeId) -> bool {
             false
         }
         Node::Case { predicate, .. } => predicate.is_some(),
-        Node::VariableWrite { name, .. } => name == "$~",
-        _ => pattern_matches(ast, node),
+        _ => matching_shape(ast, node),
     }
 }
 
@@ -956,33 +1030,34 @@ fn matching_node_shape_only(ast: &LoweredAst, node: NodeId) -> bool {
 /// literal, or the block of a call that keeps it (`StoredBlockCall`), whose
 /// body may match.
 fn makes_matching_closure(ast: &LoweredAst, node: NodeId) -> bool {
+    makes_closure(ast, node, &|stmt| broad_may_match(ast, stmt))
+}
+
+/// `MatchRebinding.makes_closure?` (match_rebinding.rb:333), the walk shared
+/// by `matching_closure?` and `LastLine.closure?`: a `->` literal, or the
+/// block of a call that keeps it to run later (`StoredBlockCall`) and is
+/// not a root call, whose body `body_may` answers for. Every other node
+/// descends into ALL its children (`rigor_each_child`) — a root block
+/// included, since a closure made there may be handed back to this
+/// frame's thread.
+fn makes_closure(ast: &LoweredAst, node: NodeId, body_may: &dyn Fn(NodeId) -> bool) -> bool {
     if own_frame_node(ast.get(node)) {
         return false;
     }
     match ast.get(node) {
-        Node::Lambda { body, .. } => body.iter().any(|&stmt| broad_may_match(ast, stmt)),
-        Node::Call { block_span: Some(_), .. } if stores_block(ast, node) => {
-            // A stored block runs whenever the callee invokes it; a root
-            // call's block is that root's own frame, so `Thread.new { }`
-            // does not close over this one (fresh_frame_blocks.rb:327).
-            if root_call(ast, node) {
-                return false;
-            }
-            call_block_body(ast.get(node))
-                .iter()
-                .any(|&stmt| broad_may_match(ast, stmt))
+        Node::Lambda { body, .. } if body.iter().any(|&stmt| body_may(stmt)) => return true,
+        Node::Call { block_span: Some(_), .. }
+            if stores_block(ast, node)
+                && !root_call(ast, node)
+                && call_block_body(ast.get(node)).iter().any(|&stmt| body_may(stmt)) =>
+        {
+            return true;
         }
-        _ => {
-            let mut found = false;
-            for child in crate::evaluator::children_of(ast.get(node)) {
-                found |= makes_matching_closure(ast, child);
-                if found {
-                    break;
-                }
-            }
-            found
-        }
+        _ => {}
     }
+    crate::evaluator::children_of(ast.get(node))
+        .into_iter()
+        .any(|child| makes_closure(ast, child, body_may))
 }
 
 /// `MatchRebinding.broad_may_match?` (match_rebinding.rb:221): may_match on
@@ -1010,29 +1085,28 @@ fn hands_out_slot(ast: &LoweredAst, node: NodeId, body_may: &dyn Fn(NodeId) -> b
     if own_frame_node(ast.get(node)) {
         return false;
     }
-    match ast.get(node) {
+    // `handoff_node?` (match_rebinding.rb:204): a block or lambda whose body
+    // `body_may` answers for — ANY literal block, the method it is handed
+    // to may keep it — `binding` in any spelling. Otherwise the walk
+    // descends `into_root`: every child, a root block's included.
+    let handoff = match ast.get(node) {
         Node::Lambda { body, .. } => body.iter().any(|&stmt| body_may(stmt)),
         Node::Call { method, .. } => {
-            if method == "binding" || sends_binding(ast, node) {
-                return true;
-            }
-            if let Node::Call { block_span: Some(_), .. } = ast.get(node) {
-                return stores_block(ast, node)
-                    && !root_call(ast, node)
-                    && call_block_body(ast.get(node))
-                        .iter()
-                        .any(|&stmt| body_may(stmt));
-            }
-            false
+            method == "binding"
+                || sends_binding(ast, node)
+                || matches!(block_of(ast, node), BlockOf::Literal(body)
+                    if body.iter().any(|&stmt| body_may(stmt)))
         }
-        // `ForwardingArgumentsNode` (`...`) hands the frame's block on; it
-        // lowers through `Node::Other`, which the arena cannot tell from
-        // other residue — an under-count on a construct that appears only
-        // inside a forwarding `def m(...)` body.
-        _ => any_frame_child(ast, node, &mut |child| {
-            hands_out_slot(ast, child, body_may)
-        }),
-    }
+        // `ForwardingArgumentsNode` (`...`) and a `&`/`&block` forward hand
+        // the frame's block on; the arena keeps neither a def's block
+        // parameter name nor the `...` node — an under-count on constructs
+        // that appear only inside a forwarding `def` body.
+        _ => false,
+    };
+    handoff
+        || crate::evaluator::children_of(ast.get(node))
+            .into_iter()
+            .any(|child| hands_out_slot(ast, child, body_may))
 }
 
 /// `SelfCalls.sends_binding?` (self_calls.rb:69): `send(:binding)`, or a
@@ -1111,14 +1185,110 @@ pub(crate) fn may_set(ast: &LoweredAst, node: NodeId) -> bool {
 /// `UnmodeledWrite` marker whose sigilled channel names the target.
 fn setting_node(ast: &LoweredAst, node: NodeId) -> bool {
     match ast.get(node) {
-        Node::Call { .. } => call_may_set(ast, node),
+        // The call itself, or its `&expr` block argument
+        // (`block_argument_may_set?`, last_line.rb:200), which the lowering
+        // folds into the call rather than keeping as a child. A root call's
+        // `&expr` is not a setter there: the frame walk reaches its
+        // expression instead (`any_frame_child?`).
+        Node::Call { .. } => {
+            call_may_set(ast, node)
+                || (!root_call(ast, node)
+                    && matches!(block_of(ast, node), BlockOf::Pass(_))
+                    && block_may_set(ast, node))
+        }
         Node::VariableWrite { name, .. } => name == LAST_LINE,
         Node::UnmodeledWrite {
             ivar_write: Some(write),
             ..
         } => write.name == LAST_LINE,
+        Node::Other { .. }
+        | Node::Statements {
+            kind: StatementsKind::Recovered,
+            ..
+        } => carrier_sigilled_write(ast, node) == Some(LAST_LINE),
+        // `GlobalVariableTargetNode` — the masgn, `for` index and `rescue
+        // =>` spellings, which the lowering keeps as target flags.
+        Node::MultiWrite { targets, .. } => targets.sets_last_line(),
+        Node::Loop {
+            index_target: Some(target),
+            ..
+        } => target.sets_last_line(),
+        Node::BeginRescue { clauses, .. } => clauses.iter().any(|c| c.sets_last_line),
         _ => false,
     }
+}
+
+/// Whether `node` is the `Other` / `Recovered` carrier of a compound
+/// global write (`$g ||= v`, `$_ &&= v`, `$~ += v`).
+pub(crate) fn is_compound_global_write_carrier(ast: &LoweredAst, node: NodeId) -> bool {
+    matches!(
+        ast.get(node),
+        Node::Other { .. }
+            | Node::Statements {
+                kind: StatementsKind::Recovered,
+                ..
+            }
+    ) && carrier_sigilled_write(ast, node).is_some_and(|name| name.starts_with('$'))
+}
+
+/// `value_may_rebind` for the evaluator's statement rule; a compound global
+/// write carrier asks only its operands (the reference's own write handler
+/// never runs `forget_rebound_specials` on the write node itself).
+pub(crate) fn value_may_rebind_unless_carrier(
+    ast: &LoweredAst,
+    node: NodeId,
+    carrier: bool,
+    scope: Option<&Scope>,
+    frame: Option<&MatchFrame>,
+    typer: &crate::Typer<'_>,
+    interner: &mut Interner,
+) -> bool {
+    if carrier {
+        any_frame_child(ast, node, &mut |child| {
+            value_may_rebind(ast, child, scope, frame, typer, interner)
+        })
+    } else {
+        value_may_rebind(ast, node, scope, frame, typer, interner)
+    }
+}
+
+/// `may_set` for the evaluator's statement rule, with the same carrier
+/// carve-out as [`value_may_rebind_unless_carrier`].
+pub(crate) fn may_set_unless_carrier(ast: &LoweredAst, node: NodeId, carrier: bool) -> bool {
+    if carrier {
+        any_frame_child(ast, node, &mut |child| may_set(ast, child))
+    } else {
+        may_set(ast, node)
+    }
+}
+
+/// The sigilled target of the compound write (`$_ ||= v`, `$~ &&= v`,
+/// `$g += v`) an `Other` / `Recovered` carrier lowers. The builder pushes
+/// the `UnmodeledWrite` marker FIRST, then the carrier's recovered
+/// children, then the carrier itself, all inside the carrier's span — the
+/// marker is a sibling no child walk reaches. Walk back from the carrier
+/// over the nodes its span contains to the marker sharing that span.
+fn carrier_sigilled_write(ast: &LoweredAst, node: NodeId) -> Option<&str> {
+    let span = ast.get(node).span();
+    let mut id = node.0;
+    while id > 0 {
+        id -= 1;
+        let prev = ast.get(NodeId(id));
+        let pspan = prev.span();
+        if pspan.0 < span.0 || span.1 < pspan.1 {
+            return None;
+        }
+        if let Node::UnmodeledWrite {
+            span: wspan,
+            ivar_write,
+            ..
+        } = prev
+            && *wspan == span
+        {
+            return ivar_write.as_ref().map(|w| w.name.as_str());
+        }
+    }
+    None
 }
 
 /// `LastLine.block_may_set?` (last_line.rb:214): the block a call passes
@@ -1126,9 +1296,7 @@ fn setting_node(ast: &LoweredAst, node: NodeId) -> bool {
 /// root `&expr` argument's expression runs here first.
 pub(crate) fn block_may_set(ast: &LoweredAst, node: NodeId) -> bool {
     if root_call(ast, node) {
-        return call_block_body(ast.get(node))
-            .iter()
-            .any(|&expr| may_set(ast, expr));
+        return matches!(block_of(ast, node), BlockOf::Pass(Some(expr)) if may_set(ast, expr));
     }
     match block_of(ast, node) {
         BlockOf::Literal(body) => body.iter().any(|&stmt| may_set(ast, stmt)),
@@ -1358,24 +1526,7 @@ impl MatchFrame {
         if let Some(answer) = self.answers.borrow().last_line_closure {
             return answer;
         }
-        let answer = self.each_body_stmt(|stmt| {
-            if own_frame_node(ast.get(stmt)) {
-                return false;
-            }
-            match ast.get(stmt) {
-                Node::Lambda { body, .. } => body.iter().any(|&s| may_set(ast, s)),
-                Node::Call { block_span: Some(_), .. }
-                    if stores_block(ast, stmt) && !root_call(ast, stmt) =>
-                {
-                    call_block_body(ast.get(stmt))
-                        .iter()
-                        .any(|&s| may_set(ast, s))
-                }
-                _ => any_frame_child(ast, stmt, &mut |child| {
-                    makes_last_line_closure(ast, child)
-                }),
-            }
-        });
+        let answer = self.each_body_stmt(|stmt| makes_last_line_closure(ast, stmt));
         self.answers.borrow_mut().last_line_closure = Some(answer);
         answer
     }
@@ -1410,21 +1561,7 @@ impl MatchFrame {
 
 /// `LastLine.closure?`'s nested-body walk for the frame answer.
 fn makes_last_line_closure(ast: &LoweredAst, node: NodeId) -> bool {
-    if own_frame_node(ast.get(node)) {
-        return false;
-    }
-    match ast.get(node) {
-        Node::Lambda { body, .. } => body.iter().any(|&s| may_set(ast, s)),
-        Node::Call { block_span: Some(_), .. } if stores_block(ast, node) && !root_call(ast, node) =>
-        {
-            call_block_body(ast.get(node))
-                .iter()
-                .any(|&s| may_set(ast, s))
-        }
-        _ => any_frame_child(ast, node, &mut |child| {
-            makes_last_line_closure(ast, child)
-        }),
-    }
+    makes_closure(ast, node, &|stmt| may_set(ast, stmt))
 }
 
 #[cfg(test)]
@@ -1527,18 +1664,19 @@ mod tests {
     /// `match?` never matches; `sub` always forgets.
     #[test]
     fn forgets_by_name_keeps_literal_lookups() {
+        // The outermost call: the program's single statement.
+        let stmt = |ast: &LoweredAst| ast_root_body(ast)[0];
         let ast = ast_of("csv.split(\",\")\n");
-        let call = ast.root();
-        assert!(!forgets_match_free_syntax(&ast, call));
+        assert!(!forgets_match_free_syntax(&ast, stmt(&ast)));
         let ast = ast_of("list.index(3)\n");
-        assert!(!forgets_match_free_syntax(&ast, ast.root()));
+        assert!(!forgets_match_free_syntax(&ast, stmt(&ast)));
         let ast = ast_of("s.match?(re)\n");
-        assert!(!forgets_match_free_syntax(&ast, ast.root()));
+        assert!(!forgets_match_free_syntax(&ast, stmt(&ast)));
         let ast = ast_of("s.sub(\"a\", \"b\")\n");
-        assert!(forgets_match_free_syntax(&ast, ast.root()));
+        assert!(forgets_match_free_syntax(&ast, stmt(&ast)));
         // A bare `split` splits on `$;`, which may hold a Regexp.
         let ast = ast_of("line.split\n");
-        assert!(forgets_match_free_syntax(&ast, ast.root()));
+        assert!(forgets_match_free_syntax(&ast, stmt(&ast)));
     }
 
     /// `Frame#matching_closure?` (match_rebinding.rb:329): a body that

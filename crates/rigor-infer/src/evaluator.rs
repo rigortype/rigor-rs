@@ -4824,11 +4824,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // the reference's `eval_lambda` runs its body under a block-entry
         // scope and leaves the enclosing specials alone, so the outer `$_`
         // survives a `-> { gets }` statement (:9047).
+        //
+        // A compound global write (`$~ ||= v`, `$_ &&= v`) lowers to an
+        // `Other` / `Recovered` carrier that reaches here, but the
+        // reference evaluates it in its own handler, never through
+        // `forget_rebound_specials`: only its value operand is asked.
         if MATCH_FRAME_SWITCH_DEFAULT {
+            let compound_global =
+                crate::match_rebinding::is_compound_global_write_carrier(self.ast, node);
             if post_scope.match_globals_bound()
-                && crate::match_rebinding::value_may_rebind(
+                && crate::match_rebinding::value_may_rebind_unless_carrier(
                     self.ast,
                     node,
+                    compound_global,
                     Some(&post_scope),
                     post_scope.match_frame(),
                     self.typer,
@@ -4839,7 +4847,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
             if post_scope.last_line_bound()
                 && !matches!(self.ast.get(node), Node::Lambda { .. })
-                && crate::match_rebinding::may_set(self.ast, node)
+                && crate::match_rebinding::may_set_unless_carrier(self.ast, node, compound_global)
             {
                 post_scope = post_scope.forget_last_line();
             }
