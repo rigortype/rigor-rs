@@ -700,7 +700,7 @@ fn collect_lexical_scopes(
                 collect_lexical_scopes(ast, child, prefix, out);
             }
         }
-        Node::ClassDef { name, rooted, body, span, .. } | Node::ModuleDef { name, rooted, body, span, .. } => {
+        Node::ClassDef { name, body, span, .. } | Node::ModuleDef { name, body, span, .. } => {
             if name.is_empty() {
                 return; // un-namable (dynamic constant / `class << self`) ⇒ skip.
             }
@@ -712,20 +712,15 @@ fn collect_lexical_scopes(
             // qualified name is unchanged: `qualify(&["Float::Sub"], x)` ==
             // `qualify(&["Float", "Sub"], x)`.
             //
-            // K4 (#1184), switch ON: a `::`-rooted header RESETS the use-site
-            // candidate prefix (`declaration_prefix`) — a read inside
-            // `module Outer; class ::Rooted` consults `Rooted::X` first,
-            // exactly as the K1-declared `HeaderNestings` body's innermost
-            // rung. The `Outer` rung stays recorded on the K1 nesting ladder
-            // for the read-ladder slices (K5); this flat candidate chain
-            // cannot carry a second rung without inventing the
-            // `Rooted::Outer::X` candidate no Ruby lookup produces.
-            let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
-                &[]
-            } else {
-                prefix
-            };
-            let mut segs = base.to_vec();
+            // K4 (#1184) deliberately does NOT reset this walk on a
+            // `::`-rooted header: it is the READ-side candidate chain, and a
+            // read inside `module Outer; class ::Rooted` consults `Rooted`
+            // THEN `Outer` (`Module.nesting == [Rooted, Outer]`). A flat
+            // prefix reset to `["Rooted"]` drops the `Outer::X` candidate, so
+            // a toplevel `X` shadowed the `Outer::X` Ruby resolves — an FP the
+            // switch-off peel does not have. The two-rung ladder is the K5
+            // read-ladder slice's (the K1 nesting table already records it).
+            let mut segs = prefix.to_vec();
             segs.push(name.clone());
             out.push((*span, segs.clone()));
             for &child in body {
