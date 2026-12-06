@@ -3221,11 +3221,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `StatementEvaluator#eval_index_or_write`'s record half
-    /// (`statement_evaluator.rb:1776`): the `(receiver, key, stored type)` a
+    /// (`statement_evaluator.rb:1776`): the `(receiver, key, stored type)` an
     /// `operand` `receiver[key] ||= v` leaves for later `[]` reads. The record
     /// is minted on the PRE-widening scope (`index_write_stored_type(node,
     /// scope)`), then the caller widens the receiver and inserts it, exactly
     /// the reference's order.
+    ///
+    /// The lowering's `operand` flag is the port's spelling of the
+    /// reference's joined-position discipline: inside a loop body (or any
+    /// recovery-joined carrier) the reference's re-entry scope join erases
+    /// the `h[k] -> stored` narrowing before ANY later statement reads it —
+    /// not just at the loop's continuation (rigor-rs#325). Probed on the
+    /// oracle: `h = {}; for x in [1]; h[:a] ||= "s"; h[:a].nope; end` is
+    /// SILENT in the reference, while the same shape in an `if` arm
+    /// (`if true; h[:a] ||= "s"; h[:a].nope; end`) and in a rescue arm both
+    /// fire — an arm is a single joined edge, so its interior keeps the
+    /// record, but a loop body re-joins at every point. A record minted in
+    /// such a position would be a fact the reference does not have, so the
+    /// mint is declined, exactly as the legacy `collect_indexed_flow` skips
+    /// the write.
     fn indexed_or_write_record(
         &mut self,
         node: NodeId,
@@ -3236,24 +3250,26 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             indices,
             value,
             compound: Compound::Or,
+            operand,
             ..
         } = self.ast.get(node)
         else {
             return None;
         };
-        if indices.len() != 1 {
+        if !*operand || indices.len() != 1 {
             return None;
         }
         let (receiver, indices, value) = (*receiver, indices.clone(), *value);
-        let (kind, name) = match self.ast.get(receiver) {
-            Node::LocalVariableRead { name, .. } => (ChainReceiverKind::Local, name.clone()),
-            Node::VariableRead { name, .. }
-                if name.starts_with('@') && !name.starts_with("@@") =>
-            {
-                (ChainReceiverKind::Ivar, name.clone())
-            }
-            _ => return None,
+        // The reference's `stable_receiver` also admits an ivar
+        // (`scope.rb:2552` via `IndexedNarrowing`), but the port's three flat
+        // `[]` readers are local-only (`call_dispatch`, `nilable`,
+        // `record_guards`), so recording an ivar slot here would be a fact no
+        // consumer can read. Ivar slots wait for the slice that ports those
+        // readers.
+        let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) else {
+            return None;
         };
+        let (kind, name) = (ChainReceiverKind::Local, name.clone());
         let key = crate::flow_writes::stable_index_key(self.ast.get(indices[0]))?;
         let scalar = crate::expr_type::shape_key_to_scalar(&key)?;
         // `rvalue_rebinds_receiver?`: a store whose rvalue writes the receiver
@@ -4366,10 +4382,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `eval_index_or_write`'s record half, minted on the pre-widening
         // scope; the insertion follows the receiver widening and the
         // unmodeled-carrier poison below, exactly the reference's order
-        // (widening first would drop the very record it re-adds). A joined
-        // position's record is intersected away by the enclosing
-        // `eval_if`/argument merge's `Scope#join`, so no `operand` gate is
-        // needed here.
+        // (widening first would drop the very record it re-adds). The mint
+        // itself is `operand`-gated inside `indexed_or_write_record`: an
+        // `if`/rescue ARM keeps its interior record (one joined edge), but a
+        // loop body's re-entry join erases it before any later statement
+        // reads it (rigor-rs#325).
         let indexed_record = self.indexed_or_write_record(node, scope);
         // `IndexedNarrowing.invalidate_chain_after_call`: any direct call
         // against a stable local/ivar root forgets every chain narrowing for

@@ -359,28 +359,6 @@ impl Scope {
             .copied()
     }
 
-    /// Every recorded slot of one stable root, for the reference's
-    /// `MutationRejoin.carry_slot_narrowings` / `[]=` invalidate split: a
-    /// widening rebind drops the per-slot table, and the write then carries
-    /// the keys it did not overwrite back in (issue #1218).
-    pub(crate) fn indexed_narrowings_for_root(
-        &self,
-        receiver_kind: ChainReceiverKind,
-        receiver_name: &str,
-    ) -> Vec<(Scalar, TypeId)> {
-        let receiver = receiver_kind.var(receiver_name);
-        self.fields
-            .indexed_narrowings
-            .iter()
-            .filter_map(|(key, &ty)| match (&key.receiver, &key.index) {
-                (root, Index::Literal(scalar)) if *root == receiver => {
-                    Some((scalar.as_ref().clone(), ty))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Snapshot of the ivar bindings, for the evaluator's `ran_edge` overlay
     /// (`StatementEvaluator#and_or_with_edges`). Keys carry the `@` sigil.
     pub(crate) fn ivar_entries(&self) -> Vec<(String, TypeId)> {
@@ -785,77 +763,6 @@ impl Scope {
         fields
             .indexed_narrowings
             .insert(IndexedKey::new(receiver_kind, receiver_name, key), ty);
-        Self {
-            interner_uid: self.interner_uid,
-            fields,
-        }
-    }
-
-    /// `Scope#without_indexed_narrowing`: forget the one slot an intervening
-    /// literal `[]=` overwrote (issue #1218).
-    pub(crate) fn without_indexed_narrowing(
-        &self,
-        receiver_kind: ChainReceiverKind,
-        receiver_name: &str,
-        key: &Scalar,
-    ) -> Self {
-        let lookup = IndexedKey::new(receiver_kind, receiver_name, key);
-        if !self.fields.indexed_narrowings.contains_key(&lookup) {
-            return self.clone();
-        }
-        let mut fields = self.fields.clone();
-        fields.indexed_narrowings.remove(&lookup);
-        Self {
-            interner_uid: self.interner_uid,
-            fields,
-        }
-    }
-
-    /// `Scope#without_indexed_narrowings_for`: a rebind of the root or a
-    /// shape mutator against it invalidates every one of its slots.
-    pub(crate) fn without_indexed_narrowings_for(
-        &self,
-        receiver_kind: ChainReceiverKind,
-        receiver_name: &str,
-    ) -> Self {
-        let receiver = receiver_kind.var(receiver_name);
-        if !self
-            .fields
-            .indexed_narrowings
-            .keys()
-            .any(|key| key.receiver == receiver)
-        {
-            return self.clone();
-        }
-        let mut fields = self.fields.clone();
-        fields
-            .indexed_narrowings
-            .retain(|key, _| key.receiver != receiver);
-        Self {
-            interner_uid: self.interner_uid,
-            fields,
-        }
-    }
-
-    /// Re-add the records a widening rebind dropped
-    /// (`MutationRejoin.carry_slot_narrowings`). Each entry is the literal
-    /// key and stored type [`Self::indexed_narrowings_for_root`] returned.
-    pub(crate) fn carry_indexed_narrowings(
-        &self,
-        receiver_kind: ChainReceiverKind,
-        receiver_name: &str,
-        entries: &[(Scalar, TypeId)],
-    ) -> Self {
-        if entries.is_empty() {
-            return self.clone();
-        }
-        let mut fields = self.fields.clone();
-        for (key, ty) in entries {
-            fields.indexed_narrowings.insert(
-                IndexedKey::new(receiver_kind, receiver_name, key),
-                *ty,
-            );
-        }
         Self {
             interner_uid: self.interner_uid,
             fields,
