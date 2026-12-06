@@ -1,0 +1,5 @@
+module Foo
+  class Bar
+    def self.present: () -> Integer
+  end
+end

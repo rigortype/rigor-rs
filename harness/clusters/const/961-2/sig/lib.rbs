@@ -1,0 +1,5 @@
+module Lib
+  class Logger
+    def lib_only: () -> void
+  end
+end

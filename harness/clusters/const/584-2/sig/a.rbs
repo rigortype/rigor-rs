@@ -1,0 +1,8 @@
+class T
+  def self.one: () -> Integer
+end
+module A
+  class T
+    def self.one: () -> String
+  end
+end

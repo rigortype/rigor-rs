@@ -1,0 +1,10 @@
+class T
+  def self.one: () -> String
+end
+module A
+  class T
+    def self.one: () -> Integer
+  end
+  class B
+  end
+end
