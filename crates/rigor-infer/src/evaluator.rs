@@ -93,6 +93,13 @@ pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = false;
 /// contract; `false` restores master's legacy behaviour byte-for-byte.
 pub const MATCH_FRAME_SWITCH_DEFAULT: bool = true;
 
+/// F1 S11c (#1151): content join and mutation state on Scope. The evaluator
+/// is the producer (`with_mutated_local`, construction facts, mutator
+/// argument types fed to `join_mutation_content`) and `check_env_at` splices
+/// the mutated bindings. Default ON per the slice contract; `false` restores
+/// master's legacy behaviour byte-for-byte.
+pub const MUTATION_CONTENT_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -3550,7 +3557,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         else {
             return scope;
         };
-        rebind_variable(&scope, name, widened)
+        if MUTATION_CONTENT_SWITCH_DEFAULT {
+            rebind_mutated_variable(&scope, name, widened)
+        } else {
+            rebind_variable(&scope, name, widened)
+        }
     }
 
     /// `for` writes no fixpoint, so UntypedRejoin reads the collection/body as
@@ -5674,6 +5685,27 @@ fn rebind_variable(scope: &Scope, name: &str, ty: TypeId) -> Scope {
         scope.with_global(name, ty)
     } else {
         rebind_preserving_decline(scope, name, ty)
+    }
+}
+
+/// Mutation write-back: the binding still names the same object, so
+/// `with_mutated_local` keeps construction facts (scope.rb:930). Sigilled
+/// slots have no construction-fact table.
+fn rebind_mutated_variable(scope: &Scope, name: &str, ty: TypeId) -> Scope {
+    if name.starts_with("@@") {
+        scope.with_cvar(name, ty)
+    } else if name.starts_with('@') {
+        scope.with_ivar(name, ty)
+    } else if name.starts_with('$') {
+        scope.with_global(name, ty)
+    } else {
+        let poisoned = scope.local_declined(name);
+        let rebound = scope.with_mutated_local(name, ty);
+        if poisoned {
+            rebound.with_declined_local(name)
+        } else {
+            rebound
+        }
     }
 }
 /// The stable bare-local root of a receiver expression, where lowering makes
