@@ -43,6 +43,7 @@
 // (folding -> shape -> RBS -> in-source -> Dynamic) and budgets (ADR-0023/0024).
 #![allow(dead_code)]
 
+pub mod const_resolver;
 pub mod folding;
 pub mod kernel_fold;
 pub mod multi_target_binder;

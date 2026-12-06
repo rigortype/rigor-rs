@@ -28,6 +28,11 @@ pub use ast::{
     NodeId, OpWriteKind, ParamShape, RebindFacts, RebindReceiver, RebindSite, REBIND_METHOD_OBJECT_CALLS, RescueClause, RescueReference,
     Span, StatementsKind, Visibility,
 };
+pub use ast::constant_path;
+pub use ast::constant_path::{
+    declaration_prefix, declaration_prefix_of, pushed_nesting, pushed_nesting_of, qualified_name,
+    qualified_name_or_nil, render, rooted, self_anchored, LoweredConstantPath,
+};
 
 /// Parse Ruby source with Prism. The borrowed result is lowered into an owned,
 /// `NodeId`-indexed AST ([`ast::lower`]) before inference (ADR-0012).
