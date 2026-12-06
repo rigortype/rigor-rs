@@ -29,6 +29,7 @@
 
 mod block_params;
 mod const_name;
+pub mod constant_path;
 mod name_trie;
 mod hash_keys;
 mod multi_target;
@@ -55,6 +56,10 @@ pub(crate) use multi_target::*;
 pub use definitions::{MethodBody, ParamShape, Visibility};
 pub(crate) use definitions::*;
 pub(crate) use recovery::*;
+pub use constant_path::{
+    declaration_prefix, declaration_prefix_of, pushed_nesting, pushed_nesting_of, qualified_name,
+    qualified_name_or_nil, render, rooted, self_anchored, LoweredConstantPath,
+};
 pub use constants::{ConstMutation, ConstWrite, ConstWriteHashKey, ConstWriteLiteral};
 pub use ancestry_facts::{AncestryFacts, GATED_FEATURES, MixinSide, OpenNamesMark, UnpositionedMixin, WILDCARD as MIXIN_WILDCARD, UNNAMED as MIXIN_UNNAMED};
 pub(crate) use ancestry_facts::collect_ancestry_facts;
