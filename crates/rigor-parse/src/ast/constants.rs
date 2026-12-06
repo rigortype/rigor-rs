@@ -334,6 +334,19 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
                 ruby_prism::visit_class_node(self, node);
                 return;
             }
+            if crate::DECL_SITE_NESTING_CONST_SWITCH && constant_path::rooted(&node.constant_path()) {
+                // K4 (#1184), behind `DECL_SITE_NESTING_CONST_SWITCH` (OFF
+                // until K5): a rooted header resets the mutation census's
+                // prefix (`declaration_prefix`), so a mutation inside
+                // `module Outer; class ::Rooted` widens `Rooted::TABLE`,
+                // not the `Outer::Rooted::TABLE` no read resolves.
+                let saved = std::mem::replace(&mut self.prefix, vec![name]);
+                if let Some(body) = node.body() {
+                    self.visit(&body);
+                }
+                self.prefix = saved;
+                return;
+            }
             self.prefix.push(name);
             if let Some(body) = node.body() {
                 self.visit(&body);
@@ -345,6 +358,14 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
             let name = constant_path::qualified_name(&node.constant_path()).unwrap_or_default();
             if name.is_empty() {
                 ruby_prism::visit_module_node(self, node);
+                return;
+            }
+            if crate::DECL_SITE_NESTING_CONST_SWITCH && constant_path::rooted(&node.constant_path()) {
+                let saved = std::mem::replace(&mut self.prefix, vec![name]);
+                if let Some(body) = node.body() {
+                    self.visit(&body);
+                }
+                self.prefix = saved;
                 return;
             }
             self.prefix.push(name);
@@ -590,9 +611,30 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
             self.visit(header);
             let name = constant_path::qualified_name(header).unwrap_or_default();
             let pushed = !name.is_empty();
+            let rooted = constant_path::rooted(header);
+            // K4 (#1184), behind `DECL_SITE_NESTING_CONST_SWITCH` (OFF until
+            // K5): a `::`-rooted header RESETS the census
+            // prefix (`Source::ConstantPath.declaration_prefix` / the
+            // reference's `walk_census_declaration`, `scope_indexer.rb`) —
+            // its body's writes key under the header's own name, and the
+            // rooted-under-nesting case stops being "uncertain": the
+            // reference treats a rooted header as unconditionally nameable
+            // (`declared_constant_path_prefix`), so the body's bare writes
+            // are certain and the pre-switch `uncertain_bare` veto (which
+            // retracted the leaf project-wide) retires for this family.
+            if crate::DECL_SITE_NESTING_CONST_SWITCH && rooted && pushed {
+                let saved_prefix = std::mem::replace(&mut self.prefix, vec![name]);
+                let saved_uncertain = std::mem::replace(&mut self.uncertain_cref, false);
+                if let Some(body) = body {
+                    self.visit(&body);
+                }
+                self.uncertain_cref = saved_uncertain;
+                self.prefix = saved_prefix;
+                return;
+            }
             let old = self.uncertain_cref;
             self.uncertain_cref |= constant_path::qualified_name_or_nil(header).is_none()
-                || (constant_path::rooted(header) && !self.prefix.is_empty());
+                || (rooted && !self.prefix.is_empty());
             if pushed {
                 self.prefix.push(name);
             }

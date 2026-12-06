@@ -884,6 +884,26 @@ impl SourceIndex {
         }
     }
 
+    /// The `Object` entry's half of the reference's
+    /// `ObjectMixins.source_defines?` (`object_mixins.rb:172`):
+    /// `discovered_method?(…, :instance) || user_def_for` — the INSTANCE side
+    /// only. [`Self::records_name`] also counts `Object`'s singleton defs,
+    /// so a `def Object.x` / `Object.instance_eval { def x }` silenced the
+    /// bare `x` the reference fires on once any `class Object` (or, under
+    /// K4's rooted reset, a nested `class ::Object`) made `Object` a known
+    /// user class (rigor-rs#1184). `possible` / contested slots stay counted:
+    /// uncertainty keeps the safe (silent) side.
+    fn object_source_defines(&self, method: &str) -> bool {
+        let q = "Object";
+        let key = (q.to_string(), method.to_string());
+        self.override_classes.get(q).is_some_and(|e| {
+            e.methods.contains(method) || e.method_visibilities.contains_key(method)
+        }) || self.ancestry.possible.contains(&key)
+            || self.contested_slot(q, method)
+            || self.owner_defines(q, method, DefKind::Instance)
+            || self.discovered_methods.get(q).is_some_and(|m| m.contains(method))
+    }
+
     /// Whether the project entry `q` records `method` in any table.
     fn records_name(&self, q: &str, method: &str) -> bool {
         let key = (q.to_string(), method.to_string());
@@ -1141,7 +1161,7 @@ impl SourceIndex {
         let m = self.object_mixins.get_or_init(|| self.collect_object_mixins());
         if m.cut
             || (!explicit && m.tainted)
-            || (m.object_records && self.records_name("Object", method))
+            || (m.object_records && self.object_source_defines(method))
         {
             return true;
         }

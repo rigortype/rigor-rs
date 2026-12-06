@@ -34,6 +34,46 @@ pub use ast::constant_path::{
     qualified_name_or_nil, render, rooted, self_anchored, LoweredConstantPath,
 };
 
+/// K4 (rigor-rs#1184, epic #1180, cluster `const`): whether the
+/// declaration-site censuses key a `::`-rooted header by its re-anchored
+/// name — `Source::ConstantPath.declaration_prefix`'s reset — instead of
+/// the enclosing lexical peel.
+///
+/// ON (the default), the censuses whose consumers are METHOD / ancestry
+/// tables — the override-class rows (their `qualified` key, includes and
+/// nested rows) and the fold-def owner (`rigor-infer/src/source_index`) —
+/// file `class ::Rooted` written inside `module Outer` under `Rooted`. The
+/// K1 nesting table (`rigor-infer::const_resolver::nesting`) keeps `Outer`
+/// on the recorded `Module.nesting` ladder. OFF is master's pre-switch
+/// behaviour (the lexical peel).
+///
+/// The censuses a constant READ consults stay on the peel under
+/// [`DECL_SITE_NESTING_CONST_SWITCH`]: see there.
+///
+/// The reference has no flag: it is declaration-site everywhere
+/// (`decl_body_context`, `scope_indexer.rb:13475`). The flag exists for the
+/// cluster's switch contract (#1069): a switch that fails review twice
+/// lands with it off.
+pub const DECL_SITE_NESTING_SWITCH: bool = true;
+
+/// K4 (rigor-rs#1184): the rooted-header reset for the censuses a constant
+/// READ consults — the constant-write and mutation censuses
+/// (`ast::constants`) and the C5 literal harvest
+/// (`rigor-infer/src/source_index/constants.rs`). OFF until the K5 read
+/// ladder (#1185) lands, which flips it in the same PR as the reads.
+///
+/// The use-site candidate chain (`collect_lexical_scopes`) is one flat
+/// prefix whose rungs are its own prefixes, so it cannot spell the
+/// `[Rooted, Outer]` ladder a read inside `module Outer; class ::Rooted`
+/// walks. Resetting only the WRITE key moved `K = "s"` there to
+/// `Rooted::K`, which no in-body read candidate (`Outer::Rooted::K`,
+/// `Outer::K`, `K`) names, so an outer `K = 1` answered and fired
+/// `undefined method 'upcase' for 1` where the oracle is silent; resetting
+/// the read chain too dropped the `Outer` rung (a toplevel `X` then
+/// shadowed `Outer::X`). Both directions are oracle-silent FPs measured on
+/// the K4 branch, so the write reset waits for the read ladder.
+pub const DECL_SITE_NESTING_CONST_SWITCH: bool = false;
+
 /// Parse Ruby source with Prism. The borrowed result is lowered into an owned,
 /// `NodeId`-indexed AST ([`ast::lower`]) before inference (ADR-0012).
 pub fn parse(source: &[u8]) -> ruby_prism::ParseResult<'_> {

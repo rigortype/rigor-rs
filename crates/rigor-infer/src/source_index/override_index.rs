@@ -388,14 +388,37 @@ pub(crate) fn collect_override_classes(
     prefix: &[String],
     out: &mut Vec<HarvestedOverrideClass>,
 ) {
+    walk_override_classes(ast, node, prefix, prefix, out);
+}
+
+/// [`collect_override_classes`]' walk. `prefix` is the DECLARATION-site
+/// prefix (K4, #1184: a `::`-rooted header resets it, so the row's
+/// `qualified` key and every nested row's key follow
+/// `Source::ConstantPath.declaration_prefix`); `lex_prefix` is master's
+/// lexical peel, which never resets. `decl_ns` keeps reading `lex_prefix`:
+/// it feeds `nested_constant_namespaces` / `toplevel_constants`, the
+/// constant-READ shadow gate, whose use-site chain
+/// ([`collect_lexical_scopes`]) is still the flat peel until the K5 read
+/// ladder. Keying `decl_ns` by the reset prefix made `class String`
+/// inside `module Outer; class ::Rooted` shadow nothing the read side
+/// consults, so `String.new.zz` there typed as core `String` and fired an
+/// oracle-silent `call.undefined-method`.
+fn walk_override_classes(
+    ast: &LoweredAst,
+    node: NodeId,
+    prefix: &[String],
+    lex_prefix: &[String],
+    out: &mut Vec<HarvestedOverrideClass>,
+) {
     match ast.get(node) {
         Node::Program { body, .. } | Node::Statements { body, .. } => {
             for &child in body {
-                collect_override_classes(ast, child, prefix, out);
+                walk_override_classes(ast, child, prefix, lex_prefix, out);
             }
         }
         Node::ClassDef {
             name,
+            rooted,
             superclass_path,
             methods,
             method_visibilities,
@@ -408,12 +431,25 @@ pub(crate) fn collect_override_classes(
             if name.is_empty() {
                 return;
             }
-            let qualified = qualify(prefix, name);
+            // K4 (#1184), switch ON: a `::`-rooted header RESETS the walk's
+            // prefix (`Source::ConstantPath.declaration_prefix`, the
+            // reference's `decl_body_context`): the override row and the
+            // body's recursion key under the re-anchored name (`decl_ns`
+            // keeps the lexical peel — see [`walk_override_classes`]), so `class C; class ::Y; include M` files `M` on the
+            // TOPLEVEL `Y` Ruby reopens — not on `C::Y`, where it merged
+            // with the lexically nested declaration and fired a subclass
+            // the mixin never reached (#968).
+            let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                &[]
+            } else {
+                prefix
+            };
+            let qualified = qualify(base, name);
             let mut methods = methods.to_vec();
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(prefix, name),
+                decl_ns: decl_namespace(lex_prefix, name),
                 superclass: superclass_path.clone(),
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -427,16 +463,22 @@ pub(crate) fn collect_override_classes(
             // scope names — `class Float::Sub` contributes `Float::Sub`,
             // not `Float` + `Sub` (see [`collect_lexical_scopes`]).
             let child_prefix = {
-                let mut p = prefix.to_vec();
+                let mut p = base.to_vec();
+                p.push(name.clone());
+                p
+            };
+            let child_lex = {
+                let mut p = lex_prefix.to_vec();
                 p.push(name.clone());
                 p
             };
             for &child in body {
-                collect_override_classes(ast, child, &child_prefix, out);
+                walk_override_classes(ast, child, &child_prefix, &child_lex, out);
             }
         }
         Node::ModuleDef {
             name,
+            rooted,
             methods,
             method_visibilities,
             module_function_visibilities,
@@ -448,12 +490,18 @@ pub(crate) fn collect_override_classes(
             if name.is_empty() {
                 return;
             }
-            let qualified = qualify(prefix, name);
+            // K4 (#1184): the rooted reset above, for the module arm.
+            let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                &[]
+            } else {
+                prefix
+            };
+            let qualified = qualify(base, name);
             let mut methods = methods.to_vec();
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(prefix, name),
+                decl_ns: decl_namespace(lex_prefix, name),
                 superclass: None,
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -469,12 +517,17 @@ pub(crate) fn collect_override_classes(
             // scope names — `class Float::Sub` contributes `Float::Sub`,
             // not `Float` + `Sub` (see [`collect_lexical_scopes`]).
             let child_prefix = {
-                let mut p = prefix.to_vec();
+                let mut p = base.to_vec();
+                p.push(name.clone());
+                p
+            };
+            let child_lex = {
+                let mut p = lex_prefix.to_vec();
                 p.push(name.clone());
                 p
             };
             for &child in body {
-                collect_override_classes(ast, child, &child_prefix, out);
+                walk_override_classes(ast, child, &child_prefix, &child_lex, out);
             }
         }
         // Any other node: a nested class/module only appears as a DIRECT body
@@ -690,6 +743,15 @@ fn collect_lexical_scopes(
             // `DIG` inside `class Float::Sub`, an oracle-silent FP). The
             // qualified name is unchanged: `qualify(&["Float::Sub"], x)` ==
             // `qualify(&["Float", "Sub"], x)`.
+            //
+            // K4 (#1184) deliberately does NOT reset this walk on a
+            // `::`-rooted header: it is the READ-side candidate chain, and a
+            // read inside `module Outer; class ::Rooted` consults `Rooted`
+            // THEN `Outer` (`Module.nesting == [Rooted, Outer]`). A flat
+            // prefix reset to `["Rooted"]` drops the `Outer::X` candidate, so
+            // a toplevel `X` shadowed the `Outer::X` Ruby resolves — an FP the
+            // switch-off peel does not have. The two-rung ladder is the K5
+            // read-ladder slice's (the K1 nesting table already records it).
             let mut segs = prefix.to_vec();
             segs.push(name.clone());
             out.push((*span, segs.clone()));
