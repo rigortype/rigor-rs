@@ -49,6 +49,13 @@ pub const LOOP_CONSUMERS_SWITCH_DEFAULT: bool = true;
 /// review comparison while the legacy walkers are being retired.
 pub const EXCEPTION_CONSUMERS_SWITCH_DEFAULT: bool = true;
 
+/// Compile-time owner of the F1 S11a switch (#1149): production readers take
+/// an `h[k] ||= v` record from the evaluator's `Scope#indexed_narrowings`
+/// table instead of the legacy flat-env key, per stable root. Default-on like
+/// the earlier consumer switches; the const-false path stays for bisection
+/// while `flow_writes`' producing walker is retired in later S11 slices.
+pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -3151,6 +3158,129 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// kind the bare root names. The type operation is kind-independent;
     /// only the binding slot differs. Locals keep their per-local poison bit
     /// through the rebind.
+    /// `IndexedNarrowing.fully_tracked_receiver_type?` (`indexed_narrowing.rb:93`):
+    /// a `Dynamic`/`Top` constituent can hold a caller-supplied slot value the
+    /// `||=` keeps, so the recorded default would invent a fact (issue #544).
+    fn fully_tracked_receiver_type(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Dynamic(_) | Type::Top => false,
+            Type::Union(members) => members
+                .iter()
+                .all(|&member| self.fully_tracked_receiver_type(member)),
+            _ => true,
+        }
+    }
+
+    /// `UnknownStoreWidening.carrier_class` as `verbatim_slot?` reads it: the
+    /// `Hash`/`Array`/`String` carrier a member erases to, if any.
+    fn carrier_class_of(&self, ty: TypeId) -> Option<&'static str> {
+        match self.interner.get(ty) {
+            Type::Tuple(_) => Some("Array"),
+            Type::HashShape(_, _) => Some("Hash"),
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => Some("String"),
+            Type::Nominal { class, .. } => {
+                match self.typer.index.class_name_for_id(*class) {
+                    Some(class @ ("Array" | "Hash" | "String")) => Some(class),
+                    _ => None,
+                }
+            }
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.carrier_class_of(*base)
+            }
+            Type::Intersection(members) => members
+                .iter()
+                .find_map(|&member| self.carrier_class_of(member)),
+            _ => None,
+        }
+    }
+
+    /// `IndexedNarrowing.verbatim_slot?` (`indexed_narrowing.rb:186`): every
+    /// member is a `Hash`/`Array` carrier — a `String`'s `[]=` splices and an
+    /// unknown carrier may store anything — and a negative Integer key records
+    /// only on a `Hash`, where it cannot alias another literal slot.
+    fn verbatim_slot(&self, receiver_ty: TypeId, key: &Scalar) -> bool {
+        let members: Vec<TypeId> = match self.interner.get(receiver_ty) {
+            Type::Union(members) => members.clone(),
+            _ => vec![receiver_ty],
+        };
+        let all = |class: &str| {
+            members
+                .iter()
+                .all(|&member| self.carrier_class_of(member) == Some(class))
+        };
+        let all_verbatim = members.iter().all(|&member| {
+            matches!(self.carrier_class_of(member), Some("Hash" | "Array"))
+        });
+        if !all_verbatim {
+            return false;
+        }
+        if matches!(key, Scalar::Int(v) if *v < 0) {
+            return all("Hash");
+        }
+        true
+    }
+
+    /// `StatementEvaluator#eval_index_or_write`'s record half
+    /// (`statement_evaluator.rb:1776`): the `(receiver, key, stored type)` a
+    /// `operand` `receiver[key] ||= v` leaves for later `[]` reads. The record
+    /// is minted on the PRE-widening scope (`index_write_stored_type(node,
+    /// scope)`), then the caller widens the receiver and inserts it, exactly
+    /// the reference's order.
+    fn indexed_or_write_record(
+        &mut self,
+        node: NodeId,
+        scope: &Scope,
+    ) -> Option<(ChainReceiverKind, String, Scalar, TypeId)> {
+        let Node::IndexWrite {
+            receiver: Some(receiver),
+            indices,
+            value,
+            compound: Compound::Or,
+            ..
+        } = self.ast.get(node)
+        else {
+            return None;
+        };
+        if indices.len() != 1 {
+            return None;
+        }
+        let (receiver, indices, value) = (*receiver, indices.clone(), *value);
+        let (kind, name) = match self.ast.get(receiver) {
+            Node::LocalVariableRead { name, .. } => (ChainReceiverKind::Local, name.clone()),
+            Node::VariableRead { name, .. }
+                if name.starts_with('@') && !name.starts_with("@@") =>
+            {
+                (ChainReceiverKind::Ivar, name.clone())
+            }
+            _ => return None,
+        };
+        let key = crate::flow_writes::stable_index_key(self.ast.get(indices[0]))?;
+        let scalar = crate::expr_type::shape_key_to_scalar(&key)?;
+        // `rvalue_rebinds_receiver?`: a store whose rvalue writes the receiver
+        // went to the object it named BEFORE that write, so the slot fact
+        // would describe the wrong object (issue #1218).
+        if written_variables(self.ast, value).contains(&name) {
+            return None;
+        }
+        let receiver_ty = type_of_in_scope(self.ast, self.typer, receiver, scope, self.interner);
+        if !self.fully_tracked_receiver_type(receiver_ty)
+            || !self.verbatim_slot(receiver_ty, &scalar)
+        {
+            return None;
+        }
+        let env = scope.type_env();
+        let stored = self.typer.index_write_value_type(
+            self.ast,
+            receiver,
+            &indices,
+            value,
+            &Compound::Or,
+            &env,
+            self.interner,
+        );
+        Some((kind, name, scalar, stored))
+    }
+
     fn widen_variable_binding(
         &mut self,
         scope: Scope,
@@ -4233,6 +4363,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         {
             ty = self.interner.bottom();
         }
+        // `eval_index_or_write`'s record half, minted on the pre-widening
+        // scope; the insertion below follows the receiver widening, exactly
+        // the reference's order (widening first would drop the very record it
+        // re-adds). A joined position's record is intersected away by the
+        // enclosing `eval_if`/argument merge's `Scope#join`, so no `operand`
+        // gate is needed here.
+        let indexed_record = self.indexed_or_write_record(node, scope);
         // `IndexedNarrowing.invalidate_chain_after_call`: any direct call
         // against a stable local/ivar root forgets every chain narrowing for
         // that root. The read that this call itself made has already been
@@ -4282,6 +4419,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             if let Some(name) = root_variable_name(self.ast, *receiver) {
                 post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
             }
+        }
+        if let Some((kind, name, key, stored)) = indexed_record {
+            post_scope = post_scope.with_indexed_narrowing(kind, &name, &key, stored);
         }
         // Index TARGETS store through `[]=` without being `IndexWrite` nodes:
         // `s[0], z = …`, `for s[0] in xs`, and `rescue => s[0]` all mutate the

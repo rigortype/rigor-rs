@@ -32,6 +32,47 @@ struct IndexedKey {
     index: Index,
 }
 
+impl IndexedKey {
+    /// `indexed_key` (scope.rb:3067): a stable root plus one literal key.
+    fn new(receiver_kind: ChainReceiverKind, receiver_name: &str, key: &Scalar) -> Self {
+        Self {
+            receiver: receiver_kind.var(receiver_name),
+            index: Index::Literal(Rc::new(key.clone())),
+        }
+    }
+
+    /// The root name (locals bare, ivars sigilled) this record attaches to.
+    fn root_name(&self) -> Option<&str> {
+        match &self.receiver {
+            Var::Local(name) | Var::Ivar(name) => Some(name),
+            Var::Cvar(_) | Var::Global(_) => None,
+        }
+    }
+
+    /// The flat-env key a literal `(root, key)` record is transported under.
+    /// `None` for the key-presence-guard key expression, which has no
+    /// single-literal spelling (its read path is not part of S11a).
+    fn flat_env_key(&self) -> Option<String> {
+        let name = self.root_name()?;
+        match &self.index {
+            Index::Literal(scalar) => {
+                let shape = crate::expr_type::scalar_to_shape_key(scalar);
+                Some(indexed_narrowing_key(name, &shape))
+            }
+            Index::KeyExpr { .. } => None,
+        }
+    }
+}
+
+/// The flat-env key one indexed narrowing is transported under —
+/// `h\u{1f}Sym("a")`. This is deliberately crate-internal: the Scope table
+/// above is the authority (`Scope::indexed_narrowing`), and the flat env is
+/// only how the legacy reproducer and the check-env splice hand a record to
+/// the existing `[]` readers.
+pub(crate) fn indexed_narrowing_key(name: &str, key: &rigor_types::ShapeKey) -> String {
+    format!("{name}\u{1f}{key:?}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ChainKey {
     receiver: Var,
@@ -303,6 +344,43 @@ impl Scope {
         self.fields.method_chain_narrowings.get(&key).copied()
     }
 
+    /// `Scope#indexed_narrowing`: the recorded `receiver[key]` type an
+    /// `operand` `receiver[key] ||= v` left behind (scope.rb:2546). The key
+    /// is one stable literal scalar (`IndexedNarrowing.stable_key`).
+    pub(crate) fn indexed_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        key: &Scalar,
+    ) -> Option<TypeId> {
+        self.fields
+            .indexed_narrowings
+            .get(&IndexedKey::new(receiver_kind, receiver_name, key))
+            .copied()
+    }
+
+    /// Every recorded slot of one stable root, for the reference's
+    /// `MutationRejoin.carry_slot_narrowings` / `[]=` invalidate split: a
+    /// widening rebind drops the per-slot table, and the write then carries
+    /// the keys it did not overwrite back in (issue #1218).
+    pub(crate) fn indexed_narrowings_for_root(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+    ) -> Vec<(Scalar, TypeId)> {
+        let receiver = receiver_kind.var(receiver_name);
+        self.fields
+            .indexed_narrowings
+            .iter()
+            .filter_map(|(key, &ty)| match (&key.receiver, &key.index) {
+                (root, Index::Literal(scalar)) if *root == receiver => {
+                    Some((scalar.as_ref().clone(), ty))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Snapshot of the ivar bindings, for the evaluator's `ran_edge` overlay
     /// (`StatementEvaluator#and_or_with_edges`). Keys carry the `@` sigil.
     pub(crate) fn ivar_entries(&self) -> Vec<(String, TypeId)> {
@@ -366,6 +444,9 @@ impl Scope {
         }
         for (name, &ty) in self.fields.globals.iter() {
             env.insert(name.clone(), ty);
+        }
+        if crate::evaluator::INDEXED_NARROWING_SWITCH_DEFAULT {
+            self.materialize_indexed_narrowings(&mut env);
         }
         env
     }
@@ -688,6 +769,124 @@ impl Scope {
         Self {
             interner_uid: self.interner_uid,
             fields,
+        }
+    }
+
+    /// `Scope#with_indexed_narrowing` (scope.rb:2552): record the stored
+    /// value of `receiver[key] ||= v`.
+    pub(crate) fn with_indexed_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        key: &Scalar,
+        ty: TypeId,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        fields
+            .indexed_narrowings
+            .insert(IndexedKey::new(receiver_kind, receiver_name, key), ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#without_indexed_narrowing`: forget the one slot an intervening
+    /// literal `[]=` overwrote (issue #1218).
+    pub(crate) fn without_indexed_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        key: &Scalar,
+    ) -> Self {
+        let lookup = IndexedKey::new(receiver_kind, receiver_name, key);
+        if !self.fields.indexed_narrowings.contains_key(&lookup) {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.indexed_narrowings.remove(&lookup);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#without_indexed_narrowings_for`: a rebind of the root or a
+    /// shape mutator against it invalidates every one of its slots.
+    pub(crate) fn without_indexed_narrowings_for(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+    ) -> Self {
+        let receiver = receiver_kind.var(receiver_name);
+        if !self
+            .fields
+            .indexed_narrowings
+            .keys()
+            .any(|key| key.receiver == receiver)
+        {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields
+            .indexed_narrowings
+            .retain(|key, _| key.receiver != receiver);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// Re-add the records a widening rebind dropped
+    /// (`MutationRejoin.carry_slot_narrowings`). Each entry is the literal
+    /// key and stored type [`Self::indexed_narrowings_for_root`] returned.
+    pub(crate) fn carry_indexed_narrowings(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        entries: &[(Scalar, TypeId)],
+    ) -> Self {
+        if entries.is_empty() {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        for (key, ty) in entries {
+            fields.indexed_narrowings.insert(
+                IndexedKey::new(receiver_kind, receiver_name, key),
+                *ty,
+            );
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// Write this scope's indexed records into a flat [`TypeEnv`] under the
+    /// synthetic keys the legacy readers already understand. `type_env` uses
+    /// the unfiltered form; `check_env_at` splices only the roots the
+    /// evaluator modeled.
+    pub(crate) fn materialize_indexed_narrowings(&self, env: &mut crate::TypeEnv) {
+        for (key, &ty) in self.fields.indexed_narrowings.iter() {
+            if let Some(flat) = key.flat_env_key() {
+                env.insert(Rc::from(flat.as_str()), ty);
+            }
+        }
+    }
+
+    /// [`Self::materialize_indexed_narrowings`] for one stable root (a local
+    /// name, or an ivar name carrying its sigil).
+    pub(crate) fn materialize_indexed_narrowings_for(
+        &self,
+        receiver_name: &str,
+        env: &mut crate::TypeEnv,
+    ) {
+        for (key, &ty) in self.fields.indexed_narrowings.iter() {
+            if key.root_name() == Some(receiver_name) {
+                if let Some(flat) = key.flat_env_key() {
+                    env.insert(Rc::from(flat.as_str()), ty);
+                }
+            }
         }
     }
 

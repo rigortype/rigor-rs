@@ -2328,17 +2328,11 @@ pub(crate) fn join_flow_envs(a: &TypeEnv, b: &TypeEnv, interner: &mut Interner) 
 // free and rebind/mutator invalidation is an env edit.
 // ---------------------------------------------------------------------------
 
-/// The env key an `(h, k)` indexed narrowing is recorded under —
-/// `h\u{1f}Sym("a")` shaped. `\u{1f}` can never appear in a Ruby local
-/// name, so a record can never collide with a real binding, and
-/// `join_flow_envs` treats it like any disagreement: two branches whose
-/// records differ widen the key to `Dynamic` — which is exactly the
-/// "no narrowing survives the join" answer (`eval_index_or_write`'s
-/// record is post-scope state that joins away when the other side lacks
-/// it, rigor-rs#325).
-pub fn indexed_narrowing_key(name: &str, key: &ShapeKey) -> String {
-    format!("{name}\u{1f}{key:?}")
-}
+// The flat-env key encoder now lives with its authority, `Scope`'s indexed
+// table (`scope::indexed_narrowing_key`). The legacy reproducer and the
+// check-env splice still address records by this string, so keep the crate
+// path stable.
+pub(crate) use crate::scope::indexed_narrowing_key;
 
 /// Drop every indexed narrowing rooted at `name` — the reference's
 /// `Scope#without_indexed_narrowings_for`: a rebind of `name` or a

@@ -19,7 +19,7 @@ use crate::{
 };
 use crate::dead::DeadOp;
 use crate::flow_writes::{
-    collect_indexed_flow, drop_indexed_narrowings,
+    collect_indexed_flow, drop_indexed_narrowings, drop_indexed_narrowings_for,
     indexed_narrowing_key, owns_deferred_body,
     is_content_mutator, literal_send_target, node_child_ids, IndexedFlow, HASH_LOOKUP_MUTATORS,
     MUTATOR_METHODS, STRING_MUTATORS, writes_within,
@@ -2844,6 +2844,22 @@ impl<'i> Typer<'i> {
             };
             let use_loops =
                 crate::evaluator::LOOP_CONSUMERS_SWITCH_DEFAULT && census.has_loops;
+            // S11a (#1149): even a file with neither a loop nor an exception
+            // needs the evaluator table when an indexed `||=` record exists,
+            // because the branch join owns the record's union (rigor-rs#1032).
+            // `consumer_evaluation` is memoized and already built for S6's
+            // readers, so this adds no second walk.
+            let indexed_roots: HashSet<String> = if crate::evaluator::INDEXED_NARROWING_SWITCH_DEFAULT
+            {
+                indexed
+                    .slot_writes
+                    .iter()
+                    .map(|w| w.name.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let use_indexed = !indexed_roots.is_empty();
             // A retrying begin inside a literal closure still needs the
             // closure-interior decline overlay even though the exception
             // census correctly excludes the construct from the top-level
@@ -2856,7 +2872,7 @@ impl<'i> Typer<'i> {
             });
             let use_exceptions = crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT
                 && (!exceptions.spans.is_empty() || closure_retry);
-            if use_loops || use_exceptions {
+            if use_loops || use_exceptions || use_indexed {
                 let evaluation = self.consumer_evaluation(ast, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
                     .table
@@ -2883,6 +2899,7 @@ impl<'i> Typer<'i> {
                     } else {
                         Vec::new()
                     },
+                    indexed_roots,
                     closure_written: census.closure_written,
                     def_written_globals: census.def_written_globals,
                     closure_spans: census.closure_spans,
@@ -3471,6 +3488,26 @@ impl<'i> Typer<'i> {
                     env.insert(std::rc::Rc::from(name.as_str()), ty);
                     touched.push(name.as_str());
                 }
+            }
+        }
+        // S11a (#1149): the evaluator's `Scope#indexed_narrowings` replaces
+        // the legacy flat-env `\u{1f}` records for every root it modeled. The
+        // drop first is the switch's other half: a legacy record the Scope
+        // join intersected away (a rebind in one arm, a terminating `ensure`)
+        // must not survive, and a record the arms union (`"x" | "y"`) is
+        // re-materialized from the joined table rather than the replay's
+        // last-writer answer (rigor-rs#1032). Closure interiors returned
+        // above, so a captured write the evaluator does not model keeps the
+        // legacy evidence.
+        if !loop_scopes.indexed_roots.is_empty() {
+            let roots: Vec<&str> = loop_scopes
+                .indexed_roots
+                .iter()
+                .map(String::as_str)
+                .collect();
+            drop_indexed_narrowings_for(&mut env, &roots);
+            for name in &loop_scopes.indexed_roots {
+                scope.materialize_indexed_narrowings_for(name, &mut env);
             }
         }
         // The splice is not a rebind event in the program — it is a better
@@ -10701,6 +10738,12 @@ pub(crate) struct LoopScopes {
     /// the only bindings S10 lets the Scope table override; unrelated names
     /// remain with the legacy replay and its side tables.
     exception_names: std::collections::HashSet<String>,
+    /// S11a (#1149): roots that carry an `h[k] ||= v` record anywhere in the
+    /// file. For these the `check_env_at` splice drops the legacy flat-env
+    /// records and re-materializes the evaluator `Scope`'s side table, so the
+    /// legacy `IndexedFlow` replay no longer decides `[]` reads for a root the
+    /// evaluator modeled. Empty when the switch is off or the file has none.
+    indexed_roots: std::collections::HashSet<String>,
     /// Spans of the real exception constructs. A site inside one, or after
     /// one in program order, reads the exception-carried names from Scope.
     exception_spans: Vec<rigor_parse::Span>,
