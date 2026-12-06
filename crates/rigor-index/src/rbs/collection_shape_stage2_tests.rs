@@ -115,3 +115,37 @@ fn rbs_object_constants_are_ingested() {
     // And the declared class resolves so `ENV.keys` can type (probe c03).
     assert_eq!(idx.method_return("ENVClass", "keys"), Some("Array"));
 }
+
+/// rigor-rs#907 — the overload substrate retains exactly the three facts the
+/// constant-receiver dispatcher instantiates: class type-parameter names, the
+/// overload's own return tree, and the `%a{implicitly-returns-nil}` bit.
+#[test]
+fn overloads_retain_generic_returns_and_optimistic_bits() {
+    let idx = CoreData::load();
+    if !idx.knows_class("Array") {
+        return;
+    }
+    assert_eq!(idx.class_type_param_names("Array"), Some(&["E"][..]));
+    assert_eq!(idx.class_type_param_names("Hash"), Some(&["K", "V"][..]));
+
+    let first = idx.method_overloads("Array", "first").expect("Array#first");
+    assert!(first[0].implicitly_returns_nil);
+    assert_eq!(first[0].return_type, RetainedParamType::Variable("E"));
+    assert!(!first[1].implicitly_returns_nil);
+
+    let values_at = idx
+        .method_overloads("ENVClass", "values_at")
+        .expect("ENVClass#values_at");
+    match &values_at[0].return_type {
+        RetainedParamType::ClassInstance(name, args) => {
+            assert_eq!(*name, "Array");
+            assert!(
+                matches!(args.first(), Some(RetainedParamType::Optional(inner))
+                    if matches!(inner.as_ref(), RetainedParamType::ClassInstance("String", _))),
+                "got {args:?}"
+            );
+        }
+        other => panic!("expected Array return, got {other:?}"),
+    }
+    assert!(!values_at[0].implicitly_returns_nil);
+}

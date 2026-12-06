@@ -436,6 +436,7 @@ impl<'i> Typer<'i> {
                                 &args,
                                 args_plain_positional,
                                 args_static_kwhash_tail,
+                                block_span.is_some(),
                                 env,
                                 interner,
                                 Some(non_nil),
@@ -451,6 +452,7 @@ impl<'i> Typer<'i> {
                         &args,
                         args_plain_positional,
                         args_static_kwhash_tail,
+                        block_span.is_some(),
                         env,
                         interner,
                         None,
@@ -836,7 +838,7 @@ impl<'i> Typer<'i> {
                 // `Integer | nil` and stays silent downstream. `||=` keeps the
                 // write-value read (#178): `narrow_truthy` is sound on it.
                 let current = if matches!(compound, Compound::And) {
-                    self.type_call(ast, r, &read_name, &[], true, false, env, interner, None)
+                    self.type_call(ast, r, &read_name, &[], true, false, false, env, interner, None)
                 } else {
                     self.type_call_for_write_value(ast, r, &read_name, &[], env, interner)
                 };
@@ -1527,6 +1529,16 @@ impl<'i> Typer<'i> {
                     interner.intern(Type::Bottom)
                 }
             }
+            // The optimistic-nil marker is certainty metadata, not a value
+            // restriction. Plain narrowing must see its base exactly as the
+            // reference's unchanged nominal does: only branch certainty
+            // declines it (`predicate_certainty` below).
+            Type::Refined { base, refinement }
+                if *refinement == rigor_types::RefinementId::OPTIMISTIC_NIL_FREE =>
+            {
+                let base = *base;
+                self.narrow_falsey(base, interner)
+            }
             Type::Union(members) => {
                 let members = members.clone();
                 self.union_members(
@@ -1715,6 +1727,18 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
     ) -> Option<bool> {
         if matches!(interner.get(ty), Type::Bottom) {
+            return None;
+        }
+        // `%a{implicitly-returns-nil}` reads as non-nil for dispatch, but the
+        // reference's OptimisticOrigin mark explicitly vetoes branch certainty
+        // for it. The veto belongs here rather than in `narrow_falsey`: the
+        // reference deliberately keeps ordinary truthiness narrowing unchanged
+        // so `||=`/`&&=` do not inherit the uncertainty.
+        if matches!(
+            interner.get(ty),
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::OPTIMISTIC_NIL_FREE
+        ) {
             return None;
         }
         let truthy = self.narrow_truthy(ty, interner);

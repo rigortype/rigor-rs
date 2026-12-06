@@ -34,6 +34,14 @@ impl RefinementId {
     /// (rigor-rs#696).
     pub const DECIMAL_INT: Self = Self(0);
 
+    /// Internal marker for a value whose nil-freeness comes from reading past
+    /// core RBS `%a{implicitly-returns-nil}` rather than from its class — the
+    /// port's carrier-shaped stand-in for the reference's `OptimisticOrigin`
+    /// side channel. It has no canonical display name, so user-facing output
+    /// erases to the base exactly like the reference's unmarked type; flow
+    /// narrowing does not treat the wrapper as a proof-shaped nominal.
+    pub const OPTIMISTIC_NIL_FREE: Self = Self(1);
+
     /// The reference's `Refined::CANONICAL_NAMES` — a registered
     /// `(base class name, predicate)` pair prints its kebab-case name
     /// through `describe`; unregistered pairs fall back to the
