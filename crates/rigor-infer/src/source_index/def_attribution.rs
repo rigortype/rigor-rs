@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rigor_parse::constant_path;
 use rigor_parse::{LoweredAst, NameNode, NameTrie, Node, NodeId, Span};
 
 
@@ -245,13 +246,27 @@ fn decl_body_cx(cx: &DefCx, name: &str, rooted: bool, self_anchored: bool) -> De
             // `M::N` alone (NEVER a bare `M` rung — #141 round 3), and
             // `class A::B` inside `module M` nests `M::A::B`, `M` — never a
             // `M::A` partial-segment rung.
-            if rooted {
-                vec![name.to_string()]
-            } else {
+            //
+            // Every caller guards the empty (parse-error) header name away
+            // before calling — mirroring the reference's callers, which
+            // decline on `decl_body_context`'s nil — so the fallback below is
+            // the unreachable totality twin, kept rather than a panic path.
+            constant_path::declaration_prefix_of(
+                &cx.lexical,
+                constant_path::LoweredConstantPath {
+                    name,
+                    rooted,
+                    self_anchored,
+                    // A `class`/`module` header's only grammar-admitted
+                    // dynamic base is `self`, so the two flags coincide.
+                    dynamic_base: self_anchored,
+                },
+            )
+            .unwrap_or_else(|| {
                 let mut lexical = cx.lexical.clone();
                 lexical.push(name.to_string());
                 lexical
-            }
+            })
         }
     };
     let decl_nameable = rooted || (name.contains("::") && !self_anchored);

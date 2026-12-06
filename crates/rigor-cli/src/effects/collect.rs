@@ -163,6 +163,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use rigor_effects::catalog::Resolution;
+use rigor_parse::constant_path;
 use rigor_parse::ruby_prism::{self, CallNode, DefNode, Node, ParametersNode, Visit};
 
 use super::narrowing;
@@ -615,7 +616,7 @@ impl Scanner {
         body: Option<&Node<'_>>,
         prefix: &[String],
     ) {
-        let Some(nested) = declaration_prefix(prefix, path) else {
+        let Some(nested) = constant_path::declaration_prefix(prefix, path) else {
             // A constant path the syntax cannot name — upstream descends into
             // the declaration's OWN children under a fresh `CLASS_BODY`
             // (`scanner.rb:156`). Only a syntax-error header reaches this
@@ -1192,7 +1193,7 @@ impl<'pr> UnitScan<'pr> {
         if receiver.as_self_node().is_some() {
             return Some(("Kernel".to_string(), false, true));
         }
-        if let Some(constant) = qualified_name(&receiver) {
+        if let Some(constant) = constant_path::qualified_name(&receiver) {
             // `kind: object` constants (`ENV ARGF STDIN STDOUT STDERR`) flip
             // the singleton bit, so `ENV["HOME"]` keys as the INSTANCE row
             // `ENV#[]` while `File.read` keys as the singleton `File.read`
@@ -1265,7 +1266,7 @@ impl<'pr> UnitScan<'pr> {
             return None;
         }
         if let Some(constant) =
-            call.receiver().as_ref().and_then(|receiver| qualified_name(receiver))
+            call.receiver().as_ref().and_then(|receiver| constant_path::qualified_name(receiver))
         {
             // An OBJECT constant's `new` cannot resolve — the typer answers
             // `Dynamic` there, so no row ever claims it.
@@ -1550,62 +1551,6 @@ fn parameter_name(node: &Node<'_>) -> Option<String> {
         return rest.name().map(|name| name_of(name.as_slice()));
     }
     None
-}
-
-/// Upstream's `Source::ConstantPath.qualified_name` — LENIENT: a constant path
-/// rooted in a dynamic base (`expr::Bar`) drops the dynamic segment and renders
-/// the trailing constant names. A node that is neither a `ConstantReadNode` nor
-/// a `ConstantPathNode` answers None. `pub(super)` because `ownership`'s
-/// claim-class half reads a constructor's constant receiver through it.
-pub(super) fn qualified_name(node: &Node<'_>) -> Option<String> {
-    if let Some(read) = node.as_constant_read_node() {
-        return Some(name_of(read.name().as_slice()));
-    }
-    let path = node.as_constant_path_node()?;
-    Some(render_constant_path(&path))
-}
-
-fn render_constant_path(path: &ruby_prism::ConstantPathNode<'_>) -> String {
-    let name = path.name().map_or_else(String::new, |name| name_of(name.as_slice()));
-    let prefix = match path.parent() {
-        Some(parent) => {
-            if let Some(read) = parent.as_constant_read_node() {
-                format!("{}::", name_of(read.name().as_slice()))
-            } else if let Some(inner) = parent.as_constant_path_node() {
-                format!("{}::", render_constant_path(&inner))
-            } else {
-                String::new()
-            }
-        }
-        None => String::new(),
-    };
-    format!("{prefix}{name}")
-}
-
-/// `Source::ConstantPath.rooted?` (`constant_path.rb:72`) — true when the
-/// path is written with a leading `::` (`::Foo`, `::Foo::Bar`). Prism spells
-/// the root as a `ConstantPathNode` with a nil `parent`, so the answer lives
-/// at the LEFTMOST segment and the walk has to reach it. A bare
-/// `ConstantReadNode` and a dynamic base (`expr::Bar`) are both false.
-fn rooted(node: &Node<'_>) -> bool {
-    let Some(path) = node.as_constant_path_node() else { return false };
-    match path.parent() {
-        Some(parent) => rooted(&parent),
-        None => true,
-    }
-}
-
-/// `Source::ConstantPath.declaration_prefix` (`constant_path.rb:94`) — the
-/// qualified prefix a `class` / `module` header contributes to the body it
-/// opens, given the prefix of the body the header is WRITTEN in. A ROOTED
-/// header RESETS the prefix: `class ::Rooted` names `Rooted` wherever it is
-/// written, so the enclosing prefix is DROPPED rather than kept. None when
-/// the header names no constant.
-fn declaration_prefix(outer: &[String], path: &Node<'_>) -> Option<Vec<String>> {
-    let name = qualified_name(path)?;
-    let mut nested = if rooted(path) { Vec::new() } else { outer.to_vec() };
-    nested.push(name);
-    Some(nested)
 }
 
 /// Every direct child node, in `compact_child_nodes` order — the `Scanner`'s

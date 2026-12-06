@@ -440,7 +440,11 @@ fn assign_class(node: &Node<'_>, singleton: bool, owner: &str) -> AssignClass {
     }
     // A constructor the author wrote on a class: the projection is an
     // instance of that constant (`Thread.new` → `Thread`).
-    if let Some(constant) = call.receiver().as_ref().and_then(super::collect::qualified_name) {
+    if let Some(constant) = call
+        .receiver()
+        .as_ref()
+        .and_then(rigor_parse::constant_path::qualified_name)
+    {
         // …unless the constant names an OBJECT, where `new` cannot resolve at
         // all (`ENV.new`) and the typer answers `Dynamic` — measured: the
         // ownership judgment, not a row, is then the whole reading.

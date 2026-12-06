@@ -4,11 +4,12 @@
 use crate::ruby_prism::Node as PrismNode;
 
 use super::{
-    all_param_names, body_has_explicit_return, constant_node_name, constant_path_string,
+    all_param_names, body_has_explicit_return, constant_node_name,
     constant_string, direct_method_names, discover_visibilities_and_includes, param_shape_of,
-    plain_positional_params, rooted_constant_path, self_anchored_constant_path, span_of, Builder,
+    plain_positional_params, span_of, Builder,
     Node, NodeId, ParamShape, UNMATCHED,
 };
+use crate::ast::constant_path;
 
 impl<'src> Builder<'src> {
     /// [`Self::lower_node`]'s definition arms: `def`, `class`, `module` and
@@ -93,7 +94,7 @@ impl<'src> Builder<'src> {
             let def_receiver_path = def
                 .receiver()
                 .filter(|r| r.as_self_node().is_none())
-                .map(|r| constant_path_string(&r))
+                .map(|r| constant_path::qualified_name(&r).unwrap_or_default())
                 .filter(|p| !p.is_empty());
             let receiver_def_name = def
                 .receiver()
@@ -123,12 +124,15 @@ impl<'src> Builder<'src> {
             // last component is what the source-chain walk keys on). The instance
             // methods are the `def` names defined directly in the body — read
             // from Prism BEFORE lowering, since lowering erases a def's name.
-            let name = constant_path_string(&class.constant_path());
+            let name = constant_path::qualified_name(&class.constant_path()).unwrap_or_default();
             let superclass = class
                 .superclass()
                 .and_then(|s| constant_node_name(&s));
             // The FULL written superclass path (for the override-visibility walk).
-            let superclass_path = class.superclass().map(|s| constant_path_string(&s)).filter(|s| !s.is_empty());
+            let superclass_path = class
+                .superclass()
+                .map(|s| constant_path::qualified_name(&s).unwrap_or_default())
+                .filter(|s| !s.is_empty());
             let methods = class
                 .body()
                 .as_ref()
@@ -154,8 +158,8 @@ impl<'src> Builder<'src> {
                 .unwrap_or_default();
             return self.push(Node::ClassDef {
                 name,
-                rooted: rooted_constant_path(&class.constant_path()),
-                self_anchored: self_anchored_constant_path(&class.constant_path()),
+                rooted: constant_path::rooted(&class.constant_path()),
+                self_anchored: constant_path::self_anchored(&class.constant_path()),
                 superclass,
                 superclass_path,
                 methods,
@@ -170,7 +174,7 @@ impl<'src> Builder<'src> {
         }
 
         if let Some(module) = node.as_module_node() {
-            let name = constant_path_string(&module.constant_path());
+            let name = constant_path::qualified_name(&module.constant_path()).unwrap_or_default();
             let methods = module
                 .body()
                 .as_ref()
@@ -185,8 +189,8 @@ impl<'src> Builder<'src> {
                 .unwrap_or_default();
             return self.push(Node::ModuleDef {
                 name,
-                rooted: rooted_constant_path(&module.constant_path()),
-                self_anchored: self_anchored_constant_path(&module.constant_path()),
+                rooted: constant_path::rooted(&module.constant_path()),
+                self_anchored: constant_path::self_anchored(&module.constant_path()),
                 methods,
                 method_bodies,
                 method_visibilities: discovered.table,

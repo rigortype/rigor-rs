@@ -51,10 +51,8 @@ use std::collections::HashSet;
 
 use crate::ruby_prism::{self, Node as PrismNode, Visit};
 
-use super::{
-    constant_path_string, constant_string, rooted_constant_path, self_anchored_constant_path,
-    strict_constant_path_string,
-};
+use super::constant_path;
+use super::constant_string;
 use crate::ast::{ConstPathChain, NameTrie};
 
 /// The name an owner side lists when an edge was written that the port cannot
@@ -725,7 +723,7 @@ fn node_copy<'pr>(n: &PrismNode<'pr>) -> PrismNode<'pr> {
 /// constant path, and not the `Module.new` argument that keeps its #2975
 /// reading (`include Module.new { def helper; end; end }` is positioned).
 fn opaque_mixin_argument(a: &PrismNode<'_>) -> bool {
-    constant_path_string(a).is_empty() && !module_new_call(a)
+    constant_path::qualified_name(a).unwrap_or_default().is_empty() && !module_new_call(a)
 }
 
 /// `module_new_call?` — `Module.new` / `Module.new { … }` (any `new` receiver
@@ -733,7 +731,9 @@ fn opaque_mixin_argument(a: &PrismNode<'_>) -> bool {
 fn module_new_call(n: &PrismNode<'_>) -> bool {
     let Some(c) = n.as_call_node() else { return false };
     constant_string(c.name().as_slice()) == "new"
-        && c.receiver().is_some_and(|r| constant_path_string(&r) == "Module")
+        && c.receiver().is_some_and(|r| {
+            constant_path::qualified_name(&r).unwrap_or_default() == "Module"
+        })
 }
 
 /// `literal_send_name` — the method name a `send` argument spells: a name
@@ -1412,24 +1412,24 @@ impl<'pr> Census<'pr> {
         if self.in_def > 0 {
             return;
         }
-        if rooted_constant_path(target) {
-            if let Some(n) = strict_constant_path_string(target) {
+        if constant_path::rooted(target) {
+            if let Some(n) = constant_path::qualified_name_or_nil(target) {
                 self.add_declared(&n);
             }
             return;
         }
-        if self_anchored_constant_path(target) {
+        if constant_path::self_anchored(target) {
             if self.scan_unnameable > 0 {
                 return;
             }
-            let tail = constant_path_string(target);
+            let tail = constant_path::qualified_name(target).unwrap_or_default();
             if !tail.is_empty() {
                 let q = self.decl_qualify(&tail);
                 self.add_declared(&q);
             }
             return;
         }
-        if let Some(n) = strict_constant_path_string(target) {
+        if let Some(n) = constant_path::qualified_name_or_nil(target) {
             self.add_declared(&n);
         }
     }
@@ -1456,7 +1456,7 @@ impl<'pr> Census<'pr> {
         if let Some(or) = v.as_or_node() {
             let right = or.right();
             let guarded = written_name.as_deref().is_some_and(|w| {
-                strict_constant_path_string(&or.left()).as_deref() == Some(w)
+                constant_path::qualified_name_or_nil(&or.left()).as_deref() == Some(w)
             });
             if guarded {
                 v = right;
@@ -1496,24 +1496,24 @@ impl<'pr> Census<'pr> {
     /// under the enclosing prefix (and under an unnameable cref the write
     /// names nothing), a dynamic base keeps the enclosing context.
     fn path_write_cref(&self, target: &PrismNode<'_>) -> Option<Vec<String>> {
-        if rooted_constant_path(target) {
+        if constant_path::rooted(target) {
             return Some(
-                strict_constant_path_string(target)
+                constant_path::qualified_name_or_nil(target)
                     .map(|n| n.split("::").map(str::to_string).collect())
                     .unwrap_or_else(|| self.decl_prefix.clone()),
             );
         }
-        if self_anchored_constant_path(target) {
+        if constant_path::self_anchored(target) {
             if self.scan_unnameable > 0 {
                 return None;
             }
-            let tail = constant_path_string(target);
+            let tail = constant_path::qualified_name(target).unwrap_or_default();
             let mut cref = self.decl_prefix.clone();
             cref.extend(tail.split("::").map(str::to_string));
             return Some(cref);
         }
         Some(
-            strict_constant_path_string(target)
+            constant_path::qualified_name_or_nil(target)
                 .map(|n| n.split("::").map(str::to_string).collect())
                 .unwrap_or_else(|| self.decl_prefix.clone()),
         )
@@ -1542,8 +1542,8 @@ impl<'pr> Census<'pr> {
     /// `NS::W` inside `Outer = Class.new {}` is `Outer`-sibling, not
     /// `Outer::NS::W`; a dynamic base names nothing.
     fn meta_new_self_owner(&self, target: &PrismNode<'_>) -> Option<String> {
-        let tail = constant_path_string(target);
-        if self_anchored_constant_path(target) {
+        let tail = constant_path::qualified_name(target).unwrap_or_default();
+        if constant_path::self_anchored(target) {
             // A nil `self_base` leaves `meta_new_child_prefix` to
             // `declaration_prefix(qualified_prefix, target)` — the LEXICAL
             // prefix plus the tail, never the scan's rvalue-swapped
@@ -1555,8 +1555,8 @@ impl<'pr> Census<'pr> {
                 None => Some(format!("{}::{tail}", self.lex_prefix.join("::"))),
             };
         }
-        let render = strict_constant_path_string(target)?;
-        if rooted_constant_path(target) || self.lex_prefix.is_empty() {
+        let render = constant_path::qualified_name_or_nil(target)?;
+        if constant_path::rooted(target) || self.lex_prefix.is_empty() {
             Some(render)
         } else {
             Some(format!("{}::{render}", self.lex_prefix.join("::")))
@@ -1598,7 +1598,7 @@ impl<'pr> Census<'pr> {
         self.write_rvalue(
             written,
             owner,
-            meta.then(|| strict_constant_path_string(target)).flatten(),
+            meta.then(|| constant_path::qualified_name_or_nil(target)).flatten(),
             value,
         );
     }
@@ -1826,7 +1826,7 @@ impl<'pr> Census<'pr> {
             return;
         };
         let names: Vec<Option<String>> =
-            args.iter().map(strict_constant_path_string).collect();
+            args.iter().map(constant_path::qualified_name_or_nil).collect();
         let complete = !names.is_empty() && names.iter().all(Option::is_some);
         let names: Vec<String> = names.into_iter().flatten().collect();
         let recv = call.receiver();
@@ -1874,7 +1874,8 @@ impl<'pr> Census<'pr> {
                     // `note(complete: false)` → `taint(unnamed: true)`).
                     let all_named = !args.is_empty()
                         && args.iter().all(|a| {
-                            strict_constant_path_string(a).is_some() || a.as_self_node().is_some()
+                            constant_path::qualified_name_or_nil(a).is_some()
+                                || a.as_self_node().is_some()
                         });
                     let mut listed: Vec<String> = args
                         .iter()
@@ -1882,7 +1883,7 @@ impl<'pr> Census<'pr> {
                             if a.as_self_node().is_some() {
                                 Some(owner[0].clone())
                             } else {
-                                strict_constant_path_string(a)
+                                constant_path::qualified_name_or_nil(a)
                             }
                         })
                         .collect();
@@ -1978,7 +1979,7 @@ impl<'pr> Census<'pr> {
                 return;
             }
         }
-        if let Some(raw) = strict_constant_path_string(&recv) {
+        if let Some(raw) = constant_path::qualified_name_or_nil(&recv) {
             let side = if kind == "extend" { MixinSide::Extend } else { MixinSide::Include };
             let owners = self.candidates(&raw);
             // The side's UNNAMED taint: an argument the walk cannot name
@@ -2009,7 +2010,7 @@ impl<'pr> Census<'pr> {
                 // `eval_constant_receiver_prefix`: a `::`-rooted receiver
                 // files as written; otherwise the owner resolves through
                 // the DECL-level nesting candidates.
-                let written_owners = if rooted_constant_path(&recv) {
+                let written_owners = if constant_path::rooted(&recv) {
                     vec![raw.clone()]
                 } else {
                     self.decl_candidates(&raw)
@@ -2216,7 +2217,10 @@ impl<'pr> Census<'pr> {
         let owner = if lexical_self {
             self.self_owner()
         } else {
-            object.as_ref().and_then(strict_constant_path_string).map(|raw| self.candidates(&raw))
+            object
+                .as_ref()
+                .and_then(constant_path::qualified_name_or_nil)
+                .map(|raw| self.candidates(&raw))
         };
         let Some(owner) = owner else { return };
         let args: Vec<PrismNode<'_>> =
@@ -2238,7 +2242,7 @@ impl<'pr> Census<'pr> {
         if !up_level {
             if let Some(view_args) = recordable {
                 let consts: Vec<Option<String>> =
-                    view_args.iter().map(strict_constant_path_string).collect();
+                    view_args.iter().map(constant_path::qualified_name_or_nil).collect();
                 if !consts.is_empty() && consts.iter().all(Option::is_some) {
                     self.out
                         .singleton_mixins
@@ -2620,10 +2624,10 @@ fn forwardable_delegation(call: &ruby_prism::CallNode<'_>) -> Option<Forwardable
 /// `extend` argument (`Foo::Forwardable` does not count, matching the
 /// reference's `forwardable_module_name`).
 fn forwardable_extend_side(node: &PrismNode<'_>) -> Option<ForwardableMacroSide> {
-    if node.as_constant_read_node().is_none() && !rooted_constant_path(node) {
+    if node.as_constant_read_node().is_none() && !constant_path::rooted(node) {
         return None;
     }
-    match strict_constant_path_string(node)?.as_str() {
+    match constant_path::qualified_name_or_nil(node)?.as_str() {
         "Forwardable" => Some(ForwardableMacroSide::Instance),
         "SingleForwardable" => Some(ForwardableMacroSide::Singleton),
         _ => None,
@@ -2668,17 +2672,17 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             self.visit(&sup);
         }
         let path = node.constant_path();
-        let name = constant_path_string(&path);
-        let rooted = rooted_constant_path(&path);
-        let self_anchored = self_anchored_constant_path(&path);
+        let name = constant_path::qualified_name(&path).unwrap_or_default();
+        let rooted = constant_path::rooted(&path);
+        let self_anchored = constant_path::self_anchored(&path);
         self.declaration(&node.as_node(), name, node.body(), rooted, self_anchored, false);
     }
 
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
         let path = node.constant_path();
-        let name = constant_path_string(&path);
-        let rooted = rooted_constant_path(&path);
-        let self_anchored = self_anchored_constant_path(&path);
+        let name = constant_path::qualified_name(&path).unwrap_or_default();
+        let rooted = constant_path::rooted(&path);
+        let self_anchored = constant_path::self_anchored(&path);
         self.declaration(&node.as_node(), name, node.body(), rooted, self_anchored, true);
     }
 
@@ -2692,7 +2696,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         let owner = if is_self {
             self.owner()
         } else {
-            strict_constant_path_string(&expr).map(|raw| self.candidates(&raw))
+            constant_path::qualified_name_or_nil(&expr).map(|raw| self.candidates(&raw))
         };
         // `class << self` inside `X.instance_eval { … }` opens `X`'s singleton.
         let eval_owner = if is_self { self.self_owner() } else { None };
@@ -2777,7 +2781,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 // candidates, as `discovered_singleton_def_nodes[X]` does.
                 if let Some(r) = node.receiver() {
                     if r.as_self_node().is_none() {
-                        if let Some(raw) = strict_constant_path_string(&r) {
+                        if let Some(raw) = constant_path::qualified_name_or_nil(&r) {
                             if ["extended", "extend_object"].contains(&name.as_str()) {
                                 let owners = self.candidates(&raw);
                                 self.out.extend_hook_owners.extend(owners);
@@ -2986,7 +2990,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                     let consts: Vec<String> = args
                         .iter()
                         .skip(usize::from(sent_extend))
-                        .filter_map(strict_constant_path_string)
+                        .filter_map(constant_path::qualified_name_or_nil)
                         .collect();
                     let placeable = name == "extend"
                         && is_hook_param(recv.as_ref())
@@ -3058,7 +3062,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             && name == "extend"
             && args
                 .first()
-                .and_then(|a| strict_constant_path_string(a))
+                .and_then(|a| constant_path::qualified_name_or_nil(a))
                 .is_some_and(|raw| raw.trim_start_matches("::") == "ActiveSupport::Concern")
         {
             if let Some(Some(c)) = self.concern_stack.last_mut() {
@@ -3159,8 +3163,8 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // receiver names are already credited by the def-attribution walk.
         if self.in_def == 0 && computed_first_name(&args) {
             if let Some(r) = recv.as_ref() {
-                if let Some(raw) = strict_constant_path_string(r) {
-                    let candidates = if rooted_constant_path(r) {
+                if let Some(raw) = constant_path::qualified_name_or_nil(r) {
+                    let candidates = if constant_path::rooted(r) {
                         vec![raw]
                     } else {
                         self.candidates(&raw)
@@ -3260,7 +3264,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         if eval {
             if let (Some(r), Some(b)) = (&recv, &block) {
                 if r.as_self_node().is_none()
-                    && strict_constant_path_string(r).is_none()
+                    && constant_path::qualified_name_or_nil(r).is_none()
                     && (self.hook_receiver(r) || self.block_mixes_in(&b.as_node()))
                 {
                     if let Some(owner) = self.owner() {
@@ -3306,7 +3310,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             return;
         };
         // Which owner the block's `self` is.
-        let recv_const = recv.as_ref().and_then(strict_constant_path_string);
+        let recv_const = recv.as_ref().and_then(constant_path::qualified_name_or_nil);
         let meta_new = meta_new_call(node);
         let frame = if meta_new {
             // `meta_new_mixin_owner` — the block's `self` IS the written
@@ -3355,7 +3359,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             let instance_side = name == "instance_eval" || name == "instance_exec";
             let self_anchored_recv = recv
                 .as_ref()
-                .is_some_and(|r| self_anchored_constant_path(r));
+                .is_some_and(|r| constant_path::self_anchored(r));
             // `unnameable_self`: under an opaque rebound (`singleton_self`,
             // or an ownerless body under an unnameable cref) a `self::`
             // receiver answers OPAQUE_SELF rather than anchoring.
@@ -3365,7 +3369,8 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             // qualified_prefix` — the rebound self's segments, else the
             // lexical prefix — plus the tail, a leading `Object` collapsed.
             let self_recv = if self_anchored_recv && !self_opaque {
-                let tail = constant_path_string(recv.as_ref().unwrap());
+                let tail = constant_path::qualified_name(recv.as_ref().unwrap())
+                    .unwrap_or_default();
                 let mut segs: Vec<String> = self
                     .frame()
                     .self_base
@@ -3525,7 +3530,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // nothing strict here and counts nowhere.
         if self.in_def == 0 {
             let target = node.target().as_node();
-            if self_anchored_constant_path(&target) {
+            if constant_path::self_anchored(&target) {
                 if let Some(chain) = ConstPathChain::collect(&target) {
                     let mut segs: Vec<String> = chain.segments().map(|(last, _)| last).collect();
                     if let Some(bare) = segs.pop() {
@@ -3534,8 +3539,8 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                         }
                     }
                 }
-            } else if let Some(written) = strict_constant_path_string(&target) {
-                let rooted = rooted_constant_path(&target);
+            } else if let Some(written) = constant_path::qualified_name_or_nil(&target) {
+                let rooted = constant_path::rooted(&target);
                 let segs: Vec<&str> = written.split("::").collect();
                 if let Some((last, parents)) = segs.split_last() {
                     if !last.is_empty() && parents.iter().all(|s| !s.is_empty()) {
@@ -3591,7 +3596,7 @@ fn meta_new_call(call: &ruby_prism::CallNode<'_>) -> bool {
     let name = constant_string(call.name().as_slice());
     let recv_const = call
         .receiver()
-        .and_then(|r| strict_constant_path_string(&r));
+        .and_then(|r| constant_path::qualified_name_or_nil(&r));
     match (recv_const.as_deref(), name.as_str()) {
         (Some("Class" | "::Class" | "Module" | "::Module"), "new") => true,
         (Some("Struct" | "::Struct"), "new") => struct_member_args(call),
