@@ -79,7 +79,9 @@ pub enum MultiTarget {
     },
     /// A target with no observable local binding (ivar / constant / call /
     /// const-path target, an implicit rest `a, = …`, an anonymous `*`).
-    Ignored { span: Span, last_line: bool },
+    /// `last_line` / `match_data`: the target is the `$_` / `$~` global
+    /// (`LastLine::WRITES`, `MatchRebinding::GLOBAL_WRITES`).
+    Ignored { span: Span, last_line: bool, match_data: bool },
 }
 
 impl MultiTarget {
@@ -97,6 +99,15 @@ impl MultiTarget {
         match self {
             MultiTarget::Ignored { last_line, .. } => *last_line,
             MultiTarget::Nested(targets) => targets.sets_last_line(),
+            _ => false,
+        }
+    }
+
+    /// Whether this target can set `$~` even though it binds no local.
+    pub fn sets_match_data(&self) -> bool {
+        match self {
+            MultiTarget::Ignored { match_data, .. } => *match_data,
+            MultiTarget::Nested(targets) => targets.sets_match_data(),
             _ => false,
         }
     }
@@ -162,6 +173,11 @@ impl MultiTargets {
     /// Whether a target anywhere in the decomposition writes `$_`.
     pub fn sets_last_line(&self) -> bool {
         self.lefts.iter().chain(self.rest.as_deref()).chain(&self.rights).any(MultiTarget::sets_last_line)
+    }
+
+    /// Whether a target anywhere in the decomposition writes `$~`.
+    pub fn sets_match_data(&self) -> bool {
+        self.lefts.iter().chain(self.rest.as_deref()).chain(&self.rights).any(MultiTarget::sets_match_data)
     }
 
     /// Every local name bound by this target tree, in source order.
@@ -301,10 +317,10 @@ fn lower_multi_target<'pr>(
                 // A splat's expression is never a nested multi-target in valid
                 // Ruby; guard anyway so the binder's rest slot only ever sees
                 // the shapes the reference's `bind_rest_target` handles.
-                MultiTarget::Nested(_) => MultiTarget::Ignored { span: span_of(&s.location()), last_line: false },
+                MultiTarget::Nested(_) => MultiTarget::Ignored { span: span_of(&s.location()), last_line: false, match_data: false },
                 other => other,
             },
-            None => MultiTarget::Ignored { span: span_of(&s.location()), last_line: false },
+            None => MultiTarget::Ignored { span: span_of(&s.location()), last_line: false, match_data: false },
         };
     }
     if let Some(t) = node.as_index_target_node() {
@@ -340,7 +356,17 @@ fn lower_multi_target<'pr>(
             ..ScopeMarks::default()
         },
     ));
-    MultiTarget::Ignored { span: span_of(&node.location()), last_line: is_last_line_target(node) }
+    MultiTarget::Ignored {
+        span: span_of(&node.location()),
+        last_line: is_last_line_target(node),
+        match_data: is_match_data_target(node),
+    }
+}
+
+/// `MatchRebinding::GLOBAL_WRITES` includes the `$~` target spellings in
+/// masgn and for.
+pub(crate) fn is_match_data_target(node: &PrismNode<'_>) -> bool {
+    node.as_global_variable_target_node().is_some_and(|target| target.name().as_slice() == b"$~")
 }
 
 /// `LastLine::WRITES` includes the target spellings in masgn, for and rescue.
@@ -570,9 +596,12 @@ pub(crate) fn for_index_writes(
             }
         }
     }
-    let last_line = is_last_line_target(index).then(|| MultiTarget::Ignored {
+    let last_line = is_last_line_target(index);
+    let match_data = is_match_data_target(index);
+    let last_line = (last_line || match_data).then(|| MultiTarget::Ignored {
         span: span_of(&index.location()),
-        last_line: true,
+        last_line,
+        match_data,
     });
     (Vec::new(), Vec::new(), last_line)
 }

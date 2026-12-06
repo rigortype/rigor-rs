@@ -46,6 +46,46 @@ enum Analysis {
     Unsupported,
 }
 
+/// `when_regex_condition_kind` (`narrowing.rb:640`): how a `when`
+/// condition's `===` can touch the match globals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhenRegexKind {
+    /// A `RegularExpressionNode` literal, whose match the clause's shared
+    /// unconditional groups describe.
+    Literal,
+    /// Any other condition that may be a Regexp or run one, whose `===`
+    /// outcome for the globals is unknown.
+    MayMatch,
+    /// A condition whose `===` and evaluation run no match, leaving the
+    /// globals as the earlier conditions left them.
+    Neutral,
+}
+
+/// `when_regex_condition_scopes` (`narrowing.rb:664`): `[body_path,
+/// failed_scope]` for one `when` condition of a mixed clause, `failed`
+/// being the globals state the conditions before it left.
+fn when_regex_condition_scopes(
+    kind: WhenRegexKind,
+    failed: &Scope,
+    truthy: &Scope,
+    falsey: &Scope,
+    empty_truthy: &Scope,
+    empty_falsey: &Scope,
+    interner: &mut Interner,
+) -> (Scope, Scope) {
+    match kind {
+        WhenRegexKind::Literal => (truthy.clone(), falsey.clone()),
+        // The reference's `:interpolated` arm; every recovered or unknown
+        // condition reads `:may_match` here (see
+        // `when_regex_condition_kind`).
+        WhenRegexKind::MayMatch => (
+            empty_truthy.join(failed, interner),
+            failed.join(empty_falsey, interner),
+        ),
+        WhenRegexKind::Neutral => (failed.clone(), failed.clone()),
+    }
+}
+
 impl Analysis {
     fn edges_or_identity(self, scope: &Scope) -> (Scope, Scope) {
         match self {
@@ -92,6 +132,60 @@ enum SlotKind {
     Ivar,
     Global,
     Constant,
+}
+
+/// `match_receiver_edges`' answer (narrowing.rb:1860): which of a match
+/// operator's edges the receiver lets the analysis narrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchEdges {
+    /// `:both` — the receiver's `=~` sets `$~` on either outcome.
+    Both,
+    /// `:match` — only the match edge is provable; the other is forgotten.
+    Match,
+    /// No gate held (the `else` of `gated_regex_match_edges`): both edges
+    /// keep only the forget.
+    None,
+}
+
+/// `match_member_kind` (narrowing.rb:1919), reduced to the kinds the port's
+/// lattice names. `Other` is the reference's unclassifiable member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchKind {
+    String,
+    Symbol,
+    Nil,
+    Dynamic,
+    Other,
+}
+
+/// `STRING_MATCH_KINDS` (narrowing.rb:1875).
+const STRING_MATCH_KINDS: &[MatchKind] = &[MatchKind::String, MatchKind::Symbol];
+
+/// `match_operator_edges` (narrowing.rb:1883): `recv =~ pattern`'s match
+/// edge is the truthy one; a receiver that is none of the known kinds keeps
+/// it (`:match`), exactly as every `=~` did before #1494.
+fn match_operator_edges(kinds: &[MatchKind]) -> Option<MatchEdges> {
+    if kinds.iter().all(|kind| STRING_MATCH_KINDS.contains(kind)) {
+        return Some(MatchEdges::Both);
+    }
+    Some(MatchEdges::Match)
+}
+
+/// `not_match_operator_edges` (narrowing.rb:1893): `recv !~ pattern`'s match
+/// edge is the falsey one, which a receiver whose `=~` is not the caller's
+/// match also reaches, so it is kept only when every member is a String, a
+/// Symbol, nil, or a `Dynamic` that may hold only those.
+fn not_match_operator_edges(kinds: &[MatchKind]) -> Option<MatchEdges> {
+    if kinds.iter().all(|kind| STRING_MATCH_KINDS.contains(kind)) {
+        return Some(MatchEdges::Both);
+    }
+    if kinds
+        .iter()
+        .all(|kind| STRING_MATCH_KINDS.contains(kind) || matches!(kind, MatchKind::Nil | MatchKind::Dynamic))
+    {
+        return Some(MatchEdges::Match);
+    }
+    None
 }
 
 impl SlotKind {
@@ -143,8 +237,10 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     /// `Narrowing.case_when_scopes` (`narrowing.rb:492`) for the S5 class /
     /// singleton-literal / range / regexp conditions. Numeric literal and
     /// integer-range refinement are outside S5; when one appears the scopes
-    /// still take the conservative unread-condition answer and `supported` is
-    /// false, so the defer marker remains visible.
+    /// still take the conservative unread-condition answer and `supported`
+    /// is false, so the defer marker remains visible. The clause body's
+    /// match globals are S11b's: `apply_when_regex_globals` binds them, so
+    /// a regexp condition no longer defers the clause.
     pub(crate) fn case_when_scopes(
         &mut self,
         subject: NodeId,
@@ -154,25 +250,222 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let has_regexp = conditions
             .iter()
             .any(|&condition| self.regexp_literal(condition));
+        // C1 (`narrowing.rb:520`): `case x when /re/` runs `/re/ === x`,
+        // which sets the regex match-data globals exactly as a successful
+        // `=~` does. Applied even when the subject is not a narrowable
+        // read; the falsey scope keeps the entry globals (a later clause
+        // may match a different regex).
+        let globals_body = self.apply_when_regex_globals(conditions, scope);
         let Some(slot) = self.case_subject_slot(subject, scope) else {
-            return (scope.clone(), scope.clone(), !has_regexp);
+            return (globals_body, scope.clone(), !has_regexp);
         };
         let (body_type, falsey_type, covered) = self.case_when_types(slot.current, conditions);
         let class_names = self.bot_guard_class_names(conditions);
-        let mut body = self.narrow_guarded_slot(scope, &slot, body_type);
+        let mut body = self.narrow_guarded_slot(&globals_body, &slot, body_type);
         body = self.record_bot_guard(body, &slot, body_type, &class_names);
         let falsey = self.narrow_guarded_slot(scope, &slot, falsey_type);
-        // The subject type half of a regexp condition is present, but
-        // `apply_when_regex_globals` is match-rebinding machinery outside S5.
-        // Keep the conservative global state and leave the clause deferred.
-        (body, falsey, covered && !has_regexp)
+        (body, falsey, covered)
+    }
+
+    /// `apply_when_regex_globals` (`narrowing.rb:617`): the body edge of a
+    /// `when` clause with regexp literal conditions narrows the match-data
+    /// globals as a `=~` match edge does. With multiple regex conditions
+    /// only `$~`/`$&` are safely non-nil (numbered groups whose presence
+    /// differs per alternative stay unbound); a MIXED clause (`when /a/,
+    /// "lit"`, issue #1474) is entered through each condition's own `===`
+    /// outcome, so the body joins the globals of every way in — a regex
+    /// literal's truthy edge, the falsey edge of the regex literals that
+    /// failed before it, the entry where none ran, and the unknown-match
+    /// edges of a condition that may be or run a Regexp.
+    fn apply_when_regex_globals(&mut self, conditions: &[NodeId], scope: &Scope) -> Scope {
+        let regexes: Vec<String> = conditions
+            .iter()
+            .filter_map(|&condition| self.regexp_literal_source(condition))
+            .collect();
+        if regexes.is_empty() {
+            return scope.clone();
+        }
+        let unconditional = if let [only] = regexes.as_slice() {
+            crate::match_globals::unconditional_capture_groups(only)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let (truthy, falsey) = self.regex_match_predicate_scopes(scope, &unconditional);
+        if regexes.len() == conditions.len() {
+            return truthy;
+        }
+        let empty = std::collections::BTreeSet::new();
+        let (empty_truthy, empty_falsey) = self.regex_match_predicate_scopes(scope, &empty);
+        let mut failed = scope.clone();
+        let mut paths: Vec<Scope> = Vec::with_capacity(conditions.len());
+        for &condition in conditions {
+            let kind = self.when_regex_condition_kind(condition);
+            let (path, next_failed) = when_regex_condition_scopes(
+                kind,
+                &failed,
+                &truthy,
+                &falsey,
+                &empty_truthy,
+                &empty_falsey,
+                self.interner,
+            );
+            paths.push(path);
+            failed = next_failed;
+        }
+        let mut joined = paths.remove(0);
+        for path in paths {
+            joined = joined.join(&path, self.interner);
+        }
+        joined
+    }
+
+    /// `when_regex_condition_kind` (`narrowing.rb:646`): how one `when`
+    /// condition's `===` can touch the match globals. The reference's
+    /// `:interpolated` (an interpolated regexp literal, a definite match
+    /// with unknown groups) lowers through the generic recovery carrier,
+    /// which the arena cannot tell from other recovered residue — every
+    /// such condition reads as `:may_match`, the join-with-failed answer,
+    /// the conservative middle of the two.
+    fn when_regex_condition_kind(&mut self, condition: NodeId) -> WhenRegexKind {
+        if self.regexp_literal(condition) {
+            return WhenRegexKind::Literal;
+        }
+        match self.ast.get(condition) {
+            // `Operands.keep_literal?`: a non-regexp literal runs no match.
+            shaped if crate::match_rebinding::is_keep_literal(shaped) => WhenRegexKind::Neutral,
+            // `Operands.pattern_value?` / `MatchRebinding.may_match?`:
+            // anything else (`when re`, `when x`, a recovered carrier) may
+            // be or run a Regexp.
+            _ => WhenRegexKind::MayMatch,
+        }
+    }
+
+    /// The pattern source of a regexp literal condition.
+    fn regexp_literal_source(&self, condition: NodeId) -> Option<String> {
+        match self.ast.get(condition) {
+            Node::RegexpLit { source, .. } => Some(source.clone()),
+            _ => None,
+        }
     }
 
     /// `analyse` / `analyse_shape` (`narrowing.rb:730/:772`). The shapes not
     /// in the S5 catalogue return `Unsupported`; recognised shapes with no
     /// binding or a malformed call return `Identity`, matching the reference's
     /// nil analyser result without hiding that the shape itself was ported.
+    /// `analyse` (`narrowing.rb:730`): the shape analysis, then the
+    /// LastLine condition binding — a condition whose value is a
+    /// `gets`-family reader's binds `$_` on each edge to the line the
+    /// reader returned (`LastLine.predicate_scopes`, :733).
     fn analyse(&mut self, node: NodeId, scope: &Scope) -> Analysis {
+        let analysis = self.analyse_shape(node, scope);
+        if let Some(reader) = self.last_line_condition(node) {
+            return self.apply_last_line_predicate(reader, scope, analysis);
+        }
+        analysis
+    }
+
+    /// `last_line_condition` (`narrowing.rb:760`): the reader call a
+    /// condition's value is — the bare call, or the value a condition's
+    /// write stores (`while gets`, `if (line = gets)`).
+    fn last_line_condition(&self, node: NodeId) -> Option<NodeId> {
+        match self.ast.get(node) {
+            Node::Call { method, .. }
+                if matches!(method.as_str(), "gets" | "readline") =>
+            {
+                Some(node)
+            }
+            Node::LocalVariableWrite { value, .. }
+            | Node::InstanceVariableWrite { value, .. }
+            | Node::VariableWrite { value, .. } => match self.ast.get(*value) {
+                Node::Call { method, .. }
+                    if matches!(method.as_str(), "gets" | "readline") =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `LastLine.predicate_scopes` (`last_line.rb:114`): the shape's edges
+    /// with `$_` bound on each to the line the reader returned, narrowed as
+    /// that value is — `String` on the truthy edge and `nil` on the falsey
+    /// one for `gets`. A safe-navigation call answers nil without reading
+    /// when its receiver is nil, so its falsey edge keeps the entry binding.
+    fn apply_last_line_predicate(
+        &mut self,
+        reader: NodeId,
+        scope: &Scope,
+        analysis: Analysis,
+    ) -> Analysis {
+        let Some(name) = self.reads_line(reader, scope) else {
+            return analysis;
+        };
+        let safe_nav = matches!(self.ast.get(reader), Node::Call { safe_nav: true, .. });
+        let line = crate::match_rebinding::line_type(&name, self.typer, self.interner);
+        let (truthy, falsey) = analysis.edges_or_identity(scope);
+        let truthy =
+            truthy.with_global("$_", self.typer.narrow_truthy(line, self.interner));
+        let falsey = if safe_nav {
+            falsey
+        } else {
+            falsey.with_global("$_", self.typer.narrow_falsey(line, self.interner))
+        };
+        Analysis::Edges(truthy, falsey)
+    }
+
+    /// `LastLine.reads_line?` (`last_line.rb:88`): the call certainly is a
+    /// C reader run in this frame. The reference resolves the receiver's
+    /// RBS definition owner through `Reflection` and excludes the
+    /// delegating `Tempfile`; the port accepts the direct IO family and
+    /// declines every other receiver class — a project class with its own
+    /// reader is already excluded by the project-defines gate. An
+    /// implicit-self `readline` declines as the reference does (#1415: it
+    /// never returns falsey).
+    fn reads_line(&mut self, reader: NodeId, scope: &Scope) -> Option<String> {
+        let Node::Call {
+            receiver,
+            method,
+            block_body,
+            block_span,
+            ..
+        } = self.ast.get(reader)
+        else {
+            return None;
+        };
+        let name = method.clone();
+        if !matches!(name.as_str(), "gets" | "readline") {
+            return None;
+        }
+        if block_span.is_some() || !block_body.is_empty() {
+            return None;
+        }
+        // `BlockCallTiming.project_defines_anywhere?` + the patched readers:
+        // a project redefinition anywhere makes the reader its own Ruby
+        // method, which sets its own frame's `$_`.
+        if self.typer.source.project_defines_method_name(&name) {
+            return None;
+        }
+        let Some(receiver) = *receiver else {
+            return (name == "gets").then_some(name);
+        };
+        match self.ast.get(receiver) {
+            Node::SelfExpr { .. } => (name == "gets").then_some(name),
+            // `reader_global?` (last_line.rb:310): `$stdin` and `$<` (ARGF),
+            // bound or not.
+            Node::VariableRead { name: recv, .. } if recv == "$stdin" || recv == "$<" => {
+                Some(name)
+            }
+            _ => {
+                let ty = type_of_in_scope(self.ast, self.typer, receiver, scope, self.interner);
+                let class = self.nominal_class_name(ty)?;
+                matches!(class.as_str(), "IO" | "File" | "StringIO").then_some(name)
+            }
+        }
+    }
+
+    fn analyse_shape(&mut self, node: NodeId, scope: &Scope) -> Analysis {
         match self.ast.get(node).clone() {
             Node::Statements {
                 body,
@@ -202,6 +495,19 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             }
             Node::VariableWrite { name, .. } => self.sigilled_write_truthiness_edges(&name, scope),
             Node::ConstantRead { .. } => self.slot_truthiness_edges(node, scope),
+            // `/(?<x>...)/ =~ str` lowers to a `Recovered` carrier holding
+            // the wrapped `=~` call, plus an `UnmodeledWrite` marker naming
+            // the capture targets (`analyse_match_write`, narrowing.rb:1292).
+            // Only the carrier whose span actually carries capture targets
+            // takes the match-write reading; every other recovered carrier
+            // stays unsupported.
+            Node::Statements {
+                span,
+                kind: StatementsKind::Recovered,
+                ..
+            } if crate::match_rebinding::match_write_call(self.ast, node).is_some() => {
+                self.analyse_match_write(span, scope)
+            }
             Node::Logical {
                 left,
                 right,
@@ -333,6 +639,13 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             }
             "instance_of?" => self.analyse_class_predicate(node, receiver, &args, scope, true),
             "===" => self.analyse_case_equality_predicate(node, receiver, &args, scope),
+            // `dispatch_regex_match_predicate` (narrowing.rb:1480): the
+            // `=~` match edge binds the match-data globals, reversed for
+            // `!~`, gated on the receiver (`gated_regex_match_edges`).
+            "=~" => self.analyse_regex_match_predicate(node, receiver, &args, safe_nav, scope),
+            "!~" => self
+                .analyse_regex_match_predicate(node, receiver, &args, safe_nav, scope)
+                .reverse(),
             "==" | "!=" => {
                 match self.analyse_equality_predicate(receiver, &args, scope, &method) {
                     Analysis::Identity | Analysis::Unsupported => self
@@ -365,6 +678,227 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         } else {
             Analysis::Unsupported
         }
+    }
+
+    // -------------------------------------------------------------------
+    // F1 S11b — the regex match edge (`gated_regex_match_edges`,
+    // narrowing.rb:1796) and the match-write carrier (:1292)
+    // -------------------------------------------------------------------
+
+    /// `analyse_regex_match_predicate` / `analyse_regex_not_match_predicate`
+    /// (narrowing.rb:1778/:1788): the `=~` match edge binds the match-data
+    /// globals; the caller reverses the pair for `!~`. `None` — the
+    /// reference's nil — is the unrecognised shape, which falls through to
+    /// the rest of the call catalogue (`Unsupported`).
+    fn analyse_regex_match_predicate(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+        safe_nav: bool,
+        scope: &Scope,
+    ) -> Analysis {
+        let Some((truthy, falsey)) = self.gated_regex_match_edges(node, receiver, args, scope)
+        else {
+            return Analysis::Unsupported;
+        };
+        // `match_receiver_edges`'s safe-navigation half (narrowing.rb:1870):
+        // `recv&.=~` answers nil without matching on a nil receiver, so the
+        // match edge is the only one kept.
+        let _ = safe_nav;
+        Analysis::Edges(truthy, falsey)
+    }
+
+    /// `gated_regex_match_edges` (narrowing.rb:1796): the ungated edges of a
+    /// recognised match, then the receiver's gate — `:both` keeps the pair,
+    /// `:match` keeps only the match edge with the no-match edge forgotten,
+    /// and no gate at all leaves both edges forgotten (the match rebinds the
+    /// globals whatever its own outcome proved).
+    fn gated_regex_match_edges(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+        scope: &Scope,
+    ) -> Option<(Scope, Scope)> {
+        let unconditional = self.regex_match_groups(node, receiver, args)?;
+        let (match_edge, no_match) = self.regex_match_predicate_scopes(scope, &unconditional);
+        let forgotten = scope.forget_match_globals();
+        match self.match_receiver_gate(node, receiver, scope) {
+            MatchEdges::Both => Some((match_edge, no_match)),
+            MatchEdges::Match => Some((match_edge, forgotten)),
+            MatchEdges::None => Some((forgotten.clone(), forgotten)),
+        }
+    }
+
+    /// `regex_match_edges`' pattern half (narrowing.rb:1822): exactly one
+    /// operand resolves to a countable regex pattern. The port reads
+    /// literal patterns only — the reference's `Constant[Regexp]` operand
+    /// pin (`regex_operand_from_constant`, narrowing.rb:2031) has no lowered
+    /// equivalent, so a constant operand declines the edge (coverage only,
+    /// never an invention). `//x` declines: a comment may hold a literal
+    /// `(` the char-scan would miscount.
+    fn regex_match_groups(
+        &self,
+        _node: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+    ) -> Option<std::collections::BTreeSet<i64>> {
+        let [arg] = args else {
+            return None;
+        };
+        let pattern = match (self.ast.get(receiver), self.ast.get(*arg)) {
+            (Node::RegexpLit { .. }, Node::RegexpLit { .. }) => return None,
+            (Node::RegexpLit { source, extended, .. }, _)
+            | (_, Node::RegexpLit { source, extended, .. }) => {
+                if *extended {
+                    return None;
+                }
+                source
+            }
+            _ => return None,
+        };
+        Some(crate::match_globals::unconditional_capture_groups(pattern))
+    }
+
+    /// `regex_match_predicate_scopes` (narrowing.rb:2063): both edges start
+    /// from the entry with the match globals forgotten (the match rebinds
+    /// every one of them), then the truthy edge binds `$~` to a `MatchData`
+    /// and `$&`/`` $` ``/`$'` to a `String`, the falsey edge binds each to
+    /// `nil`, and the unconditional numbered groups and `$+` follow the same
+    /// pair (an optional or alternation-reachable group stays unbound: Ruby
+    /// reads `nil` for it even on a successful match).
+    fn regex_match_predicate_scopes(
+        &mut self,
+        scope: &Scope,
+        unconditional: &std::collections::BTreeSet<i64>,
+    ) -> (Scope, Scope) {
+        let match_data = self.nominal_or_untyped("MatchData");
+        let string = self.nominal_or_untyped("String");
+        let nil = self.interner.nil();
+        let mut truthy = scope.forget_match_globals();
+        let mut falsey = truthy.clone();
+        truthy = truthy.with_global("$~", match_data);
+        falsey = falsey.with_global("$~", nil);
+        for name in ["$&", "$`", "$'"] {
+            truthy = truthy.with_global(name, string);
+            falsey = falsey.with_global(name, nil);
+        }
+        for &index in unconditional {
+            let name = format!("${index}");
+            truthy = truthy.with_global(&name, string);
+            falsey = falsey.with_global(&name, nil);
+        }
+        // `$+` is the LAST matched group: nil on a success whose groups are
+        // all optional or absent, so it narrows only when some group is
+        // guaranteed to participate (#177) — the same gate `$N` uses.
+        if !unconditional.is_empty() {
+            truthy = truthy.with_global("$+", string);
+            falsey = falsey.with_global("$+", nil);
+        }
+        (truthy, falsey)
+    }
+
+    /// `match_receiver_edges` (narrowing.rb:1860): which edges of
+    /// `recv =~ pattern` / `recv !~ pattern` the receiver lets the analysis
+    /// narrow. A regexp-pattern receiver runs `Regexp#=~`, which sets `$~`
+    /// on both outcomes; `String`/`Symbol` members do the same; `NilClass`
+    /// answers nil without touching `$~`, so it never reaches the match
+    /// edge; a `Dynamic` receiver may be nil at run time; a safe-navigated
+    /// call answers nil without matching on a nil receiver.
+    fn match_receiver_gate(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        scope: &Scope,
+    ) -> MatchEdges {
+        let is_not_match = matches!(self.ast.get(node), Node::Call { method, .. } if method == "!~");
+        let safe_nav = matches!(self.ast.get(node), Node::Call { safe_nav: true, .. });
+        // A pattern receiver keeps both edges.
+        if matches!(self.ast.get(receiver), Node::RegexpLit { .. }) {
+            return if safe_nav && is_not_match {
+                MatchEdges::None
+            } else {
+                MatchEdges::Both
+            };
+        }
+        let ty = type_of_in_scope(self.ast, self.typer, receiver, scope, self.interner);
+        let kinds = self.match_member_kinds(ty);
+        let edges = if is_not_match {
+            not_match_operator_edges(&kinds)
+        } else {
+            match_operator_edges(&kinds)
+        };
+        match edges {
+            Some(MatchEdges::Both) if safe_nav => MatchEdges::Match,
+            other => other.unwrap_or(MatchEdges::None),
+        }
+    }
+
+    /// `match_member_kinds` (narrowing.rb:1911) over the port's lattice. The
+    /// reference's `:string_subclass` (a project class below String) and
+    /// `:custom` (a project-defined `=~`) members read project ancestry the
+    /// port does not resolve here; unclassifiable members read as the
+    /// reference's nil kind — `:match` for `=~` and no edge for `!~` — the
+    /// decline side on both.
+    fn match_member_kinds(&mut self, ty: TypeId) -> Vec<MatchKind> {
+        match self.interner.get(ty) {
+            Type::Union(members) => {
+                let members = members.clone();
+                members.iter().flat_map(|&m| self.match_member_kinds(m)).collect()
+            }
+            // `match_dynamic_kind` (narrowing.rb:1931): untyped, or a facet
+            // whose members are all Strings, Symbols and nil.
+            Type::Dynamic(facet) => {
+                if matches!(self.interner.get(*facet), Type::Top) {
+                    return vec![MatchKind::Dynamic];
+                }
+                let facet = *facet;
+                let kinds = self.match_member_kinds(facet);
+                if kinds.iter().all(|kind| {
+                    STRING_MATCH_KINDS.contains(kind)
+                        || matches!(kind, MatchKind::Nil | MatchKind::Dynamic)
+                }) {
+                    vec![MatchKind::Dynamic]
+                } else {
+                    vec![MatchKind::Other]
+                }
+            }
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => vec![MatchKind::String],
+            Type::Constant(Scalar::Sym(_)) => vec![MatchKind::Symbol],
+            Type::Constant(Scalar::Nil) => vec![MatchKind::Nil],
+            Type::Nominal { .. } => match self.nominal_class_name(ty) {
+                Some(name) => match name.as_str() {
+                    "String" => vec![MatchKind::String],
+                    "Symbol" => vec![MatchKind::Symbol],
+                    "NilClass" => vec![MatchKind::Nil],
+                    _ => vec![MatchKind::Other],
+                },
+                None => vec![MatchKind::Other],
+            },
+            _ => vec![MatchKind::Other],
+        }
+    }
+
+    /// `analyse_match_write` (narrowing.rb:1292): the wrapped `=~` of a
+    /// `MatchWriteNode` — each named-capture target is `String` on the
+    /// truthy edge (the regex matched) and `nil` on the falsey one, with
+    /// the match globals forgotten on both (the match rebinds them and this
+    /// rule binds none, #1482). The reference's curated capture-body
+    /// refinements (`match_write_capture_refinements`, :1314) are not
+    /// ported — the `String` baseline is the v0.1.0 floor both engines
+    /// share for bodies outside the table.
+    fn analyse_match_write(&mut self, span: rigor_parse::Span, scope: &Scope) -> Analysis {
+        let targets = crate::match_rebinding::unmodeled_write_names_in(self.ast, span);
+        let string = self.nominal_or_untyped("String");
+        let nil = self.interner.nil();
+        let mut truthy = scope.forget_match_globals();
+        let mut falsey = truthy.clone();
+        for name in targets {
+            truthy = truthy.with_local(&name, string);
+            falsey = falsey.with_local(&name, nil);
+        }
+        Analysis::Edges(truthy, falsey)
     }
 
     /// `x == lit` / `x != lit` on a bare local against a trusted literal

@@ -4700,3 +4700,232 @@ fn indexed_narrowing_element_mutator_widens_evaluated_kills_iterated() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// F1 S11b (#1150) — the match frame / ErrorInfo / LastLine side tables
+// ---------------------------------------------------------------------------
+
+/// The S11b evaluation harness: the production consumer switches, matching
+/// `Typer::consumer_evaluation`'s flags. A source-backed typer, as the CLI
+/// builds: a bare `Typer::new` mints no `Singleton` for a core constant
+/// (`Regexp`), so `Regexp.last_match` would never reach its fold.
+fn s11b_evaluate(src: &[u8]) -> (Interner, LoweredAst, crate::evaluator::Evaluation) {
+    let ast = lower_src(src);
+    let index = CoreIndex::new();
+    let source = SourceIndex::build(&ast, &index);
+    let typer = Typer::with_source(&index, &source);
+    let mut i = Interner::new();
+    let evaluation = crate::evaluator::evaluate_program_for_consumers(&ast, &typer, &mut i);
+    (i, ast, evaluation)
+}
+
+fn class_name_is(index: &CoreIndex, interner: &Interner, ty: TypeId, want: &str) -> bool {
+    index.class_name_of(interner, ty) == Some(want)
+}
+
+fn nil_union(interner: &Interner, ty: TypeId) -> bool {
+    matches!(interner.get(ty), Type::Union(members)
+        if members.iter().any(|&m| matches!(interner.get(m), Type::Constant(Scalar::Nil))))
+}
+
+fn find_local_write(ast: &LoweredAst, name: &str) -> Option<NodeId> {
+    ast.iter()
+        .find(|(_, n)| matches!(n, Node::LocalVariableWrite { name: w, .. } if w == name))
+        .map(|(id, _)| id)
+}
+
+/// `Narrowing#gated_regex_match_edges` (narrowing.rb:1796) behind an
+/// early-exit guard: the fall-through edge binds `$~` to a `MatchData` and
+/// an unconditional group's `$N` to a `String`, and `Regexp.last_match`
+/// reads them (`RegexpFolding.fold_last_match`) — an intervening plain
+/// assignment keeps the state, an intervening `sub` forgets it.
+#[test]
+fn s11b_match_edge_binds_globals_through_a_guard() {
+    let index = CoreIndex::new();
+    {
+        let (interner, ast, evaluation) = s11b_evaluate(
+            b"s = \"ab\"\nunless s =~ /(x)/\n  return\nend\nx2 = 1\nk = Regexp.last_match(1)\n",
+        );
+        let write = find_local_write(&ast, "k").expect("k write");
+        let scope = evaluation.table.get(write).expect("k write entry");
+        assert!(class_name_is(&index, &interner, scope.global("$~").unwrap(), "MatchData"));
+        assert!(class_name_is(&index, &interner, scope.global("$1").unwrap(), "String"));
+        let k = evaluation.exit.local("k").expect("k bound");
+        assert!(
+            class_name_is(&index, &interner, k, "String"),
+            "the tracked `$1` answers the group read (no nil arm): {}",
+            rigor_types::display::describe(&interner, k)
+        );
+    }
+    // The no-match edge binds the `nil` versions: `P and return` falls
+    // through on P's FALSEY edge.
+    {
+        let (interner, ast, evaluation) =
+            s11b_evaluate(b"s = \"ab\"\ns =~ /(x)/ and return\nk = Regexp.last_match(1)\n");
+        let write = find_local_write(&ast, "k").expect("k write");
+        let scope = evaluation.table.get(write).expect("k write entry");
+        assert!(matches!(
+            interner.get(scope.global("$~").unwrap()),
+            Type::Constant(Scalar::Nil)
+        ));
+        assert!(matches!(
+            interner.get(scope.global("$1").unwrap()),
+            Type::Constant(Scalar::Nil)
+        ));
+    }
+    // A matching call in between (`sub`, `Calls::ALWAYS_MATCHING`) forgets
+    // the globals, so the group read falls back to `String | nil`.
+    {
+        let (interner, _, evaluation) = s11b_evaluate(
+            b"s = \"ab\"\nunless s =~ /(x)/\n  return\nend\ns.sub(\"a\", \"b\")\nk = Regexp.last_match(1)\n",
+        );
+        let k = evaluation.exit.local("k").expect("k bound");
+        assert!(
+            nil_union(&interner, k),
+            "an intervening match-capable call forgets the tracked group"
+        );
+    }
+    // rigor-rs#597's shape — an empty then arm with an else that exits: the
+    // fall-through is the JOIN of both edges, and a match global present on
+    // only one edge drops.
+    {
+        let (interner, _, evaluation) = s11b_evaluate(
+            b"s = \"ab\"\nif s =~ /(x)/\nelse\n  return\nend\nk = Regexp.last_match(1)\n",
+        );
+        let k = evaluation.exit.local("k").expect("k bound");
+        assert!(
+            nil_union(&interner, k),
+            "the empty-then join drops the one-sided match globals (the #597 row)"
+        );
+    }
+}
+
+/// `LastLine.predicate_scopes` (last_line.rb:114) on a `gets` condition:
+/// each edge binds `$_` to the line the reader returned — `String` on the
+/// truthy edge, `nil` on the falsey one — so a `while gets` body reads
+/// `String` and an `until gets` body reads `nil`.
+#[test]
+fn s11b_last_line_predicate_binds_the_loop_entry_edges() {
+    let index = CoreIndex::new();
+    {
+        let (interner, ast, evaluation) =
+            s11b_evaluate(b"$_ = 1\nwhile gets\n  $_.chomp\nend\n");
+        let chomp = find_call(&ast, "chomp");
+        let scope = evaluation.table.get(chomp).expect("chomp entry");
+        assert!(class_name_is(&index, &interner, scope.global("$_").unwrap(), "String"));
+    }
+    {
+        let (interner, ast, evaluation) =
+            s11b_evaluate(b"$_ = 1\nuntil gets\n  $_.chomp\nend\n");
+        let chomp = find_call(&ast, "chomp");
+        let scope = evaluation.table.get(chomp).expect("chomp entry");
+        assert!(matches!(
+            interner.get(scope.global("$_").unwrap()),
+            Type::Constant(Scalar::Nil)
+        ));
+    }
+}
+
+/// The reachability half (rigor-rs#1049 rows 3 and 4): a `gets` in a DEAD
+/// arm never ran, so the post-`if` scope keeps the entry `$_`; a lambda
+/// literal does not run where it is written (`eval_lambda` leaves the
+/// enclosing specials alone), so a `-> { gets }` statement keeps it too.
+#[test]
+fn s11b_last_line_keeps_bindings_past_dead_and_lambda_statements() {
+    {
+        let (interner, ast, evaluation) =
+            s11b_evaluate(b"$_ = 1\nif true\n  nil\nelse\n  gets\nend\n$_.chomp\n");
+        let chomp = find_call(&ast, "chomp");
+        let scope = evaluation.table.get(chomp).expect("chomp entry");
+        assert!(matches!(
+            interner.get(scope.global("$_").unwrap()),
+            Type::Constant(Scalar::Int(1))
+        ));
+    }
+    {
+        let (interner, ast, evaluation) = s11b_evaluate(b"$_ = 1\n-> { gets }\n$_.chomp\n");
+        let chomp = find_call(&ast, "chomp");
+        let scope = evaluation.table.get(chomp).expect("chomp entry");
+        assert!(matches!(
+            interner.get(scope.global("$_").unwrap()),
+            Type::Constant(Scalar::Int(1))
+        ));
+    }
+}
+
+/// `eval_match_write` (statement_evaluator.rb:10246): the named-capture
+/// targets of `/(?<year>\d+)/ =~ s` bind `String | nil` in the statement's
+/// post-scope (the capture is nil when the pattern does not match).
+#[test]
+fn s11b_match_write_binds_named_captures_string_or_nil() {
+    let (interner, _, evaluation) =
+        s11b_evaluate(b"s = \"ab\"\n/(?<year>\\d+)/ =~ s\nyear.upcase\n");
+    let year = evaluation.exit.local("year").expect("year bound");
+    assert!(nil_union(&interner, year));
+}
+
+/// `apply_when_regex_globals` (narrowing.rb:617): a `when /re/` clause's
+/// body reads the match edge's globals; the `case`'s own fall-through (the
+/// next clause) keeps the ENTRY globals.
+#[test]
+fn s11b_when_clause_binds_the_match_globals() {
+    let index = CoreIndex::new();
+    let (interner, ast, evaluation) = s11b_evaluate(
+        b"s = \"ab\"\ncase s\nwhen /(x)/\n  k = Regexp.last_match(1)\nwhen 1\n  j = 2\nend\n",
+    );
+    let write = find_local_write(&ast, "k").expect("k write");
+    let scope = evaluation.table.get(write).expect("k write entry");
+    assert!(
+        class_name_is(&index, &interner, scope.global("$~").unwrap(), "MatchData"),
+        "a single-regex when clause enters its body on the match edge"
+    );
+    assert!(class_name_is(&index, &interner, scope.global("$1").unwrap(), "String"));
+    // The next clause is the fall-through: no match global was proven there.
+    let write = find_local_write(&ast, "j").expect("j write");
+    let scope = evaluation.table.get(write).expect("j write entry");
+    assert!(scope
+        .global("$~")
+        .is_none_or(|ty| !class_name_is(&index, &interner, ty, "MatchData")));
+}
+
+/// `RegexpFolding.fold_last_match` (regexp_folding.rb:89) over the tracked
+/// globals: a proven `$~` answers `MatchData` (0-arg) and the tracked `$N`
+/// (`String` when bound, `String | nil` when not); an unproven `$~` falls
+/// to the RBS tier's `MatchData?` / `String?`.
+#[test]
+fn s11b_fold_last_match_reads_the_tracked_globals() {
+    let index = CoreIndex::new();
+    let mut i = Interner::new();
+    let fold_at = |env: &TypeEnv, src: &[u8], i: &mut Interner| -> TypeId {
+        let ast = lower_src(src);
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let call = find_call(&ast, "last_match");
+        typer.type_of(&ast, call, env, i)
+    };
+    let (match_data, string) = {
+        let ast = lower_src(b"nil\n");
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        (
+            typer.nominal_or_untyped("MatchData", &mut i),
+            typer.nominal_or_untyped("String", &mut i),
+        )
+    };
+
+    let mut proven = TypeEnv::new();
+    proven.insert("$~".into(), match_data);
+    proven.insert("$1".into(), string);
+    let ty = fold_at(&proven, b"Regexp.last_match\n", &mut i);
+    assert!(class_name_is(&index, &i, ty, "MatchData"));
+    let ty = fold_at(&proven, b"Regexp.last_match(1)\n", &mut i);
+    assert!(class_name_is(&index, &i, ty, "String"));
+    let ty = fold_at(&proven, b"Regexp.last_match(2)\n", &mut i);
+    assert!(nil_union(&i, ty), "an untracked group keeps its nil arm");
+
+    let unproven = TypeEnv::new();
+    let ty = fold_at(&unproven, b"Regexp.last_match\n", &mut i);
+    assert!(nil_union(&i, ty), "an unproven `$~` reads the RBS `MatchData?`");
+    let ty = fold_at(&unproven, b"Regexp.last_match(1)\n", &mut i);
+    assert!(nil_union(&i, ty), "an unproven `$~` reads the RBS `String?`");
+}

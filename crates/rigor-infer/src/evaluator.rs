@@ -84,6 +84,15 @@ pub const EXCEPTION_CONSUMERS_SWITCH_DEFAULT: bool = true;
 /// slice that ports the three disciplines above.
 pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = false;
 
+/// F1 S11b (#1150): the match frame / ErrorInfo / LastLine side tables'
+/// producer (the regexp-global writers of `narrowing.rb`'s match edges and
+/// `when` clauses, `LastLine.predicate_scopes`, `eval_match_write`) and the
+/// frame-local specials' forget machinery (`MatchRebinding` /
+/// `LastLine` / the stamped `Frame`), plus the check-env splice that serves
+/// the evaluator's bindings at reached sites. Default ON per the slice
+/// contract; `false` restores master's legacy behaviour byte-for-byte.
+pub const MATCH_FRAME_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -293,7 +302,17 @@ fn evaluate_program_with_shadow(
     loop_shadow: bool,
     exception_shadow: bool,
 ) -> Evaluation {
-    let seed = Scope::new(interner);
+    let mut seed = Scope::new(interner);
+    // `ScopeIndexer`'s seeded scope (`scope_indexer.rb:223`): "the file's
+    // top level runs in a frame of its own, whose match globals its blocks
+    // and closures share" — so the frameless-implicit fallback (`frame
+    // nil? ⇒ every implicit call forgets`) does not apply at top level;
+    // only a frame that hands its slot to untraced code does.
+    if MATCH_FRAME_SWITCH_DEFAULT {
+        if let Node::Program { body, .. } = ast.get(ast.root()) {
+            seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.clone()));
+        }
+    }
     let mut evaluator = Evaluator {
         ast,
         typer,
@@ -683,6 +702,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// table. The reference's immutable-evaluator allocation is representation;
     /// Rust threads the scope by value-like immutable clones instead.
     fn evaluate(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
+        // `forget_last_line_first?` (statement_evaluator.rb:511): a node
+        // whose handler types its parts from the scope it starts in rather
+        // than threading them, and that may set `$_`, is evaluated with
+        // `$_` forgotten — a read before the reader keeps the narrowing.
+        let entry = if MATCH_FRAME_SWITCH_DEFAULT
+            && scope.last_line_bound()
+            && !self.sequenced_for_last_line(node)
+            && crate::match_rebinding::may_set(self.ast, node)
+        {
+            scope.forget_last_line()
+        } else {
+            scope.clone()
+        };
+        let scope = &entry;
         self.record_entry(node, scope);
         if !self.raise_frames.is_empty() {
             let frames = self.raise_frames.clone();
@@ -981,6 +1014,36 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 kind,
                 scope,
             ),
+            // `eval_match_write` (statement_evaluator.rb:10246):
+            // `/(?<year>\d+)/ =~ str` lowers to the `Recovered` carrier of
+            // the wrapped `=~` call plus an `UnmodeledWrite` marker naming
+            // the capture targets. The statement's value is the wrapped
+            // call's; each target binds `String | nil` (the capture is nil
+            // when the pattern does not match or the group did not
+            // participate). The CONDITION's edge narrowing
+            // (`analyse_match_write`) is the narrowing catalogue's.
+            Node::Statements {
+                body,
+                span,
+                kind: StatementsKind::Recovered,
+                ..
+            } if MATCH_FRAME_SWITCH_DEFAULT
+                && crate::match_rebinding::match_write_call(self.ast, node)
+                    .is_some() =>
+            {
+                let (ty, post) = match body.as_slice() {
+                    [only] => self.evaluate(*only, scope),
+                    _ => (self.interner.nil(), scope.clone()),
+                };
+                let string = self.typer.nominal_or_untyped("String", self.interner);
+                let nil = self.interner.nil();
+                let string_or_nil = rigor_types::Algebra::union(self.interner, &[string, nil]);
+                let mut bound = post;
+                for name in crate::match_rebinding::unmodeled_write_names_in(self.ast, span) {
+                    bound = bound.with_local(&name, string_or_nil);
+                }
+                (ty, bound)
+            }
             // `eval_rescue_modifier` (statement_evaluator.rb:4525). The
             // modifier lowers to a recovered-statements carrier; the
             // fallback-span table is what lets the evaluator split the two
@@ -1043,7 +1106,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// deliberately attached at the same point `evaluate` applies them in the
     /// reference, rather than being silently absent.
     fn record_evaluate_frame_steps(&mut self, node: NodeId, scope: &Scope) {
-        if scope.global("$_").is_some() && !self.sequenced_for_last_line(node) {
+        if !MATCH_FRAME_SWITCH_DEFAULT
+            && scope.global("$_").is_some()
+            && !self.sequenced_for_last_line(node)
+        {
             self.defer(node, DeferredKind::ForgetLastLineFirst);
         }
         match self.ast.get(node) {
@@ -1199,6 +1265,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     fn forget_last_line_if_may_set(&self, scope: &Scope, body: &[NodeId]) -> Scope {
+        if MATCH_FRAME_SWITCH_DEFAULT {
+            return crate::match_rebinding::forget_if_set(self.ast, scope.clone(), &[body]);
+        }
         if scope.global("$_").is_some() && self.typer.scan_last_line_setters(self.ast, body) {
             scope.forget_last_line()
         } else {
@@ -2269,7 +2338,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             post_operands = self.evaluate(receiver, &post_operands).1;
         }
 
-        let mut entry = post_operands.clone();
+        // `MatchRebinding.block_entry` / `LastLine.block_entry`
+        // (statement_evaluator.rb:9108): a block shares the frame's
+        // special-variable slot, so a body that may rebind the match
+        // globals or set `$_` — or a frame that made a closure which may,
+        // or a call that may set the line — enters with them forgotten.
+        let mut entry = if MATCH_FRAME_SWITCH_DEFAULT {
+            crate::match_rebinding::block_entry(
+                self.ast,
+                node,
+                post_operands.clone(),
+                post_operands.match_frame(),
+                self.typer,
+                self.interner,
+            )
+        } else {
+            post_operands.clone()
+        };
         if block_param_clause {
             // Optional defaults are evaluated by the callee on every
             // iteration; that binder is S12 machinery. Keep every parameter
@@ -2470,10 +2555,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         body: &[NodeId],
         scope: &Scope,
     ) -> Scope {
-        if scope.global("$_").is_some() {
-            self.defer(node, DeferredKind::ForgetLastLineFirst);
-        }
-        let (_, post_pred) = self.evaluate(predicate, scope);
+        // `loop_entry_scope` (statement_evaluator.rb:3604): a body that may
+        // set `$_` runs again after it ran, so neither the predicate nor any
+        // pass over the body reads a `$_` narrowing from before the loop. A
+        // `while gets` predicate narrows it afresh on its own edge.
+        let scope = if MATCH_FRAME_SWITCH_DEFAULT {
+            crate::match_rebinding::forget_if_set(self.ast, scope.clone(), &[body])
+        } else {
+            if scope.global("$_").is_some() {
+                self.defer(node, DeferredKind::ForgetLastLineFirst);
+            }
+            scope.clone()
+        };
+        let (_, post_pred) = self.evaluate(predicate, &scope);
         self.widen_predicate_pins(predicate, body, post_pred)
     }
 
@@ -2539,6 +2633,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 node,
                 predicate,
                 kind,
+                body,
                 post_pred,
                 &HashMap::new(),
                 &HashSet::new(),
@@ -2662,6 +2757,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             node,
             predicate,
             kind,
+            body,
             post_pred,
             &converged,
             body_first,
@@ -2753,11 +2849,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// runs. Body-first locals stay unbound on entry; their nil seed is only
     /// the zero-iteration join constituent.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn loop_pass_entry(
         &mut self,
         _node: NodeId,
         predicate: NodeId,
         kind: LoopKind,
+        body: &[NodeId],
         post_pred: &Scope,
         bindings: &HashMap<String, TypeId>,
         body_first: &HashSet<String>,
@@ -2780,10 +2878,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             LoopKind::Until { .. } => edges.falsey,
             LoopKind::For => unreachable!("for has no predicate-entry edge"),
         };
-        // A redo re-enters without re-testing the predicate. The only extra
-        // reference effect here is LastLine forgetting (S11b); recording the
-        // jump itself is enough for S7's sink surface.
-        let _ = jumps.redoes;
+        // A redo re-enters without re-testing the predicate
+        // (statement_evaluator.rb:4030), so a `$_` the predicate narrowed
+        // does not hold there when the body may set it.
+        if MATCH_FRAME_SWITCH_DEFAULT && jumps.redoes {
+            return crate::match_rebinding::forget_if_set(self.ast, edge, &[body]);
+        }
         edge
     }
 
@@ -2820,6 +2920,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             node,
             predicate,
             kind,
+            body,
             post_pred,
             converged,
             body_first,
@@ -2998,6 +3099,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .typer
             .for_element_ty(self.ast, &env, collection, self.interner);
         let mut body_entry = self.bind_for_index(node, index_target, element_type, &post_coll);
+        // `LastLine.forget_if_set` (statement_evaluator.rb:4226): a `for`
+        // body runs again after it ran, so a `$_` narrowing from before the
+        // loop does not hold in it when the body may set the line.
+        if MATCH_FRAME_SWITCH_DEFAULT {
+            body_entry = crate::match_rebinding::forget_if_set(self.ast, body_entry, &[body]);
+        }
         let content_mutated = content_mutated_locals_in(self.ast, body);
         if !content_mutated.is_empty() {
             self.defer(node, DeferredKind::ContentJoin);
@@ -3874,6 +3981,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 Node::When {
                     conditions, body, ..
                 } => {
+                    // Issue #1359 (`:2498`): a clause's conditions run before
+                    // its body and before every later clause, and the walk
+                    // types them without evaluating them, so a reader there
+                    // forgets `$_` on the running falsey edge.
+                    if MATCH_FRAME_SWITCH_DEFAULT {
+                        falsey_scope =
+                            crate::match_rebinding::forget_if_set(self.ast, falsey_scope, &[&conditions]);
+                    }
                     // ADR-47 WD2's clause-entry record: the first condition is
                     // the node downstream rules read, even though S5 will own
                     // the edge that produced it.
@@ -4296,6 +4411,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         for name in param_names {
             seed = seed.with_local(name, self.interner.untyped());
         }
+        // `Scope#with_match_frame` (scope.rb:1359, stamped by `eval_def`
+        // :9272 and `eval_class_or_module` :9232): the body runs in a frame
+        // of its own, whose closure and fallback answers the frame-local
+        // specials' forget scans read. The FILE body gets no frame — as in
+        // the reference, a frameless body keeps the implicit-self fallback.
+        // The frame's `parameters` half (a default expression making a
+        // closure) is a decline: the lowering keeps defaults outside the
+        // body slice, so the frame's body scan cannot see them.
+        if MATCH_FRAME_SWITCH_DEFAULT {
+            seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.to_vec()));
+        }
         let _ = self.eval_statements(body, &seed);
     }
 
@@ -4456,12 +4582,42 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `eval_default` keeps the non-shadow walk in step).
         self.widen_mutated_slot(node, &mut post_scope);
 
-        // A C reader (`gets`/`readline`, and `foreach` around its yields)
-        // leaves the frame's `$_` unbound when the call is not itself the
-        // predicate that binds the line. The scan is the reference's
-        // call/closure half only: an explicit `$_ = v` operand has already
-        // bound precisely and must not be erased here.
-        if post_scope.global("$_").is_some()
+        // `rebind_statement_specials` (statement_evaluator.rb:4903), the
+        // frame-local specials' half: the match globals forgotten when the
+        // call may rebind them in this frame (`rebinds_match_globals?`:
+        // match-capable itself, its block may match, or the frame made a
+        // closure that may), and `$_` when the call may set it
+        // (`LastLine.call_rebinds?`). A C reader that is not itself the
+        // predicate leaves the line unbound; an explicit `$_ = v` operand
+        // has already bound precisely and only a genuine setter erases it.
+        if MATCH_FRAME_SWITCH_DEFAULT {
+            let rebinds_match = post_scope.match_globals_bound()
+                && (crate::match_rebinding::statement_rebinds(
+                    self.ast,
+                    node,
+                    scope,
+                    post_scope.match_frame(),
+                    self.typer,
+                    self.interner,
+                ) || crate::match_rebinding::block_may_match(
+                    self.ast,
+                    node,
+                    scope,
+                    post_scope.match_frame(),
+                    self.typer,
+                    self.interner,
+                ) || post_scope.match_rebinding_closure(self.ast));
+            let rebinds_last_line = post_scope.last_line_bound() && {
+                let frame = post_scope.match_frame();
+                crate::match_rebinding::call_rebinds(self.ast, node, frame)
+            };
+            if rebinds_match {
+                post_scope = post_scope.forget_match_globals();
+            }
+            if rebinds_last_line {
+                post_scope = post_scope.forget_last_line();
+            }
+        } else if post_scope.global("$_").is_some()
             && self.typer.scan_last_line_reader_setters(self.ast, &[node])
         {
             post_scope = post_scope.forget_last_line();
@@ -4484,7 +4640,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// the S4 subset. Anything whose evaluation order or scope effects are
     /// outside this slice declines instead of guessing them.
     fn eval_default(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
-        if self.may_contain_call(node) {
+        if !MATCH_FRAME_SWITCH_DEFAULT && self.may_contain_call(node) {
             self.defer(node, DeferredKind::ForgetReboundSpecials);
         }
         if self.has_operand_effect(node) {
@@ -4661,6 +4817,41 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if let Some((kind, name, key, stored)) = indexed_record {
             post_scope = post_scope.with_indexed_narrowing(kind, &name, &key, stored);
         }
+        // `forget_rebound_specials` (statement_evaluator.rb:4990): the node,
+        // typed without evaluating its calls as statements, may rebind the
+        // frame's match globals (`MatchRebinding.value_may_rebind?`) or set
+        // `$_` (`LastLine.may_set?`). A lambda literal is the one exclusion:
+        // the reference's `eval_lambda` runs its body under a block-entry
+        // scope and leaves the enclosing specials alone, so the outer `$_`
+        // survives a `-> { gets }` statement (:9047).
+        //
+        // A compound global write (`$~ ||= v`, `$_ &&= v`) lowers to an
+        // `Other` / `Recovered` carrier that reaches here, but the
+        // reference evaluates it in its own handler, never through
+        // `forget_rebound_specials`: only its value operand is asked.
+        if MATCH_FRAME_SWITCH_DEFAULT {
+            let compound_global =
+                crate::match_rebinding::is_compound_global_write_carrier(self.ast, node);
+            if post_scope.match_globals_bound()
+                && crate::match_rebinding::value_may_rebind_unless_carrier(
+                    self.ast,
+                    node,
+                    compound_global,
+                    Some(&post_scope),
+                    post_scope.match_frame(),
+                    self.typer,
+                    self.interner,
+                )
+            {
+                post_scope = post_scope.forget_match_globals();
+            }
+            if post_scope.last_line_bound()
+                && !matches!(self.ast.get(node), Node::Lambda { .. })
+                && crate::match_rebinding::may_set_unless_carrier(self.ast, node, compound_global)
+            {
+                post_scope = post_scope.forget_last_line();
+            }
+        }
         if unmodeled {
             (ty, post_scope.with_declined())
         } else {
@@ -4820,6 +5011,7 @@ impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
             self.node,
             self.predicate,
             self.kind,
+            &self.body,
             &self.post_pred,
             bindings,
             &self.body_first,

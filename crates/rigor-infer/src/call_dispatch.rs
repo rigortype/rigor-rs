@@ -404,6 +404,37 @@ impl<'i> Typer<'i> {
         // `.new` never reaches here (intercepted by `type_dot_new` above).
         if let Type::Singleton(class) = interner.get(recv_ty) {
             let class = *class;
+            // `RegexpFolding.fold_last_match` (regexp_folding.rb:89):
+            // `Regexp.last_match` reads the same match-data slot `$~`
+            // tracks. On a proven-match edge the flow engine narrowed `$~`
+            // to a non-nil `MatchData` (the match-edge writer,
+            // `Narrowing#regex_match_predicate_scopes`), so the call
+            // resolves to `MatchData` (0-arg) or, for a pinned positive
+            // Integer N, to the tracked `$N`: `String` when the group is
+            // unconditional, `String | nil` when it is not. An unproven
+            // `$~` falls to the RBS tier's arity answer (`MatchData?` /
+            // `String?`), which the port's all-overloads-agree collapse
+            // declines — the fold answers that tier's union itself (the
+            // same arity reading the legacy nilable source made, fixture
+            // 65). Never invents a match, and rides the same
+            // `Scope#forget_match_globals` invalidation because it reads
+            // the same binding. The name resolves core-index-first, as the
+            // refinement gate above resolves it.
+            let fold_class_name = self
+                .index
+                .class_name_for_id(class)
+                .or_else(|| self.source.class_name_for_id(class));
+            if crate::evaluator::MATCH_FRAME_SWITCH_DEFAULT
+                && fold_class_name == Some("Regexp")
+                && method == "last_match"
+                && !self.source.project_defines_method_name(method)
+            {
+                if let Some(ty) =
+                    self.fold_last_match(ast, args, args_plain_positional, env, interner)
+                {
+                    return ty;
+                }
+            }
             if let Some(class_name) = self.source.class_name_for_id(class) {
                 // Issue #168: a PROJECT-sig class object's `def self.m` return —
                 // `Foo::Impl.make` behind `use Foo::*`. The member names a

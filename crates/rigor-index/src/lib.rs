@@ -57,7 +57,7 @@ pub use rbs::{
 // the carrier for nominal round-tripping in the current slice (ADR-0004). It is
 // the surface the inference engine mints `Nominal { class }` ids against, so it
 // only lists the concrete value classes a return type can resolve TO.
-const CORE_CLASSES: [&str; 21] = [
+const CORE_CLASSES: [&str; 22] = [
     "String",
     "Integer",
     "Float",
@@ -86,6 +86,11 @@ const CORE_CLASSES: [&str; 21] = [
     "IOError",
     "IndexError",
     "ZeroDivisionError",
+    // The match-data class the S11b side-table writer mints nominals for
+    // (`Narrowing#regex_match_predicate_scopes`' `$~` binding, read back by
+    // `RegexpFolding.fold_last_match`). Appended so every earlier ClassId
+    // keeps its number.
+    "MatchData",
 ];
 
 /// A real, RBS-backed core index. For each loaded class it holds the resolved

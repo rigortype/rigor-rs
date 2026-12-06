@@ -68,13 +68,13 @@ fn s2a_dir_glob_block_free_types_array() {
 }
 
 /// DECLINE: a singleton whose overloads diverge for a reason OTHER than a
-/// block (`Regexp.last_match`: `MatchData?` vs `String?`) is unchanged — the
+/// block (`Random.rand`: `Float` vs `Integer` …) is unchanged — the
 /// block-free slot is empty for it, so the arm cannot invent a return.
 /// A BLOCK-bearing `Dir.glob { }` also stays Dynamic (it routes to
 /// `type_block_call`, which reads `block_returns`, not this slot).
 #[test]
 fn s2a_divergent_overloads_and_block_form_decline() {
-    assert_eq!(ty_of_last_recv_call(b"m = Regexp.last_match(2)\n"), "Dynamic[top]");
+    assert_eq!(ty_of_last_recv_call(b"m = Random.rand(2)\n"), "Dynamic[top]");
     assert_eq!(
         ty_of_last_recv_call(b"x = Dir.glob('*.rb') { |f| f }\n"),
         "Dynamic[top]"
