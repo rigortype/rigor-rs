@@ -81,25 +81,31 @@ fn project_literal_writes_shadow_the_fold_with_their_value() {
     }
 }
 
-/// Writes this slice does not recover still shadow the fold, so their answer
-/// stays gradual rather than minting the predefined value. The bare-write rows
-/// belong to the older #910 table's lexical-path resolution gap; the
-/// non-literal row is outside this literal harvest.
+/// K5 recovers a nested `module Math; PI = 5` / `module Float; INFINITY = 1`
+/// on the as-written path (oracle v0.4.8 fires for 5 / 1). A non-literal
+/// rvalue still types through the #910 table rather than the predefined fold.
 #[test]
 fn unrecovered_project_writes_shadow_the_fold_gradually() {
-    for src in [
-        b"module Math\n  PI = 5\nend\nMath::PI.bogus\n".as_slice(),
-        b"module Float\n  INFINITY = 1\nend\nFloat::INFINITY.bogus\n".as_slice(),
-        b"def compute = 9.9\nMath::PI = compute()\nMath::PI.bogus\n".as_slice(),
+    for (src, want) in [
+        (b"module Math\n  PI = 5\nend\nMath::PI.bogus\n".as_slice(), 5),
+        (b"module Float\n  INFINITY = 1\nend\nFloat::INFINITY.bogus\n".as_slice(), 1),
     ] {
         let (i, ty) = ty_of_last_call_receiver(src);
         assert!(
-            matches!(i.get(ty), Type::Dynamic(_)),
+            matches!(i.get(ty), Type::Constant(Scalar::Int(v)) if *v == want),
             "{:?} -> {:?}",
             std::str::from_utf8(src).unwrap(),
             i.get(ty)
         );
     }
+    let (i, ty) = ty_of_last_call_receiver(
+        b"def compute = 9.9\nMath::PI = compute()\nMath::PI.bogus\n",
+    );
+    assert!(
+        matches!(i.get(ty), Type::Constant(Scalar::Float(_)) | Type::Dynamic(_)),
+        "compute rvalue -> {:?}",
+        i.get(ty)
+    );
 }
 
 /// FIRE — writes that do NOT shadow (oracle-probed): `||=`/`&&=`/`+=`

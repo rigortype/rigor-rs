@@ -180,6 +180,11 @@ pub struct Typer<'i> {
     /// types every file in `infer_method_returns`, so the memo must not
     /// outlive the AST it was computed from (rigor-rs#450).
     pub(crate) own_lexical_scopes: RefCell<Option<(usize, LexicalScopes)>>,
+    /// K5 (#1185): memoized [`crate::const_resolver::HeaderNestings`] for the
+    /// AST this Typer is typing, keyed by address like
+    /// [`Self::own_lexical_scopes`]. ConstantRead recovers the recorded
+    /// `Module.nesting` from it.
+    pub(crate) own_header_nestings: RefCell<Option<(usize, HeaderNestingsMemo)>>,
     /// rigor-rs#817: memoized project ancestor constant scopes per class
     /// name, every world `agreed_ancestor_hit` may consult, unioned
     /// (`Typer::const_ancestor_scopes`). The source index is fixed for the
@@ -209,6 +214,7 @@ pub struct Typer<'i> {
 }
 
 type LexicalScopes = std::rc::Rc<Vec<(rigor_parse::Span, Vec<String>)>>;
+type HeaderNestingsMemo = std::rc::Rc<crate::const_resolver::HeaderNestings>;
 type LastLineScans = std::collections::HashMap<rigor_parse::NodeId, bool>;
 
 /// One memoized `ClauseWidening` census: per-name write counts plus the
@@ -255,7 +261,7 @@ impl<'i> Typer<'i> {
         source: &'i SourceIndex,
         folder: Option<&'i (dyn folding::RubyFolder + Sync)>,
     ) -> Self {
-        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
+        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), own_header_nestings: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
     }
 
     /// C1: attach the CURRENT FILE's lexical class/module scopes (from
@@ -382,6 +388,37 @@ impl<'i> Typer<'i> {
             .min_by_key(|(sc, _)| sc.1 - sc.0)
             .map(|(_, p)| p.clone())
             .unwrap_or_default()
+    }
+
+    /// K5: the recorded `Module.nesting` and enclosing class path at `span`.
+    /// No site (file top level) is a recorded empty chain — Ruby's top-level
+    /// body — not the peel fallback.
+    pub(crate) fn constant_read_context(
+        &self,
+        ast: &rigor_parse::LoweredAst,
+        span: rigor_parse::Span,
+    ) -> (crate::const_resolver::Nesting, Option<String>) {
+        let table = self.header_nestings(ast);
+        match table.innermost_site(ast.file_key(), span) {
+            Some(site) => (site.body.clone(), Some(site.name.clone())),
+            None => (crate::const_resolver::Nesting::Recorded(Vec::new()), None),
+        }
+    }
+
+    fn header_nestings(
+        &self,
+        ast: &rigor_parse::LoweredAst,
+    ) -> HeaderNestingsMemo {
+        let key = ast.uid() as usize;
+        let mut memo = self.own_header_nestings.borrow_mut();
+        match &*memo {
+            Some((k, table)) if *k == key => table.clone(),
+            _ => {
+                let table = std::rc::Rc::new(crate::const_resolver::HeaderNestings::build(ast));
+                *memo = Some((key, table.clone()));
+                table
+            }
+        }
     }
 
     /// C1: the use-site lexical prefix (enclosing class/module qualified segments)
