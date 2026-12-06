@@ -395,14 +395,12 @@ pub(crate) fn collect_override_classes(
 /// prefix (K4, #1184: a `::`-rooted header resets it, so the row's
 /// `qualified` key and every nested row's key follow
 /// `Source::ConstantPath.declaration_prefix`); `lex_prefix` is master's
-/// lexical peel, which never resets. `decl_ns` keeps reading `lex_prefix`:
-/// it feeds `nested_constant_namespaces` / `toplevel_constants`, the
-/// constant-READ shadow gate, whose use-site chain
-/// ([`collect_lexical_scopes`]) is still the flat peel until the K5 read
-/// ladder. Keying `decl_ns` by the reset prefix made `class String`
-/// inside `module Outer; class ::Rooted` shadow nothing the read side
-/// consults, so `String.new.zz` there typed as core `String` and fired an
-/// oracle-silent `call.undefined-method`.
+/// lexical peel, which never resets. K5 (#1185) keys `decl_ns` by the
+/// reset `prefix` (not `lex_prefix`): it feeds `nested_constant_namespaces`
+/// / `toplevel_constants`, and the ConstantRead ladder walks `[Rooted,
+/// Outer]` so `class String` inside `module Outer; class ::Rooted` shadows
+/// as `Rooted::String`. The peel still cannot spell that pair — K6 keeps
+/// [`collect_lexical_scopes`] on it.
 fn walk_override_classes(
     ast: &LoweredAst,
     node: NodeId,
@@ -434,11 +432,10 @@ fn walk_override_classes(
             // K4 (#1184), switch ON: a `::`-rooted header RESETS the walk's
             // prefix (`Source::ConstantPath.declaration_prefix`, the
             // reference's `decl_body_context`): the override row and the
-            // body's recursion key under the re-anchored name (`decl_ns`
-            // keeps the lexical peel — see [`walk_override_classes`]), so `class C; class ::Y; include M` files `M` on the
+            // body's recursion key under the re-anchored name), so `class C; class ::Y; include M` files `M` on the
             // TOPLEVEL `Y` Ruby reopens — not on `C::Y`, where it merged
             // with the lexically nested declaration and fired a subclass
-            // the mixin never reached (#968).
+            // the mixin never reached (#968). K5 keys `decl_ns` by `base`.
             let base: &[String] = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
                 &[]
             } else {
@@ -449,7 +446,7 @@ fn walk_override_classes(
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(lex_prefix, name),
+                decl_ns: decl_namespace(base, name),
                 superclass: superclass_path.clone(),
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -501,7 +498,7 @@ fn walk_override_classes(
             methods.extend(alias_adopted_methods(ast, body, &methods));
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
-                decl_ns: decl_namespace(lex_prefix, name),
+                decl_ns: decl_namespace(base, name),
                 superclass: None,
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
@@ -744,14 +741,11 @@ fn collect_lexical_scopes(
             // qualified name is unchanged: `qualify(&["Float::Sub"], x)` ==
             // `qualify(&["Float", "Sub"], x)`.
             //
-            // K4 (#1184) deliberately does NOT reset this walk on a
-            // `::`-rooted header: it is the READ-side candidate chain, and a
-            // read inside `module Outer; class ::Rooted` consults `Rooted`
-            // THEN `Outer` (`Module.nesting == [Rooted, Outer]`). A flat
-            // prefix reset to `["Rooted"]` drops the `Outer::X` candidate, so
-            // a toplevel `X` shadowed the `Outer::X` Ruby resolves — an FP the
-            // switch-off peel does not have. The two-rung ladder is the K5
-            // read-ladder slice's (the K1 nesting table already records it).
+            // K4/K5 (#1184/#1185): this walk stays the peel — it is the K6
+            // (guard / Const.m) candidate chain. ConstantRead uses the K1
+            // nesting table (`[Rooted, Outer]` for `module Outer; class
+            // ::Rooted`) behind `LEXICAL_CONST_READ_SWITCH`. Resetting this
+            // prefix to `["Rooted"]` would drop the `Outer` rung.
             let mut segs = prefix.to_vec();
             segs.push(name.clone());
             out.push((*span, segs.clone()));
