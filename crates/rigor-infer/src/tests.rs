@@ -4511,3 +4511,192 @@ fn arm_join_drops_indexed_narrowing_record_an_arm_rebind_killed() {
     );
 }
 
+/// S11a (#1149) — the Scope side table is the authority: the evaluator's
+/// `h[:a] ||= v` record joins by presence and unions its stored values, and a
+/// root rebind drops it exactly as `Scope#with_local` / `Scope#join` do in the
+/// reference. `h[:a]` then reads the joined `1 | 2` (row 1032-1).
+#[test]
+fn indexed_narrowing_side_table_joins_and_rebinds() {
+    use crate::scope::ChainReceiverKind;
+
+    let key = Scalar::Sym("a".into());
+    let eval = |src: &[u8]| {
+        let ast = lower_src(src);
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        let mut i = Interner::new();
+        let evaluation = evaluate_program(&ast, &typer, &mut i);
+        (evaluation, i)
+    };
+
+    let (joined, i) = eval(b"h = {}\nif $c\n  h[:a] ||= 1\nelse\n  h[:a] ||= 2\nend\n");
+    let ty = joined
+        .exit
+        .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+        .expect("both arms record the slot, so the join keeps it");
+    match i.get(ty) {
+        Type::Union(members) => {
+            let mut values: Vec<i64> = members
+                .iter()
+                .map(|&member| match i.get(member) {
+                    Type::Constant(Scalar::Int(v)) => *v,
+                    other => panic!("expected a Constant arm, got {other:?}"),
+                })
+                .collect();
+            values.sort_unstable();
+            assert_eq!(values, vec![1, 2], "the join unions the arms' stored values");
+        }
+        other => panic!("expected `1 | 2`, got {other:?}"),
+    }
+
+    // One arm only: `join_bindings` keeps a record only on PRESENCE, so the
+    // absent arm's `{}` rebind removes it.
+    let (one_arm, _) = eval(b"h = {}\nif $c\n  h[:a] ||= 1\nend\n");
+    assert!(
+        one_arm
+            .exit
+            .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+            .is_none(),
+        "an arm that never records must intersect the slot away"
+    );
+
+    // Rebind after the record drops every slot of that root.
+    let (rebound, _) = eval(b"h = {}\nh[:a] ||= \"s\"\nh = {}\n");
+    assert!(
+        rebound
+            .exit
+            .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+            .is_none(),
+        "a root rebind invalidates its slot table"
+    );
+}
+
+/// S11a (#1149) — a loop body is a JOINED position: the reference's
+/// re-entry scope join erases the `h[k] -> stored` narrowing an `||=` would
+/// record there before any later statement reads it (rigor-rs#325), while an
+/// `if`/rescue arm — one joined edge — keeps its interior record. The
+/// lowering's `operand` flag is that discipline, so the evaluator's producer
+/// must decline the mint. Oracle rows (both engines must agree):
+///
+/// ```ruby
+/// h = {}; for x in [1]; h[:a] ||= "s"; h[:a].nope; end   # ref: SILENT
+/// h = {}; if true; h[:a] ||= "s"; h[:a].nope; end       # ref: fires "s"
+/// ```
+#[test]
+fn indexed_narrowing_declines_joined_loop_positions() {
+    use crate::scope::ChainReceiverKind;
+
+    let key = Scalar::Sym("a".into());
+    let evaluation_of = |src: &[u8]| {
+        let ast = lower_src(src);
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        let mut i = Interner::new();
+        let evaluation = evaluate_program(&ast, &typer, &mut i);
+        (evaluation, ast)
+    };
+    let minted_anywhere = |src: &[u8]| {
+        let (evaluation, ast) = evaluation_of(src);
+        evaluation
+            .table
+            .iter()
+            .chain(std::iter::once((ast.root(), &evaluation.exit)))
+            .any(|(_, scope)| {
+                scope
+                    .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+                    .is_some()
+            })
+    };
+
+    assert!(
+        !minted_anywhere(b"h = {}\nfor x in [1]\n  h[:a] ||= \"s\"\n  h[:a].nope\nend\n"),
+        "a loop body's re-entry join must not keep a slot record anywhere"
+    );
+    {
+        // The pre-loop record the body write widens away must not come back
+        // as the body's own mint: the continuation is record-free.
+        let (evaluation, _) = evaluation_of(
+            b"h = {}\nh[:a] ||= \"s\"\nfor x in [1]\n  h[:a] ||= \"t\"\n  h[:a].nope\nend\n",
+        );
+        assert!(
+            evaluation
+                .exit
+                .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+                .is_none(),
+            "a loop body write that overwrites a pre-loop record mints nothing"
+        );
+    }
+    assert!(
+        minted_anywhere(b"h = {}\nif $c\n  h[:a] ||= \"s\"\n  h[:a].nope\nend\n"),
+        "an `if` arm is one joined edge — its interior record stays"
+    );
+}
+
+/// S11a (#1149) — `IndexedNarrowing.invalidate_after_call`'s element half:
+/// a shape mutator against `local[literal]` rewrites the slot a record
+/// claims, so the record is widened (`widen_mutated_slot`) in an EVALUATED
+/// position — and never served from an ITERATED one (the oracle is silent
+/// inside a `while` body and after it; rigor-rs#407 row 1).
+#[test]
+fn indexed_narrowing_element_mutator_widens_evaluated_kills_iterated() {
+    use crate::scope::ChainReceiverKind;
+
+    let key = Scalar::Sym("a".into());
+    let evaluate = |src: &[u8]| {
+        let ast = lower_src(src);
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        let mut i = Interner::new();
+        let evaluation = evaluate_program(&ast, &typer, &mut i);
+        (evaluation, ast, i)
+    };
+
+    // Straight-line: the record survives the mutation, WIDENED — `"s" | 1`
+    // under `<<` answers `1 | String`, not the raw stored union.
+    {
+        let (evaluation, _ast, i) =
+            evaluate(b"h = {a: 1}\nh[:a] ||= \"s\"\nh[:a] << 2\nh[:a].nope\n");
+        let record = evaluation
+            .exit
+            .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+            .expect("a straight-line element mutator keeps a widened record");
+        let widened = i.get(record);
+        let members = match widened {
+            Type::Union(members) => members.clone(),
+            other => panic!("expected a widened union, got {other:?}"),
+        };
+        // `"s" | 1 << 2` keeps the Integer member and grows the `"s"`
+        // constant to the String nominal.
+        assert!(
+            members
+                .iter()
+                .any(|&m| matches!(i.get(m), Type::Constant(Scalar::Int(1)))),
+            "the union keeps the unmutated member: {:?}",
+            members.iter().map(|&m| i.get(m)).collect::<Vec<_>>()
+        );
+        assert!(
+            members
+                .iter()
+                .any(|&m| matches!(i.get(m), Type::Nominal { .. })),
+            "the mutator grows the String member to a nominal: {:?}",
+            members.iter().map(|&m| i.get(m)).collect::<Vec<_>>()
+        );
+    }
+
+    // An ITERATED position: the body's mutator may run zero or many times,
+    // so the continuation the post-loop read consults is record-free (the
+    // in-body read after the mutation is covered by the e3b oracle row,
+    // which the check surface serves from the same body-pass scope).
+    {
+        let (evaluation, _ast, _i) =
+            evaluate(b"h = {a: 1}\nh[:a] ||= \"s\"\nwhile c\n  h[:a] << 2\nend\nh[:a].nope\n");
+        assert!(
+            evaluation
+                .exit
+                .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+                .is_none(),
+            "a while body's element mutator leaves the continuation record-free"
+        );
+    }
+}
+

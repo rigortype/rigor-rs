@@ -49,6 +49,41 @@ pub const LOOP_CONSUMERS_SWITCH_DEFAULT: bool = true;
 /// review comparison while the legacy walkers are being retired.
 pub const EXCEPTION_CONSUMERS_SWITCH_DEFAULT: bool = true;
 
+/// Compile-time owner of the F1 S11a switch (#1149): production readers take
+/// an `h[k] ||= v` record from the evaluator's `Scope#indexed_narrowings`
+/// table instead of the legacy flat-env key, per stable root.
+///
+/// **Default-OFF at landing.** The evaluator's record lifecycle is sound for
+/// the shapes this slice ported and probed (straight-line and `if`/rescue-arm
+/// mints, loop-body declines, `invalidate_after_call`'s element half), and
+/// under the flag the cluster rows moved (#406 #507 #511 #595 #596 all-match,
+/// 1032-1/1032-2 matching). But the splice makes the evaluator's table the
+/// AUTHORITY for a root's records, and three disciplines the legacy
+/// flat-env replay owns positionally are not ported into the evaluator yet,
+/// so flag-on also flipped ten oracle-verified `rigor-cli` check rows:
+///
+/// - the unmodeled-carrier poison (`unstable_receiver_roots_in`,
+///   `captured_writes`) REBINDS its root, and a rebind drops records — but
+///   the reference keeps the OUTER record across a block-body attribute
+///   write (`[1].each { h.default ||= 0 }`; rigor-rs#366's post-block read)
+///   and across a typed-operand/case-guard write. The poison was
+///   calibrated for BINDINGS, where only the block's own scope read them;
+///   as the record authority it over-drops.
+/// - the closure WRITE-BACK rebind is S12 machinery: a block-body INDEX
+///   write (`[1].each { h[:a] ||= "t" }`) drops the outer record in the
+///   reference (rigor-rs#388's write-back rows) while the evaluator, which
+///   does not enter the block, keeps it.
+/// - the retry-edge rebind (#393) and a break-argument's joined mutation
+///   drop records the evaluator's walk still carries.
+///
+/// Per the cluster contract (`docs/agents/review.md` — a `Kind: switch`
+/// slice with a landing-blocking item lands with its switch off, as a
+/// neutral change), the flag lands false: the table, the producer and the
+/// `check_env_at` splice are in place and unit-pinned behind it, the
+/// blocking rows are recorded on epic #1074, and the flag flips on in the
+/// slice that ports the three disciplines above.
+pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = false;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -278,6 +313,7 @@ fn evaluate_program_with_shadow(
         next_scope_sink: None,
         break_scope_sink: None,
         break_value_sink: None,
+        iterated_depth: 0,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -435,6 +471,15 @@ struct Evaluator<'a, 'i> {
     break_scope_sink: Option<Vec<(NodeId, Scope)>>,
     /// `BREAK_VALUE_SINK`: values those `break`s carry out of the loop.
     break_value_sink: Option<Vec<(NodeId, TypeId)>>,
+    /// Depth of ITERATED body passes (`loop_iteration`'s statement walk):
+    /// a `while`/`until`/`for` body or a `Kernel#loop` block. An element
+    /// mutator running here may execute zero or many times, so the indexed
+    /// record its slot narrowed never serves a later read — the oracle is
+    /// silent both inside the body and after the loop
+    /// (`h = {a: 1}; h[:a] ||= "s"; while c; h[:a] << 2; h[:a].nope; end`),
+    /// while the same store straight-line or in an `if` arm serves the
+    /// widened record (`… ; h[:a] << 2; h[:a].nope` answers `1 | String`).
+    iterated_depth: u32,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -629,7 +674,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
     fn record_entry(&mut self, node: NodeId, scope: &Scope) {
         if self.record_scopes {
-            self.table.record(node, scope);
+                self.table.record(node, scope);
         }
     }
 
@@ -2537,7 +2582,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             None
         };
 
-        let (tail_type, mut exit_scope) = self.eval_statements(body, entry);
+        let (tail_type, mut exit_scope) = {
+            self.iterated_depth += 1;
+            let walked = self.eval_statements(body, entry);
+            self.iterated_depth -= 1;
+            walked
+        };
 
         let next_entries = self.next_scope_sink.take().unwrap_or_default();
         self.next_scope_sink = previous_next;
@@ -3151,6 +3201,232 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// kind the bare root names. The type operation is kind-independent;
     /// only the binding slot differs. Locals keep their per-local poison bit
     /// through the rebind.
+    /// `IndexedNarrowing.fully_tracked_receiver_type?` (`indexed_narrowing.rb:93`):
+    /// a `Dynamic`/`Top` constituent can hold a caller-supplied slot value the
+    /// `||=` keeps, so the recorded default would invent a fact (issue #544).
+    fn fully_tracked_receiver_type(&self, ty: TypeId) -> bool {
+        match self.interner.get(ty) {
+            Type::Dynamic(_) | Type::Top => false,
+            Type::Union(members) => members
+                .iter()
+                .all(|&member| self.fully_tracked_receiver_type(member)),
+            _ => true,
+        }
+    }
+
+    /// `UnknownStoreWidening.carrier_class` as `verbatim_slot?` reads it: the
+    /// `Hash`/`Array`/`String` carrier a member erases to, if any.
+    fn carrier_class_of(&self, ty: TypeId) -> Option<&'static str> {
+        match self.interner.get(ty) {
+            Type::Tuple(_) => Some("Array"),
+            Type::HashShape(_, _) => Some("Hash"),
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => Some("String"),
+            Type::Nominal { class, .. } => {
+                match self.typer.index.class_name_for_id(*class) {
+                    Some(class @ ("Array" | "Hash" | "String")) => Some(class),
+                    _ => None,
+                }
+            }
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.carrier_class_of(*base)
+            }
+            Type::Intersection(members) => members
+                .iter()
+                .find_map(|&member| self.carrier_class_of(member)),
+            _ => None,
+        }
+    }
+
+    /// `IndexedNarrowing.verbatim_slot?` (`indexed_narrowing.rb:186`): every
+    /// member is a `Hash`/`Array` carrier — a `String`'s `[]=` splices and an
+    /// unknown carrier may store anything — and a negative Integer key records
+    /// only on a `Hash`, where it cannot alias another literal slot.
+    fn verbatim_slot(&self, receiver_ty: TypeId, key: &Scalar) -> bool {
+        let members: Vec<TypeId> = match self.interner.get(receiver_ty) {
+            Type::Union(members) => members.clone(),
+            _ => vec![receiver_ty],
+        };
+        let all = |class: &str| {
+            members
+                .iter()
+                .all(|&member| self.carrier_class_of(member) == Some(class))
+        };
+        let all_verbatim = members.iter().all(|&member| {
+            matches!(self.carrier_class_of(member), Some("Hash" | "Array"))
+        });
+        if !all_verbatim {
+            return false;
+        }
+        if matches!(key, Scalar::Int(v) if *v < 0) {
+            return all("Hash");
+        }
+        true
+    }
+
+    /// `StatementEvaluator#eval_index_or_write`'s record half
+    /// (`statement_evaluator.rb:1776`): the `(receiver, key, stored type)` an
+    /// `operand` `receiver[key] ||= v` leaves for later `[]` reads. The record
+    /// is minted on the PRE-widening scope (`index_write_stored_type(node,
+    /// scope)`), then the caller widens the receiver and inserts it, exactly
+    /// the reference's order.
+    ///
+    /// The lowering's `operand` flag is the port's spelling of the
+    /// reference's joined-position discipline: inside a loop body (or any
+    /// recovery-joined carrier) the reference's re-entry scope join erases
+    /// the `h[k] -> stored` narrowing before ANY later statement reads it —
+    /// not just at the loop's continuation (rigor-rs#325). Probed on the
+    /// oracle: `h = {}; for x in [1]; h[:a] ||= "s"; h[:a].nope; end` is
+    /// SILENT in the reference, while the same shape in an `if` arm
+    /// (`if true; h[:a] ||= "s"; h[:a].nope; end`) and in a rescue arm both
+    /// fire — an arm is a single joined edge, so its interior keeps the
+    /// record, but a loop body re-joins at every point. A record minted in
+    /// such a position would be a fact the reference does not have, so the
+    /// mint is declined, exactly as the legacy `collect_indexed_flow` skips
+    /// the write.
+    fn indexed_or_write_record(
+        &mut self,
+        node: NodeId,
+        scope: &Scope,
+    ) -> Option<(ChainReceiverKind, String, Scalar, TypeId)> {
+        let Node::IndexWrite {
+            receiver: Some(receiver),
+            indices,
+            value,
+            compound: Compound::Or,
+            operand,
+            ..
+        } = self.ast.get(node)
+        else {
+            return None;
+        };
+        if !*operand || indices.len() != 1 {
+            return None;
+        }
+        let (receiver, indices, value) = (*receiver, indices.clone(), *value);
+        // The reference's `stable_receiver` also admits an ivar
+        // (`scope.rb:2552` via `IndexedNarrowing`), but the port's three flat
+        // `[]` readers are local-only (`call_dispatch`, `nilable`,
+        // `record_guards`), so recording an ivar slot here would be a fact no
+        // consumer can read. Ivar slots wait for the slice that ports those
+        // readers.
+        let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) else {
+            return None;
+        };
+        let (kind, name) = (ChainReceiverKind::Local, name.clone());
+        let key = crate::flow_writes::stable_index_key(self.ast.get(indices[0]))?;
+        let scalar = crate::expr_type::shape_key_to_scalar(&key)?;
+        // `rvalue_rebinds_receiver?`: a store whose rvalue writes the receiver
+        // went to the object it named BEFORE that write, so the slot fact
+        // would describe the wrong object (issue #1218).
+        if written_variables(self.ast, value).contains(&name) {
+            return None;
+        }
+        let receiver_ty = type_of_in_scope(self.ast, self.typer, receiver, scope, self.interner);
+        if !self.fully_tracked_receiver_type(receiver_ty)
+            || !self.verbatim_slot(receiver_ty, &scalar)
+        {
+            return None;
+        }
+        let env = scope.type_env();
+        let stored = self.typer.index_write_value_type(
+            self.ast,
+            receiver,
+            &indices,
+            value,
+            &Compound::Or,
+            &env,
+            self.interner,
+        );
+        Some((kind, name, scalar, stored))
+    }
+
+    /// `IndexedNarrowing.element_address` (`indexed_narrowing.rb:246`) as
+    /// the lowered arena exposes it: the `(root, literal key)` a mutator's
+    /// receiver names, when that receiver is a single-argument `[]` read on
+    /// a stable local — or the compound index write whose value is that
+    /// element, `(h[k] ||= []) << x` (the reference's
+    /// `ELEMENT_WRITE_NODES` arm). `None` for every other receiver shape.
+    fn element_slot_address(&self, elem: NodeId) -> Option<(String, Scalar)> {
+        let (root, args) = match self.ast.get(elem) {
+            Node::Call {
+                receiver: Some(root),
+                method,
+                args,
+                block_body,
+                ..
+            } if method == "[]" && args.len() == 1 && block_body.is_empty() => (*root, args),
+            Node::IndexWrite {
+                receiver: Some(root),
+                indices,
+                ..
+            } if indices.len() == 1 => (*root, indices),
+            _ => return None,
+        };
+        let Node::LocalVariableRead { name, .. } = self.ast.get(root) else {
+            return None;
+        };
+        let key = crate::flow_writes::stable_index_key(self.ast.get(args[0]))?;
+        let scalar = crate::expr_type::shape_key_to_scalar(&key)?;
+        Some((name.clone(), scalar))
+    }
+
+    /// `IndexedNarrowing.widen_mutated_slot` (`indexed_narrowing.rb:214`,
+    /// the element half of `invalidate_after_call`, :131): a `[]=` or shape
+    /// mutator whose receiver is the element a `(root, key)` record covers
+    /// — `h[:a] << 2`, `h[:a][:x] = v`, `(h[:a] ||= []) << x` — changes
+    /// the object the record claims, so the record is widened as the
+    /// mutator widens that value (`widen_for_mutator` — memberwise for a
+    /// union: `"s" | 1 << 2` keeps the `1` and widens the `"s"` to
+    /// `String`), floored to `String` when a String mutator merely
+    /// rewrites an all-String slot (`string_slot_floor`), and dropped when
+    /// the widening declines. Without it the re-materialized record would
+    /// outlive the mutation the legacy flat-env replay already widened.
+    fn widen_mutated_slot(&mut self, node: NodeId, post_scope: &mut Scope) {
+        let Node::Call {
+            receiver: Some(elem),
+            method,
+            ..
+        } = self.ast.get(node)
+        else {
+            return;
+        };
+        if method != "[]=" && !crate::flow_writes::is_shape_mutator(method) {
+            return;
+        }
+        let Some((name, key)) = self.element_slot_address(*elem) else {
+            return;
+        };
+        let Some(recorded) = post_scope.indexed_narrowing(ChainReceiverKind::Local, &name, &key)
+        else {
+            return;
+        };
+        // An ITERATED position (a `while`/`until`/`for` body, a
+        // `Kernel#loop` block) may run its mutation zero or many times, so
+        // the record never serves a later read there — the oracle is silent
+        // both inside the body and after the loop, while the same store
+        // straight-line or in an `if` arm serves the widened record. The
+        // legacy replay's "a call that may not have run" arm removed the
+        // flat-env record for exactly this shape; the evaluator's half of
+        // the switch must keep that discipline or the splice would
+        // re-materialize a record the reference no longer has
+        // (rigor-rs#407 row 1).
+        if self.iterated_depth > 0 {
+            *post_scope =
+                post_scope.without_indexed_narrowing(ChainReceiverKind::Local, &name, &key);
+            return;
+        }
+        let widened = self
+            .typer
+            .widen_mutated_binding(recorded, method, &[], self.interner)
+            .or_else(|| self.typer.string_slot_floor(recorded, method, self.interner));
+        *post_scope = match widened {
+            Some(ty) => {
+                post_scope.with_indexed_narrowing(ChainReceiverKind::Local, &name, &key, ty)
+            }
+            None => post_scope.without_indexed_narrowing(ChainReceiverKind::Local, &name, &key),
+        };
+    }
+
     fn widen_variable_binding(
         &mut self,
         scope: Scope,
@@ -4171,6 +4447,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         }
 
+        // `IndexedNarrowing.invalidate_after_call`'s element half
+        // (`widen_mutated_slot`): a mutator against `local[literal]`
+        // rewrites the slot a record claims. The root widening above does
+        // not see the receiver (it is the `[]` read, not the local), so
+        // without this the record the check-env splice re-materializes
+        // would outlive the mutation (the consumer walk serves this path,
+        // `eval_default` keeps the non-shadow walk in step).
+        self.widen_mutated_slot(node, &mut post_scope);
+
         // A C reader (`gets`/`readline`, and `foreach` around its yields)
         // leaves the frame's `$_` unbound when the call is not itself the
         // predicate that binds the line. The scan is the reference's
@@ -4233,6 +4518,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         {
             ty = self.interner.bottom();
         }
+        // `eval_index_or_write`'s record half, minted on the pre-widening
+        // scope; the insertion follows the receiver widening and the
+        // unmodeled-carrier poison below, exactly the reference's order
+        // (widening first would drop the very record it re-adds). The mint
+        // itself is `operand`-gated inside `indexed_or_write_record`: an
+        // `if`/rescue ARM keeps its interior record (one joined edge), but a
+        // loop body's re-entry join erases it before any later statement
+        // reads it (rigor-rs#325).
+        let indexed_record = self.indexed_or_write_record(node, scope);
         // `IndexedNarrowing.invalidate_chain_after_call`: any direct call
         // against a stable local/ivar root forgets every chain narrowing for
         // that root. The read that this call itself made has already been
@@ -4302,6 +4596,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         for (name, _, _) in index_target_writes {
             post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
         }
+        // `IndexedNarrowing.invalidate_after_call`'s element half: a mutator
+        // against `local[literal]` rewrites the slot a record claims. The
+        // root widening above does not see the receiver (it is the `[]`
+        // read, not the local), so without this the record the splice
+        // re-materializes would outlive the mutation.
+        self.widen_mutated_slot(node, &mut post_scope);
         let unmodeled = self.unmodeled_construct(node);
         if unmodeled {
             self.declined_interiors.insert(node);
@@ -4350,6 +4650,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 post_scope = post_scope.with_declined_locals(effects.iter());
                 self.unmodeled_effects.insert(node, effects);
             }
+        }
+        // The unmodeled-carrier block above poisons an `IndexWrite`'s
+        // receiver root (`unstable_receiver_roots_in`), and that poison's
+        // rebind drops the root's slot table. For the one shape S11a models —
+        // a stable local/ivar, one literal key, `||=` — the reference does
+        // NOT lose the root: `eval_index_or_write` widens the receiver and
+        // records the slot on the same scope. Re-apply the record after the
+        // poison so the fact this statement establishes survives.
+        if let Some((kind, name, key, stored)) = indexed_record {
+            post_scope = post_scope.with_indexed_narrowing(kind, &name, &key, stored);
         }
         if unmodeled {
             (ty, post_scope.with_declined())
@@ -5472,6 +5782,7 @@ mod tests {
             next_scope_sink: None,
             break_scope_sink: None,
             break_value_sink: None,
+            iterated_depth: 0,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);

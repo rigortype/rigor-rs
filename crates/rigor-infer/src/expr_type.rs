@@ -36,7 +36,7 @@ fn static_shape_key_of_node(node: &Node) -> Option<ShapeKey> {
 /// reference's `ALLOWED_KEY_CLASSES`), so this is total — used by the projection
 /// tier to resolve a `Constant`-typed argument to a lookup key and by `invert`
 /// to key on a member's value.
-fn scalar_to_shape_key(s: &Scalar) -> ShapeKey {
+pub(crate) fn scalar_to_shape_key(s: &Scalar) -> ShapeKey {
     match s {
         Scalar::Sym(v) => ShapeKey::Sym(v.clone()),
         Scalar::Str(v) => ShapeKey::Str(v.clone()),
