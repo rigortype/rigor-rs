@@ -2,7 +2,8 @@
 # Subcluster: Kc
 # probe-project: 584-1
 # Row provenance: part 1 (compact nesting) of the issue's probe, with the sig/ and
-#   source the issue spells out; the read is the issue's 10:17 T.one.upcase row
+#   source the issue spells out (the A::T body returns 0, see below); the read is the
+#   issue's 10:17 T.one.upcase row
 # Recorded reference/port tuples from the issue:
 #   class A::B; def g = T.one.upcase — reference silent; #574 head upcase for Integer;
 #     master 088f954 silent (with def h = T.one.zork reference zork for String,
