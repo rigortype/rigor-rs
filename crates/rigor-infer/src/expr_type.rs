@@ -2047,6 +2047,13 @@ impl<'i> Typer<'i> {
                 }
                 deferred_const = Some(ty);
             }
+            if self.source.knows_class(q)
+                && !(q.contains("::") && !rooted && self.index.knows_toplevel_class(name))
+            {
+                if let Some(class) = self.source.class_id(q) {
+                    return interner.intern(Type::Singleton(class));
+                }
+            }
         }
         let prefix = self.enclosing_prefix(span);
         let ns_boundaries = self.enclosing_ns_boundaries(span);
@@ -2844,9 +2851,35 @@ impl<'i> Typer<'i> {
                     if self.source.literal_constant_at(q, ast.file_key()).is_some() {
                         return None;
                     }
-                }
-                if crate::SourceIndex::ladder_shadows_core(resolved.as_deref()) {
-                    return None;
+                    // A namespaced PROJECT CLASS (`Inner` → `Outer::Inner`) is
+                    // the mint target, not a core-shadow decline. A namespaced
+                    // write still declines the mint.
+                    // Nested `class String` under a rooted header (920-5):
+                    // minting core String FPs; minting the nested class
+                    // fires `bogus` the oracle stays silent on. Dynamic.
+                    if q.contains("::")
+                        && !rooted
+                        && self.index.knows_toplevel_class(name)
+                        && self.source.knows_discovered_decl(q)
+                    {
+                        return None;
+                    }
+                    if let Some(class_id) = self.source.class_id(q) {
+                        return Some(interner.intern(Type::Nominal {
+                            class: class_id,
+                            args: vec![],
+                        }));
+                    }
+                    if self.source.knows_discovered_decl(q)
+                        || self.source.knows_discovered_class(q)
+                        || self.source.knows_discovered_meta_new(q)
+                    {
+                        // Meta-new / discovered class without a source id:
+                        // fall through and mint the as-written name (sig-gen
+                        // qualifies it). A namespaced WRITE still declines.
+                    } else if crate::SourceIndex::ladder_shadows_core(Some(q)) {
+                        return None;
+                    }
                 }
                 let use_prefix = self.enclosing_prefix(*span);
                 let use_boundaries = self.enclosing_ns_boundaries(*span);

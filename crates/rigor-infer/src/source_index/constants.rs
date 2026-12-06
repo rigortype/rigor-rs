@@ -805,19 +805,23 @@ impl ConstantOracle for LadderOracle<'_> {
         if self.source.qualified_literal_constants.contains_key(candidate)
             || self.source.qualified_typed_const_writes.contains_key(candidate)
             || self.source.constant_write_candidates.contains(candidate)
-            || self.source.project_declares_constant(candidate)
             || self.source.knows_discovered_decl(candidate)
+            || self.source.knows_class(candidate)
         {
-            Some(OracleAnswer::Known)
-        } else {
-            None
+            return Some(OracleAnswer::Known);
         }
+        // Exact toplevel class only. Do NOT use `project_declares_constant`'s
+        // walk-gap `classes.contains_key(leaf)` fallback: that makes every
+        // `<anything>::Bar` look declared once a toplevel `class Bar` exists,
+        // so `Bar.new` inside `class Foo` resolved as `Foo::Bar`.
+        if !candidate.contains("::") && self.source.toplevel_constants.contains(candidate) {
+            return Some(OracleAnswer::Known);
+        }
+        None
     }
 
     fn namespace_known(&self, name: &str) -> bool {
-        self.source.knows_discovered_decl(name)
-            || self.source.knows_discovered_class(name)
-            || self.source.project_declares_constant(name)
+        self.source.knows_discovered_decl(name) || self.source.knows_discovered_class(name)
     }
 }
 
