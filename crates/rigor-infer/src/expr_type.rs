@@ -2047,22 +2047,22 @@ impl<'i> Typer<'i> {
                 }
                 deferred_const = Some(ty);
             }
-            if self.source.knows_class(q)
-                && !(q.contains("::") && !rooted && self.index.knows_toplevel_class(name))
-            {
-                if let Some(class) = self.source.class_id(q) {
-                    return interner.intern(Type::Singleton(class));
-                }
-            }
         }
         let prefix = self.enclosing_prefix(span);
         let ns_boundaries = self.enclosing_ns_boundaries(span);
-        let shadowed = crate::SourceIndex::ladder_shadows_core(resolved.as_deref());
+        // C1 / ancestor preemption stay on the peel + write-namespace gate
+        // (`constant_shadowed_except_toplevel_reopen`). The ladder names a
+        // constant; minting a source Singleton for every hit fired Group.where
+        // / Lib::Logger.spni / Integer.upcase (multiwrite) as UM. type_dot_new
+        // still mints project `.new` from the resolved name.
         if !name.is_empty()
             && self.index.knows_toplevel_class(name)
             && (rooted
-                || (!shadowed
-                    && !self.toplevel_answer_preempted(name, prefix, &ns_boundaries)))
+                || (!self.source.constant_shadowed_except_toplevel_reopen(
+                    name,
+                    prefix,
+                    &ns_boundaries,
+                ) && !self.toplevel_answer_preempted(name, prefix, &ns_boundaries)))
         {
             if let Some(class) = self.source.class_id(name) {
                 return interner.intern(Type::Singleton(class));
@@ -2070,7 +2070,7 @@ impl<'i> Typer<'i> {
         }
         if name.contains("::")
             && self.index.knows_qualified_class(name)
-            && resolved.is_none()
+            && !self.source.constant_shadowed(name, prefix)
             && (rooted || !self.toplevel_answer_preempted(name, prefix, &ns_boundaries))
         {
             if let Some(class) = self.source.class_id(name) {

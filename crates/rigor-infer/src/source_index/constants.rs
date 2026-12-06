@@ -806,7 +806,6 @@ impl ConstantOracle for LadderOracle<'_> {
             || self.source.qualified_typed_const_writes.contains_key(candidate)
             || self.source.constant_write_candidates.contains(candidate)
             || self.source.knows_discovered_decl(candidate)
-            || self.source.knows_class(candidate)
         {
             return Some(OracleAnswer::Known);
         }
