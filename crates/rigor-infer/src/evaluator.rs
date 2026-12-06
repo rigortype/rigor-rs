@@ -285,6 +285,7 @@ fn evaluate_program_with_shadow(
         next_scope_sink: None,
         break_scope_sink: None,
         break_value_sink: None,
+        iterated_depth: 0,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -442,6 +443,15 @@ struct Evaluator<'a, 'i> {
     break_scope_sink: Option<Vec<(NodeId, Scope)>>,
     /// `BREAK_VALUE_SINK`: values those `break`s carry out of the loop.
     break_value_sink: Option<Vec<(NodeId, TypeId)>>,
+    /// Depth of ITERATED body passes (`loop_iteration`'s statement walk):
+    /// a `while`/`until`/`for` body or a `Kernel#loop` block. An element
+    /// mutator running here may execute zero or many times, so the indexed
+    /// record its slot narrowed never serves a later read — the oracle is
+    /// silent both inside the body and after the loop
+    /// (`h = {a: 1}; h[:a] ||= "s"; while c; h[:a] << 2; h[:a].nope; end`),
+    /// while the same store straight-line or in an `if` arm serves the
+    /// widened record (`… ; h[:a] << 2; h[:a].nope` answers `1 | String`).
+    iterated_depth: u32,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -2544,7 +2554,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             None
         };
 
-        let (tail_type, mut exit_scope) = self.eval_statements(body, entry);
+        let (tail_type, mut exit_scope) = {
+            self.iterated_depth += 1;
+            let walked = self.eval_statements(body, entry);
+            self.iterated_depth -= 1;
+            walked
+        };
 
         let next_entries = self.next_scope_sink.take().unwrap_or_default();
         self.next_scope_sink = previous_next;
@@ -3295,6 +3310,93 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.interner,
         );
         Some((kind, name, scalar, stored))
+    }
+
+    /// `IndexedNarrowing.element_address` (`indexed_narrowing.rb:246`) as
+    /// the lowered arena exposes it: the `(root, literal key)` a mutator's
+    /// receiver names, when that receiver is a single-argument `[]` read on
+    /// a stable local — or the compound index write whose value is that
+    /// element, `(h[k] ||= []) << x` (the reference's
+    /// `ELEMENT_WRITE_NODES` arm). `None` for every other receiver shape.
+    fn element_slot_address(&self, elem: NodeId) -> Option<(String, Scalar)> {
+        let (root, args) = match self.ast.get(elem) {
+            Node::Call {
+                receiver: Some(root),
+                method,
+                args,
+                block_body,
+                ..
+            } if method == "[]" && args.len() == 1 && block_body.is_empty() => (*root, args),
+            Node::IndexWrite {
+                receiver: Some(root),
+                indices,
+                ..
+            } if indices.len() == 1 => (*root, indices),
+            _ => return None,
+        };
+        let Node::LocalVariableRead { name, .. } = self.ast.get(root) else {
+            return None;
+        };
+        let key = crate::flow_writes::stable_index_key(self.ast.get(args[0]))?;
+        let scalar = crate::expr_type::shape_key_to_scalar(&key)?;
+        Some((name.clone(), scalar))
+    }
+
+    /// `IndexedNarrowing.widen_mutated_slot` (`indexed_narrowing.rb:214`,
+    /// the element half of `invalidate_after_call`, :131): a `[]=` or shape
+    /// mutator whose receiver is the element a `(root, key)` record covers
+    /// — `h[:a] << 2`, `h[:a][:x] = v`, `(h[:a] ||= []) << x` — changes
+    /// the object the record claims, so the record is widened as the
+    /// mutator widens that value (`widen_for_mutator` — memberwise for a
+    /// union: `"s" | 1 << 2` keeps the `1` and widens the `"s"` to
+    /// `String`), floored to `String` when a String mutator merely
+    /// rewrites an all-String slot (`string_slot_floor`), and dropped when
+    /// the widening declines. Without it the re-materialized record would
+    /// outlive the mutation the legacy flat-env replay already widened.
+    fn widen_mutated_slot(&mut self, node: NodeId, post_scope: &mut Scope) {
+        let Node::Call {
+            receiver: Some(elem),
+            method,
+            ..
+        } = self.ast.get(node)
+        else {
+            return;
+        };
+        if method != "[]=" && !crate::flow_writes::is_shape_mutator(method) {
+            return;
+        }
+        let Some((name, key)) = self.element_slot_address(*elem) else {
+            return;
+        };
+        let Some(recorded) = post_scope.indexed_narrowing(ChainReceiverKind::Local, &name, &key)
+        else {
+            return;
+        };
+        // An ITERATED position (a `while`/`until`/`for` body, a
+        // `Kernel#loop` block) may run its mutation zero or many times, so
+        // the record never serves a later read there — the oracle is silent
+        // both inside the body and after the loop, while the same store
+        // straight-line or in an `if` arm serves the widened record. The
+        // legacy replay's "a call that may not have run" arm removed the
+        // flat-env record for exactly this shape; the evaluator's half of
+        // the switch must keep that discipline or the splice would
+        // re-materialize a record the reference no longer has
+        // (rigor-rs#407 row 1).
+        if self.iterated_depth > 0 {
+            *post_scope =
+                post_scope.without_indexed_narrowing(ChainReceiverKind::Local, &name, &key);
+            return;
+        }
+        let widened = self
+            .typer
+            .widen_mutated_binding(recorded, method, &[], self.interner)
+            .or_else(|| self.typer.string_slot_floor(recorded, method, self.interner));
+        *post_scope = match widened {
+            Some(ty) => {
+                post_scope.with_indexed_narrowing(ChainReceiverKind::Local, &name, &key, ty)
+            }
+            None => post_scope.without_indexed_narrowing(ChainReceiverKind::Local, &name, &key),
+        };
     }
 
     fn widen_variable_binding(
@@ -4317,6 +4419,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         }
 
+        // `IndexedNarrowing.invalidate_after_call`'s element half
+        // (`widen_mutated_slot`): a mutator against `local[literal]`
+        // rewrites the slot a record claims. The root widening above does
+        // not see the receiver (it is the `[]` read, not the local), so
+        // without this the record the check-env splice re-materializes
+        // would outlive the mutation (the consumer walk serves this path,
+        // `eval_default` keeps the non-shadow walk in step).
+        self.widen_mutated_slot(node, &mut post_scope);
+
         // A C reader (`gets`/`readline`, and `foreach` around its yields)
         // leaves the frame's `$_` unbound when the call is not itself the
         // predicate that binds the line. The scan is the reference's
@@ -4457,6 +4568,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         for (name, _, _) in index_target_writes {
             post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
         }
+        // `IndexedNarrowing.invalidate_after_call`'s element half: a mutator
+        // against `local[literal]` rewrites the slot a record claims. The
+        // root widening above does not see the receiver (it is the `[]`
+        // read, not the local), so without this the record the splice
+        // re-materializes would outlive the mutation.
+        self.widen_mutated_slot(node, &mut post_scope);
         let unmodeled = self.unmodeled_construct(node);
         if unmodeled {
             self.declined_interiors.insert(node);

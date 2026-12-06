@@ -769,6 +769,28 @@ impl Scope {
         }
     }
 
+    /// `Scope#without_indexed_narrowing` (`indexed_narrowing.rb:161` via
+    /// `widen_mutated_slot`): forget the one slot an element mutator
+    /// (`h[:a] << 2`) or an overwriting `[]=` widened past what the record
+    /// still claims. Always-safe — only forgets.
+    pub(crate) fn without_indexed_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        key: &Scalar,
+    ) -> Self {
+        let lookup = IndexedKey::new(receiver_kind, receiver_name, key);
+        if !self.fields.indexed_narrowings.contains_key(&lookup) {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.indexed_narrowings.remove(&lookup);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// Write this scope's indexed records into a flat [`TypeEnv`] under the
     /// synthetic keys the legacy readers already understand. `type_env` uses
     /// the unfiltered form; `check_env_at` splices only the roots the
