@@ -11,12 +11,12 @@ Port map: [PORT_BACKLOG.md](PORT_BACKLOG.md). Hard byte budget
 
 ## Now / Next
 
-▶ PAUSED for root-cause analysis under #1069 (cluster epics / ADR-0047
-flow-env unification). Do not pull piecemeal F1a/F1g slices until the
-epics name them.
-- **Flow-env residuals to route, not patch piecemeal**: #1070 callee bot
-  over-proof, #1071 decided short-circuit exits, #1072 begin-checkpoint
-  memory, #1073 param container-index bot, #1014 rescue block writes.
+▶ Flow work runs through the #1074 slice sequence (ADR-0047, #1069); S10
+landed the exception-consumer switch, S11 (Scope side tables) is next. Do
+not pull F1a/F1g issues piecemeal — the epic names the slices.
+- **Flow-env residuals to route, not patch piecemeal**: #1071 decided
+  short-circuit exits, #1072 begin-checkpoint memory (perf, S15
+  re-measures), #1014 rescue-arm block writes (S12).
 - **S2b landed DARK** (#1140, `EXITS_SWITCH_DEFAULT = false`): the
   class_narrowing / guard_suppression / dead exit sites and class_narrowing's
   `BeginRescue` arm have two paths; an edit there must keep
@@ -25,12 +25,6 @@ epics name them.
   The legacy `class_narrowing` / `dead` exit predicates and flag off-path
   still need deletion after that re-enable: S2c #1079 is closed, but its
   landed independent subset did not delete them.
-- **Retry-edge residuals**: take #1031 (`eval_retried_begin` wholesale)
-  BEFORE piecemeal. Local/ivar replay now sits under the decline overlay —
-  do not drop the overlay until alias/block/`||=` are absorbed. Remaining:
-  #1009 nested kill-after-derived, sigilled ordering, #999 `n = c.dup`,
-  #1010 block-body write. #1035 is the alias/kill probe inventory. Perf:
-  decline is cheap (#1005); cost is entry-descend quadratic.
 - **Pin `v0.4.8`**. Both exception tables EMPTY — new entries are real findings (`UPSTREAM.md`; overlay/`sig/shims` trap).
 
 State (2026-11-22, `v0.4.8`): **174 fixtures / 0 unregistered**; sweep
