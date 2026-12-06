@@ -5754,6 +5754,7 @@ mod tests {
             next_scope_sink: None,
             break_scope_sink: None,
             break_value_sink: None,
+            iterated_depth: 0,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);

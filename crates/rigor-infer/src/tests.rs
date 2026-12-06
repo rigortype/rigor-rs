@@ -4529,7 +4529,7 @@ fn indexed_narrowing_side_table_joins_and_rebinds() {
         (evaluation, i)
     };
 
-    let (joined, mut i) = eval(b"h = {}\nif $c\n  h[:a] ||= 1\nelse\n  h[:a] ||= 2\nend\n");
+    let (joined, i) = eval(b"h = {}\nif $c\n  h[:a] ||= 1\nelse\n  h[:a] ||= 2\nend\n");
     let ty = joined
         .exit
         .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
@@ -4630,5 +4630,73 @@ fn indexed_narrowing_declines_joined_loop_positions() {
         minted_anywhere(b"h = {}\nif $c\n  h[:a] ||= \"s\"\n  h[:a].nope\nend\n"),
         "an `if` arm is one joined edge — its interior record stays"
     );
+}
+
+/// S11a (#1149) — `IndexedNarrowing.invalidate_after_call`'s element half:
+/// a shape mutator against `local[literal]` rewrites the slot a record
+/// claims, so the record is widened (`widen_mutated_slot`) in an EVALUATED
+/// position — and never served from an ITERATED one (the oracle is silent
+/// inside a `while` body and after it; rigor-rs#407 row 1).
+#[test]
+fn indexed_narrowing_element_mutator_widens_evaluated_kills_iterated() {
+    use crate::scope::ChainReceiverKind;
+
+    let key = Scalar::Sym("a".into());
+    let evaluate = |src: &[u8]| {
+        let ast = lower_src(src);
+        let index = CoreIndex::new();
+        let typer = Typer::new(&index);
+        let mut i = Interner::new();
+        let evaluation = evaluate_program(&ast, &typer, &mut i);
+        (evaluation, ast, i)
+    };
+
+    // Straight-line: the record survives the mutation, WIDENED — `"s" | 1`
+    // under `<<` answers `1 | String`, not the raw stored union.
+    {
+        let (evaluation, _ast, i) =
+            evaluate(b"h = {a: 1}\nh[:a] ||= \"s\"\nh[:a] << 2\nh[:a].nope\n");
+        let record = evaluation
+            .exit
+            .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+            .expect("a straight-line element mutator keeps a widened record");
+        let widened = i.get(record);
+        let members = match widened {
+            Type::Union(members) => members.clone(),
+            other => panic!("expected a widened union, got {other:?}"),
+        };
+        // `"s" | 1 << 2` keeps the Integer member and grows the `"s"`
+        // constant to the String nominal.
+        assert!(
+            members
+                .iter()
+                .any(|&m| matches!(i.get(m), Type::Constant(Scalar::Int(1)))),
+            "the union keeps the unmutated member: {:?}",
+            members.iter().map(|&m| i.get(m)).collect::<Vec<_>>()
+        );
+        assert!(
+            members
+                .iter()
+                .any(|&m| matches!(i.get(m), Type::Nominal { .. })),
+            "the mutator grows the String member to a nominal: {:?}",
+            members.iter().map(|&m| i.get(m)).collect::<Vec<_>>()
+        );
+    }
+
+    // An ITERATED position: the body's mutator may run zero or many times,
+    // so the continuation the post-loop read consults is record-free (the
+    // in-body read after the mutation is covered by the e3b oracle row,
+    // which the check surface serves from the same body-pass scope).
+    {
+        let (evaluation, _ast, _i) =
+            evaluate(b"h = {a: 1}\nh[:a] ||= \"s\"\nwhile c\n  h[:a] << 2\nend\nh[:a].nope\n");
+        assert!(
+            evaluation
+                .exit
+                .indexed_narrowing(ChainReceiverKind::Local, "h", &key)
+                .is_none(),
+            "a while body's element mutator leaves the continuation record-free"
+        );
+    }
 }
 
