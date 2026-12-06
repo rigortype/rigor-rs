@@ -1369,11 +1369,14 @@ pub(crate) fn forget_if_set(ast: &LoweredAst, entry: Scope, bodies: &[&[NodeId]]
     if !entry.last_line_bound() {
         return entry;
     }
-    bodies
+    if bodies
         .iter()
         .any(|body| body.iter().any(|&stmt| may_set(ast, stmt)))
-        .then(|| entry.forget_last_line())
-        .unwrap_or(entry)
+    {
+        entry.forget_last_line()
+    } else {
+        entry
+    }
 }
 
 /// The lowered shape of a `MatchWriteNode` (`/(?<x>…)/ =~ str`,
@@ -1605,20 +1608,16 @@ mod tests {
     #[test]
     fn block_may_match_counts_blocks_and_symbol_procs() {
         let frame = MatchFrame::new(Vec::new());
-        let index = CoreIndex::new();
-        let typer = crate::Typer::new(&index);
-        let mut interner = Interner::new();
-        let scope = Scope::new(&interner);
         let ast = ast_of("items.each { |i| i =~ re }\n");
         let call = ast
             .iter()
             .find(|(_, n)| matches!(n, Node::Call { method, .. } if method == "each"))
             .map(|(id, _)| id)
             .unwrap();
-        let scope = Scope::new(&interner);
-        let index = rigor_index::CoreIndex::new();
+        let index = CoreIndex::new();
         let typer = crate::Typer::new(&index);
-        let mut interner = rigor_types::Interner::new();
+        let mut interner = Interner::new();
+        let scope = Scope::new(&interner);
         assert!(block_may_match(
             &ast,
             call,

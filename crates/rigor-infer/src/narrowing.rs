@@ -855,14 +855,14 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 }
                 let facet = *facet;
                 let kinds = self.match_member_kinds(facet);
-                kinds
-                    .iter()
-                    .all(|kind| {
-                        STRING_MATCH_KINDS.contains(kind)
-                            || matches!(kind, MatchKind::Nil | MatchKind::Dynamic)
-                    })
-                    .then(|| vec![MatchKind::Dynamic])
-                    .unwrap_or_else(|| vec![MatchKind::Other])
+                if kinds.iter().all(|kind| {
+                    STRING_MATCH_KINDS.contains(kind)
+                        || matches!(kind, MatchKind::Nil | MatchKind::Dynamic)
+                }) {
+                    vec![MatchKind::Dynamic]
+                } else {
+                    vec![MatchKind::Other]
+                }
             }
             Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => vec![MatchKind::String],
             Type::Constant(Scalar::Sym(_)) => vec![MatchKind::Symbol],
