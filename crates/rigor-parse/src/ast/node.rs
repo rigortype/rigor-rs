@@ -900,7 +900,7 @@ pub enum Node {
     /// the zero-FP-safe choice). Empty for an un-namable dynamic constant.
     // TODO(spec): constant resolution (ADR-0019).
     /// A constant reference. `name` is the LENIENT rendering
-    /// (`constant_path_string`): `::Foo` renders bare as `"Foo"`, and a
+    /// (`constant_path::qualified_name`): `::Foo` renders bare as `"Foo"`, and a
     /// dynamic base (`expr::Bar`) contributes nothing, so `k::LIMIT` also
     /// renders as `"LIMIT"`. `dynamic_base` is what separates those two — it
     /// is the reference's `Source::ConstantPath.qualified_name_or_nil`

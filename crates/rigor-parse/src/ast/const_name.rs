@@ -7,7 +7,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 /// The dotted name of a `Node::ConstantRead`, rendered leniently
-/// (`constant_path_string`): `::Foo` reads as `"Foo"` and a dynamic base
+/// (`constant_path::qualified_name`): `::Foo` reads as `"Foo"` and a dynamic base
 /// contributes nothing (`k::LIMIT` reads as `"LIMIT"`).
 ///
 /// Every level of one `ConstantPathNode` chain renders to a byte-PREFIX of the

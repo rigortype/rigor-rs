@@ -1,8 +1,13 @@
-//! Constant-path rendering (lenient, strict, rooted, `self::`-anchored) and
-//! upstream #540's constant-mutation census.
+//! The constant-path chain traversal behind [`super::constant_path`] (the one
+//! owner of the lenient / strict / rooted / `self::`-anchored rendering,
+//! `reference/rigor/lib/rigor/source/constant_path.rb`) plus upstream #540's
+//! constant-mutation census. The free render helpers that used to duplicate
+//! that module's dispatch here were deleted by K3 (rigor-rs#622); the chain
+//! stays as the single iterative walk every render shares (rigor-rs#657).
 
 use crate::ruby_prism::{self, Node as PrismNode};
 
+use super::constant_path;
 use super::constant_string;
 
 /// One site where a CONSTANT-shaped receiver is mutated — the raw material of
@@ -109,16 +114,21 @@ impl<'pr> ConstPathChain<'pr> {
         })
     }
 
-    /// The lenient render — what `constant_path_string` produced recursively:
-    /// the base's own lenient head (a `ConstantReadNode`'s name, `""` for any
-    /// other base) joined with every segment name in innermost→outermost
-    /// order, `::` inserted only before a non-empty tail.
+    /// The lenient render — the base's own lenient head (a
+    /// `ConstantReadNode`'s name, `""` for any other base, the same case
+    /// dispatch the reference's `render` makes on `node.parent`,
+    /// `constant_path.rb:43-46`) joined with every segment name in
+    /// innermost→outermost order, `::` inserted only before a non-empty tail.
+    /// `collect` flattens path parents into `nodes`, so the base is never
+    /// itself a path node.
     pub(crate) fn lenient(&self) -> String {
-        let mut name = self
-            .base
-            .as_ref()
-            .map(|b| constant_path_string(b))
-            .unwrap_or_default();
+        let mut name = match &self.base {
+            None => String::new(),
+            Some(b) => b
+                .as_constant_read_node()
+                .map(|cr| constant_string(cr.name().as_slice()))
+                .unwrap_or_default(),
+        };
         for (last, _) in self.segments() {
             if !name.is_empty() {
                 name.push_str("::");
@@ -131,10 +141,15 @@ impl<'pr> ConstPathChain<'pr> {
     /// The strict render — `qualified_name_or_nil`: `None` when the base is
     /// anything but a constant read (`self`, a dynamic expression) or any
     /// segment is un-namable. A rooted chain renders its un-rooted join.
+    /// `collect` guarantees the base is not a path node here, so the read
+    /// check below is the whole base policy.
     pub(crate) fn strict(&self) -> Option<String> {
         let mut name = match &self.base {
             None => String::new(),
-            Some(b) => strict_constant_path_string(b)?,
+            Some(b) => {
+                let cr = b.as_constant_read_node()?;
+                constant_string(cr.name().as_slice())
+            }
         };
         for (last, named) in self.segments() {
             if !named {
@@ -147,53 +162,6 @@ impl<'pr> ConstPathChain<'pr> {
         }
         Some(name)
     }
-}
-
-/// The dotted constant-path name of a `class`/`module` declaration's path node:
-/// `Point` -> `"Point"`, `Foo::Bar` -> `"Foo::Bar"`. A `ConstantReadNode` is the
-/// bare-name case; a `ConstantPathNode` is the `A::B` case (walked iteratively
-/// by [`ConstPathChain`]). Any other node (an unusual dynamic-constant form)
-/// yields an empty string, which the SourceIndex treats as un-namable (no
-/// instance typing for it).
-pub(crate) fn constant_path_string(node: &PrismNode<'_>) -> String {
-    if let Some(cr) = node.as_constant_read_node() {
-        return constant_string(cr.name().as_slice());
-    }
-    ConstPathChain::collect(node)
-        .map(|chain| chain.lenient())
-        .unwrap_or_default()
-}
-
-/// Whether a constant-path node's leftmost ancestor is `self` (`self::X`,
-/// `self::X::Y`). Mirrors the reference's `self_anchored_tail` recognition
-/// (fb781023): the chain is walked to its base, which must be a
-/// `Prism::SelfNode` — every other base (`::`, a constant, a dynamic
-/// expression) answers `false`.
-pub(crate) fn self_anchored_constant_path(node: &PrismNode<'_>) -> bool {
-    ConstPathChain::collect(node).is_some_and(|c| c.self_anchored())
-}
-
-/// Whether a constant-path node is written with a leading `::` (`::Foo`,
-/// `::Foo::Bar`) — the reference's `Source::ConstantPath.rooted?`. Prism spells
-/// the root as a `ConstantPathNode` with a nil parent, so the answer lives at
-/// the LEFTMOST segment: the walk reaches it and asks whether the chain ends
-/// on no parent (rooted) or on a non-path base — a `ConstantReadNode` (bare
-/// `Foo`), a `SelfNode` (`self::Foo`) or a dynamic expression — which is not.
-pub(crate) fn rooted_constant_path(node: &PrismNode<'_>) -> bool {
-    ConstPathChain::collect(node).is_some_and(|c| c.rooted())
-}
-
-/// The STRICT twin of [`constant_path_string`] — the reference's
-/// `Source::ConstantPath.qualified_name_or_nil`. A dynamic base anywhere in the
-/// chain (`expr::Bar`) yields `None` rather than a best-effort trailing name, so
-/// a caller that statically NAMES constants treats the path as opaque. A leading
-/// `::` renders as the un-rooted name under both policies (`::Foo` => `"Foo"`),
-/// because the discovered-constant tables are keyed by un-rooted names.
-pub(crate) fn strict_constant_path_string(node: &PrismNode<'_>) -> Option<String> {
-    if let Some(cr) = node.as_constant_read_node() {
-        return Some(constant_string(cr.name().as_slice()));
-    }
-    ConstPathChain::collect(node)?.strict()
 }
 
 /// `record_class_new_constant_decl` (`scope_indexer.rb:13196`) for the write
@@ -224,7 +192,7 @@ pub(crate) fn meta_new_write_name(node: &PrismNode<'_>) -> Option<String> {
 /// (`meta_new_child_prefix`'s `self_anchored_tail` arm). `var::K` — a
 /// dynamic base — renders nothing (`qualified_name_or_nil` declines).
 fn meta_new_path_target_name(target: &PrismNode<'_>) -> Option<String> {
-    if self_anchored_constant_path(target) {
+    if constant_path::self_anchored(target) {
         let chain = ConstPathChain::collect(target)?;
         let mut written = String::from("self");
         for (last, named) in chain.segments() {
@@ -236,8 +204,8 @@ fn meta_new_path_target_name(target: &PrismNode<'_>) -> Option<String> {
         }
         return Some(written);
     }
-    let strict = strict_constant_path_string(target)?;
-    Some(if rooted_constant_path(target) {
+    let strict = constant_path::qualified_name_or_nil(target)?;
+    Some(if constant_path::rooted(target) {
         format!("::{strict}")
     } else {
         strict
@@ -256,7 +224,7 @@ fn meta_new_rvalue(written: &str, mut value: PrismNode<'_>) -> bool {
     // `unwrap_or_guard`: `Foo ||= Foo || Struct.new(:a)` unwraps to the
     // factory only when the left operand names the constant being written.
     if let Some(or) = value.as_or_node() {
-        if strict_constant_path_string(&or.left()).as_deref()
+        if constant_path::qualified_name_or_nil(&or.left()).as_deref()
             == Some(written.trim_start_matches("::"))
         {
             value = or.right();
@@ -349,7 +317,7 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
             if !is_path && receiver.as_constant_read_node().is_none() {
                 return;
             }
-            let Some(name) = strict_constant_path_string(&receiver) else { return };
+            let Some(name) = constant_path::qualified_name_or_nil(&receiver) else { return };
             self.out.push(ConstMutation {
                 prefix: self.prefix.clone(),
                 receiver: name,
@@ -361,7 +329,7 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
 
     impl<'pr> Visit<'pr> for Census {
         fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-            let name = constant_path_string(&node.constant_path());
+            let name = constant_path::qualified_name(&node.constant_path()).unwrap_or_default();
             if name.is_empty() {
                 ruby_prism::visit_class_node(self, node);
                 return;
@@ -374,7 +342,7 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
         }
 
         fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-            let name = constant_path_string(&node.constant_path());
+            let name = constant_path::qualified_name(&node.constant_path()).unwrap_or_default();
             if name.is_empty() {
                 ruby_prism::visit_module_node(self, node);
                 return;
@@ -620,11 +588,11 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
 
         fn declaration_body<'pr>(&mut self, header: &PrismNode<'pr>, body: Option<PrismNode<'pr>>) {
             self.visit(header);
-            let name = constant_path_string(header);
+            let name = constant_path::qualified_name(header).unwrap_or_default();
             let pushed = !name.is_empty();
             let old = self.uncertain_cref;
-            self.uncertain_cref |= strict_constant_path_string(header).is_none()
-                || (rooted_constant_path(header) && !self.prefix.is_empty());
+            self.uncertain_cref |= constant_path::qualified_name_or_nil(header).is_none()
+                || (constant_path::rooted(header) && !self.prefix.is_empty());
             if pushed {
                 self.prefix.push(name);
             }
@@ -638,14 +606,14 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
         }
 
         fn path(&mut self, target: &PrismNode<'_>, plain: bool, literal: Option<ConstWriteLiteral>) {
-            let strict = strict_constant_path_string(target);
+            let strict = constant_path::qualified_name_or_nil(target);
             let dynamic = strict.is_none();
             if let Some(name) = strict.or_else(|| constant_node_name(target)) {
                 self.out.push(ConstWrite {
                     prefix: self.prefix.clone(),
                     name,
                     is_path: true,
-                    rooted: rooted_constant_path(target),
+                    rooted: constant_path::rooted(target),
                     dynamic,
                     uncertain_bare: false,
                     plain,

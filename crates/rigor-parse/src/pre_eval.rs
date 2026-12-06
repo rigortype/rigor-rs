@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{constant_path_string, rooted_constant_path, strict_constant_path_string};
+use crate::ast::constant_path;
 use crate::ruby_prism::{self, Node as PrismNode, Visit};
 
 /// The visibility a `pre_eval:` declaration leaves its method with
@@ -326,8 +326,8 @@ fn guarded_mixin(node: &PrismNode<'_>, top_level: bool) -> Option<(usize, usize)
     let same = |left: Option<&PrismNode<'_>>, right: Option<&PrismNode<'_>>| match (left, right) {
         (None, None) => true,
         (Some(l), Some(r)) => {
-            let ln = strict_constant_path_string(l);
-            ln.is_some() && ln == strict_constant_path_string(r)
+            let ln = constant_path::qualified_name_or_nil(l);
+            ln.is_some() && ln == constant_path::qualified_name_or_nil(r)
         }
         _ => false,
     };
@@ -464,23 +464,25 @@ impl Scan<'_> {
         (!self.prefix.is_empty()).then(|| self.prefix.join("::"))
     }
 
-    /// `descend_class_or_module`.
+    /// `descend_class_or_module`: the strict render names the header and
+    /// `Source::ConstantPath.declaration_prefix` builds the body's prefix —
+    /// a `::`-rooted header RESETS it (the reference calls `declaration_prefix`
+    /// unguarded under the same strict-nameable test,
+    /// `project_patched_scanner.rb:354`).
     fn descend<'pr>(
         &mut self,
         node: &PrismNode<'pr>,
         path: PrismNode<'pr>,
         body: Option<PrismNode<'pr>>,
     ) {
-        match (strict_constant_path_string(&path), body) {
+        match (constant_path::qualified_name_or_nil(&path), body) {
             (Some(_), Some(body)) => {
-                let name = constant_path_string(&path);
-                let child = if rooted_constant_path(&path) {
-                    vec![name]
-                } else {
-                    let mut p = self.prefix.clone();
-                    p.push(name);
-                    p
-                };
+                // `declaration_prefix` re-renders the path the strict guard
+                // just proved nameable, so its `None` (an un-renderable
+                // header) is unreachable inside this arm; keep the enclosing
+                // prefix rather than inventing a panic path in a scanner.
+                let child = constant_path::declaration_prefix(&self.prefix, &path)
+                    .unwrap_or_else(|| self.prefix.clone());
                 let saved = std::mem::replace(&mut self.prefix, child);
                 self.visit(&body);
                 self.prefix = saved;
@@ -671,13 +673,13 @@ impl Scan<'_> {
                 }
                 self.prefix.join("::")
             }
-            Some(r) => match strict_constant_path_string(&r) {
+            Some(r) => match constant_path::qualified_name_or_nil(&r) {
                 Some(n) => n,
                 None => return,
             },
         };
         for arg in args.arguments().iter() {
-            let Some(module_name) = strict_constant_path_string(&arg) else {
+            let Some(module_name) = constant_path::qualified_name_or_nil(&arg) else {
                 continue;
             };
             let rooted = arg

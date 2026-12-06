@@ -14,14 +14,13 @@ use crate::ruby_prism::{self, Node as PrismNode};
 use super::operand_effects::{self, OperandMode};
 use super::{
     all_param_names, block_param_names, body_has_explicit_return, collect_defined_operand_children,
-    collect_recoverable_children, constant_node_name, constant_path_string, constant_string,
+    collect_recoverable_children, constant_node_name, constant_string,
     direct_method_names, discover_visibilities_and_includes, for_index_writes, lower_multi_targets,
     rescue_reference_index_writes,
     case_arm_exits, has_targeted_break, has_targeted_next, has_targeted_retry,
     literal_truthiness, unconditional_exit,
-    meta_new_write_name, param_shape_of, plain_positional_params, rooted_constant_path,
-    self_anchored_constant_path,
-    span_of, strict_constant_path_string, Compound, ConstName, ConstPathChain, JumpKind, Node,
+    meta_new_write_name, param_shape_of, plain_positional_params,
+    span_of, Compound, ConstName, ConstPathChain, JumpKind, Node,
     NodeId, ParamShape, Recovered, RescueClause, ScopeMarks, Span, StatementsKind,
 };
 

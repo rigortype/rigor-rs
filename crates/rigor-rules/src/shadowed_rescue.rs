@@ -175,8 +175,8 @@ fn resolve_constant(
     }
 
     // An absolute `::Foo` bypasses the lexical ladder. The lowered `name` already
-    // has the leading `::` stripped (`constant_path_string`), so detect it from
-    // the RAW source slice instead.
+    // has the leading `::` stripped (`constant_path::qualified_name`), so detect
+    // it from the RAW source slice instead.
     if raw_slice(source, *span).starts_with("::") {
         return known_name(name, index, source_index).then(|| name.to_string());
     }

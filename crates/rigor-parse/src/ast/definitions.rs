@@ -4,7 +4,8 @@
 
 use crate::ruby_prism::{self, Node as PrismNode};
 
-use super::{constant_path_string, constant_string, Builder, Node, NodeId};
+use super::constant_path;
+use super::{constant_string, Builder, Node, NodeId};
 
 /// A direct instance method harvested for ADR-0023 tier-4b RETURN inference:
 /// the method `name`, the lowered `body` statement ids (so the return
@@ -360,7 +361,7 @@ fn process_visibility_stmt(
             // subclass's lexical nesting WITHOUT the name-collision merge that a
             // last-component-only name would cause (the gitlab-foss FP cluster).
             // A non-constant include arg yields an empty string ⇒ skipped.
-            let path = constant_path_string(arg);
+            let path = constant_path::qualified_name(arg).unwrap_or_default();
             if !path.is_empty() {
                 includes.push(path);
             }

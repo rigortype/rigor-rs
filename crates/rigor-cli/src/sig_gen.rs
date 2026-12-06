@@ -89,6 +89,7 @@ use rigor_index::CoreIndex;
 use rigor_infer::{SourceIndex, TypeEnv, Typer};
 use rigor_parse::{
     lower, parse_bounded, ConstName, LoweredAst, Node, NodeId, ParamShape, Visibility,
+    constant_path::{declaration_prefix_of, LoweredConstantPath},
 };
 use rigor_types::{ClassId, Interner, Type, TypeId};
 
@@ -458,15 +459,33 @@ impl NamespaceInfo {
 /// keyed by qualified name (reference `build_namespace_kinds` /
 /// `build_superclasses`).
 fn collect_namespace_info(ast: &LoweredAst, id: NodeId, prefix: &[String], info: &mut NamespaceInfo) {
-    let (name, rooted, body, kind, superclass): (&String, bool, &[NodeId], &'static str, Option<&String>) =
-        match ast.get(id) {
-            Node::ClassDef { name, rooted, body, superclass_path, .. } => {
-                (name, *rooted, body, "class", superclass_path.as_ref())
+    let (name, rooted, self_anchored, body, kind, superclass): (
+        &String,
+        bool,
+        bool,
+        &[NodeId],
+        &'static str,
+        Option<&String>,
+    ) = match ast.get(id) {
+            Node::ClassDef { name, rooted, self_anchored, body, superclass_path, .. } => {
+                (name, *rooted, *self_anchored, body, "class", superclass_path.as_ref())
             }
-            Node::ModuleDef { name, rooted, body, .. } => (name, *rooted, body, "module", None),
+            Node::ModuleDef { name, rooted, self_anchored, body, .. } => {
+                (name, *rooted, *self_anchored, body, "module", None)
+            }
             _ => return,
         };
-    let qualified = declaration_prefix(prefix, name, rooted);
+    // `Source::ConstantPath.declaration_prefix` over the lowered header facts:
+    // the rendered name pushes as ONE prefix element (`class A::B` ⇒
+    // `["A::B"]`, the reference's `descend_into_namespace?`,
+    // `generator.rb:1116`), and a rooted header RESETS the prefix. The
+    // fallback keeps the legacy total for a parse-error header that renders
+    // no name (the reference declines the header there instead).
+    let qualified = declaration_prefix_of(
+        prefix,
+        LoweredConstantPath { name, rooted, self_anchored, dynamic_base: self_anchored },
+    )
+    .unwrap_or_else(|| prefix.to_vec());
     let q = qualified.join("::");
     info.kinds.insert(q.clone(), kind);
     // A plain-constant superclass is recorded from the Prism tree
@@ -1256,8 +1275,23 @@ fn collect_source_fqns(
     out: &mut std::collections::HashSet<String>,
 ) {
     match ast.get(id) {
-        Node::ClassDef { name, rooted, body, .. } | Node::ModuleDef { name, rooted, body, .. } => {
-            let fqn = declaration_prefix(prefix, name, *rooted).join("::");
+        Node::ClassDef { name, rooted, self_anchored, body, .. }
+        | Node::ModuleDef { name, rooted, self_anchored, body, .. } => {
+            // `Source::ConstantPath.declaration_prefix`: ONE element per
+            // header, joined here — and the child prefix is re-SPLIT from
+            // the joined FQN, so the split-vs-one-element shape is invisible
+            // in every key this set stores.
+            let fqn = declaration_prefix_of(
+                prefix,
+                LoweredConstantPath {
+                    name,
+                    rooted: *rooted,
+                    self_anchored: *self_anchored,
+                    dynamic_base: *self_anchored,
+                },
+            )
+            .unwrap_or_else(|| prefix.to_vec())
+            .join("::");
             out.insert(fqn.clone());
             // The child prefix is the full path split (`A::B` nested under `M`
             // becomes prefix `["M", "A", "B"]` for its own body).
@@ -1292,16 +1326,6 @@ fn is_class_defining_call(ast: &LoweredAst, value: NodeId) -> bool {
         (recv_name.as_str(), method.as_str()),
         ("Data", "define") | ("Struct", "new")
     )
-}
-
-/// `Source::ConstantPath.declaration_prefix`: the namespace a `class`/`module`
-/// header declares — the enclosing `prefix` plus the written `name`, or, for a
-/// `::`-rooted header (`class ::Box` inside `module A`), the name alone
-/// (reference #722 residue 3: a rooted header re-anchors at the top level).
-fn declaration_prefix(prefix: &[String], name: &str, rooted: bool) -> Vec<String> {
-    let mut out: Vec<String> = if rooted { Vec::new() } else { prefix.to_vec() };
-    out.extend(name.split("::").filter(|s| !s.is_empty()).map(str::to_string));
-    out
 }
 
 /// Join a lexical `prefix` and a (possibly already-namespaced) `name` with `::`.
@@ -1448,12 +1472,12 @@ fn walk_namespace(
     out: &mut Vec<Candidate>,
     definers: &mut Vec<Definer>,
 ) {
-    let (name, rooted, visibilities, body) = match ast.get(id) {
-        Node::ClassDef { name, rooted, method_visibilities, body, .. } => {
-            (name, *rooted, method_visibilities.clone(), body.as_slice())
+    let (name, rooted, self_anchored, visibilities, body) = match ast.get(id) {
+        Node::ClassDef { name, rooted, self_anchored, method_visibilities, body, .. } => {
+            (name, *rooted, *self_anchored, method_visibilities.clone(), body.as_slice())
         }
-        Node::ModuleDef { name, rooted, method_visibilities, body, .. } => {
-            (name, *rooted, method_visibilities.clone(), body.as_slice())
+        Node::ModuleDef { name, rooted, self_anchored, method_visibilities, body, .. } => {
+            (name, *rooted, *self_anchored, method_visibilities.clone(), body.as_slice())
         }
         // A `Const = Data.define(...) do ... end` block is the new class's own
         // body: the runtime `class_eval`s it into the anonymous class it just
@@ -1466,12 +1490,21 @@ fn walk_namespace(
             if layouts.get(&qualify_join(prefix, name)).is_some() =>
         {
             let Node::Call { block_body, .. } = ast.get(*value) else { return };
-            (name, false, block_visibilities(ast, block_body), block_body.as_slice())
+            (name, false, false, block_visibilities(ast, block_body), block_body.as_slice())
         }
         _ => return,
     };
 
-    let qualified = declaration_prefix(prefix, name, rooted);
+    // `Source::ConstantPath.declaration_prefix` over the lowered header
+    // facts: ONE prefix element per header keyword and a rooted header's
+    // reset (`generator.rb:1116`). The fallback keeps the legacy total for
+    // a parse-error header that renders no name (the reference's
+    // `descend_into_namespace?` declines there instead).
+    let qualified = declaration_prefix_of(
+        prefix,
+        LoweredConstantPath { name, rooted, self_anchored, dynamic_base: self_anchored },
+    )
+    .unwrap_or_else(|| prefix.to_vec());
     let class_name = qualified.join("::");
 
     // Collect instance + singleton methods in ONE pass over the class body so
@@ -5394,7 +5427,13 @@ struct RelocDecl {
     keyword_col: usize,
     /// `leading_positions`: annotation + comment start offsets.
     leading: Vec<usize>,
-    /// `decl.name.to_s.start_with?("::")` — a rooted decl keeps its layout.
+    /// `relocate_under_parent`'s rooted gate — the reference keeps this one a
+    /// STRING check (`decl.name.to_s.start_with?("::")`,
+    /// `sig_gen/writer.rb:600`): it reads the RBS declaration the file
+    /// already holds, where no Prism constant path exists, so it does NOT
+    /// route through `Source::ConstantPath.rooted?`. The port reads the same
+    /// fact from the name's own source slice, the string the RBS parser
+    /// located; a rooted decl keeps its layout.
     rooted: bool,
 }
 

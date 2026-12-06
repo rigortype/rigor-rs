@@ -10,10 +10,11 @@
 use crate::ruby_prism::Node as PrismNode;
 
 use super::{
-    constant_list_names, constant_path_string, constant_string, integer_decimal, integer_value,
-    lower_multi_targets, span_of, strict_constant_path_string, Builder, ConstName, ConstPathChain,
+    constant_list_names, constant_string, integer_decimal, integer_value,
+    lower_multi_targets, span_of, Builder, ConstName, ConstPathChain,
     Node, NodeId, StatementsKind, UNMATCHED,
 };
+use crate::ast::constant_path;
 
 impl<'src> Builder<'src> {
     /// [`Self::lower_node`]'s expression arms: the program and statement
@@ -537,8 +538,9 @@ impl<'src> Builder<'src> {
 
     /// Lower `cp` and its `ConstantPathNode` ancestors in ONE pass
     /// (rigor-rs#424). The per-node form ran `lower_node` on the parent and
-    /// then asked `constant_path_string` / `strict_constant_path_string` /
-    /// `self_anchored_constant_path` / `rooted_constant_path` — four O(depth)
+    /// then asked the four constant-path questions (`qualified_name` /
+    /// `qualified_name_or_nil` / `self_anchored` / `rooted`, now in
+    /// [`crate::ast::constant_path`]) — four O(depth)
     /// re-walks of the Prism chain per level, two of them string-building, so
     /// `A::A::…` cost quadratic time in the builder alone. The chain facts are
     /// uniform (`rooted`, `self_anchored` both read the leftmost segment) or
@@ -568,8 +570,8 @@ impl<'src> Builder<'src> {
         let mut strict_ok = true;
         if let Some(base) = &chain.base {
             self.lower_node(base);
-            name = constant_path_string(base);
-            strict_ok = strict_constant_path_string(base).is_some();
+            name = constant_path::qualified_name(base).unwrap_or_default();
+            strict_ok = constant_path::qualified_name_or_nil(base).is_some();
         }
 
         // Every level's lenient name is a byte-PREFIX of the outermost level's,
@@ -581,7 +583,7 @@ impl<'src> Builder<'src> {
                 .name()
                 .map(|n| constant_string(n.as_slice()))
                 .unwrap_or_default();
-            // `constant_path_string`'s lenient join: an un-namable parent
+            // `constant_path::qualified_name`'s lenient join: an un-namable parent
             // contributes nothing, so `k::A::B` renders `A::B`.
             if !name.is_empty() {
                 name.push_str("::");
