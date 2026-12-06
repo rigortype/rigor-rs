@@ -1,0 +1,128 @@
+{
+  "cluster": "const",
+  "source": "epic rigor-rs#1180 absorbed list, frozen 2026-12-06",
+  "issues": [
+    {
+      "number": 193,
+      "subcluster": "Ka"
+    },
+    {
+      "number": 622,
+      "subcluster": "Ka"
+    },
+    {
+      "number": 920,
+      "subcluster": "Ka"
+    },
+    {
+      "number": 968,
+      "subcluster": "Ka"
+    },
+    {
+      "number": 1054,
+      "subcluster": "Ka"
+    },
+    {
+      "number": 918,
+      "subcluster": "Kb"
+    },
+    {
+      "number": 919,
+      "subcluster": "Kb"
+    },
+    {
+      "number": 922,
+      "subcluster": "Kb"
+    },
+    {
+      "number": 1053,
+      "subcluster": "Kb"
+    },
+    {
+      "number": 584,
+      "subcluster": "Kc"
+    },
+    {
+      "number": 621,
+      "subcluster": "Kc"
+    },
+    {
+      "number": 709,
+      "subcluster": "Kc"
+    },
+    {
+      "number": 791,
+      "subcluster": "Kc"
+    },
+    {
+      "number": 932,
+      "subcluster": "Kc"
+    },
+    {
+      "number": 945,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 946,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 947,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 948,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 950,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 959,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 961,
+      "subcluster": "Kd"
+    },
+    {
+      "number": 883,
+      "subcluster": "Ke"
+    },
+    {
+      "number": 884,
+      "subcluster": "Ke"
+    },
+    {
+      "number": 885,
+      "subcluster": "Ke"
+    },
+    {
+      "number": 921,
+      "subcluster": "Ke"
+    },
+    {
+      "number": 1051,
+      "subcluster": "Ke"
+    },
+    {
+      "number": 1052,
+      "subcluster": "Ke"
+    }
+  ],
+  "skipped": {
+    "968": [
+      {
+        "row": "variant headers `class X`, `class N::Z`, `class self::D`, `class ::Z` around `class ::Y`",
+        "reason": "the issue states these show the same Outer::Y FP but gives no full source or reference/port tuple for each variant; only the fully spelled reproducer is measured"
+      }
+    ],
+    "1051": [
+      {
+        "row": "round-2 cross-file rows (foreign path write plus same-file bare write; foreign false scalar after a truthiness use; incomplete-project publication)",
+        "reason": "the issue gives each row as two file fragments and, for the incomplete-project row, no source at all; probe.py checks one row file per probe, so these need a project shape the issue does not spell out"
+      }
+    ]
+  }
+}

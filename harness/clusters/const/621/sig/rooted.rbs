@@ -1,0 +1,14 @@
+class Rooted
+  def a: () -> void
+  def b: () -> void
+  def calls_b: () -> void
+end
+module App
+  class Rooted
+    def shadow: () -> void
+  end
+  class Svc
+    def run: () -> void
+    def run2: () -> void
+  end
+end
