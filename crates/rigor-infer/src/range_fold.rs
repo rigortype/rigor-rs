@@ -130,9 +130,80 @@ impl<'i> Typer<'i> {
         })
     }
 
+    /// `RegexpFolding.fold_last_match` (regexp_folding.rb:89):
+    /// `Regexp.last_match` reads the same match-data slot `$~` tracks, so on
+    /// a proven-match edge (the flow engine narrowed `$~` to a non-nil
+    /// `MatchData`) the call resolves through it: `MatchData` for the 0-arg
+    /// form; `String` for `(N)` when the tracked `$N` is one (the group is
+    /// unconditional on every successful match), `String | nil` when it is
+    /// not. `None` — the RBS tier's `MatchData?` / `String?` — whenever `$~`
+    /// is not a proven match (`proven_match?`, regexp_folding.rb:105: only a
+    /// `Nominal[MatchData]` proves one; a bare `MatchData?`, `nil` or
+    /// `Dynamic` does not), so this never invents a match. Mirrors the
+    /// global's narrowing exactly, and rides the same
+    /// `Scope#forget_match_globals` invalidation because it reads the same
+    /// binding. A splat or multi-arg call declines (`args.size != 1`).
+    pub(crate) fn fold_last_match(
+        &self,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        // An unproven `$~` falls to the RBS tier's answer, which the
+        // reference's method dispatcher resolves by arity (`() ->
+        // MatchData?`, `(int) -> String?`, `(Symbol|String) -> String?`) —
+        // every 1-arity overload returns `String?`. The port's
+        // all-overloads-agree collapse declines that tier (call_dispatch's
+        // divergent-overload rule), so the fold answers the tier's union
+        // itself, the same arity reading the legacy nilable source made
+        // (fixture 65). A splat or multi-arg call declines (`args.size !=
+        // 1`): the arity is unknown.
+        let proven = env
+            .get("$~")
+            .copied()
+            .is_some_and(|ty| self.index.class_name_of(interner, ty) == Some("MatchData"));
+        if args.is_empty() {
+            let match_data = self.nominal_or_untyped("MatchData", interner);
+            return if proven {
+                Some(match_data)
+            } else {
+                let nil = interner.nil();
+                Some(rigor_types::Algebra::union(interner, &[match_data, nil]))
+            };
+        }
+        if args.len() != 1 || !args_plain_positional {
+            return None;
+        }
+        let string = self.nominal_or_untyped("String", interner);
+        // `fold_last_match_group` (regexp_folding.rb:113): on a proven match
+        // a value-pinned positive Integer N reads the matching `$N` global —
+        // `String` when the group is unconditional on every successful
+        // match, `String | nil` when it is not. Every other 1-arity call
+        // defers to RBS's `String?`.
+        let refined = if proven {
+            let arg_ty = self.type_of(ast, args[0], env, interner);
+            match interner.get(arg_ty) {
+                Type::Constant(Scalar::Int(n)) if *n > 0 => {
+                    let group = env.get(format!("${n}").as_str()).copied();
+                    matches!(group, Some(group)
+                        if self.index.class_name_of(interner, group) == Some("String"))
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if refined {
+            return Some(string);
+        }
+        let nil = interner.nil();
+        Some(rigor_types::Algebra::union(interner, &[string, nil]))
+    }
+
     /// `i.clamp(min, max)` on a bare `Integer` receiver, the two-scalar half
-    /// of #861's `try_fold_unbounded_clamp` (`fold_unbounded_clamp_pair`).
-    /// Both bounds must pin to small Integer constants; `clamp` then returns
+    /// of #861's `try_fold_unbounded_clamp` (`fold_unbounded_clamp_pair`).    /// Both bounds must pin to small Integer constants; `clamp` then returns
     /// inside the bracket whatever the receiver's own value is. As upstream's
     /// `build_integer_range`, a one-point bracket collapses to its Constant.
     ///

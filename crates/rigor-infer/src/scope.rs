@@ -211,8 +211,24 @@ struct VoidOrigin {
     singleton: bool,
 }
 
-/// The reference shares these node-keyed advisory tables across branches.
-/// Only the receiver's handle is copied at join, not a union of the tables.
+/// `MATCH_DATA_GLOBAL_NAME` (scope.rb:1266): a global whose name marks a
+/// regex match-data slot — `$~`, `$&`, the pre/post-match and last-paren
+/// back-references, and every numbered group (`$10` and above included,
+/// issue #1384: they are the same frame slot as `$1`..`$9`). Matched by
+/// name, not listed, exactly as the reference's regex reads it.
+pub(crate) fn is_match_data_global(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('$') else {
+        return false;
+    };
+    let mut bytes = rest.bytes();
+    match bytes.next() {
+        Some(b'~' | b'&' | b'`' | b'\'' | b'+') => bytes.next().is_none(),
+        Some(b'1'..=b'9') => bytes.all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// The reference shares these node-keyed advisory tables across branches./// Only the receiver's handle is copied at join, not a union of the tables.
 #[derive(Debug, Default)]
 struct AdvisoryTables {
     dynamic_origins: HashMap<NodeId, DynamicOrigin>,
@@ -236,11 +252,11 @@ enum Refinement {
     Unknown,
 }
 
-#[derive(Debug)]
-struct MatchFrame {
-    body: Option<NodeId>,
-    parameters: Option<NodeId>,
-}
+/// The frame a body runs in (`MatchRebinding::Frame`,
+/// inference/match_rebinding/frame.rb), shared by every scope derived from
+/// the entry it was stamped on. Owned by `match_rebinding.rs`; the field
+/// here is the reference's `Scope@match_frame` (scope.rb:450).
+use crate::match_rebinding::MatchFrame;
 
 /// All type and node IDs belong to the same file evaluation (ADR-0047).
 /// Cloning shares HAMT roots, ordered vectors and the two context handles.
@@ -374,6 +390,34 @@ impl Scope {
         self.fields
             .globals
             .iter()
+            .map(|(name, &ty)| (name.to_string(), ty))
+            .collect()
+    }
+
+    /// The THREAD-LOCAL trio this scope holds — `$!`, `$@`, `$?` — for the
+    /// splice's insert-only half. These are not frame-local: a `def`
+    /// body's write is visible to its caller, so the splice never removes
+    /// a replay binding for them.
+    pub(crate) fn error_info_global_entries(&self) -> Vec<(String, TypeId)> {
+        ["$!", "$@", "$?"]
+            .iter()
+            .filter_map(|name| {
+                self.fields
+                    .globals
+                    .get(*name)
+                    .map(|&ty| (name.to_string(), ty))
+            })
+            .collect()
+    }
+
+    /// The FRAME-LOCAL special bindings this scope holds — `$_` and every
+    /// match-data global — for the S11b check-env splice. `$!`/`$@`/`?` are
+    /// the exception splice's, not this one's.
+    pub(crate) fn special_global_entries(&self) -> Vec<(String, TypeId)> {
+        self.fields
+            .globals
+            .iter()
+            .filter(|(name, _)| name.as_ref() == "$_" || is_match_data_global(name))
             .map(|(name, &ty)| (name.to_string(), ty))
             .collect()
     }
@@ -555,6 +599,125 @@ impl Scope {
     /// `Scope#forget_last_line` (`scope.rb:1301`).
     pub(crate) fn forget_last_line(&self) -> Self {
         self.without_global("$_")
+    }
+
+    /// `Scope#last_line_bound?` (`scope.rb:1315`): the gate on every scan
+    /// that decides whether to forget `$_`.
+    pub(crate) fn last_line_bound(&self) -> bool {
+        self.fields.globals.contains_key("$_")
+    }
+
+    /// `Scope#match_globals_bound?` (`scope.rb:1291`): true when any
+    /// match-data global holds a binding — the gate on every scan that
+    /// decides whether to forget them.
+    pub(crate) fn match_globals_bound(&self) -> bool {
+        self.fields
+            .globals
+            .keys()
+            .any(|name| is_match_data_global(name))
+    }
+
+    /// `Scope#forget_match_globals` (`scope.rb:1269`): drop every match-data
+    /// global (`$~`, `$&`, the pre/post-match and last-paren
+    /// back-references, and the numbered groups — matched by NAME, not
+    /// listed: `$10` and above are the same slot as `$1`..`$9`, issue
+    /// #1384). Always safe — only drops facts.
+    pub(crate) fn forget_match_globals(&self) -> Self {
+        if !self.match_globals_bound() {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields.globals.retain(|name, _| !is_match_data_global(name));
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#untyped_match_globals` (`scope.rb:1279`): every bound
+    /// match-data global rebound to `Dynamic[top]`, an unbound one left
+    /// alone — the view a `define_method` body enters with.
+    pub(crate) fn untyped_match_globals(&self, types: &mut Interner) -> Self {
+        if !self.match_globals_bound() {
+            return self.clone();
+        }
+        let untyped = types.untyped();
+        let mut fields = self.fields.clone();
+        for (name, ty) in fields.globals.iter_mut() {
+            if is_match_data_global(name) {
+                *ty = untyped;
+            }
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#untyped_error_info` (`scope.rb:1333`): the `$!`/`$@` half of
+    /// the definer-body entry.
+    pub(crate) fn untyped_error_info(&self, types: &mut Interner) -> Self {
+        self.rebind_globals_to(&["$!", "$@"], types)
+    }
+
+    /// `Scope#untyped_last_status` (`scope.rb:1339`): the `$?` half.
+    pub(crate) fn untyped_last_status(&self, types: &mut Interner) -> Self {
+        self.rebind_globals_to(&["$?"], types)
+    }
+
+    fn rebind_globals_to(&self, names: &[&str], types: &mut Interner) -> Self {
+        if !names
+            .iter()
+            .any(|name| self.fields.globals.contains_key(*name))
+        {
+            return self.clone();
+        }
+        let untyped = types.untyped();
+        let mut fields = self.fields.clone();
+        for name in names {
+            if fields.globals.contains_key(*name) {
+                fields.globals.insert((*name).into(), untyped);
+            }
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// `Scope#with_match_frame` (`scope.rb:1359`): stamp the frame `body`
+    /// runs in on a method, class or file body's entry scope. Every scope
+    /// derived from it, a block's included, runs in that frame.
+    pub(crate) fn with_match_frame(&self, frame: std::rc::Rc<MatchFrame>) -> Self {
+        let mut fields = self.fields.clone();
+        fields.match_frame = Some(frame);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    /// The stamped frame (`Scope#match_frame`), for the evaluator's scans.
+    pub(crate) fn match_frame(&self) -> Option<&MatchFrame> {
+        self.fields.match_frame.as_deref()
+    }
+
+    /// `Scope#match_rebinding_closure?` (`scope.rb:1365`): this scope's
+    /// frame makes a closure that may rebind its match globals whenever it
+    /// is invoked. False where no body stamped a frame.
+    pub(crate) fn match_rebinding_closure(&self, ast: &rigor_parse::LoweredAst) -> bool {
+        self.fields
+            .match_frame
+            .as_ref()
+            .is_some_and(|frame| frame.matching_closure(ast))
+    }
+
+    /// `Scope#last_line_closure?` (`scope.rb:1371`).
+    pub(crate) fn last_line_closure(&self, ast: &rigor_parse::LoweredAst) -> bool {
+        self.fields
+            .match_frame
+            .as_ref()
+            .is_some_and(|frame| frame.last_line_closure(ast))
     }
 
     /// `Scope#untyped_last_line` (`scope.rb:1308`): keep the binding but

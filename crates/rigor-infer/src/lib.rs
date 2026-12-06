@@ -69,6 +69,7 @@ mod flow_writes;
 mod guard_suppression;
 mod loop_edges;
 mod match_globals;
+mod match_rebinding;
 mod mutation_content;
 mod nilable;
 mod narrowing;

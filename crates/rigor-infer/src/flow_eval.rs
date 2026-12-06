@@ -1445,7 +1445,7 @@ impl<'i> Typer<'i> {
             if name.contains('\u{1f}')
                 && arm_envs.iter().any(|ae| ae.get(name.as_str()).is_none())
             {
-                env.remove(name.as_str());
+                env.remove(&*name);
                 continue;
             }
             // Only names an arm actually CHANGED need the join; a name no arm
@@ -2860,6 +2860,15 @@ impl<'i> Typer<'i> {
                 HashSet::new()
             };
             let use_indexed = !indexed_roots.is_empty();
+            // S11b (#1150): a file whose code touches the frame-local
+            // specials — a `=~` match edge, a `when /re/` clause, a
+            // `MatchWriteNode` carrier, a `$_`/`$~`-family write, or a
+            // `gets`-family reader — needs the evaluator table even with
+            // no loop, exception or indexed write, because the legacy
+            // replay's own last-line and match handling is
+            // reachability-blind (the `if true; else; gets; end` family).
+            let use_specials = crate::evaluator::MATCH_FRAME_SWITCH_DEFAULT
+                && special_globals_census(ast);
             // A retrying begin inside a literal closure still needs the
             // closure-interior decline overlay even though the exception
             // census correctly excludes the construct from the top-level
@@ -2872,7 +2881,7 @@ impl<'i> Typer<'i> {
             });
             let use_exceptions = crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT
                 && (!exceptions.spans.is_empty() || closure_retry);
-            if use_loops || use_exceptions || use_indexed {
+            if use_loops || use_exceptions || use_indexed || use_specials {
                 let evaluation = self.consumer_evaluation(ast, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
                     .table
@@ -2900,6 +2909,7 @@ impl<'i> Typer<'i> {
                         Vec::new()
                     },
                     indexed_roots,
+                    specials: use_specials,
                     closure_written: census.closure_written,
                     def_written_globals: census.def_written_globals,
                     closure_spans: census.closure_spans,
@@ -3508,6 +3518,51 @@ impl<'i> Typer<'i> {
             drop_indexed_narrowings_for(&mut env, &roots);
             for name in &loop_scopes.indexed_roots {
                 scope.materialize_indexed_narrowings_for(name, &mut env);
+            }
+        }
+        // S11b (#1150): the evaluator's frame-local specials — `$_` and the
+        // match-data globals (`$~`, `$&`, `` $` ``, `$'`, `$+`, `$1..$N`) —
+        // replace the legacy replay's answer at every reached site. The
+        // writers are the evaluator's match edges, `when` clauses and
+        // `LastLine.predicate_scopes`; the forgets are the `MatchRebinding`
+        // scans, reachability-aware where the replay is blind; the read
+        // side is `RegexpFolding.fold_last_match` and the direct `$`-reads.
+        // These slots are FRAME-LOCAL (a `def` body writes its own frame's
+        // slot, never its caller's), so a name the site's scope does not
+        // bind is authoritative: the replay's stale binding drops. `$!` /
+        // `$@` / `$?` stay out — the S10 exception splice owns them where
+        // exception constructs exist, and without one no rescue-entry
+        // binding exists to serve.
+        if loop_scopes.specials {
+            for (name, ty) in scope.special_global_entries() {
+                if env.get(name.as_str()).copied() != Some(ty) {
+                    env.insert(std::rc::Rc::from(name.as_str()), ty);
+                }
+            }
+            let stale: Vec<std::rc::Rc<str>> = env
+                .keys()
+                .filter(|name| {
+                    (name.as_ref() == "$_" || crate::scope::is_match_data_global(name))
+                        && scope.global(name).is_none()
+                })
+                .cloned()
+                .collect();
+            for name in stale {
+                env.remove(&*name);
+            }
+            // The thread-local trio — `$!`, `$@`, `$?` — is served
+            // INSERT-only, and only where the S10 exception splice is not
+            // active: these are not frame-local (a `def` body's write IS
+            // visible to its caller), so a name the evaluator's scope does
+            // not bind keeps the replay's answer, and the exception splice
+            // owns the exception-construct sites with its own decline
+            // disciplines.
+            if !exception_site {
+                for (name, ty) in scope.error_info_global_entries() {
+                    if env.get(name.as_str()).copied() != Some(ty) {
+                        env.insert(std::rc::Rc::from(name.as_str()), ty);
+                    }
+                }
             }
         }
         // The splice is not a rebind event in the program — it is a better
@@ -8547,7 +8602,7 @@ impl<'i> Typer<'i> {
             if name.contains('\u{1f}')
                 && arm_envs.iter().any(|ae| ae.get(name.as_str()).is_none())
             {
-                env.remove(name.as_str());
+                env.remove(&*name);
                 continue;
             }
             // Only names an arm actually CHANGED need the join; a name no
@@ -10763,6 +10818,10 @@ pub(crate) struct LoopScopes {
     /// evaluate those interiors (S12), so a use site inside one must not
     /// read a propagated scope as though it were exact.
     closure_spans: Vec<rigor_parse::Span>,
+    /// Whether the S11b (#1150) frame-local-specials splice is active for
+    /// this file — the syntactic census found a writer or reader of `$_`
+    /// or the match globals.
+    specials: bool,
 }
 
 /// Whether `site` is inside or downstream of a top-level exception
@@ -11029,6 +11088,43 @@ fn real_exception_construct(ast: &LoweredAst, id: NodeId) -> bool {
         } => ast.is_rescue_modifier(id),
         _ => false,
     }
+}
+
+/// S11b (#1150): whether any code in the file writes or reads the
+/// frame-local specials the evaluator owns — a `=~`/`!~` call with a regexp
+/// literal operand (the match-edge writer), a `when` condition that is one
+/// (`apply_when_regex_globals`), the `MatchWriteNode` carrier, a `$_` or
+/// `$~`-family write, or a `gets`-family call (a `LastLine.predicate_scopes`
+/// reader). Cheap and syntactic; it only decides whether the evaluator
+/// table is worth building for a file that has no loop, exception or
+/// indexed write.
+fn special_globals_census(ast: &LoweredAst) -> bool {
+    ast.iter().any(|(id, node)| match node {
+        Node::Call {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            matches!(method.as_str(), "gets" | "readline" | "foreach")
+                || ((method == "=~" || method == "!~")
+                    && (receiver.is_some_and(|r| matches!(ast.get(r), Node::RegexpLit { .. }))
+                        || args.iter().any(|&a| matches!(ast.get(a), Node::RegexpLit { .. }))))
+        }
+        Node::When { conditions, .. } => conditions
+            .iter()
+            .any(|&c| matches!(ast.get(c), Node::RegexpLit { .. })),
+        Node::VariableWrite { name, .. } => {
+            name == "$_"
+                || matches!(name.as_str(), "$!" | "$@" | "$?")
+                || crate::scope::is_match_data_global(name)
+        }
+        Node::Statements {
+            kind: StatementsKind::Recovered,
+            ..
+        } => crate::match_rebinding::match_write_call(ast, id).is_some(),
+        _ => false,
+    })
 }
 
 /// Build [`ExceptionCensus`]. `rebinds` and `mutations` are the evaluator's

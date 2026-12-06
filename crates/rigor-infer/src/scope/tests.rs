@@ -426,14 +426,8 @@ fn unions_repeated_or_write_sites() {
 fn shares_the_first_present_match_frame() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    let first = Rc::new(MatchFrame {
-        body: Some(NodeId(1)),
-        parameters: None,
-    });
-    let second = Rc::new(MatchFrame {
-        body: Some(NodeId(1)),
-        parameters: None,
-    });
+    let first = MatchFrame::new(Vec::new());
+    let second = MatchFrame::new(Vec::new());
     r.fields.match_frame = Some(second.clone());
     assert!(Rc::ptr_eq(
         &l.join(&r, &mut t).fields.match_frame.unwrap(),
