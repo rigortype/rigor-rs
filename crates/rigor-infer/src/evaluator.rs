@@ -636,7 +636,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
     fn record_entry(&mut self, node: NodeId, scope: &Scope) {
         if self.record_scopes {
-            self.table.record(node, scope);
+                self.table.record(node, scope);
         }
     }
 
@@ -4364,11 +4364,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             ty = self.interner.bottom();
         }
         // `eval_index_or_write`'s record half, minted on the pre-widening
-        // scope; the insertion below follows the receiver widening, exactly
-        // the reference's order (widening first would drop the very record it
-        // re-adds). A joined position's record is intersected away by the
-        // enclosing `eval_if`/argument merge's `Scope#join`, so no `operand`
-        // gate is needed here.
+        // scope; the insertion follows the receiver widening and the
+        // unmodeled-carrier poison below, exactly the reference's order
+        // (widening first would drop the very record it re-adds). A joined
+        // position's record is intersected away by the enclosing
+        // `eval_if`/argument merge's `Scope#join`, so no `operand` gate is
+        // needed here.
         let indexed_record = self.indexed_or_write_record(node, scope);
         // `IndexedNarrowing.invalidate_chain_after_call`: any direct call
         // against a stable local/ivar root forgets every chain narrowing for
@@ -4419,9 +4420,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             if let Some(name) = root_variable_name(self.ast, *receiver) {
                 post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
             }
-        }
-        if let Some((kind, name, key, stored)) = indexed_record {
-            post_scope = post_scope.with_indexed_narrowing(kind, &name, &key, stored);
         }
         // Index TARGETS store through `[]=` without being `IndexWrite` nodes:
         // `s[0], z = …`, `for s[0] in xs`, and `rescue => s[0]` all mutate the
@@ -4490,6 +4488,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 post_scope = post_scope.with_declined_locals(effects.iter());
                 self.unmodeled_effects.insert(node, effects);
             }
+        }
+        // The unmodeled-carrier block above poisons an `IndexWrite`'s
+        // receiver root (`unstable_receiver_roots_in`), and that poison's
+        // rebind drops the root's slot table. For the one shape S11a models —
+        // a stable local/ivar, one literal key, `||=` — the reference does
+        // NOT lose the root: `eval_index_or_write` widens the receiver and
+        // records the slot on the same scope. Re-apply the record after the
+        // poison so the fact this statement establishes survives.
+        if let Some((kind, name, key, stored)) = indexed_record {
+            post_scope = post_scope.with_indexed_narrowing(kind, &name, &key, stored);
         }
         if unmodeled {
             (ty, post_scope.with_declined())
