@@ -2792,3 +2792,21 @@ fn k5_ladder_compact_write_answers_a_deep_read() {
         Some("M::N::Array")
     );
 }
+
+#[test]
+fn k5_ladder_nested_string_under_rooted_header() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"module Outer\n  class ::Rooted\n    class String\n      def zz = 1\n      end\n    end\nend\n",
+        &core,
+    );
+    assert!(
+        idx.knows_discovered_decl("Rooted::String"),
+        "expected Rooted::String in discovered_decls"
+    );
+    let nesting = recorded(&["Rooted", "Outer"]);
+    assert_eq!(
+        idx.resolve_ladder_name("String", &nesting, Some("Rooted"), false).as_deref(),
+        Some("Rooted::String")
+    );
+}
