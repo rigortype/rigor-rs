@@ -335,11 +335,12 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
                 return;
             }
             if crate::DECL_SITE_NESTING_CONST_SWITCH && constant_path::rooted(&node.constant_path()) {
-                // K4 (#1184), behind `DECL_SITE_NESTING_CONST_SWITCH` (OFF
-                // until K5): a rooted header resets the mutation census's
-                // prefix (`declaration_prefix`), so a mutation inside
-                // `module Outer; class ::Rooted` widens `Rooted::TABLE`,
-                // not the `Outer::Rooted::TABLE` no read resolves.
+                // K4/K5 (#1184/#1185), behind `DECL_SITE_NESTING_CONST_SWITCH`
+                // (ON with the read ladder): a rooted header resets the
+                // mutation census's prefix (`declaration_prefix`), so a
+                // mutation inside `module Outer; class ::Rooted` widens
+                // `Rooted::TABLE`, not the `Outer::Rooted::TABLE` no read
+                // resolves.
                 let saved = std::mem::replace(&mut self.prefix, vec![name]);
                 if let Some(body) = node.body() {
                     self.visit(&body);
@@ -612,9 +613,9 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
             let name = constant_path::qualified_name(header).unwrap_or_default();
             let pushed = !name.is_empty();
             let rooted = constant_path::rooted(header);
-            // K4 (#1184), behind `DECL_SITE_NESTING_CONST_SWITCH` (OFF until
-            // K5): a `::`-rooted header RESETS the census
-            // prefix (`Source::ConstantPath.declaration_prefix` / the
+            // K4/K5 (#1184/#1185), behind `DECL_SITE_NESTING_CONST_SWITCH`
+            // (ON with the read ladder): a `::`-rooted header RESETS the
+            // census prefix (`Source::ConstantPath.declaration_prefix` / the
             // reference's `walk_census_declaration`, `scope_indexer.rb`) —
             // its body's writes key under the header's own name, and the
             // rooted-under-nesting case stops being "uncertain": the

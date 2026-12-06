@@ -2720,3 +2720,75 @@ fn instance_def_params_record_each_site() {
     assert_eq!(params[0].keywords.len(), 1);
     assert!(idx.instance_def_params("Foo", "nope").is_empty());
 }
+
+// --- K5 (#1185): recorded-nesting ladder ---------------------------------
+
+fn recorded(chain: &[&str]) -> crate::const_resolver::Nesting {
+    crate::const_resolver::Nesting::Recorded(chain.iter().map(|s| (*s).to_string()).collect())
+}
+
+#[test]
+fn k5_ladder_rooted_read_asks_the_top_level_alone() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(b"class A::B\n  K = 9\nend\n", &core);
+    let nesting = recorded(&["A::B", "A"]);
+    assert_eq!(idx.resolve_ladder_name("K", &nesting, Some("A::B"), true), None);
+    let (_b, idx) = build_one(b"K = 5\nclass A::B\n  K = 9\nend\n", &core);
+    assert_eq!(
+        idx.resolve_ladder_name("K", &nesting, Some("A::B"), true).as_deref(),
+        Some("K")
+    );
+}
+
+#[test]
+fn k5_ladder_relative_path_joins_rung_and_name() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(b"class A::B\n  K = 9\nend\nmodule A\n  B::K\nend\n", &core);
+    let nesting = recorded(&["A"]);
+    assert_eq!(
+        idx.resolve_ladder_name("B::K", &nesting, Some("A"), false).as_deref(),
+        Some("A::B::K")
+    );
+}
+
+#[test]
+fn k5_ladder_rooted_body_reads_rooted_then_outer() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"K = 1\nmodule Outer\n  class ::Rooted\n    K = \"s\"\n  end\nend\n",
+        &core,
+    );
+    let nesting = recorded(&["Rooted", "Outer"]);
+    assert_eq!(
+        idx.resolve_ladder_name("K", &nesting, Some("Rooted"), false).as_deref(),
+        Some("Rooted::K")
+    );
+}
+
+#[test]
+fn k5_ladder_keeps_the_outer_rung() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"X = 1\nmodule Outer\n  X = \"s\"\n  class ::Rooted\n  end\nend\n",
+        &core,
+    );
+    let nesting = recorded(&["Rooted", "Outer"]);
+    assert_eq!(
+        idx.resolve_ladder_name("X", &nesting, Some("Rooted"), false).as_deref(),
+        Some("Outer::X")
+    );
+}
+
+#[test]
+fn k5_ladder_compact_write_answers_a_deep_read() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"class M::N\n  Array = 1\nend\n",
+        &core,
+    );
+    let nesting = recorded(&["M::N", "M"]);
+    assert_eq!(
+        idx.resolve_ladder_name("Array", &nesting, Some("M::N"), false).as_deref(),
+        Some("M::N::Array")
+    );
+}
