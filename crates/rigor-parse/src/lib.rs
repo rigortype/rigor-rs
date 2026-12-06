@@ -47,8 +47,9 @@ pub use ast::constant_path::{
 /// on the recorded `Module.nesting` ladder. OFF is master's pre-switch
 /// behaviour (the lexical peel).
 ///
-/// The censuses a constant READ consults stay on the peel under
-/// [`DECL_SITE_NESTING_CONST_SWITCH`]: see there.
+/// The censuses a constant READ consults follow the same reset under
+/// [`DECL_SITE_NESTING_CONST_SWITCH`], flipped ON with the K5 read ladder
+/// (#1185).
 ///
 /// The reference has no flag: it is declaration-site everywhere
 /// (`decl_body_context`, `scope_indexer.rb:13475`). The flag exists for the
@@ -56,23 +57,25 @@ pub use ast::constant_path::{
 /// lands with it off.
 pub const DECL_SITE_NESTING_SWITCH: bool = true;
 
-/// K4 (rigor-rs#1184): the rooted-header reset for the censuses a constant
-/// READ consults — the constant-write and mutation censuses
+/// K4/K5 (rigor-rs#1184/#1185): the rooted-header reset for the censuses a
+/// constant READ consults — the constant-write and mutation censuses
 /// (`ast::constants`) and the C5 literal harvest
-/// (`rigor-infer/src/source_index/constants.rs`). OFF until the K5 read
-/// ladder (#1185) lands, which flips it in the same PR as the reads.
+/// (`rigor-infer/src/source_index/constants.rs`). ON with the K5 read
+/// ladder: writes inside `module Outer; class ::Rooted` key as `Rooted::K`,
+/// and the resolver walks `[Rooted, Outer]` so those reads (and the Outer
+/// rung) still resolve.
 ///
-/// The use-site candidate chain (`collect_lexical_scopes`) is one flat
-/// prefix whose rungs are its own prefixes, so it cannot spell the
-/// `[Rooted, Outer]` ladder a read inside `module Outer; class ::Rooted`
-/// walks. Resetting only the WRITE key moved `K = "s"` there to
-/// `Rooted::K`, which no in-body read candidate (`Outer::Rooted::K`,
-/// `Outer::K`, `K`) names, so an outer `K = 1` answered and fired
-/// `undefined method 'upcase' for 1` where the oracle is silent; resetting
-/// the read chain too dropped the `Outer` rung (a toplevel `X` then
-/// shadowed `Outer::X`). Both directions are oracle-silent FPs measured on
-/// the K4 branch, so the write reset waits for the read ladder.
-pub const DECL_SITE_NESTING_CONST_SWITCH: bool = false;
+/// The use-site candidate chain (`collect_lexical_scopes`) stays the flat
+/// peel for K6 callers. ConstantRead uses [`LEXICAL_CONST_READ_SWITCH`].
+pub const DECL_SITE_NESTING_CONST_SWITCH: bool = true;
+
+/// K5 (rigor-rs#1185, epic #1180): route the `ConstantRead` consumers (C1
+/// shadow, C5 literal, qualified literal, typed-write consult) through K1's
+/// `ConstantResolver` — recorded `Module.nesting`, rooted short-circuit to
+/// the top-level candidate alone, compact vs deep spelling, and the
+/// relative-path rung+name walk. ON by default. A switch that fails review
+/// twice lands with it off (#1069).
+pub const LEXICAL_CONST_READ_SWITCH: bool = true;
 
 /// Parse Ruby source with Prism. The borrowed result is lowered into an owned,
 /// `NodeId`-indexed AST ([`ast::lower`]) before inference (ADR-0012).
