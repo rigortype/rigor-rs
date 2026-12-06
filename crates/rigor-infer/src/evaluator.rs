@@ -51,10 +51,38 @@ pub const EXCEPTION_CONSUMERS_SWITCH_DEFAULT: bool = true;
 
 /// Compile-time owner of the F1 S11a switch (#1149): production readers take
 /// an `h[k] ||= v` record from the evaluator's `Scope#indexed_narrowings`
-/// table instead of the legacy flat-env key, per stable root. Default-on like
-/// the earlier consumer switches; the const-false path stays for bisection
-/// while `flow_writes`' producing walker is retired in later S11 slices.
-pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = true;
+/// table instead of the legacy flat-env key, per stable root.
+///
+/// **Default-OFF at landing.** The evaluator's record lifecycle is sound for
+/// the shapes this slice ported and probed (straight-line and `if`/rescue-arm
+/// mints, loop-body declines, `invalidate_after_call`'s element half), and
+/// under the flag the cluster rows moved (#406 #507 #511 #595 #596 all-match,
+/// 1032-1/1032-2 matching). But the splice makes the evaluator's table the
+/// AUTHORITY for a root's records, and three disciplines the legacy
+/// flat-env replay owns positionally are not ported into the evaluator yet,
+/// so flag-on also flipped ten oracle-verified `rigor-cli` check rows:
+///
+/// - the unmodeled-carrier poison (`unstable_receiver_roots_in`,
+///   `captured_writes`) REBINDS its root, and a rebind drops records — but
+///   the reference keeps the OUTER record across a block-body attribute
+///   write (`[1].each { h.default ||= 0 }`; rigor-rs#366's post-block read)
+///   and across a typed-operand/case-guard write. The poison was
+///   calibrated for BINDINGS, where only the block's own scope read them;
+///   as the record authority it over-drops.
+/// - the closure WRITE-BACK rebind is S12 machinery: a block-body INDEX
+///   write (`[1].each { h[:a] ||= "t" }`) drops the outer record in the
+///   reference (rigor-rs#388's write-back rows) while the evaluator, which
+///   does not enter the block, keeps it.
+/// - the retry-edge rebind (#393) and a break-argument's joined mutation
+///   drop records the evaluator's walk still carries.
+///
+/// Per the cluster contract (`docs/agents/review.md` — a `Kind: switch`
+/// slice with a landing-blocking item lands with its switch off, as a
+/// neutral change), the flag lands false: the table, the producer and the
+/// `check_env_at` splice are in place and unit-pinned behind it, the
+/// blocking rows are recorded on epic #1074, and the flag flips on in the
+/// slice that ports the three disciplines above.
+pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = false;
 
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
