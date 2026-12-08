@@ -523,6 +523,11 @@ impl<'i> Typer<'i> {
                 if *dynamic_base {
                     return interner.untyped();
                 }
+                if rigor_parse::LEXICAL_CONST_READ_SWITCH {
+                    return self.type_constant_read_on_ladder(
+                        ast, name, *span, *rooted, interner,
+                    );
+                }
                 // Both the C5 literal-fold and the C1 shadow gate resolve against
                 // the use site's lexical prefix (Ruby constant lookup), so compute
                 // it once. The write-shadow arm additionally matches against the
@@ -2007,6 +2012,205 @@ impl<'i> Typer<'i> {
     // a scalar in a lower scope. That stop must be visible to the caller:
     // falling through to C5 would revive one arm of a union the reference
     // types together.
+    /// K5 (#1185): `ConstantRead` through the recorded nesting ladder.
+    #[allow(clippy::too_many_arguments)]
+    fn type_constant_read_on_ladder(
+        &self,
+        ast: &LoweredAst,
+        name: &str,
+        span: rigor_parse::Span,
+        rooted: bool,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let (nesting, enclosing) = self.constant_read_context(ast, span);
+        let enclosing_s = enclosing.as_deref();
+        match self.scalar_constant_read_ladder(
+            ast, name, &nesting, enclosing_s, rooted, false, interner,
+        ) {
+            ScalarConstantRead::Answer(ty) => return ty,
+            ScalarConstantRead::Stop => return interner.untyped(),
+            ScalarConstantRead::Miss => {}
+        }
+        let resolved = self
+            .source
+            .resolve_ladder_name(name, &nesting, enclosing_s, rooted);
+        if let Some(q) = resolved.as_deref() {
+            if let Some(lit) = self.source.literal_constant_at(q, ast.file_key()) {
+                return self.intern_const_lit(lit, interner);
+            }
+        }
+        let mut deferred_const: Option<TypeId> = None;
+        if let Some(q) = resolved.as_deref() {
+            if let Some(ty) = self.typed_constant_at(ast, q, ast.file_key(), interner) {
+                if q.contains("::") {
+                    return ty;
+                }
+                deferred_const = Some(ty);
+            }
+        }
+        let prefix = self.enclosing_prefix(span);
+        let ns_boundaries = self.enclosing_ns_boundaries(span);
+        // C1 / ancestor preemption stay on the peel + write-namespace gate
+        // (`constant_shadowed_except_toplevel_reopen`). The ladder names a
+        // constant; minting a source Singleton for every hit fired Group.where
+        // / Lib::Logger.spni / Integer.upcase (multiwrite) as UM. type_dot_new
+        // still mints project `.new` from the resolved name.
+        if !name.is_empty()
+            && self.index.knows_toplevel_class(name)
+            && (rooted
+                || (!self.source.constant_shadowed_except_toplevel_reopen(
+                    name,
+                    prefix,
+                    &ns_boundaries,
+                ) && !self.toplevel_answer_preempted(name, prefix, &ns_boundaries)))
+        {
+            if let Some(class) = self.source.class_id(name) {
+                return interner.intern(Type::Singleton(class));
+            }
+        }
+        if name.contains("::")
+            && self.index.knows_qualified_class(name)
+            && !self.source.constant_shadowed(name, prefix)
+            && (rooted || !self.toplevel_answer_preempted(name, prefix, &ns_boundaries))
+        {
+            if let Some(class) = self.source.class_id(name) {
+                return interner.intern(Type::Singleton(class));
+            }
+        }
+        if let Some(ty) = deferred_const {
+            return ty;
+        }
+        if !self
+            .source
+            .constant_write_shadows_ladder(name, &nesting, rooted)
+        {
+            if let Some(ty) =
+                self.constant_for_name_ladder(ast, name, &nesting, enclosing_s, rooted, ast.file_key(), interner)
+            {
+                return ty;
+            }
+        }
+        interner.untyped()
+    }
+
+    /// K5: `constant_for_name` over recorded nesting entries, innermost first.
+    #[allow(clippy::too_many_arguments)]
+    fn constant_for_name_ladder(
+        &self,
+        ast: &LoweredAst,
+        name: &str,
+        nesting: &crate::const_resolver::Nesting,
+        enclosing: Option<&str>,
+        rooted: bool,
+        file: &FileKey,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let bound = |candidate: &str| -> bool {
+            self.source.project_declares_constant(candidate)
+                || self.index.knows_qualified_class(candidate)
+        };
+        if !rooted {
+            if let crate::const_resolver::Nesting::Recorded(chain) = nesting {
+                for entry in chain {
+                    let candidate = format!("{entry}::{name}");
+                    if bound(&candidate) {
+                        return None;
+                    }
+                    if let Some(ty) = self.constant_type_for(&candidate, interner) {
+                        return Some(ty);
+                    }
+                }
+            }
+            if let Some(prefix) = enclosing.filter(|p| !p.is_empty()) {
+                let hit = self.agreed_ancestor_hit(prefix, |scopes| {
+                    self.first_ancestor_hit(ast, scopes, name, file, interner)
+                });
+                match hit {
+                    Some((_, AncestorHit::Answer(ty))) => return Some(ty),
+                    Some((_, AncestorHit::HardStop | AncestorHit::Stop)) => return None,
+                    None => {}
+                }
+            }
+        }
+        if bound(name) {
+            return None;
+        }
+        self.constant_type_for(name, interner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scalar_constant_read_ladder(
+        &self,
+        ast: &LoweredAst,
+        name: &str,
+        nesting: &crate::const_resolver::Nesting,
+        enclosing: Option<&str>,
+        rooted: bool,
+        foreign: bool,
+        interner: &mut Interner,
+    ) -> ScalarConstantRead {
+        if self.const_rvalue_typing.get() != 0 || !self.source.has_scalar_const_write(name, foreign) {
+            return ScalarConstantRead::Miss;
+        }
+        fn finish(hit: Option<AncestorHit>) -> ScalarConstantRead {
+            match hit {
+                Some(AncestorHit::Answer(ty)) => ScalarConstantRead::Answer(ty),
+                Some(AncestorHit::HardStop) => ScalarConstantRead::Stop,
+                Some(AncestorHit::Stop) => ScalarConstantRead::Miss,
+                None => ScalarConstantRead::Miss,
+            }
+        }
+        let mut candidate = |key: &str| {
+            if self.source.project_declares_constant(key)
+                || self.index.knows_qualified_class(key)
+                || self.index.knows_toplevel_class(key)
+            {
+                return Some(AncestorHit::Stop);
+            }
+            match self.source.scalar_const_write(key, ast.file_key(), foreign) {
+                crate::source_index::ScalarConstWrite::Value(write) => {
+                    let ty = self.intern_const_write_literal(write, interner);
+                    return Some(AncestorHit::Answer(ty));
+                }
+                crate::source_index::ScalarConstWrite::Stop => return Some(AncestorHit::HardStop),
+                crate::source_index::ScalarConstWrite::Miss => {}
+            }
+            if self.source.exact_path_const_write_key_contains(key) {
+                return Some(AncestorHit::HardStop);
+            }
+            if self.source.exact_const_write_key_contains(key) {
+                return Some(AncestorHit::Stop);
+            }
+            if self.constant_type_for(key, interner).is_some() {
+                return Some(AncestorHit::Stop);
+            }
+            None
+        };
+        if rooted {
+            return finish(candidate(name));
+        }
+        if let crate::const_resolver::Nesting::Lost = nesting {
+            return ScalarConstantRead::Miss;
+        }
+        if let crate::const_resolver::Nesting::Recorded(chain) = nesting {
+            for entry in chain {
+                if let Some(hit) = candidate(&format!("{entry}::{name}")) {
+                    return finish(Some(hit));
+                }
+            }
+        }
+        if let Some(prefix) = enclosing.filter(|p| !p.is_empty()) {
+            if let Some((_, hit)) = self.agreed_ancestor_hit(prefix, |scopes| {
+                scopes.iter().find_map(|owner| {
+                    candidate(&format!("{owner}::{name}")).map(|hit| (owner.clone(), hit))
+                })
+            }) {
+                return finish(Some(hit));
+            }
+        }
+        finish(candidate(name))
+    }
+
     fn scalar_constant_read(
         &self,
         ast: &LoweredAst,
@@ -2636,32 +2840,80 @@ impl<'i> Typer<'i> {
         // TOPLEVEL reopen keeps the mint (`class Integer; end;
         // Integer.new(1).zzz` still fires, both engines).
         if let Node::ConstantRead { span, .. } = ast.get(receiver) {
-            let use_prefix = self.enclosing_prefix(*span);
-            let use_boundaries = self.enclosing_ns_boundaries(*span);
-            if self
-                .source
-                .literal_constant_bounded(name, use_prefix, &use_boundaries, ast.file_key())
-                .is_some()
-            {
-                return None;
-            }
-            if self
-                .source
-                .constant_shadowed_except_toplevel_reopen(name, use_prefix, &use_boundaries)
-            {
-                return None;
-            }
-            // rigor-rs#288/#817: a nested project `module Foo; module
-            // Digest; class SHA256` makes `Digest::SHA256.new` inside `Foo`
-            // a `Foo::Digest::SHA256`, and an `include Lib` with a project
-            // `Lib::Logger` makes `Logger.new` a `Lib::Logger`. The oracle is
-            // silent on `.spni` there. The whole-name gate above keys the
-            // spelling at its lexical scopes only and misses both; this one
-            // follows the reference's ladder above its top-level rung. A
-            // `::`-rooted read names the root and is never preempted.
             let rooted = matches!(ast.get(receiver), Node::ConstantRead { rooted: true, .. });
-            if !rooted && self.toplevel_answer_preempted(name, use_prefix, &use_boundaries) {
-                return None;
+            if rigor_parse::LEXICAL_CONST_READ_SWITCH {
+                let (nesting, enclosing) = self.constant_read_context(ast, *span);
+                let enclosing_s = enclosing.as_deref();
+                let resolved =
+                    self.source
+                        .resolve_ladder_name(name, &nesting, enclosing_s, rooted);
+                if let Some(q) = resolved.as_deref() {
+                    if self.source.literal_constant_at(q, ast.file_key()).is_some() {
+                        return None;
+                    }
+                    // A namespaced PROJECT CLASS (`Inner` → `Outer::Inner`) is
+                    // the mint target, not a core-shadow decline. A namespaced
+                    // write still declines the mint.
+                    // Nested `class String` under a rooted header (920-5):
+                    // minting core String FPs; minting the nested class
+                    // fires `bogus` the oracle stays silent on. Dynamic.
+                    if q.contains("::")
+                        && !rooted
+                        && self.index.knows_toplevel_class(name)
+                        && self.source.knows_discovered_decl(q)
+                    {
+                        return None;
+                    }
+                    if let Some(class_id) = self.source.class_id(q) {
+                        return Some(interner.intern(Type::Nominal {
+                            class: class_id,
+                            args: vec![],
+                        }));
+                    }
+                    if self.source.knows_discovered_decl(q)
+                        || self.source.knows_discovered_class(q)
+                        || self.source.knows_discovered_meta_new(q)
+                    {
+                        // Meta-new / discovered class without a source id:
+                        // fall through and mint the as-written name (sig-gen
+                        // qualifies it). A namespaced WRITE still declines.
+                    } else if crate::SourceIndex::ladder_shadows_core(Some(q)) {
+                        return None;
+                    }
+                }
+                let use_prefix = self.enclosing_prefix(*span);
+                let use_boundaries = self.enclosing_ns_boundaries(*span);
+                if !rooted && self.toplevel_answer_preempted(name, use_prefix, &use_boundaries) {
+                    return None;
+                }
+            } else {
+                let use_prefix = self.enclosing_prefix(*span);
+                let use_boundaries = self.enclosing_ns_boundaries(*span);
+                if self
+                    .source
+                    .literal_constant_bounded(name, use_prefix, &use_boundaries, ast.file_key())
+                    .is_some()
+                {
+                    return None;
+                }
+                if self.source.constant_shadowed_except_toplevel_reopen(
+                    name,
+                    use_prefix,
+                    &use_boundaries,
+                ) {
+                    return None;
+                }
+                // rigor-rs#288/#817: a nested project `module Foo; module
+                // Digest; class SHA256` makes `Digest::SHA256.new` inside `Foo`
+                // a `Foo::Digest::SHA256`, and an `include Lib` with a project
+                // `Lib::Logger` makes `Logger.new` a `Lib::Logger`. The oracle is
+                // silent on `.spni` there. The whole-name gate above keys the
+                // spelling at its lexical scopes only and misses both; this one
+                // follows the reference's ladder above its top-level rung. A
+                // `::`-rooted read names the root and is never preempted.
+                if !rooted && self.toplevel_answer_preempted(name, use_prefix, &use_boundaries) {
+                    return None;
+                }
             }
         }
 

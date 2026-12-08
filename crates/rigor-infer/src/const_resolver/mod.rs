@@ -8,11 +8,12 @@
 //!   segment-wise path walk at the NAME level — which qualified constant Ruby
 //!   reads — behind a namespace-oracle trait.
 //!
-//! Both are `Kind: neutral`: nothing production consumes them yet. K3
-//! migrates the five hand-rolled constant-path copies onto `rigor_parse`'s
-//! `constant_path` module (also added by this slice); K4/K7 switch the census
-//! writers and the ancestor rung; K9 adds the `WRITTEN_CANDIDATE` stop's
-//! replacement.
+//! K3 migrated the five hand-rolled constant-path copies onto `rigor_parse`'s
+//! `constant_path` module. K4 switched the method/ancestry census writers.
+//! K5 (#1185) is the first production consumer of the resolver: ConstantRead
+//! (C1 / C5 / qualified literal / typed-write consult) behind
+//! `LEXICAL_CONST_READ_SWITCH`. K7 switches the ancestor rung; K9 adds the
+//! `WRITTEN_CANDIDATE` stop's replacement.
 
 pub mod nesting;
 pub mod resolver;

@@ -21,9 +21,8 @@
 //! contract is that a lost chain stays lost rather than inventing a name Ruby
 //! never had (#1521 item 3).
 //!
-//! Nothing production reads this type yet. The oracle trait is the seam the
-//! later slices implement over `SourceIndex` and RBS; K1 ships a `MapOracle`
-//! for tests only.
+//! K5 wires a `SourceIndex` oracle for the lexical read consumers. The test
+//! `MapOracle` remains for the name-level unit table.
 
 use crate::const_resolver::nesting::Nesting;
 

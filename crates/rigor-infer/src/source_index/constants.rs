@@ -7,6 +7,10 @@ use rigor_index::CoreIndex;
 use rigor_parse::{ConstWrite, ConstWriteLiteral, FileKey, LoweredAst, Node, NodeId};
 use rigor_types::{Scalar, ShapeKey};
 
+use crate::const_resolver::{
+    ConstantOracle, ConstantResolver, Nesting, OracleAnswer, Query, Resolution,
+};
+
 use super::{qualify, ConstLit, HarvestedConst, HarvestedConstWrite, SourceIndex, TypedConstWrite};
 
 pub(crate) struct ScalarWrite {
@@ -721,6 +725,58 @@ impl SourceIndex {
             })
     }
 
+    /// K5 (#1185): the qualified name K1's resolver reads for `spelling` at
+    /// this nesting, or `None`. The oracle is the project's own constants
+    /// (literals, typed writes, write-census names, class/module decls) —
+    /// not RBS — so a miss leaves the singleton / `constant_for_name` rungs
+    /// to answer a core name. A `WRITTEN_CANDIDATE` is reported as a name
+    /// too: the caller types it or stops, and must not fall through to a
+    /// shallower rung.
+    pub(crate) fn resolve_ladder_name(
+        &self,
+        spelling: &str,
+        nesting: &Nesting,
+        enclosing: Option<&str>,
+        rooted: bool,
+    ) -> Option<String> {
+        let oracle = LadderOracle { source: self };
+        let resolver = ConstantResolver::new(&oracle);
+        match resolver.resolve(&Query::new(spelling, rooted, nesting, enclosing)) {
+            Some(Resolution::Known(name) | Resolution::Written(name)) => Some(name),
+            Some(Resolution::Stopped) | None => None,
+        }
+    }
+
+    /// K5: a namespaced project hit on the ladder shadows the core singleton;
+    /// a bare (top-level) hit is a reopen or a top-level write and does not.
+    pub(crate) fn ladder_shadows_core(resolved: Option<&str>) -> bool {
+        resolved.is_some_and(|name| name.contains("::"))
+    }
+
+    /// K5: the write-census stop over recorded nesting entries (rooted reads
+    /// consult the as-written name alone).
+    pub(crate) fn constant_write_shadows_ladder(
+        &self,
+        name: &str,
+        nesting: &Nesting,
+        rooted: bool,
+    ) -> bool {
+        if rooted {
+            return self.constant_write_candidates.contains(name);
+        }
+        if self.constant_write_candidates.contains(name) {
+            return true;
+        }
+        match nesting {
+            Nesting::Recorded(chain) => chain.iter().any(|entry| {
+                self.constant_write_candidates
+                    .contains(&format!("{entry}::{name}"))
+            }),
+            Nesting::Lost => false,
+            Nesting::Absent => false,
+        }
+    }
+
     /// Whether the project defines a constant named `name` ANYWHERE (toplevel,
     /// nested, or as a discovered class/module) — the scope-INDEPENDENT
     /// companion to [`Self::constant_shadowed`]. Used by `type_dot_new`'s
@@ -734,6 +790,37 @@ impl SourceIndex {
         self.toplevel_constants.contains(name)
             || self.nested_constant_namespaces.contains_key(name)
             || self.classes.contains_key(name)
+    }
+}
+
+/// K5 production oracle: which qualified names the project itself binds.
+/// RBS / core names stay off this seam so the singleton and
+/// `constant_for_name` rungs still own them.
+struct LadderOracle<'a> {
+    source: &'a SourceIndex,
+}
+
+impl ConstantOracle for LadderOracle<'_> {
+    fn constant(&self, candidate: &str) -> Option<OracleAnswer> {
+        if self.source.qualified_literal_constants.contains_key(candidate)
+            || self.source.qualified_typed_const_writes.contains_key(candidate)
+            || self.source.constant_write_candidates.contains(candidate)
+            || self.source.knows_discovered_decl(candidate)
+        {
+            return Some(OracleAnswer::Known);
+        }
+        // Exact toplevel class only. Do NOT use `project_declares_constant`'s
+        // walk-gap `classes.contains_key(leaf)` fallback: that makes every
+        // `<anything>::Bar` look declared once a toplevel `class Bar` exists,
+        // so `Bar.new` inside `class Foo` resolved as `Foo::Bar`.
+        if !candidate.contains("::") && self.source.toplevel_constants.contains(candidate) {
+            return Some(OracleAnswer::Known);
+        }
+        None
+    }
+
+    fn namespace_known(&self, name: &str) -> bool {
+        self.source.knows_discovered_decl(name) || self.source.knows_discovered_class(name)
     }
 }
 
@@ -845,8 +932,8 @@ pub(crate) fn collect_literal_constants(
             // entry, not `Float` + `Sub` (rigor-rs#878 review; see
             // [`collect_lexical_scopes`]).
             //
-            // K4 (#1184), behind `DECL_SITE_NESTING_CONST_SWITCH` (OFF until
-            // the K5 read ladder): a `::`-rooted header RESETS the
+            // K4/K5 (#1184/#1185), behind `DECL_SITE_NESTING_CONST_SWITCH`
+            // (ON with the read ladder): a `::`-rooted header RESETS the
             // harvest prefix (`Source::ConstantPath.declaration_prefix`,
             // the reference's `walk_typed_declaration?`): `K = 9` inside
             // `module Outer; class ::Rooted` files under `Rooted::K`, a
