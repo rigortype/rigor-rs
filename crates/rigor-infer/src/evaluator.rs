@@ -107,6 +107,13 @@ pub const MUTATION_CONTENT_SWITCH_DEFAULT: bool = true;
 /// `apply_element_read`. Do not flip `INDEXED_NARROWING_SWITCH_DEFAULT`.
 pub const ELEMENT_READ_SWITCH_DEFAULT: bool = true;
 
+/// F1 S11e (#1153): alias-mutation floor on Scope. The evaluator is the
+/// producer (`AliasMutationFloor.floor_after_call` over copy links →
+/// `with_mutated_local`) and `check_env_at` splices the floored aliases.
+/// Default ON per the slice contract; `false` restores master's legacy
+/// `floor_alias_linked` replay. Do not flip `INDEXED_NARROWING_SWITCH_DEFAULT`.
+pub const ALIAS_FLOOR_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -3286,24 +3293,53 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         span: Span,
         part_only: bool,
     ) -> Scope {
-        let mut out = self.widen_variable_binding(scope, name, method, arg_types);
+        let out = self.widen_variable_binding(scope, name, method, arg_types);
+        self.floor_alias_copies(out, name, method, span, part_only)
+    }
+
+    /// Upstream `AliasMutationFloor.floor_after_call` over the copy-link
+    /// slice (`alias_reach`): every local that may hold `name`'s object
+    /// takes one unknown store. The named receiver itself is excluded —
+    /// its precise widening already ran. `part_only` is the element-path
+    /// gate (`f[0] << 2` floors a copy only when that copy can hold a
+    /// mutable element). A mixed receiver (`non_floorable`) and an
+    /// argument that never ran (`unevaluated_operand`) write nothing.
+    fn floor_alias_copies(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        method: &str,
+        span: Span,
+        part_only: bool,
+    ) -> Scope {
+        if !ALIAS_FLOOR_SWITCH_DEFAULT || self.unevaluated_operand > 0 {
+            return scope;
+        }
         // `non_floorable` marks a mixed receiver (`(c ? f : @a) << x`)
         // upstream cannot attribute. A DIRECT sigilled receiver is not that
         // case for the slice's keyed adjacency: the sigil write is exactly
         // what handed the local's object on, so the mutation must reach it.
-        if self.indexed.non_floorable.contains(&span) && !name.starts_with('@') && !name.starts_with('$') {
-            return out;
+        if self.indexed.non_floorable.contains(&span)
+            && !name.starts_with('@')
+            && !name.starts_with('$')
+        {
+            return scope;
         }
         if !MUTATOR_METHODS.contains(&method) {
-            return out;
+            return scope;
         }
         let reached = crate::flow_writes::alias_reach_memo(self.ast, &self.indexed, name, span);
         if reached.is_empty() {
-            return out;
+            return scope;
         }
-        let unknown_args = self
-            .typer
-            .unknown_store_arg_types(self.ast, &self.indexed, span, method, self.interner);
+        let unknown_args = self.typer.unknown_store_arg_types(
+            self.ast,
+            &self.indexed,
+            span,
+            method,
+            self.interner,
+        );
+        let mut out = scope;
         for other in reached.iter() {
             let Some(pre) = variable_binding(&out, other) else {
                 continue;
@@ -3325,7 +3361,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.typer.gradual_content(self.interner, widened)
             };
             if floored != pre {
-                out = rebind_variable(&out, other, floored);
+                out = rebind_mutated_variable(&out, other, floored);
             }
         }
         out
@@ -3604,7 +3640,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         post_scope: Scope,
         arg_types: &[Option<TypeId>],
     ) -> Scope {
-        if !ELEMENT_READ_SWITCH_DEFAULT || self.unevaluated_operand > 0 {
+        if self.unevaluated_operand > 0 {
             return post_scope;
         }
         let span = self.ast.get(node).span();
@@ -3619,20 +3655,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             Node::Call { method, .. } => send.unwrap_or_else(|| method.clone()),
             _ => return post_scope,
         };
-        let args = arg_types.get(offset..).unwrap_or(arg_types);
-        let Some(binding) = post_scope.local(&name) else {
-            return post_scope;
-        };
-        let Some(widened) = self.typer.widen_through_path(
-            binding,
-            &steps,
-            &method,
-            args,
-            self.interner,
-        ) else {
-            return post_scope;
-        };
-        post_scope.with_mutated_local(&name, widened)
+        let mut post = post_scope;
+        if ELEMENT_READ_SWITCH_DEFAULT {
+            let args = arg_types.get(offset..).unwrap_or(arg_types);
+            if let Some(binding) = post.local(&name) {
+                if let Some(widened) = self.typer.widen_through_path(
+                    binding,
+                    &steps,
+                    &method,
+                    args,
+                    self.interner,
+                ) {
+                    post = post.with_mutated_local(&name, widened);
+                }
+            }
+        }
+        // S11e: `f[0] << 2` names no bare-local receiver, so the named
+        // `floor_after_call` path never sees `f`. The element-read root is
+        // the object a copy `g = f` shares; floor those copies as PART.
+        self.floor_alias_copies(post, &name, &method, span, true)
     }
 
     /// `synthesised_write?` (statement_evaluator.rb:1395): a collection
@@ -4886,11 +4927,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if let Node::Call {
             receiver: Some(receiver),
             method,
+            span,
             ..
         } = self.ast.get(node)
         {
             if let Some(name) = root_variable_name(self.ast, *receiver) {
-                post_scope = self.widen_variable_binding(post_scope, &name, method, &[]);
+                post_scope = self.widen_variable_binding_at(
+                    post_scope, &name, method, &[], *span, false,
+                );
             }
         }
         if ELEMENT_READ_SWITCH_DEFAULT {
@@ -7360,6 +7404,62 @@ end
             }
             other => panic!("inner should stay Tuple[1], got {other:?}"),
         }
+    }
+
+    /// S11e: a copy `g = f` shares `f`'s object, so `f << 2` floors `g`
+    /// (`AliasMutationFloor.floor_after_call`). The copy must not keep
+    /// `Tuple[1]`.
+    #[test]
+    fn alias_copy_is_floored_after_named_mutator() {
+        let (interner, ast, evaluation) =
+            evaluate_source("f = [1]\ng = f\nf << 2\ng.nope\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "g", 0)
+            .expect("g bound at the nope receiver");
+        assert!(
+            !matches!(interner.get(ty), Type::Tuple(_)),
+            "g should be floored off Tuple[1], got {:?}",
+            interner.get(ty)
+        );
+        assert!(
+            has_nominal(&interner, ty, "Array", &CoreIndex::new())
+                || matches!(interner.get(ty), Type::Union(_)),
+            "g floored to an Array carrier, got {:?}",
+            interner.get(ty)
+        );
+    }
+
+    /// S11e / rigor-rs#600: `f[0] << 2` mutates an element of the shared
+    /// object, so the copy `g = f` is floored as PART.
+    #[test]
+    fn alias_copy_is_floored_after_element_read_mutator() {
+        let (interner, ast, evaluation) =
+            evaluate_source("f = [[1]]\ng = f\nf[0] << 2\ng.nope\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "g", 0)
+            .expect("g bound at the nope receiver");
+        assert!(
+            !matches!(interner.get(ty), Type::Tuple(_)),
+            "g should be floored off [[1]], got {:?}",
+            interner.get(ty)
+        );
+    }
+
+    /// S11e: a certainly-nil safe-nav never evaluates its arguments, so
+    /// `f << 2` inside `x&.foo(...)` must not floor the copy `g`.
+    #[test]
+    fn nil_safe_nav_does_not_floor_alias_copy_in_arg() {
+        let (interner, ast, evaluation) =
+            evaluate_source("f = [1]\ng = f\nx = nil\nx&.foo(f << 2)\ng.nope\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "g", 0)
+            .expect("g bound at the nope receiver");
+        let Type::Tuple(elems) = interner.get(ty) else {
+            panic!("expected Tuple still, got {:?}", interner.get(ty));
+        };
+        assert_eq!(elems.len(), 1);
+        assert!(
+            has_constant_int(&interner, elems[0], 1),
+            "g still [1], got {:?}",
+            interner.get(elems[0])
+        );
     }
 
 }
