@@ -196,6 +196,20 @@ impl ScopedEnv {
     ) -> std::borrow::Cow<'a, rigor_infer::TypeEnv> {
         use std::borrow::Cow;
         if self.in_method_body(site) {
+            // S11c (#1151): the innermost method body holding the site —
+            // the mutation-content splice serves only the names THAT
+            // method mutates (`CaseConditionWrite`'s innermost-def
+            // discipline; a name a different method of the file mutates
+            // belongs to that method's local scope).
+            let def = self
+                .method_bodies
+                .iter()
+                .copied()
+                .filter(|d| span_within(site, *d))
+                .min_by_key(|d| d.1 - d.0);
+            if let Some(env) = self.flow.method_body_mutation_env(site, def, interner) {
+                return Cow::Owned(env);
+            }
             return Cow::Borrowed(&self.empty);
         }
         let env = typer.check_env_at(ast, &self.flow, site, interner);

@@ -1507,6 +1507,12 @@ impl MatchFrame {
         })
     }
 
+    /// The body this frame runs, which issue #2555's escape scan reads
+    /// (`ConstructionEscape.escaped?`).
+    pub(crate) fn body(&self) -> &[NodeId] {
+        &self.body
+    }
+
     fn each_body_stmt(&self, f: impl FnMut(NodeId) -> bool) -> bool {
         self.body.iter().copied().any(f)
     }

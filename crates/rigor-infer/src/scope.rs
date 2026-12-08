@@ -175,10 +175,16 @@ struct DeclarationMarks {
     global_copies: HashMap<Name, Vector<Name>>,
 }
 
+/// `Scope#construction_fact?` (scope.rb:532): what the engine knows about
+/// how the object bound to a LOCAL was made, as opposed to what its type
+/// says about its contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ConstructionFact {
+pub(crate) enum ConstructionFact {
+    /// The engine built the object itself (a collection literal, or a core
+    /// `Array.new` / `Hash.new` / `Set.new` / `X[]` constructor).
     Synthesised,
     Defaulted,
+    /// A content-adder store has grown the carrier since construction.
     Grown,
 }
 
@@ -473,11 +479,51 @@ impl Scope {
         env
     }
 
+    /// `Scope#construction_fact?` (scope.rb:532). Locals only.
+    pub(crate) fn construction_fact(&self, name: &str, fact: ConstructionFact) -> bool {
+        self.fields
+            .construction_facts
+            .get(name)
+            .is_some_and(|facts| facts.contains(&fact))
+    }
+
+    /// `Scope#with_construction_fact` (scope.rb:537). Applied AFTER the
+    /// `with_local` that binds the value, which drops any fact the old
+    /// binding held.
+    pub(crate) fn with_construction_fact(&self, name: &str, fact: ConstructionFact) -> Self {
+        if self.construction_fact(name, fact) {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields
+            .construction_facts
+            .entry(name.into())
+            .or_default()
+            .insert(fact);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// `Scope#with_local` / `bind_local` (scope.rb:577–611): bind the local
     /// and run every rebind invalidation. A write is not a mutation of the old
     /// object, so provenance, facts and narrowings rooted at the old binding do
     /// not survive it.
     pub(crate) fn with_local(&self, name: &str, ty: TypeId) -> Self {
+        self.bind_local(name, ty, false)
+    }
+
+    /// `Scope#with_mutated_local` (scope.rb:930): rebind `name` for an
+    /// in-place mutation of the object it already holds. Construction facts,
+    /// declaration-sourced marks and optimistic marks stay — the binding still
+    /// names the same object. Indexed / chain narrowings, origins and the
+    /// published-constant mark still drop, matching `bind_local(keep_marks: true)`.
+    pub(crate) fn with_mutated_local(&self, name: &str, ty: TypeId) -> Self {
+        self.bind_local(name, ty, true)
+    }
+
+    fn bind_local(&self, name: &str, ty: TypeId, keep_marks: bool) -> Self {
         let name: Name = name.into();
         let mut fields = self.fields.clone();
         let names = vec![name.clone()];
@@ -485,6 +531,7 @@ impl Scope {
             &mut fields,
             &|candidate| *candidate == name,
             &names,
+            keep_marks,
         );
         fields.locals.insert(name, ty);
         Self {
@@ -1219,7 +1266,7 @@ impl ScopeFields {
         // with_local / bind_local (scope.rb:577–611). Batch the invalidations
         // rather than scanning the facts and narrowings for each missing name,
         // through the same helper a single local write uses.
-        Self::invalidate_rebound_locals(&mut augmented, &missing, &names);
+        Self::invalidate_rebound_locals(&mut augmented, &missing, &names, false);
         for name in names {
             augmented.locals.insert(name, nil);
         }
@@ -1234,6 +1281,7 @@ impl ScopeFields {
         fields: &mut Self,
         missing: &dyn Fn(&Name) -> bool,
         names: &[Name],
+        keep_marks: bool,
     ) {
         let missing_var = |var: &Var| matches!(var, Var::Local(name) if missing(name));
         fields.fact_store.retain(|fact| {
@@ -1251,27 +1299,29 @@ impl ScopeFields {
             .retain(|key, _| !missing_var(&key.receiver));
         for name in names {
             let local = Var::Local(name.clone());
-            let had_declaration_mark = fields.declaration_sourced.sourced.contains(&local)
-                || fields.declaration_sourced.gradual_narrowings.contains(name);
-            fields.declaration_sourced.sourced.remove(&local);
-            fields.declaration_sourced.gradual_narrowings.remove(name);
-            // scope.rb:3153 — `[:global_copy, name, …]` records sit beside a
-            // declaration mark, so they drop only when such a mark was there.
-            if had_declaration_mark {
-                fields.declaration_sourced.global_copies.remove(name);
+            if !keep_marks {
+                let had_declaration_mark = fields.declaration_sourced.sourced.contains(&local)
+                    || fields.declaration_sourced.gradual_narrowings.contains(name);
+                fields.declaration_sourced.sourced.remove(&local);
+                fields.declaration_sourced.gradual_narrowings.remove(name);
+                // scope.rb:3153 — `[:global_copy, name, …]` records sit beside a
+                // declaration mark, so they drop only when such a mark was there.
+                if had_declaration_mark {
+                    fields.declaration_sourced.global_copies.remove(name);
+                }
+                fields.construction_facts.remove(name);
+                fields.optimistic_locals.remove(name);
+                // A fresh write can re-establish exact evidence for the new
+                // binding. The evaluator re-marks the name when the RHS itself
+                // depended on poisoned evidence or the write carrier was only
+                // partially modelled. A mutation keeps the poison: same object.
+                fields.declined_locals.remove(name);
             }
             fields.published_constant_sourced.remove(&local);
-            fields.construction_facts.remove(name);
             fields.local_origins.remove(name);
-            fields.optimistic_locals.remove(name);
             fields
                 .bot_guard_classes
                 .remove(&BotGuardKey::Local(name.clone()));
-            // A fresh write can re-establish exact evidence for the new
-            // binding. The evaluator re-marks the name when the RHS itself
-            // depended on poisoned evidence or the write carrier was only
-            // partially modelled.
-            fields.declined_locals.remove(name);
         }
     }
 }

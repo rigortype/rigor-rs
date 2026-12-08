@@ -31,7 +31,7 @@ use crate::{
     narrowing::{
         Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope, written_variables,
     },
-    scope::{ChainReceiverKind, Scope, combinator_union},
+    scope::{ChainReceiverKind, ConstructionFact, Scope, combinator_union},
     version_guard,
 };
 
@@ -92,6 +92,13 @@ pub const INDEXED_NARROWING_SWITCH_DEFAULT: bool = false;
 /// the evaluator's bindings at reached sites. Default ON per the slice
 /// contract; `false` restores master's legacy behaviour byte-for-byte.
 pub const MATCH_FRAME_SWITCH_DEFAULT: bool = true;
+
+/// F1 S11c (#1151): content join and mutation state on Scope. The evaluator
+/// is the producer (`with_mutated_local`, construction facts, mutator
+/// argument types fed to `join_mutation_content`) and `check_env_at` splices
+/// the mutated bindings. Default ON per the slice contract; `false` restores
+/// master's legacy behaviour byte-for-byte.
+pub const MUTATION_CONTENT_SWITCH_DEFAULT: bool = true;
 
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
@@ -751,6 +758,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     && (!scope.local_declined(&name) || rhs_writes_name);
                 if rhs_reads_poisoned || rhs_poisoned_name {
                     next = next.with_declined_local(&name);
+                }
+                if MUTATION_CONTENT_SWITCH_DEFAULT
+                    && self.synthesised_write(value, rhs, &name, scope)
+                {
+                    next = next.with_construction_fact(&name, ConstructionFact::Synthesised);
                 }
                 (rhs, next)
             }
@@ -3544,13 +3556,85 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let Some(binding) = variable_binding(&scope, name) else {
             return scope;
         };
-        let Some(widened) = self
-            .typer
-            .widen_mutated_binding(binding, method, arg_types, self.interner)
-        else {
+        let synthesised = MUTATION_CONTENT_SWITCH_DEFAULT
+            && !name.starts_with('@')
+            && !name.starts_with('$')
+            && scope.construction_fact(name, ConstructionFact::Synthesised);
+        let Some(widened) = self.typer.widen_mutated_carrier(
+            binding,
+            method,
+            arg_types,
+            self.interner,
+            synthesised,
+        ) else {
             return scope;
         };
-        rebind_variable(&scope, name, widened)
+        if MUTATION_CONTENT_SWITCH_DEFAULT {
+            rebind_mutated_variable(&scope, name, widened)
+        } else {
+            rebind_variable(&scope, name, widened)
+        }
+    }
+
+    /// `synthesised_write?` (statement_evaluator.rb:1395): a collection
+    /// literal or core constructor whose local may not escape.
+    fn synthesised_write(
+        &self,
+        value: NodeId,
+        rhs: TypeId,
+        name: &str,
+        scope: &Scope,
+    ) -> bool {
+        let Some(class_name) = self.constructed_carrier_class(rhs) else {
+            return false;
+        };
+        if !self.synthesised_construction(value, class_name) {
+            return false;
+        }
+        let Some(frame) = scope.match_frame() else {
+            return false;
+        };
+        !construction_escaped(self.typer.source, self.ast, frame.body(), name, class_name)
+    }
+
+    fn synthesised_construction(&self, value: NodeId, class_name: &str) -> bool {
+        match self.ast.get(value) {
+            Node::ArrayLit { .. } => class_name == "Array",
+            Node::HashLit { .. } => class_name == "Hash",
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                ..
+            } if method == "new" || method == "[]" => {
+                // `core_constructor_call?` (statement_evaluator.rb:1414):
+                // the constant receiver must resolve to the core class
+                // itself — a qualified path lowers with its full spelling
+                // (`Admin::Set`), so a spelling match on the full name
+                // admits only the core class's own constructor.
+                matches!(
+                    self.ast.get(*receiver),
+                    Node::ConstantRead { name, .. } if name.as_str() == class_name
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// `constructed_carrier_class` (statement_evaluator.rb:1423).
+    fn constructed_carrier_class(&self, ty: TypeId) -> Option<&'static str> {
+        match self.interner.get(ty) {
+            Type::Tuple(_) => Some("Array"),
+            Type::HashShape(_, _) => Some("Hash"),
+            Type::Nominal { class, .. } => {
+                match self.typer.index.class_name_for_id(*class) {
+                    Some("Array") => Some("Array"),
+                    Some("Hash") => Some("Hash"),
+                    Some("Set") => Some("Set"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// `for` writes no fixpoint, so UntypedRejoin reads the collection/body as
@@ -4726,11 +4810,39 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         if let Node::IndexWrite {
             receiver: Some(receiver),
+            indices,
+            value,
             ..
         } = self.ast.get(node)
         {
-            if let Some(name) = root_variable_name(self.ast, *receiver) {
-                post_scope = self.widen_variable_binding(post_scope, &name, "[]=", &[]);
+            let (receiver, indices, value) = (*receiver, indices.clone(), *value);
+            if let Some(name) = root_variable_name(self.ast, receiver) {
+                let arg_types: Vec<Option<TypeId>> = if MUTATION_CONTENT_SWITCH_DEFAULT {
+                    let mut args: Vec<Option<TypeId>> = indices
+                        .iter()
+                        .map(|&index| {
+                            Some(type_of_in_scope(
+                                self.ast,
+                                self.typer,
+                                index,
+                                &post_scope,
+                                self.interner,
+                            ))
+                        })
+                        .collect();
+                    args.push(Some(type_of_in_scope(
+                        self.ast,
+                        self.typer,
+                        value,
+                        &post_scope,
+                        self.interner,
+                    )));
+                    args
+                } else {
+                    Vec::new()
+                };
+                post_scope =
+                    self.widen_variable_binding(post_scope, &name, "[]=", &arg_types);
             }
         }
         // Index TARGETS store through `[]=` without being `IndexWrite` nodes:
@@ -4786,6 +4898,31 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.typer,
                 self.interner,
             ));
+            // S11c: `eval_index_or_write` widens the receiver and keeps
+            // the content-joined binding. The unmodeled-carrier poison
+            // (`unstable_receiver_roots_in`) would rebind that root to
+            // untyped and drop the join (the S11a over-drop on records,
+            // rigor-rs#366, also wipes mutation content). Only the
+            // OPERAND-TRANSPARENT position (`operand: true`, the same
+            // predicate `indexed_or_write_record` gates the slot record
+            // on): there the reference keeps both the widening and the
+            // record. A JOINED position — a loop/rescue/branch body —
+            // lowers `operand: false`, and the reference's scope join
+            // intersects the record away there, so the poison stands and
+            // a pre-loop record still dies at the re-entry join
+            // (`indexed_narrowing_declines_joined_loop_positions`).
+            if MUTATION_CONTENT_SWITCH_DEFAULT {
+                if let Node::IndexWrite {
+                    receiver: Some(receiver),
+                    operand: true,
+                    ..
+                } = self.ast.get(node)
+                {
+                    if let Some(name) = root_variable_name(self.ast, *receiver) {
+                        effects.remove(&name);
+                    }
+                }
+            }
             if let Node::Loop { index, .. } = self.ast.get(node) {
                 effects.extend(index.iter().map(|(name, _)| name.clone()));
             }
@@ -5676,11 +5813,238 @@ fn rebind_variable(scope: &Scope, name: &str, ty: TypeId) -> Scope {
         rebind_preserving_decline(scope, name, ty)
     }
 }
+
+/// `ConstructionEscape.escaped?` (construction_escape.rb:102) on the lowered
+/// arena. Conservative: an unknown method, an argument position, a closure
+/// interior or a frame-reflective call withholds the fact. `source` answers
+/// the reference's `project_defines?` veto (construction_escape.rb:88): an
+/// admitted call whose name the project defines anywhere — a reopen, a
+/// prepended or included module, a refinement, any class at all — escapes
+/// the local all the same, because a def can put that name on Array, Hash
+/// or Set without the seam seeing the owner.
+fn construction_escaped(
+    source: &crate::source_index::SourceIndex,
+    ast: &LoweredAst,
+    body: &[NodeId],
+    name: &str,
+    class_name: &str,
+) -> bool {
+    fn is_local_read(ast: &LoweredAst, node: NodeId, name: &str) -> bool {
+        matches!(ast.get(node), Node::LocalVariableRead { name: n, .. } if n == name)
+    }
+    fn contains_local_ref(ast: &LoweredAst, node: NodeId, name: &str) -> bool {
+        match ast.get(node) {
+            Node::LocalVariableRead { name: n, .. }
+            | Node::LocalVariableWrite { name: n, .. }
+            | Node::LocalVariableOpWrite { name: n, .. } => n == name,
+            _ => children_of(ast.get(node))
+                .into_iter()
+                .any(|child| contains_local_ref(ast, child, name)),
+        }
+    }
+    /// `frame_access?`'s `TOPLEVEL_BINDING` arm (construction_escape.rb:170):
+    /// a top-level binding reference under any qualification reaches the
+    /// frame's locals by name.
+    fn is_toplevel_binding(node: &Node) -> bool {
+        match node {
+            Node::ConstantRead { name, .. } => {
+                name == "TOPLEVEL_BINDING" || name.ends_with("::TOPLEVEL_BINDING")
+            }
+            _ => false,
+        }
+    }
+    fn contains_local_ref_or_binding(ast: &LoweredAst, node: NodeId, name: &str) -> bool {
+        contains_local_ref(ast, node, name) || is_toplevel_binding(ast.get(node))
+    }
+    fn frame_access(method: &str) -> bool {
+        matches!(
+            method,
+            "binding"
+                | "eval"
+                | "local_variable_get"
+                | "local_variable_set"
+                | "instance_variable_set"
+                | "instance_eval"
+                | "class_eval"
+                | "module_eval"
+                | "send"
+                | "__send__"
+                | "public_send"
+        )
+    }
+    /// The reference's `project_defines?` (construction_escape.rb:88): an
+    /// admitted name the project defines anywhere escapes. Deliberately
+    /// coarse — `project_defines_method_name` — exactly like the other
+    /// `project_method_name?` ports (narrowing's exit veto, block_call's
+    /// iterator gate).
+    fn admitted(source: &crate::source_index::SourceIndex, method: &str) -> bool {
+        !source.project_defines_method_name(method)
+    }
+    fn safe_receiver(
+        source: &crate::source_index::SourceIndex,
+        method: &str,
+        class_name: &str,
+        discarded: bool,
+    ) -> bool {
+        let readers: &[&str] = match class_name {
+            "Array" => &[
+                "size", "length", "count", "empty?", "any?", "none?", "all?",
+                "include?", "first", "last", "[]", "dig", "fetch", "index",
+                "find_index", "sum", "min", "max", "join", "dup", "map",
+                "select", "filter", "reject", "sort", "sort_by", "uniq",
+                "compact", "flatten", "reverse", "take", "drop", "to_h",
+                "to_set", "==",
+            ],
+            "Hash" => &[
+                "size", "length", "count", "empty?", "any?", "include?",
+                "key?", "has_key?", "member?", "value?", "has_value?", "[]",
+                "dig", "fetch", "keys", "values", "dup", "map", "select",
+                "filter", "reject", "to_a", "==",
+            ],
+            "Set" => &[
+                "size", "length", "count", "empty?", "any?", "include?",
+                "member?", "first", "dup", "map", "select", "filter",
+                "reject", "to_a", "==",
+            ],
+            _ => &[],
+        };
+        if readers.contains(&method) {
+            return admitted(source, method);
+        }
+        if !discarded {
+            return false;
+        }
+        let iterators: &[&str] = match class_name {
+            "Array" => &["each", "each_with_index", "each_index", "reverse_each"],
+            "Hash" => &[
+                "each", "each_pair", "each_key", "each_value", "each_with_index",
+            ],
+            "Set" => &["each"],
+            _ => &[],
+        };
+        if iterators.contains(&method) {
+            return admitted(source, method);
+        }
+        match class_name {
+            "Array" => {
+                crate::ARRAY_MUTATORS.contains(&method) && admitted(source, method)
+            }
+            "Hash" => {
+                (crate::HASH_MUTATORS.contains(&method)
+                    || crate::HASH_LOOKUP_MUTATORS.contains(&method))
+                    && admitted(source, method)
+            }
+            _ => crate::MUTATOR_METHODS.contains(&method) && admitted(source, method),
+        }
+    }
+    fn walk(
+        source: &crate::source_index::SourceIndex,
+        ast: &LoweredAst,
+        node: NodeId,
+        name: &str,
+        class_name: &str,
+        discarded: bool,
+    ) -> bool {
+        match ast.get(node) {
+            Node::Call {
+                receiver,
+                method,
+                args,
+                block_body,
+                block_span,
+                ..
+            } => {
+                if frame_access(method) {
+                    return true;
+                }
+                if let Some(recv) = *receiver {
+                    if is_local_read(ast, recv, name) {
+                        if !safe_receiver(source, method, class_name, discarded) {
+                            return true;
+                        }
+                    } else if walk(source, ast, recv, name, class_name, false) {
+                        return true;
+                    }
+                }
+                if args
+                    .iter()
+                    .any(|&arg| contains_local_ref_or_binding(ast, arg, name))
+                {
+                    return true;
+                }
+                if block_span.is_some()
+                    && block_body
+                        .iter()
+                        .any(|&b| contains_local_ref_or_binding(ast, b, name))
+                {
+                    return true;
+                }
+                false
+            }
+            Node::Lambda { body, .. } => {
+                body.iter().any(|&b| contains_local_ref_or_binding(ast, b, name))
+            }
+            Node::IndexWrite {
+                receiver,
+                indices,
+                value,
+                ..
+            } => {
+                if let Some(recv) = *receiver {
+                    if is_local_read(ast, recv, name) {
+                        if !safe_receiver(source, "[]=", class_name, discarded) {
+                            return true;
+                        }
+                    } else if walk(source, ast, recv, name, class_name, false) {
+                        return true;
+                    }
+                }
+                indices
+                    .iter()
+                    .any(|&i| contains_local_ref_or_binding(ast, i, name))
+                    || contains_local_ref_or_binding(ast, *value, name)
+            }
+            Node::LocalVariableWrite { name: n, value, .. } if n == name => {
+                // A write whose value is used (`a = b = …`) escapes; a
+                // statement-position write does not.
+                !discarded || walk(source, ast, *value, name, class_name, false)
+            }
+            node if is_toplevel_binding(node) => true,
+            _ => children_of(ast.get(node))
+                .into_iter()
+                .any(|child| walk(source, ast, child, name, class_name, false)),
+        }
+    }
+    body
+        .iter()
+        .any(|&stmt| walk(source, ast, stmt, name, class_name, true))
+}
+
+/// Mutation write-back: the binding still names the same object, so
+/// `with_mutated_local` keeps construction facts (scope.rb:930). Sigilled
+/// slots have no construction-fact table.
+fn rebind_mutated_variable(scope: &Scope, name: &str, ty: TypeId) -> Scope {
+    if name.starts_with("@@") {
+        scope.with_cvar(name, ty)
+    } else if name.starts_with('@') {
+        scope.with_ivar(name, ty)
+    } else if name.starts_with('$') {
+        scope.with_global(name, ty)
+    } else {
+        let poisoned = scope.local_declined(name);
+        let rebound = scope.with_mutated_local(name, ty);
+        if poisoned {
+            rebound.with_declined_local(name)
+        } else {
+            rebound
+        }
+    }
+}
 /// The stable bare-local root of a receiver expression, where lowering makes
 /// one visible. Parentheses are already erased for ordinary expressions; the
 /// transparent one-statement carriers are the only wrapper worth looking
 /// through here.
-fn root_local_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
+pub(crate) fn root_local_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
     match ast.get(node) {
         Node::LocalVariableRead { name, .. } | Node::LocalVariableWrite { name, .. } => {
             Some(name.clone())
@@ -6803,4 +7167,45 @@ end
         );
         assert_eq!(evaluation.exit.global("$@"), None);
     }
+
+    /// S11c: a content mutator in a def body joins the stored argument onto
+    /// the seed (`c = [1]; c << 2` is `Array[1 | Dynamic | Integer]`, not a
+    /// bare `Array`).
+    #[test]
+    fn def_body_content_join_grows_the_seed() {
+        let (interner, ast, evaluation) =
+            evaluate_source("def m\n  c = [1]\n  c << 2\n  c.nope\nend\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "c", 1)
+            .expect("c bound at the nope receiver");
+        assert!(
+            has_nominal(&interner, ty, "Array", &CoreIndex::new()),
+            "c -> {:?}",
+            interner.get(ty)
+        );
+        let Type::Nominal { args, .. } = interner.get(ty) else {
+            panic!("expected Nominal, got {:?}", interner.get(ty));
+        };
+        assert!(
+            !args.is_empty(),
+            "bare Array, expected content args: {:?}",
+            interner.get(ty)
+        );
+    }
+
+    #[test]
+    fn def_body_index_or_write_joins_hash_content() {
+        let (interner, ast, evaluation) =
+            evaluate_source("def m\n  h = {a: 1}\n  h[:a] ||= 2\n  h.nope\nend\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "h", 1)
+            .expect("h bound at the nope receiver");
+        let Type::Nominal { args, .. } = interner.get(ty) else {
+            panic!("expected Nominal, got {:?}", interner.get(ty));
+        };
+        assert!(
+            !args.is_empty(),
+            "bare Hash, expected content args: {:?}",
+            interner.get(ty)
+        );
+    }
+
 }

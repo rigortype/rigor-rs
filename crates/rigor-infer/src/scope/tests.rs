@@ -632,3 +632,66 @@ fn with_local_rebind_invalidates_what_depends_on_the_old_binding() {
     assert!(rebound.fields.optimistic_locals.is_empty());
     assert!(rebound.fields.bot_guard_classes.is_empty());
 }
+
+// scope.rb:930 — a mutation keeps construction / declaration / optimistic
+// marks (same object) but still drops indexed/chain/origin/published-constant.
+#[test]
+fn with_mutated_local_keeps_marks_the_write_would_drop() {
+    let mut t = Interner::new();
+    let (old, new) = (t.int(1), t.int(2));
+    let local = Var::Local("x".into());
+    let (mut scope, _) = edges(&t);
+    scope.fields.locals.insert("x".into(), old);
+    scope.fields.indexed_narrowings = hashmap![index("x", "k") => old, index("other", "k") => old];
+    scope.fields.method_chain_narrowings =
+        hashmap![chain("x", "m") => old, chain("other", "m") => old];
+    scope.fields.declaration_sourced.sourced = hashset![local.clone()];
+    scope.fields.declaration_sourced.gradual_narrowings = hashset!["x".into()];
+    scope.fields.published_constant_sourced = hashset![local];
+    scope.fields.construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Synthesised]];
+    scope.fields.local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
+    scope.fields.optimistic_locals = hashmap!["x".into() => OptimisticMark {
+        cause: OptimisticCause::ImplicitlyReturnsNil, miss: Some(old),
+    }];
+    scope.fields.bot_guard_classes =
+        hashmap![BotGuardKey::Local("x".into()) => vector!["A".into()]];
+    scope.fields.declined_locals = hashset!["x".into()];
+
+    let rebound = scope.with_mutated_local("x", new);
+    assert_eq!(rebound.local("x"), Some(new));
+    assert_eq!(
+        rebound.fields.indexed_narrowings,
+        hashmap![index("other", "k") => old]
+    );
+    assert_eq!(
+        rebound.fields.method_chain_narrowings,
+        hashmap![chain("other", "m") => old]
+    );
+    assert!(rebound.fields.declaration_sourced.sourced.contains(&Var::Local("x".into())));
+    assert!(rebound.fields.declaration_sourced.gradual_narrowings.contains("x"));
+    assert!(rebound.construction_fact("x", ConstructionFact::Synthesised));
+    assert!(rebound.fields.optimistic_locals.contains_key("x"));
+    assert!(rebound.fields.declined_locals.contains("x"));
+    assert!(rebound.fields.published_constant_sourced.is_empty());
+    assert!(rebound.fields.local_origins.is_empty());
+    assert!(rebound.fields.bot_guard_classes.is_empty());
+}
+
+// scope.rb:537 — with_construction_fact is applied after with_local, which
+// dropped the old binding's facts.
+#[test]
+fn with_construction_fact_stamps_after_a_write() {
+    let mut t = Interner::new();
+    let ty = t.int(1);
+    let scope = Scope::new(&t)
+        .with_local("a", ty)
+        .with_construction_fact("a", ConstructionFact::Synthesised);
+    assert!(scope.construction_fact("a", ConstructionFact::Synthesised));
+    assert!(!scope.construction_fact("a", ConstructionFact::Grown));
+    let grown = scope.with_construction_fact("a", ConstructionFact::Grown);
+    assert!(grown.construction_fact("a", ConstructionFact::Synthesised));
+    assert!(grown.construction_fact("a", ConstructionFact::Grown));
+    let rebound = grown.with_local("a", ty);
+    assert!(!rebound.construction_fact("a", ConstructionFact::Synthesised));
+    assert!(!rebound.construction_fact("a", ConstructionFact::Grown));
+}
