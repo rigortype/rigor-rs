@@ -4921,6 +4921,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         let mut entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
         let jumps = self.loop_jumps(block_body);
+        // Repeating blocks run 0..N times. A content-mutated capture's
+        // pre-call literal (`prefix = []; each { prefix.last; prefix << n }`)
+        // is not the entry the body sees. Floor those names on entry for
+        // both Unknown and :non_escaping (review PR #1205 family B).
+        entry = self.floor_entry_names(entry, &content_captures);
 
         if classification != ClosureEscape::NonEscaping || captured.is_empty() {
             if classification != ClosureEscape::NonEscaping {
@@ -4991,6 +4996,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             block_body: block_body.to_vec(),
             block_params: block_params.to_vec(),
             names: captured.clone(),
+            content_captures: content_captures.clone(),
             outer: outer.clone(),
             recv_ty,
             method: method.to_string(),
@@ -4999,7 +5005,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         };
         let converged = body_fixpoint::converge(&mut machine, &captured, &seed);
         let break_arms = machine.break_arms;
-        let entry = self.block_pass_entry(node, outer, block_params, recv_ty, method, &converged);
+        let mut entry = self.block_pass_entry(node, outer, block_params, recv_ty, method, &converged);
+        entry = self.floor_entry_names(entry, &content_captures);
         let jumps = self.loop_jumps(block_body);
         let (_, exit, record_breaks, _) =
             self.loop_iteration(block_body, &entry, &jumps, true, false);
@@ -5089,6 +5096,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         entry
     }
 
+    fn floor_entry_names(&mut self, mut entry: Scope, names: &[String]) -> Scope {
+        let untyped = self.interner.untyped();
+        for name in names {
+            if entry.local(name).is_some() {
+                entry = self.bind_capture(&entry, name, untyped);
+            }
+        }
+        entry
+    }
+
     fn block_yielded_type(&mut self, recv_ty: Option<TypeId>, method: &str) -> TypeId {
         let untyped = self.interner.untyped();
         let Some(recv_ty) = recv_ty else {
@@ -5097,7 +5114,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if object_non_escaping_method(method) {
             return recv_ty;
         }
-        self.typer.collection_element_ty(recv_ty, self.interner)
+        let class = receiver_class_name(self.interner, self.typer, recv_ty);
+        if block_yields_collection_element(class.as_deref(), method) {
+            self.typer.collection_element_ty(recv_ty, self.interner)
+        } else {
+            untyped
+        }
     }
 
     /// Content write-back: rebind each mutated capture through
@@ -5640,6 +5662,7 @@ struct BlockFixpointMachine<'e, 'a, 'i> {
     block_body: Vec<NodeId>,
     block_params: Vec<(String, BlockParamKind)>,
     names: Vec<String>,
+    content_captures: Vec<String>,
     outer: Scope,
     recv_ty: Option<TypeId>,
     method: String,
@@ -5663,7 +5686,7 @@ impl body_fixpoint::FixpointMachine for BlockFixpointMachine<'_, '_, '_> {
     }
 
     fn evaluate_body(&mut self, bindings: &HashMap<String, TypeId>) -> HashMap<String, TypeId> {
-        let entry = self.evaluator.block_pass_entry(
+        let mut entry = self.evaluator.block_pass_entry(
             self.node,
             &self.outer,
             &self.block_params,
@@ -5671,6 +5694,7 @@ impl body_fixpoint::FixpointMachine for BlockFixpointMachine<'_, '_, '_> {
             &self.method,
             bindings,
         );
+        entry = self.evaluator.floor_entry_names(entry, &self.content_captures);
         let (_, exit_scope, breaks, _) =
             self.evaluator
                 .loop_iteration(&self.block_body, &entry, &self.jumps, true, false);
@@ -5745,6 +5769,66 @@ fn classify_closure_escape(
 
 fn object_non_escaping_method(method: &str) -> bool {
     matches!(method, "tap" | "then" | "yield_self")
+}
+
+/// Methods whose block is yielded the collection **element** (or Hash pair).
+/// Everything else (`each_key`, `inject` memo, `each_slice`, …) binds
+/// `Dynamic[top]` until the RBS block signature is ported (review PR #1205 A).
+fn block_yields_collection_element(class: Option<&str>, method: &str) -> bool {
+    let element = matches!(
+        method,
+        "each"
+            | "reverse_each"
+            | "map"
+            | "collect"
+            | "flat_map"
+            | "collect_concat"
+            | "filter_map"
+            | "find"
+            | "detect"
+            | "find_index"
+            | "find_all"
+            | "any?"
+            | "all?"
+            | "none?"
+            | "one?"
+            | "count"
+            | "tally"
+            | "min_by"
+            | "max_by"
+            | "sort_by"
+            | "minmax_by"
+            | "partition"
+            | "group_by"
+            | "take_while"
+            | "drop_while"
+            | "each_with_index"
+            | "each_with_object"
+            | "each_entry"
+            | "rfind"
+    );
+    match class {
+        Some("Hash") => element || method == "each_pair",
+        Some("Array") => {
+            element
+                || matches!(
+                    method,
+                    "select" | "filter" | "reject" | "keep_if" | "delete_if" | "index" | "rindex"
+                )
+        }
+        Some("Set" | "Range" | "Enumerator" | "Enumerator::Lazy") => {
+            element || matches!(method, "select" | "filter" | "reject")
+        }
+        Some("Integer") => matches!(method, "times" | "upto" | "downto"),
+        Some("IO" | "File" | "StringIO") => {
+            element
+                || matches!(
+                    method,
+                    "each_line" | "each_byte" | "each_char" | "each_codepoint" | "foreach"
+                )
+        }
+        _ => element || matches!(method, "select" | "filter" | "reject"),
+    }
 }
 
 fn non_escaping_for(class: &str, method: &str) -> bool {
