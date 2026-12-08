@@ -5695,7 +5695,13 @@ fn def_local_literal_collection_names_its_shape() {
         ["undefined method `nope' for { a: [1, nil] }"]
     );
     // A mutator widens the seed: the message keeps the class.
-    assert_eq!(undefined(b"def m\n  c = [1]\n  c << 2\n  c.nope\nend\n"), ["undefined method `nope' for Array"]);
+    // S11c: the evaluator's content join reaches the def-body splice, so the
+    // message names the joined content exactly as the reference does
+    // (oracle-probed at bbea1bac: `Array[1 | Dynamic[top] | Integer]`).
+    assert_eq!(
+        undefined(b"def m\n  c = [1]\n  c << 2\n  c.nope\nend\n"),
+        ["undefined method `nope' for Array[1 | Dynamic[top] | Integer]"]
+    );
     // A parameter element is `Dynamic[top]` here; the reference may type it.
     assert_eq!(undefined(b"def m(a)\n  c = [a]\n  c.nope\nend\n"), ["undefined method `nope' for Array"]);
 }

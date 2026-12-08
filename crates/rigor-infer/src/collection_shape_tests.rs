@@ -665,6 +665,10 @@ fn nested_retry_levels_src(
 /// distinct entries per level, not 2^depth walks of the innermost body.
 /// Master took 37s at depth 20 for the `c = [i]` row. The snaps match the
 /// shallow shapes: the disagreeing passes decline both sites.
+///
+/// S11c: every row's file holds a retrying `begin`, so the mutation-content
+/// census withholds the evaluator table (see the gate in
+/// `build_toplevel_check_flow`) and the rows keep the walker's answers.
 #[test]
 fn coll_nested_retry_distinct_arms_memoise() {
     let one = |i: usize| format!("  rescue\n  c = [{}]\n  retry\n", i + 2);
@@ -693,6 +697,11 @@ fn coll_nested_retry_distinct_arms_memoise() {
 /// `BEGIN_WALK_BUDGET` distinct entries a `begin` declines (rigor-rs#973):
 /// the sites inside it drop out of the snapshot, and the locals it writes
 /// widen. A local it does not write keeps its carrier after it.
+///
+/// S11c: the `c << 1` rows' mutation content cannot reach the evaluator —
+/// every row's file holds a retrying `begin`, which the mutation-content
+/// census excludes (see the gate in `build_toplevel_check_flow`) — so the
+/// walker's budget answers stand unchanged.
 #[test]
 fn coll_nested_retry_walk_budget_declines() {
     let fresh = |i: usize| format!("  rescue\n  v{i} = [{i}]\n  retry\n");

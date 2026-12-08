@@ -835,11 +835,22 @@ impl Typer<'_> {
         ty: TypeId,
         method: &str,
         arg_types: &[Option<TypeId>],
+        synthesised: bool,
     ) -> Option<TypeId> {
         let Type::Nominal { class, .. } = interner.get(ty) else {
             return None;
         };
         let class_name = self.index.class_name_for_id(*class)?;
+        if synthesised
+            && matches!(class_name, "Array" | "Hash")
+            && (self.synthesised_carrier(interner, ty)
+                || self.partially_gradual_hash(interner, ty))
+        {
+            return self.widen_synthesised(interner, ty, class_name, method, arg_types);
+        }
+        if self.precise_array(interner, ty) {
+            return self.widen_precise_array(interner, ty, method, arg_types);
+        }
         if !matches!(class_name, "Array" | "Hash") || !self.regrowable_carrier(interner, ty) {
             return None;
         }
@@ -875,6 +886,193 @@ impl Typer<'_> {
         let rejoined = self.keep_precise_parameters(interner, pre_state, rejoined);
         let rejoined = self.rewrite_arm(interner, rejoined, method);
         (rejoined != ty).then_some(rejoined)
+    }
+
+    /// `MutationRejoin.synthesised_carrier?` (`mutation_rejoin.rb:138`).
+    fn synthesised_carrier(&self, interner: &Interner, ty: TypeId) -> bool {
+        let Type::Nominal { class, args } = interner.get(ty) else {
+            return false;
+        };
+        matches!(self.index.class_name_for_id(*class), Some("Array" | "Hash"))
+            && !args.is_empty()
+            && args.iter().all(|&a| !self.gradual_parameter(interner, a))
+    }
+
+    /// `MutationRejoin.partially_gradual_hash?` (`mutation_rejoin.rb:148`).
+    fn partially_gradual_hash(&self, interner: &Interner, ty: TypeId) -> bool {
+        let Type::Nominal { class, args } = interner.get(ty) else {
+            return false;
+        };
+        self.index.class_name_for_id(*class) == Some("Hash")
+            && args.len() == 2
+            && args.iter().any(|&a| self.gradual_parameter(interner, a))
+            && args.iter().any(|&a| !self.gradual_parameter(interner, a))
+    }
+
+    /// `MutationRejoin.precise_array?` (`mutation_rejoin.rb:307`).
+    fn precise_array(&self, interner: &Interner, ty: TypeId) -> bool {
+        let Type::Nominal { class, args } = interner.get(ty) else {
+            return false;
+        };
+        self.index.class_name_for_id(*class) == Some("Array")
+            && args.len() == 1
+            && !self.gradual_parameter(interner, args[0])
+    }
+
+    /// `MutationRejoin.widen_synthesised` (`mutation_rejoin.rb:175`).
+    fn widen_synthesised(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        class_name: &str,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+    ) -> Option<TypeId> {
+        let pre_state = self.value_pin_widened_args(interner, ty);
+        let rewritten = self.rewrite_arm(interner, pre_state, method);
+        let rejoined = match class_name {
+            "Array" if crate::ARRAY_MUTATORS.contains(&method) => {
+                self.synthesised_array_join(interner, rewritten, method, arg_types)
+            }
+            "Hash" if crate::HASH_MUTATORS.contains(&method) => {
+                self.synthesised_hash_join(interner, rewritten, method, arg_types)
+            }
+            _ => return None,
+        };
+        (rejoined != ty).then_some(rejoined)
+    }
+
+    /// `MutationRejoin.synthesised_array_join` (`mutation_rejoin.rb:258`).
+    fn synthesised_array_join(
+        &self,
+        interner: &mut Interner,
+        carrier: TypeId,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+    ) -> TypeId {
+        if !ARRAY_CONTENT_ADDERS.contains(&method) || arg_types.is_empty() {
+            return carrier;
+        }
+        let stored = self.array_added_elements(interner, method, arg_types);
+        let added = self.value_pin_widened_list(interner, &stored);
+        let added = if added.is_empty() {
+            vec![self.content_untyped(interner)]
+        } else {
+            added
+        };
+        self.join_array_content(interner, carrier, &added)
+    }
+
+    /// `MutationRejoin.synthesised_hash_join` (`mutation_rejoin.rb:265`).
+    fn synthesised_hash_join(
+        &self,
+        interner: &mut Interner,
+        carrier: TypeId,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+    ) -> TypeId {
+        if !HASH_CONTENT_ADDERS.contains(&method) || arg_types.is_empty() {
+            return carrier;
+        }
+        let key = arg_types[0].unwrap_or_else(|| self.content_untyped(interner));
+        let value = arg_types[arg_types.len() - 1].unwrap_or_else(|| self.content_untyped(interner));
+        let pair = self.value_pin_widened_list(interner, &[key, value]);
+        if pair.len() != 2 {
+            return carrier;
+        }
+        self.join_hash_content(interner, carrier, &[(pair[0], pair[1])])
+    }
+
+    /// `MutationRejoin.widen_precise_array` (`mutation_rejoin.rb:307`).
+    fn widen_precise_array(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+    ) -> Option<TypeId> {
+        if matches!(method, "map!" | "collect!" | "flatten!") {
+            let rewritten = self.rewrite_arm(interner, ty, method);
+            return (rewritten != ty).then_some(rewritten);
+        }
+        if !ARRAY_CONTENT_ADDERS.contains(&method) || arg_types.is_empty() {
+            return None;
+        }
+        let Type::Nominal { args, .. } = interner.get(ty) else {
+            return None;
+        };
+        let element = args[0];
+        let stored = self.array_added_elements(interner, method, arg_types);
+        if self.already_held(interner, element, &stored) {
+            return None;
+        }
+        let added = self.value_pin_widened_list(interner, &stored);
+        let admitted = self.precise_admitted(interner, element, &added);
+        let pre_state = self.value_pin_widened_args(interner, ty);
+        let floored = self.gradual_floor(interner, admitted);
+        let rejoined = self.join_array_content(interner, pre_state, &floored);
+        (rejoined != ty).then_some(rejoined)
+    }
+
+    /// `MutationRejoin.already_held?` without the gradual `Acceptance`
+    /// lattice: structural membership only. Conservative — a store that
+    /// `Acceptance` would treat as already held still re-joins, which floors
+    /// rather than inventing a member.
+    fn already_held(&self, interner: &Interner, element: TypeId, stored: &[TypeId]) -> bool {
+        if stored.is_empty() {
+            return false;
+        }
+        let held = Self::content_members(interner, element);
+        stored.iter().all(|&ty| {
+            if Self::carries_dynamic(interner, ty) {
+                return false;
+            }
+            Self::content_members(interner, ty)
+                .iter()
+                .all(|m| held.contains(m))
+        })
+    }
+
+    fn carries_dynamic(interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Dynamic(_) => true,
+            Type::Union(members) | Type::Intersection(members) => {
+                members.iter().any(|&m| Self::carries_dynamic(interner, m))
+            }
+            Type::Nominal { args, .. } => {
+                args.iter().any(|&a| Self::carries_dynamic(interner, a))
+            }
+            Type::Tuple(elems) => elems.iter().any(|&e| Self::carries_dynamic(interner, e)),
+            Type::HashShape(members, _) => members
+                .iter()
+                .any(|m| Self::carries_dynamic(interner, m.value)),
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                Self::carries_dynamic(interner, *base)
+            }
+            _ => false,
+        }
+    }
+
+    /// `MutationRejoin.precise_admitted` (`mutation_rejoin.rb:328`) without
+    /// `Acceptance`: a member the precise element already lists joins as
+    /// itself; any other takes the `Dynamic[top]` floor.
+    fn precise_admitted(
+        &self,
+        interner: &mut Interner,
+        element: TypeId,
+        added: &[TypeId],
+    ) -> Vec<TypeId> {
+        let held = Self::content_members(interner, element);
+        let u = self.content_untyped(interner);
+        added
+            .iter()
+            .flat_map(|&ty| {
+                Self::content_members(interner, ty)
+                    .into_iter()
+                    .map(|m| if held.contains(&m) { m } else { u })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// `MutationRejoin.value_pin_widened_args` (`mutation_rejoin.rb:357`):
@@ -1003,6 +1201,28 @@ impl Typer<'_> {
     /// The seed-and-store join for a literal carrier — the
     /// `join_added_elements` / `join_added_pairs` call `widen_carrier`
     /// wraps the widened mint in.
+    /// S11c (#1151): whether a binding carries CONTENT evidence — a
+    /// literal shape (`Tuple` / `HashShape`), a nominal with type
+    /// arguments, or a union holding such an arm. The splices serve a
+    /// mutated local's evaluator binding only under this predicate: a
+    /// BARE nominal (no arguments) can be the port's call-typed mint of a
+    /// seed the reference declines entirely (the `Kernel#Array(<untyped>)`
+    /// overload family — the port pins an overload where the reference
+    /// cannot discriminate, rigor-rs elem_test), and serving it at a
+    /// `def`-body site unmasks that pre-existing typing divergence as a
+    /// fresh undefined-method (`dev_info_client.rb`'s `.presence` in the
+    /// standing set). Content-joined bindings are the reference-faithful
+    /// answers this slice exists to serve; anything else stays with the
+    /// legacy env exactly as on master.
+    pub(crate) fn content_evidenced(interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Nominal { args, .. } => !args.is_empty(),
+            Type::Union(members) => members.iter().any(|&m| Self::content_evidenced(interner, m)),
+            _ => false,
+        }
+    }
+
     pub(crate) fn join_mutation_content(
         &self,
         interner: &mut Interner,

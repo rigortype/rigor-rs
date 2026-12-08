@@ -21,7 +21,7 @@ use crate::dead::DeadOp;
 use crate::flow_writes::{
     collect_indexed_flow, drop_indexed_narrowings, drop_indexed_narrowings_for,
     indexed_narrowing_key, owns_deferred_body,
-    is_content_mutator, literal_send_target, node_child_ids, IndexedFlow, HASH_LOOKUP_MUTATORS,
+    is_content_mutator, is_shape_mutator, literal_send_target, node_child_ids, IndexedFlow, HASH_LOOKUP_MUTATORS,
     MUTATOR_METHODS, STRING_MUTATORS, writes_within,
 };
 
@@ -2881,7 +2881,39 @@ impl<'i> Typer<'i> {
             });
             let use_exceptions = crate::evaluator::EXCEPTION_CONSUMERS_SWITCH_DEFAULT
                 && (!exceptions.spans.is_empty() || closure_retry);
-            if use_loops || use_exceptions || use_indexed || use_specials {
+            // S11c (#1151): a file whose code mutates a local collection
+            // needs the evaluator table even with no loop, exception,
+            // indexed write or special — the content-joined carrier lives
+            // on Scope, and the legacy def-body / straight-line replay
+            // mints a bare nominal (rigor-rs#781).
+            //
+            // The one exclusion is a retrying `begin`: the evaluator's
+            // retry re-walk (`eval_retried_begin`, the reference's
+            // B2.1 two-pass design) re-descends a nesting level's inner
+            // begins once per edge-moving pass, and a retry arm that
+            // binds a name the entry lacks moves its edge EVERY level —
+            // 2^depth work with no walk budget (the coll walker's
+            // `BEGIN_WALK_BUDGET` machinery does not exist in the
+            // evaluator). The reference has the same property: the
+            // 40-level fresh-arm file of
+            // `coll_nested_retry_walk_budget_declines` times the oracle
+            // out at 90 s+, so such files stay with the legacy walker
+            // exactly as on master.
+            // Conservative on purpose — a retrying begin anywhere in the
+            // file withholds the table even where the evaluator could
+            // have managed (identical arms never move the edge; the
+            // oracle finishes that 30-level file in 0.56 s), because a
+            // static census cannot tell an edge-moving arm from a
+            // still one.
+            let (mutation_names, mutation_names_by_def) =
+                if crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT && retrying_spans.is_empty()
+                {
+                    mutation_content_census(ast)
+                } else {
+                    (HashSet::new(), std::collections::HashMap::new())
+                };
+            let use_mutations = !mutation_names.is_empty();
+            if use_loops || use_exceptions || use_indexed || use_specials || use_mutations {
                 let evaluation = self.consumer_evaluation(ast, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
                     .table
@@ -2889,10 +2921,33 @@ impl<'i> Typer<'i> {
                     .map(|(id, _)| (ast.get(id).span(), id))
                     .collect();
                 spans.sort_by_key(|(span, _)| span.0);
+                // S11c: the mutation names join the splice ONLY when no
+                // legacy gate already turned the table on for this file.
+                // Where loops, exceptions, indexed writes or specials own
+                // the splice, master already serves its own names there,
+                // and adding the mutation names would change what those
+                // sites read (the #357 rescue-modifier row regressed
+                // exactly so). The mutation-content rows the slice closes
+                // are files the legacy gates never turned the table on
+                // (#781's def bodies, #506, #339).
+                let mut names = if use_loops {
+                    census.carried
+                } else {
+                    HashSet::new()
+                };
+                let mut served_mutations = HashSet::new();
+                let mut mutations_by_def = std::collections::HashMap::new();
+                if !(use_loops || use_exceptions || use_indexed || use_specials) {
+                    served_mutations = mutation_names.clone();
+                    mutations_by_def = mutation_names_by_def.clone();
+                    names.extend(mutation_names);
+                }
                 Some(LoopScopes {
                     evaluation,
                     spans,
-                    names: if use_loops { census.carried } else { HashSet::new() },
+                    names,
+                    mutation_names: served_mutations,
+                    mutation_names_by_def: mutations_by_def,
                     exception_names: if use_exceptions {
                         exceptions.names
                     } else {
@@ -3327,6 +3382,21 @@ impl<'i> Typer<'i> {
             } else {
                 (scope.local(name), scope.local_declined(name))
             };
+            // S11c (#1151): a mutation-content name is served only when its
+            // evaluator binding carries content evidence. A bare nominal
+            // can be the port's call-typed mint of a seed the reference
+            // declines (`Kernel#Array(<untyped>)`), and serving it here
+            // would unmask that pre-existing typing divergence as a fresh
+            // undefined-method; the site keeps the legacy env instead,
+            // exactly as on master.
+            if loop_scopes.mutation_names.contains(name)
+                && (declined
+                    || binding.is_none_or(|ty| {
+                        !crate::Typer::content_evidenced(interner, ty)
+                    }))
+            {
+                continue;
+            }
             // A poisoned local declines rather than trust either answer: the
             // evaluator cannot vouch for the binding, and the replay's loop
             // overlays are exactly what this switch retires. The one exception
@@ -9352,6 +9422,19 @@ impl<'i> Typer<'i> {
         arg_types: &[Option<TypeId>],
         interner: &mut Interner,
     ) -> Option<TypeId> {
+        self.widen_mutated_carrier(ty, method, arg_types, interner, false)
+    }
+
+    /// `widen_mutated_binding` with the `:synthesised` construction fact
+    /// (`MutationRejoin.widen_nominal`, mutation_rejoin.rb:34).
+    pub(crate) fn widen_mutated_carrier(
+        &self,
+        ty: TypeId,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+        interner: &mut Interner,
+        synthesised: bool,
+    ) -> Option<TypeId> {
         let mint = |name: &str, interner: &mut Interner| {
             self.index
                 .class_id(name)
@@ -9372,7 +9455,9 @@ impl<'i> Typer<'i> {
             }
             // `MutationRejoin.widen_nominal` — a carrier this seam already
             // widened once re-opens for the SECOND and later stores.
-            Type::Nominal { .. } => self.rejoin_nominal(interner, ty, method, arg_types),
+            Type::Nominal { .. } => {
+                self.rejoin_nominal(interner, ty, method, arg_types, synthesised)
+            }
             // `StringMutation.widen_constant` (string_mutation.rb): a
             // String-valued `Constant` under a String mutator loses its value
             // pin to the bare `String` nominal — `s = "abc"; s[0] = 5` makes
@@ -9429,7 +9514,8 @@ impl<'i> Typer<'i> {
                 let mut out = Vec::with_capacity(members.len());
                 let mut changed = false;
                 for m in members {
-                    let widened = self.widen_mutated_binding(m, method, arg_types, interner);
+                    let widened =
+                        self.widen_mutated_carrier(m, method, arg_types, interner, synthesised);
                     match widened {
                         Some(w) => {
                             changed = true;
@@ -10787,6 +10873,20 @@ pub(crate) struct LoopScopes {
     /// is S12 machinery the evaluator does not run for those blocks, so the
     /// legacy floor is the more truthful answer there.
     names: std::collections::HashSet<String>,
+    /// S11c (#1151): the mutation-content names inside `names` — served at
+    /// splice sites only when the evaluator binding carries content evidence
+    /// ([`crate::Typer::content_evidenced`]). Empty when the switch is off or
+    /// the mutation-content gate did not extend `names`.
+    mutation_names: std::collections::HashSet<String>,
+    /// S11c (#1151): the mutation-content names keyed by the innermost
+    /// method `def` holding the write (the same spans
+    /// `method_body_spans` collects). The `def`-body check-env splice serves
+    /// only the names the SITE'S OWN method mutates — a name another method
+    /// in the file mutates belongs to that method's local scope, and
+    /// serving it here would move every def-body env master left empty
+    /// (fixture 90's chain-guard collapse).
+    mutation_names_by_def:
+        std::collections::HashMap<rigor_parse::Span, std::collections::HashSet<String>>,
     /// Exception-carried names: locals/ivars/cvars/globals a real
     /// begin/rescue/ensure or rescue modifier writes or mutates, plus the
     /// error-info/last-line slots exception evaluation restores. These are
@@ -11087,6 +11187,141 @@ fn real_exception_construct(ast: &LoweredAst, id: NodeId) -> bool {
             ..
         } => ast.is_rescue_modifier(id),
         _ => false,
+    }
+}
+
+/// S11c (#1151): per enclosing `def` body, the local names a
+/// STATEMENT-POSITION shape mutator or index write mutates, in the body
+/// lists the evaluator walks — program, def / class / module bodies,
+/// `if`/`case` arms, loop bodies, rescue arms and ensure.
+/// `toplevel_mutations` skips def bodies, which is why the def-body
+/// content-join rows (#781) never reached the splice.
+///
+/// Only statement positions count, and the names are keyed to the INNERMOST
+/// `def` holding the write (`CaseConditionWrite`'s own discipline: a site in
+/// a different local scope reads a different local) — fixture 90's
+/// `control_pop` (`h.pop`) must not put `h` into every other method body's
+/// env, where master's empty method-body env is what the S3a3 chain-guard
+/// collapse reads. The evaluator does not evaluate operand interiors or
+/// closure bodies — the legacy replay owns those writes
+/// (`puts(*[h[k] &&= v])`, `xs.each { out << x }`), and splicing the
+/// evaluator's un-updated binding there would be stale precision (the
+/// #357 rescue-modifier operand row fired exactly so). `Recovered`
+/// carriers (rescue-modifier bodies) are joined positions the exception
+/// machinery owns; `Inert` bodies never run, so neither descends.
+fn mutation_content_census(ast: &LoweredAst) -> (HashSet<String>, std::collections::HashMap<rigor_parse::Span, HashSet<String>>) {
+    let mut names = HashSet::new();
+    let mut by_def = std::collections::HashMap::new();
+    collect_statement_mutations(ast, ast.root(), None, &mut names, &mut by_def);
+    (names, by_def)
+}
+
+fn collect_statement_mutations(
+    ast: &LoweredAst,
+    node: NodeId,
+    def: Option<rigor_parse::Span>,
+    names: &mut HashSet<String>,
+    by_def: &mut std::collections::HashMap<rigor_parse::Span, HashSet<String>>,
+) {
+    fn stmt_list(
+        ast: &LoweredAst,
+        list: &[NodeId],
+        def: Option<rigor_parse::Span>,
+        names: &mut HashSet<String>,
+        by_def: &mut std::collections::HashMap<rigor_parse::Span, HashSet<String>>,
+    ) {
+        for &stmt in list {
+            match ast.get(stmt) {
+                Node::Call {
+                    receiver: Some(receiver),
+                    method,
+                    ..
+                } => {
+                    let effective = literal_send_target(ast, ast.get(stmt))
+                        .unwrap_or_else(|| method.clone());
+                    if is_shape_mutator(&effective) {
+                        if let Some(name) = crate::evaluator::root_local_name(ast, *receiver) {
+                            names.insert(name.clone());
+                            if let Some(def) = def {
+                                by_def.entry(def).or_default().insert(name);
+                            }
+                        }
+                    }
+                }
+                Node::IndexWrite {
+                    receiver: Some(receiver),
+                    ..
+                } => {
+                    if let Some(name) = crate::evaluator::root_local_name(ast, *receiver) {
+                        names.insert(name.clone());
+                        if let Some(def) = def {
+                            by_def.entry(def).or_default().insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            collect_statement_mutations(ast, stmt, def, names, by_def);
+        }
+    }
+    let mut child_def = def;
+    match ast.get(node) {
+        Node::Program { body, .. } => stmt_list(ast, body, def, names, by_def),
+        Node::Statements {
+            body,
+            kind: StatementsKind::Sequence,
+            ..
+        } => stmt_list(ast, body, def, names, by_def),
+        // A method body keys its own mutations (the same spans
+        // `method_body_spans` collects: a `class << X` singleton body and a
+        // class/module body are fresh scopes no `in_method_body` site reads,
+        // so their mutations stay in the flat set only).
+        Node::Definition {
+            body,
+            is_singleton_class: false,
+            span,
+            ..
+        } => {
+            child_def = Some(*span);
+            stmt_list(ast, body, child_def, names, by_def);
+        }
+        Node::Definition { body, .. }
+        | Node::ClassDef { body, .. }
+        | Node::ModuleDef { body, .. } => {
+            child_def = None;
+            stmt_list(ast, body, child_def, names, by_def);
+        }
+        Node::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            stmt_list(ast, then_body, child_def, names, by_def);
+            stmt_list(ast, else_body, child_def, names, by_def);
+        }
+        Node::Case {
+            branches,
+            else_body,
+            ..
+        } => {
+            stmt_list(ast, else_body, child_def, names, by_def);
+            stmt_list(ast, branches, child_def, names, by_def);
+        }
+        Node::When { body, .. } => stmt_list(ast, body, child_def, names, by_def),
+        Node::Loop { body, .. } => stmt_list(ast, body, child_def, names, by_def),
+        Node::BeginRescue {
+            body,
+            ensure_body,
+            clauses,
+            ..
+        } => {
+            stmt_list(ast, body, child_def, names, by_def);
+            stmt_list(ast, ensure_body, child_def, names, by_def);
+            for clause in clauses {
+                stmt_list(ast, &clause.body, child_def, names, by_def);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -11479,6 +11714,58 @@ fn immutable_scalar_constant(interner: &Interner, ty: TypeId) -> bool {
 /// statement; `rebinds`/`mutations` are the span-keyed effects the ordered
 /// replay applies inside it.
 impl CheckFlow {
+    /// S11c (#1151): the check env a `def` body site reads. Method interiors
+    /// used to get an empty env (`ScopedEnv::at`), so a mutated collection
+    /// rendered as a bare class via `check_collection_call`. When the
+    /// mutation-content switch is on, the evaluator's content-joined locals
+    /// are served instead — ONLY the names the site's OWN method mutates
+    /// (`mutation_names_by_def`, `CaseConditionWrite`'s innermost-def
+    /// discipline): a name a different method of the file mutates belongs
+    /// to that method's local scope, and serving it here would move every
+    /// def-body env master left empty (fixture 90's S3a3 chain-guard
+    /// collapse). `None` keeps the empty env.
+    pub fn method_body_mutation_env(
+        &self,
+        site: rigor_parse::Span,
+        def: Option<rigor_parse::Span>,
+        interner: &Interner,
+    ) -> Option<TypeEnv> {
+        if !crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT {
+            return None;
+        }
+        let scopes = self.loop_scopes.as_ref()?;
+        let def = def?;
+        let names = scopes.mutation_names_by_def.get(&def)?;
+        let scope = scopes.scope_at(site)?;
+        let mut env = TypeEnv::new();
+        for name in names {
+            if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
+                continue;
+            }
+            if scopes.closure_written.contains(name) {
+                continue;
+            }
+            let Some(ty) = scope.local(name) else {
+                continue;
+            };
+            if scope.local_declined(name) {
+                continue;
+            }
+            // S11c (#1151): serve only content-evidenced bindings. A bare
+            // nominal can be the port's call-typed mint of a seed the
+            // reference declines (`Kernel#Array(<untyped>)`), and serving
+            // it at a `def`-body site unmasks that pre-existing divergence
+            // as a fresh undefined-method (`dev_info_client.rb`'s
+            // `.presence` in the standing set); the site keeps the legacy
+            // env exactly as on master.
+            if !crate::Typer::content_evidenced(interner, ty) {
+                continue;
+            }
+            env.insert(std::rc::Rc::from(name.as_str()), ty);
+        }
+        (!env.is_empty()).then_some(env)
+    }
+
     /// The evaluator scope S10 makes authoritative at `site` when the site is
     /// inside or downstream of a modeled exception construct. `None` means
     /// the legacy walkers still own the position (no exception construct, no
