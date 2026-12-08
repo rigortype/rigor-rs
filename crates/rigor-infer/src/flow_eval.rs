@@ -11059,6 +11059,15 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
         }
     }
 
+    // Index-write receivers are already governed by the legacy indexed-flow
+    // splice; treating them as S13 binders would overwrite its `[]=` widening.
+    let index_writes: HashSet<_> = ast
+        .iter()
+        .filter_map(|(_, node)| match node {
+            Node::IndexWrite { span, .. } => Some(*span),
+            _ => None,
+        })
+        .collect();
     let mut names = HashSet::new();
     for (id, node) in ast.iter() {
         match node {
@@ -11081,13 +11090,18 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
                 ivar_write,
                 ..
             } => {
-                names.extend(written.iter().cloned());
-                if let Some(write) = ivar_write {
-                    names.insert(write.name.clone());
-                }
-            }
-            Node::IndexWrite { receiver: Some(receiver), .. } => {
-                local_receiver(ast, *receiver, &mut names);
+                // A sigilled operator target stays on the legacy stale-binding
+                // widen; retain only independent writes under its carrier.
+                names.extend(
+                    written
+                        .iter()
+                        .filter(|name| {
+                            ivar_write
+                                .as_ref()
+                                .is_none_or(|write| &write.name != *name)
+                        })
+                        .cloned(),
+                );
             }
             Node::AttrWrite { receiver: Some(receiver), .. } => {
                 local_receiver(ast, *receiver, &mut names);
@@ -11115,7 +11129,9 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
                         .mutations
                         .iter()
                         .filter(|(write_span, _, _, _)| {
-                            span.0 <= write_span.0 && write_span.1 <= span.1
+                            span.0 <= write_span.0
+                                && write_span.1 <= span.1
+                                && !index_writes.contains(write_span)
                         })
                         .map(|(_, name, _, _)| name.clone()),
                 );
