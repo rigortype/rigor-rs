@@ -100,6 +100,13 @@ pub const MATCH_FRAME_SWITCH_DEFAULT: bool = true;
 /// master's legacy behaviour byte-for-byte.
 pub const MUTATION_CONTENT_SWITCH_DEFAULT: bool = true;
 
+/// F1 S11d (#1152): element-read provenance on Scope. The evaluator is the
+/// producer (`ElementReadWidening.widen_element_read` → `with_mutated_local`)
+/// and `check_env_at` splices the rebuilt root. Default ON per the slice
+/// contract; `false` restores master's legacy replay of
+/// `apply_element_read`. Do not flip `INDEXED_NARROWING_SWITCH_DEFAULT`.
+pub const ELEMENT_READ_SWITCH_DEFAULT: bool = true;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -340,6 +347,7 @@ fn evaluate_program_with_shadow(
         break_scope_sink: None,
         break_value_sink: None,
         iterated_depth: 0,
+        unevaluated_operand: 0,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -506,6 +514,12 @@ struct Evaluator<'a, 'i> {
     /// while the same store straight-line or in an `if` arm serves the
     /// widened record (`… ; h[:a] << 2; h[:a].nope` answers `1 | String`).
     iterated_depth: u32,
+    /// Depth of operand interiors that Ruby does not evaluate — a
+    /// safe-navigation call whose receiver is certainly `nil`
+    /// (`x = nil; x&.foo(a.first << 2)`). Nested element-read mutators
+    /// must not write the rebuilt carrier: the argument never ran
+    /// (rigor-rs#993).
+    unevaluated_operand: u32,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -3576,6 +3590,51 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
     }
 
+    /// `ElementReadWidening.widen_element_read` (element_read_widening.rb):
+    /// a content mutator whose receiver is an element-read chain rooted at
+    /// a local (`a.first << 1`, `c[0][0] << 1`, `h.dig(:k) << 1`) rebuilds
+    /// the container one step inside and writes it back through
+    /// `with_mutated_local`. `None` from `widen_through_path` leaves the
+    /// binding standing (`a = [1]; a[0] << 2` keeps `[1]`: `Integer#<<`
+    /// mutates nothing). A nested call under a certainly-nil safe-nav
+    /// (`unevaluated_operand`) does not write: the argument never ran.
+    fn widen_element_read(
+        &mut self,
+        node: NodeId,
+        post_scope: Scope,
+        arg_types: &[Option<TypeId>],
+    ) -> Scope {
+        if !ELEMENT_READ_SWITCH_DEFAULT || self.unevaluated_operand > 0 {
+            return post_scope;
+        }
+        let span = self.ast.get(node).span();
+        let Some((name, steps)) = self.ast.element_read_path(span) else {
+            return post_scope;
+        };
+        let name = name.to_string();
+        let steps = steps.to_vec();
+        let send = crate::flow_writes::literal_send_target(self.ast, self.ast.get(node));
+        let offset = usize::from(send.is_some());
+        let method = match self.ast.get(node) {
+            Node::Call { method, .. } => send.unwrap_or_else(|| method.clone()),
+            _ => return post_scope,
+        };
+        let args = arg_types.get(offset..).unwrap_or(arg_types);
+        let Some(binding) = post_scope.local(&name) else {
+            return post_scope;
+        };
+        let Some(widened) = self.typer.widen_through_path(
+            binding,
+            &steps,
+            &method,
+            args,
+            self.interner,
+        ) else {
+            return post_scope;
+        };
+        post_scope.with_mutated_local(&name, widened)
+    }
+
     /// `synthesised_write?` (statement_evaluator.rb:1395): a collection
     /// literal or core constructor whose local may not escape.
     fn synthesised_write(
@@ -4539,8 +4598,24 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let mut post_scope = scope.clone();
-        if let Some(receiver) = receiver {
-            post_scope = self.evaluate(receiver, &post_scope).1;
+        let recv_ty = if let Some(receiver) = receiver {
+            let (ty, post) = self.evaluate(receiver, &post_scope);
+            post_scope = post;
+            Some(ty)
+        } else {
+            None
+        };
+        // S11d (#1152): `x = nil; x&.foo(a.first << 2)` never evaluates
+        // the argument (Ruby short-circuits). Nested element-read mutators
+        // must not write the rebuilt carrier; the legacy replay still
+        // would, which is the #993 FP the splice overwrites.
+        let nil_safe_nav = ELEMENT_READ_SWITCH_DEFAULT
+            && matches!(self.ast.get(node), Node::Call { safe_nav: true, .. })
+            && recv_ty.is_some_and(|ty| {
+                matches!(self.interner.get(ty), Type::Constant(Scalar::Nil))
+            });
+        if nil_safe_nav {
+            self.unevaluated_operand += 1;
         }
         let mut arg_types = Vec::with_capacity(args.len());
         for &arg in args {
@@ -4555,7 +4630,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             for &expr in block_body {
                 post_scope = self.evaluate(expr, &post_scope).1;
             }
-        } else if !block_body.is_empty() {
+        }
+        if nil_safe_nav {
+            self.unevaluated_operand -= 1;
+        }
+        if block_span.is_some() && !block_body.is_empty() {
             // A literal closure is not entered by this evaluator (S12), but
             // its captured writes can still rebind outer locals when the
             // callee invokes the block. The pre-operand evaluator reached
@@ -4656,6 +4735,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 );
             }
         }
+        // S11d (#1152): `ElementReadWidening.widen_element_read` — a
+        // mutator whose receiver is an element-read chain (`a.first << 1`,
+        // `c[0][0] << 1`) writes the rebuilt container through
+        // `with_mutated_local`. Named-receiver widening above does not
+        // see the local (the receiver is the `[]`/`first` call).
+        post_scope = self.widen_element_read(node, post_scope, &arg_types);
 
         // `IndexedNarrowing.invalidate_after_call`'s element half
         // (`widen_mutated_slot`): a mutator against `local[literal]`
@@ -4807,6 +4892,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             if let Some(name) = root_variable_name(self.ast, *receiver) {
                 post_scope = self.widen_variable_binding(post_scope, &name, method, &[]);
             }
+        }
+        if ELEMENT_READ_SWITCH_DEFAULT {
+            let arg_types: Vec<Option<TypeId>> = match self.ast.get(node) {
+                Node::Call { args, .. } => args
+                    .clone()
+                    .into_iter()
+                    .map(|arg| {
+                        Some(type_of_in_scope(
+                            self.ast,
+                            self.typer,
+                            arg,
+                            &post_scope,
+                            self.interner,
+                        ))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            post_scope = self.widen_element_read(node, post_scope, &arg_types);
         }
         if let Node::IndexWrite {
             receiver: Some(receiver),
@@ -6339,6 +6443,7 @@ mod tests {
             break_scope_sink: None,
             break_value_sink: None,
             iterated_depth: 0,
+            unevaluated_operand: 0,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
@@ -7206,6 +7311,55 @@ end
             "bare Hash, expected content args: {:?}",
             interner.get(ty)
         );
+    }
+
+    /// S11d: `a.first << 1` rebuilds `a` through the element-read path
+    /// (`ElementReadWidening.widen_element_read`). The inner empty tuple
+    /// becomes a content-joined Array; the outer arity survives.
+    #[test]
+    fn element_read_mutator_rebuilds_the_root() {
+        let (interner, ast, evaluation) =
+            evaluate_source("a = [[]]\na.first << 1\na.nope\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "a", 1)
+            .expect("a bound at the nope receiver");
+        match interner.get(ty) {
+            Type::Tuple(elems) => {
+                assert_eq!(elems.len(), 1, "outer arity survives: {:?}", interner.get(ty));
+                assert!(
+                    has_nominal(&interner, elems[0], "Array", &CoreIndex::new())
+                        || matches!(interner.get(elems[0]), Type::Tuple(_)),
+                    "inner element widened, got {:?}",
+                    interner.get(elems[0])
+                );
+            }
+            Type::Nominal { args, .. } if !args.is_empty() => {}
+            other => panic!("expected rebuilt carrier, got {other:?}"),
+        }
+    }
+
+    /// S11d / rigor-rs#993: a certainly-nil safe-nav never evaluates its
+    /// arguments, so `a.first << 2` must not rebuild `a`.
+    #[test]
+    fn nil_safe_nav_does_not_rebuild_element_read_arg() {
+        let (interner, ast, evaluation) =
+            evaluate_source("a = [[1]]\nx = nil\nx&.foo(a.first << 2)\na.nope\n");
+        let ty = table_local_at_read(&interner, &ast, &evaluation, "a", 1)
+            .expect("a bound at the nope receiver");
+        let Type::Tuple(elems) = interner.get(ty) else {
+            panic!("expected Tuple still, got {:?}", interner.get(ty));
+        };
+        assert_eq!(elems.len(), 1, "outer arity: {:?}", interner.get(ty));
+        match interner.get(elems[0]) {
+            Type::Tuple(inner) => {
+                assert_eq!(inner.len(), 1);
+                assert!(
+                    has_constant_int(&interner, inner[0], 1),
+                    "inner still [1], got {:?}",
+                    interner.get(inner[0])
+                );
+            }
+            other => panic!("inner should stay Tuple[1], got {other:?}"),
+        }
     }
 
 }
