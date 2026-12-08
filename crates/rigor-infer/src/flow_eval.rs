@@ -2906,7 +2906,9 @@ impl<'i> Typer<'i> {
             // static census cannot tell an edge-moving arm from a
             // still one.
             let (mutation_names, mutation_names_by_def) =
-                if crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT && retrying_spans.is_empty()
+                if (crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT
+                    || crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT)
+                    && retrying_spans.is_empty()
                 {
                     mutation_content_census(ast)
                 } else {
@@ -5385,7 +5387,7 @@ impl<'i> Typer<'i> {
     /// element takes the port's `widen_mutated_binding`, whose decline is
     /// the reference's nil (`a = [1]; a[0] << 2` keeps `[1]`:
     /// `Integer#<<` mutates nothing).
-    fn widen_through_path(
+    pub(crate) fn widen_through_path(
         &self,
         binding: TypeId,
         steps: &[ElementReadStep],
@@ -11213,7 +11215,43 @@ fn mutation_content_census(ast: &LoweredAst) -> (HashSet<String>, std::collectio
     let mut names = HashSet::new();
     let mut by_def = std::collections::HashMap::new();
     collect_statement_mutations(ast, ast.root(), None, &mut names, &mut by_def);
+    absorb_element_read_paths(ast, &mut names, &mut by_def);
     (names, by_def)
+}
+
+/// S11d (#1152): every shape-mutator whose receiver is an element-read
+/// chain (`a.first << 1`, `x&.foo(a[0] << 2)`). Statement-position named
+/// mutators are already in `collect_statement_mutations`; operand interiors
+/// are not, and #993's safe-nav argument is exactly such an interior. The
+/// names join the mutation-content splice so the evaluator binding
+/// overwrites the legacy `apply_element_read` rebuild. Keyed to the
+/// innermost `def` the same way named mutations are.
+fn absorb_element_read_paths(
+    ast: &LoweredAst,
+    names: &mut HashSet<String>,
+    by_def: &mut std::collections::HashMap<rigor_parse::Span, HashSet<String>>,
+) {
+    if !crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT {
+        return;
+    }
+    let defs = crate::method_body_spans(ast);
+    for (_, node) in ast.iter() {
+        let Node::Call { span, .. } = node else {
+            continue;
+        };
+        let Some((name, _)) = ast.element_read_path(*span) else {
+            continue;
+        };
+        names.insert(name.to_string());
+        if let Some(def) = defs
+            .iter()
+            .copied()
+            .filter(|d| d.0 <= span.0 && span.1 <= d.1)
+            .min_by_key(|d| d.1.saturating_sub(d.0))
+        {
+            by_def.entry(def).or_default().insert(name.to_string());
+        }
+    }
 }
 
 fn collect_statement_mutations(
@@ -11730,7 +11768,9 @@ impl CheckFlow {
         def: Option<rigor_parse::Span>,
         interner: &Interner,
     ) -> Option<TypeEnv> {
-        if !crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT {
+        if !crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT
+            && !crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT
+        {
             return None;
         }
         let scopes = self.loop_scopes.as_ref()?;
