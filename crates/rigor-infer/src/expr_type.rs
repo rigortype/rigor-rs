@@ -144,6 +144,15 @@ impl<'i> Typer<'i> {
     /// load-bearing behaviour that keeps downstream rules zero-false-positive
     /// (ADR-0023 tier-5).
     pub fn type_of(&self, ast: &LoweredAst, id: NodeId, env: &TypeEnv, interner: &mut Interner) -> TypeId {
+        let overrides = self.operand_type_overrides.borrow();
+        if let Some(ty) = overrides.as_ref().and_then(|types| types.get(&id)) {
+            return *ty;
+        }
+        let has_overrides = overrides.is_some();
+        drop(overrides);
+        if has_overrides {
+            return self.type_of_uncached(ast, id, env, interner);
+        }
         // rigor-rs#424 — a `Call` whose subtree reads no env types the same
         // under every env, so its answer memoizes per (ast, dead set):
         // without it each call site of a deep chain (`2 ** 2 ** …`,
@@ -193,6 +202,22 @@ impl<'i> Typer<'i> {
             }
         }
         self.type_of_uncached(ast, id, env, interner)
+    }
+
+    pub(crate) fn type_of_with_operand_types(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        operand_types: &std::collections::HashMap<NodeId, TypeId>,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let prior = self
+            .operand_type_overrides
+            .replace(Some(operand_types.clone()));
+        let ty = self.type_of(ast, id, env, interner);
+        self.operand_type_overrides.replace(prior);
+        ty
     }
 
     fn type_of_uncached(
@@ -249,6 +274,7 @@ impl<'i> Typer<'i> {
             Node::FloatLit { value, .. } => {
                 interner.intern(Type::Constant(Scalar::Float(*value)))
             }
+            Node::Range { .. } => self.nominal_or_untyped("Range", interner),
             Node::SymbolLit { raw, .. } => {
                 interner.intern(Type::Constant(Scalar::Sym(raw.clone())))
             }

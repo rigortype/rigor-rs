@@ -8,13 +8,14 @@
 //! fully shadowed [`evaluate_program`] is what the shadow-diff harness
 //! compares with the legacy envs and the pinned oracle.
 //!
-//! Operand threading (S13) is still not ad-hoc approximated here. Def/class/
-//! module bodies are evaluated under a fresh local scope because Ruby gives
-//! them independent locals. S12 enters literal blocks/lambdas under the
-//! reference's capture rules and writes captured locals back through the
-//! shared [`body_fixpoint`] (cap 3). A node outside the ported core is still
-//! typed best-effort for the shadow report through the existing expression
-//! typer, but its output scope carries the ADR-0038 decline bit.
+//! S13 adds ordered operand threading for multi-assignment, compound writes
+//! and expression consumers. Def/class/module bodies are evaluated under a
+//! fresh local scope because Ruby gives them independent locals. S12 enters
+//! literal blocks/lambdas under the reference's capture rules and writes
+//! captured locals back through the shared [`body_fixpoint`] (cap 3). A node
+//! outside the ported core is still typed best-effort for the shadow report
+//! through the existing expression typer, but its output scope carries the
+//! ADR-0038 decline bit.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -30,7 +31,8 @@ use crate::{
     Typer, body_fixpoint, exception_flow, exits,
     flow_writes::{IndexedFlow, MUTATOR_METHODS},
     narrowing::{
-        Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope, written_variables,
+        Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope,
+        type_of_in_scope_with_operand_types, written_variables,
     },
     scope::{ChainReceiverKind, ConstructionFact, Scope, combinator_union},
     version_guard,
@@ -114,6 +116,10 @@ pub const ELEMENT_READ_SWITCH_DEFAULT: bool = true;
 /// Default ON per the slice contract; `false` restores master's legacy
 /// `floor_alias_linked` replay. Do not flip `INDEXED_NARROWING_SWITCH_DEFAULT`.
 pub const ALIAS_FLOOR_SWITCH_DEFAULT: bool = true;
+
+/// F1 S13 (#1155): multi-assignment, compound writes and operand typing use
+/// the Scope evaluator's ordered bindings. Default ON per the slice contract.
+pub const SCOPE_BINDERS_SWITCH_DEFAULT: bool = true;
 
 /// F1 S12 (#1154): blocks, closures and def bodies on Scope. The evaluator
 /// enters a literal block under the reference's barrier/capture rules,
@@ -805,19 +811,63 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // is not a hidden effect. Hash literals lower key then value
             // into one flat list, which is already source order here.
             Node::ArrayLit { elements, .. } | Node::HashLit { elements, .. } => {
+                let entry = scope.clone();
                 let mut post = scope.clone();
+                let mut operand_types = HashMap::with_capacity(elements.len());
                 for element in elements {
-                    post = self.evaluate(element, &post).1;
+                    let (ty, next) = self.evaluate(element, &post);
+                    operand_types.insert(element, ty);
+                    post = next;
                 }
-                let ty = type_of_in_scope(self.ast, self.typer, node, &post, self.interner);
+                let ty = if SCOPE_BINDERS_SWITCH_DEFAULT
+                    && (self.has_operand_effect(node) || entry.type_env() != post.type_env())
+                {
+                    type_of_in_scope_with_operand_types(
+                        self.ast,
+                        self.typer,
+                        node,
+                        &entry,
+                        self.interner,
+                        Some(&operand_types),
+                    )
+                } else {
+                    type_of_in_scope(self.ast, self.typer, node, &post, self.interner)
+                };
                 (ty, post)
             }
             Node::Range { left, right, .. } => {
+                let entry = scope.clone();
                 let mut post = scope.clone();
+                let mut operand_types = HashMap::new();
                 for endpoint in [left, right].into_iter().flatten() {
-                    post = self.evaluate(endpoint, &post).1;
+                    let (ty, next) = self.evaluate(endpoint, &post);
+                    operand_types.insert(endpoint, ty);
+                    post = next;
                 }
-                let ty = type_of_in_scope(self.ast, self.typer, node, &post, self.interner);
+                let ty = if SCOPE_BINDERS_SWITCH_DEFAULT
+                    && (self.has_operand_effect(node) || entry.type_env() != post.type_env())
+                {
+                    type_of_in_scope_with_operand_types(
+                        self.ast,
+                        self.typer,
+                        node,
+                        &entry,
+                        self.interner,
+                        Some(&operand_types),
+                    )
+                } else {
+                    type_of_in_scope(self.ast, self.typer, node, &post, self.interner)
+                };
+                (ty, post)
+            }
+            Node::InterpolatedString { parts, .. } | Node::InterpolatedSymbol { parts, .. }
+                if SCOPE_BINDERS_SWITCH_DEFAULT =>
+            {
+                let mut post = scope.clone();
+                for part in parts {
+                    post = self.evaluate(part, &post).1;
+                }
+                let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, post)
             }
             Node::If {
@@ -916,7 +966,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 value,
                 target_exprs,
                 ..
-            } if self.loop_shadow => {
+            } if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT => {
                 self.defer(node, DeferredKind::WriteProvenance);
                 let (rhs, post_rhs) = self.evaluate(value, scope);
                 let mut post = post_rhs;
@@ -926,8 +976,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 if targets.has_unmodeled_target() {
                     self.defer(node, DeferredKind::NonLocalWrites);
                 }
-                for (name, ty) in crate::multi_target_binder::bind(&targets, rhs, self.interner) {
-                    post = post.with_local(&name, ty);
+                for (name, ty) in self.typer.bind_multi_targets(&targets, rhs, self.interner) {
+                    if name.starts_with('@') {
+                        post = post.with_ivar(&name, ty).without_ivar_guard(&name);
+                    } else {
+                        post = post.with_local(&name, ty);
+                    }
                 }
                 // Index targets store through `[]=` after the destructuring
                 // bindings land (`eval_multi_write`:2218). Reuse the same
@@ -938,13 +992,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // `eval_local_variable_operator_write`: the compound write's own
             // value is the operator result, and the local rebinds to it. The
             // provenance/implicit-call side effects remain explicit defers.
-            Node::LocalVariableOpWrite { name, op, value, .. } if self.loop_shadow => {
+            Node::LocalVariableOpWrite { name, op, value, .. }
+                if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT =>
+            {
                 self.defer(node, DeferredKind::WriteProvenance);
                 // `compound_eval` reads the target's CURRENT binding before
                 // the RHS runs (`current_type_for`); an `x op= (x = v)` RHS
                 // cannot rewrite the operator's left operand.
                 let entry = scope.local(&name).unwrap_or_else(|| self.interner.untyped());
-                let (rhs, post_rhs) = self.evaluate(value, scope);
+                let rhs_scope = self.compound_value_scope(scope, &name, &op);
+                let (rhs, post_rhs) = self.evaluate(value, &rhs_scope);
                 let env = post_rhs.type_env();
                 let result = self.typer.op_write_result(
                     self.ast,
@@ -957,6 +1014,77 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     self.interner,
                 );
                 (result, rebind_preserving_decline(&post_rhs, &name, result))
+            }
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT => {
+                self.eval_sigilled_operator_write(node, &write, scope)
+            }
+            Node::IndexWrite {
+                receiver,
+                indices,
+                value,
+                ..
+            } if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT => {
+                self.eval_index_write_operands(node, receiver, &indices, value, scope)
+            }
+            Node::AttrWrite {
+                receiver,
+                write_name,
+                evaluated,
+                closure_evaluated,
+                span,
+                ..
+            } if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT => {
+                let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
+                if !(evaluated || closure_evaluated) {
+                    (ty, scope.clone())
+                } else {
+                    let mut post = scope.clone();
+                    if let Some(receiver) = receiver {
+                        if let Some(name) = root_variable_name(self.ast, receiver) {
+                            post = self.widen_variable_binding_at(
+                                post,
+                                &name,
+                                &write_name,
+                                &[],
+                                span,
+                                false,
+                            );
+                        }
+                        match self.ast.get(receiver) {
+                            Node::LocalVariableRead { name, .. } => {
+                                post = post.without_method_chain_narrowings_for(
+                                    ChainReceiverKind::Local,
+                                    name,
+                                );
+                                if crate::flow_writes::is_shape_mutator(&write_name) {
+                                    post = post.without_indexed_narrowings_for(
+                                        ChainReceiverKind::Local,
+                                        name,
+                                    );
+                                }
+                            }
+                            Node::VariableRead { name, .. }
+                                if name.starts_with('@') && !name.starts_with("@@") =>
+                            {
+                                post = post.without_method_chain_narrowings_for(
+                                    ChainReceiverKind::Ivar,
+                                    name,
+                                );
+                                if crate::flow_writes::is_shape_mutator(&write_name) {
+                                    post = post.without_indexed_narrowings_for(
+                                        ChainReceiverKind::Ivar,
+                                        name,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (ty, post)
+                }
             }
             // Plain ivar writes are part of the loop fixpoint's tracked state
             // (`loop_body_ivar_writes`). The mark/origin side tables remain
@@ -3242,7 +3370,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 }
                 scope
             }
-            MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {
+            MultiTarget::Ivar { .. } | MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {
                 self.defer(node, DeferredKind::NonLocalWrites);
                 scope
             }
@@ -4655,9 +4783,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         block_params: &[(String, BlockParamKind)],
         scope: &Scope,
     ) -> (TypeId, Scope) {
+        let entry_scope = scope.clone();
         let mut post_scope = scope.clone();
+        let mut operand_types = HashMap::new();
+        let mut operand_has_effect = false;
         let recv_ty = if let Some(receiver) = receiver {
             let (ty, post) = self.evaluate(receiver, &post_scope);
+            operand_types.insert(receiver, ty);
+            operand_has_effect |= self.has_operand_effect(receiver);
             post_scope = post;
             Some(ty)
         } else {
@@ -4678,6 +4811,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut arg_types = Vec::with_capacity(args.len());
         for &arg in args {
             let (ty, post) = self.evaluate(arg, &post_scope);
+            operand_types.insert(arg, ty);
+            operand_has_effect |= self.has_operand_effect(arg);
             arg_types.push(Some(ty));
             post_scope = post;
         }
@@ -4686,7 +4821,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // expression is an operand of the call and evaluates after `args`.
         if block_span.is_none() {
             for &expr in block_body {
-                post_scope = self.evaluate(expr, &post_scope).1;
+                let (ty, post) = self.evaluate(expr, &post_scope);
+                operand_types.insert(expr, ty);
+                operand_has_effect |= self.has_operand_effect(expr);
+                post_scope = post;
             }
         }
         if nil_safe_nav {
@@ -4795,6 +4933,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         let ty = if self.typer.exit_call_bot(self.ast, node) {
             self.interner.bottom()
+        } else if SCOPE_BINDERS_SWITCH_DEFAULT
+            && (operand_has_effect || entry_scope.type_env() != post_scope.type_env())
+        {
+            type_of_in_scope_with_operand_types(
+                self.ast,
+                self.typer,
+                node,
+                &entry_scope,
+                self.interner,
+                Some(&operand_types),
+            )
         } else {
             type_of_in_scope(self.ast, self.typer, node, &post_scope, self.interner)
         };
@@ -5179,15 +5328,104 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         continuation
     }
 
+    fn eval_default(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
+        self.eval_default_with_operands(node, scope, scope.clone(), None)
+    }
+
+    fn compound_value_scope(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        op: &rigor_parse::OpWriteKind,
+    ) -> Scope {
+        if !matches!(op, rigor_parse::OpWriteKind::And) {
+            return scope.clone();
+        }
+        let Some(current) = variable_binding(scope, name) else {
+            return scope.clone();
+        };
+        let truthy = self.typer.narrow_truthy(current, self.interner);
+        if name.starts_with("@@") {
+            scope.with_cvar(name, truthy)
+        } else if name.starts_with('@') {
+            scope.with_ivar(name, truthy)
+        } else if name.starts_with('$') {
+            scope.with_global(name, truthy)
+        } else {
+            scope.with_local(name, truthy)
+        }
+    }
+
+    fn eval_sigilled_operator_write(
+        &mut self,
+        node: NodeId,
+        write: &rigor_parse::IvarWrite,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        self.defer(node, DeferredKind::WriteProvenance);
+        self.defer(node, DeferredKind::NonLocalWrites);
+        let entry = variable_binding(scope, &write.name)
+            .unwrap_or_else(|| self.interner.untyped());
+        let rhs_scope = self.compound_value_scope(scope, &write.name, &write.op);
+        let (rhs, post_rhs) = self.evaluate(write.value, &rhs_scope);
+        let env = post_rhs.type_env();
+        let result = self.typer.op_write_result(
+            self.ast,
+            node,
+            entry,
+            &write.op,
+            write.value,
+            rhs,
+            &env,
+            self.interner,
+        );
+        let mut post = rebind_variable(&post_rhs, &write.name, result);
+        if write.name.starts_with('@') && !write.name.starts_with("@@") {
+            post = post.without_ivar_guard(&write.name);
+        }
+        (result, post)
+    }
+
+    fn eval_index_write_operands(
+        &mut self,
+        node: NodeId,
+        receiver: Option<NodeId>,
+        indices: &[NodeId],
+        value: NodeId,
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        let mut post = scope.clone();
+        let mut operand_types = HashMap::with_capacity(indices.len() + 2);
+        if let Some(receiver) = receiver {
+            let (ty, next) = self.evaluate(receiver, &post);
+            operand_types.insert(receiver, ty);
+            post = next;
+        }
+        for &index in indices {
+            let (ty, next) = self.evaluate(index, &post);
+            operand_types.insert(index, ty);
+            post = next;
+        }
+        let (ty, post) = self.evaluate(value, &post);
+        operand_types.insert(value, ty);
+        self.eval_default_with_operands(node, scope, post, Some(&operand_types))
+    }
+
     /// The default arm of `evaluate` (:455): type through the existing
     /// expression typer and leave the scope unchanged when the node is pure in
     /// the S4 subset. Anything whose evaluation order or scope effects are
     /// outside this slice declines instead of guessing them.
-    fn eval_default(&mut self, node: NodeId, scope: &Scope) -> (TypeId, Scope) {
+    fn eval_default_with_operands(
+        &mut self,
+        node: NodeId,
+        scope: &Scope,
+        mut post_scope: Scope,
+        operand_types: Option<&HashMap<NodeId, TypeId>>,
+    ) -> (TypeId, Scope) {
         if !MATCH_FRAME_SWITCH_DEFAULT && self.may_contain_call(node) {
             self.defer(node, DeferredKind::ForgetReboundSpecials);
         }
-        if self.has_operand_effect(node) {
+        if operand_types.is_none() && self.has_operand_effect(node) {
             self.defer(node, DeferredKind::OperandThreading);
         }
         match self.ast.get(node) {
@@ -5195,20 +5433,29 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             | Node::BeginRescue { .. }
             | Node::MultiWrite { .. }
             | Node::LocalVariableOpWrite { .. }
-            | Node::IndexWrite { .. }
             | Node::AttrWrite { .. }
             | Node::UnmodeledWrite { .. }
             | Node::Statements {
                 kind: StatementsKind::Recovered,
                 ..
             } => self.defer(node, DeferredKind::ControlFlowEdges),
+            Node::IndexWrite { .. } if operand_types.is_none() => {
+                self.defer(node, DeferredKind::ControlFlowEdges)
+            }
             Node::Lambda { .. } => self.defer(node, DeferredKind::ScopeBarriers),
             Node::VariableWrite { .. }
             | Node::InstanceVariableWrite { .. }
             | Node::Alias { .. } => self.defer(node, DeferredKind::NonLocalWrites),
             _ => {}
         }
-        let mut ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
+        let mut ty = type_of_in_scope_with_operand_types(
+            self.ast,
+            self.typer,
+            node,
+            scope,
+            self.interner,
+            operand_types,
+        );
         // `eval_call` types a non-returning callee as Bot. The port's
         // expression typer keeps that dispatch in `exit_call_bot` rather than
         // in `type_of`; using it here is what lets a declined `raise` arm still
@@ -5231,7 +5478,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // against a stable local/ivar root forgets every chain narrowing for
         // that root. The read that this call itself made has already been
         // typed above, which is exactly the reference's ordering.
-        let mut post_scope = scope.clone();
         if let Node::Call {
             receiver: Some(receiver),
             ..
@@ -5303,22 +5549,32 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     let mut args: Vec<Option<TypeId>> = indices
                         .iter()
                         .map(|&index| {
-                            Some(type_of_in_scope(
-                                self.ast,
-                                self.typer,
-                                index,
-                                &post_scope,
-                                self.interner,
-                            ))
+                            Some(operand_types
+                                .and_then(|types| types.get(&index).copied())
+                                .unwrap_or_else(|| {
+                                    type_of_in_scope(
+                                        self.ast,
+                                        self.typer,
+                                        index,
+                                        &post_scope,
+                                        self.interner,
+                                    )
+                                }))
                         })
                         .collect();
-                    args.push(Some(type_of_in_scope(
-                        self.ast,
-                        self.typer,
-                        value,
-                        &post_scope,
-                        self.interner,
-                    )));
+                    args.push(Some(
+                        operand_types
+                            .and_then(|types| types.get(&value).copied())
+                            .unwrap_or_else(|| {
+                                type_of_in_scope(
+                                    self.ast,
+                                    self.typer,
+                                    value,
+                                    &post_scope,
+                                    self.interner,
+                                )
+                            }),
+                    ));
                     args
                 } else {
                     Vec::new()
@@ -5371,7 +5627,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // rebind exactly the locals it writes; an index/attribute write
             // can invalidate evidence derived through its receiver. Nothing
             // here poisons unrelated locals.
-            let mut effects = local_write_names_in(self.ast, node);
+            let mut effects = if operand_types.is_some() {
+                HashSet::new()
+            } else {
+                local_write_names_in(self.ast, node)
+            };
             effects.extend(self.span_unmodeled_local_write_names(node));
             effects.extend(unstable_receiver_roots_in(
                 self.ast,
@@ -6974,6 +7234,10 @@ pub(crate) fn children_of(node: &Node) -> Vec<NodeId> {
         | Node::VariableWrite { value, .. }
         | Node::InstanceVariableWrite { value, .. }
         | Node::ConstantWrite { value, .. } => vec![*value],
+        Node::UnmodeledWrite {
+            ivar_write: Some(write),
+            ..
+        } => vec![write.value],
         Node::MultiWrite {
             value,
             target_exprs,
@@ -7083,13 +7347,20 @@ mod tests {
         src: &str,
         seed: impl FnOnce(&mut Interner) -> Scope,
     ) -> (Interner, LoweredAst, Evaluation) {
+        evaluate_source_with_index_seed(src, |interner, _| seed(interner))
+    }
+
+    fn evaluate_source_with_index_seed(
+        src: &str,
+        seed: impl FnOnce(&mut Interner, &CoreIndex) -> Scope,
+    ) -> (Interner, LoweredAst, Evaluation) {
         let ast = lower(&parse(src.as_bytes()));
         let index = CoreIndex::new();
         let source = SourceIndex::build(&ast, &index);
         let scopes = lexical_scopes(&ast);
         let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
         let mut interner = Interner::new();
-        let seed = seed(&mut interner);
+        let seed = seed(&mut interner, &index);
         let mut evaluator = Evaluator {
             ast: &ast,
             typer: &typer,
@@ -7784,6 +8055,118 @@ end
         assert!(
             has_constant_int(&interner, x, 2),
             "the call operand read sees the preceding argument write: {:?}",
+            interner.get(x)
+        );
+    }
+
+    #[test]
+    fn operand_values_type_the_container_from_their_entry_scopes() {
+        let (interner, _ast, evaluation) = evaluate_source("x = 1\n[x, (x = 2)]\n");
+        let Type::Tuple(elements) = interner.get(evaluation.ty) else {
+            panic!("array expression should retain its tuple type");
+        };
+        assert!(has_constant_int(&interner, elements[0], 1));
+        assert!(has_constant_int(&interner, elements[1], 2));
+    }
+
+    #[test]
+    fn multi_write_uses_conversion_free_scalar_and_binds_ivar_targets() {
+        let (interner, ast, evaluation) = evaluate_source("@a, b = 1\nb\n");
+        let b_read = *read_nodes(&ast, "b").last().expect("final b read");
+        let scope = evaluation.table.get(b_read).expect("final read is recorded");
+        let a = scope.ivar("@a").expect("@a is bound");
+        let b = scope.local("b").expect("b is bound");
+        assert!(has_constant_int(&interner, a, 1));
+        assert!(matches!(interner.get(b), Type::Constant(Scalar::Nil)));
+    }
+
+    #[test]
+    fn multi_write_wraps_a_conversion_free_range_before_destructuring() {
+        let (interner, ast, evaluation) = evaluate_source("a, z = 1..2\nz\n");
+        let z_read = *read_nodes(&ast, "z").last().expect("final z read");
+        let scope = evaluation.table.get(z_read).expect("z read is recorded");
+        let z = scope.local("z").expect("z is bound");
+        assert!(
+            matches!(interner.get(z), Type::Constant(Scalar::Nil)),
+            "conversion-free range tail should be nil, got {:?}",
+            interner.get(z)
+        );
+    }
+
+    #[test]
+    fn multi_write_decomposes_a_typed_array_scope() {
+        let (interner, ast, evaluation) = evaluate_source_with_index_seed(
+            "xs = xs\nfirst, *middle, last = xs\nlast\n",
+            |interner, index| {
+                let class = index.class_id("Array").expect("core Array class");
+                let string =
+                    interner.intern(Type::Constant(Scalar::Str("element".to_string())));
+                let array = interner.intern(Type::Nominal {
+                    class,
+                    args: vec![string],
+                });
+                Scope::new(interner).with_local("xs", array)
+            },
+        );
+        let xs_read = *read_nodes(&ast, "xs").last().expect("xs RHS read");
+        let xs_scope = evaluation.table.get(xs_read).expect("xs read is recorded");
+        assert!(
+            matches!(interner.get(xs_scope.local("xs").expect("xs is seeded")), Type::Nominal { .. }),
+            "xs seed type was not preserved: {:?}",
+            xs_scope.local("xs").map(|ty| interner.get(ty))
+        );
+        let last_read = *read_nodes(&ast, "last").last().expect("last local read");
+        let scope = evaluation.table.get(last_read).expect("last read is recorded");
+        let last = scope.local("last").expect("last slot is bound");
+        assert!(
+            has_constant_str(&interner, last, "element"),
+            "last slot did not receive Array's element type: {:?}",
+            interner.get(last)
+        );
+    }
+
+    #[test]
+    fn index_write_operands_bind_in_receiver_index_rhs_order() {
+        let (interner, ast, evaluation) =
+            evaluate_source("x = 0\nh = {}\nh[(x = 1)] ||= (x = 2)\nx\n");
+        let read = *read_nodes(&ast, "x").last().expect("final x read");
+        let scope = evaluation.table.get(read).expect("final read is recorded");
+        let x = scope.local("x").expect("x remains bound");
+        assert!(
+            has_constant_int(&interner, x, 2),
+            "the RHS write follows the index write: {:?}",
+            interner.get(x)
+        );
+    }
+
+    #[test]
+    fn local_and_write_rhs_uses_the_truthy_scope() {
+        let (interner, ast, evaluation) = evaluate_source_with_seed("x &&= x\n", |interner| {
+            let string = interner.intern(Type::Constant(Scalar::Str("s".to_string())));
+            let nil = interner.nil();
+            Scope::new(interner).with_local("x", combinator_union(interner, string, nil))
+        });
+        let rhs_read = *read_nodes(&ast, "x").last().expect("rhs reads x");
+        let scope = evaluation.table.get(rhs_read).expect("rhs scope recorded");
+        let x = scope.local("x").expect("x is bound in rhs scope");
+        assert!(
+            has_constant_str(&interner, x, "s"),
+            "&&= evaluates its RHS after narrowing the current binding: {:?}",
+            interner.get(x)
+        );
+    }
+
+    #[test]
+    fn sigilled_or_write_rebinds_its_scope_slot() {
+        let (interner, ast, evaluation) = evaluate_source("@x = nil\n@x ||= \"s\"\n@x\n");
+        let read = *variable_read_nodes(&ast, "@x")
+            .last()
+            .expect("final ivar read");
+        let scope = evaluation.table.get(read).expect("final read is recorded");
+        let x = scope.ivar("@x").expect("@x remains bound");
+        assert!(
+            has_constant_str(&interner, x, "s"),
+            "the sigilled op-write binds its result: {:?}",
             interner.get(x)
         );
     }

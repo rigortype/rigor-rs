@@ -1001,6 +1001,32 @@ impl Scope {
         }
     }
 
+    /// `IndexedNarrowing.invalidate_chain_after_call`: forget every slot
+    /// fact rooted at a receiver whose writer may mutate its collection shape.
+    pub(crate) fn without_indexed_narrowings_for(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+    ) -> Self {
+        let receiver = receiver_kind.var(receiver_name);
+        if !self
+            .fields
+            .indexed_narrowings
+            .keys()
+            .any(|key| key.receiver == receiver)
+        {
+            return self.clone();
+        }
+        let mut fields = self.fields.clone();
+        fields
+            .indexed_narrowings
+            .retain(|key, _| key.receiver != receiver);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// Write this scope's indexed records into a flat [`TypeEnv`] under the
     /// synthetic keys the legacy readers already understand. `type_env` uses
     /// the unfiltered form; `check_env_at` splices only the roots the

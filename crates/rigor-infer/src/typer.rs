@@ -156,6 +156,10 @@ pub struct Typer<'i> {
     /// scope machine once per pass would multiply the file cost.
     pub(crate) consumer_evaluations:
         RefCell<std::collections::HashMap<usize, std::rc::Rc<crate::evaluator::Evaluation>>>,
+    /// Direct operand values supplied by the Scope evaluator while typing a
+    /// parent expression after its operands have been evaluated in order.
+    pub(crate) operand_type_overrides:
+        RefCell<Option<std::collections::HashMap<rigor_parse::NodeId, rigor_types::TypeId>>>,
     /// Whether each protected `begin` body may set its frame's `$_`
     /// (rigor-rs#1012). A long rescue body can ask at every diagnostic site;
     /// scan its protected body only once per AST, and only if `$_` is bound.
@@ -255,7 +259,7 @@ impl<'i> Typer<'i> {
         source: &'i SourceIndex,
         folder: Option<&'i (dyn folding::RubyFolder + Sync)>,
     ) -> Self {
-        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
+        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), operand_type_overrides: RefCell::new(None), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
     }
 
     /// C1: attach the CURRENT FILE's lexical class/module scopes (from

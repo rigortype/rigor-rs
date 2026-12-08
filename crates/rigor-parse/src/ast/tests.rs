@@ -126,7 +126,7 @@ fn lowers_nested_splat_and_ignorable_multi_targets() {
     assert_eq!(names, ["a", "b", "c", "r"]);
     assert!(matches!(t.lefts[1], MultiTarget::Nested(_)), "the `(b, c)` group");
     assert!(matches!(t.rest.as_deref(), Some(MultiTarget::Local { .. })), "the `*r` splat");
-    assert!(matches!(t.rights[0], MultiTarget::Ignored { .. }), "the `@d` ivar target");
+    assert!(matches!(t.rights[0], MultiTarget::Ivar { .. }), "the `@d` ivar target");
 }
 
 #[test]

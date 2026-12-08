@@ -2916,6 +2916,19 @@ impl<'i> Typer<'i> {
                     (HashSet::new(), std::collections::HashMap::new())
                 };
             let use_mutations = !mutation_names.is_empty();
+            let binder_names = if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
+                scope_binder_names(ast, &effects)
+            } else {
+                HashSet::new()
+            };
+            let binder_mutation_names: HashSet<String> = if
+                crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT
+            {
+                effects.mutations.iter().map(|(_, name, _, _)| name.clone()).collect()
+            } else {
+                HashSet::new()
+            };
+            let use_binders = !binder_names.is_empty();
             // S12 (#1154): def bodies and literal closures need the
             // evaluator table even with no loop/exception/indexed/special/
             // mutation gate — #688's method-body locals and #190's block
@@ -2931,6 +2944,7 @@ impl<'i> Typer<'i> {
                 || use_indexed
                 || use_specials
                 || use_mutations
+                || use_binders
                 || use_defs
                 || use_closures
             {
@@ -2987,6 +3001,8 @@ impl<'i> Typer<'i> {
                         Vec::new()
                     },
                     indexed_roots,
+                    binder_names,
+                    binder_mutation_names,
                     specials: use_specials,
                     closure_written: census.closure_written,
                     def_written_globals: census.def_written_globals,
@@ -3486,6 +3502,36 @@ impl<'i> Typer<'i> {
             if env.get(name.as_str()).copied() != Some(ty) {
                 env.insert(std::rc::Rc::from(name.as_str()), ty);
                 touched.push(name.as_str());
+            }
+        }
+        // S13: make the Scope-produced values observable at check sites for
+        // multi-target, compound-write and operand-threaded bindings. Keep
+        // ordinary statement writes on the legacy replay unless one of these
+        // constructs made their result part of the Scope binder contract.
+        if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
+            for name in &loop_scopes.binder_names {
+                let (binding, declined) = if name.starts_with("@@") {
+                    (scope.cvar(name), false)
+                } else if name.starts_with('@') {
+                    (scope.ivar(name), false)
+                } else if name.starts_with('$') {
+                    (scope.global(name), false)
+                } else {
+                    (scope.local(name), scope.local_declined(name))
+                };
+                if declined {
+                    continue;
+                }
+                let Some(ty) = binding else { continue };
+                if loop_scopes.binder_mutation_names.contains(name)
+                    && !crate::Typer::content_evidenced(interner, ty)
+                {
+                    continue;
+                }
+                if env.get(name.as_str()).copied() != Some(ty) {
+                    env.insert(std::rc::Rc::from(name.as_str()), ty);
+                    touched.push(name.as_str());
+                }
             }
         }
         // S10: inside or downstream of a modeled exception construct, the
@@ -10945,6 +10991,13 @@ pub(crate) struct LoopScopes {
     /// legacy `IndexedFlow` replay no longer decides `[]` reads for a root the
     /// evaluator modeled. Empty when the switch is off or the file has none.
     indexed_roots: std::collections::HashSet<String>,
+    /// S13 (#1155): local/sigilled names whose binding is produced by a
+    /// multi-write, compound write, or write/mutation evaluated as an
+    /// expression operand.
+    binder_names: std::collections::HashSet<String>,
+    /// The S13 binder names whose Scope type comes from an in-place mutation;
+    /// these retain S11c's content-evidence gate at the check-env splice.
+    binder_mutation_names: std::collections::HashSet<String>,
     /// Spans of the real exception constructs. A site inside one, or after
     /// one in program order, reads the exception-carried names from Scope.
     exception_spans: Vec<rigor_parse::Span>,
@@ -10968,6 +11021,125 @@ pub(crate) struct LoopScopes {
     /// this file — the syntactic census found a writer or reader of `$_`
     /// or the match globals.
     specials: bool,
+}
+
+/// Names whose values the S13 Scope evaluator owns: multi-target bindings,
+/// compound writes, and local writes or mutations threaded through an
+/// expression's operands. Plain statement-position local writes remain on
+/// the legacy path unless one of these constructs makes their result an
+/// operand value.
+fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String> {
+    fn add_target(target: &rigor_parse::MultiTarget, names: &mut HashSet<String>) {
+        match target {
+            rigor_parse::MultiTarget::Local { name, .. }
+            | rigor_parse::MultiTarget::Ivar { name, .. } => {
+                names.insert(name.clone());
+            }
+            rigor_parse::MultiTarget::Nested(targets) => {
+                for target in &targets.lefts {
+                    add_target(target, names);
+                }
+                if let Some(target) = targets.rest.as_deref() {
+                    add_target(target, names);
+                }
+                for target in &targets.rights {
+                    add_target(target, names);
+                }
+            }
+            rigor_parse::MultiTarget::Index { receivers, .. } => {
+                names.extend(receivers.iter().cloned());
+            }
+            rigor_parse::MultiTarget::Ignored { .. } => {}
+        }
+    }
+
+    fn local_receiver(ast: &LoweredAst, receiver: NodeId, names: &mut HashSet<String>) {
+        if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
+            names.insert(name.clone());
+        }
+    }
+
+    // Index-write receivers are already governed by the legacy indexed-flow
+    // splice; treating them as S13 binders would overwrite its `[]=` widening.
+    let index_writes: HashSet<_> = ast
+        .iter()
+        .filter_map(|(_, node)| match node {
+            Node::IndexWrite { span, .. } => Some(*span),
+            _ => None,
+        })
+        .collect();
+    let mut names = HashSet::new();
+    for (id, node) in ast.iter() {
+        match node {
+            Node::LocalVariableOpWrite { name, .. } => {
+                names.insert(name.clone());
+            }
+            Node::MultiWrite { targets, .. } => {
+                for target in &targets.lefts {
+                    add_target(target, &mut names);
+                }
+                if let Some(target) = targets.rest.as_deref() {
+                    add_target(target, &mut names);
+                }
+                for target in &targets.rights {
+                    add_target(target, &mut names);
+                }
+            }
+            Node::UnmodeledWrite {
+                names: written,
+                ivar_write,
+                ..
+            } => {
+                // A sigilled operator target stays on the legacy stale-binding
+                // widen; retain only independent writes under its carrier.
+                names.extend(
+                    written
+                        .iter()
+                        .filter(|name| {
+                            ivar_write
+                                .as_ref()
+                                .is_none_or(|write| &write.name != *name)
+                        })
+                        .cloned(),
+                );
+            }
+            Node::AttrWrite { receiver: Some(receiver), .. } => {
+                local_receiver(ast, *receiver, &mut names);
+            }
+            Node::LocalVariableWrite { name, value, .. } => {
+                let value_span = ast.get(*value).span();
+                if !crate::narrowing::written_variables(ast, *value).is_empty()
+                    || effects.mutations.iter().any(|(span, _, _, _)| {
+                        value_span.0 <= span.0 && span.1 <= value_span.1
+                    })
+                {
+                    names.insert(name.clone());
+                }
+            }
+            Node::Call { .. }
+            | Node::ArrayLit { .. }
+            | Node::HashLit { .. }
+            | Node::Range { .. }
+            | Node::InterpolatedString { .. }
+            | Node::InterpolatedSymbol { .. } => {
+                names.extend(crate::narrowing::written_variables(ast, id));
+                let span = node.span();
+                names.extend(
+                    effects
+                        .mutations
+                        .iter()
+                        .filter(|(write_span, _, _, _)| {
+                            span.0 <= write_span.0
+                                && write_span.1 <= span.1
+                                && !index_writes.contains(write_span)
+                        })
+                        .map(|(_, name, _, _)| name.clone()),
+                );
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 /// Whether `site` is inside or downstream of a top-level exception

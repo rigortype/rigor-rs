@@ -762,6 +762,22 @@ impl<'i> Typer<'i> {
                 let u = interner.untyped();
                 tenv.insert(Rc::from(name.as_str()), u);
             }
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } => {
+                self.class_flow_expr(
+                    ast,
+                    write.value,
+                    tenv,
+                    cenv,
+                    coarse,
+                    writes,
+                    interner,
+                    out,
+                    stmt_position,
+                );
+            }
             Node::Call { .. } | Node::IndexWrite { .. } | Node::AttrWrite { .. } => {
                 self.class_flow_expr(ast, id, tenv, cenv, coarse, writes, interner, out, stmt_position);
             }
@@ -1296,6 +1312,22 @@ impl<'i> Typer<'i> {
                 cenv.kill_local(&name);
                 let u = interner.untyped();
                 tenv.insert(Rc::from(name.as_str()), u);
+            }
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } => {
+                self.class_flow_expr(
+                    ast,
+                    write.value,
+                    tenv,
+                    cenv,
+                    coarse,
+                    writes,
+                    interner,
+                    out,
+                    false,
+                );
             }
             // A ternary is an expression-position `Node::If` (Prism parses it as
             // an IfNode); `propagate_if_branches` (`scope_indexer.rb:2742`)
