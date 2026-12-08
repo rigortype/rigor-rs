@@ -4919,10 +4919,28 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         }
 
-        let entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
+        let mut entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
         let jumps = self.loop_jumps(block_body);
 
         if classification != ClosureEscape::NonEscaping || captured.is_empty() {
+            if classification != ClosureEscape::NonEscaping {
+                // Unknown callees may run the block 0..N times. Evaluating
+                // interiors from the pre-call literal (`prefix = []; nums.each`)
+                // makes `prefix.last` nil on the first pass — an FP. Floor
+                // captures on the ENTRY as well as the continuation.
+                let untyped = self.interner.untyped();
+                let mut extra = HashSet::new();
+                for &child in block_body {
+                    collect_local_write_names_in(self.ast, child, &shadow, &mut extra);
+                }
+                extra.extend(captured.iter().cloned());
+                extra.extend(content_captures.iter().cloned());
+                for name in &extra {
+                    if entry.local(name).is_some() {
+                        entry = self.bind_capture(&entry, name, untyped);
+                    }
+                }
+            }
             let (_, exit, breaks, _) =
                 self.loop_iteration(block_body, &entry, &jumps, true, false);
             let mut continuation = outer.clone();
@@ -5022,9 +5040,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         };
         let yielded = self.block_yielded_type(recv_ty, method);
         let untyped = self.interner.untyped();
+        // `{ |k, v| }` autosplats a Hash/Array pair. Until that binder is
+        // ported, a second positional means the first is NOT the whole pair
+        // (`source_type.to_sym` on a `Hash#each` key, not on `[k, v]`).
+        let multi_positional = block_params.iter().any(|(_, kind)| {
+            matches!(
+                kind,
+                BlockParamKind::RequiredArg | BlockParamKind::PostArg | BlockParamKind::OptionalArg
+            )
+        });
+        let first = if multi_positional { untyped } else { yielded };
         for (name, kind) in block_params {
             let ty = match kind {
-                BlockParamKind::SelfArg | BlockParamKind::SelfOpt => yielded,
+                BlockParamKind::SelfArg | BlockParamKind::SelfOpt => first,
                 BlockParamKind::Rest => self
                     .typer
                     .nominal_args(self.interner, "Array", vec![untyped])

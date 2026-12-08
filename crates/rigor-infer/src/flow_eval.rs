@@ -11961,6 +11961,12 @@ impl CheckFlow {
                 }
             } else {
                 match interner.get(ty) {
+                    // `nil` / `false` at a later `x.m if x` is a dead call
+                    // the empty env left untyped (silent). Serving the
+                    // constant makes `success` fire for nil (net-ssh).
+                    rigor_types::Type::Constant(
+                        rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
+                    ) => continue,
                     rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
                     _ => continue,
                 }
