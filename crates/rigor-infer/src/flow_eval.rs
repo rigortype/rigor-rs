@@ -2907,7 +2907,8 @@ impl<'i> Typer<'i> {
             // still one.
             let (mutation_names, mutation_names_by_def) =
                 if (crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT
-                    || crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT)
+                    || crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT
+                    || crate::evaluator::ALIAS_FLOOR_SWITCH_DEFAULT)
                     && retrying_spans.is_empty()
                 {
                     mutation_content_census(ast)
@@ -11216,6 +11217,7 @@ fn mutation_content_census(ast: &LoweredAst) -> (HashSet<String>, std::collectio
     let mut by_def = std::collections::HashMap::new();
     collect_statement_mutations(ast, ast.root(), None, &mut names, &mut by_def);
     absorb_element_read_paths(ast, &mut names, &mut by_def);
+    absorb_alias_floor_names(ast, &mut names, &mut by_def);
     (names, by_def)
 }
 
@@ -11250,6 +11252,57 @@ fn absorb_element_read_paths(
             .min_by_key(|d| d.1.saturating_sub(d.0))
         {
             by_def.entry(def).or_default().insert(name.to_string());
+        }
+    }
+}
+
+/// S11e (#1153): locals the alias floor may rebind — every copy-link
+/// reach of a shape mutator (`g = f; f << 2` floors `g`; `g = f;
+/// f[0] << 2` floors `g` as PART). Statement-position receivers are
+/// already in `collect_statement_mutations`; the copies are not, and
+/// without them the splice would serve the evaluator's unfloored alias
+/// over the legacy `floor_alias_linked` answer (or leave a floored
+/// alias unspliced). Mixed receivers (`non_floorable`) and sigilled
+/// names stay out: the copy-link slice does not floor those, and an
+/// ivar splice would invent a binding the evaluator never wrote.
+fn absorb_alias_floor_names(
+    ast: &LoweredAst,
+    names: &mut HashSet<String>,
+    by_def: &mut std::collections::HashMap<rigor_parse::Span, HashSet<String>>,
+) {
+    if !crate::evaluator::ALIAS_FLOOR_SWITCH_DEFAULT {
+        return;
+    }
+    let indexed = crate::flow_writes::collect_indexed_flow(ast);
+    let defs = crate::method_body_spans(ast);
+    let mut add = |name: &str, span: rigor_parse::Span| {
+        if name.starts_with('@') || name.starts_with('$') {
+            return;
+        }
+        names.insert(name.to_string());
+        if let Some(def) = defs
+            .iter()
+            .copied()
+            .filter(|d| d.0 <= span.0 && span.1 <= d.1)
+            .min_by_key(|d| d.1.saturating_sub(d.0))
+        {
+            by_def.entry(def).or_default().insert(name.to_string());
+        }
+    };
+    for m in &indexed.alias_mutations {
+        if indexed.non_floorable.contains(&m.span) {
+            continue;
+        }
+        for other in crate::flow_writes::alias_reach_memo(ast, &indexed, &m.name, m.span).iter() {
+            add(other, m.span);
+        }
+    }
+    if crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT {
+        for m in &indexed.element_reads {
+            for other in crate::flow_writes::alias_reach_memo(ast, &indexed, &m.name, m.span).iter()
+            {
+                add(other, m.span);
+            }
         }
     }
 }
@@ -11770,6 +11823,7 @@ impl CheckFlow {
     ) -> Option<TypeEnv> {
         if !crate::evaluator::MUTATION_CONTENT_SWITCH_DEFAULT
             && !crate::evaluator::ELEMENT_READ_SWITCH_DEFAULT
+            && !crate::evaluator::ALIAS_FLOOR_SWITCH_DEFAULT
         {
             return None;
         }
