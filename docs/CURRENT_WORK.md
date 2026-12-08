@@ -11,13 +11,12 @@ Port map: [PORT_BACKLOG.md](PORT_BACKLOG.md). Hard byte budget
 
 ## Now / Next
 
-▶ Flow work runs through the #1074 slice sequence (ADR-0047, #1069); S11a
-landed the indexed-narrowing side table (switch OFF), S11b+ continue the
-side tables. Do not pull F1a/F1g issues piecemeal — the epic names the
-slices.
+▶ Flow work runs through the #1074 slice sequence (ADR-0047, #1069); S12
+landed (#1205). Next pick: S13 #1155. Do not pull F1a/F1g issues
+piecemeal — the epic names the slices.
 - **Flow-env residuals to route, not patch piecemeal**: #1071 decided
   short-circuit exits, #1072 begin-checkpoint memory (perf, S15
-  re-measures), #1014 rescue-arm block writes (S12).
+  re-measures).
 - **S2b landed DARK** (#1140, `EXITS_SWITCH_DEFAULT = false`): the
   class_narrowing / guard_suppression / dead exit sites and class_narrowing's
   `BeginRescue` arm have two paths; an edit there must keep
@@ -27,11 +26,10 @@ slices.
   still need deletion after that re-enable: S2c #1079 is closed, but its
   landed independent subset did not delete them.
 - **S11a landed switch-OFF** (#1196, `INDEXED_NARROWING_SWITCH_DEFAULT =
-  false`): the table/producer/splice are in place and unit-pinned; flipping
-  the flag on waits on three disciplines the splice must own — the poison's
-  record-awareness (#366 outer records), the S12 (#1154) closure write-back
-  (#388), the retry-edge/break-arg rebinds (#393). Flag-on evidence:
-  +5 all-match issues (#406 #507 #511 #595 #596), #1032 0/3→2/3
+  false`): S12 (#1205) landed the closure WRITE-BACK rebind (#388). Flipping
+  the flag still waits on the poison's record-awareness (#366 outer records)
+  and the retry-edge/break-arg rebinds (#393). Flag-on evidence: +5
+  all-match issues (#406 #507 #511 #595 #596), #1032 0/3→2/3
   ([note](notes/20261206-s11a-indexed-narrowing-switch-off.md)).
 - **Pin `v0.4.8`**. Both exception tables EMPTY — new entries are real findings (`UPSTREAM.md`; overlay/`sig/shims` trap).
 
