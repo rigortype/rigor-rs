@@ -1147,11 +1147,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } if self.loop_shadow && clauses.is_empty() && ensure_body.is_empty() => {
                 self.eval_statements(&body, scope)
             }
-            Node::Lambda { body, locals, .. }
-                if BLOCK_CLOSURES_SWITCH_DEFAULT && self.loop_shadow =>
-            {
-                self.eval_lambda_body(node, &body, &locals, scope)
-            }
             _ => self.eval_default(node, scope),
         }
     }
@@ -4895,20 +4890,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let shadow = block_param_shadow(block_params);
         let shadow_vec: Vec<String> = shadow.iter().cloned().collect();
         let captured = captured_block_rebind_names(self.ast, block_body, outer, &shadow_vec);
-        let mut content_captures: Vec<String> = content_mutated_locals_in(self.ast, block_body)
-            .into_iter()
-            .filter(|name| {
-                !shadow.contains(name)
-                    && (outer.local(name).is_some()
-                        || name.starts_with('@')
-                        || name.starts_with('$'))
-            })
-            .collect();
+        let mut content_captures: Vec<String> = Vec::new();
         let mut mutations = Vec::new();
         for &child in block_body {
             collect_closure_mutation_receivers_in(self.ast, child, &shadow, &mut mutations);
         }
-        for (name, _, _, _) in mutations {
+        for (name, method, _, _) in mutations {
+            // Attribute / lookup mutations (`default=`) keep the outer
+            // indexed record (rigor-rs#366). INDEX writes and collection
+            // mutators (`<<`) rebind the root and drop it.
+            if matches!(method.as_str(), "default=" | "default_proc=" | "compare_by_identity") {
+                continue;
+            }
             if !content_captures.contains(&name)
                 && (outer.local(&name).is_some()
                     || name.starts_with('@')
@@ -4941,26 +4934,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     &captured,
                     &breaks,
                 );
-                return continuation;
             } else {
                 let untyped = self.interner.untyped();
-                for name in &captured {
-                    continuation = self.bind_capture(&continuation, name, untyped);
+                let mut extra = HashSet::new();
+                for &child in block_body {
+                    collect_local_write_names_in(self.ast, child, &shadow, &mut extra);
                 }
-                for name in &content_captures {
-                    if let Some(ty) = continuation.local(name).or_else(|| {
-                        if name.starts_with('@') {
-                            continuation.ivar(name)
-                        } else {
-                            None
-                        }
-                    }) {
-                        continuation = self.bind_capture(&continuation, name, ty);
-                        if !name.starts_with('@') && !name.starts_with('$') {
-                            continuation = continuation.with_mutated_local(name, ty);
-                        }
+                extra.extend(captured.iter().cloned());
+                for name in &extra {
+                    if continuation.local(name).is_some() {
+                        continuation = self.bind_capture(&continuation, name, untyped);
                     }
                 }
+                continuation =
+                    self.write_back_content_captures(continuation, &exit, &content_captures);
             }
             return continuation;
         }
@@ -5094,13 +5081,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         block_exit: &Scope,
         names: &[String],
     ) -> Scope {
+        let untyped = self.interner.untyped();
         for name in names {
-            let Some(ty) = self
-                .bound_type(block_exit, name)
-                .or_else(|| self.bound_type(&continuation, name))
-            else {
+            let seed = self.bound_type(&continuation, name);
+            let exit_ty = self.bound_type(block_exit, name).or(seed);
+            let Some(exit_ty) = exit_ty else {
                 continue;
             };
+            // If the body evaluation did not model the in-place mutation,
+            // keeping the seed literal is an FP (`lines = []; foreach { lines << l }`
+            // then `lines.first.upcase`). Floor to untyped — the established
+            // unknown-store answer — rather than invent a nil element.
+            let ty = if seed == Some(exit_ty) { untyped } else { exit_ty };
             if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
                 continuation = self.bind_capture(&continuation, name, ty);
             } else {
@@ -5135,29 +5127,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             continuation = self.bind_capture(&continuation, name, joined);
         }
         continuation
-    }
-
-    fn eval_lambda_body(
-        &mut self,
-        node: NodeId,
-        body: &[NodeId],
-        locals: &[String],
-        scope: &Scope,
-    ) -> (TypeId, Scope) {
-        self.defer(node, DeferredKind::ScopeBarriers);
-        let untyped = self.interner.untyped();
-        let mut entry = scope.clone();
-        for name in locals {
-            entry = entry.with_local(name, untyped);
-        }
-        let _ = self.eval_statements(body, &entry);
-        let captured = captured_block_rebind_names(self.ast, body, scope, locals);
-        let mut continuation = scope.clone();
-        for name in &captured {
-            continuation = self.bind_capture(&continuation, name, untyped);
-        }
-        let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
-        (ty, continuation)
     }
 
     /// The default arm of `evaluate` (:455): type through the existing
@@ -7553,7 +7522,7 @@ end
         let (interner, ast, evaluation) =
             evaluate_source("v = 1\n[\"ab\"].map { |v| v }\n");
         let reads = read_nodes(&ast, "v");
-        assert!(reads.len() >= 1, "expected a read of v in the block");
+        assert!(!reads.is_empty(), "expected a read of v in the block");
         let inner = evaluation
             .table
             .get(reads[0])

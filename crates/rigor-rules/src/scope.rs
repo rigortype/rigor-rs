@@ -195,7 +195,11 @@ impl ScopedEnv {
         interner: &mut Interner,
     ) -> std::borrow::Cow<'a, rigor_infer::TypeEnv> {
         use std::borrow::Cow;
-        if let Some(env) = self.flow.entered_closure_env(site) {
+        if let Some(overlay) = self.flow.entered_closure_env(site) {
+            let mut env = typer.check_env_at(ast, &self.flow, site, interner).into_owned();
+            for (name, ty) in overlay {
+                env.insert(name, ty);
+            }
             return Cow::Owned(env);
         }
         if self.in_method_body(site) {
@@ -209,7 +213,10 @@ impl ScopedEnv {
                 .copied()
                 .filter(|d| span_within(site, *d))
                 .min_by_key(|d| d.1 - d.0);
-            if let Some(env) = self.flow.method_body_env(site, def, interner) {
+            if let Some(mut env) = self.flow.method_body_env(site, def, interner) {
+                for name in self.case_widened_names(site) {
+                    env.insert(Rc::from(name), self.untyped);
+                }
                 return Cow::Owned(self.shadow_closures(id, env));
             }
             return Cow::Owned(self.shadow_closures(id, self.empty.clone()));

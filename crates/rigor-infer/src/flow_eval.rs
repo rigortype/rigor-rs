@@ -2921,8 +2921,10 @@ impl<'i> Typer<'i> {
             // mutation gate — #688's method-body locals and #190's block
             // params live only there.
             let use_defs = crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT
+                && retrying_spans.is_empty()
                 && !crate::method_body_spans(ast).is_empty();
             let use_closures = crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT
+                && retrying_spans.is_empty()
                 && !census.closure_spans.is_empty();
             if use_loops
                 || use_exceptions
@@ -11946,9 +11948,21 @@ impl CheckFlow {
             if scope.local_declined(&name) {
                 continue;
             }
-            if let Some(names) = scopes.mutation_names_by_def.get(&def) {
-                if names.contains(&name) && !crate::Typer::content_evidenced(interner, ty) {
+            let mutation_name = scopes
+                .mutation_names_by_def
+                .get(&def)
+                .is_some_and(|names| names.contains(&name));
+            if !mutation_name && scopes.names.contains(&name) {
+                continue;
+            }
+            if mutation_name {
+                if !crate::Typer::content_evidenced(interner, ty) {
                     continue;
+                }
+            } else {
+                match interner.get(ty) {
+                    rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
+                    _ => continue,
                 }
             }
             env.insert(std::rc::Rc::from(name.as_str()), ty);
