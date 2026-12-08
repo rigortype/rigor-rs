@@ -53,8 +53,28 @@ pub fn bind_with_conversion(
     interner: &mut Interner,
     conversion_free: impl Fn(&Interner, TypeId) -> bool,
 ) -> Vec<(String, TypeId)> {
+    bind_with_carrier_rules(targets, rhs_type, interner, conversion_free, |_, _| None)
+}
+
+/// [`bind_with_conversion`], also accepting the reference's `Array[T]`
+/// decomposition. The callback supplies the element and rest-array types
+/// because the caller owns the class index needed to recognize `Array`.
+pub fn bind_with_carrier_rules(
+    targets: &MultiTargets,
+    rhs_type: TypeId,
+    interner: &mut Interner,
+    conversion_free: impl Fn(&Interner, TypeId) -> bool,
+    array_decomposition: impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
+) -> Vec<(String, TypeId)> {
     let mut out = Vec::new();
-    visit(targets, rhs_type, interner, &conversion_free, &mut out);
+    visit(
+        targets,
+        rhs_type,
+        interner,
+        &conversion_free,
+        &array_decomposition,
+        &mut out,
+    );
     out
 }
 
@@ -64,6 +84,7 @@ fn visit(
     rhs_type: TypeId,
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
+    array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
     out: &mut Vec<(String, TypeId)>,
 ) {
     // Reference `visit_union`: a union RHS distributes — every member walks
@@ -72,7 +93,7 @@ fn visit(
     // conversion-free scalar member independently.
     if let Type::Union(members) = interner.get(rhs_type) {
         let members = members.clone();
-        return visit_union(node, &members, interner, conversion_free, out);
+        return visit_union(node, &members, interner, conversion_free, array_decomposition, out);
     }
 
     let (fronts, rest_type, backs) = decompose(
@@ -82,15 +103,16 @@ fn visit(
         node.rest.is_some(),
         interner,
         conversion_free,
+        array_decomposition,
     );
     for (t, ty) in node.lefts.iter().zip(fronts) {
-        bind_target(t, ty, interner, conversion_free, out);
+        bind_target(t, ty, interner, conversion_free, array_decomposition, out);
     }
     if let (Some(rest), Some(ty)) = (node.rest.as_deref(), rest_type) {
         bind_rest_target(rest, ty, out);
     }
     for (t, ty) in node.rights.iter().zip(backs) {
-        bind_target(t, ty, interner, conversion_free, out);
+        bind_target(t, ty, interner, conversion_free, array_decomposition, out);
     }
 }
 
@@ -105,12 +127,20 @@ fn visit_union(
     members: &[TypeId],
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
+    array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
     out: &mut Vec<(String, TypeId)>,
 ) {
     let mut walks = Vec::with_capacity(members.len());
     for &member in members {
         let mut member_out = Vec::new();
-        visit(node, member, interner, conversion_free, &mut member_out);
+        visit(
+            node,
+            member,
+            interner,
+            conversion_free,
+            array_decomposition,
+            &mut member_out,
+        );
         walks.push(member_out);
     }
     let Some(first) = walks.first() else {
@@ -163,10 +193,9 @@ fn join_member_bindings(types: &[TypeId], interner: &mut Interner) -> TypeId {
     rest.iter().fold(first, |acc, &ty| Algebra::join(interner, acc, ty))
 }
 
-/// Reference `decompose`: a `Type::Tuple` RHS decomposes element-wise; a
-/// conversion-free scalar wraps as `[rhs]`; every other carrier
-/// (`Nominal[Array]`, `Dynamic[top]`, `Top`, `Bot`, …) collapses to
-/// `Dynamic[top]` per slot.
+/// Reference `decompose`: tuples decompose element-wise, `Array[T]` types
+/// decompose by element, conversion-free scalars wrap as `[rhs]`, and other
+/// opaque carriers collapse to `Dynamic[top]` per slot.
 fn decompose(
     rhs_type: TypeId,
     front_count: usize,
@@ -174,21 +203,38 @@ fn decompose(
     rest_present: bool,
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
+    array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
 ) -> (Vec<TypeId>, Option<TypeId>, Vec<TypeId>) {
-    match interner.get(rhs_type) {
-        Type::Tuple(elements) => {
-            let elements = elements.clone();
-            decompose_tuple(&elements, front_count, back_count, rest_present, interner)
-        }
-        // `a, b = 1` is not an opaque two-slot destructure: when the carrier
-        // provably has no implicit `to_ary`, Ruby first wraps the RHS as
-        // `[1]`. Keep the wrap exact — the caller's predicate is the same
-        // conversion-freedom proof the reference's RBS dispatch makes.
-        _ if conversion_free(interner, rhs_type) => {
-            decompose_tuple(&[rhs_type], front_count, back_count, rest_present, interner)
-        }
-        _ => decompose_default(front_count, back_count, rest_present, interner),
+    if let Type::Tuple(elements) = interner.get(rhs_type).clone() {
+        return decompose_tuple(&elements, front_count, back_count, rest_present, interner);
     }
+    if let Some((element, array)) = array_decomposition(interner, rhs_type) {
+        return decompose_array(element, array, front_count, back_count, rest_present);
+    }
+    // `a, b = 1` is not an opaque two-slot destructure: when the carrier
+    // provably has no implicit `to_ary`, Ruby first wraps the RHS as `[1]`.
+    // Keep the wrap exact — the caller's predicate is the same
+    // conversion-freedom proof the reference's RBS dispatch makes.
+    if conversion_free(interner, rhs_type) {
+        return decompose_tuple(&[rhs_type], front_count, back_count, rest_present, interner);
+    }
+    decompose_default(front_count, back_count, rest_present, interner)
+}
+
+/// Reference `decompose_array`: every fixed slot has the element type and a
+/// named rest keeps the same `Array[T]` carrier.
+fn decompose_array(
+    element: TypeId,
+    array: TypeId,
+    front_count: usize,
+    back_count: usize,
+    rest_present: bool,
+) -> (Vec<TypeId>, Option<TypeId>, Vec<TypeId>) {
+    (
+        vec![element; front_count],
+        rest_present.then_some(array),
+        vec![element; back_count],
+    )
 }
 
 /// Reference `decompose_tuple`: front/rest/back split of a known-arity tuple.
@@ -286,31 +332,35 @@ fn is_nil_literal(interner: &Interner, member: TypeId) -> bool {
     matches!(interner.get(member), Type::Constant(Scalar::Nil))
 }
 
-/// Reference `bind_target`: a local target binds, a nested multi-target
-/// recurses with the slot type as its new RHS, anything else is skipped. An
-/// index target (`h[k], x = rhs`) binds no name — its `[]=` store is the
-/// `Result#index_targets` half the flow passes read via
+/// Reference `bind_target`: local and instance-variable targets bind, a nested
+/// multi-target recurses with the slot type as its new RHS, and other targets
+/// are skipped. An index target (`h[k], x = rhs`) binds no name — its `[]=`
+/// store is the `Result#index_targets` half the flow passes read via
 /// [`MultiTargets::index_writes`] instead.
 fn bind_target(
     target: &MultiTarget,
     ty: TypeId,
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
+    array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
     out: &mut Vec<(String, TypeId)>,
 ) {
     match target {
-        MultiTarget::Local { name, .. } => out.push((name.clone(), ty)),
-        MultiTarget::Nested(inner) => visit(inner, ty, interner, conversion_free, out),
+        MultiTarget::Local { name, .. } | MultiTarget::Ivar { name, .. } => {
+            out.push((name.clone(), ty));
+        }
+        MultiTarget::Nested(inner) => {
+            visit(inner, ty, interner, conversion_free, array_decomposition, out);
+        }
         MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {}
     }
 }
 
-/// Reference `bind_rest_target`: ONLY a local target under the splat binds. An
-/// anonymous `*`, an implicit rest, and a non-local splat target are skipped —
-/// and a nested multi-target is NOT recursed into (the reference's rest arm
-/// handles only the two local-ish node kinds).
+/// Reference `bind_rest_target`: a local or instance-variable target under the
+/// splat binds. An anonymous `*`, an implicit rest, and other splat targets
+/// are skipped; a nested multi-target is not recursed into.
 fn bind_rest_target(rest: &MultiTarget, ty: TypeId, out: &mut Vec<(String, TypeId)>) {
-    if let MultiTarget::Local { name, .. } = rest {
+    if let MultiTarget::Local { name, .. } | MultiTarget::Ivar { name, .. } = rest {
         out.push((name.clone(), ty));
     }
 }
@@ -373,6 +423,28 @@ mod tests {
         let out = bind(&t, rhs, &mut i);
         let u = i.untyped();
         assert!(out.iter().all(|(_, ty)| *ty == u));
+    }
+
+    #[test]
+    fn array_carrier_binds_element_types_and_array_rest() {
+        let mut i = Interner::new();
+        let element = i.int(1);
+        let array = i.intern(Type::Nominal {
+            class: rigor_types::ClassId(1),
+            args: vec![element],
+        });
+        let t = targets("first, *middle, last = xs\n");
+        let out = bind_with_carrier_rules(
+            &t,
+            array,
+            &mut i,
+            |_, _| false,
+            |_, ty| (ty == array).then_some((element, array)),
+        );
+        assert_eq!(names(&out), ["first", "middle", "last"]);
+        assert_eq!(out[0].1, element);
+        assert_eq!(out[1].1, array);
+        assert_eq!(out[2].1, element);
     }
 
     #[test]
@@ -501,15 +573,16 @@ mod tests {
     }
 
     #[test]
-    fn ignorable_targets_keep_their_position() {
+    fn ivar_targets_bind_without_shifting_later_slots() {
         let mut i = Interner::new();
         let (a, b) = (i.int(1), i.int(2));
         let rhs = i.intern(Type::Tuple(vec![a, b]));
-        // `@x` is an ivar target — skipped, but slot 0 must still be ITS slot.
+        // `@x` is an ivar target and binds slot 0; `b` remains on slot 1.
         let t = targets("@x, b = [1, 2]\n");
         let out = bind(&t, rhs, &mut i);
-        assert_eq!(names(&out), ["b"]);
-        assert_eq!(out[0].1, b, "b takes slot 1, not slot 0");
+        assert_eq!(names(&out), ["@x", "b"]);
+        assert_eq!(out[0].1, a);
+        assert_eq!(out[1].1, b);
     }
 
     #[test]

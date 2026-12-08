@@ -10,7 +10,7 @@
 //! the index-reading predicate it is handed.
 
 use rigor_parse::MultiTargets;
-use rigor_types::{Interner, TypeId};
+use rigor_types::{Interner, Type, TypeId};
 
 use crate::{multi_target_binder, Typer};
 
@@ -45,9 +45,38 @@ impl<'i> Typer<'i> {
         rhs_type: TypeId,
         interner: &mut Interner,
     ) -> Vec<(String, TypeId)> {
-        multi_target_binder::bind_with_conversion(targets, rhs_type, interner, |i, ty| {
-            self.array_conversion_free_type(i, ty)
-        })
+        multi_target_binder::bind_with_carrier_rules(
+            targets,
+            rhs_type,
+            interner,
+            |i, ty| self.array_conversion_free_type(i, ty),
+            |i, ty| self.array_decomposition_type(i, ty),
+        )
+    }
+
+    fn array_decomposition_type(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+    ) -> Option<(TypeId, TypeId)> {
+        let mut carrier = ty;
+        let (class, element) = loop {
+            match interner.get(carrier).clone() {
+                Type::Nominal { class, args }
+                    if self.index.class_name_for_id(class) == Some("Array") && args.len() == 1 =>
+                {
+                    let element = args[0];
+                    if matches!(interner.get(element), Type::Dynamic(_) | Type::Top) {
+                        return None;
+                    }
+                    break (class, element);
+                }
+                Type::Refined { base, .. } | Type::Difference { base, .. } => carrier = base,
+                _ => return None,
+            }
+        };
+        let array = interner.intern(Type::Nominal { class, args: vec![element] });
+        Some((element, array))
     }
 
     /// `conversion_class_name` + `array_conversion_free?`: whether the carrier

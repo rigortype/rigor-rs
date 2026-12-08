@@ -2610,6 +2610,17 @@ pub(crate) fn type_of_in_scope(
     scope: &Scope,
     interner: &mut Interner,
 ) -> TypeId {
+    type_of_in_scope_with_operand_types(ast, typer, node, scope, interner, None)
+}
+
+pub(crate) fn type_of_in_scope_with_operand_types(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    node: NodeId,
+    scope: &Scope,
+    interner: &mut Interner,
+    operand_types: Option<&std::collections::HashMap<NodeId, TypeId>>,
+) -> TypeId {
     if let Some((kind, receiver, method)) = stable_chain_address(ast, node) {
         if let Some(narrowed) = scope.method_chain_narrowing(kind, &receiver, &method) {
             return narrowed;
@@ -2641,7 +2652,12 @@ pub(crate) fn type_of_in_scope(
     // back on. Mark the exactness while this env is typed so the fold can
     // trust the pin; the memo keys the bit separately from flat-env answers.
     let prior = typer.scope_flow_exact.replace(true);
-    let ty = typer.type_of(ast, node, &env, interner);
+    let ty = match operand_types {
+        Some(types) if !types.is_empty() => {
+            typer.type_of_with_operand_types(ast, node, &env, types, interner)
+        }
+        _ => typer.type_of(ast, node, &env, interner),
+    };
     typer.scope_flow_exact.set(prior);
     ty
 }

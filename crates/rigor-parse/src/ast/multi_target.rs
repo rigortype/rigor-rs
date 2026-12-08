@@ -37,11 +37,9 @@ pub type IndexWrites = Vec<(String, Span, Option<IndexTargetKey>)>;
 ///
 /// Mirrors the target kinds the reference's `MultiTargetBinder` recognises
 /// (`reference/rigor/lib/rigor/inference/multi_target_binder.rb:29-46`):
-/// a `LocalVariableTargetNode` binds a name, a nested `MultiTargetNode`
-/// recurses, and every other target kind (`InstanceVariableTargetNode`,
-/// `ConstantTargetNode`, `CallTargetNode`,
-/// `ConstantPathTargetNode`, `ImplicitRestNode`, an anonymous `*`) is silently
-/// skipped — it has no observable contribution to the local-variable scope.
+/// local and instance-variable targets bind names, a nested `MultiTargetNode`
+/// recurses, and other target kinds (`ConstantTargetNode`, `CallTargetNode`,
+/// `ConstantPathTargetNode`, `ImplicitRestNode`, an anonymous `*`) are skipped.
 ///
 /// A skipped target is still materialised as [`MultiTarget::Ignored`] so it
 /// keeps its POSITION: the tuple decomposition is positional, so dropping an
@@ -62,6 +60,9 @@ pub enum MultiTarget {
     /// `LocalVariableTargetNode` location, which IS the name token — the
     /// name-anchored span the enum's other write variants carry.
     Local { name: String, name_span: Span },
+    /// An instance-variable target (`@value`). It binds in Scope but is not
+    /// a local-variable target for block/def writeback analysis.
+    Ivar { name: String, name_span: Span },
     /// A nested multi-target (`(b, c)` in `a, (b, c) = …`). The binder recurses
     /// with this slot's type as the new right-hand side.
     Nested(MultiTargets),
@@ -88,7 +89,7 @@ impl MultiTarget {
     /// The byte span of this target slot.
     pub fn span(&self) -> Span {
         match self {
-            MultiTarget::Local { name_span, .. } => *name_span,
+            MultiTarget::Local { name_span, .. } | MultiTarget::Ivar { name_span, .. } => *name_span,
             MultiTarget::Nested(t) => t.span,
             MultiTarget::Index { span, .. } | MultiTarget::Ignored { span, .. } => *span,
         }
@@ -119,7 +120,7 @@ impl MultiTarget {
         match self {
             MultiTarget::Local { name, name_span } => out.push((name.clone(), *name_span)),
             MultiTarget::Nested(t) => t.collect_bound_names(out),
-            MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {}
+            MultiTarget::Ivar { .. } | MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {}
         }
     }
 
@@ -142,7 +143,7 @@ impl MultiTarget {
                 out.extend(receivers.iter().map(|r| (r.clone(), *span, key.clone())));
             }
             MultiTarget::Nested(t) => t.collect_index_writes(out),
-            MultiTarget::Local { .. } | MultiTarget::Ignored { .. } => {}
+            MultiTarget::Local { .. } | MultiTarget::Ivar { .. } | MultiTarget::Ignored { .. } => {}
         }
     }
 }
@@ -193,13 +194,14 @@ impl MultiTargets {
         }
     }
 
-    /// Whether any slot of this target tree is one the arena does not model
-    /// — an ivar / cvar / gvar / constant / attribute / const-path target,
-    /// an implicit rest, an anonymous `*` ([`MultiTarget::Ignored`]). Such a
-    /// store may rewrite state the def-local replay tracks (`@n, x = …`).
+    /// Whether any slot has non-local effects the def-local replay must track:
+    /// an ivar / cvar / gvar / constant / attribute / const-path target, an
+    /// implicit rest, or an anonymous `*` ([`MultiTarget::Ignored`]). Scope
+    /// binding can handle fixed ivars, but the def-local replay still records
+    /// them as writes outside its local environment.
     pub fn has_unmodeled_target(&self) -> bool {
         let slot = |t: &MultiTarget| match t {
-            MultiTarget::Ignored { .. } => true,
+            MultiTarget::Ignored { .. } | MultiTarget::Ivar { .. } => true,
             MultiTarget::Nested(n) => n.has_unmodeled_target(),
             MultiTarget::Local { .. } | MultiTarget::Index { .. } => false,
         };
@@ -282,11 +284,10 @@ pub(crate) fn lower_multi_targets<'pr>(
     }
 }
 
-/// Lower one target slot. A `LocalVariableTargetNode` binds its name, a nested
-/// `MultiTargetNode` recurses, a `SplatNode` unwraps to its expression (so a
-/// `*rest` slot carries the inner local name), and everything else is
-/// [`MultiTarget::Ignored`] — exactly the reference's recognised set
-/// (`multi_target_binder.rb:29-46`).
+/// Lower one target slot. Local and instance-variable targets bind their
+/// names, a nested `MultiTargetNode` recurses, a `SplatNode` unwraps to its
+/// expression (so a `*rest` slot carries its inner target), and other targets
+/// are either [`MultiTarget::Index`] or [`MultiTarget::Ignored`].
 fn lower_multi_target<'pr>(
     node: &PrismNode<'pr>,
     recovered: &mut Vec<Recovered<'pr>>,
@@ -294,6 +295,12 @@ fn lower_multi_target<'pr>(
 ) -> MultiTarget {
     if let Some(t) = node.as_local_variable_target_node() {
         return MultiTarget::Local {
+            name: constant_string(t.name().as_slice()),
+            name_span: span_of(&t.location()),
+        };
+    }
+    if let Some(t) = node.as_instance_variable_target_node() {
+        return MultiTarget::Ivar {
             name: constant_string(t.name().as_slice()),
             name_span: span_of(&t.location()),
         };

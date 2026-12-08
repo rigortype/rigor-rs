@@ -1173,6 +1173,8 @@ impl Node {
 pub struct IvarWrite {
     /// The sigilled ivar name (`"@x"`).
     pub name: String,
+    /// The compound write's right-hand-side expression.
+    pub value: NodeId,
     /// `op=` compounds unconditionally; `||=` / `&&=` compound only when the
     /// value re-reads the name (the implicit self-read lowers no
     /// `VariableRead`).
