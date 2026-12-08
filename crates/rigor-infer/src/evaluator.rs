@@ -8,20 +8,21 @@
 //! fully shadowed [`evaluate_program`] is what the shadow-diff harness
 //! compares with the legacy envs and the pinned oracle.
 //!
-//! The remaining boundary is deliberate: exceptions (S9), closure blocks and
-//! lambdas (S12) and operand threading (S13) are not ad-hoc approximated
-//! here. Def/class/module bodies ARE evaluated under a fresh local scope
-//! because Ruby gives them independent locals; parameter binding, self,
-//! closure capture and writeback remain S12. A node outside the ported core
-//! is still typed best-effort for the shadow report through the existing
-//! expression typer, but its output scope carries the ADR-0038 decline bit.
+//! Operand threading (S13) is still not ad-hoc approximated here. Def/class/
+//! module bodies are evaluated under a fresh local scope because Ruby gives
+//! them independent locals. S12 enters literal blocks/lambdas under the
+//! reference's capture rules and writes captured locals back through the
+//! shared [`body_fixpoint`] (cap 3). A node outside the ported core is still
+//! typed best-effort for the shadow report through the existing expression
+//! typer, but its output scope carries the ADR-0038 decline bit.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rigor_parse::{
-    Compound, JumpKind, LoopKind, LoweredAst, MultiTarget, Node, NodeId, Span, StatementsKind,
+    BlockParamKind, Compound, JumpKind, LoopKind, LoweredAst, MultiTarget, Node, NodeId, Span,
+    StatementsKind,
 };
 use rigor_types::{Certainty, Interner, Scalar, Type, TypeId, subtype};
 
@@ -113,6 +114,18 @@ pub const ELEMENT_READ_SWITCH_DEFAULT: bool = true;
 /// Default ON per the slice contract; `false` restores master's legacy
 /// `floor_alias_linked` replay. Do not flip `INDEXED_NARROWING_SWITCH_DEFAULT`.
 pub const ALIAS_FLOOR_SWITCH_DEFAULT: bool = true;
+
+/// F1 S12 (#1154): blocks, closures and def bodies on Scope. The evaluator
+/// enters a literal block under the reference's barrier/capture rules,
+/// writes captured locals back through [`body_fixpoint`] for a `:non_escaping`
+/// call, and production consumers read those scopes inside method bodies and
+/// closure interiors. Default ON per the slice contract.
+///
+/// This slice owns the closure WRITE-BACK rebind that blocks flipping
+/// [`INDEXED_NARROWING_SWITCH_DEFAULT`]: a block-body INDEX write rebinds the
+/// captured root (`with_mutated_local`) and drops its outer record. Do not
+/// flip that switch here.
+pub const BLOCK_CLOSURES_SWITCH_DEFAULT: bool = true;
 
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
@@ -1005,10 +1018,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // optional machinery: the receiver and arguments evaluate left
             // to right before the call's receiver mutation/return edge. A
             // retry re-walk depends on that order for rows such as
-            // `p(d = c, d = [2]); d.nope`. Literal block bodies remain S12
-            // capture machinery and are not entered here; a `&expr`
-            // block-pass is an operand (`block_span` is `None`) and evaluates
-            // after the positional arguments.
+            // `p(d = c, d = [2]); d.nope`. A `&expr` block-pass is an
+            // operand (`block_span` is `None`) and evaluates after the
+            // positional arguments. Literal block bodies are S12: entered
+            // under the capture rules when [`BLOCK_CLOSURES_SWITCH_DEFAULT`]
+            // is on.
             Node::Call {
                 receiver,
                 method,
@@ -1016,6 +1030,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 block_body,
                 block_span,
                 block_locals,
+                block_params,
                 ..
             } if self.loop_shadow => {
                 self.eval_call_operands(
@@ -1026,6 +1041,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     &block_body,
                     block_span,
                     &block_locals,
+                    &block_params,
                     scope,
                 )
             }
@@ -4620,12 +4636,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if is_and { !truthy } else { truthy }
     }
 
-    /// The operand-order half of `eval_call`. This deliberately does not
-    /// enter literal block bodies: captured write-back is S12's machine, and
-    /// the consumers that read this table exclude names written through such
-    /// a closure. What this arm must not leave unordered is the call's own
-    /// receiver/argument evaluation — retry re-runs those writes in source
-    /// order on every pass.
+    /// The operand-order half of `eval_call`. What this arm must not leave
+    /// unordered is the call's own receiver/argument evaluation — retry
+    /// re-runs those writes in source order on every pass. Literal block
+    /// bodies are entered under [`BLOCK_CLOSURES_SWITCH_DEFAULT`] via
+    /// [`Self::eval_call_block`]; the const-false path keeps the pre-S12
+    /// conservative floor.
     #[allow(clippy::too_many_arguments)]
     fn eval_call_operands(
         &mut self,
@@ -4636,6 +4652,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         block_body: &[NodeId],
         block_span: Option<Span>,
         block_locals: &[String],
+        block_params: &[(String, BlockParamKind)],
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let mut post_scope = scope.clone();
@@ -4676,79 +4693,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.unevaluated_operand -= 1;
         }
         if block_span.is_some() && !block_body.is_empty() {
-            // A literal closure is not entered by this evaluator (S12), but
-            // its captured writes can still rebind outer locals when the
-            // callee invokes the block. The pre-operand evaluator reached
-            // this conservatism through `unmodeled_construct`; keep it here
-            // too, or the operand walk would otherwise look more precise
-            // than the reference and let a stale pre-block constant fold a
-            // later predicate. Prism's block-local list already excludes a
-            // captured outer local, so it is exactly the shadow set.
-            let shadowed: HashSet<String> = block_locals.iter().cloned().collect();
-            let mut captured_writes = HashSet::new();
-            for &child in block_body {
-                collect_local_write_names_in(self.ast, child, &shadowed, &mut captured_writes);
-            }
-            // Pattern binds and regexp named captures are floating
-            // `UnmodeledWrite` markers rather than structural writes. Limit
-            // them to the literal block's own span: non-block operands have
-            // already been evaluated precisely above. Subtract the block's
-            // shadow set as well.
-            if let Some(block_span) = block_span {
-                for (write_span, names) in &self.unmodeled_writes {
-                    if block_span.0 <= write_span.0 && write_span.1 <= block_span.1 {
-                        captured_writes.extend(
-                            names.iter().filter(|name| !shadowed.contains(*name)).cloned(),
-                        );
-                    }
-                }
-            }
-            if !captured_writes.is_empty() {
-                for name in &captured_writes {
-                    post_scope = rebind_preserving_decline(
-                        &post_scope,
-                        name,
-                        self.interner.untyped(),
-                    );
-                }
-                post_scope = post_scope.with_declined_locals(captured_writes.iter());
-            }
-
-            // A captured receiver can also be mutated in place (`lines << l`,
-            // `out[k] = v`) without any rebind for the write scan to see.
-            // Apply the same widening the mutation would have applied in the
-            // enclosing frame, with unknown stored content, and poison the
-            // root: the callee may invoke the block zero or many times.
-            let mut mutations = Vec::new();
-            for &child in block_body {
-                collect_closure_mutation_receivers_in(
-                    self.ast,
-                    child,
-                    &shadowed,
-                    &mut mutations,
+            if BLOCK_CLOSURES_SWITCH_DEFAULT {
+                post_scope = self.eval_call_block(
+                    node,
+                    method,
+                    recv_ty,
+                    block_body,
+                    block_params,
+                    &post_scope,
                 );
-            }
-            mutations.sort();
-            mutations.dedup();
-            for (name, method, span, part_only) in mutations {
-                let unknown_args = self.typer.unknown_store_arg_types(
-                    self.ast,
-                    &self.indexed,
-                    span,
-                    &method,
-                    self.interner,
-                );
-                post_scope = self.widen_variable_binding_at(
+            } else {
+                post_scope = self.floor_unentered_block(
+                    block_body,
+                    block_span,
+                    block_locals,
                     post_scope,
-                    &name,
-                    &method,
-                    &unknown_args,
-                    span,
-                    part_only,
                 );
-                if !name.starts_with('@') && !name.starts_with('$') {
-                    post_scope = post_scope.with_declined_local(&name);
-                }
             }
         }
 
@@ -4843,6 +4803,380 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // whole-scope decline records that missing judgment without erasing
         // the operand bindings this walk did evaluate exactly.
         (ty, post_scope.with_declined())
+    }
+
+    /// Pre-S12 conservative floor for an unentered literal block: captured
+    /// rebinds and in-place mutations of outer names go to `Dynamic[top]`.
+    fn floor_unentered_block(
+        &mut self,
+        block_body: &[NodeId],
+        block_span: Option<Span>,
+        block_locals: &[String],
+        mut post_scope: Scope,
+    ) -> Scope {
+        let shadowed: HashSet<String> = block_locals.iter().cloned().collect();
+        let mut captured_writes = HashSet::new();
+        for &child in block_body {
+            collect_local_write_names_in(self.ast, child, &shadowed, &mut captured_writes);
+        }
+        if let Some(block_span) = block_span {
+            for (write_span, names) in &self.unmodeled_writes {
+                if block_span.0 <= write_span.0 && write_span.1 <= block_span.1 {
+                    captured_writes.extend(
+                        names.iter().filter(|name| !shadowed.contains(*name)).cloned(),
+                    );
+                }
+            }
+        }
+        if !captured_writes.is_empty() {
+            for name in &captured_writes {
+                post_scope = rebind_preserving_decline(
+                    &post_scope,
+                    name,
+                    self.interner.untyped(),
+                );
+            }
+            post_scope = post_scope.with_declined_locals(captured_writes.iter());
+        }
+        let mut mutations = Vec::new();
+        for &child in block_body {
+            collect_closure_mutation_receivers_in(
+                self.ast,
+                child,
+                &shadowed,
+                &mut mutations,
+            );
+        }
+        mutations.sort();
+        mutations.dedup();
+        for (name, method, span, part_only) in mutations {
+            let unknown_args = self.typer.unknown_store_arg_types(
+                self.ast,
+                &self.indexed,
+                span,
+                &method,
+                self.interner,
+            );
+            post_scope = self.widen_variable_binding_at(
+                post_scope,
+                &name,
+                &method,
+                &unknown_args,
+                span,
+                part_only,
+            );
+            if !name.starts_with('@') && !name.starts_with('$') {
+                post_scope = post_scope.with_declined_local(&name);
+            }
+        }
+        post_scope
+    }
+
+    /// `evaluate_block_if_present` + `write_back_block_captures` +
+    /// `content_writeback_block_captures` for a literal block on `node`.
+    /// Parameters bind in a cloned outer scope (the barrier); only the
+    /// reference's captured/write-back set is written back, via
+    /// [`body_fixpoint`] when the call is catalogued `:non_escaping`.
+    fn eval_call_block(
+        &mut self,
+        node: NodeId,
+        method: &str,
+        recv_ty: Option<TypeId>,
+        block_body: &[NodeId],
+        block_params: &[(String, BlockParamKind)],
+        outer: &Scope,
+    ) -> Scope {
+        let classification = classify_closure_escape(self.interner, self.typer, recv_ty, method);
+        let shadow = block_param_shadow(block_params);
+        let shadow_vec: Vec<String> = shadow.iter().cloned().collect();
+        let captured = captured_block_rebind_names(self.ast, block_body, outer, &shadow_vec);
+        let mut content_captures: Vec<String> = Vec::new();
+        let mut mutations = Vec::new();
+        for &child in block_body {
+            collect_closure_mutation_receivers_in(self.ast, child, &shadow, &mut mutations);
+        }
+        for (name, method, _, _) in mutations {
+            // Attribute / lookup mutations (`default=`) keep the outer
+            // indexed record (rigor-rs#366). INDEX writes and collection
+            // mutators (`<<`) rebind the root and drop it.
+            if matches!(method.as_str(), "default=" | "default_proc=" | "compare_by_identity") {
+                continue;
+            }
+            if !content_captures.contains(&name)
+                && (outer.local(&name).is_some()
+                    || name.starts_with('@')
+                    || name.starts_with('$'))
+            {
+                content_captures.push(name);
+            }
+        }
+        for name in index_write_roots(self.ast, block_body) {
+            if !content_captures.contains(&name)
+                && !shadow.contains(&name)
+                && outer.local(&name).is_some()
+            {
+                content_captures.push(name);
+            }
+        }
+
+        let mut entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
+        let jumps = self.loop_jumps(block_body);
+        // Repeating blocks run 0..N times. A content-mutated capture's
+        // pre-call literal (`prefix = []; each { prefix.last; prefix << n }`)
+        // is not the entry the body sees. Floor those names on entry for
+        // both Unknown and :non_escaping (review PR #1205 family B).
+        entry = self.floor_entry_names(entry, &content_captures);
+
+        if classification != ClosureEscape::NonEscaping || captured.is_empty() {
+            if classification != ClosureEscape::NonEscaping {
+                // Unknown callees may run the block 0..N times. Evaluating
+                // interiors from the pre-call literal (`prefix = []; nums.each`)
+                // makes `prefix.last` nil on the first pass — an FP. Floor
+                // captures on the ENTRY as well as the continuation.
+                let untyped = self.interner.untyped();
+                let mut extra = HashSet::new();
+                for &child in block_body {
+                    collect_local_write_names_in(self.ast, child, &shadow, &mut extra);
+                }
+                extra.extend(captured.iter().cloned());
+                extra.extend(content_captures.iter().cloned());
+                for name in &extra {
+                    if entry.local(name).is_some() {
+                        entry = self.bind_capture(&entry, name, untyped);
+                    }
+                }
+            }
+            let (_, exit, breaks, _) =
+                self.loop_iteration(block_body, &entry, &jumps, true, false);
+            let mut continuation = outer.clone();
+            if classification == ClosureEscape::NonEscaping {
+                continuation =
+                    self.write_back_content_captures(continuation, &exit, &content_captures);
+                continuation = self.join_block_break_captures(
+                    continuation,
+                    &captured,
+                    &breaks,
+                );
+            } else {
+                let untyped = self.interner.untyped();
+                let mut extra = HashSet::new();
+                for &child in block_body {
+                    collect_local_write_names_in(self.ast, child, &shadow, &mut extra);
+                }
+                extra.extend(captured.iter().cloned());
+                for name in &extra {
+                    if continuation.local(name).is_some() {
+                        continuation = self.bind_capture(&continuation, name, untyped);
+                    }
+                }
+                continuation =
+                    self.write_back_content_captures(continuation, &exit, &content_captures);
+            }
+            return continuation;
+        }
+
+        let mut seed = HashMap::new();
+        for name in &captured {
+            if let Some(ty) = self.bound_type(outer, name) {
+                seed.insert(name.clone(), ty);
+            }
+        }
+        if seed.is_empty() {
+            let (_, exit, breaks, _) =
+                self.loop_iteration(block_body, &entry, &jumps, true, false);
+            let mut continuation =
+                self.write_back_content_captures(outer.clone(), &exit, &content_captures);
+            continuation = self.join_block_break_captures(continuation, &captured, &breaks);
+            return continuation;
+        }
+
+        let mut machine = BlockFixpointMachine {
+            evaluator: self,
+            node,
+            block_body: block_body.to_vec(),
+            block_params: block_params.to_vec(),
+            names: captured.clone(),
+            content_captures: content_captures.clone(),
+            outer: outer.clone(),
+            recv_ty,
+            method: method.to_string(),
+            jumps,
+            break_arms: Vec::new(),
+        };
+        let converged = body_fixpoint::converge(&mut machine, &captured, &seed);
+        let break_arms = machine.break_arms;
+        let mut entry = self.block_pass_entry(node, outer, block_params, recv_ty, method, &converged);
+        entry = self.floor_entry_names(entry, &content_captures);
+        let jumps = self.loop_jumps(block_body);
+        let (_, exit, record_breaks, _) =
+            self.loop_iteration(block_body, &entry, &jumps, true, false);
+        let breaks = if break_arms.is_empty() {
+            record_breaks
+        } else {
+            break_arms
+        };
+        let mut continuation = outer.clone();
+        for name in &captured {
+            if let Some(&ty) = converged.get(name) {
+                continuation = self.bind_capture(&continuation, name, ty);
+            }
+        }
+        continuation = self.write_back_content_captures(continuation, &exit, &content_captures);
+        self.join_block_break_captures(continuation, &captured, &breaks)
+    }
+
+    fn block_entry_scope(
+        &mut self,
+        node: NodeId,
+        outer: &Scope,
+        block_params: &[(String, BlockParamKind)],
+        recv_ty: Option<TypeId>,
+        method: &str,
+    ) -> Scope {
+        let mut entry = if MATCH_FRAME_SWITCH_DEFAULT {
+            crate::match_rebinding::block_entry(
+                self.ast,
+                node,
+                outer.clone(),
+                outer.match_frame(),
+                self.typer,
+                self.interner,
+            )
+        } else {
+            outer.clone()
+        };
+        let yielded = self.block_yielded_type(recv_ty, method);
+        let untyped = self.interner.untyped();
+        // `{ |k, v| }` autosplats a Hash/Array pair. Until that binder is
+        // ported, a second positional means the first is NOT the whole pair
+        // (`source_type.to_sym` on a `Hash#each` key, not on `[k, v]`).
+        let multi_positional = block_params.iter().any(|(_, kind)| {
+            matches!(
+                kind,
+                BlockParamKind::RequiredArg | BlockParamKind::PostArg | BlockParamKind::OptionalArg
+            )
+        });
+        let first = if multi_positional { untyped } else { yielded };
+        for (name, kind) in block_params {
+            let ty = match kind {
+                BlockParamKind::SelfArg | BlockParamKind::SelfOpt => first,
+                BlockParamKind::Rest => self
+                    .typer
+                    .nominal_args(self.interner, "Array", vec![untyped])
+                    .unwrap_or(untyped),
+                BlockParamKind::KwRest => self.typer.nominal_or_untyped("Hash", self.interner),
+                BlockParamKind::Block => self.typer.nominal_or_untyped("Proc", self.interner),
+                BlockParamKind::ImplicitRest => continue,
+                BlockParamKind::RequiredArg
+                | BlockParamKind::OptionalArg
+                | BlockParamKind::PostArg
+                | BlockParamKind::Other
+                | BlockParamKind::DestructuredSelfArg
+                | BlockParamKind::Keyword
+                | BlockParamKind::Local => untyped,
+            };
+            entry = entry.with_local(name, ty);
+        }
+        entry
+    }
+
+    fn block_pass_entry(
+        &mut self,
+        node: NodeId,
+        outer: &Scope,
+        block_params: &[(String, BlockParamKind)],
+        recv_ty: Option<TypeId>,
+        method: &str,
+        bindings: &HashMap<String, TypeId>,
+    ) -> Scope {
+        let mut entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
+        for (name, &ty) in bindings {
+            entry = self.bind_capture(&entry, name, ty);
+        }
+        entry
+    }
+
+    fn floor_entry_names(&mut self, mut entry: Scope, names: &[String]) -> Scope {
+        let untyped = self.interner.untyped();
+        for name in names {
+            if entry.local(name).is_some() {
+                entry = self.bind_capture(&entry, name, untyped);
+            }
+        }
+        entry
+    }
+
+    fn block_yielded_type(&mut self, recv_ty: Option<TypeId>, method: &str) -> TypeId {
+        let untyped = self.interner.untyped();
+        let Some(recv_ty) = recv_ty else {
+            return untyped;
+        };
+        if object_non_escaping_method(method) {
+            return recv_ty;
+        }
+        let class = receiver_class_name(self.interner, self.typer, recv_ty);
+        if block_yields_collection_element(class.as_deref(), method) {
+            self.typer.collection_element_ty(recv_ty, self.interner)
+        } else {
+            untyped
+        }
+    }
+
+    /// Content write-back: rebind each mutated capture through
+    /// `with_mutated_local` so an INDEX write inside the block drops the
+    /// outer indexed record (the S11a WRITE-BACK rebind, rigor-rs#388).
+    fn write_back_content_captures(
+        &mut self,
+        mut continuation: Scope,
+        block_exit: &Scope,
+        names: &[String],
+    ) -> Scope {
+        let untyped = self.interner.untyped();
+        for name in names {
+            let seed = self.bound_type(&continuation, name);
+            let exit_ty = self.bound_type(block_exit, name).or(seed);
+            let Some(exit_ty) = exit_ty else {
+                continue;
+            };
+            // If the body evaluation did not model the in-place mutation,
+            // keeping the seed literal is an FP (`lines = []; foreach { lines << l }`
+            // then `lines.first.upcase`). Floor to untyped — the established
+            // unknown-store answer — rather than invent a nil element.
+            let ty = if seed == Some(exit_ty) { untyped } else { exit_ty };
+            if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
+                continuation = self.bind_capture(&continuation, name, ty);
+            } else {
+                continuation = continuation.with_mutated_local(name, ty);
+            }
+        }
+        continuation
+    }
+
+    fn join_block_break_captures(
+        &mut self,
+        mut continuation: Scope,
+        names: &[String],
+        breaks: &[Scope],
+    ) -> Scope {
+        if breaks.is_empty() || names.is_empty() {
+            return continuation;
+        }
+        for name in names {
+            let Some(current) = self.bound_type(&continuation, name) else {
+                continue;
+            };
+            if self.untyped_type(current) {
+                continue;
+            }
+            let mut joined = current;
+            for arm in breaks {
+                if let Some(ty) = self.bound_type(arm, name) {
+                    joined = combinator_union(self.interner, joined, ty);
+                }
+            }
+            continuation = self.bind_capture(&continuation, name, joined);
+        }
+        continuation
     }
 
     /// The default arm of `evaluate` (:455): type through the existing
@@ -5320,6 +5654,62 @@ impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
     }
 }
 
+/// The `FixpointMachine` a non-escaping block's captured-local write-back
+/// exposes to the shared BodyFixpoint port (`write_back_block_captures`).
+struct BlockFixpointMachine<'e, 'a, 'i> {
+    evaluator: &'e mut Evaluator<'a, 'i>,
+    node: NodeId,
+    block_body: Vec<NodeId>,
+    block_params: Vec<(String, BlockParamKind)>,
+    names: Vec<String>,
+    content_captures: Vec<String>,
+    outer: Scope,
+    recv_ty: Option<TypeId>,
+    method: String,
+    jumps: LoopJumps,
+    break_arms: Vec<Scope>,
+}
+
+impl body_fixpoint::FixpointMachine for BlockFixpointMachine<'_, '_, '_> {
+    fn union(&mut self, left: TypeId, right: TypeId) -> TypeId {
+        combinator_union(self.evaluator.interner, left, right)
+    }
+
+    fn widen_value_pinned(&mut self, ty: TypeId) -> TypeId {
+        self.evaluator
+            .typer
+            .widen_value_pinned(ty, self.evaluator.interner)
+    }
+
+    fn untyped(&mut self) -> TypeId {
+        self.evaluator.interner.untyped()
+    }
+
+    fn evaluate_body(&mut self, bindings: &HashMap<String, TypeId>) -> HashMap<String, TypeId> {
+        let mut entry = self.evaluator.block_pass_entry(
+            self.node,
+            &self.outer,
+            &self.block_params,
+            self.recv_ty,
+            &self.method,
+            bindings,
+        );
+        entry = self.evaluator.floor_entry_names(entry, &self.content_captures);
+        let (_, exit_scope, breaks, _) =
+            self.evaluator
+                .loop_iteration(&self.block_body, &entry, &self.jumps, true, false);
+        self.break_arms = breaks;
+        self.names
+            .iter()
+            .filter_map(|name| {
+                self.evaluator
+                    .bound_type(&exit_scope, name)
+                    .map(|ty| (name.clone(), ty))
+            })
+            .collect()
+    }
+}
+
 /// Captured outer names an unknown block rebinds, reduced to the binding
 /// kinds S7 tracks. Prism's `block_locals` already excludes a captured outer
 /// local, so any write to a name in that list is block-scoped rather than a
@@ -5347,6 +5737,213 @@ fn captured_block_rebind_names(
         }
     }
     out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureEscape {
+    NonEscaping,
+    Unknown,
+}
+
+/// `ClosureEscapeAnalyzer.classify` catalogue half. Ancestry of a project
+/// class is left `:unknown` — writing back a method the project defined is
+/// the likely mis-implementation the slice names.
+fn classify_closure_escape(
+    interner: &Interner,
+    typer: &Typer<'_>,
+    recv_ty: Option<TypeId>,
+    method: &str,
+) -> ClosureEscape {
+    let Some(recv_ty) = recv_ty else {
+        return ClosureEscape::Unknown;
+    };
+    let Some(class) = receiver_class_name(interner, typer, recv_ty) else {
+        return ClosureEscape::Unknown;
+    };
+    if non_escaping_for(&class, method) {
+        ClosureEscape::NonEscaping
+    } else {
+        ClosureEscape::Unknown
+    }
+}
+
+fn object_non_escaping_method(method: &str) -> bool {
+    matches!(method, "tap" | "then" | "yield_self")
+}
+
+/// Methods whose block is yielded the collection **element** (or Hash pair).
+/// Everything else (`each_key`, `inject` memo, `each_slice`, …) binds
+/// `Dynamic[top]` until the RBS block signature is ported (review PR #1205 A).
+fn block_yields_collection_element(class: Option<&str>, method: &str) -> bool {
+    let element = matches!(
+        method,
+        "each"
+            | "reverse_each"
+            | "map"
+            | "collect"
+            | "flat_map"
+            | "collect_concat"
+            | "filter_map"
+            | "find"
+            | "detect"
+            | "find_index"
+            | "find_all"
+            | "any?"
+            | "all?"
+            | "none?"
+            | "one?"
+            | "count"
+            | "tally"
+            | "min_by"
+            | "max_by"
+            | "sort_by"
+            | "minmax_by"
+            | "partition"
+            | "group_by"
+            | "take_while"
+            | "drop_while"
+            | "each_with_index"
+            | "each_with_object"
+            | "each_entry"
+            | "rfind"
+    );
+    match class {
+        Some("Hash") => element || method == "each_pair",
+        Some("Array") => {
+            element
+                || matches!(
+                    method,
+                    "select" | "filter" | "reject" | "keep_if" | "delete_if" | "index" | "rindex"
+                )
+        }
+        Some("Set" | "Range" | "Enumerator" | "Enumerator::Lazy") => {
+            element || matches!(method, "select" | "filter" | "reject")
+        }
+        Some("Integer") => matches!(method, "times" | "upto" | "downto"),
+        Some("IO" | "File" | "StringIO") => {
+            element
+                || matches!(
+                    method,
+                    "each_line" | "each_byte" | "each_char" | "each_codepoint" | "foreach"
+                )
+        }
+        _ => element || matches!(method, "select" | "filter" | "reject"),
+    }
+}
+
+fn non_escaping_for(class: &str, method: &str) -> bool {
+    if object_non_escaping_method(method) {
+        return true;
+    }
+    let enumerable = matches!(
+        method,
+        "each"
+            | "reverse_each"
+            | "map"
+            | "collect"
+            | "flat_map"
+            | "collect_concat"
+            | "select"
+            | "filter"
+            | "reject"
+            | "filter_map"
+            | "find"
+            | "detect"
+            | "find_index"
+            | "find_all"
+            | "any?"
+            | "all?"
+            | "none?"
+            | "one?"
+            | "count"
+            | "tally"
+            | "sum"
+            | "inject"
+            | "reduce"
+            | "each_with_index"
+            | "each_with_object"
+            | "min_by"
+            | "max_by"
+            | "sort_by"
+            | "minmax_by"
+            | "partition"
+            | "group_by"
+            | "chunk"
+            | "chunk_while"
+            | "slice_when"
+            | "slice_before"
+            | "slice_after"
+            | "take_while"
+            | "drop_while"
+            | "zip"
+    );
+    match class {
+        "Array" => {
+            enumerable || matches!(method, "each_index" | "rfind" | "index" | "rindex")
+        }
+        "Hash" => {
+            enumerable
+                || matches!(
+                    method,
+                    "each_pair"
+                        | "each_key"
+                        | "each_value"
+                        | "transform_keys"
+                        | "transform_values"
+                        | "delete_if"
+                        | "keep_if"
+                )
+        }
+        "Range" => enumerable || method == "step",
+        "Set" | "Enumerator" | "Enumerator::Lazy" => enumerable,
+        "Integer" => matches!(method, "times" | "upto" | "downto"),
+        "IO" | "File" => {
+            enumerable
+                || matches!(
+                    method,
+                    "each_line" | "each" | "each_byte" | "each_char" | "each_codepoint" | "foreach"
+                )
+        }
+        "StringIO" => {
+            enumerable
+                || matches!(method, "each_line" | "each" | "each_byte" | "each_char" | "each_codepoint")
+        }
+        _ => false,
+    }
+}
+
+fn receiver_class_name(interner: &Interner, typer: &Typer<'_>, ty: TypeId) -> Option<String> {
+    match interner.get(ty) {
+        Type::Nominal { class, .. } => typer
+            .index
+            .class_name_for_id(*class)
+            .map(str::to_string),
+        Type::Singleton(class) => typer.index.class_name_for_id(*class).map(str::to_string),
+        Type::Tuple(_) => Some("Array".to_string()),
+        Type::HashShape(_, _) => Some("Hash".to_string()),
+        Type::IntegerRange { .. } => Some("Range".to_string()),
+        Type::Constant(scalar) => match scalar {
+            Scalar::Int(_) | Scalar::BigInt(_) => Some("Integer".to_string()),
+            Scalar::Float(_) => Some("Float".to_string()),
+            Scalar::Str(_) | Scalar::BrokenStr(_) => Some("String".to_string()),
+            Scalar::Sym(_) => Some("Symbol".to_string()),
+            Scalar::Bool(true) => Some("TrueClass".to_string()),
+            Scalar::Bool(false) => Some("FalseClass".to_string()),
+            Scalar::Nil => Some("NilClass".to_string()),
+        },
+        Type::Refined { base, .. } | Type::Difference { base, .. } => {
+            receiver_class_name(interner, typer, *base)
+        }
+        _ => None,
+    }
+}
+
+fn block_param_shadow(block_params: &[(String, BlockParamKind)]) -> HashSet<String> {
+    block_params
+        .iter()
+        .filter(|(_, kind)| !matches!(kind, BlockParamKind::ImplicitRest))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// `BlockCallTiming.may_raise_stop_iteration?` on lowered nodes. A whitelist
@@ -5595,6 +6192,32 @@ fn loop_ivar_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
         }
     }
 
+    let mut out = Vec::new();
+    for &stmt in body {
+        visit(ast, stmt, &mut out);
+    }
+    out
+}
+
+/// Receiver roots of an `IndexWrite` (`h[:a] ||= v`) anywhere under `body`.
+/// Used by S12 content write-back to drop the outer indexed record.
+fn index_write_roots(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut Vec<String>) {
+        if let Node::IndexWrite {
+            receiver: Some(receiver),
+            ..
+        } = ast.get(node)
+        {
+            if let Some(name) = root_variable_name(ast, *receiver) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
     let mut out = Vec::new();
     for &stmt in body {
         visit(ast, stmt, &mut out);
@@ -6982,6 +7605,102 @@ end
             .get(writes[1])
             .expect("the independent def body is evaluated");
         assert!(inner_scope.local("x").is_none());
+    }
+
+    /// S12: a non-escaping block writes a captured local back through
+    /// BodyFixpoint. The pre-call seed stays a join constituent (0-iteration
+    /// soundness), so `x` after `each` is `1 | 2`.
+    #[test]
+    fn non_escaping_block_writes_captured_local_back() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("x = 1\n[1].each { x = 2 }\nx\n");
+        let x = local_type(&evaluation, "x").expect("x bound after each");
+        assert!(
+            has_constant_int(&interner, x, 1),
+            "pre-call seed remains: {:?}",
+            interner.get(x)
+        );
+        assert!(
+            has_constant_int(&interner, x, 2),
+            "body write joins: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// S12: a block parameter shadows the outer local. The body's read of
+    /// `v` is the yielded element, not the outer `1`.
+    #[test]
+    fn block_parameter_shadows_the_outer_local() {
+        let (interner, ast, evaluation) =
+            evaluate_source("v = 1\n[\"ab\"].map { |v| v }\n");
+        let reads = read_nodes(&ast, "v");
+        assert!(!reads.is_empty(), "expected a read of v in the block");
+        let inner = evaluation
+            .table
+            .get(reads[0])
+            .expect("block-body read is recorded")
+            .local("v")
+            .expect("param v is bound");
+        assert!(
+            !has_constant_int(&interner, inner, 1),
+            "param must not read the outer 1: {:?}",
+            interner.get(inner)
+        );
+    }
+
+    /// S12: a body-assigned name is a capture, not a block-local. The
+    /// continuation sees the write-back (`o = 5`).
+    #[test]
+    fn body_assigned_name_writes_the_outer_local() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("o = 1\n[1].each { |x| o = 5 }\no\n");
+        let o = local_type(&evaluation, "o").expect("o bound after each");
+        assert!(
+            has_constant_int(&interner, o, 5),
+            "body assignment writes back: {:?}",
+            interner.get(o)
+        );
+        assert!(
+            has_constant_int(&interner, o, 1),
+            "pre-call seed remains: {:?}",
+            interner.get(o)
+        );
+    }
+
+    /// S12 / S11a WRITE-BACK rebind: `with_mutated_local` drops indexed
+    /// records on the rebound root. The evaluator applies that to an INDEX
+    /// write inside a non-escaping block (`h[:a] ||= "t"`). Does not flip
+    /// `INDEXED_NARROWING_SWITCH_DEFAULT`.
+    #[test]
+    fn block_index_write_drops_the_outer_indexed_record() {
+        let mut interner = Interner::new();
+        let one = interner.intern(Type::Constant(Scalar::Int(1)));
+        let mut seed = Scope::new(&interner);
+        seed = seed.with_local("h", interner.untyped());
+        seed = seed.with_indexed_narrowing(
+            ChainReceiverKind::Local,
+            "h",
+            &Scalar::Sym("a".into()),
+            one,
+        );
+        seed = seed.with_mutated_local("h", interner.untyped());
+        assert!(
+            seed.indexed_narrowing(
+                ChainReceiverKind::Local,
+                "h",
+                &Scalar::Sym("a".into())
+            )
+            .is_none(),
+            "with_mutated_local must drop the record"
+        );
+
+        let (interner, _ast, evaluation) =
+            evaluate_source("h = { a: 1 }\n[1].each { h[:a] ||= \"t\" }\nh\n");
+        assert!(
+            evaluation.exit.local("h").is_some(),
+            "content write-back keeps the captured root bound"
+        );
+        let _ = interner;
     }
 
     /// Production scope readers still consume the pre-S7 loop boundary; the

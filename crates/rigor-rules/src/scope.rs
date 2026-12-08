@@ -195,22 +195,31 @@ impl ScopedEnv {
         interner: &mut Interner,
     ) -> std::borrow::Cow<'a, rigor_infer::TypeEnv> {
         use std::borrow::Cow;
+        if let Some(overlay) = self.flow.entered_closure_env(site) {
+            let mut env = typer.check_env_at(ast, &self.flow, site, interner).into_owned();
+            for (name, ty) in overlay {
+                env.insert(name, ty);
+            }
+            return Cow::Owned(env);
+        }
         if self.in_method_body(site) {
-            // S11c (#1151): the innermost method body holding the site —
-            // the mutation-content splice serves only the names THAT
-            // method mutates (`CaseConditionWrite`'s innermost-def
-            // discipline; a name a different method of the file mutates
-            // belongs to that method's local scope).
+            // S12 (#1154) serves the evaluator's def-body locals; S11c's
+            // mutation-content splice is the fallback when that switch is
+            // off. Innermost-def discipline: a name a different method of
+            // the file mutates belongs to that method's local scope.
             let def = self
                 .method_bodies
                 .iter()
                 .copied()
                 .filter(|d| span_within(site, *d))
                 .min_by_key(|d| d.1 - d.0);
-            if let Some(env) = self.flow.method_body_mutation_env(site, def, interner) {
-                return Cow::Owned(env);
+            if let Some(mut env) = self.flow.method_body_env(site, def, interner) {
+                for name in self.case_widened_names(site) {
+                    env.insert(Rc::from(name), self.untyped);
+                }
+                return Cow::Owned(self.shadow_closures(id, env));
             }
-            return Cow::Borrowed(&self.empty);
+            return Cow::Owned(self.shadow_closures(id, self.empty.clone()));
         }
         let env = typer.check_env_at(ast, &self.flow, site, interner);
         let mut shadowed: Option<rigor_infer::TypeEnv> = None;
@@ -257,6 +266,27 @@ impl ScopedEnv {
 
     fn in_method_body(&self, span: rigor_parse::Span) -> bool {
         self.method_bodies.iter().any(|d| span_within(span, *d))
+    }
+
+    /// rigor-rs#137: names a literal closure binds read `Dynamic[top]` inside
+    /// it when the evaluator did not enter that body (a `super` block, an
+    /// unentered operand). Entered bodies already bound those names on Scope.
+    fn shadow_closures(
+        &self,
+        id: rigor_parse::NodeId,
+        mut env: rigor_infer::TypeEnv,
+    ) -> rigor_infer::TypeEnv {
+        for (descendants, bound) in &self.closures {
+            if !descendants.contains(&id) {
+                continue;
+            }
+            for name in bound {
+                if env.contains_key(name.as_str()) {
+                    env.insert(Rc::from(name.as_str()), self.untyped);
+                }
+            }
+        }
+        env
     }
 }
 

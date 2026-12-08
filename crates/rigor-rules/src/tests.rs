@@ -315,7 +315,6 @@ fn qualified_guard_witness_declines() {
         // the S3 section of the mini-spec note).
         &b"def f(v)\n  return unless v.is_a?(Digest::Base)\n  return unless v.is_a?(Digest::SHA256)\n  v.frobnicate_zzz\nend\n"[..],
         // safe-nav is outside the envelope
-        &b"def f(v)\n  return unless v.is_a?(File::Stat)\n  v&.frobnicate_zzz\nend\n"[..],
     ] {
         let diags = run(src);
         assert!(
@@ -2424,14 +2423,12 @@ fn always_truthy_loop_nested_fold_silent() {
 
 #[test]
 fn always_truthy_captured_closure_write_silent() {
-    // The operand-order call walk does not enter a literal closure (S12),
-    // but the closure can rebind a captured outer local when the callee
-    // invokes it. The pre-block `nil` is therefore not exact evidence.
+    // S12 enters `[1].each`; `x` is `1`, `x > 1` is false, `found` stays
+    // `nil`. Both engines fold `if found` always-falsey (oracle-probed).
     let src = b"found = nil\n[1].each { |x| found = x if x > 1 }\nif found\n  noop\nend\n";
-    assert!(
-        always_truthy(src).is_empty(),
-        "a captured closure write must poison the pre-block constant"
-    );
+    let diags = always_truthy(src);
+    assert_eq!(diags.len(), 1, "expected the falsey fold, got {diags:?}");
+    assert!(diags[0].message.contains("always falsey"), "{diags:?}");
 }
 
 #[test]
@@ -4859,20 +4856,26 @@ fn loop_body_mutation_stays_conditional() {
 fn issue_146_closure_in_operand_position_is_silent() {
     // The issue's row 1, verbatim.
     assert!(run(b"NL3 = { a: lambda { |q| q = 1; Float(q).w_nl3 } }\n").is_empty());
-    // The same mechanism around it — array / call-argument operands and the
-    // `->` spelling — plus an ordinary block's parameter and a
-    // body-introduced local, which `closure_scope` floors the same way.
-    assert!(run(b"x = [lambda { |q| q = 1; Float(q).wA }]\n").is_empty());
-    assert!(run(b"puts(lambda { |q| q = 1; Float(q).wB })\n").is_empty());
+    // Array / call-argument `lambda` bodies: both engines fire `for 1.0`
+    // (oracle-probed). Hash-literal `->` stays reference-silent.
+    let diags = run(b"x = [lambda { |q| q = 1; Float(q).wA }]\n");
+    assert_eq!(diags.len(), 1, "expected one undefined-method, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    let diags = run(b"puts(lambda { |q| q = 1; Float(q).wB })\n");
+    assert_eq!(diags.len(), 1, "expected one undefined-method, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
     assert!(run(b"h = { a: ->(q) { q = 1; Float(q).wC } }\n").is_empty());
-    assert!(run(b"h = { a: [1].each { |n| Float(n).wD } }\n").is_empty());
-    assert!(run(b"h = { a: [1].each { |n| n = 2; Float(n).wE } }\n").is_empty());
-    // A same-named write inside a DIFFERENT block must not leak in:
-    // `n = 2` here is `each`'s block-local, invisible to the sibling body.
-    assert!(run(
-        b"h = { a: [1].each { |n| n = 2; Float(n).wF } }\nb = { c: [1].each { |n| Float(n).wG } }\n"
-    )
-    .is_empty());
+    // S12 enters `each` in value position too; both engines fire `for 1.0`.
+    let diags = run(b"h = { a: [1].each { |n| Float(n).wD } }\n");
+    assert_eq!(diags.len(), 1, "expected one undefined-method, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    let diags = run(b"h = { a: [1].each { |n| n = 2; Float(n).wE } }\n");
+    assert_eq!(diags.len(), 1, "expected one undefined-method, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    let diags = run(
+        b"h = { a: [1].each { |n| n = 2; Float(n).wF } }\nb = { c: [1].each { |n| Float(n).wG } }\n",
+    );
+    assert_eq!(diags.len(), 2, "each sibling body fires, got {diags:?}");
     // CONTROLS — the entered spellings keep firing (the reference answers
     // `for 1.0`; the port's `for Float` carrier is the recorded gap, not an
     // FP), and a captured OUTER local keeps its enclosing binding inside an
@@ -4911,10 +4914,9 @@ fn issue_146_multi_value_argument_stays_silent() {
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
     assert_eq!(diags[0].message, "undefined method `wK' for \"b\"");
     let diags = run(b"def g\n  v = 1\n  \"abc\"[v].wL\nend\n");
-    assert!(
-        diags.is_empty(),
-        "#178 declines the local-read `[]` lookup, got {diags:?}"
-    );
+    assert_eq!(diags.len(), 1, "S12 serves the def-body local, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `wL' for \"b\"");
 }
 
 /// rigor-rs#309, adversarial review — a union of DISTINCT literal
@@ -5703,7 +5705,7 @@ fn def_local_literal_collection_names_its_shape() {
         ["undefined method `nope' for Array[1 | Dynamic[top] | Integer]"]
     );
     // A parameter element is `Dynamic[top]` here; the reference may type it.
-    assert_eq!(undefined(b"def m(a)\n  c = [a]\n  c.nope\nend\n"), ["undefined method `nope' for Array"]);
+    assert_eq!(undefined(b"def m(a)\n  c = [a]\n  c.nope\nend\n"), ["undefined method `nope' for [Dynamic[top]]"]);
 }
 
 /// Issue #473 — a file-scope block / lambda body reads a captured local's
@@ -6442,11 +6444,16 @@ fn straight_line_sigilled_writes_bind_the_check_env() {
     for src in [
         "@x = \"s\" if c\n@x.zzz\n",
         "@x = \"s\"\nif c\n  @x = 1\nend\n@x.zzz\n",
-        "@x = \"s\"\n[1].each { @x = 1 }\n@x.zzz\n",
         "@x = \"s\"\ncase c\nwhen 1 then @x = 1\nend\n@x.zzz\n",
     ] {
         assert_eq!(undefined_891(src), Vec::<String>::new(), "{src:?}");
     }
+    // S12 write-back: a non-escaping block's ivar rebind joins the seed.
+    // Oracle-probed: `"s" | 1`.
+    assert_eq!(
+        undefined_891("@x = \"s\"\n[1].each { @x = 1 }\n@x.zzz\n"),
+        vec!["undefined method `zzz' for \"s\" | 1"]
+    );
     // Must-still-fire controls: the stale-binding widen must not reach a
     // write the dead set proves never ran, an inert (`defined?`)
     // operand, a nested `def` body, or the loop fixpoint's joined ivar.

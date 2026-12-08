@@ -2916,7 +2916,24 @@ impl<'i> Typer<'i> {
                     (HashSet::new(), std::collections::HashMap::new())
                 };
             let use_mutations = !mutation_names.is_empty();
-            if use_loops || use_exceptions || use_indexed || use_specials || use_mutations {
+            // S12 (#1154): def bodies and literal closures need the
+            // evaluator table even with no loop/exception/indexed/special/
+            // mutation gate — #688's method-body locals and #190's block
+            // params live only there.
+            let use_defs = crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT
+                && retrying_spans.is_empty()
+                && !crate::method_body_spans(ast).is_empty();
+            let use_closures = crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT
+                && retrying_spans.is_empty()
+                && !census.closure_spans.is_empty();
+            if use_loops
+                || use_exceptions
+                || use_indexed
+                || use_specials
+                || use_mutations
+                || use_defs
+                || use_closures
+            {
                 let evaluation = self.consumer_evaluation(ast, interner);
                 let mut spans: Vec<(rigor_parse::Span, NodeId)> = evaluation
                     .table
@@ -2938,6 +2955,9 @@ impl<'i> Typer<'i> {
                 } else {
                     HashSet::new()
                 };
+                if use_closures {
+                    names.extend(census.closure_written.iter().cloned());
+                }
                 let mut served_mutations = HashSet::new();
                 let mut mutations_by_def = std::collections::HashMap::new();
                 if !(use_loops || use_exceptions || use_indexed || use_specials) {
@@ -3327,23 +3347,45 @@ impl<'i> Typer<'i> {
         let Some(loop_scopes) = flow.loop_scopes.as_ref() else {
             return base;
         };
-        // A non-`Kernel#loop` closure interior: the evaluator did not
-        // evaluate there, so its propagated entries are the creation scope,
-        // not an entry scope. The legacy closure handling owns these sites
-        // until S12.
+        // A non-`Kernel#loop` closure interior. S12 enters the body and
+        // records an entry scope; splice those locals when the switch is
+        // on. The pre-S12 path keeps the legacy closure replay (plus the
+        // retry-in-closure mutation overlay).
         if let Some(&(closure_start, closure_end)) = loop_scopes
             .closure_spans
             .iter()
             .find(|&&(s, e)| s < site.0 && site.1 <= e)
         {
-            // Literal closure bodies are S12 capture machinery, so the
-            // evaluator has no scope to splice here. A retrying begin inside
-            // the closure still makes an in-place receiver mutation
-            // unbounded across re-entry; without that judgment the legacy
-            // closure replay serves the pre-retry literal inside the begin
-            // itself. Decline only the mutated root, and only once the
-            // retrying construct can have run. Rebinds keep their exact
-            // in-order write rows (`begin; c = [2]; c.nope; …`).
+            if crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT {
+                if let Some(scope) =
+                    loop_scopes.scope_inside_closure(site, (closure_start, closure_end))
+                {
+                    let mut env = base.into_owned();
+                    for (name, ty) in scope.local_entries() {
+                        if scope.local_declined(&name) {
+                            continue;
+                        }
+                        env.insert(std::rc::Rc::from(name.as_str()), ty);
+                    }
+                    let untyped = interner.untyped();
+                    for &retry_span in &flow.retrying_spans {
+                        let inside_closure =
+                            closure_start < retry_span.0 && retry_span.1 <= closure_end;
+                        let reached = (retry_span.0 <= site.0 && site.1 <= retry_span.1)
+                            || retry_span.1 <= site.0;
+                        if !inside_closure || !reached {
+                            continue;
+                        }
+                        for (write_span, name, ..) in &flow.effects.mutations {
+                            if retry_span.0 <= write_span.0 && write_span.1 <= retry_span.1 {
+                                env.insert(std::rc::Rc::from(name.as_str()), untyped);
+                                drop_indexed_narrowings(&mut env, name);
+                            }
+                        }
+                    }
+                    return Cow::Owned(env);
+                }
+            }
             let mut env = base.into_owned();
             let untyped = interner.untyped();
             for &retry_span in &flow.retrying_spans {
@@ -3476,11 +3518,12 @@ impl<'i> Typer<'i> {
                 if name.starts_with('$') && loop_scopes.def_written_globals.contains(name) {
                     continue;
                 }
-                // Closure write-back is still outside the evaluator (S12).
-                // A closure-written exception name has no exact answer in
-                // either env, so decline it outright instead of reviving the
-                // stale replay once the retry decline table is gone.
-                if loop_scopes.closure_written.contains(name) {
+                // S12 write-back owns a closure-written exception name when
+                // the switch is on; the pre-S12 path still declines it so
+                // the stale replay cannot revive once the retry table is gone.
+                if loop_scopes.closure_written.contains(name)
+                    && !crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT
+                {
                     if env.get(name.as_str()).copied() != Some(untyped) {
                         env.insert(std::rc::Rc::from(name.as_str()), untyped);
                         touched.push(name.as_str());
@@ -11147,6 +11190,25 @@ impl LoopScopes {
         }
         None
     }
+
+    /// A recorded node strictly inside `closure` that contains `site`.
+    /// The Call that owns the block also contains `site` but is the creation
+    /// scope, not the block-entry scope; S12 only splices when the evaluator
+    /// actually entered the body.
+    fn scope_inside_closure(
+        &self,
+        site: rigor_parse::Span,
+        closure: rigor_parse::Span,
+    ) -> Option<&crate::Scope> {
+        let idx = self.spans.partition_point(|(s, _)| s.0 <= site.0);
+        for (span, id) in self.spans[..idx].iter().rev() {
+            let inside_closure = closure.0 < span.0 && span.1 <= closure.1;
+            if inside_closure && span.1 >= site.1 {
+                return self.evaluation.table.get(*id);
+            }
+        }
+        None
+    }
 }
 
 /// The loop-consumer census behind [`LoopScopes`]. `carried` and
@@ -11853,6 +11915,83 @@ impl CheckFlow {
             // `.presence` in the standing set); the site keeps the legacy
             // env exactly as on master.
             if !crate::Typer::content_evidenced(interner, ty) {
+                continue;
+            }
+            env.insert(std::rc::Rc::from(name.as_str()), ty);
+        }
+        (!env.is_empty()).then_some(env)
+    }
+
+    /// S12 (#1154): the check env a `def` body site reads from the evaluator
+    /// table. Method interiors used to get an empty env (`ScopedEnv::at`);
+    /// serving the recorded locals closes #688 (`w = 1; w.zz` inside `def`).
+    /// Mutation-content names still go through the content-evidenced filter
+    /// so a bare nominal mint cannot unmask a pre-existing typing divergence.
+    /// `None` keeps the empty env.
+    pub fn method_body_env(
+        &self,
+        site: rigor_parse::Span,
+        def: Option<rigor_parse::Span>,
+        interner: &Interner,
+    ) -> Option<TypeEnv> {
+        if !crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT {
+            return self.method_body_mutation_env(site, def, interner);
+        }
+        let scopes = self.loop_scopes.as_ref()?;
+        let def = def?;
+        let scope = scopes.scope_at(site)?;
+        let mut env = TypeEnv::new();
+        for (name, ty) in scope.local_entries() {
+            if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
+                continue;
+            }
+            if scope.local_declined(&name) {
+                continue;
+            }
+            let mutation_name = scopes
+                .mutation_names_by_def
+                .get(&def)
+                .is_some_and(|names| names.contains(&name));
+            if !mutation_name && scopes.names.contains(&name) {
+                continue;
+            }
+            if mutation_name {
+                if !crate::Typer::content_evidenced(interner, ty) {
+                    continue;
+                }
+            } else {
+                match interner.get(ty) {
+                    // `nil` / `false` at a later `x.m if x` is a dead call
+                    // the empty env left untyped (silent). Serving the
+                    // constant makes `success` fire for nil (net-ssh).
+                    rigor_types::Type::Constant(
+                        rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
+                    ) => continue,
+                    rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
+                    _ => continue,
+                }
+            }
+            env.insert(std::rc::Rc::from(name.as_str()), ty);
+        }
+        (!env.is_empty()).then_some(env)
+    }
+
+    /// S12: locals at a site the evaluator actually entered as a block/lambda
+    /// body. `None` when the site is not inside a literal closure, or the
+    /// evaluator did not enter it (`super { }`, an unentered operand).
+    pub fn entered_closure_env(&self, site: rigor_parse::Span) -> Option<TypeEnv> {
+        if !crate::evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT {
+            return None;
+        }
+        let scopes = self.loop_scopes.as_ref()?;
+        let &(cs, ce) = scopes
+            .closure_spans
+            .iter()
+            .find(|&&(s, e)| s < site.0 && site.1 <= e)?;
+        let scope = scopes.scope_inside_closure(site, (cs, ce))?;
+        let mut env = TypeEnv::new();
+        for (name, ty) in scope.local_entries() {
+            if scope.local_declined(&name) {
                 continue;
             }
             env.insert(std::rc::Rc::from(name.as_str()), ty);
