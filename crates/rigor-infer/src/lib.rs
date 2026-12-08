@@ -104,6 +104,7 @@ pub use source_index::{
 };
 pub use def_local_marks::{body_span, literal_like, DefLocalMarks, ExitKind};
 pub use scope_readers::{scope_readings, ScopeReadings, SCOPE_READERS_SWITCH_DEFAULT};
+pub use evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT;
 pub use typer::Typer;
 
 // ADR-0047 S4 shadow surface. These types are exported only so the dev-only
