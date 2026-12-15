@@ -960,6 +960,18 @@ impl Scope {
         }
     }
 
+    pub(crate) fn with_guard_evidence_from(&self, source: &Self) -> Self {
+        let mut fields = self.fields.clone();
+        fields.bot_guard_classes = source.fields.bot_guard_classes.clone();
+        fields.class_narrowings = source.fields.class_narrowings.clone();
+        fields.class_narrowing_origins = source.fields.class_narrowing_origins.clone();
+        fields.widened_class_guards = source.fields.widened_class_guards.clone();
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     pub(crate) fn class_guard_widened(&self, name: &str) -> bool {
         self.fields.widened_class_guards.contains(name)
     }

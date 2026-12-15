@@ -4234,14 +4234,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         // Symmetric else/elsif termination. The reference passes the raw
         // subsequent node here, not a synthesized statement list.
-        if !then_body.is_empty() && self.subsequent_terminates(else_body, else_type) {
+        let both_arms_bottom = matches!(self.interner.get(then_type), Type::Bottom)
+            && matches!(self.interner.get(else_type), Type::Bottom);
+        if !then_body.is_empty()
+            && self.subsequent_terminates(else_body, else_type)
+            && (exits::switch_on() || !both_arms_bottom)
+        {
             return (result_type, then_scope);
         }
 
         // `if_join` (:2368): the strict syntactic-only predicate can select
         // the else's exit scope even when `branch_terminates?` could not.
-        if !else_body.is_empty()
-            && exits::branch_certainly_exits_body(self.typer, self.ast, then_body)
+        if (exits::switch_on() || !both_arms_bottom)
+            && !else_body.is_empty()
+            && (exits::branch_certainly_exits_body(self.typer, self.ast, then_body)
+                || (!exits::switch_on()
+                    && exits::branch_unconditionally_exits_body(self.ast, then_body)))
         {
             return (result_type, else_scope);
         }
@@ -4252,7 +4260,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .chain(else_body.iter())
             .copied()
             .collect();
-        (result_type, self.untyped_rejoin(&joined, &post_pred, &arms))
+        let mut scope = self.untyped_rejoin(&joined, &post_pred, &arms);
+        if !exits::switch_on() {
+            match (
+                matches!(self.interner.get(then_type), Type::Bottom),
+                matches!(self.interner.get(else_type), Type::Bottom),
+            ) {
+                (true, false) => scope = scope.with_guard_evidence_from(&else_scope),
+                (false, true) => scope = scope.with_guard_evidence_from(&then_scope),
+                _ => {}
+            }
+        }
+        (result_type, scope)
     }
 
     /// `branch_terminates?(node.subsequent, else_type)`: an `elsif` is the

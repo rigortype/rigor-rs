@@ -427,6 +427,13 @@ fn narrowed_class_name(
     typer: &Typer<'_>,
     interner: &Interner,
 ) -> Option<String> {
+    if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
+        if !crate::exits::switch_on() {
+            if let Some(class) = scope.class_narrowing(name) {
+                return Some(class.to_string());
+            }
+        }
+    }
     if !matches!(interner.get(receiver_type), Type::Nominal { .. }) {
         return None;
     }
