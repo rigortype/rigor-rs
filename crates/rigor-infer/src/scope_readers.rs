@@ -1,9 +1,8 @@
-//! Production readers of the ADR-0047 Scope table (S6).
+//! Production readers of the ADR-0047 Scope table.
 //!
-//! This module is intentionally small: it evaluates the file once, then
-//! derives only the evidence shapes `flow.always-truthy-condition` and
-//! `call.possible-nil-receiver` already consume. It is not a second flow
-//! analysis. In particular, it never reads the legacy flow/nilable envs.
+//! This module evaluates the file once, then derives the evidence snapshots
+//! consumed by flow and call rules. It is not a second flow analysis and no
+//! class-narrowing or collection-shape environment is threaded beside Scope.
 //!
 //! The two readers use different trust rules:
 //!
@@ -18,32 +17,44 @@
 //!   tracks per-local poison for writes/refinements it cannot model; this
 //!   reader requires the receiver local itself to be unpoisoned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, Type, TypeId};
 
 use crate::{
+    scope::ConstructionFact,
     Typer,
     evaluator::{
         LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_without_loop_shadow_for_consumers,
     },
-    narrowing::type_of_in_scope,
+    narrowing::{stable_chain_address, type_of_in_scope},
 };
 
-/// Compile-time owner of the S6 switch. Unlike the dark S2b exit-evaluator
-/// switch, this one is default-on: the legacy walkers remain in the tree for
-/// comparison and bisection, but production readers must not consult them
-/// while this is `true`.
+/// Compile-time owner of the earlier flow-reader switch. It remains default-on
+/// while the nilable and always-truthy legacy walkers are retained for
+/// comparison; class-narrowing and collection-shape readers always use Scope.
 pub const SCOPE_READERS_SWITCH_DEFAULT: bool = true;
 
-/// The two snapshot tables production rules consume. Both are keyed exactly
-/// like their legacy predecessors: always-truthy by the `if`/`unless` node,
-/// possible-nil by the callsite node.
+/// The Scope-derived snapshots production rules consume.
 pub struct ScopeReadings {
     pub always_truthy_types: HashMap<NodeId, TypeId>,
     pub nil_receiver_arms: HashMap<NodeId, &'static str>,
+    pub class_narrowing: ClassNarrowing,
+    pub collection_shapes: HashMap<NodeId, CollSnap>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClassNarrowing {
+    pub calls: HashMap<NodeId, String>,
+    pub dead: HashSet<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollSnap {
+    pub class: &'static str,
+    pub carrier: TypeId,
 }
 
 /// Evaluate `ast` once and read the S4/S5 scope table for the two switched
@@ -52,6 +63,17 @@ pub fn scope_readings(
     ast: &LoweredAst,
     typer: &Typer<'_>,
     interner: &mut Interner,
+) -> ScopeReadings {
+    let flow = typer.build_toplevel_check_flow(ast, interner);
+    scope_readings_with_flow(ast, typer, interner, &flow)
+}
+
+/// [`scope_readings`] with the caller's already-built check flow.
+pub fn scope_readings_with_flow(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+    flow: &crate::CheckFlow,
 ) -> ScopeReadings {
     let evaluation = if LOOP_CONSUMERS_SWITCH_DEFAULT {
         typer.consumer_evaluation(ast, interner)
@@ -75,6 +97,11 @@ pub fn scope_readings(
     };
     let mut always_truthy_types = HashMap::new();
     let mut nil_receiver_arms = HashMap::new();
+    let mut class_narrowing = ClassNarrowing::default();
+    let mut collection_shapes = HashMap::new();
+    let class_scopes = class_scope_bodies(ast);
+    let reach_index = typer.reach_index(ast);
+    let mut coarse_locals_by_scope = HashMap::new();
 
     for (id, node) in ast.iter() {
         match node {
@@ -112,8 +139,73 @@ pub fn scope_readings(
             }
             Node::Call {
                 receiver: Some(receiver),
+                safe_nav,
+                span,
                 ..
             } => {
+                if let Some(scope) = evaluation.table.get(id) {
+                    if let Some(receiver_type) = receiver_scope_type(ast, *receiver, scope) {
+                        if let Node::LocalVariableRead { name, .. } = ast.get(*receiver) {
+                            if matches!(interner.get(receiver_type), Type::Bottom)
+                                && scope.has_local_bot_guard(name)
+                            {
+                                class_narrowing.dead.insert(id);
+                            }
+                        } else if matches!(interner.get(receiver_type), Type::Bottom) {
+                            class_narrowing.dead.insert(id);
+                        }
+                        if local_class_guard_widened(*receiver, ast, scope)
+                            || (matches!(ast.get(*receiver), Node::Call { .. })
+                                && matches!(
+                                    interner.get(receiver_type),
+                                    Type::Dynamic(_) | Type::Top
+                                ))
+                        {
+                            class_narrowing.dead.insert(id);
+                        }
+
+                        if !*safe_nav && !exception_scope_owns(flow, ast, *receiver, *span) {
+                            let class_guard_usable = match ast.get(*receiver) {
+                                Node::LocalVariableRead { name, .. } => {
+                                    let scope_body =
+                                        class_scope_for_site(&class_scopes, ast.get(id).span());
+                                    !class_guard_only_used_in_logical(ast, id, scope, name)
+                                        && class_guard_origins_in_scope(ast, id, scope, name)
+                                        && scope_body.is_some_and(|scope_body| {
+                                            let coarse = coarse_locals_by_scope
+                                                .entry(scope_body.span)
+                                                .or_insert_with(|| {
+                                                    crate::class_narrowing::coarse_locals(
+                                                        ast,
+                                                        &scope_body.body,
+                                                        &reach_index,
+                                                    )
+                                                });
+                                            !coarse.contains(name)
+                                        })
+                                }
+                                _ => true,
+                            };
+                            if class_guard_usable {
+                                if let Some(class_name) = narrowed_class_name(
+                                    ast,
+                                    *receiver,
+                                    scope,
+                                    receiver_type,
+                                    typer,
+                                    interner,
+                                ) {
+                                    class_narrowing.calls.insert(id, class_name);
+                                }
+                            }
+                            if let Some((class, carrier)) =
+                                collection_carrier(ast, *receiver, scope, receiver_type, typer, interner)
+                            {
+                                collection_shapes.insert(id, CollSnap { class, carrier });
+                            }
+                        }
+                    }
+                }
                 let Node::LocalVariableRead { name, .. } = ast.get(*receiver) else {
                     continue;
                 };
@@ -144,7 +236,251 @@ pub fn scope_readings(
     ScopeReadings {
         always_truthy_types,
         nil_receiver_arms,
+        class_narrowing,
+        collection_shapes,
     }
+}
+
+impl Typer<'_> {
+    pub fn class_narrowing_pass(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+    ) -> ClassNarrowing {
+        let flow = self.build_toplevel_check_flow(ast, interner);
+        self.class_narrowing_pass_with_flow(ast, interner, &flow)
+    }
+
+    pub fn class_narrowing_pass_with_flow(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        flow: &crate::CheckFlow,
+    ) -> ClassNarrowing {
+        scope_readings_with_flow(ast, self, interner, flow).class_narrowing
+    }
+
+    pub fn class_narrowing_snapshots(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+    ) -> HashMap<NodeId, String> {
+        self.class_narrowing_pass(ast, interner).calls
+    }
+
+    pub fn collection_shape_snapshots(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+    ) -> HashMap<NodeId, CollSnap> {
+        let flow = self.build_toplevel_check_flow(ast, interner);
+        self.collection_shape_snapshots_with_flow(ast, interner, &flow)
+    }
+
+    pub fn collection_shape_snapshots_with_flow(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        flow: &crate::CheckFlow,
+    ) -> HashMap<NodeId, CollSnap> {
+        scope_readings_with_flow(ast, self, interner, flow).collection_shapes
+    }
+}
+
+fn local_class_guard_widened(
+    receiver: NodeId,
+    ast: &LoweredAst,
+    scope: &crate::Scope,
+) -> bool {
+    match ast.get(receiver) {
+        Node::LocalVariableRead { name, .. } => scope.class_guard_widened(name),
+        _ => false,
+    }
+}
+
+fn class_guard_only_used_in_logical(
+    ast: &LoweredAst,
+    site: NodeId,
+    scope: &crate::Scope,
+    name: &str,
+) -> bool {
+    let Some(origins) = scope.class_narrowing_origins(name) else {
+        return false;
+    };
+    if origins.is_empty() {
+        return false;
+    }
+    let site = ast.get(site).span();
+    origins.iter().all(|&origin| {
+        let origin = ast.get(origin).span();
+        ast.iter().any(|(_, node)| {
+            let Node::Logical { span, .. } = node else {
+                return false;
+            };
+            span.0 <= origin.0
+                && origin.1 <= span.1
+                && span.0 <= site.0
+                && site.1 <= span.1
+        })
+    })
+}
+
+fn class_guard_origins_in_scope(
+    ast: &LoweredAst,
+    site: NodeId,
+    scope: &crate::Scope,
+    name: &str,
+) -> bool {
+    let site_span = ast.get(site).span();
+    let closure = ast
+        .iter()
+        .filter_map(|(_, node)| match node {
+            Node::Call {
+                block_span: Some(span),
+                ..
+            }
+            | Node::Lambda { span, .. }
+                if span.0 <= site_span.0 && site_span.1 <= span.1 =>
+            {
+                Some(*span)
+            }
+            _ => None,
+        })
+        .min_by_key(|span| span.1 - span.0);
+    let Some(closure) = closure else {
+        return true;
+    };
+    let Some(origins) = scope.class_narrowing_origins(name) else {
+        return false;
+    };
+    !origins.is_empty()
+        && origins.iter().all(|&origin| {
+            let span = ast.get(origin).span();
+            closure.0 <= span.0 && span.1 <= closure.1
+        })
+}
+
+struct ClassScopeBody {
+    span: (usize, usize),
+    body: Vec<NodeId>,
+}
+
+fn class_scope_bodies(ast: &LoweredAst) -> Vec<ClassScopeBody> {
+    let mut scopes = Vec::new();
+    for (id, node) in ast.iter() {
+        let body = match node {
+            Node::Program { body, .. }
+            | Node::Definition { body, .. }
+            | Node::ClassDef { body, .. }
+            | Node::ModuleDef { body, .. } => body,
+            Node::Call { block_body, .. } if !block_body.is_empty() => block_body,
+            _ => continue,
+        };
+        let Some(start) = body.iter().map(|&child| ast.get(child).span().0).min() else {
+            continue;
+        };
+        let end = body
+            .iter()
+            .map(|&child| ast.get(child).span().1)
+            .max()
+            .unwrap_or(start);
+        if matches!(node, Node::Program { .. }) || ast.get(id).span().0 <= start && end <= ast.get(id).span().1 {
+            scopes.push(ClassScopeBody {
+                span: (start, end),
+                body: body.clone(),
+            });
+        }
+    }
+    scopes
+}
+
+fn class_scope_for_site<'a>(
+    scopes: &'a [ClassScopeBody],
+    site: rigor_parse::Span,
+) -> Option<&'a ClassScopeBody> {
+    scopes
+        .iter()
+        .filter(|scope| scope.span.0 <= site.0 && site.1 <= scope.span.1)
+        .min_by_key(|scope| scope.span.1 - scope.span.0)
+}
+
+fn receiver_scope_type(
+    ast: &LoweredAst,
+    receiver: NodeId,
+    scope: &crate::Scope,
+) -> Option<TypeId> {
+    match ast.get(receiver) {
+        Node::LocalVariableRead { name, .. } => scope.local(name),
+        Node::Call { .. } => {
+            let (kind, root, method) = stable_chain_address(ast, receiver)?;
+            scope.method_chain_narrowing(kind, &root, &method)
+        }
+        _ => None,
+    }
+}
+
+fn narrowed_class_name(
+    ast: &LoweredAst,
+    receiver: NodeId,
+    scope: &crate::Scope,
+    receiver_type: TypeId,
+    typer: &Typer<'_>,
+    interner: &Interner,
+) -> Option<String> {
+    if !matches!(interner.get(receiver_type), Type::Nominal { .. }) {
+        return None;
+    }
+    if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
+        return scope.class_narrowing(name).map(str::to_string);
+    }
+    let Type::Nominal { class, .. } = interner.get(receiver_type) else {
+        return None;
+    };
+    typer
+        .index
+        .class_name_for_id(*class)
+        .or_else(|| typer.source().class_name_for_id(*class))
+        .map(str::to_string)
+}
+
+fn collection_carrier(
+    ast: &LoweredAst,
+    receiver: NodeId,
+    scope: &crate::Scope,
+    carrier: TypeId,
+    typer: &Typer<'_>,
+    interner: &Interner,
+) -> Option<(&'static str, TypeId)> {
+    let Node::LocalVariableRead { name, .. } = ast.get(receiver) else {
+        return None;
+    };
+    if scope.local_declined(name)
+        || (!scope.construction_fact(name, ConstructionFact::Synthesised)
+            && !scope.construction_fact(name, ConstructionFact::Grown))
+    {
+        return None;
+    }
+    match interner.get(carrier) {
+        Type::Tuple(_) => Some(("Array", carrier)),
+        Type::HashShape(_, _) => Some(("Hash", carrier)),
+        Type::Nominal { class, .. } => ["Array", "Hash"]
+            .into_iter()
+            .find(|name| typer.index.class_id(name) == Some(*class))
+            .map(|name| (name, carrier)),
+        _ => None,
+    }
+}
+
+fn exception_scope_owns(
+    flow: &crate::CheckFlow,
+    ast: &LoweredAst,
+    receiver: NodeId,
+    span: rigor_parse::Span,
+) -> bool {
+    let Node::LocalVariableRead { name, .. } = ast.get(receiver) else {
+        return false;
+    };
+    flow.exception_carries(name) && flow.exception_scope_at(span).is_some()
 }
 
 /// The dispatch class of a type whose union members all erase to one core
@@ -360,6 +696,67 @@ mod tests {
                 .any(|&member| matches!(interner.get(member), Type::Constant(Scalar::Nil))),
             _ => false,
         }
+    }
+
+    #[test]
+    fn class_and_collection_readers_decline_coarse_logical_carriers() {
+        let (_, _, readings) = readings(
+            "class C\n  def config\n    c = mk\n    raise ArgumentError unless c.is_a?(Hash)\n    @config = c.frobnicate_zzz\n  end\n  def mk\n    unknown_zzz || {}\n  end\nend\n",
+        );
+        assert!(
+            readings.class_narrowing.calls.is_empty(),
+            "unexpected class snapshots: {:?}",
+            readings.class_narrowing.calls
+        );
+        assert!(
+            readings.collection_shapes.is_empty(),
+            "unexpected collection snapshots: {:?}",
+            readings.collection_shapes
+        );
+    }
+
+    #[test]
+    fn class_reader_keeps_a_narrowing_after_an_expression_guard() {
+        let ast = lower(&parse(
+            b"def f(value)\n  if value.is_a?(Hash) && value.foo\n    value.frobnicate_zzz\n  end\nend\n",
+        ));
+        let index = CoreIndex::new();
+        let source_index = SourceIndex::build(&ast, &index);
+        let scopes = lexical_scopes(&ast);
+        let typer = Typer::with_source(&index, &source_index).with_lexical_scopes(&scopes);
+        let mut interner = Interner::new();
+        let site = ast
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::Call { method, .. } if method == "frobnicate_zzz" => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let evaluation = typer.consumer_evaluation(&ast, &mut interner);
+        let scope = evaluation.table.get(site).unwrap();
+        assert_eq!(scope.class_narrowing("value"), Some("Hash"));
+        assert!(scope.local_declined("value"));
+        assert!(
+            !class_guard_only_used_in_logical(&ast, site, scope, "value"),
+            "logical-expression filter rejected the body use"
+        );
+        let class_scopes = class_scope_bodies(&ast);
+        let body = class_scope_for_site(&class_scopes, ast.get(site).span()).unwrap();
+        assert!(
+            !crate::class_narrowing::coarse_locals(
+                &ast,
+                &body.body,
+                &typer.reach_index(&ast),
+            )
+            .contains("value")
+        );
+        let readings = scope_readings(&ast, &typer, &mut interner);
+        assert_eq!(
+            readings.class_narrowing.calls.get(&site).map(String::as_str),
+            Some("Hash"),
+            "class snapshots: {:?}",
+            readings.class_narrowing.calls
+        );
     }
 
     #[test]

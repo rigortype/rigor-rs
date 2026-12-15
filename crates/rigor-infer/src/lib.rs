@@ -25,8 +25,8 @@
 //! | `flow_writes` | span-keyed rebind/mutation tables (free functions) |
 //! | `flow_eval` | top-level env builders, [`Typer::always_truthy_snapshots`] |
 //! | `nilable` | [`Typer::nilable_receiver_snapshots`] |
-//! | `class_narrowing` | [`Typer::class_narrowing_pass`] |
-//! | `collection_shape` | [`Typer::collection_shape_snapshots`] |
+//! | `class_narrowing` | the legacy exit helpers used until #1078 |
+//! | `scope_readers` | Scope-backed production snapshots |
 //!
 //! Unit tests live in the `*tests.rs` modules beside them (`use super::*`).
 //!
@@ -56,7 +56,7 @@ mod body_fixpoint;
 mod call_dispatch;
 mod class_narrowing;
 mod class_operand;
-mod collection_shape;
+mod collection_support;
 mod const_preempt;
 mod dead;
 mod def_local_marks;
@@ -89,8 +89,6 @@ use rigor_index::CoreIndex;
 use rigor_parse::{LoweredAst, NodeId};
 use rigor_types::{Interner, TypeId};
 
-pub use class_narrowing::ClassNarrowing;
-pub use collection_shape::CollSnap;
 pub use flow_eval::CheckFlow;
 pub use flow_writes::{
     closure_shadow_scopes, closure_widened_scopes, collect_flow_writes, diagnostic_reads_floor_taint,
@@ -103,7 +101,10 @@ pub use source_index::{
     UsingExpansion, SOURCE_CLASS_BASE,
 };
 pub use def_local_marks::{body_span, literal_like, DefLocalMarks, ExitKind};
-pub use scope_readers::{scope_readings, ScopeReadings, SCOPE_READERS_SWITCH_DEFAULT};
+pub use scope_readers::{
+    scope_readings, scope_readings_with_flow, ClassNarrowing, CollSnap, ScopeReadings,
+    SCOPE_READERS_SWITCH_DEFAULT,
+};
 pub use evaluator::BLOCK_CLOSURES_SWITCH_DEFAULT;
 pub use typer::Typer;
 

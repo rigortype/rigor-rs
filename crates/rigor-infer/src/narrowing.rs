@@ -263,7 +263,27 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let class_names = self.bot_guard_class_names(conditions);
         let mut body = self.narrow_guarded_slot(&globals_body, &slot, body_type);
         body = self.record_bot_guard(body, &slot, body_type, &class_names);
+        if slot.kind == SlotKind::Local {
+            if let [condition] = conditions {
+                let condition = *condition;
+                let guard = self.typer.guard_constant(
+                    self.ast,
+                    condition,
+                    self.ast.get(condition).span(),
+                );
+                if let Some((class_name, true)) = guard {
+                    if class_names.len() == 1
+                        && class_names.first().is_some_and(|known| known == &class_name)
+                        && matches!(self.interner.get(slot.current), Type::Dynamic(_) | Type::Top)
+                        && matches!(self.interner.get(body_type), Type::Nominal { .. })
+                    {
+                        body = body.with_class_narrowing(&slot.name, &class_name, condition);
+                    }
+                }
+            }
+        }
         let falsey = self.narrow_guarded_slot(scope, &slot, falsey_type);
+        let falsey = self.record_bot_guard(falsey, &slot, falsey_type, &class_names);
         (body, falsey, covered)
     }
 
@@ -1125,6 +1145,10 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let Some(class_name) = self.rooted_class_predicate_name(args[0], node) else {
             return Analysis::Identity;
         };
+        let mintable = self
+            .typer
+            .guard_constant(self.ast, args[0], self.ast.get(node).span())
+            .is_some_and(|(_, mintable)| mintable);
         match self.ast.get(receiver) {
             Node::LocalVariableRead { name, .. }
             | Node::LocalVariableWrite { name, .. }
@@ -1138,13 +1162,16 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                     name,
                     current,
                 };
-                self.class_slot_scopes(scope, &slot, &class_name, exact)
+                self.class_slot_scopes(scope, &slot, &class_name, exact, mintable, node)
             }
             Node::Call { .. } => {
                 let Some((kind, receiver_name, method_name)) = self.stable_chain_address(receiver)
                 else {
                     return Analysis::Identity;
                 };
+                if !mintable {
+                    return Analysis::Edges(scope.clone(), scope.clone());
+                }
                 let current = self.type_of_node(receiver, scope);
                 let truthy = self.narrow_class(current, &class_name, exact);
                 let falsey = self.narrow_not_class(current, &class_name, exact);
@@ -1157,7 +1184,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 let Some(slot) = self.predicate_receiver_slot(receiver, scope, SlotMask::CLASS_GUARD) else {
                     return Analysis::Identity;
                 };
-                self.class_slot_scopes(scope, &slot, &class_name, exact)
+                self.class_slot_scopes(scope, &slot, &class_name, exact, mintable, node)
             }
         }
     }
@@ -1169,7 +1196,14 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         slot: &ReceiverSlot,
         class_name: &str,
         exact: bool,
+        mintable: bool,
+        origin: NodeId,
     ) -> Analysis {
+        let prior_class = (slot.kind == SlotKind::Local)
+            .then(|| scope.class_narrowing(&slot.name).map(str::to_string))
+            .flatten();
+        let prior_widened = slot.kind == SlotKind::Local
+            && scope.class_guard_widened(&slot.name);
         let truthy = self.narrow_class(slot.current, class_name, exact);
         let falsey = self.narrow_not_class(slot.current, class_name, exact);
         let truthy_scope = self.narrow_guarded_slot(scope, slot, truthy);
@@ -1195,7 +1229,30 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         {
             truthy_scope = truthy_scope.with_declined_local(&slot.name);
         }
+        if slot.kind == SlotKind::Local {
+            if prior_widened {
+                truthy_scope = truthy_scope.with_widened_class_guard(&slot.name);
+            } else if let Some(prior_class) = prior_class {
+                if !matches!(self.interner.get(truthy), Type::Bottom) {
+                    truthy_scope = truthy_scope.preserve_class_narrowing(&slot.name, &prior_class);
+                }
+            } else if mintable && matches!(
+                self.interner.get(slot.current),
+                Type::Dynamic(_) | Type::Top
+            ) && matches!(self.interner.get(truthy), Type::Nominal { .. })
+            {
+                truthy_scope = truthy_scope.with_class_narrowing(&slot.name, class_name, origin);
+            } else if !matches!(
+                self.interner.get(slot.current),
+                Type::Dynamic(_) | Type::Top | Type::Bottom
+            ) && matches!(self.interner.get(truthy), Type::Dynamic(_))
+            {
+                truthy_scope = truthy_scope.with_widened_class_guard(&slot.name);
+            }
+        }
         let falsey_scope = self.narrow_guarded_slot(scope, slot, falsey);
+        let falsey_scope =
+            self.record_bot_guard(falsey_scope, slot, falsey, &[class_name.to_string()]);
         Analysis::Edges(truthy_scope, falsey_scope)
     }
 
@@ -1260,7 +1317,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 let Some(slot) = self.predicate_receiver_slot(arg, scope, SlotMask::CLASS_GUARD) else {
                     return Analysis::Identity;
                 };
-                self.class_slot_scopes(scope, &slot, &class_name, false)
+                self.class_slot_scopes(scope, &slot, &class_name, false, false, node)
             }
         }
     }
@@ -1278,7 +1335,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 name: local_name.to_string(),
                 current,
             };
-            return self.class_slot_scopes(scope, &slot, &class_name, false);
+            return self.class_slot_scopes(scope, &slot, &class_name, false, false, receiver);
         }
         if self.regexp_literal(receiver) {
             let narrowed = self.regexp_case_equality_type(current);

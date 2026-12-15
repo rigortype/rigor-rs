@@ -1,5 +1,5 @@
-//! The immutable flow scope from ADR-0047. Production readers consume it only
-//! through the narrow S6 snapshot derivation in `scope_readers.rs`.
+//! The immutable flow scope from ADR-0047. Production readers consume it
+//! through the snapshot derivation in `scope_readers.rs`.
 
 use std::{hash::Hash, rc::Rc};
 
@@ -297,6 +297,9 @@ struct ScopeFields {
     constant_narrowings: Bindings,
     guard_records: Bindings<GuardKey>,
     bot_guard_classes: HashMap<BotGuardKey, Vector<Name>>,
+    class_narrowings: HashMap<Name, Name>,
+    class_narrowing_origins: HashMap<Name, HashSet<NodeId>>,
+    widened_class_guards: HashSet<Name>,
     // ADR-0038/0047: one unmodelled incoming edge poisons dependent evidence.
     declined: bool,
     // S6 reader metadata: generic calls cannot rebind a Ruby local, so the
@@ -912,6 +915,65 @@ impl Scope {
         }
     }
 
+    pub(crate) fn has_local_bot_guard(&self, name: &str) -> bool {
+        self.fields
+            .bot_guard_classes
+            .contains_key(&BotGuardKey::Local(name.into()))
+    }
+
+    pub(crate) fn class_narrowing(&self, name: &str) -> Option<&str> {
+        self.fields.class_narrowings.get(name).map(|name| name.as_ref())
+    }
+
+    pub(crate) fn class_narrowing_origins(&self, name: &str) -> Option<&HashSet<NodeId>> {
+        self.fields.class_narrowing_origins.get(name)
+    }
+
+    pub(crate) fn with_class_narrowing(
+        &self,
+        name: &str,
+        class_name: &str,
+        origin: NodeId,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        fields
+            .class_narrowings
+            .insert(name.into(), class_name.into());
+        let mut origins = HashSet::new();
+        origins.insert(origin);
+        fields.class_narrowing_origins.insert(name.into(), origins);
+        fields.widened_class_guards.remove(name);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    pub(crate) fn preserve_class_narrowing(&self, name: &str, class_name: &str) -> Self {
+        let mut fields = self.fields.clone();
+        fields
+            .class_narrowings
+            .insert(name.into(), class_name.into());
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    pub(crate) fn class_guard_widened(&self, name: &str) -> bool {
+        self.fields.widened_class_guards.contains(name)
+    }
+
+    pub(crate) fn with_widened_class_guard(&self, name: &str) -> Self {
+        let mut fields = self.fields.clone();
+        fields.class_narrowings.remove(name);
+        fields.widened_class_guards.insert(name.into());
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
     /// `Scope#with_method_chain_narrowing` for a stable single-hop chain.
     pub(crate) fn with_method_chain_narrowing(
         &self,
@@ -1274,6 +1336,20 @@ impl ScopeFields {
                 &other.bot_guard_classes,
                 |a, b| Some(ordered_union(a, b)),
             ),
+            class_narrowings: intersect_map(
+                &self.class_narrowings,
+                &other.class_narrowings,
+                |a, b| (a == b).then(|| a.clone()),
+            ),
+            class_narrowing_origins: intersect_map(
+                &self.class_narrowing_origins,
+                &other.class_narrowing_origins,
+                |a, b| Some(union_set(a, b)),
+            ),
+            widened_class_guards: union_set(
+                &self.widened_class_guards,
+                &other.widened_class_guards,
+            ),
             declined: self.declined || other.declined,
             declined_locals: union_set(&self.declined_locals, &other.declined_locals),
         }
@@ -1342,6 +1418,9 @@ impl ScopeFields {
                 // depended on poisoned evidence or the write carrier was only
                 // partially modelled. A mutation keeps the poison: same object.
                 fields.declined_locals.remove(name);
+                fields.class_narrowings.remove(name);
+                fields.class_narrowing_origins.remove(name);
+                fields.widened_class_guards.remove(name);
             }
             fields.published_constant_sourced.remove(&local);
             fields.local_origins.remove(name);
