@@ -461,19 +461,21 @@ fn collection_carrier(
     let Node::LocalVariableRead { name, .. } = ast.get(receiver) else {
         return None;
     };
-    if scope.local_declined(name)
-        || (!scope.construction_fact(name, ConstructionFact::Synthesised)
-            && !scope.construction_fact(name, ConstructionFact::Grown))
-    {
+    if scope.local_declined(name) {
         return None;
     }
     match interner.get(carrier) {
         Type::Tuple(_) => Some(("Array", carrier)),
         Type::HashShape(_, _) => Some(("Hash", carrier)),
-        Type::Nominal { class, .. } => ["Array", "Hash"]
-            .into_iter()
-            .find(|name| typer.index.class_id(name) == Some(*class))
-            .map(|name| (name, carrier)),
+        Type::Nominal { class, .. }
+            if scope.construction_fact(name, ConstructionFact::Synthesised)
+                || scope.construction_fact(name, ConstructionFact::Grown) =>
+        {
+            ["Array", "Hash"]
+                .into_iter()
+                .find(|name| typer.index.class_id(name) == Some(*class))
+                .map(|name| (name, carrier))
+        }
         _ => None,
     }
 }

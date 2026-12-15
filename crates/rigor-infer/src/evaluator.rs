@@ -1548,6 +1548,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             edge.as_ref(),
             writes.as_ref(),
             raise_scopes.as_deref(),
+            Some(&primary_scope),
         );
 
         if let Some(edge) = edge.as_ref() {
@@ -1667,7 +1668,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             collector.as_ref(),
         );
         let raise_scopes = collector.as_ref().map(|c| c.borrow().raise_scopes.clone());
-        let chain = self.collect_rescue_chain_results(clauses, entry, edge, None, raise_scopes.as_deref());
+        let chain = self.collect_rescue_chain_results(
+            clauses,
+            entry,
+            edge,
+            None,
+            raise_scopes.as_deref(),
+            Some(&primary_scope),
+        );
         (primary_type, primary_scope, chain)
     }
 
@@ -1682,6 +1690,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
         writes: Option<&exception_flow::ClauseWrites>,
         raise_scopes: Option<&[Scope]>,
+        legacy_guard_scope: Option<&Scope>,
     ) -> Vec<RescueArm> {
         // Issue #2691's `clause_fact_scope`: the entry keeps only the indexed
         // and method-chain facts every raise point of the primary body still
@@ -1704,7 +1713,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.interner,
             );
             let arm_entry_base = widened.as_ref().unwrap_or(entry);
-            let rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
+            let mut rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
+            if !exits::switch_on() {
+                if let Some(source) = legacy_guard_scope {
+                    rescue_scope = rescue_scope.with_guard_evidence_from(source);
+                }
+            }
             // `retry_scope_recorder` (:3269): the entry scope of each `retry`
             // the chain reaches is a scope control carries back into the
             // primary body. The edge frame stays installed over the arm for
