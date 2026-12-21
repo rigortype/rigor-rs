@@ -394,9 +394,9 @@ fn path_diagnostics(raw: &[&str], any_files: bool) -> Vec<(String, &'static str,
 }
 
 /// Resolve path args to `.rb` files (reference `Generator#resolve_paths`): a
-/// directory expands to its sorted `**/*.rb`, a `.rb` file passes through, and
-/// anything else is silently skipped; the result is de-duplicated preserving
-/// order.
+/// directory expands to its `**/*.rb` in `Dir.glob` order (per-directory
+/// sorted entries, depth-first), a `.rb` file passes through, and anything else
+/// is silently skipped; the result is de-duplicated preserving order.
 fn resolve_paths(raw: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for &p in raw {
@@ -404,7 +404,6 @@ fn resolve_paths(raw: &[&str]) -> Vec<String> {
         if path.is_dir() {
             let mut in_dir = Vec::new();
             crate::collect_rb_files(path, &mut in_dir);
-            in_dir.sort();
             out.extend(in_dir);
         } else if path.is_file() && p.ends_with(".rb") {
             out.push(p.to_string());

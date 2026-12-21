@@ -2654,7 +2654,7 @@ fn overlay_off_when_the_project_has_no_files() {
 #[test]
 fn project_files_follow_bare_check_discovery() {
     // The overlay's file set is bare-`check`'s: the `paths:` roots expanded
-    // recursively and SORTED per root, minus config `exclude:`.
+    // recursively in `Dir.glob` order, minus config `exclude:`.
     let p = TempProject::new("discovery");
     p.write("b.rb", "class B\nend\n");
     p.write("a.rb", "class A\nend\n");

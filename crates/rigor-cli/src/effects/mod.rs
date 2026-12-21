@@ -320,7 +320,7 @@ fn help() -> String {
 
 /// Resolve path args to the `.rb` files to scan — the same expansion `check`
 /// runs (upstream's `effects` is a `runner.run` → `expand_paths` too): a
-/// directory expands to its sorted `**/*.rb` minus the
+/// directory expands to its `**/*.rb` in `Dir.glob` order minus the
 /// `BUILTIN_EXCLUDES + exclude:` rejects, a `.rb` file root passes through
 /// verbatim (never `exclude:`d), anything else is skipped. That is the file
 /// set `check` analyses, which is what makes the two arms of the

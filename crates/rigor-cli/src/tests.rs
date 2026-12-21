@@ -336,6 +336,72 @@ fn expand_check_paths_dir_recursion_and_errors() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #1127 — directory expansion follows Ruby's `Dir.glob("**/*.rb")`
+/// order: each directory's entries are byte-sorted by name and directories are
+/// walked depth-first at their entry position, NOT a byte sort of whole paths
+/// (which puts `a.rb` before `a/b.rb` because `.` < `/`). Covers a name/dir
+/// collision at several depths, `-`/`_` siblings, ASCII uppercase vs lowercase,
+/// multi-byte UTF-8 names, and hidden entries interleaved in the sort.
+#[test]
+fn expand_check_paths_dir_glob_order() {
+    let root = std::env::temp_dir().join(format!("rigor_expand_order_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for rel in [
+        "a.rb",
+        "a/b.rb",
+        "a/deep/c.rb",
+        "a-b.rb",
+        "a_b/x.rb",
+        "a_b.rb",
+        "B.rb",
+        "Z.rb",
+        "x_dir/y.rb",
+        "Ö.rb",
+        "ä.rb",
+        "é.rb",
+        ".dot.rb",
+        ".hidden/h.rb",
+    ] {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x = 1\n").unwrap();
+    }
+
+    let root_s = root.to_string_lossy().into_owned();
+    let (files, errs) = expand_check_paths_excluding(&[root_s.as_str()], &no_excludes());
+    assert!(errs.is_empty(), "a valid dir yields no path errors");
+    let rels: Vec<String> = files
+        .iter()
+        .map(|f| {
+            Path::new(f)
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        rels,
+        vec![
+            "B.rb",
+            "Z.rb",
+            "a/b.rb",
+            "a/deep/c.rb",
+            "a-b.rb",
+            "a.rb",
+            "a_b/x.rb",
+            "a_b.rb",
+            "x_dir/y.rb",
+            "Ö.rb",
+            "ä.rb",
+            "é.rb",
+        ],
+        "Dir.glob per-directory entry order, depth-first"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Issue #201 — the analyzed expansion IS `reject_excluded` output:
 /// directory hits matching `BUILTIN_EXCLUDES + exclude:` are dropped with
 /// `File.fnmatch?`-no-flags semantics (`**/node_modules/**` prunes

@@ -1230,7 +1230,6 @@ fn discovery_spellings(root: &Path, paths: &[String]) -> Vec<String> {
         if joined.is_dir() {
             let mut in_dir = Vec::new();
             crate::collect_rb_files(&joined, &mut in_dir);
-            in_dir.sort();
             out.extend(in_dir);
         } else if joined.is_file() && p.ends_with(".rb") {
             out.push(joined.to_string_lossy().into_owned());
