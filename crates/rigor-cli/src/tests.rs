@@ -505,6 +505,128 @@ fn collect_rb_files_symlink_semantics() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #1215 — `Dir.glob("**/*.rb")` matches by NAME, not by leaf type:
+/// a directory named `d.rb` (yielded AND descended), a symlink to a directory,
+/// a dangling symlink and a symlink loop all reach the expansion; the walk
+/// still does not traverse symlinked directories, and hidden entries stay out.
+#[cfg(unix)]
+#[test]
+fn collect_rb_files_includes_non_regular_rb_entries() {
+    let root = std::env::temp_dir().join(format!("rigor_nonregular_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("lib/foo")).unwrap();
+    std::fs::create_dir_all(root.join("lib/d.rb")).unwrap();
+    std::fs::create_dir_all(root.join("lib/.hidden_dir.rb")).unwrap();
+    std::fs::write(root.join("lib/a.rb"), b"x = 1\n").unwrap();
+    std::fs::write(root.join("lib/foo/inner.rb"), b"y = 2\n").unwrap();
+    std::fs::write(root.join("lib/d.rb/inner.rb"), b"z = 3\n").unwrap();
+    std::fs::write(root.join("lib/.hidden.rb"), b"h = 4\n").unwrap();
+    std::fs::write(root.join("lib/.hidden_dir.rb/inner.rb"), b"h = 5\n").unwrap();
+    std::os::unix::fs::symlink("foo", root.join("lib/linkdir.rb")).unwrap();
+    std::os::unix::fs::symlink("nope.rb", root.join("lib/broken.rb")).unwrap();
+    std::os::unix::fs::symlink("loop2.rb", root.join("lib/loop2.rb")).unwrap();
+    std::os::unix::fs::symlink("a.rb", root.join("lib/link.rb")).unwrap();
+    std::os::unix::fs::symlink("foo", root.join("lib/dir_noext")).unwrap();
+
+    let mut out = Vec::new();
+    collect_rb_files(&root.join("lib"), &mut out);
+    let rels: Vec<String> = out
+        .iter()
+        .map(|f| {
+            Path::new(f)
+                .strip_prefix(root.join("lib"))
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        rels,
+        vec![
+            "a.rb",
+            "broken.rb",
+            "d.rb",
+            "d.rb/inner.rb",
+            "foo/inner.rb",
+            "link.rb",
+            "linkdir.rb",
+            "loop2.rb",
+        ],
+        "Dir.glob name matching: non-regular .rb entries included in entry order"
+    );
+    assert!(!rels.iter().any(|r| r.starts_with("linkdir.rb/")), "symlinked dir not traversed");
+    assert!(!rels.iter().any(|r| r.starts_with("dir_noext")), "non-.rb symlinked dir ignored");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #1215 — Ruby's glob folds case on a case-insensitive volume (`U.RB`,
+/// `V.Rb` match on macOS APFS) and stays case-sensitive on Linux. Detect the
+/// volume at runtime so the test pins the actual platform contract.
+#[test]
+fn collect_rb_files_case_matching_follows_the_volume() {
+    let root = std::env::temp_dir().join(format!("rigor_caseglob_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("U.RB"), b"u = 1\n").unwrap();
+    std::fs::write(root.join("V.Rb"), b"v = 2\n").unwrap();
+    std::fs::write(root.join("ok.rb"), b"x = 3\n").unwrap();
+    let case_insensitive = root.join("U.rb").exists();
+
+    let mut out = Vec::new();
+    collect_rb_files(&root, &mut out);
+    let names: Vec<String> = out
+        .iter()
+        .map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"ok.rb".to_string()), "lowercase .rb always matches");
+    assert_eq!(
+        names.contains(&"U.RB".to_string()),
+        case_insensitive,
+        "U.RB matches iff the volume folds case (got {names:?})"
+    );
+    assert_eq!(
+        names.contains(&"V.Rb".to_string()),
+        case_insensitive,
+        "V.Rb matches iff the volume folds case (got {names:?})"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #1215 — stage 1's read failures carry the reference's ruleless error
+/// rows: `Errno::ENOENT` verbatim `e.message`; every other OS error through
+/// `CrashSignature.check_rule_message` with the pinned `Prism.parse_file` frame.
+#[cfg(unix)]
+#[test]
+fn read_error_diagnostic_matches_reference_wording() {
+    let d = read_error_diagnostic("lib/broken.rb", &std::io::Error::from_raw_os_error(libc::ENOENT))
+        .unwrap();
+    assert_eq!(d.rule_id, rigor_rules::NO_RULE);
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.message, "No such file or directory - lib/broken.rb");
+
+    for (errno, class, text) in [
+        (libc::EISDIR, "EISDIR", "Is a directory"),
+        (libc::ELOOP, "ELOOP", "Too many levels of symbolic links"),
+        (libc::EACCES, "EACCES", "Permission denied"),
+    ] {
+        let d = read_error_diagnostic("lib/x.rb", &std::io::Error::from_raw_os_error(errno))
+            .unwrap();
+        assert_eq!(
+            d.message,
+            format!(
+                "internal analyzer error: Errno::{class}: {text} - lib/x.rb \
+                 (lib/rigor/analysis/runner.rb:2561:in 'Prism.parse_file')"
+            )
+        );
+    }
+    // No OS errno (invalid UTF-8): keeps the pre-existing stderr-only path.
+    assert!(read_error_diagnostic(
+        "lib/bad.rb",
+        &std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+    )
+    .is_none());
+}
+
 /// ADR-0040 — bad-path severity: `warning`+`(skipped)` when files were found,
 /// else `error`; synthetic rule ids; injected ahead of the code findings.
 #[test]

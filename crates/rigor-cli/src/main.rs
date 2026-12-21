@@ -1634,16 +1634,22 @@ pub(crate) fn exclude_set_at(cfg: &Config, root: &Path) -> config::ExcludeSet {
     config::ExcludeSet::new(&exclude_patterns(cfg), &base, &spelled_from)
 }
 
-/// Recursively collect `*.rb` files under `dir`, mirroring Ruby's
+/// Recursively collect `*.rb` entries under `dir`, mirroring Ruby's
 /// `Dir.glob("**/*.rb")` exactly (probed): each directory's entries are visited
 /// in byte-sorted NAME order and a directory is descended depth-first at its
 /// entry position (so `foo/ext.rb` precedes `foo.rb`: the entry `foo` sorts
 /// before `foo.rb`); SKIP hidden entries (name starting with `.`); do NOT
-/// traverse symlinked DIRECTORIES (`**` does not follow them); but DO include
-/// symlinked `.rb` FILES (glob matches them — 2026-07-06 audit correction; a
-/// symlink to a dir is skipped, a symlink to a file is a match). Unreadable
-/// directories are silently skipped. Callers must NOT re-sort the result: that
-/// restores the whole-path byte order issue #1127 fixed.
+/// traverse symlinked DIRECTORIES (`**` does not follow them).
+///
+/// `Dir.glob` matches entries by NAME without statting the leaf, so the walk
+/// includes every non-hidden entry matching `*.rb` — a real directory named
+/// `d.rb` (also descended, after the directory entry itself), a symlink to a
+/// directory, a dangling symlink, a symlink loop (issue #1215). Their
+/// read failures are reported by stage 1 as the reference's ruleless error
+/// rows. On a case-insensitive volume Ruby folds case, so `U.RB` matches too;
+/// [`rb_name_matches`] probes the volume rather than hard-coding the OS.
+/// Unreadable directories are silently skipped. Callers must NOT re-sort the
+/// result: that restores the whole-path byte order issue #1127 fixed.
 pub(crate) fn collect_rb_files(dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1661,23 +1667,46 @@ pub(crate) fn collect_rb_files(dir: &Path, out: &mut Vec<String>) {
             continue;
         };
         let child = entry.path();
-        if ft.is_symlink() {
-            // Follow the link ONE step to classify it: a file target is matched
-            // (like Dir.glob), a dir target is NOT traversed.
-            if name.ends_with(".rb") {
-                if let Ok(md) = std::fs::metadata(&child) {
-                    if md.is_file() {
-                        out.push(child.to_string_lossy().into_owned());
-                    }
-                }
-            }
-            continue;
+        // `Dir.glob` yields a matching entry by NAME before descending it: a
+        // directory named `d.rb` is both yielded and traversed.
+        if rb_name_matches(dir, &name, &child) {
+            out.push(child.to_string_lossy().into_owned());
         }
         if ft.is_dir() {
             collect_rb_files(&child, out);
-        } else if ft.is_file() && name.ends_with(".rb") {
-            out.push(child.to_string_lossy().into_owned());
         }
+    }
+}
+
+/// Whether `name` in `dir` matches the `*.rb` leaf of `Dir.glob("**/*.rb")`.
+/// Ruby's glob matches case-insensitively on a case-insensitive volume
+/// (`U.RB` matches on macOS APFS, never on Linux). Probe the volume by asking
+/// whether the lower-cased spelling resolves to the same directory entry
+/// (`symlink_metadata`, so a symlink, directory or dangling link is compared
+/// as itself) — the same test as `rigor_index::rbs::rbs_name_matches`.
+fn rb_name_matches(dir: &Path, name: &str, path: &Path) -> bool {
+    if name.ends_with(".rb") {
+        return true;
+    }
+    let n = name.len();
+    if n <= 3 || !name.is_char_boundary(n - 3) {
+        return false;
+    }
+    let (stem, ext) = name.split_at(n - 3);
+    if !ext.eq_ignore_ascii_case(".rb") {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::fs::symlink_metadata(path);
+        let b = std::fs::symlink_metadata(dir.join(format!("{stem}.rb")));
+        matches!((a, b), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, stem, path);
+        cfg!(windows)
     }
 }
 
@@ -2156,6 +2185,13 @@ fn analyze_files(
             harvest: Box<rigor_infer::Harvest>,
             times: Stage1Times,
         },
+        /// A file whose read failed with an OS error (directory `*.rb`,
+        /// dangling symlink, symlink loop, permission denied): the reference
+        /// folds these into the per-file diagnostic stream as ruleless error
+        /// rows at 1:1 (issue #1215).
+        ReadError { order: usize, path: String, diag: Diagnostic },
+        /// A read failure with no OS errno (invalid UTF-8, ...): keep the
+        /// pre-existing stderr-only path.
         IoError { path: String, msg: String },
         /// A file Prism could not parse: NOT analysed (see the guard below),
         /// but its parse errors are reported, one diagnostic per raw Prism
@@ -2303,7 +2339,17 @@ fn analyze_files(
                     // A discovery-only file contributes nothing on a read
                     // failure — no finding, no stderr line.
                     return if item.analyze {
-                        Stage1::IoError { path: path.to_string(), msg: e.to_string() }
+                        match read_error_diagnostic(path, &e) {
+                            Some(diag) => Stage1::ReadError {
+                                order,
+                                path: path.to_string(),
+                                diag,
+                            },
+                            None => Stage1::IoError {
+                                path: path.to_string(),
+                                msg: e.to_string(),
+                            },
+                        }
                     } else {
                         Stage1::IncompleteDiscovery
                     };
@@ -2488,6 +2534,9 @@ fn analyze_files(
                     let (line, column) = lines.line_col(diag.start_offset);
                     findings.push(Finding { order, path: path.clone(), line, column, diag });
                 }
+            }
+            Stage1::ReadError { order, path, diag } => {
+                findings.push(Finding::run_level(order, path, diag));
             }
             Stage1::IoError { path, msg } => {
                 eprintln!("rigor {verb}: cannot read {path}: {msg}");
@@ -4548,6 +4597,79 @@ fn push_kv_num(buf: &mut String, key: &str, value: usize) {
 /// reference — a parity break on 8 of the 24 survey FP candidates.
 fn line_col(source: &str, byte_offset: usize) -> (usize, usize) {
     rigor_parse::LineIndex::new(source.as_bytes()).line_col(byte_offset)
+}
+
+/// The crash frame the reference appends to a non-ENOENT per-file read error
+/// (`CrashSignature.check_rule_message` -> `crash_frame`, the first
+/// `lib/rigor/` backtrace frame relativized). Pinned to reference v0.4.8
+/// `Runner#parse_source`'s `Prism.parse_file` call; update on a pin bump if
+/// the line moves (the parity harness compares the full message tuple).
+const REFERENCE_READ_CRASH_FRAME: &str =
+    "lib/rigor/analysis/runner.rb:2561:in 'Prism.parse_file'";
+
+/// A per-file read failure as the reference reports it (`Runner#analyze_file_body`):
+/// `Errno::ENOENT` is rescued separately and carries `e.message` verbatim
+/// (`No such file or directory - <path>`); every other OS error folds into
+/// `CrashSignature.check_rule_message` (`internal analyzer error: Errno::<NAME>:
+/// <strerror> - <path> (<frame>)`). Both are ruleless `error` rows at 1:1.
+/// `None` for errors without an OS errno (e.g. invalid UTF-8), which keep the
+/// pre-existing stderr path.
+fn read_error_diagnostic(path: &str, err: &std::io::Error) -> Option<Diagnostic> {
+    let raw = err.raw_os_error()?;
+    let class = ruby_errno_class(err)?;
+    let full = err.to_string();
+    let suffix = format!(" (os error {raw})");
+    let base = full.strip_suffix(&suffix).unwrap_or(&full);
+    let message = if class == "ENOENT" {
+        format!("{base} - {path}")
+    } else {
+        format!(
+            "internal analyzer error: Errno::{class}: {base} - {path} ({REFERENCE_READ_CRASH_FRAME})"
+        )
+    };
+    Some(Diagnostic {
+        rule_id: rigor_rules::NO_RULE,
+        start_offset: 0,
+        end_offset: 0,
+        message,
+        severity: Severity::Error,
+        source_family: "builtin",
+        receiver_type: None,
+        receiver_classes: None,
+
+        method_name: None,
+        project_definition_site: None,
+    })
+}
+
+/// The Ruby `Errno` class name for a Rust OS error (the subset a read can
+/// raise; `None` for an errno the reference would name differently rather than
+/// guessing a class).
+#[cfg(unix)]
+fn ruby_errno_class(err: &std::io::Error) -> Option<&'static str> {
+    match err.raw_os_error()? {
+        libc::ENOENT => Some("ENOENT"),
+        libc::EISDIR => Some("EISDIR"),
+        libc::ELOOP => Some("ELOOP"),
+        libc::EACCES => Some("EACCES"),
+        libc::EPERM => Some("EPERM"),
+        libc::ENOTDIR => Some("ENOTDIR"),
+        libc::EINVAL => Some("EINVAL"),
+        libc::EIO => Some("EIO"),
+        libc::ENAMETOOLONG => Some("ENAMETOOLONG"),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn ruby_errno_class(err: &std::io::Error) -> Option<&'static str> {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => Some("ENOENT"),
+        std::io::ErrorKind::PermissionDenied => Some("EACCES"),
+        std::io::ErrorKind::IsADirectory => Some("EISDIR"),
+        std::io::ErrorKind::NotADirectory => Some("ENOTDIR"),
+        _ => None,
+    }
 }
 
 /// One diagnostic per raw Prism parse ERROR, in Prism's own order.
