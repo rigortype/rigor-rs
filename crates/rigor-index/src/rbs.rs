@@ -7004,6 +7004,46 @@ impl Builder {
         })
     }
 
+    /// rigor-rs#1139: the instance surface an `extend`ed module contributes to
+    /// the extender's singleton definition. RBS's `build_singleton0` folds an
+    /// extended module through `define_instance`, which imports the module's
+    /// own members plus its included/prepended modules' surfaces — NOT the
+    /// module's self-type methods. A module's self-types are added to its own
+    /// instance definition by `build_instance` and only resolve aliases
+    /// declared inside the module itself, so `module F : FooN` does not make
+    /// `FooN#new` visible to `extend F`'s `alias self.make self.new`.
+    /// Unresolvable links answer `true` (decline), like the instance twin.
+    fn extended_module_instance_alias_original_known(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+    ) -> bool {
+        let mut seen: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> =
+            std::collections::VecDeque::from([qual]);
+        while let Some(k) = queue.pop_front() {
+            if !seen.insert(k) {
+                continue;
+            }
+            let Some(e) = self.qualified.get(k) else { return true };
+            if e.methods.contains_key(old)
+                || e.attr_methods.contains(old)
+                || e.aliases.contains_key(old)
+            {
+                return true;
+            }
+            // `define_instance` walks only included/prepended modules (a
+            // module has no superclass link here) and never its self-types.
+            for (w, ctx) in e.includes_written.iter().chain(&e.prepends_written) {
+                match self.resolve_type_name_rbs(w, ctx) {
+                    Some(t) => queue.push_back(t),
+                    None => return true,
+                }
+            }
+        }
+        false
+    }
+
     /// The singleton twin of [`Self::instance_alias_original_known`]: the
     /// class's own and inherited singleton members, every extended module's
     /// instance surface, and finally `Class` / `Module`'s instance surface.
@@ -7032,7 +7072,7 @@ impl Builder {
             for (w, ctx) in &e.extends_written {
                 match self.resolve_type_name_rbs(w, ctx) {
                     Some(m) if self.qualified.contains_key(m) => {
-                        if self.instance_alias_original_known(m, old) {
+                        if self.extended_module_instance_alias_original_known(m, old) {
                             return true;
                         }
                     }

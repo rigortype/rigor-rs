@@ -2,10 +2,17 @@ use super::*;
 
 /// rigor-rs#1105: load a project `sig/` holding one file.
 fn load(tag: &str, src: &str) -> (CoreData, std::path::PathBuf) {
+    load_files(tag, &[("s.rbs", src)])
+}
+
+/// Load a project `sig/` holding several named files.
+fn load_files(tag: &str, files: &[(&str, &str)]) -> (CoreData, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("rigor_structural_failure_{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("s.rbs"), src).unwrap();
+    for (name, src) in files {
+        std::fs::write(dir.join(name), src).unwrap();
+    }
     (CoreData::load_for_project(&[], std::slice::from_ref(&dir)), dir)
 }
 
@@ -162,5 +169,126 @@ fn module_alias_of_self_new_fails_singleton_side() {
     let (idx, dir) = load("modownnew", "module A\n  def self.new: () -> Integer\n  alias self.make self.new\nend\n");
     assert!(!idx.class_has_singleton_method("A", "zzz"), "buildable module still witnesses");
     assert!(idx.class_has_singleton_method("A", "make"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1139: `extend` folds a module's `define_instance` contribution —
+/// its own members and included/prepended modules — but NOT its self-types.
+/// An alias original only the extended module's self-type declares therefore
+/// fails the extender's singleton build (`UnknownMethodAliasError`), and the
+/// singleton witness must decline.
+#[test]
+fn extended_module_self_type_does_not_supply_singleton_alias_original() {
+    let cases = [
+        (
+            "extend_cls_selftype",
+            "class FooN\n  def new: () -> Integer\n  def foo: () -> Integer\nend\nmodule F4 : FooN\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\nmodule E7\n  extend F4\n  alias self.mk self.foo\nend\n",
+            &["E4", "E7"][..],
+        ),
+        (
+            "extend_iface_selftype",
+            "interface _HasNew\n  def new: () -> Integer\nend\nmodule F5 : _HasNew\nend\nmodule E5\n  extend F5\n  alias self.make self.new\nend\n",
+            &["E5"][..],
+        ),
+        (
+            "extend_included_selftype",
+            "class FooN\n  def new: () -> Integer\nend\nmodule G : FooN\nend\nmodule F4\n  include G\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+            &["E4"][..],
+        ),
+        (
+            "extend_class_extender",
+            "class FooN\n  def foo: () -> Integer\nend\nmodule F4 : FooN\nend\nclass E4\n  extend F4\n  alias self.mk self.foo\nend\n",
+            &["E4"][..],
+        ),
+        (
+            "extend_singleton_attr",
+            "module F4\n  attr_reader self.new: Integer\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+            &["E4"][..],
+        ),
+    ];
+    for (tag, src, declined) in cases {
+        let (idx, dir) = load(tag, src);
+        for &q in declined {
+            assert!(
+                idx.class_has_singleton_method(q, "zork"),
+                "{tag}: {q} singleton side must decline"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1139 controls: when the original is genuinely on the extended
+/// module's instance surface (or the extender's own singleton surface), the
+/// singleton build stays alive and `zork` is still witnessed absent.
+#[test]
+fn extended_module_instance_original_controls_stay_buildable() {
+    let cases = [
+        (
+            "extend_def_new",
+            "module F4\n  def new: () -> Integer\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_self_optional_new",
+            "module F4\n  def self?.new: () -> Integer\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_attr_new",
+            "module F4\n  attr_reader new: Integer\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_prepend_new",
+            "module P\n  def new: () -> Integer\nend\nmodule F4\n  prepend P\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_instance_alias_new",
+            "class FooN\n  def foo: () -> Integer\nend\nmodule F4 : FooN\n  alias new foo\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_instance_alias_selftype_original",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\n  alias y new\nend\nmodule E4\n  extend F4\n  alias self.make self.y\nend\n",
+        ),
+        (
+            "extend_own_singleton_new",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\nend\nmodule E4\n  extend F4\n  def self.new: () -> Integer\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_own_self_optional_new",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\nend\nmodule E4\n  extend F4\n  def self?.new: () -> Integer\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_own_attr_new",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\nend\nmodule E4\n  extend F4\n  attr_reader self.new: Integer\n  alias self.make self.new\nend\n",
+        ),
+        (
+            "extend_class_extender_new",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\nend\nclass E4\n  extend F4\n  alias self.make self.new\nend\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(tag, src);
+        assert!(
+            !idx.class_has_singleton_method("E4", "zork"),
+            "{tag}: singleton side still witnesses"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A `def self.new` in a later file also keeps the extender buildable.
+    let (idx, dir) = load_files(
+        "extend_own_new_reopen",
+        &[
+            (
+                "a.rbs",
+                "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+            ),
+            ("b.rbs", "module E4\n  def self.new: () -> Integer\nend\n"),
+        ],
+    );
+    assert!(
+        !idx.class_has_singleton_method("E4", "zork"),
+        "reopened own singleton new keeps the build alive"
+    );
+    assert!(idx.class_has_singleton_method("E4", "make"));
     let _ = std::fs::remove_dir_all(&dir);
 }
