@@ -1338,6 +1338,35 @@ impl Scope {
         }
     }
 
+    /// Copy the legacy-only class/collection fact fields from `source` onto
+    /// this reference-selected scope. The ADR-0047 evaluator owns the
+    /// reference fields; these bridge fields feed only the S14 snapshot
+    /// readers and must not perturb `locals` or the other reference fields.
+    pub(crate) fn with_legacy_fact_fields_from(&self, source: &Self) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields.collection_classes = source
+            .fields
+            .collection_classes
+            .iter()
+            .filter(|(name, _)| {
+                source.fields.locals.get(*name) == self.fields.locals.get(*name)
+            })
+            .map(|(name, class)| (name.clone(), *class))
+            .collect();
+        fields.class_narrowings = source.fields.class_narrowings.clone();
+        fields.class_narrowing_origins = source.fields.class_narrowing_origins.clone();
+        fields.class_assertions = source.fields.class_assertions.clone();
+        fields.chain_class_narrowings = source.fields.chain_class_narrowings.clone();
+        fields.chain_class_origins = source.fields.chain_class_origins.clone();
+        fields.chain_class_guards = source.fields.chain_class_guards.clone();
+        fields.widened_class_guards = source.fields.widened_class_guards.clone();
+        fields.bot_guard_classes = source.fields.bot_guard_classes.clone();
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
     pub(crate) fn with_guard_evidence_from(&self, source: &Self) -> Self {
         let mut fields = (*self.fields).clone();
         fields.bot_guard_classes = source.fields.bot_guard_classes.clone();

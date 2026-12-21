@@ -78,18 +78,18 @@ pub fn analyze_with_source_and_folder(
     // the evaluator's Scope table directly; their transitional env walkers
     // are gone. The earlier nilable/always-truthy readers retain their dark
     // comparison path while their switch remains available.
-    let scope_readings = rigor_infer::scope_readings_with_flow(
-        ast,
-        &typer,
-        interner,
-        env.check_flow(),
-    );
+    let rigor_infer::ScopeReadings {
+        always_truthy_types,
+        nil_receiver_arms,
+        class_narrowing,
+        collection_shapes,
+    } = rigor_infer::scope_readings_with_flow(ast, &typer, interner, env.check_flow());
     // ADR-0038 Slice 1: the per-call nil-receiver snapshot map (call node id ->
     // non-nil core arm), computed ONCE over the whole program via the threaded
     // flow-eval. `check_nil_receiver` fires from it (block / top-level scopes,
     // not only inside a named `def`).
     let nil_snaps = if rigor_infer::SCOPE_READERS_SWITCH_DEFAULT {
-        scope_readings.nil_receiver_arms.clone()
+        nil_receiver_arms
     } else {
         typer.nilable_receiver_snapshots(ast, interner)
     };
@@ -104,8 +104,8 @@ pub fn analyze_with_source_and_folder(
     // surface, so the reference emits NOTHING at those sites — measured across
     // `undefined-method`, `wrong-arity` and `argument-type-mismatch` — and the
     // whole call site is skipped rather than one rule.
-    let class_snaps = scope_readings.class_narrowing.calls.clone();
-    let mut dead_calls = scope_readings.class_narrowing.dead.clone();
+    let class_snaps = class_narrowing.calls;
+    let mut dead_calls = class_narrowing.dead;
     // Upstream `1be2fd0b`: a constant receiver under a guard on the same
     // constant, and any receiver under its own `respond_to?(:m)` guard, may
     // read a narrowed (often `Dynamic[top]`) binding on the reference where
@@ -116,7 +116,7 @@ pub fn analyze_with_source_and_folder(
     // (literal seed, mutator-widened kept nominal, or tier-folded chain result)
     // dispatches on. `check_collection_call` fires `call.undefined-method` from
     // it — and ONLY that rule, same envelope as the class-narrowing map.
-    let coll_snaps = scope_readings.collection_shapes.clone();
+    let coll_snaps = collection_shapes;
 
     // rigor-rs#328 — the reference emits each file's diagnostics grouped by
     // RULE STAGE, not positionally: the converged walk's per-node rows first
@@ -507,7 +507,7 @@ pub fn analyze_with_source_and_folder(
     // when the snapshot is a constant. Loop/block suppression is already baked in
     // (those predicates are absent from the snapshot map).
     let truthy_snapshots = if rigor_infer::SCOPE_READERS_SWITCH_DEFAULT {
-        scope_readings.always_truthy_types.clone()
+        always_truthy_types
     } else {
         typer.always_truthy_snapshots(ast, interner)
     };

@@ -1704,38 +1704,57 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         }
 
-        let live: Vec<&RescueArm> = rescue_chain
-            .iter()
-            .filter(|arm| {
-                let terminates = exits::body_terminates_with(self.ast, &arm.body, || {
-                    matches!(self.interner.get(arm.ty), Type::Bottom)
+        // The reference's live rescue arms drive `locals` and the other
+        // reference fields. The legacy collection walker kept an additional
+        // arm live when a collection carrier is in scope and its tail is Bot
+        // without a structural collection exit; apply that superset only to
+        // the legacy fact fields below.
+        let mut reference_live: Vec<&RescueArm> = Vec::new();
+        let mut legacy_live: Vec<&RescueArm> = Vec::new();
+        for arm in rescue_chain.iter() {
+            let terminates = exits::body_terminates_with(self.ast, &arm.body, || {
+                matches!(self.interner.get(arm.ty), Type::Bottom)
+            });
+            let retrying = edge.as_ref().is_some_and(|edge| {
+                edge.borrow().retrying_arms.contains(&arm.span)
+            });
+            let legacy_extra = entry.has_collection_classes()
+                && !retrying
+                && !exits::body_terminates_with(self.ast, &arm.body, || {
+                    exits::collection_body_proves_bot(self.typer, self.ast, &arm.body)
                 });
-                let retrying = edge.as_ref().is_some_and(|edge| {
-                    edge.borrow().retrying_arms.contains(&arm.span)
-                });
-                !terminates
-                    || (entry.has_collection_classes()
-                        && !retrying
-                        && !exits::body_terminates_with(self.ast, &arm.body, || {
-                            exits::collection_body_proves_bot(self.typer, self.ast, &arm.body)
-                        }))
-            })
-            .collect();
-        let live_spans: HashSet<Span> = live.iter().map(|arm| arm.span).collect();
+            if !terminates {
+                reference_live.push(arm);
+            }
+            if !terminates || legacy_extra {
+                legacy_live.push(arm);
+            }
+        }
+        let live_spans: HashSet<Span> = reference_live.iter().map(|arm| arm.span).collect();
         for clause in clauses {
             self.rescue_live
                 .insert(clause.span, live_spans.contains(&clause.span));
         }
-        let (exit_type, mut exit_scope) = if live.is_empty() {
-            (primary_type, primary_scope)
+        let (exit_type, reference_exit_scope) = if reference_live.is_empty() {
+            (primary_type, primary_scope.clone())
         } else {
             let mut ty = primary_type;
-            let mut scopes = vec![primary_scope];
-            for arm in live {
+            let mut scopes = vec![primary_scope.clone()];
+            for arm in &reference_live {
                 ty = combinator_union(self.interner, ty, arm.ty);
                 scopes.push(arm.scope.clone());
             }
             (ty, self.reduce_scopes_with_nil_injection(&scopes))
+        };
+        let mut exit_scope = if legacy_live.len() == reference_live.len() {
+            reference_exit_scope
+        } else {
+            let mut scopes = vec![primary_scope];
+            for arm in &legacy_live {
+                scopes.push(arm.scope.clone());
+            }
+            let legacy_scope = self.reduce_scopes_with_nil_injection(&scopes);
+            reference_exit_scope.with_legacy_fact_fields_from(&legacy_scope)
         };
         if !ensure_body.is_empty() {
             exit_scope = self.eval_begin_ensure(
@@ -4424,23 +4443,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         // Symmetric else/elsif termination. The reference passes the raw
         // subsequent node here, not a synthesized statement list.
+        let else_terminates =
+            !then_body.is_empty() && self.subsequent_terminates(else_body, else_type);
+        let certain_exit = !else_body.is_empty()
+            && exits::branch_certainly_exits_body(self.typer, self.ast, then_body);
+        let unconditional_exit = !else_body.is_empty()
+            && exits::branch_unconditionally_exits_body(self.ast, then_body);
         let both_arms_bottom = matches!(self.interner.get(then_type), Type::Bottom)
             && matches!(self.interner.get(else_type), Type::Bottom);
-        if !then_body.is_empty()
-            && self.subsequent_terminates(else_body, else_type)
-            && (exits::switch_on() || !both_arms_bottom)
-        {
+        let legacy_gate = exits::switch_on() || !both_arms_bottom;
+        let reference_early1 = else_terminates;
+        let reference_early2 = certain_exit;
+        let legacy_early1 = else_terminates && legacy_gate;
+        let legacy_early2 = legacy_gate
+            && !else_body.is_empty()
+            && (certain_exit || (!exits::switch_on() && unconditional_exit));
+        if reference_early1 && legacy_early1 {
             return (result_type, then_scope);
         }
-
-        // `if_join` (:2368): the strict syntactic-only predicate can select
-        // the else's exit scope even when `branch_terminates?` could not.
-        if (exits::switch_on() || !both_arms_bottom)
-            && !else_body.is_empty()
-            && (exits::branch_certainly_exits_body(self.typer, self.ast, then_body)
-                || (!exits::switch_on()
-                    && exits::branch_unconditionally_exits_body(self.ast, then_body)))
-        {
+        if reference_early2 && legacy_early2 {
             return (result_type, else_scope);
         }
 
@@ -4450,18 +4471,36 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .chain(else_body.iter())
             .copied()
             .collect();
-        let mut scope = self.untyped_rejoin(&joined, &post_pred, &arms);
-        if !exits::switch_on() {
-            match (
-                matches!(self.interner.get(then_type), Type::Bottom),
-                matches!(self.interner.get(else_type), Type::Bottom),
-            ) {
-                (true, false) => scope = scope.with_guard_evidence_from(&else_scope),
-                (false, true) => scope = scope.with_guard_evidence_from(&then_scope),
-                _ => {}
+        let untyped_joined = self.untyped_rejoin(&joined, &post_pred, &arms);
+        let reference_scope = if reference_early1 {
+            then_scope.clone()
+        } else if reference_early2 {
+            else_scope.clone()
+        } else {
+            untyped_joined.clone()
+        };
+        let legacy_scope = if legacy_early1 {
+            then_scope
+        } else if legacy_early2 {
+            else_scope
+        } else {
+            let mut scope = untyped_joined;
+            if !exits::switch_on() {
+                match (
+                    matches!(self.interner.get(then_type), Type::Bottom),
+                    matches!(self.interner.get(else_type), Type::Bottom),
+                ) {
+                    (true, false) => scope = scope.with_guard_evidence_from(&else_scope),
+                    (false, true) => scope = scope.with_guard_evidence_from(&then_scope),
+                    _ => {}
+                }
             }
-        }
-        (result_type, scope)
+            scope
+        };
+        (
+            result_type,
+            reference_scope.with_legacy_fact_fields_from(&legacy_scope),
+        )
     }
 
     /// `branch_terminates?(node.subsequent, else_type)`: an `elsif` is the
