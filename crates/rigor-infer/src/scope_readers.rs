@@ -105,6 +105,7 @@ pub fn scope_readings_with_flow(
     let position = position_allowed_nodes(ast);
     let parents = node_parents(ast);
     let closure_spans = ClosureShadowSpans {
+        floors: crate::flow_writes::argument_floor_writes(ast, typer.source()),
         widened: ast
             .iter()
             .filter_map(|(id, _)| {
@@ -638,6 +639,10 @@ fn legacy_receiver_kind(
 }
 
 struct ClosureShadowSpans {
+    /// Callee-mutation argument floors `(call span, name)` — the legacy
+    /// collection walker widens these after the call, so a later use is no
+    /// longer a collection carrier.
+    floors: Vec<(rigor_parse::Span, String)>,
     widened: Vec<(rigor_parse::Span, Vec<String>)>,
     bound: Vec<(rigor_parse::Span, Vec<String>)>,
 }
@@ -658,6 +663,13 @@ fn collection_carrier(
         return None;
     }
     let site_span = ast.get(receiver).span();
+    if closure_spans
+        .floors
+        .iter()
+        .any(|(span, floored)| floored == name && span.1 <= site_span.0)
+    {
+        return None;
+    }
     if closure_spans.widened.iter().any(|(span, names)| {
         span.0 <= site_span.0
             && site_span.1 <= span.1
