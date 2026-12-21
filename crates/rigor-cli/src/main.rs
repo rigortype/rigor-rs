@@ -1593,7 +1593,6 @@ pub(crate) fn expand_check_paths_excluding(
         if path.is_dir() {
             let mut in_dir = Vec::new();
             collect_rb_files(path, &mut in_dir);
-            in_dir.sort();
             excludes.retain_unexcluded(&mut in_dir);
             files.extend(in_dir);
         } else if path.is_file() && p.ends_with(".rb") {
@@ -1636,17 +1635,24 @@ pub(crate) fn exclude_set_at(cfg: &Config, root: &Path) -> config::ExcludeSet {
 }
 
 /// Recursively collect `*.rb` files under `dir`, mirroring Ruby's
-/// `Dir.glob("**/*.rb")` exactly (probed): SKIP hidden entries (name starting
-/// with `.`); do NOT traverse symlinked DIRECTORIES (`**` does not follow them);
-/// but DO include symlinked `.rb` FILES (glob matches them — 2026-07-06 audit
-/// correction; a symlink to a dir is skipped, a symlink to a file is a match).
-/// Unreadable directories are silently skipped.
+/// `Dir.glob("**/*.rb")` exactly (probed): each directory's entries are visited
+/// in byte-sorted NAME order and a directory is descended depth-first at its
+/// entry position (so `foo/ext.rb` precedes `foo.rb`: the entry `foo` sorts
+/// before `foo.rb`); SKIP hidden entries (name starting with `.`); do NOT
+/// traverse symlinked DIRECTORIES (`**` does not follow them); but DO include
+/// symlinked `.rb` FILES (glob matches them — 2026-07-06 audit correction; a
+/// symlink to a dir is skipped, a symlink to a file is a match). Unreadable
+/// directories are silently skipped. Callers must NOT re-sort the result: that
+/// restores the whole-path byte order issue #1127 fixed.
 pub(crate) fn collect_rb_files(dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    let mut entries: Vec<_> =
+        entries.flatten().map(|entry| (entry.file_name(), entry)).collect();
+    // Ruby `Dir.glob` sorts each directory's entries by name bytes (`String#<=>`).
+    entries.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+    for (name, entry) in entries {
         let name = name.to_string_lossy();
         if name.starts_with('.') {
             continue;

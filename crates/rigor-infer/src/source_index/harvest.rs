@@ -376,7 +376,8 @@ impl SourceIndex {
     /// ## The order is normative — never sort `files`
     ///
     /// Today's order is `expand_check_paths_excluding`' (each directory argument expands to
-    /// its recursive `**/*.rb` SORTED, arguments concatenated in ARGUMENT order),
+    /// its recursive `**/*.rb` in `Dir.glob` order — per-directory sorted entries,
+    /// depth-first — arguments concatenated in ARGUMENT order),
     /// and it reaches diagnostics twice: `method_visibilities` is first-write-wins
     /// and `includes` is an ordered append, so `rigor check a.rb b.rb` and
     /// `rigor check b.rb a.rb` legitimately differ (issue #92 §3.2/§3.5).
