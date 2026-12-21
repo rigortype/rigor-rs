@@ -242,6 +242,51 @@ fn discovery_without_a_lockfile_skips_covered_gems() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Issue #1122 item 2: the reference globs the bundle root through
+/// `RootedGlob`, so a case-variant `BUNDLE_PATH` (`VENDOR/BUNDLE` over
+/// `vendor/bundle`) reports every gem `sig/` in the on-disk spelling — the
+/// same spelling `project_sig_files` keys files by and the run-stats prefix
+/// test reads. Off Darwin `ruby_glob_root` is the identity.
+#[test]
+fn discovered_sig_dirs_use_the_glob_spelling_of_the_bundle_root() {
+    let root = scratch("disc_case_root");
+    let vb = root.join("vendor/bundle");
+    let foo = touch_sig(&vb, "ruby/4.0.0/gems/foo-1.0");
+    std::fs::create_dir_all(root.join(".bundle")).unwrap();
+    std::fs::write(root.join(".bundle/config"), "---\nBUNDLE_PATH: \"VENDOR/BUNDLE\"\n").unwrap();
+    std::fs::write(
+        root.join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    foo (1.0)\n",
+    )
+    .unwrap();
+    let c = cfg(BundlerValue::Unset, true);
+    let lock = locked_gems(&c, &root);
+    let found = discover(&c, &root, &lock).unwrap();
+    let folds = cfg!(target_os = "macos") && root.join("VENDOR/BUNDLE").is_dir();
+    if folds {
+        assert_eq!(found.dirs, [foo.clone()]);
+        assert_eq!(found.names.iter().map(String::as_str).collect::<Vec<_>>(), ["foo"]);
+    } else {
+        // A case-sensitive volume has no `VENDOR/BUNDLE`; the reference's
+        // glob finds nothing there either.
+        assert!(found.dirs.is_empty(), "{:?}", found.dirs);
+    }
+    // An explicit `bundler.bundle_path:` is rendered the same way.
+    let explicit = cfg(BundlerValue::Set("VENDOR/BUNDLE".into()), false);
+    let lock = locked_gems(&explicit, &root);
+    let found = discover(&explicit, &root, &lock).unwrap();
+    if folds {
+        assert_eq!(found.dirs, [foo.clone()]);
+    } else {
+        assert!(found.dirs.is_empty(), "{:?}", found.dirs);
+    }
+    // The on-disk spelling itself is unchanged on every host.
+    std::fs::write(root.join(".bundle/config"), "---\nBUNDLE_PATH: \"vendor/bundle\"\n").unwrap();
+    let lock = locked_gems(&c, &root);
+    assert_eq!(discover(&c, &root, &lock).unwrap().dirs, [foo]);
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn discovery_with_a_lockfile_filters_by_variant_and_git_source() {
     let root = scratch("disc_lock");
