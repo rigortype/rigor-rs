@@ -1224,12 +1224,6 @@ impl Scope {
         fields.chain_class_guards.retain(|key, origin| {
             entry.fields.chain_class_guards.get(key) == Some(origin)
         });
-        fields.widened_class_guards.retain(|name| {
-            entry.fields.widened_class_guards.contains(name)
-        });
-        fields.bot_guard_classes.retain(|key, classes| {
-            entry.fields.bot_guard_classes.get(key) == Some(classes)
-        });
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),

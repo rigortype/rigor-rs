@@ -235,24 +235,22 @@ pub fn scope_readings_with_flow(
                 if let Some(scope) = scope {
                     let legacy_receiver = legacy_receiver_kind(ast, *receiver, scope, &position);
                     if let Some(receiver_type) = receiver_scope_type(ast, *receiver, scope) {
-                        if position_ok
-                            && legacy_receiver
-                            && (matches!(interner.get(receiver_type), Type::Bottom)
-                                || (matches!(ast.get(*receiver), Node::LocalVariableRead { .. })
-                                    && matches!(ast.get(*receiver), Node::LocalVariableRead { name, .. } if scope.has_local_bot_guard(name))))
-                        {
-                            class_narrowing.dead.insert(id);
-                        }
-                        if position_ok
-                            && legacy_receiver
-                            && (local_class_guard_widened(*receiver, ast, scope)
-                                || (matches!(ast.get(*receiver), Node::Call { .. })
-                                    && matches!(
-                                        interner.get(receiver_type),
-                                        Type::Dynamic(_) | Type::Top
-                                    )))
-                        {
-                            class_narrowing.dead.insert(id);
+                        if position_ok && legacy_receiver {
+                            let local_dead = matches!(
+                                ast.get(*receiver),
+                                Node::LocalVariableRead { name, .. }
+                                    if scope.has_local_bot_guard(name)
+                                        || scope.class_guard_widened(name)
+                            );
+                            let chain_dead = matches!(ast.get(*receiver), Node::Call { .. })
+                                && matches!(
+                                    interner.get(receiver_type),
+                                    Type::Bottom | Type::Dynamic(_) | Type::Top
+                                )
+                                && chain_guard_present(ast, *receiver, scope);
+                            if local_dead || chain_dead {
+                                class_narrowing.dead.insert(id);
+                            }
                         }
 
                         if !*safe_nav && !exception_scope_owns(flow, ast, *receiver, *span) {
@@ -314,17 +312,19 @@ pub fn scope_readings_with_flow(
                                     class_narrowing.calls.insert(id, class_name);
                                 }
                             }
-                            if let Some((class, carrier)) = collection_carrier(
-                                ast,
-                                *receiver,
-                                scope,
-                                receiver_type,
-                                typer,
-                                interner,
-                                &widened_spans,
-                                &bound_spans,
-                            ) {
-                                collection_shapes.insert(id, CollSnap { class, carrier });
+                            if position_ok {
+                                if let Some((class, carrier)) = collection_carrier(
+                                    ast,
+                                    *receiver,
+                                    scope,
+                                    receiver_type,
+                                    typer,
+                                    interner,
+                                    &widened_spans,
+                                    &bound_spans,
+                                ) {
+                                    collection_shapes.insert(id, CollSnap { class, carrier });
+                                }
                             }
                         }
                     }
@@ -586,6 +586,23 @@ fn narrowed_class_name(
     None
 }
 
+fn chain_guard_present(ast: &LoweredAst, receiver: NodeId, scope: &crate::Scope) -> bool {
+    let Node::Call {
+        receiver: Some(root),
+        method,
+        ..
+    } = ast.get(receiver)
+    else {
+        return false;
+    };
+    let Node::LocalVariableRead { name, .. } = ast.get(*root) else {
+        return false;
+    };
+    scope
+        .chain_class_guard(ChainReceiverKind::Local, name, method)
+        .is_some()
+}
+
 fn legacy_receiver_kind(
     ast: &LoweredAst,
     receiver: NodeId,
@@ -821,9 +838,8 @@ fn position_allowed_nodes(ast: &LoweredAst) -> HashMap<NodeId, (bool, bool)> {
                 }
             }
             Node::Lambda { body, .. } => {
-                let body_allowed = allowed && stmt_pos;
                 for &child in body {
-                    push(&mut stack, child, body_allowed, true);
+                    push(&mut stack, child, false, false);
                 }
             }
             Node::LocalVariableWrite { value, .. }

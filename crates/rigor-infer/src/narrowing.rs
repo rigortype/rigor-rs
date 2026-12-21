@@ -1108,8 +1108,22 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         if nil_literal {
             if equality == "==" {
                 truthy_scope = truthy_scope.with_class_assertion(&name, "NilClass");
+                if matches!(self.interner.get(truthy), Type::Bottom) {
+                    truthy_scope = truthy_scope.with_bot_guard_classes(
+                        BotGuardSubject::Local,
+                        &name,
+                        &["NilClass".to_string()],
+                    );
+                }
             } else {
                 falsey_scope = falsey_scope.with_class_assertion(&name, "NilClass");
+                if matches!(self.interner.get(falsey), Type::Bottom) {
+                    falsey_scope = falsey_scope.with_bot_guard_classes(
+                        BotGuardSubject::Local,
+                        &name,
+                        &["NilClass".to_string()],
+                    );
+                }
             }
         }
         let restore_truthy = !nil_literal || equality == "!=";

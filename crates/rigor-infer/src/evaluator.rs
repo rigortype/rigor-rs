@@ -835,8 +835,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                             .or_else(|| self.shape_carrier_class(rhs))
                     }
                     _ => self.shape_carrier_class(rhs).or_else(|| {
-                        self.constructed_carrier_class(rhs)
-                            .filter(|class| self.synthesised_construction(value, class))
+                        self.constructed_carrier_class(rhs).filter(|class| {
+                            matches!(*class, "Array" | "Hash")
+                                || self.synthesised_construction(value, class)
+                        })
                     }),
                 };
                 if let Some(class) = collection_class {
@@ -1024,7 +1026,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         post = post.with_ivar(&name, ty).without_ivar_guard(&name);
                     } else {
                         post = post.with_local(&name, ty);
-                        let collection_class = self.shape_carrier_class(ty);
+                        let collection_class = self.shape_carrier_class(ty).or_else(|| {
+                            self.constructed_carrier_class(ty)
+                                .filter(|class| matches!(*class, "Array" | "Hash"))
+                        });
                         if let Some(class) = collection_class {
                             post = post.with_collection_class(&name, class);
                         }
