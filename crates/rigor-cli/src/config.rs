@@ -1110,7 +1110,7 @@ impl Config {
     /// (ADR-0034) for a project rooted at `project_root`.
     #[must_use]
     pub fn collection_signature_dirs(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
-        let lock = crate::bundler::locked_gems(&self.bundler, project_root);
+        let lock = crate::bundler::locked_gems_quiet(&self.bundler, project_root);
         self.collection_signature_dirs_for(project_root, &lock)
     }
 
