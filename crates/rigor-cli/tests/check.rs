@@ -1219,6 +1219,44 @@ fn block_bound_collection_mutated_under_condition_silent() {
     }
 }
 
+/// rigor-rs#1128: a plain attribute or index write types the expression as
+/// its RHS value (the reference's `attribute_write_value`, upstream #520),
+/// including a non-RBS `attr_writer` receiver and `h[k] = v`. The explicit
+/// `h.[]=(k, v)` spelling is not an attribute write and keeps its dispatch
+/// result.
+#[test]
+fn attribute_write_types_as_rhs_value() {
+    for (src, want) in [
+        (
+            &b"class Bar\n  attr_writer :x\nend\nb = Bar.new\n(b.x = \"a\").n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+        (
+            &b"h = {}\n(h[:k] = \"a\").n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+        (
+            &b"h = {}\n(h[:k] = 1).n5\n"[..],
+            "undefined method `n5' for 1",
+        ),
+        (
+            &b"s = \"s\"\n(s[0] = \"a\").n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+    ] {
+        let diags = check(src);
+        assert!(
+            diags.iter().any(|d| d.rule_id == CALL_UNDEFINED_METHOD && d.message == want),
+            "expected `{want}` for {src:?}, got {diags:?}"
+        );
+    }
+    // Explicit `.[]=(…)` is not an attribute write (Prism leaves
+    // `is_attribute_write` false), so the reference stays silent on the
+    // chained typo rather than typing the expression as the RHS.
+    let explicit = check(b"h = {}\n(h.[]=(:k, \"a\")).n5\n");
+    assert!(explicit.is_empty(), "expected silence, got {explicit:?}");
+}
+
 /// rigor-rs#956 — the exit predicates see a clause-less real `begin` and a
 /// plain write's value position. A `begin … ensure … end` terminates iff
 /// its PROTECTED body does (the ensure contributes no value path —

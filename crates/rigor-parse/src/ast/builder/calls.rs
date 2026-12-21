@@ -278,6 +278,15 @@ impl<'src> Builder<'src> {
                     x.as_splat_node().is_none() && x.as_forwarding_arguments_node().is_none()
                 })
             });
+            // `attribute_write_value`'s `rhs.is_a?(Prism::SplatNode)` guard
+            // (expression_typer.rb:2026): a direct splat last argument keeps
+            // the dispatch result instead of typing the RHS (a defensive
+            // mirror — an assignment RHS `*a` parses inside an implicit
+            // `ArrayNode`; rigor-rs#1128).
+            let last_arg_splat = call
+                .arguments()
+                .and_then(|a| a.arguments().iter().last())
+                .is_some_and(|last| last.as_splat_node().is_some());
             // Plain positionals then one bare keyword hash of static-keyed
             // pairs — `static_hash_shape_for` / `static_hash_key`
             // (`expression_typer.rb`) type it a `HashShape` (rigor-rs#979).
@@ -423,6 +432,7 @@ impl<'src> Builder<'src> {
                 // `attribute_write_value` keys the RHS-value typing on this
                 // flag (rigor-rs#964).
                 attribute_write: call.is_attribute_write(),
+                last_arg_splat,
                 first_arg_nonplain,
                 args_plain_positional,
                 args_have_definite_positional,

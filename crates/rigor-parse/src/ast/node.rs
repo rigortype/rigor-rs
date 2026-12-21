@@ -388,6 +388,13 @@ pub enum Node {
         /// setter arm gates on it rather than a `foo=`-spelling test
         /// (rigor-rs#964).
         attribute_write: bool,
+        /// `true` when Prism's last argument node is a `SplatNode`. The
+        /// reference's `attribute_write_value` (expression_typer.rb:2026)
+        /// keeps the dispatch result for that shape rather than typing the
+        /// RHS. An assignment RHS with a bare splat (`f.x = *a`) parses as
+        /// an implicit `ArrayNode` holding the splat, so this direct shape
+        /// is a defensive mirror of the reference guard (rigor-rs#1128).
+        last_arg_splat: bool,
         /// `true` when the FIRST positional argument is a non-plain shape — a
         /// splat (`*a`), a bare keyword-hash (`a: 1`, Prism's `KeywordHashNode`),
         /// or forwarded arguments (`...`). The lowered arg subtree does not
