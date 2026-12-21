@@ -940,6 +940,30 @@ mod unknown_key_tests {
         assert!(msgs("severity_overrides:\n  call.undefined-method: warning\n").is_empty());
         assert!(msgs("libraries:\n  - csv\n").is_empty());
     }
+
+    /// Distinct YAML keys with one `to_s` (`1:` + `'1':`, `on:` + `'true':`)
+    /// are two keys in the reference's `data`, so the audit warns twice (#1110).
+    #[test]
+    fn duplicate_unknown_key_spellings_warn_twice() {
+        let dir = std::env::temp_dir().join(format!(
+            "rigor_audit_dupkeys_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (yaml, want) in [
+            ("1: one\n'1': two\n", "`1` is not a recognized configuration key; it has no effect."),
+            ("on: one\n'true': two\n", "`true` is not a recognized configuration key; it has no effect."),
+        ] {
+            std::fs::write(dir.join(".rigor.yml"), yaml).unwrap();
+            let cfg = Config::load(Some(&dir.join(".rigor.yml"))).unwrap();
+            let m: Vec<String> = warnings(&cfg, &dir)
+                .into_iter()
+                .map(|w| w.message)
+                .collect();
+            assert_eq!(m, vec![want.to_string(), want.to_string()], "{yaml:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
