@@ -10,9 +10,17 @@ Loops `cargo check -p CRATE --all-targets` and, until nothing changes:
                                            when the parent is not a crate root)
   * an item, method, field or type of MODFILE that rustc calls private
     anywhere, or that another file can no longer resolve  -> `pub(crate)`
-    on its definition in MODFILE
+    on its definition in MODFILE. Qualified struct paths and definition
+    spans are checked first, so an error about a same-named item in another
+    module never edits MODFILE's copy. Raw-identifier fields match both
+    `r#name` and `name`; named fields are parsed from the struct body's top
+    level, so a named parameter of a multi-line `fn(` pointer type is not
+    mistaken for a field.
   * a type a `private_interfaces` warning names (a moved signature that
-    mentions it)  -> `pub(crate)` on it, in MODFILE or in the parent
+    mentions it)  -> `pub(crate)` on it, in MODFILE or in the parent. A
+    qualified path picks the module; a sibling-module type is skipped and
+    stays printed. `private_bounds` (a trait used as a bound) is not handled
+    and stays printed too.
 
 It never picks a visibility by hand: every `pub(crate)` it adds answers an
 error. With --prune it then removes the imports rustc reports unused, in
@@ -70,18 +78,83 @@ def defined(modfile):
 TYPE_KINDS = ("struct", "enum", "union", "type", "trait")
 
 
+def _strip_raw(name):
+    return name[2:] if name.startswith("r#") else name
+
+
+def _same_ident(a, b):
+    return _strip_raw(a) == _strip_raw(b)
+
+
+def _items_named(defs, name):
+    return [r for key, rs in defs.items() if _same_ident(key, name) for r in rs]
+
+
+def _has_named(defs, name):
+    return any(_same_ident(key, name) for key in defs)
+
+
+def module_path(path):
+    """The Rust module path of `path` from its crate root (`""` for lib.rs or
+    main.rs), e.g. `src/outer/m.rs` -> `outer::m`."""
+    path = os.path.abspath(path)
+    cur = os.path.dirname(path)
+    root = None
+    while True:
+        if (os.path.exists(os.path.join(cur, "lib.rs"))
+                or os.path.exists(os.path.join(cur, "main.rs"))):
+            root = cur
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if root is None:
+        return ""
+    segs = os.path.relpath(path, root).split(os.sep)
+    if segs[-1] in ("lib.rs", "main.rs", "mod.rs"):
+        segs = segs[:-1]
+    elif segs[-1].endswith(".rs"):
+        segs[-1] = segs[-1][:-3]
+    return "::".join(segs)
+
+
+def parse_path(text):
+    """rustc's `a::b::T<'_>` -> (`["a", "b"]`, `"T"`), stripping generics and
+    a leading `crate::`."""
+    text = re.sub(r"<.*", "", text).strip()
+    segs = [s for s in text.split("::") if s]
+    if segs and segs[0] == "crate":
+        segs = segs[1:]
+    if not segs:
+        return [], ""
+    return segs[:-1], segs[-1]
+
+
+def path_in_module(module, mods):
+    """True when rustc's module path `mods` names `module` or a suffix of it
+    (rustc trims diagnostic paths to the shortest unambiguous suffix)."""
+    if not mods:
+        return True
+    msegs = [s for s in (module or "").split("::") if s]
+    if len(mods) > len(msegs):
+        return False
+    return all(_same_ident(a, b) for a, b in zip(mods, msegs[-len(mods):]))
+
+
 def make_pub(modfile, name, top_level_kinds=None):
     """`pub(crate)` on the first private definition of `name` in `modfile`;
     with `top_level_kinds`, only a top-level item of one of those kinds."""
     L = read_lines(modfile)
-    for r in defined(modfile).get(name, []):
+    for r in _items_named(defined(modfile), name):
         if top_level_kinds and (r.depth != 0 or r.kind not in top_level_kinds):
             continue
         if r.vis != "-":
             continue
         kw = KEYWORD[r.kind]
+        ident = r"(?:r#)?" + re.escape(_strip_raw(name)) + r"\b"
         for i in range(r.start - 1, r.end):
-            m = re.match(r"^(\s*)(?:(?:const|async|unsafe|extern \"C\") )*" + kw + r" " + re.escape(name) + r"\b",
+            m = re.match(r"^(\s*)(?:(?:const|async|unsafe|extern \"C\") )*" + kw + r" " + ident,
                          L[i])
             if m:
                 L[i] = m.group(1) + "pub(crate) " + L[i][len(m.group(1)):]
@@ -91,51 +164,417 @@ def make_pub(modfile, name, top_level_kinds=None):
     return False
 
 
+def _skip_trivia(text, i):
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif text.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            break
+    return i
+
+
+def _literal_end(text, i):
+    """If a string, char or lifetime token starts at i, return the index after
+    it; otherwise None."""
+    n = len(text)
+    if i >= n:
+        return None
+    m = re.match(r'(?:b|c)?r(#*)"', text[i:])
+    if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+        close = '"' + m.group(1)
+        j = text.find(close, i + m.end())
+        return n if j < 0 else j + len(close)
+    m = re.match(r'(?:b|c)?"', text[i:])
+    if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+        j = i + m.end()
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    c = text[i]
+    if c == "'":
+        if i + 1 < n and (text[i + 1].isalpha() or text[i + 1] == "_"):
+            j = i + 2
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            if j < n and text[j] == "'":
+                return j + 1
+            return j
+        if i + 1 < n and text[i + 1] == "\\":
+            j = i + 3
+            if i + 2 < n and text[i + 2] == "u" and j < n and text[j] == "{":
+                k = text.find("}", j)
+                j = n if k < 0 else k + 1
+            while j < n and text[j] != "'" and text[j] != "\n":
+                j += 1
+            return min(j + 1, n)
+        return min(i + 3, n)
+    if c == "b" and i + 1 < n and text[i + 1] == "'":
+        j = i + 2
+        if j < n and text[j] == "\\":
+            j += 2
+        else:
+            j += 1
+        while j < n and text[j] != "'" and text[j] != "\n":
+            j += 1
+        return min(j + 1, n)
+    return None
+
+
+def _skip_group(text, i):
+    """text[i] is one of `([{`; return the index after its matching closer."""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i) or text.startswith("/*", i):
+            i = _skip_trivia(text, i)
+            continue
+        lit = _literal_end(text, i)
+        if lit is not None:
+            i = lit
+            continue
+        c = text[i]
+        if c in "([{":
+            stack.append(c)
+            i += 1
+        elif c in ")]}":
+            if stack and stack[-1] == pairs[c]:
+                stack.pop()
+                i += 1
+                if not stack:
+                    return i
+            else:
+                i += 1
+        else:
+            i += 1
+    return n
+
+
+def _ident_end(text, i):
+    n = len(text)
+    if text.startswith("r#", i):
+        j = i + 2
+        if j < n and (text[j].isalpha() or text[j] == "_"):
+            k = j + 1
+            while k < n and (text[k].isalnum() or text[k] == "_"):
+                k += 1
+            return k
+    if i < n and (text[i].isalpha() or text[i] == "_"):
+        k = i + 1
+        while k < n and (text[k].isalnum() or text[k] == "_"):
+            k += 1
+        return k
+    return None
+
+
+def _line_col(text, idx):
+    line = text.count("\n", 0, idx)
+    nl = text.rfind("\n", 0, idx)
+    return line, idx if nl < 0 else idx - nl - 1
+
+
+def _struct_body_start(text):
+    n = len(text)
+    i = 0
+    while True:
+        i = _skip_trivia(text, i)
+        if i < n and text[i] == "#":
+            j = i + 1
+            if j < n and text[j] == "!":
+                j += 1
+            j = _skip_trivia(text, j)
+            if j < n and text[j] == "[":
+                i = _skip_group(text, j)
+                continue
+        break
+    while i < n:
+        i = _skip_trivia(text, i)
+        j = _ident_end(text, i)
+        if j is not None:
+            tok = text[i:j]
+            if tok == "pub":
+                i = j
+                i = _skip_trivia(text, i)
+                if i < n and text[i] == "(":
+                    i = _skip_group(text, i)
+                continue
+            if tok == "struct":
+                i = j
+                break
+        lit = _literal_end(text, i)
+        i = lit if lit is not None else i + 1
+    i = _skip_trivia(text, i)
+    j = _ident_end(text, i)
+    if j is not None:
+        i = j
+    seen_where = False
+    angle = 0
+    while i < n:
+        if text.startswith("//", i) or text.startswith("/*", i):
+            i = _skip_trivia(text, i)
+            continue
+        lit = _literal_end(text, i)
+        if lit is not None:
+            i = lit
+            continue
+        c = text[i]
+        if c == "<":
+            angle += 1
+            i += 1
+        elif c == ">":
+            if i > 0 and text[i - 1] in "-=":
+                i += 1
+            else:
+                if angle > 0:
+                    angle -= 1
+                i += 1
+        elif c in "([{":
+            if angle == 0 and c == "{":
+                return i
+            if angle == 0 and c == "(" and not seen_where:
+                return i
+            i = _skip_group(text, i)
+        elif c == ";" and angle == 0:
+            return None
+        else:
+            j = _ident_end(text, i)
+            if j is not None:
+                if text[i:j] == "where":
+                    seen_where = True
+                i = j
+            else:
+                i += 1
+    return None
+
+
+def _skip_field_type(text, i):
+    angle = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i) or text.startswith("/*", i):
+            i = _skip_trivia(text, i)
+            continue
+        lit = _literal_end(text, i)
+        if lit is not None:
+            i = lit
+            continue
+        c = text[i]
+        if c in "([{":
+            i = _skip_group(text, i)
+        elif c in ")]}":
+            return i
+        elif c == "<":
+            angle += 1
+            i += 1
+        elif c == ">":
+            if i > 0 and text[i - 1] in "-=":
+                i += 1
+            else:
+                if angle > 0:
+                    angle -= 1
+                i += 1
+        elif c == "," and angle == 0:
+            return i
+        else:
+            i += 1
+    return i
+
+
+def _named_fields(text, body_start):
+    fields = []
+    i = body_start + 1
+    n = len(text)
+    while i < n:
+        i = _skip_trivia(text, i)
+        if i >= n or text[i] == "}":
+            break
+        while i < n and text[i] == "#":
+            j = i + 1
+            if j < n and text[j] == "!":
+                j += 1
+            j = _skip_trivia(text, j)
+            if j < n and text[j] == "[":
+                i = _skip_group(text, j)
+                i = _skip_trivia(text, i)
+            else:
+                break
+        if i >= n or text[i] == "}":
+            break
+        has_vis = False
+        j = _ident_end(text, i)
+        if j is not None and text[i:j] == "pub":
+            has_vis = True
+            i = _skip_trivia(text, j)
+            if i < n and text[i] == "(":
+                i = _skip_group(text, i)
+                i = _skip_trivia(text, i)
+        j = _ident_end(text, i)
+        if j is None:
+            nxt = _skip_field_type(text, i)
+            i = nxt if nxt > i else i + 1
+            if i < n and text[i] == ",":
+                i += 1
+            continue
+        tok = text[i:j]
+        line, col = _line_col(text, i)
+        k = _skip_trivia(text, j)
+        if k < n and text[k] == ":" and not (k + 1 < n and text[k + 1] == ":"):
+            if not has_vis:
+                fields.append((tok, line, col))
+            nxt = _skip_field_type(text, k + 1)
+            i = nxt if nxt > k + 1 else k + 2
+            if i < n and text[i] == ",":
+                i += 1
+            continue
+        nxt = _skip_field_type(text, j)
+        i = nxt if nxt > j else j + 1
+        if i < n and text[i] == ",":
+            i += 1
+    return fields
+
+
+def _tuple_fields(text, body_start):
+    fields = []
+    i = body_start + 1
+    n = len(text)
+    while i < n:
+        i = _skip_trivia(text, i)
+        if i >= n or text[i] == ")":
+            break
+        while i < n and text[i] == "#":
+            j = i + 1
+            if j < n and text[j] == "!":
+                j += 1
+            j = _skip_trivia(text, j)
+            if j < n and text[j] == "[":
+                i = _skip_group(text, j)
+                i = _skip_trivia(text, i)
+            else:
+                break
+        if i >= n or text[i] == ")":
+            break
+        start = i
+        has_vis = False
+        j = _ident_end(text, i)
+        if j is not None and text[i:j] == "pub":
+            has_vis = True
+            i = _skip_trivia(text, j)
+            if i < n and text[i] == "(":
+                i = _skip_group(text, i)
+                i = _skip_trivia(text, i)
+        line, col = _line_col(text, start)
+        fields.append((has_vis, line, col))
+        nxt = _skip_field_type(text, i)
+        i = nxt if nxt > i else i + 1
+        if i < n and text[i] == ",":
+            i += 1
+    return fields
+
+
 def make_field_pub(modfile, struct, field):
-    """`pub(crate)` on a named field (`name: T`) or, for a tuple struct, on
-    the positional field `field` (`0`, `1`, …) of `struct S(A, B);`."""
+    """`pub(crate)` on a named field (`name: T`, raw or not) or, for a tuple
+    struct, on the positional field `field` (`0`, `1`, …) of `struct S(A, B);`.
+
+    Named fields are parsed from the struct body's top level, so a named
+    parameter inside a multi-line `fn(` pointer type is never mistaken for a
+    field."""
     L = read_lines(modfile)
-    for r in defined(modfile).get(struct, []):
+    for r in _items_named(defined(modfile), struct):
         if r.kind != "struct":
             continue
+        text = "\n".join(L[r.start - 1:r.end])
+        body = _struct_body_start(text)
+        if body is None:
+            continue
         if field.isdigit():
-            text = "\n".join(L[r.start - 1:r.end])
-            m = re.search(r"\bstruct " + re.escape(struct) + r"\b[^(;{]*\(", text)
-            if not m:
+            if text[body] != "(":
                 continue
-            depth, k, i = 0, 0, m.end()
-            starts = [i]
-            while i < len(text):
-                ch = text[i]
-                if ch in "(<[":
-                    depth += 1
-                elif ch in ")>]":
-                    if depth == 0:
-                        break
-                    depth -= 1
-                elif ch == "," and depth == 0:
-                    starts.append(i + 1)
-                i += 1
-            if int(field) >= len(starts):
+            fields = _tuple_fields(text, body)
+            if int(field) >= len(fields):
                 continue
-            at = starts[int(field)]
-            while text[at] in " \n":
-                at += 1
-            if text[at:].startswith("pub"):
+            has_vis, line, col = fields[int(field)]
+            if has_vis:
                 return False
-            text = text[:at] + "pub(crate) " + text[at:]
-            L[r.start - 1:r.end] = text.split("\n")
+            abs_line = r.start - 1 + line
+            L[abs_line] = L[abs_line][:col] + "pub(crate) " + L[abs_line][col:]
             write_lines(modfile, L)
-            print(f"  pub(crate) field {struct}.{field}  ({splitlib.rel(modfile)}:{r.start})")
+            print(f"  pub(crate) field {struct}.{field}  ({splitlib.rel(modfile)}:{abs_line + 1})")
             return True
-        for i in range(r.start - 1, r.end):
-            m = re.match(r"^(\s+)" + re.escape(field) + r":", L[i])
-            if m:
-                L[i] = m.group(1) + "pub(crate) " + L[i][len(m.group(1)):]
-                write_lines(modfile, L)
-                print(f"  pub(crate) field {struct}.{field}  ({splitlib.rel(modfile)}:{i + 1})")
-                return True
+        if text[body] != "{":
+            continue
+        for tok, line, col in _named_fields(text, body):
+            if not _same_ident(tok, field):
+                continue
+            abs_line = r.start - 1 + line
+            L[abs_line] = L[abs_line][:col] + "pub(crate) " + L[abs_line][col:]
+            write_lines(modfile, L)
+            print(f"  pub(crate) field {struct}.{field}  ({splitlib.rel(modfile)}:{abs_line + 1})")
+            return True
     return False
+
+
+def make_field_from_path(modfile, struct_path, field):
+    """Apply `make_field_pub` only when rustc's qualified struct path names a
+    struct in MODFILE; a parent/sibling/other-module struct is left alone."""
+    mods, struct = parse_path(struct_path)
+    if mods and not path_in_module(module_path(modfile), mods):
+        return False
+    return make_field_pub(modfile, struct, field)
+
+
+def make_type_pub_for_path(modfile, parent, type_path):
+    """`pub(crate)` on the top-level type a `private_interfaces` warning
+    names, picking MODFILE or PARENT by rustc's path and skipping sibling
+    modules."""
+    mods, name = parse_path(type_path)
+    if not name:
+        return False
+    if mods:
+        if path_in_module(module_path(modfile), mods):
+            return make_pub(modfile, name, TYPE_KINDS)
+        if path_in_module(module_path(parent), mods):
+            return make_pub(parent, name, TYPE_KINDS)
+        return False
+    return make_pub(modfile, name, TYPE_KINDS) or make_pub(parent, name, TYPE_KINDS)
+
+
+def _span_file(sp):
+    return os.path.abspath(os.path.join(splitlib.REPO, sp["file_name"]))
+
+
+def definition_file(m):
+    """The file rustc names as the definition of a private item, or None."""
+    for sp in m.get("spans", []):
+        if not sp.get("is_primary") and "defined here" in (sp.get("label") or ""):
+            return _span_file(sp)
+    for ch in m.get("children", []):
+        if "defined here" in (ch.get("message") or ""):
+            for sp in ch.get("spans", []):
+                if sp:
+                    return _span_file(sp)
+    return None
 
 
 def replace_use(path, start, end, new_text):
@@ -282,14 +721,14 @@ def fix(crate, modfile, prefix, parent):
                 # stayed behind): either way T needs `pub(crate)`, or
                 # clippy's `-D warnings` fails where `cargo check` passes.
                 # rustc names the type with generics and/or a path
-                # (`FoldSite<'_>`, `outer::Entry`): match on the bare name,
-                # and only against top-level TYPE-namespace items, so a
-                # same-named fn, const or trait-impl assoc type is never hit.
+                # (`FoldSite<'_>`, `outer::Entry`): use the path to pick
+                # MODFILE vs PARENT, and skip sibling-module types instead of
+                # bumping a same-named type in the wrong file. Only top-level
+                # TYPE-namespace items are candidates, so a same-named fn,
+                # const or trait-impl assoc type is never hit.
+                # `private_bounds` (a trait used as a bound) is not handled.
                 ns = splitlib.backticked(m["message"])
-                t = re.sub(r"<.*", "", ns[0]).split("::")[-1] if ns else None
-                if t and make_pub(modfile, t, TYPE_KINDS):
-                    edits += 1
-                elif t and make_pub(parent, t, TYPE_KINDS):
+                if ns and make_type_pub_for_path(modfile, parent, ns[0]):
                     edits += 1
                 continue
             if m["level"] != "error":
@@ -301,22 +740,27 @@ def fix(crate, modfile, prefix, parent):
             c, ns = splitlib.code(m), splitlib.backticked(m["message"])
             if not ns:
                 continue
-            first = ns[0].split("::")[-1]
+            mods, first = parse_path(ns[0])
             if c in UNRESOLVED:
                 n = ns[0].split("::")[0]
-                if f == modfile and n not in names:
+                if f == modfile and not _has_named(names, n):
                     want.add(n)
-                elif f != modfile and n in names:
+                elif f != modfile and _has_named(names, n):
                     edits += make_pub(modfile, n)
             elif c in ("E0603", "E0624") or (c is None and " is private" in m["message"]):
+                if mods and not path_in_module(module_path(modfile), mods):
+                    continue
+                def_file = definition_file(m)
+                if def_file is not None and def_file != modfile:
+                    continue
                 edits += make_pub(modfile, first)
             elif c in ("E0616", "E0451") and len(ns) >= 2:
                 # "field `f` of struct `S` is private", or grouped:
                 # "fields `a`, `b` and `c` of struct `S` are private"
-                struct = ns[-1].split("::")[-1].split("<")[0]
+                struct_path = ns[-1]
                 for field in ns[:-1]:
-                    edits += make_field_pub(modfile, struct, field)
-            elif c == "E0432" and first in names:
+                    edits += make_field_from_path(modfile, struct_path, field)
+            elif c == "E0432" and _has_named(names, first):
                 edits += make_pub(modfile, first)
         if want:
             add_imports(modfile, prefix, want)

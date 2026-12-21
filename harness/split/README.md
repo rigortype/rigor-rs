@@ -65,11 +65,17 @@ script also warns about constructs whose meaning moves with the file:
    - A name the module cannot resolve is imported from `crate::` (or from
      `super::` below a non-root file).
    - Anything rustc reports as private gets `pub(crate)`: an item, a method,
-     a named or tuple field (grouped E0451 included), a type used across the
-     boundary, or a type in a `private_interfaces` warning — in the new
-     module, or in the parent when a moved signature names a type that stayed
-     behind (clippy's `-D warnings` fails on that warning where `cargo check`
-     passes).
+     a named or tuple field (grouped E0451 included, raw-identifier fields
+     matched as `r#name` or `name`), a type used across the boundary, or a
+     type in a `private_interfaces` warning — in the new module, or in the
+     parent when a moved signature names a type that stayed behind (clippy's
+     `-D warnings` fails on that warning where `cargo check` passes).
+     Qualified paths (`outer::P`) pick the module or parent by path, and a
+     sibling-module type (`sib::Q`) is left alone and printed rather than
+     bumping a same-named type in the wrong file; `private_bounds` (a trait
+     used as a bound) is not handled and also stays printed. Named fields
+     are found by parsing the struct body's top level, so a named parameter
+     inside a multi-line `fn(` pointer type is never mistaken for a field.
    - Unused imports in the module are dropped.
    - A parent import is dropped only when every target reports it unused.
      This includes the `MOD::*` glob. An import unused only outside the test
