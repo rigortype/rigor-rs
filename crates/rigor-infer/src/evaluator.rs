@@ -389,6 +389,7 @@ fn evaluate_program_with_shadow(
         iterated_depth: 0,
         unevaluated_operand: 0,
         skip_chain_kill_for: None,
+        chain_receiver_operand: None,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -573,6 +574,9 @@ struct Evaluator<'a, 'i> {
     /// Receiver-read node of a live chain address whose root mention must
     /// not invalidate the chain fact it reads (legacy `f11`).
     skip_chain_kill_for: Option<NodeId>,
+    /// Node id of the direct receiver currently being evaluated as a call
+    /// operand; a live chain-address read there must not clear its own fact.
+    chain_receiver_operand: Option<NodeId>,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -5015,6 +5019,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut operand_has_effect = false;
         let recv_ty = if let Some(receiver) = receiver {
             let prev_skip = self.skip_chain_kill_for;
+            let prev_receiver_operand = self.chain_receiver_operand;
+            self.chain_receiver_operand = Some(receiver);
             if let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) {
                 if post_scope
                     .method_chain_narrowing(ChainReceiverKind::Local, name, method)
@@ -5025,6 +5031,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
             let (ty, post) = self.evaluate(receiver, &post_scope);
             self.skip_chain_kill_for = prev_skip;
+            self.chain_receiver_operand = prev_receiver_operand;
             operand_types.insert(receiver, ty);
             operand_has_effect |= self.has_operand_effect(receiver);
             post_scope = post;
@@ -5096,7 +5103,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     let live_address = post_scope
                         .method_chain_narrowing(ChainReceiverKind::Local, name, method)
                         .is_some();
-                    if !live_address {
+                    let receiver_read =
+                        live_address && self.chain_receiver_operand == Some(node);
+                    if !receiver_read {
                         post_scope = post_scope
                             .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
                     }
@@ -5745,7 +5754,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     let live_address = post_scope
                         .method_chain_narrowing(ChainReceiverKind::Local, name, method)
                         .is_some();
-                    if !live_address {
+                    let receiver_read =
+                        live_address && self.chain_receiver_operand == Some(node);
+                    if !receiver_read {
                         post_scope = post_scope
                             .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
                     }
@@ -7653,6 +7664,7 @@ mod tests {
             iterated_depth: 0,
             unevaluated_operand: 0,
             skip_chain_kill_for: None,
+            chain_receiver_operand: None,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
