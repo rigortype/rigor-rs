@@ -290,6 +290,25 @@ impl<'i> Typer<'i> {
             _ => recv_ty,
         };
 
+        // Kernel#nil? is `() -> false`; NilClass#nil? is `() -> true`. The
+        // reference's `RbsTypeTranslator.translate_literal` turns those RBS
+        // literals into `Constant[false]` / `Constant[true]`, so a never-nil
+        // receiver (Range, tuple, `Array[T]`, HashShape, …) folds the
+        // predicate and the dead arm never joins `nil` (rigor-rs#1207). The
+        // port's flat return slot is a class name and cannot carry a
+        // Constant, so Kernel#nil? currently types `Dynamic` and the
+        // subsequent use fires `call.possible-nil-receiver`. Answer from
+        // inhabitance instead, matching `Narrowing.narrow_nil`: never-nil
+        // → `false`, only-nil → `true`. Decline on Dynamic / Top / mixed
+        // unions / `%a{implicitly-returns-nil}` (the optimistic mark the
+        // reference's `widen_optimistic_predicate_constant` would restore to
+        // bool).
+        if method == "nil?" && args.is_empty() {
+            if let Some(ty) = self.fold_nil_question(recv_ty, interner) {
+                return ty;
+            }
+        }
+
         // Indexed stored-slot narrowing (rigor-rs#325): a `h[k]` read with a
         // stable `(local, literal key)` address answers the record an
         // `operand`-flagged `h[k] ||= v` left (`eval_index_or_write` →
@@ -2477,6 +2496,60 @@ impl<'i> Typer<'i> {
                 Type::Nominal { class, .. }
                     if self.index.class_name_for_id(*class) == Some("String")
             )
+    }
+
+    /// Kernel#nil? / NilClass#nil? inhabitance fold (rigor-rs#1207).
+    /// `Some(Constant[bool])` when every inhabitant is nil or none is;
+    /// `None` when the receiver may be either (or is an optimistic nil-free
+    /// read the reference would widen back to `bool`).
+    fn fold_nil_question(&self, ty: TypeId, interner: &mut Interner) -> Option<TypeId> {
+        self.nil_question_answer(ty, interner)
+            .map(|is_nil| interner.intern(Type::Constant(Scalar::Bool(is_nil))))
+    }
+
+    fn nil_question_answer(&self, ty: TypeId, interner: &Interner) -> Option<bool> {
+        match interner.get(ty) {
+            Type::Constant(Scalar::Nil) => Some(true),
+            Type::Constant(_) => Some(false),
+            Type::Nominal { class, .. } => {
+                let name = self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class));
+                Some(name == Some("NilClass"))
+            }
+            Type::Tuple(_)
+            | Type::HashShape(_, _)
+            | Type::Singleton(_)
+            | Type::IntegerRange { .. } => Some(false),
+            Type::Union(members) => {
+                let mut saw_true = false;
+                let mut saw_false = false;
+                for &m in members {
+                    match self.nil_question_answer(m, interner) {
+                        Some(true) => saw_true = true,
+                        Some(false) => saw_false = true,
+                        None => return None,
+                    }
+                    if saw_true && saw_false {
+                        return None;
+                    }
+                }
+                match (saw_true, saw_false) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                }
+            }
+            Type::Refined {
+                refinement: RefinementId::OPTIMISTIC_NIL_FREE,
+                ..
+            } => None,
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.nil_question_answer(*base, interner)
+            }
+            _ => None,
+        }
     }
 
     /// `Type::Combinator.decimal_int_string` — `Refined[String, :decimal_int]`.
