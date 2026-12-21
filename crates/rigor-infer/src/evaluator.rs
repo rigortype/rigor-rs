@@ -133,6 +133,8 @@ pub const SCOPE_BINDERS_SWITCH_DEFAULT: bool = true;
 /// flip that switch here.
 pub const BLOCK_CLOSURES_SWITCH_DEFAULT: bool = true;
 
+const BEGIN_WALK_BUDGET: usize = 64;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -152,6 +154,14 @@ impl ScopeTable {
     /// ScopeIndexer propagation fills only nodes the evaluator did not visit.
     fn propagate(&mut self, node: NodeId, scope: &Scope) {
         self.entries.entry(node).or_insert_with(|| scope.clone());
+    }
+
+    fn clear_descendants(&mut self, ast: &LoweredAst, root: NodeId) {
+        let mut pending = propagation_children_of(ast.get(root));
+        while let Some(node) = pending.pop() {
+            self.entries.remove(&node);
+            pending.extend(propagation_children_of(ast.get(node)));
+        }
     }
 
     pub fn get(&self, node: NodeId) -> Option<&Scope> {
@@ -359,9 +369,11 @@ fn evaluate_program_with_shadow(
         interner,
         table: ScopeTable::default(),
         indexed: crate::flow_writes::collect_indexed_flow(ast),
+        flow_writes: crate::flow_writes::collect_flow_writes(ast),
         deferred: Vec::new(),
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
+        collection_declined_interiors: HashSet::new(),
         unmodeled_writes: collect_unmodeled_writes(ast),
         unmodeled_effects: HashMap::new(),
         record_scopes: true,
@@ -439,7 +451,13 @@ impl RetryKind {
 
     fn rebind(self, scope: &Scope, name: &str, ty: TypeId) -> Scope {
         match self {
-            Self::Local => scope.with_local(name, ty),
+            Self::Local => {
+                let collection_class = scope.collection_class(name);
+                let rebound = scope.with_local(name, ty);
+                collection_class
+                    .map(|class| rebound.with_collection_class(name, class))
+                    .unwrap_or(rebound)
+            }
             Self::Ivar => scope.with_ivar(name, ty),
         }
     }
@@ -484,6 +502,7 @@ struct Evaluator<'a, 'i> {
     /// the table's memo makes the reach query proportional to the mutation
     /// sites rather than to every re-entered begin pass.
     indexed: IndexedFlow,
+    flow_writes: Vec<(Span, String)>,
     deferred: Vec<DeferredStep>,
     /// Roots of arms a decidable predicate proved dead. Propagation must not
     /// synthesize scopes for them: in the reference they are never evaluated
@@ -494,6 +513,7 @@ struct Evaluator<'a, 'i> {
     /// too, because a read after an unevaluated operand write must not inherit
     /// the pre-write entry scope as though it were exact.
     declined_interiors: HashSet<NodeId>,
+    collection_declined_interiors: HashSet<NodeId>,
     /// Floating pattern/unmodeled write markers by span. They are not
     /// structural children, so scanning the arena once up front keeps every
     /// span-containment query out of the evaluator's per-write hot path.
@@ -799,6 +819,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 if rhs_reads_poisoned || rhs_poisoned_name {
                     next = next.with_declined_local(&name);
                 }
+                let collection_class = match self.ast.get(value) {
+                    Node::LocalVariableRead {
+                        name: source_name, ..
+                    } if !post_rhs.local_declined(source_name) => {
+                        post_rhs
+                            .collection_class(source_name)
+                            .or_else(|| self.shape_carrier_class(rhs))
+                    }
+                    _ => self.shape_carrier_class(rhs).or_else(|| {
+                        self.constructed_carrier_class(rhs)
+                            .filter(|class| self.synthesised_construction(value, class))
+                    }),
+                };
+                if let Some(class) = collection_class {
+                    next = next.with_collection_class(&name, class);
+                }
                 if MUTATION_CONTENT_SWITCH_DEFAULT
                     && self.synthesised_write(value, rhs, &name, scope)
                 {
@@ -981,6 +1017,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         post = post.with_ivar(&name, ty).without_ivar_guard(&name);
                     } else {
                         post = post.with_local(&name, ty);
+                        let collection_class = self.shape_carrier_class(ty);
+                        if let Some(class) = collection_class {
+                            post = post.with_collection_class(&name, class);
+                        }
                     }
                 }
                 // Index targets store through `[]=` after the destructuring
@@ -1478,6 +1518,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let edge = exception_flow::retry_edge_for(self.ast, main_body, clauses);
+        if edge.is_some()
+            && ensure_body.is_empty()
+            && self.retrying_begin_scope_over_budget(_node, scope)
+        {
+            return self.decline_begin_for_budget(_node, clauses, scope);
+        }
         if clauses.is_empty() {
             return self.eval_begin(_node, body, main_body, ensure_body, has_else, clauses, scope, edge);
         }
@@ -1499,6 +1545,110 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         );
         self.restore_error_info_in_sinks_since(scope, marks);
         (ty, exception_flow::restore_error_info(&after, scope))
+    }
+
+    fn retrying_begin_scope_over_budget(&self, node: NodeId, scope: &Scope) -> bool {
+        if !scope.has_collection_classes() {
+            return false;
+        }
+        let span = self.ast.get(node).span();
+        let retrying_begins = self
+            .ast
+            .iter()
+            .filter(|(_, candidate)| {
+                let candidate_span = candidate.span();
+                if candidate_span == span
+                    || span.0 > candidate_span.0
+                    || candidate_span.1 > span.1
+                {
+                    return false;
+                }
+                let Node::BeginRescue {
+                    main_body, clauses, ..
+                } = candidate
+                else {
+                    return false;
+                };
+                exception_flow::retry_edge_for(self.ast, main_body, clauses).is_some()
+            })
+            .count()
+            + 1;
+        if span.1 - span.0 > 1000 {
+            eprintln!("RETRY-BUDGET node={node:?} nested={retrying_begins}");
+        }
+        if retrying_begins <= BEGIN_WALK_BUDGET.ilog2() as usize {
+            return false;
+        }
+
+        let mut fresh_writes = HashSet::new();
+        let mut collection_writes = 0;
+        for (write_span, name) in
+            crate::flow_writes::writes_within(&self.flow_writes, span)
+        {
+            if span.0 <= write_span.0 && write_span.1 <= span.1 {
+                if scope.collection_class(name).is_some() {
+                    collection_writes += 1;
+                } else {
+                    fresh_writes.insert(name.as_str());
+                }
+            }
+        }
+        let mut bound_collection_writes = 0;
+        for (_, candidate) in self.ast.iter() {
+            let candidate_span = candidate.span();
+            if candidate_span == span
+                || span.0 > candidate_span.0
+                || candidate_span.1 > span.1
+            {
+                continue;
+            }
+            if let Node::BeginRescue { clauses, .. } = candidate {
+                bound_collection_writes += clauses
+                    .iter()
+                    .filter_map(|clause| clause.bound_name.as_deref())
+                    .filter(|name| scope.collection_class(name).is_some())
+                    .count();
+            }
+        }
+        if span.1 - span.0 > 1000 {
+            eprintln!(
+                "RETRY-WRITES fresh={} coll={} bound={}",
+                fresh_writes.len(),
+                collection_writes,
+                bound_collection_writes
+            );
+        }
+        fresh_writes.len() >= BEGIN_WALK_BUDGET.ilog2() as usize
+            || collection_writes + bound_collection_writes
+                >= BEGIN_WALK_BUDGET.ilog2() as usize
+    }
+
+    fn decline_begin_for_budget(
+        &mut self,
+        node: NodeId,
+        clauses: &[rigor_parse::RescueClause],
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        self.table.clear_descendants(self.ast, node);
+        self.declined_interiors.insert(node);
+        self.collection_declined_interiors.insert(node);
+        let span = self.ast.get(node).span();
+        let untyped = self.interner.untyped();
+        let mut after = scope.clone();
+        let writes: Vec<String> = crate::flow_writes::writes_within(&self.flow_writes, span)
+            .iter()
+            .filter(|(write_span, _)| span.0 <= write_span.0 && write_span.1 <= span.1)
+            .map(|(_, name)| name.clone())
+            .collect();
+        for name in writes
+            .into_iter()
+            .chain(clauses.iter().filter_map(|clause| clause.bound_name.clone()))
+        {
+            after = after
+                .with_local(&name, untyped)
+                .with_declined_local(&name);
+        }
+        (untyped, after)
     }
 
     /// `eval_begin` (statement_evaluator.rb:2778): primary path, rescue-chain
@@ -1570,9 +1720,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let live: Vec<&RescueArm> = rescue_chain
             .iter()
             .filter(|arm| {
-                !exits::body_terminates_with(self.ast, &arm.body, || {
+                let terminates = exits::body_terminates_with(self.ast, &arm.body, || {
                     matches!(self.interner.get(arm.ty), Type::Bottom)
-                })
+                });
+                let retrying = edge.as_ref().is_some_and(|edge| {
+                    edge.borrow().retrying_arms.contains(&arm.span)
+                });
+                !terminates
+                    || (entry.has_collection_classes()
+                        && !retrying
+                        && !exits::body_terminates_with(self.ast, &arm.body, || {
+                            exits::collection_body_proves_bot(self.typer, self.ast, &arm.body)
+                        }))
             })
             .collect();
         let live_spans: HashSet<Span> = live.iter().map(|arm| arm.span).collect();
@@ -3764,6 +3923,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let Some(binding) = variable_binding(&scope, name) else {
             return scope;
         };
+        let literal_carrier = matches!(
+            self.interner.get(binding),
+            Type::Tuple(_) | Type::HashShape(_, _)
+        );
         let synthesised = MUTATION_CONTENT_SWITCH_DEFAULT
             && !name.starts_with('@')
             && !name.starts_with('$')
@@ -3778,7 +3941,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return scope;
         };
         if MUTATION_CONTENT_SWITCH_DEFAULT {
-            rebind_mutated_variable(&scope, name, widened)
+            let mut scope = rebind_mutated_variable(&scope, name, widened);
+            if literal_carrier && scope.collection_class(name).is_some() {
+                scope = scope.with_construction_fact(name, ConstructionFact::Grown);
+            }
+            scope
         } else {
             rebind_variable(&scope, name, widened)
         }
@@ -3893,6 +4060,28 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
             _ => None,
         }
+    }
+
+    fn shape_carrier_class(&self, ty: TypeId) -> Option<&'static str> {
+        let members = match self.interner.get(ty) {
+            Type::Tuple(_) => return Some("Array"),
+            Type::HashShape(_, _) => return Some("Hash"),
+            Type::Union(members) => members,
+            _ => return None,
+        };
+        let mut class = None;
+        for &member in members.iter() {
+            let member_class = match self.interner.get(member) {
+                Type::Tuple(_) => "Array",
+                Type::HashShape(_, _) => "Hash",
+                _ => return None,
+            };
+            if class.is_some_and(|class| class != member_class) {
+                return None;
+            }
+            class = Some(member_class);
+        }
+        class
     }
 
     /// `for` writes no fixpoint, so UntypedRejoin reads the collection/body as
@@ -4573,6 +4762,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         joined = self.untyped_rejoin(&joined, &post_pred, &arms);
         if saw_pattern {
             joined = joined.with_declined();
+            if else_body.is_empty()
+                && !results.is_empty()
+                && results
+                    .iter()
+                    .all(|(ty, _)| matches!(self.interner.get(*ty), Type::Bottom))
+            {
+                joined = joined.without_collection_classes();
+            }
         }
         (result_type, joined)
     }
@@ -5329,6 +5526,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 continuation = self.bind_capture(&continuation, name, ty);
             } else {
                 continuation = continuation.with_mutated_local(name, ty);
+                if continuation.collection_class(name).is_some() {
+                    continuation =
+                        continuation.with_construction_fact(name, ConstructionFact::Grown);
+                }
             }
         }
         continuation
@@ -5861,6 +6062,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `x = 1; arr = [(x = "s"), x]`).
         let interior = if self.declined_interiors.contains(&node) {
             let mut interior = current.with_declined();
+            if self.collection_declined_interiors.contains(&node) {
+                interior = interior.with_collection_locals_declined();
+            }
             if let Some(effects) = self.unmodeled_effects.get(&node) {
                 // Interior reads cannot use the node's pre-write bindings as
                 // though they were post-write evidence. The exact ordering is
@@ -7400,9 +7604,11 @@ mod tests {
             interner: &mut interner,
             table: ScopeTable::default(),
             indexed: crate::flow_writes::collect_indexed_flow(&ast),
+            flow_writes: crate::flow_writes::collect_flow_writes(&ast),
             deferred: Vec::new(),
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),
+            collection_declined_interiors: HashSet::new(),
             unmodeled_writes: collect_unmodeled_writes(&ast),
             unmodeled_effects: HashMap::new(),
             record_scopes: true,

@@ -464,17 +464,18 @@ fn collection_carrier(
     if scope.local_declined(name) {
         return None;
     }
+    let class = scope.collection_class(name)?;
     match interner.get(carrier) {
-        Type::Tuple(_) => Some(("Array", carrier)),
-        Type::HashShape(_, _) => Some(("Hash", carrier)),
-        Type::Nominal { class, .. }
-            if scope.construction_fact(name, ConstructionFact::Synthesised)
-                || scope.construction_fact(name, ConstructionFact::Grown) =>
+        Type::Tuple(_) if class == "Array" => Some(("Array", carrier)),
+        Type::HashShape(_, _) if class == "Hash" => Some(("Hash", carrier)),
+        Type::Nominal { class: class_id, .. } => {
+            let nominal = typer.index.class_name_for_id(*class_id)?;
+            (nominal == class).then_some((class, carrier))
+        }
+        Type::Dynamic(_) | Type::Top
+            if scope.construction_fact(name, ConstructionFact::Grown) =>
         {
-            ["Array", "Hash"]
-                .into_iter()
-                .find(|name| typer.index.class_id(name) == Some(*class))
-                .map(|name| (name, carrier))
+            Some((class, carrier))
         }
         _ => None,
     }

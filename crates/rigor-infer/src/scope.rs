@@ -291,6 +291,7 @@ struct ScopeFields {
     optimistic_locals: HashMap<Name, OptimisticMark>,
     optimistic_ivars: HashMap<Name, OptimisticMark>,
     construction_facts: HashMap<Name, HashSet<ConstructionFact>>,
+    collection_classes: HashMap<Name, &'static str>,
     repeated_or_writes: HashSet<NodeId>,
     match_frame: Option<Rc<MatchFrame>>,
     declared_refinements: Vector<Refinement>,
@@ -488,6 +489,43 @@ impl Scope {
             .construction_facts
             .get(name)
             .is_some_and(|facts| facts.contains(&fact))
+    }
+
+    pub(crate) fn collection_class(&self, name: &str) -> Option<&'static str> {
+        self.fields.collection_classes.get(name).copied()
+    }
+
+    pub(crate) fn has_collection_classes(&self) -> bool {
+        !self.fields.collection_classes.is_empty()
+    }
+
+    pub(crate) fn with_collection_class(&self, name: &str, class: &'static str) -> Self {
+        let mut fields = self.fields.clone();
+        fields.collection_classes.insert(name.into(), class);
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    pub(crate) fn without_collection_classes(&self) -> Self {
+        let mut fields = self.fields.clone();
+        fields.collection_classes.clear();
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
+    }
+
+    pub(crate) fn with_collection_locals_declined(&self) -> Self {
+        let mut fields = self.fields.clone();
+        fields
+            .declined_locals
+            .extend(fields.collection_classes.keys().cloned());
+        Self {
+            interner_uid: self.interner_uid,
+            fields,
+        }
     }
 
     /// `Scope#with_construction_fact` (scope.rb:537). Applied AFTER the
@@ -1331,6 +1369,11 @@ impl ScopeFields {
                 &self.construction_facts,
                 &other.construction_facts,
             ),
+            collection_classes: intersect_map(
+                &self.collection_classes,
+                &other.collection_classes,
+                |left, right| (left == right).then_some(*left),
+            ),
             repeated_or_writes: union_set(&self.repeated_or_writes, &other.repeated_or_writes),
             match_frame: self
                 .match_frame
@@ -1424,6 +1467,7 @@ impl ScopeFields {
                     fields.declaration_sourced.global_copies.remove(name);
                 }
                 fields.construction_facts.remove(name);
+                fields.collection_classes.remove(name);
                 fields.optimistic_locals.remove(name);
                 // A fresh write can re-establish exact evidence for the new
                 // binding. The evaluator re-marks the name when the RHS itself
