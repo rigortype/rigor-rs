@@ -946,6 +946,51 @@ fn nil_receiver_silent_on_constant_receiver_oracle_folds() {
     );
 }
 
+/// rigor-rs#1207: a `nil?` test on a never-nil carrier (Range, tuple,
+/// `Array[T]`, HashShape) folds false, so the dead arm does not join `nil`
+/// and the subsequent use stays silent. Must-still-fire: a genuine nilable
+/// receiver still reports `possible-nil-receiver`.
+#[test]
+fn nil_question_on_never_nil_carriers_does_not_join_nil() {
+    for src in [
+        &b"r = (1..2)\nr = nil if r.nil?\nr.first\n"[..],
+        &b"r = 1..2\nif r.nil?\n  x = nil\nelse\n  x = r\nend\nx.first\n"[..],
+        &b"def m(a, b)\n  r = a..b\n  x = r unless r.nil?\n  x.first\nend\n"[..],
+        &b"a = ARGV\nx = a unless a.nil?\nx.first\n"[..],
+        &b"y = [1, 2]\ny = nil if y.nil?\ny.first\n"[..],
+        &b"x = 1\ny = [x, (x = 2)]\nz = y unless y.nil?\nz.first\n"[..],
+        &b"h = {}\nh = nil if h.nil?\nh.keys\n"[..],
+        &b"r = 1.0..2.0\nr = nil if r.nil?\nr.begin\n"[..],
+        &b"r = 1..2\nx = r.nil? ? nil : r\nx.first\n"[..],
+        &b"r = ..2\nr = nil if r.nil?\nr.end\n"[..],
+        &b"r = \"a\"..\"z\"\nr = nil if r.nil?\nr.begin\n"[..],
+    ] {
+        assert!(
+            nil_diags(src).is_empty(),
+            "never-nil `nil?` must stay silent for {}, got {:?}",
+            String::from_utf8_lossy(src),
+            nil_diags(src)
+        );
+    }
+
+    let fire = nil_diags(b"x = cond ? (1..2) : nil\nx.first\n");
+    assert_eq!(fire.len(), 1, "nilable Range must still fire, got {fire:?}");
+    assert_eq!(
+        fire[0].message,
+        "possible nil receiver: `first' is undefined on NilClass"
+    );
+
+    // `%a{implicitly-returns-nil}` (ARGV.first) must not fold `nil?` false:
+    // the reference widens the optimistic constant back to bool, both arms
+    // stay live, and the join still fires.
+    let optimistic = nil_diags(b"x = ARGV.first\nx = nil if x.nil?\nx.upcase\n");
+    assert_eq!(
+        optimistic.len(),
+        1,
+        "optimistic ARGV.first `nil?` must still fire, got {optimistic:?}"
+    );
+}
+
 #[test]
 fn nil_receiver_silent_on_method_present_on_nilclass() {
     // `to_s` lives on NilClass ⇒ the call is sound on the nil arm ⇒ silent

@@ -130,3 +130,15 @@ fn tuple_set_operations_decline_when_undecidable() {
     // No argument at all is not a set operation; the RBS tier answers.
     assert_eq!(last_call_ty(b"[1, 2].intersection\n"), "Class<4>");
 }
+
+/// rigor-rs#1207: Kernel#nil? is `() -> false` on a never-nil carrier. The
+/// reference's RBS translator yields `Constant[false]`; the port's flat
+/// return slot cannot, so type the call from inhabitance instead.
+#[test]
+fn nil_question_folds_false_on_never_nil_carriers() {
+    assert_eq!(last_call_ty(b"(1..2).nil?\n"), "Constant[false]");
+    assert_eq!(last_call_ty(b"[1, 2].nil?\n"), "Constant[false]");
+    assert_eq!(last_call_ty(b"{ a: 1 }.nil?\n"), "Constant[false]");
+    assert_eq!(last_call_ty(b"1.nil?\n"), "Constant[false]");
+    assert_eq!(last_call_ty(b"nil.nil?\n"), "Constant[true]");
+}
