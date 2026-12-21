@@ -1004,7 +1004,20 @@ pub fn discover(cfg: &BundlerConfig, root: &Path, lock: &Lock) -> Option<BundleS
     let Some(bundle) = resolve_bundle_path(cfg, &root, crate::config::dir_home().as_deref())? else {
         return Some(BundleSigs::default());
     };
-    let all = sig_glob(&bundle);
+    // Issue #1122: the reference globs the bundle root through `RootedGlob`,
+    // so a case-variant `BUNDLE_PATH` (`VENDOR/BUNDLE` over `vendor/bundle`)
+    // yields the on-disk spelling for every discovered gem `sig/` — the same
+    // spelling `project_sig_files` keys its files by and the run-stats prefix
+    // test reads. Ruby's glob also renders the pattern's literal segments
+    // (`ruby`, `gems`, `sig`), so each discovered dir goes through the same
+    // renderer; one cache keeps the shared ancestors listed once. Off Darwin
+    // `ruby_glob_root` is the identity.
+    let mut roots = rigor_index::GlobRootCache::new();
+    let bundle = roots.glob_root(&bundle).unwrap_or(bundle);
+    let all: Vec<PathBuf> = sig_glob(&bundle)
+        .into_iter()
+        .map(|dir| roots.glob_root(&dir).unwrap_or(dir))
+        .collect();
     let mut out = BundleSigs::default();
     if locked.is_empty() {
         out.dirs = all

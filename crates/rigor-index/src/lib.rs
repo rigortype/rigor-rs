@@ -46,6 +46,10 @@ pub use rbs::{
     parse_conforms_to, ConformanceFinding, ConformanceKind, RBS_EXTENDED_UNRESOLVED,
     UNSATISFIED_CONFORMANCE,
 };
+/// Issue #1122: the on-disk spelling Ruby's `Dir.glob` gives a literal root
+/// (used by the bundle-`sig/` walk so its discovered dirs match the reference),
+/// plus the per-parent `read_dir` memo shared across roots in one pass.
+pub use rbs::{ruby_glob_root, GlobRootCache};
 
 /// The core classes this index registers, in a fixed order. The slice index of
 /// a name in this array IS its [`ClassId`] (see [`CoreIndex::class_id`]), so the

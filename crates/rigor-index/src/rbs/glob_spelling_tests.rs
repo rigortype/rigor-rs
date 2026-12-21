@@ -98,3 +98,123 @@ fn case_variant_signature_paths_load_once_and_attribute_by_spelling() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #1122 item 1: two spellings of a lettered non-ASCII directory (NFC
+/// vs NFD `śg`) load the file ONCE — Ruby's glob composes the literal root
+/// through UTF8-MAC to one path, so the reference loads it once and emits no
+/// `rbs.coverage.definition-build-failed`. The port cannot model UTF8-MAC
+/// (the `conforms-to` scan still stands down), but keys by the stored on-disk
+/// name so the set deduplicates.
+#[test]
+fn non_ascii_lettered_spellings_dedup_by_stored_name() {
+    let dir = std::env::temp_dir().join(format!("rigor_glob_spelling_nfddup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nfc = "\u{15b}g";
+    let nfd = "s\u{301}g";
+    std::fs::create_dir_all(dir.join(nfd)).unwrap();
+    std::fs::write(
+        dir.join(nfd).join("a.rbs"),
+        "class GlobNonAsciiFoo\n  def bar: () -> Integer\nend\n",
+    )
+    .unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let folds_norm = cfg!(target_os = "macos") && dir.join(nfc).is_dir();
+    if !folds_norm {
+        // A normalization-sensitive volume stores two distinct directories;
+        // the reference loads both files, so the port must too.
+        std::fs::create_dir_all(dir.join(nfc)).unwrap();
+        std::fs::write(
+            dir.join(nfc).join("b.rbs"),
+            "class GlobNonAsciiBar\n  def baz: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    let (files, clean) = project_sig_files(&[dir.join(nfc), dir.join(nfd)], &[]);
+    assert_eq!(files.len(), if folds_norm { 1 } else { 2 }, "{files:?}");
+    if folds_norm {
+        assert!(!clean, "the unrenderable spelling stands the scan down");
+        let idx = CoreData::load_for_project(&[], &[dir.join(nfc), dir.join(nfd)]);
+        assert!(idx.class_has_method("GlobNonAsciiFoo", "bar"));
+        assert!(idx.definition_build_facts().failures.is_empty(), "{:?}", idx.definition_build_facts());
+        assert!(idx.definition_build_facts().unclassified.is_empty());
+    } else {
+        assert!(clean);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #1122 item 1: `[sig, Sig]` under a lettered non-ASCII ancestor
+/// (`café/`) loads `sig/a.rbs` ONCE on a folding volume (the ancestor's
+/// UTF8-MAC spelling is not rendered, so the scan stands down, but the stored
+/// names still collapse both keys).
+#[test]
+fn case_variant_paths_under_non_ascii_lettered_ancestor_dedup() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_cafe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("caf\u{e9}");
+    std::fs::create_dir_all(dir.join("sig")).unwrap();
+    std::fs::write(
+        dir.join("sig/a.rbs"),
+        "class GlobCafeFoo\n  def bar: () -> Integer\nend\n",
+    )
+    .unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let dir = base.join("caf\u{e9}");
+    let folds_case = cfg!(target_os = "macos") && dir.join("Sig").is_dir();
+    if !folds_case {
+        // A case-sensitive volume has two distinct directories; the reference
+        // loads both files, so the port must too.
+        std::fs::create_dir_all(dir.join("Sig")).unwrap();
+        std::fs::write(
+            dir.join("Sig/b.rbs"),
+            "class GlobCafeBar\n  def baz: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    let (files, clean) = project_sig_files(&[dir.join("sig"), dir.join("Sig")], &[]);
+    assert_eq!(files.len(), if folds_case { 1 } else { 2 }, "{files:?}");
+    if folds_case {
+        assert!(!clean, "the unrenderable ancestor stands the scan down");
+        let idx = CoreData::load_for_project(&[], &[dir.join("sig"), dir.join("Sig")]);
+        assert!(idx.class_has_method("GlobCafeFoo", "bar"));
+        assert!(idx.definition_build_facts().failures.is_empty(), "{:?}", idx.definition_build_facts());
+        assert!(idx.definition_build_facts().unclassified.is_empty());
+    } else {
+        assert!(clean);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #1122 item 3: one pass resolving many sibling gem `sig/` dirs lists
+/// each shared parent (notably `gems/`, which holds every gem dir) once. A
+/// fresh cache is charged each shared ancestor only once; adding a sibling
+/// adds only its own gem-dir parent, not another walk of `gems/`.
+#[test]
+fn sibling_sig_dirs_share_the_per_parent_read_dir_memo() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_memo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let gems = base.join("ruby/4.0.0/gems");
+    let n = 24;
+    for i in 0..n {
+        std::fs::create_dir_all(gems.join(format!("gem-{i}-1.0/sig"))).unwrap();
+    }
+    let base = std::fs::canonicalize(&base).unwrap();
+    let dirs: Vec<PathBuf> = (0..n)
+        .map(|i| base.join(format!("ruby/4.0.0/gems/gem-{i}-1.0/sig")))
+        .collect();
+    let mut cache = GlobRootCache::new();
+    let first = ruby_glob_root_parts(&dirs[0], &mut cache);
+    assert_eq!(first.rendered, Some(dirs[0].clone()));
+    let after_first = cache.read_dir_calls;
+    for d in &dirs[1..] {
+        let spelled = ruby_glob_root_parts(d, &mut cache);
+        assert_eq!(spelled.rendered, Some(d.clone()));
+        assert_eq!(spelled.stored, Some(d.clone()));
+    }
+    let added = cache.read_dir_calls - after_first;
+    assert!(
+        added < n,
+        "each sibling sig dir lists only its own new parent, not shared ancestors (added {added})"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
