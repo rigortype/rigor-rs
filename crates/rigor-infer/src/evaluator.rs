@@ -270,6 +270,8 @@ pub struct Evaluation {
     /// Whether each real rescue clause contributes a live exit scope to its
     /// begin's join (`live_rescue_results`). Keyed by the lowered clause span.
     pub rescue_live: HashMap<rigor_parse::Span, bool>,
+    /// Roots of arms the evaluator folded dead.
+    pub dead: HashSet<NodeId>,
 }
 
 /// Evaluate `ast`'s root in shadow from an empty S3 scope. `typer` is the
@@ -386,6 +388,7 @@ fn evaluate_program_with_shadow(
         break_value_sink: None,
         iterated_depth: 0,
         unevaluated_operand: 0,
+        skip_chain_kill_for: None,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -395,6 +398,7 @@ fn evaluate_program_with_shadow(
         table: evaluator.table,
         deferred: evaluator.deferred,
         rescue_live: evaluator.rescue_live,
+        dead: evaluator.dead,
     }
 }
 
@@ -566,6 +570,9 @@ struct Evaluator<'a, 'i> {
     /// must not write the rebuilt carrier: the argument never ran
     /// (rigor-rs#993).
     unevaluated_operand: u32,
+    /// Receiver-read node of a live chain address whose root mention must
+    /// not invalidate the chain fact it reads (legacy `f11`).
+    skip_chain_kill_for: Option<NodeId>,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -1221,16 +1228,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 index_writes,
                 kind,
                 ..
-            } if self.loop_shadow => self.eval_loop_node(
-                node,
-                predicate,
-                &body,
-                &index,
-                index_target.as_ref(),
-                &index_writes,
-                kind,
-                scope,
-            ),
+            } if self.loop_shadow => {
+                let (ty, post) = self.eval_loop_node(
+                    node,
+                    predicate,
+                    &body,
+                    &index,
+                    index_target.as_ref(),
+                    &index_writes,
+                    kind,
+                    scope,
+                );
+                (ty, post.without_narrowed_class_facts_and_chains())
+            }
             // `eval_match_write` (statement_evaluator.rb:10246):
             // `/(?<year>\d+)/ =~ str` lowers to the `Recovered` carrier of
             // the wrapped `=~` call plus an `UnmodeledWrite` marker naming
@@ -1286,7 +1296,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } if self.exception_shadow
                 && (!clauses.is_empty() || !ensure_body.is_empty() || has_else) =>
             {
-                self.eval_begin_node(
+                let (ty, post) = self.eval_begin_node(
                     node,
                     &body,
                     &main_body,
@@ -1294,7 +1304,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     has_else,
                     &clauses,
                     scope,
-                )
+                );
+                (ty, post.without_narrowed_class_facts_and_chains())
             }
             Node::BeginRescue { body, clauses, .. }
                 if clauses.is_empty()
@@ -1573,9 +1584,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             })
             .count()
             + 1;
-        if span.1 - span.0 > 1000 {
-            eprintln!("RETRY-BUDGET node={node:?} nested={retrying_begins}");
-        }
         if retrying_begins <= BEGIN_WALK_BUDGET.ilog2() as usize {
             return false;
         }
@@ -1610,17 +1618,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     .count();
             }
         }
-        if span.1 - span.0 > 1000 {
-            eprintln!(
-                "RETRY-WRITES fresh={} coll={} bound={}",
-                fresh_writes.len(),
-                collection_writes,
-                bound_collection_writes
-            );
-        }
+        let _ = (collection_writes, bound_collection_writes);
         fresh_writes.len() >= BEGIN_WALK_BUDGET.ilog2() as usize
-            || collection_writes + bound_collection_writes
-                >= BEGIN_WALK_BUDGET.ilog2() as usize
     }
 
     fn decline_begin_for_budget(
@@ -4702,10 +4701,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     if let Some(&pattern) = body.first() {
                         self.record_entry(pattern, &falsey_scope);
                     }
-                    self.defer(branch, DeferredKind::PatternBindings);
                     saw_pattern = true;
                     let arm_body = body.get(1..).unwrap_or(&[]);
-                    let declined_entry = falsey_scope.with_declined();
+                    let bare_class = predicate.and_then(|subject| {
+                        body.first().filter(|&&pattern| {
+                            matches!(self.ast.get(pattern), Node::ConstantRead { .. })
+                        }).map(|&pattern| (subject, pattern))
+                    });
+                    let declined_entry = if let Some((subject, pattern)) = bare_class {
+                        let (body_scope, next_falsey, _) =
+                            self.case_when_scopes(subject, &[pattern], &falsey_scope);
+                        falsey_scope = next_falsey;
+                        body_scope.with_declined()
+                    } else {
+                        self.defer(branch, DeferredKind::PatternBindings);
+                        falsey_scope.with_declined()
+                    };
                     self.record_entry(branch, &declined_entry);
                     let result = self.eval_statements(arm_body, &declined_entry);
                     results.push(result);
@@ -4760,6 +4771,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .copied()
             .collect();
         joined = self.untyped_rejoin(&joined, &post_pred, &arms);
+        joined = joined.retain_class_facts_from(&post_pred);
         if saw_pattern {
             joined = joined.with_declined();
             if else_body.is_empty()
@@ -4814,7 +4826,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let (ty, post, _, _) = self.and_or_with_edges(node, scope, false);
-        (ty, post)
+        (ty, post.retain_class_facts_from(scope))
     }
 
     /// `eval_with_edges` (:4449). The ordinary path evaluates the operand and
@@ -5018,7 +5030,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut operand_types = HashMap::new();
         let mut operand_has_effect = false;
         let recv_ty = if let Some(receiver) = receiver {
+            let prev_skip = self.skip_chain_kill_for;
+            if let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) {
+                if post_scope
+                    .method_chain_narrowing(ChainReceiverKind::Local, name, method)
+                    .is_some()
+                {
+                    self.skip_chain_kill_for = Some(receiver);
+                }
+            }
             let (ty, post) = self.evaluate(receiver, &post_scope);
+            self.skip_chain_kill_for = prev_skip;
             operand_types.insert(receiver, ty);
             operand_has_effect |= self.has_operand_effect(receiver);
             post_scope = post;
@@ -5078,6 +5100,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     post_scope,
                 );
             }
+            post_scope = post_scope.without_narrowed_class_facts_and_chains();
         }
 
         // `IndexedNarrowing.invalidate_chain_after_call`: the call's own read
@@ -5086,8 +5109,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if let Some(receiver) = receiver {
             match self.ast.get(receiver) {
                 Node::LocalVariableRead { name, .. } => {
-                    post_scope = post_scope
-                        .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    let live_address = post_scope
+                        .method_chain_narrowing(ChainReceiverKind::Local, name, method)
+                        .is_some();
+                    if !live_address {
+                        post_scope = post_scope
+                            .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    }
+                    if crate::flow_writes::MUTATOR_METHODS.contains(&method) {
+                        post_scope = post_scope.without_narrowed_class_fact(name);
+                    }
                 }
                 Node::VariableRead { name, .. }
                     if name.starts_with('@') && !name.starts_with("@@") =>
@@ -5299,6 +5330,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
 
         let mut entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
+        entry = entry.without_narrowed_class_facts_and_chains();
         let jumps = self.loop_jumps(block_body);
         // Repeating blocks run 0..N times. A content-mutated capture's
         // pre-call literal (`prefix = []; each { prefix.last; prefix << n }`)
@@ -5682,6 +5714,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             | Node::Alias { .. } => self.defer(node, DeferredKind::NonLocalWrites),
             _ => {}
         }
+        if let Node::LocalVariableRead { name, .. } = self.ast.get(node) {
+            if self.skip_chain_kill_for != Some(node) {
+                post_scope = post_scope
+                    .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+            }
+        }
         let mut ty = type_of_in_scope_with_operand_types(
             self.ast,
             self.typer,
@@ -5714,13 +5752,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // typed above, which is exactly the reference's ordering.
         if let Node::Call {
             receiver: Some(receiver),
+            method,
             ..
         } = self.ast.get(node)
         {
             match self.ast.get(*receiver) {
                 Node::LocalVariableRead { name, .. } => {
-                    post_scope = post_scope
-                        .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    let live_address = post_scope
+                        .method_chain_narrowing(ChainReceiverKind::Local, name, method)
+                        .is_some();
+                    if !live_address {
+                        post_scope = post_scope
+                            .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    }
+                    if crate::flow_writes::MUTATOR_METHODS.contains(&method.as_str()) {
+                        post_scope = post_scope.without_narrowed_class_fact(name);
+                    }
                 }
                 Node::VariableRead { name, .. }
                     if name.starts_with('@') && !name.starts_with("@@") =>
@@ -6787,7 +6834,7 @@ fn local_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     out
 }
 
-fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+pub(crate) fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
         match ast.get(node) {
             // Def/class/module bodies do not close over outer locals. Their
@@ -7621,6 +7668,7 @@ mod tests {
             break_value_sink: None,
             iterated_depth: 0,
             unevaluated_operand: 0,
+            skip_chain_kill_for: None,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
@@ -7628,6 +7676,7 @@ mod tests {
             table,
             deferred,
             rescue_live,
+            dead,
             ..
         } = evaluator;
         (
@@ -7639,6 +7688,7 @@ mod tests {
                 table,
                 deferred,
                 rescue_live,
+                dead,
             },
         )
     }

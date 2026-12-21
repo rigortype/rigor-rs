@@ -24,7 +24,7 @@ use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, Type, TypeId};
 
 use crate::{
-    scope::ConstructionFact,
+    scope::{ChainReceiverKind, ConstructionFact},
     Typer,
     evaluator::{
         LOOP_CONSUMERS_SWITCH_DEFAULT, evaluate_program_without_loop_shadow_for_consumers,
@@ -102,6 +102,79 @@ pub fn scope_readings_with_flow(
     let class_scopes = class_scope_bodies(ast);
     let reach_index = typer.reach_index(ast);
     let mut coarse_locals_by_scope = HashMap::new();
+    let position = position_allowed_nodes(ast);
+    let parents = node_parents(ast);
+    let widened_spans: Vec<(rigor_parse::Span, Vec<String>)> = ast
+        .iter()
+        .filter_map(|(id, _)| {
+            let widened = ast.closure_widened_names(id);
+            (!widened.is_empty()).then(|| (ast.get(id).span(), widened.to_vec()))
+        })
+        .collect();
+    let bound_spans: Vec<(rigor_parse::Span, Vec<String>)> = ast
+        .iter()
+        .filter_map(|(id, _)| {
+            let bound = ast.closure_bound_names(id);
+            (!bound.is_empty()).then(|| (ast.get(id).span(), bound.to_vec()))
+        })
+        .collect();
+    let dead_arm_scopes: Vec<(rigor_parse::Span, crate::Scope)> = {
+        let mut out = Vec::new();
+        let mut narrowing = crate::narrowing::Narrowing::new(ast, typer, interner);
+        for &root in evaluation.dead.iter() {
+            let Some(&parent) = parents.get(&root) else {
+                continue;
+            };
+            let Node::If {
+                predicate,
+                then_body,
+                else_body,
+                is_unless,
+                ..
+            } = ast.get(parent)
+            else {
+                continue;
+            };
+            let in_then = then_body.contains(&root);
+            if !in_then && !else_body.contains(&root) {
+                continue;
+            }
+            let Some(entry) = evaluation
+                .table
+                .get(parent)
+                .or_else(|| ancestor_scope(&evaluation.table, &parents, parent))
+                .cloned()
+            else {
+                continue;
+            };
+            let edges = narrowing.predicate_scopes(*predicate, &entry);
+            let arm_scope = match (is_unless, in_then) {
+                (true, true) => &edges.falsey,
+                (true, false) => &edges.truthy,
+                (false, true) => &edges.truthy,
+                (false, false) => &edges.falsey,
+            };
+            out.push((ast.get(root).span(), arm_scope.clone()));
+        }
+        out
+    };
+    let expression_if_spans: Vec<rigor_parse::Span> = ast
+        .iter()
+        .filter_map(|(id, node)| match node {
+            Node::If {
+                span,
+                then_body,
+                else_body,
+                ..
+            } if !position.get(&id).is_some_and(|&(_, stmt)| stmt)
+                || then_body.iter().any(|&b| contains_redo(ast, b))
+                || else_body.iter().any(|&b| contains_redo(ast, b)) =>
+            {
+                Some(*span)
+            }
+            _ => None,
+        })
+        .collect();
 
     for (id, node) in ast.iter() {
         match node {
@@ -143,23 +216,41 @@ pub fn scope_readings_with_flow(
                 span,
                 ..
             } => {
-                if let Some(scope) = evaluation.table.get(id) {
+                let call_span = ast.get(id).span();
+                let dead_arm_scope = dead_arm_scopes
+                    .iter()
+                    .find(|(span, _)| span.0 <= call_span.0 && call_span.1 <= span.1)
+                    .map(|(_, scope)| scope);
+                let position_ok = position
+                    .get(&id)
+                    .is_none_or(|&(allowed, _)| allowed);
+                let scope = if let Some(scope) = dead_arm_scope {
+                    Some(scope)
+                } else {
+                    evaluation
+                        .table
+                        .get(id)
+                        .or_else(|| ancestor_scope(&evaluation.table, &parents, id))
+                };
+                if let Some(scope) = scope {
+                    let legacy_receiver = legacy_receiver_kind(ast, *receiver, scope, &position);
                     if let Some(receiver_type) = receiver_scope_type(ast, *receiver, scope) {
-                        if let Node::LocalVariableRead { name, .. } = ast.get(*receiver) {
-                            if matches!(interner.get(receiver_type), Type::Bottom)
-                                && scope.has_local_bot_guard(name)
-                            {
-                                class_narrowing.dead.insert(id);
-                            }
-                        } else if matches!(interner.get(receiver_type), Type::Bottom) {
+                        if position_ok
+                            && legacy_receiver
+                            && (matches!(interner.get(receiver_type), Type::Bottom)
+                                || (matches!(ast.get(*receiver), Node::LocalVariableRead { .. })
+                                    && matches!(ast.get(*receiver), Node::LocalVariableRead { name, .. } if scope.has_local_bot_guard(name))))
+                        {
                             class_narrowing.dead.insert(id);
                         }
-                        if local_class_guard_widened(*receiver, ast, scope)
-                            || (matches!(ast.get(*receiver), Node::Call { .. })
-                                && matches!(
-                                    interner.get(receiver_type),
-                                    Type::Dynamic(_) | Type::Top
-                                ))
+                        if position_ok
+                            && legacy_receiver
+                            && (local_class_guard_widened(*receiver, ast, scope)
+                                || (matches!(ast.get(*receiver), Node::Call { .. })
+                                    && matches!(
+                                        interner.get(receiver_type),
+                                        Type::Dynamic(_) | Type::Top
+                                    )))
                         {
                             class_narrowing.dead.insert(id);
                         }
@@ -171,6 +262,30 @@ pub fn scope_readings_with_flow(
                                         class_scope_for_site(&class_scopes, ast.get(id).span());
                                     !class_guard_only_used_in_logical(ast, id, scope, name)
                                         && class_guard_origins_in_scope(ast, id, scope, name)
+                                        && scope
+                                            .class_narrowing_origins(name)
+                                            .is_some_and(|origins| {
+                                                origins.iter().all(|origin| {
+                                                    position
+                                                        .get(origin)
+                                                        .is_none_or(|&(allowed, _)| allowed)
+                                                })
+                                            })
+                                        && position
+                                            .get(&id)
+                                            .is_none_or(|&(allowed, _)| allowed)
+                                        && scope.class_narrowing_origins(name).is_some_and(|origins| {
+                                            let site_span = ast.get(id).span();
+                                            origins.iter().all(|origin| {
+                                                let origin_span = ast.get(*origin).span();
+                                                !expression_if_spans.iter().any(|if_span| {
+                                                    if_span.0 <= origin_span.0
+                                                        && origin_span.1 <= if_span.1
+                                                        && !(if_span.0 <= site_span.0
+                                                            && site_span.1 <= if_span.1)
+                                                })
+                                            })
+                                        })
                                         && scope_body.is_some_and(|scope_body| {
                                             let coarse = coarse_locals_by_scope
                                                 .entry(scope_body.span)
@@ -194,13 +309,21 @@ pub fn scope_readings_with_flow(
                                     receiver_type,
                                     typer,
                                     interner,
+                                    &position,
                                 ) {
                                     class_narrowing.calls.insert(id, class_name);
                                 }
                             }
-                            if let Some((class, carrier)) =
-                                collection_carrier(ast, *receiver, scope, receiver_type, typer, interner)
-                            {
+                            if let Some((class, carrier)) = collection_carrier(
+                                ast,
+                                *receiver,
+                                scope,
+                                receiver_type,
+                                typer,
+                                interner,
+                                &widened_spans,
+                                &bound_spans,
+                            ) {
                                 collection_shapes.insert(id, CollSnap { class, carrier });
                             }
                         }
@@ -373,7 +496,6 @@ fn class_scope_bodies(ast: &LoweredAst) -> Vec<ClassScopeBody> {
             | Node::Definition { body, .. }
             | Node::ClassDef { body, .. }
             | Node::ModuleDef { body, .. } => body,
-            Node::Call { block_body, .. } if !block_body.is_empty() => block_body,
             _ => continue,
         };
         let Some(start) = body.iter().map(|&child| ast.get(child).span().0).min() else {
@@ -426,28 +548,82 @@ fn narrowed_class_name(
     receiver_type: TypeId,
     typer: &Typer<'_>,
     interner: &Interner,
+    position: &HashMap<NodeId, (bool, bool)>,
 ) -> Option<String> {
-    if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
-        if !crate::exits::switch_on() {
-            if let Some(class) = scope.class_narrowing(name) {
-                return Some(class.to_string());
-            }
-        }
-    }
-    if !matches!(interner.get(receiver_type), Type::Nominal { .. }) {
-        return None;
-    }
     if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
         return scope.class_narrowing(name).map(str::to_string);
     }
-    let Type::Nominal { class, .. } = interner.get(receiver_type) else {
+    if let Node::Call {
+        receiver: Some(root),
+        method,
+        args,
+        block_body,
+        block_span,
+        safe_nav,
+        ..
+    } = ast.get(receiver)
+    {
+        if *safe_nav || !args.is_empty() || block_span.is_some() || !block_body.is_empty() {
+            return None;
+        }
+        let Node::LocalVariableRead { name, .. } = ast.get(*root) else {
+            return None;
+        };
+        if ast.paren_unwrapped(*root) {
+            return None;
+        }
+        if let Some(origin) = scope.chain_class_origin(ChainReceiverKind::Local, name, method) {
+            if !position.get(&origin).is_none_or(|&(allowed, _)| allowed) {
+                return None;
+            }
+        }
+        if let Some(class) = scope.chain_class_narrowing(ChainReceiverKind::Local, name, method) {
+            return Some(class.to_string());
+        }
         return None;
-    };
-    typer
-        .index
-        .class_name_for_id(*class)
-        .or_else(|| typer.source().class_name_for_id(*class))
-        .map(str::to_string)
+    }
+    let _ = (receiver_type, typer, interner);
+    None
+}
+
+fn legacy_receiver_kind(
+    ast: &LoweredAst,
+    receiver: NodeId,
+    scope: &crate::Scope,
+    position: &HashMap<NodeId, (bool, bool)>,
+) -> bool {
+    match ast.get(receiver) {
+        Node::LocalVariableRead { .. } => true,
+        Node::Call {
+            receiver: Some(root),
+            method,
+            args,
+            block_body,
+            block_span,
+            safe_nav,
+            ..
+        } => {
+            if *safe_nav
+                || !args.is_empty()
+                || block_span.is_some()
+                || !block_body.is_empty()
+                || ast.paren_unwrapped(*root)
+            {
+                return false;
+            }
+            let Node::LocalVariableRead { name, .. } = ast.get(*root) else {
+                return false;
+            };
+            if let Some(origin) = scope.chain_class_guard(ChainReceiverKind::Local, name, method) {
+                position
+                    .get(&origin)
+                    .is_none_or(|&(allowed, _)| allowed)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 fn collection_carrier(
@@ -457,11 +633,28 @@ fn collection_carrier(
     carrier: TypeId,
     typer: &Typer<'_>,
     interner: &Interner,
+    widened_spans: &[(rigor_parse::Span, Vec<String>)],
+    bound_spans: &[(rigor_parse::Span, Vec<String>)],
 ) -> Option<(&'static str, TypeId)> {
     let Node::LocalVariableRead { name, .. } = ast.get(receiver) else {
         return None;
     };
     if scope.local_declined(name) {
+        return None;
+    }
+    let site_span = ast.get(receiver).span();
+    if widened_spans.iter().any(|(span, names)| {
+        span.0 <= site_span.0
+            && site_span.1 <= span.1
+            && names.iter().any(|widened| widened == name)
+    }) {
+        return None;
+    }
+    if bound_spans.iter().any(|(span, names)| {
+        span.0 <= site_span.0
+            && site_span.1 <= span.1
+            && names.iter().any(|bound| bound == name)
+    }) {
         return None;
     }
     let class = scope.collection_class(name)?;
@@ -479,6 +672,201 @@ fn collection_carrier(
         }
         _ => None,
     }
+}
+
+fn node_parents(ast: &LoweredAst) -> HashMap<NodeId, NodeId> {
+    let mut parents = HashMap::new();
+    for (id, node) in ast.iter() {
+        for child in crate::evaluator::children_of(node) {
+            parents.entry(child).or_insert(id);
+        }
+    }
+    parents
+}
+
+fn ancestor_scope<'a>(
+    table: &'a crate::evaluator::ScopeTable,
+    parents: &HashMap<NodeId, NodeId>,
+    mut node: NodeId,
+) -> Option<&'a crate::Scope> {
+    while let Some(&parent) = parents.get(&node) {
+        if let Some(scope) = table.get(parent) {
+            return Some(scope);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn contains_redo(ast: &LoweredAst, id: NodeId) -> bool {
+    match ast.get(id) {
+        Node::Statements {
+            kind: rigor_parse::StatementsKind::Jump(rigor_parse::JumpKind::Redo),
+            ..
+        } => true,
+        Node::Other {
+            jump: Some(rigor_parse::JumpKind::Redo),
+            ..
+        } => true,
+        shaped => crate::evaluator::children_of(shaped)
+            .into_iter()
+            .any(|child| contains_redo(ast, child)),
+    }
+}
+
+/// Nodes where the legacy class-narrowing walker would descend a block body
+/// or a `case` clause. `false` for a loop body (never descended) and for a
+/// block/case in expression position (receiver, argument, `return` operand,
+/// literal element).
+fn position_allowed_nodes(ast: &LoweredAst) -> HashMap<NodeId, (bool, bool)> {
+    let mut out = HashMap::new();
+    let mut stack: Vec<(NodeId, bool, bool)> = vec![(ast.root(), true, true)];
+    while let Some((id, allowed, stmt_pos)) = stack.pop() {
+        out.insert(id, (allowed, stmt_pos));
+        let push = |stack: &mut Vec<(NodeId, bool, bool)>,
+                    child: NodeId,
+                    allowed: bool,
+                    stmt: bool| {
+            stack.push((child, allowed, stmt));
+        };
+        match ast.get(id) {
+            Node::Program { body, .. } => {
+                for &child in body {
+                    push(&mut stack, child, allowed, true);
+                }
+            }
+            Node::Definition {
+                singleton_operand,
+                body,
+                ..
+            } => {
+                if let Some(op) = singleton_operand {
+                    push(&mut stack, *op, allowed, false);
+                }
+                for &child in body {
+                    push(&mut stack, child, allowed, true);
+                }
+            }
+            Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => {
+                for &child in body {
+                    push(&mut stack, child, allowed, true);
+                }
+            }
+            Node::Statements { body, .. } => {
+                for &child in body {
+                    push(&mut stack, child, allowed, stmt_pos);
+                }
+            }
+            Node::If {
+                predicate,
+                then_body,
+                else_body,
+                ..
+            } => {
+                push(&mut stack, *predicate, allowed, false);
+                for &child in then_body.iter().chain(else_body.iter()) {
+                    push(&mut stack, child, allowed, stmt_pos);
+                }
+            }
+            Node::Case {
+                predicate,
+                branches,
+                else_body,
+                ..
+            } => {
+                let child_allowed = allowed && stmt_pos;
+                if let Some(p) = predicate {
+                    push(&mut stack, *p, child_allowed, false);
+                }
+                for &branch in branches {
+                    push(&mut stack, branch, child_allowed, false);
+                }
+                for &child in else_body {
+                    push(&mut stack, child, child_allowed, false);
+                }
+            }
+            Node::When {
+                conditions, body, ..
+            } => {
+                for &child in conditions {
+                    push(&mut stack, child, allowed, false);
+                }
+                for &child in body {
+                    push(&mut stack, child, allowed, stmt_pos);
+                }
+            }
+            Node::Loop { predicate, body, .. } => {
+                if let Some(p) = predicate {
+                    push(&mut stack, *p, allowed, false);
+                }
+                for &child in body {
+                    push(&mut stack, child, false, false);
+                }
+            }
+            Node::Call {
+                receiver,
+                args,
+                block_body,
+                ..
+            } => {
+                if let Some(r) = receiver {
+                    push(&mut stack, *r, allowed, false);
+                }
+                for &arg in args {
+                    push(&mut stack, arg, allowed, false);
+                }
+                let body_allowed = allowed && stmt_pos;
+                for &child in block_body {
+                    push(&mut stack, child, body_allowed, true);
+                }
+            }
+            Node::Lambda { body, .. } => {
+                let body_allowed = allowed && stmt_pos;
+                for &child in body {
+                    push(&mut stack, child, body_allowed, true);
+                }
+            }
+            Node::LocalVariableWrite { value, .. }
+            | Node::LocalVariableOpWrite { value, .. } => {
+                let child_stmt = stmt_pos && !matches!(ast.get(*value), Node::If { .. });
+                push(&mut stack, *value, allowed, child_stmt);
+            }
+            Node::VariableWrite { value, .. }
+            | Node::InstanceVariableWrite { value, .. }
+            | Node::ConstantWrite { value, .. } => {
+                push(&mut stack, *value, false, false);
+            }
+            Node::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } => {
+                let child_stmt = stmt_pos && !matches!(ast.get(*value), Node::If { .. });
+                push(&mut stack, *value, allowed, child_stmt);
+                let _ = targets;
+                for &expr in target_exprs {
+                    push(&mut stack, expr, allowed, false);
+                }
+            }
+            Node::Return { values, .. } => {
+                for &value in values {
+                    push(&mut stack, value, allowed, false);
+                }
+            }
+            Node::BeginRescue { body, .. } => {
+                for &child in body {
+                    push(&mut stack, child, allowed, stmt_pos);
+                }
+            }
+            shaped => {
+                for child in crate::evaluator::children_of(shaped) {
+                    push(&mut stack, child, allowed, false);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn exception_scope_owns(

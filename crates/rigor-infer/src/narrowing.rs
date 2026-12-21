@@ -36,6 +36,44 @@ pub(crate) struct PredicateEdges {
 /// Internal three-way answer. `Identity` and `Unsupported` produce the same
 /// scopes; only the first means "the reference analyser recognises this shape
 /// but has nothing to narrow here".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyGuardMeet {
+    Keep,
+    Bot,
+    Widened,
+}
+
+enum LegacyClassGuardTarget {
+    Local {
+        name: String,
+        class: String,
+        exact: bool,
+        mintable: bool,
+    },
+    Chain {
+        root: String,
+        method: String,
+        class: String,
+        exact: bool,
+        mintable: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseMeet {
+    Keep,
+    Bot,
+    Widened,
+    Unread,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum LegacyGuardFact {
+    Narrowed(String),
+    Bot,
+    Widened,
+}
+
 enum Analysis {
     Edges(Scope, Scope),
     /// Real edge scopes whose construction depended on a subshape outside
@@ -226,11 +264,45 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     pub(crate) fn predicate_scopes(&mut self, node: NodeId, scope: &Scope) -> PredicateEdges {
         let analysis = self.analyse(node, scope);
         let supported = analysis.supported();
-        let (truthy, falsey) = analysis.edges_or_identity(scope);
+        let (mut truthy, mut falsey) = analysis.edges_or_identity(scope);
+        if !self.is_legacy_chain_guard_tree(node) {
+            for name in crate::evaluator::local_read_names_in(self.ast, node) {
+                if scope.has_chain_class_narrowing_rooted_at_local(&name) {
+                    truthy = truthy.without_chain_class_narrowings_rooted_at_local(&name);
+                    falsey = falsey.without_chain_class_narrowings_rooted_at_local(&name);
+                }
+            }
+        }
         PredicateEdges {
-            truthy,
-            falsey,
+            truthy: truthy.without_class_assertions(),
+            falsey: falsey.without_class_assertions(),
             supported,
+        }
+    }
+
+    fn is_legacy_chain_guard_tree(&self, node: NodeId) -> bool {
+        if matches!(
+            self.legacy_class_guard_target(node),
+            Some(LegacyClassGuardTarget::Chain { .. })
+        ) {
+            return true;
+        }
+        match self.ast.get(node) {
+            Node::Logical { left, right, .. } => {
+                self.is_legacy_chain_guard_tree(*left)
+                    && self.is_legacy_chain_guard_tree(*right)
+            }
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                args,
+                block_body,
+                safe_nav: false,
+                ..
+            } if method == "!" && args.is_empty() && block_body.is_empty() => {
+                self.is_legacy_chain_guard_tree(*receiver)
+            }
+            _ => false,
         }
     }
 
@@ -266,16 +338,12 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         if slot.kind == SlotKind::Local {
             if let [condition] = conditions {
                 let condition = *condition;
-                let guard = self.typer.guard_constant(
-                    self.ast,
-                    condition,
-                    self.ast.get(condition).span(),
-                );
-                if let Some((class_name, true)) = guard {
+                if let Some(class_name) = self
+                    .typer
+                    .resolved_static_constant(self.ast, condition, self.ast.get(condition).span())
+                {
                     if class_names.len() == 1
-                        && class_names.first().is_some_and(|known| known == &class_name)
                         && matches!(self.interner.get(slot.current), Type::Dynamic(_) | Type::Top)
-                        && matches!(self.interner.get(body_type), Type::Nominal { .. })
                     {
                         body = body.with_class_narrowing(&slot.name, &class_name, condition);
                     }
@@ -283,8 +351,70 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             }
         }
         let falsey = self.narrow_guarded_slot(scope, &slot, falsey_type);
-        let falsey = self.record_bot_guard(falsey, &slot, falsey_type, &class_names);
-        (body, falsey, covered)
+        let mut falsey = self.record_bot_guard(falsey, &slot, falsey_type, &class_names);
+        if slot.kind == SlotKind::Local
+            && !matches!(
+                self.interner.get(slot.current),
+                Type::Dynamic(_) | Type::Top | Type::Bottom
+            )
+        {
+            let marker = class_names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Integer".to_string());
+            let mut any_unread = false;
+            let mut any_widened = false;
+            let mut all_bot = true;
+            let mut met_any = false;
+            let mut fully_narrowable = true;
+            let mut covers = false;
+            for &condition in conditions {
+                if matches!(
+                    self.ast.get(condition),
+                    Node::Range { .. } | Node::RegexpLit { .. }
+                ) {
+                    fully_narrowable = false;
+                }
+                match self.legacy_case_meet(slot.current, condition) {
+                    CaseMeet::Unread => {
+                        any_unread = true;
+                        fully_narrowable = false;
+                    }
+                    CaseMeet::Keep => {
+                        met_any = true;
+                        all_bot = false;
+                    }
+                    CaseMeet::Bot => {
+                        met_any = true;
+                    }
+                    CaseMeet::Widened => {
+                        met_any = true;
+                        any_widened = true;
+                        all_bot = false;
+                    }
+                }
+                if self.legacy_case_covers(slot.current, condition) {
+                    covers = true;
+                }
+            }
+            if any_widened || (any_unread && met_any) {
+                body = body.with_widened_class_guard(&slot.name);
+            } else if met_any && all_bot {
+                body = body.with_bot_guard_classes(
+                    BotGuardSubject::Local,
+                    &slot.name,
+                    std::slice::from_ref(&marker),
+                );
+            }
+            if fully_narrowable && covers {
+                falsey = falsey.with_bot_guard_classes(
+                    BotGuardSubject::Local,
+                    &slot.name,
+                    std::slice::from_ref(&marker),
+                );
+            }
+        }
+        (body.without_class_assertions(), falsey.without_class_assertions(), covered)
     }
 
     /// `apply_when_regex_globals` (`narrowing.rb:617`): the body edge of a
@@ -562,10 +692,26 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         };
         let truthy = self.narrow_truthy(current);
         let falsey = self.narrow_falsey(current);
-        Analysis::Edges(
-            scope.with_local(name, truthy),
-            scope.with_local(name, falsey),
-        )
+        let mut truthy_scope = scope.with_local(name, truthy);
+        let mut falsey_scope = scope.with_local(name, falsey);
+        let prior_bot = scope.has_local_bot_guard(name);
+        let prior_widened = scope.class_guard_widened(name);
+        let prior_class = scope.class_narrowing(name).map(str::to_string);
+        let prior_origins = scope.class_narrowing_origins(name);
+        for edge in [&mut truthy_scope, &mut falsey_scope] {
+            if prior_bot {
+                *edge = edge.with_bot_guard_classes(
+                    BotGuardSubject::Local,
+                    name,
+                    &["NilClass".to_string()],
+                );
+            } else if prior_widened {
+                *edge = edge.with_widened_class_guard(name);
+            } else if let Some(prior) = prior_class.as_deref() {
+                *edge = edge.restore_class_narrowing_preserved(name, prior, prior_origins);
+            }
+        }
+        Analysis::Edges(truthy_scope, falsey_scope)
     }
 
     fn ivar_truthiness_edges(&mut self, name: &str, scope: &Scope) -> Analysis {
@@ -940,6 +1086,9 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         if args.len() != 1 {
             return Analysis::Identity;
         }
+        if self.ast.paren_unwrapped(receiver) || self.ast.paren_unwrapped(args[0]) {
+            return Analysis::Identity;
+        }
         let Some((name, literal)) = self.equality_local_literal(receiver, args[0]) else {
             return Analysis::Identity;
         };
@@ -953,10 +1102,42 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         } else {
             (negative, positive)
         };
-        Analysis::Edges(
-            scope.with_local(&name, truthy),
-            scope.with_local(&name, falsey),
-        )
+        let mut truthy_scope = scope.with_local(&name, truthy);
+        let mut falsey_scope = scope.with_local(&name, falsey);
+        let nil_literal = matches!(literal, Scalar::Nil);
+        if nil_literal {
+            if equality == "==" {
+                truthy_scope = truthy_scope.with_class_assertion(&name, "NilClass");
+            } else {
+                falsey_scope = falsey_scope.with_class_assertion(&name, "NilClass");
+            }
+        }
+        let restore_truthy = !nil_literal || equality == "!=";
+        let restore_falsey = !nil_literal || equality == "==";
+        let prior_bot = scope.has_local_bot_guard(&name);
+        let prior_widened = scope.class_guard_widened(&name);
+        let prior_class = scope.class_narrowing(&name).map(str::to_string);
+        let prior_origins = scope.class_narrowing_origins(&name);
+        for (edge, restore) in [
+            (&mut truthy_scope, restore_truthy),
+            (&mut falsey_scope, restore_falsey),
+        ] {
+            if !restore {
+                continue;
+            }
+            if prior_bot {
+                *edge = edge.with_bot_guard_classes(
+                    BotGuardSubject::Local,
+                    &name,
+                    &["NilClass".to_string()],
+                );
+            } else if prior_widened {
+                *edge = edge.with_widened_class_guard(&name);
+            } else if let Some(prior) = prior_class.as_deref() {
+                *edge = edge.restore_class_narrowing_preserved(&name, prior, prior_origins);
+            }
+        }
+        Analysis::Edges(truthy_scope, falsey_scope)
     }
 
     /// `(local name, literal)` for `local == lit` or `lit == local`
@@ -1119,12 +1300,39 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let Some(slot) = self.predicate_receiver_slot(receiver, scope, SlotMask::ALL) else {
             return Analysis::Identity;
         };
+        let prior_bot = slot.kind == SlotKind::Local && scope.has_local_bot_guard(&slot.name);
+        let prior_widened =
+            slot.kind == SlotKind::Local && scope.class_guard_widened(&slot.name);
+        let prior_class = (slot.kind == SlotKind::Local)
+            .then(|| scope.class_narrowing(&slot.name).map(str::to_string))
+            .flatten();
+        let prior_origins = (slot.kind == SlotKind::Local)
+            .then(|| scope.class_narrowing_origins(&slot.name).cloned())
+            .flatten();
         let nil = self.narrow_nil(slot.current);
         let non_nil = self.narrow_non_nil(slot.current);
-        Analysis::Edges(
-            self.narrow_slot(scope, &slot, nil, false),
-            self.narrow_slot(scope, &slot, non_nil, false),
-        )
+        let mut truthy = self.narrow_slot(scope, &slot, nil, false);
+        truthy = self.record_bot_guard(truthy, &slot, nil, &["NilClass".to_string()]);
+        if slot.kind == SlotKind::Local {
+            truthy = truthy.with_class_assertion(&slot.name, "NilClass");
+        }
+        let mut falsey = self.narrow_slot(scope, &slot, non_nil, false);
+        if slot.kind == SlotKind::Local {
+            let class_names = ["NilClass".to_string()];
+            if prior_bot {
+                falsey = falsey
+                    .with_bot_guard_classes(BotGuardSubject::Local, &slot.name, &class_names);
+            } else if prior_widened {
+                falsey = falsey.with_widened_class_guard(&slot.name);
+            } else if let Some(prior) = prior_class {
+                falsey = falsey.restore_class_narrowing_preserved(
+                    &slot.name,
+                    &prior,
+                    prior_origins.as_ref(),
+                );
+            }
+        }
+        Analysis::Edges(truthy, falsey.without_class_assertions())
     }
 
     /// `recv.is_a?(C)` / `kind_of?` / `instance_of?` (`analyse_class_predicate`,
@@ -1162,17 +1370,148 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                     name,
                     current,
                 };
-                self.class_slot_scopes(scope, &slot, &class_name, exact, mintable, node)
+                let legacy_guard = matches!(self.ast.get(receiver), Node::LocalVariableRead { .. })
+                    && !self.ast.paren_unwrapped(receiver);
+                self.class_slot_scopes(
+                    scope,
+                    &slot,
+                    &class_name,
+                    exact,
+                    mintable,
+                    node,
+                    legacy_guard,
+                )
             }
             Node::Call { .. } => {
                 let Some((kind, receiver_name, method_name)) = self.stable_chain_address(receiver)
                 else {
                     return Analysis::Identity;
                 };
+                let legacy_chain = kind == ChainReceiverKind::Local
+                    && matches!(
+                        self.ast.get(receiver),
+                        Node::Call {
+                            receiver: Some(root),
+                            args,
+                            block_body,
+                            safe_nav: false,
+                            ..
+                        } if args.is_empty()
+                            && block_body.is_empty()
+                            && !self.ast.paren_unwrapped(*root)
+                    );
+                let current = self.type_of_node(receiver, scope);
+                if legacy_chain {
+                    let prior = scope
+                        .chain_class_narrowing(kind, &receiver_name, &method_name)
+                        .map(str::to_string);
+                    let truthy_scope = if matches!(self.interner.get(current), Type::Bottom) {
+                        scope.with_method_chain_narrowing(
+                            kind,
+                            &receiver_name,
+                            &method_name,
+                            current,
+                        )
+                    } else if let Some(prior) = prior {
+                        match self.legacy_meet_narrowed(&prior, &class_name, exact) {
+                            Some(LegacyGuardFact::Narrowed(class)) => {
+                                let ty = self.narrow_class(current, &class, false);
+                                scope
+                                    .with_method_chain_narrowing(
+                                        kind,
+                                        &receiver_name,
+                                        &method_name,
+                                        ty,
+                                    )
+                                    .with_chain_class_narrowing(
+                                        kind,
+                                        &receiver_name,
+                                        &method_name,
+                                        &class,
+                                    )
+                            }
+                            Some(LegacyGuardFact::Bot) => scope
+                                .with_method_chain_narrowing(
+                                    kind,
+                                    &receiver_name,
+                                    &method_name,
+                                    self.interner.bottom(),
+                                )
+                                .without_chain_class_narrowing(
+                                    kind,
+                                    &receiver_name,
+                                    &method_name,
+                                ),
+                            Some(LegacyGuardFact::Widened) => scope
+                                .with_method_chain_narrowing(
+                                    kind,
+                                    &receiver_name,
+                                    &method_name,
+                                    self.interner.untyped(),
+                                )
+                                .without_chain_class_narrowing(
+                                    kind,
+                                    &receiver_name,
+                                    &method_name,
+                                ),
+                            None => scope.clone(),
+                        }
+                    } else if mintable
+                        && matches!(self.interner.get(current), Type::Dynamic(_) | Type::Top)
+                    {
+                        let ty = self.narrow_class(current, &class_name, exact);
+                        scope
+                            .with_method_chain_narrowing(
+                                kind,
+                                &receiver_name,
+                                &method_name,
+                                ty,
+                            )
+                            .with_chain_class_narrowing(
+                                kind,
+                                &receiver_name,
+                                &method_name,
+                                &class_name,
+                            )
+                            .with_chain_class_narrowing_origin(
+                                kind,
+                                &receiver_name,
+                                &method_name,
+                                node,
+                            )
+                    } else if !mintable {
+                        scope.clone()
+                    } else {
+                        let ty = self.narrow_class(current, &class_name, exact);
+                        scope.with_method_chain_narrowing(
+                            kind,
+                            &receiver_name,
+                            &method_name,
+                            ty,
+                        )
+                    };
+                    let falsey = if matches!(self.interner.get(current), Type::Bottom) {
+                        current
+                    } else {
+                        self.narrow_not_class(current, &class_name, exact)
+                    };
+                    let truthy_scope = truthy_scope.with_chain_class_guard(
+                        kind,
+                        &receiver_name,
+                        &method_name,
+                        node,
+                    );
+                    let falsey_scope = scope.with_method_chain_narrowing(
+                        kind,
+                        &receiver_name,
+                        &method_name,
+                        falsey,
+                    );
+                    return Analysis::Edges(truthy_scope, falsey_scope);
+                }
                 if !mintable {
                     return Analysis::Edges(scope.clone(), scope.clone());
                 }
-                let current = self.type_of_node(receiver, scope);
                 let truthy = self.narrow_class(current, &class_name, exact);
                 let falsey = self.narrow_not_class(current, &class_name, exact);
                 Analysis::Edges(
@@ -1184,8 +1523,525 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 let Some(slot) = self.predicate_receiver_slot(receiver, scope, SlotMask::CLASS_GUARD) else {
                     return Analysis::Identity;
                 };
-                self.class_slot_scopes(scope, &slot, &class_name, exact, mintable, node)
+                let legacy_guard = matches!(self.ast.get(receiver), Node::LocalVariableRead { .. })
+                    && !self.ast.paren_unwrapped(receiver);
+                self.class_slot_scopes(
+                    scope,
+                    &slot,
+                    &class_name,
+                    exact,
+                    mintable,
+                    node,
+                    legacy_guard,
+                )
             }
+        }
+    }
+
+    fn legacy_class_guard_target(&self, node: NodeId) -> Option<LegacyClassGuardTarget> {
+        let Node::Call {
+            receiver: Some(receiver),
+            method,
+            args,
+            block_body,
+            block_span,
+            safe_nav,
+            span,
+            ..
+        } = self.ast.get(node)
+        else {
+            return None;
+        };
+        let exact = match method.as_str() {
+            "is_a?" | "kind_of?" => false,
+            "instance_of?" => true,
+            _ => return None,
+        };
+        if *safe_nav || block_span.is_some() || !block_body.is_empty() || args.len() != 1 {
+            return None;
+        }
+        let (class, mintable) = self.typer.guard_constant(self.ast, args[0], *span)?;
+        match self.ast.get(*receiver) {
+            Node::LocalVariableRead { name, .. } if !self.ast.paren_unwrapped(*receiver) => {
+                Some(LegacyClassGuardTarget::Local {
+                    name: name.clone(),
+                    class,
+                    exact,
+                    mintable,
+                })
+            }
+            _ => {
+                let (kind, root, method_name) = self.stable_chain_address(*receiver)?;
+                if kind != ChainReceiverKind::Local {
+                    return None;
+                }
+                let Node::Call {
+                    receiver: Some(root_node),
+                    args,
+                    block_body,
+                    block_span,
+                    safe_nav,
+                    ..
+                } = self.ast.get(*receiver)
+                else {
+                    return None;
+                };
+                if *safe_nav
+                    || block_span.is_some()
+                    || !block_body.is_empty()
+                    || !args.is_empty()
+                    || self.ast.paren_unwrapped(*root_node)
+                {
+                    return None;
+                }
+                Some(LegacyClassGuardTarget::Chain {
+                    root,
+                    method: method_name,
+                    class,
+                    exact,
+                    mintable,
+                })
+            }
+        }
+    }
+
+    fn legacy_or_class_guard_edges(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        entry: &Scope,
+        truthy: Scope,
+        falsey: Scope,
+    ) -> Analysis {
+        let (Some(a), Some(b)) = (
+            self.legacy_class_guard_target(left),
+            self.legacy_class_guard_target(right),
+        ) else {
+            return Analysis::Edges(truthy, falsey);
+        };
+        match (a, b) {
+            (
+                LegacyClassGuardTarget::Local {
+                    name,
+                    class: ca,
+                    exact: ea,
+                    mintable: ma,
+                },
+                LegacyClassGuardTarget::Local {
+                    name: nb,
+                    class: cb,
+                    exact: eb,
+                    mintable: mb,
+                },
+            ) if name == nb && ea == eb => {
+                let mut classes = vec![ca];
+                if !classes.contains(&cb) {
+                    classes.push(cb);
+                }
+                let exact = ea;
+                let mintable = ma && mb && classes.len() == 1;
+                let prior = entry.class_narrowing(&name).map(str::to_string);
+                let prior_origins = entry.class_narrowing_origins(&name).cloned();
+                let mut truthy = truthy.without_local_class_fact(&name);
+                if let Some(prior) = prior {
+                    let mut survivors: Vec<String> = Vec::new();
+                    let mut widened = false;
+                    for class in &classes {
+                        match self.legacy_meet_narrowed(&prior, class, exact) {
+                            Some(LegacyGuardFact::Widened) => widened = true,
+                            Some(LegacyGuardFact::Bot) => {}
+                            Some(LegacyGuardFact::Narrowed(c)) => {
+                                if !survivors.contains(&c) {
+                                    survivors.push(c);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    match (widened, survivors.as_slice()) {
+                        (true, _) => {
+                            truthy = truthy.with_widened_class_guard(&name);
+                        }
+                        (false, []) => {
+                            truthy = truthy.with_bot_guard_classes(
+                                BotGuardSubject::Local,
+                                &name,
+                                &classes,
+                            );
+                        }
+                        (false, [one]) => {
+                            truthy = truthy.restore_class_narrowing_preserved(
+                                &name,
+                                one,
+                                prior_origins.as_ref(),
+                            );
+                        }
+                        (false, _) => {}
+                    }
+                } else if {
+                    let current = entry.local(&name).unwrap_or(self.interner.untyped());
+                    mintable
+                        && classes.len() == 1
+                        && matches!(self.interner.get(current), Type::Dynamic(_) | Type::Top)
+                } {
+                    let class = classes[0].clone();
+                    truthy = truthy.restore_class_narrowing(
+                        &name,
+                        &class,
+                        left,
+                        prior_origins.as_ref(),
+                    );
+                } else if let Some(fact) = {
+                    let current = entry.local(&name).unwrap_or(self.interner.untyped());
+                    if matches!(self.interner.get(current), Type::Dynamic(_) | Type::Top) {
+                        None
+                    } else {
+                        self.legacy_precise_union_meet(current, &classes, exact)
+                    }
+                } {
+                    match fact {
+                        LegacyGuardFact::Widened => {
+                            truthy = truthy.with_widened_class_guard(&name);
+                        }
+                        LegacyGuardFact::Bot => {
+                            truthy = truthy.with_bot_guard_classes(
+                                BotGuardSubject::Local,
+                                &name,
+                                &classes,
+                            );
+                        }
+                        LegacyGuardFact::Narrowed(c) => {
+                            if mintable {
+                                truthy = truthy.restore_class_narrowing_preserved(
+                                    &name,
+                                    &c,
+                                    prior_origins.as_ref(),
+                                );
+                            }
+                        }
+                    }
+                }
+                Analysis::Edges(truthy.without_class_assertions(), falsey.without_class_assertions())
+            }
+            (
+                LegacyClassGuardTarget::Chain {
+                    root,
+                    method,
+                    class: ca,
+                    exact: ea,
+                    mintable: ma,
+                },
+                LegacyClassGuardTarget::Chain {
+                    root: rb,
+                    method: mb,
+                    class: cb,
+                    exact: eb,
+                    mintable: m_b,
+                },
+            ) if root == rb && method == mb && ea == eb => {
+                let mut classes = vec![ca];
+                if !classes.contains(&cb) {
+                    classes.push(cb);
+                }
+                let exact = ea;
+                let mintable = ma && m_b && classes.len() == 1;
+                let prior = entry
+                    .chain_class_narrowing(ChainReceiverKind::Local, &root, &method)
+                    .map(str::to_string);
+                let prior_origin =
+                    entry.chain_class_origin(ChainReceiverKind::Local, &root, &method);
+                let mut truthy = truthy.without_chain_class_narrowing(
+                    ChainReceiverKind::Local,
+                    &root,
+                    &method,
+                );
+                if let Some(prior) = prior {
+                    let mut survivors: Vec<String> = Vec::new();
+                    let mut widened = false;
+                    for class in &classes {
+                        match self.legacy_meet_narrowed(&prior, class, exact) {
+                            Some(LegacyGuardFact::Widened) => widened = true,
+                            Some(LegacyGuardFact::Bot) => {}
+                            Some(LegacyGuardFact::Narrowed(c)) => {
+                                if !survivors.contains(&c) {
+                                    survivors.push(c);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    match (widened, survivors.as_slice()) {
+                        (true, _) => {
+                            truthy = truthy
+                                .with_method_chain_narrowing(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                    self.interner.untyped(),
+                                )
+                                .without_chain_class_narrowing(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                );
+                        }
+                        (false, []) => {
+                            truthy = truthy
+                                .with_method_chain_narrowing(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                    self.interner.bottom(),
+                                )
+                                .without_chain_class_narrowing(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                );
+                        }
+                        (false, [one]) => {
+                            let ty = self.nominal_or_untyped(one);
+                            truthy = truthy
+                                .with_method_chain_narrowing(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                    ty,
+                                )
+                                .with_chain_class_narrowing(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                    one,
+                                );
+                            if let Some(origin) = prior_origin {
+                                truthy = truthy.with_chain_class_narrowing_origin(
+                                    ChainReceiverKind::Local,
+                                    &root,
+                                    &method,
+                                    origin,
+                                );
+                            }
+                        }
+                        (false, _) => {}
+                    }
+                } else if mintable {
+                    if let Some(class) = classes.first() {
+                        let ty = self.nominal_or_untyped(class);
+                        truthy = truthy
+                            .with_method_chain_narrowing(
+                                ChainReceiverKind::Local,
+                                &root,
+                                &method,
+                                ty,
+                            )
+                            .with_chain_class_narrowing(
+                                ChainReceiverKind::Local,
+                                &root,
+                                &method,
+                                class,
+                            )
+                            .with_chain_class_narrowing_origin(
+                                ChainReceiverKind::Local,
+                                &root,
+                                &method,
+                                left,
+                            );
+                    }
+                }
+                Analysis::Edges(truthy.without_class_assertions(), falsey.without_class_assertions())
+            }
+            _ => Analysis::Edges(truthy, falsey),
+        }
+    }
+
+    fn legacy_precise_union_meet(
+        &self,
+        current: TypeId,
+        classes: &[String],
+        exact: bool,
+    ) -> Option<LegacyGuardFact> {
+        let mut survivors: Vec<String> = Vec::new();
+        let mut widened = false;
+        let mut met_any = false;
+        for class in classes {
+            match self.legacy_guard_meet(current, class, exact) {
+                LegacyGuardMeet::Keep => {
+                    met_any = true;
+                }
+                LegacyGuardMeet::Bot => {
+                    met_any = true;
+                }
+                LegacyGuardMeet::Widened => {
+                    met_any = true;
+                    widened = true;
+                }
+            }
+            if let Some(carrier) = self.typer.index.class_name_of(self.interner, current) {
+                match self.legacy_meet_narrowed(carrier, class, exact) {
+                    Some(LegacyGuardFact::Narrowed(c)) => {
+                        if !survivors.contains(&c) {
+                            survivors.push(c);
+                        }
+                    }
+                    Some(LegacyGuardFact::Widened) => widened = true,
+                    _ => {}
+                }
+            }
+        }
+        if widened {
+            return Some(LegacyGuardFact::Widened);
+        }
+        if !met_any {
+            return None;
+        }
+        match survivors.as_slice() {
+            [one] => Some(LegacyGuardFact::Narrowed(one.clone())),
+            [] => Some(LegacyGuardFact::Bot),
+            _ => None,
+        }
+    }
+
+    fn legacy_case_meet(&self, current: TypeId, condition: NodeId) -> CaseMeet {
+        let by_class = |name: &str| match self.legacy_guard_meet(current, name, false) {
+            LegacyGuardMeet::Keep => CaseMeet::Keep,
+            LegacyGuardMeet::Bot => CaseMeet::Bot,
+            LegacyGuardMeet::Widened => CaseMeet::Widened,
+        };
+        match self.ast.get(condition) {
+            Node::ConstantRead { .. } => {
+                match self.typer.class_operand(
+                    self.ast,
+                    condition,
+                    self.ast.get(condition).span(),
+                    crate::class_operand::OperandKind::CaseEq,
+                ) {
+                    crate::class_operand::OperandResolution::Resolved { class, .. } => {
+                        by_class(&class)
+                    }
+                    _ => CaseMeet::Unread,
+                }
+            }
+            Node::NilLit { .. } => by_class("NilClass"),
+            Node::TrueLit { .. } => by_class("TrueClass"),
+            Node::FalseLit { .. } => by_class("FalseClass"),
+            Node::IntegerLit { value, digits, .. } => match self.interner.get(current) {
+                Type::Constant(scalar) => {
+                    let equal = match scalar {
+                        Scalar::Int(got) => *value == Some(*got),
+                        Scalar::BigInt(got) => digits
+                            .as_deref()
+                            .is_some_and(|d| d == got)
+                            || value.is_some_and(|v| v.to_string() == *got),
+                        _ => false,
+                    };
+                    if equal {
+                        CaseMeet::Keep
+                    } else {
+                        CaseMeet::Bot
+                    }
+                }
+                _ => CaseMeet::Keep,
+            },
+            Node::Range { .. } => CaseMeet::Keep,
+            Node::RegexpLit { .. } => CaseMeet::Keep,
+            _ => CaseMeet::Unread,
+        }
+    }
+
+    fn legacy_case_covers(&self, current: TypeId, condition: NodeId) -> bool {
+        let carrier = self.typer.index.class_name_of(self.interner, current);
+        let by_class = |name: &str| {
+            carrier.is_some_and(|carrier| {
+                matches!(
+                    self.class_ordering(carrier, name),
+                    ClassOrdering::Subclass | ClassOrdering::Equal
+                )
+            })
+        };
+        match self.ast.get(condition) {
+            Node::ConstantRead { .. } => match self.typer.class_operand(
+                self.ast,
+                condition,
+                self.ast.get(condition).span(),
+                crate::class_operand::OperandKind::CaseEq,
+            ) {
+                crate::class_operand::OperandResolution::Resolved { class, .. } => by_class(&class),
+                _ => false,
+            },
+            Node::NilLit { .. } => by_class("NilClass"),
+            Node::TrueLit { .. } => by_class("TrueClass"),
+            Node::FalseLit { .. } => by_class("FalseClass"),
+            Node::IntegerLit { value, digits, .. } => match self.interner.get(current) {
+                Type::Constant(scalar) => match scalar {
+                    Scalar::Int(got) => *value == Some(*got),
+                    Scalar::BigInt(got) => digits
+                        .as_deref()
+                        .is_some_and(|d| d == got)
+                        || value.is_some_and(|v| v.to_string() == *got),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Legacy `guard_meet_precise` (`class_narrowing.rs`): what guarding a
+    /// precise carrier with `class_name` does to the class-narrowing fact.
+    fn legacy_guard_meet(&self, ty: TypeId, class_name: &str, exact: bool) -> LegacyGuardMeet {
+        if !matches!(
+            self.interner.get(ty),
+            Type::Constant(_) | Type::Nominal { .. } | Type::Tuple(_) | Type::HashShape(_, _)
+        ) {
+            return LegacyGuardMeet::Keep;
+        }
+        let Some(carrier) = self.typer.index.class_name_of(self.interner, ty) else {
+            return LegacyGuardMeet::Keep;
+        };
+        if exact {
+            return if carrier != class_name {
+                LegacyGuardMeet::Bot
+            } else {
+                LegacyGuardMeet::Keep
+            };
+        }
+        let ordering = self.class_ordering(carrier, class_name);
+        match self.interner.get(ty) {
+            Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_, _) => match ordering {
+                ClassOrdering::Subclass | ClassOrdering::Equal => LegacyGuardMeet::Keep,
+                ClassOrdering::Unknown => LegacyGuardMeet::Widened,
+                ClassOrdering::Disjoint | ClassOrdering::Superclass => LegacyGuardMeet::Bot,
+            },
+            _ => match ordering {
+                ClassOrdering::Disjoint => LegacyGuardMeet::Bot,
+                ClassOrdering::Unknown => LegacyGuardMeet::Widened,
+                _ => LegacyGuardMeet::Keep,
+            },
+        }
+    }
+
+    /// Legacy `narrow_nominal_to_class`: the meet of an existing `Narrowed`
+    /// fact against a new guard class.
+    fn legacy_meet_narrowed(
+        &self,
+        carrier: &str,
+        class_name: &str,
+        exact: bool,
+    ) -> Option<LegacyGuardFact> {
+        if carrier == class_name {
+            return Some(LegacyGuardFact::Narrowed(carrier.to_string()));
+        }
+        if exact {
+            return Some(LegacyGuardFact::Bot);
+        }
+        match self.class_ordering(carrier, class_name) {
+            ClassOrdering::Equal | ClassOrdering::Subclass => {
+                Some(LegacyGuardFact::Narrowed(carrier.to_string()))
+            }
+            ClassOrdering::Superclass => Some(LegacyGuardFact::Narrowed(class_name.to_string())),
+            ClassOrdering::Disjoint => Some(LegacyGuardFact::Bot),
+            ClassOrdering::Unknown => Some(LegacyGuardFact::Widened),
         }
     }
 
@@ -1198,28 +2054,28 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         exact: bool,
         mintable: bool,
         origin: NodeId,
+        legacy_guard: bool,
     ) -> Analysis {
         let prior_class = (slot.kind == SlotKind::Local)
             .then(|| scope.class_narrowing(&slot.name).map(str::to_string))
             .flatten();
         let prior_widened = slot.kind == SlotKind::Local
             && scope.class_guard_widened(&slot.name);
+        let prior_bot = slot.kind == SlotKind::Local && scope.has_local_bot_guard(&slot.name);
+        let prior_origins = (slot.kind == SlotKind::Local)
+            .then(|| scope.class_narrowing_origins(&slot.name).cloned())
+            .flatten();
+        let prior_assertion = (slot.kind == SlotKind::Local)
+            .then(|| scope.class_assertion(&slot.name).map(str::to_string))
+            .flatten();
+        let assertion_conflict = prior_assertion
+            .as_ref()
+            .is_some_and(|prior| prior != class_name);
         let truthy = self.narrow_class(slot.current, class_name, exact);
         let falsey = self.narrow_not_class(slot.current, class_name, exact);
         let truthy_scope = self.narrow_guarded_slot(scope, slot, truthy);
         let mut truthy_scope =
             self.record_bot_guard(truthy_scope, slot, truthy, &[class_name.to_string()]);
-        // A guard the ordering answers `:unknown` for WIDENS a precise
-        // binding to `Dynamic[top]` (narrowing.rb #533: "the guard destroyed
-        // the old knowledge"). The reference then never lets a later
-        // conjunct's narrowing manufacture diagnostics precision back out of
-        // that untyped — `y.is_a?(Unresolved) && y.is_a?(Integer)` reads `y`
-        // leniently in the body, so the oracle is silent where a plain
-        // `Integer` narrowing would fire (probed on the oracle; the gradual
-        // provenance machinery behind it is its own slice). The evaluator's
-        // approximation is the per-local poison it already owns: the widened
-        // binding keeps the honest `Dynamic[top]`, but dependent bare-local
-        // readers decline exactly as the reference's leniency declines.
         if slot.kind == SlotKind::Local
             && !matches!(
                 self.interner.get(slot.current),
@@ -1229,30 +2085,111 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         {
             truthy_scope = truthy_scope.with_declined_local(&slot.name);
         }
+        let mut falsey_scope = self.narrow_guarded_slot(scope, slot, falsey);
         if slot.kind == SlotKind::Local {
-            if prior_widened {
-                truthy_scope = truthy_scope.with_widened_class_guard(&slot.name);
-            } else if let Some(prior_class) = prior_class {
-                if !matches!(self.interner.get(truthy), Type::Bottom) {
-                    truthy_scope = truthy_scope.preserve_class_narrowing(&slot.name, &prior_class);
-                }
-            } else if mintable && matches!(
-                self.interner.get(slot.current),
-                Type::Dynamic(_) | Type::Top
-            ) && matches!(self.interner.get(truthy), Type::Nominal { .. })
-            {
-                truthy_scope = truthy_scope.with_class_narrowing(&slot.name, class_name, origin);
-            } else if !matches!(
-                self.interner.get(slot.current),
-                Type::Dynamic(_) | Type::Top | Type::Bottom
-            ) && matches!(self.interner.get(truthy), Type::Dynamic(_))
-            {
-                truthy_scope = truthy_scope.with_widened_class_guard(&slot.name);
+            let class_names = [class_name.to_string()];
+            if !legacy_guard {
+                let restore = |edge: Scope| {
+                    let edge = edge.without_local_class_fact(&slot.name);
+                    if prior_bot {
+                        edge.with_bot_guard_classes(
+                            BotGuardSubject::Local,
+                            &slot.name,
+                            &class_names,
+                        )
+                    } else if prior_widened {
+                        edge.with_widened_class_guard(&slot.name)
+                    } else if let Some(prior) = prior_class.as_deref() {
+                        edge.restore_class_narrowing_preserved(
+                            &slot.name,
+                            prior,
+                            prior_origins.as_ref(),
+                        )
+                    } else {
+                        edge
+                    }
+                };
+                truthy_scope = restore(truthy_scope);
+                falsey_scope = restore(falsey_scope);
+                return Analysis::Edges(
+                    truthy_scope.without_class_assertions(),
+                    falsey_scope.without_class_assertions(),
+                );
             }
+            if prior_bot {
+                truthy_scope = truthy_scope
+                    .with_bot_guard_classes(BotGuardSubject::Local, &slot.name, &class_names);
+            } else if prior_widened {
+                truthy_scope = truthy_scope.with_widened_class_guard(&slot.name);
+            } else {
+                match self.legacy_guard_meet(slot.current, class_name, exact) {
+                    LegacyGuardMeet::Bot => {
+                        truthy_scope = truthy_scope.with_bot_guard_classes(
+                            BotGuardSubject::Local,
+                            &slot.name,
+                            &class_names,
+                        );
+                    }
+                    LegacyGuardMeet::Widened => {
+                        truthy_scope = truthy_scope.with_widened_class_guard(&slot.name);
+                    }
+                    LegacyGuardMeet::Keep if assertion_conflict => {}
+                    LegacyGuardMeet::Keep => {
+                        if let Some(prior) = prior_class.clone() {
+                            match self.legacy_meet_narrowed(&prior, class_name, exact) {
+                                Some(LegacyGuardFact::Narrowed(class)) => {
+                                    truthy_scope = truthy_scope.restore_class_narrowing(
+                                        &slot.name,
+                                        &class,
+                                        origin,
+                                        prior_origins.as_ref(),
+                                    );
+                                }
+                                Some(LegacyGuardFact::Bot) => {
+                                    truthy_scope = truthy_scope.with_bot_guard_classes(
+                                        BotGuardSubject::Local,
+                                        &slot.name,
+                                        &class_names,
+                                    );
+                                }
+                                Some(LegacyGuardFact::Widened) => {
+                                    truthy_scope =
+                                        truthy_scope.with_widened_class_guard(&slot.name);
+                                }
+                                None => {}
+                            }
+                        } else if mintable
+                            && (matches!(
+                                self.interner.get(slot.current),
+                                Type::Dynamic(_) | Type::Top
+                            ) || (prior_assertion.as_deref() == Some(class_name)
+                                && self
+                                    .typer
+                                    .index
+                                    .class_name_of(self.interner, slot.current)
+                                    == Some(class_name)))
+                        {
+                            truthy_scope =
+                                truthy_scope.with_class_narrowing(&slot.name, class_name, origin);
+                        }
+                    }
+                }
+            }
+            if prior_bot {
+                falsey_scope = falsey_scope
+                    .with_bot_guard_classes(BotGuardSubject::Local, &slot.name, &class_names);
+            } else if prior_widened {
+                falsey_scope = falsey_scope.with_widened_class_guard(&slot.name);
+            } else if let Some(prior) = prior_class {
+                falsey_scope = falsey_scope.restore_class_narrowing_preserved(
+                    &slot.name,
+                    &prior,
+                    prior_origins.as_ref(),
+                );
+            }
+            truthy_scope = truthy_scope.with_class_assertion(&slot.name, class_name);
+            falsey_scope = falsey_scope.without_class_assertions();
         }
-        let falsey_scope = self.narrow_guarded_slot(scope, slot, falsey);
-        let falsey_scope =
-            self.record_bot_guard(falsey_scope, slot, falsey, &[class_name.to_string()]);
         Analysis::Edges(truthy_scope, falsey_scope)
     }
 
@@ -1317,7 +2254,16 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 let Some(slot) = self.predicate_receiver_slot(arg, scope, SlotMask::CLASS_GUARD) else {
                     return Analysis::Identity;
                 };
-                self.class_slot_scopes(scope, &slot, &class_name, false, false, node)
+                self.class_slot_scopes(
+                    scope,
+                    &slot,
+                    &class_name,
+                    false,
+                    false,
+                    node,
+                    matches!(self.ast.get(arg), Node::LocalVariableRead { .. })
+                        && !self.ast.paren_unwrapped(arg),
+                )
             }
         }
     }
@@ -1335,7 +2281,15 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 name: local_name.to_string(),
                 current,
             };
-            return self.class_slot_scopes(scope, &slot, &class_name, false, false, receiver);
+            return self.class_slot_scopes(
+                scope,
+                &slot,
+                &class_name,
+                false,
+                false,
+                receiver,
+                true,
+            );
         }
         if self.regexp_literal(receiver) {
             let narrowed = self.regexp_case_equality_type(current);
@@ -1386,7 +2340,8 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let (truthy_left, falsey_left, left_supported) = self.analysed_edges(left, scope);
         let (truthy_right, falsey_right, right_supported) =
             self.analysed_edges(right, &falsey_left);
-        Analysis::Edges(truthy_left.join(&truthy_right, self.interner), falsey_right)
+        let truthy = truthy_left.join(&truthy_right, self.interner);
+        self.legacy_or_class_guard_edges(left, right, scope, truthy, falsey_right)
             .with_support(left_supported && right_supported)
     }
 

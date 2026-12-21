@@ -299,6 +299,10 @@ struct ScopeFields {
     guard_records: Bindings<GuardKey>,
     bot_guard_classes: HashMap<BotGuardKey, Vector<Name>>,
     class_narrowings: HashMap<Name, Name>,
+    class_assertions: HashMap<Name, Name>,
+    chain_class_narrowings: HashMap<ChainKey, Name>,
+    chain_class_origins: HashMap<ChainKey, NodeId>,
+    chain_class_guards: HashMap<ChainKey, NodeId>,
     class_narrowing_origins: HashMap<Name, HashSet<NodeId>>,
     widened_class_guards: HashSet<Name>,
     // ADR-0038/0047: one unmodelled incoming edge poisons dependent evidence.
@@ -316,14 +320,14 @@ struct ScopeFields {
 #[derive(Clone, Debug)]
 pub struct Scope {
     interner_uid: u64,
-    fields: ScopeFields,
+    fields: Rc<ScopeFields>,
 }
 
 impl Scope {
     pub(crate) fn new(types: &Interner) -> Self {
         Self {
             interner_uid: types.uid(),
-            fields: ScopeFields::default(),
+            fields: Rc::new(ScopeFields::default()),
         }
     }
 
@@ -448,13 +452,13 @@ impl Scope {
         if bindings.is_empty() {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         for (name, ty) in bindings {
             fields.locals.insert(Name::from(name.as_str()), *ty);
         }
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -500,31 +504,31 @@ impl Scope {
     }
 
     pub(crate) fn with_collection_class(&self, name: &str, class: &'static str) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.collection_classes.insert(name.into(), class);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
     pub(crate) fn without_collection_classes(&self) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.collection_classes.clear();
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
     pub(crate) fn with_collection_locals_declined(&self) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .declined_locals
             .extend(fields.collection_classes.keys().cloned());
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -535,7 +539,7 @@ impl Scope {
         if self.construction_fact(name, fact) {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .construction_facts
             .entry(name.into())
@@ -543,7 +547,7 @@ impl Scope {
             .insert(fact);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -566,7 +570,7 @@ impl Scope {
 
     fn bind_local(&self, name: &str, ty: TypeId, keep_marks: bool) -> Self {
         let name: Name = name.into();
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let names = vec![name.clone()];
         ScopeFields::invalidate_rebound_locals(
             &mut fields,
@@ -577,7 +581,7 @@ impl Scope {
         fields.locals.insert(name, ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -597,7 +601,7 @@ impl Scope {
 
     fn bind_ivar(&self, name: &str, ty: TypeId, pre_guard: Option<TypeId>) -> Self {
         let name: Name = name.into();
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let var = Var::Ivar(name.clone());
         fields.indexed_narrowings.retain(|key, _| {
             key.receiver != var
@@ -623,7 +627,7 @@ impl Scope {
         fields.ivars.insert(name, ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -631,16 +635,16 @@ impl Scope {
     /// writes the narrowing analyser threads. A global write drops any guard
     /// record for the same variable; a guard edge uses `with_guarded_global`.
     pub(crate) fn with_cvar(&self, name: &str, ty: TypeId) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.cvars.insert(name.into(), ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
     pub(crate) fn with_global(&self, name: &str, ty: TypeId) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let name: Name = name.into();
         fields.declaration_sourced.sourced.remove(&Var::Global(name.clone()));
         fields
@@ -652,7 +656,7 @@ impl Scope {
         fields.globals.insert(name, ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -664,11 +668,11 @@ impl Scope {
         if !self.fields.globals.contains_key(name) {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.globals.remove(name);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -714,11 +718,11 @@ impl Scope {
         if !self.match_globals_bound() {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.globals.retain(|name, _| !is_match_data_global(name));
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -730,7 +734,7 @@ impl Scope {
             return self.clone();
         }
         let untyped = types.untyped();
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         for (name, ty) in fields.globals.iter_mut() {
             if is_match_data_global(name) {
                 *ty = untyped;
@@ -738,7 +742,7 @@ impl Scope {
         }
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -761,7 +765,7 @@ impl Scope {
             return self.clone();
         }
         let untyped = types.untyped();
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         for name in names {
             if fields.globals.contains_key(*name) {
                 fields.globals.insert((*name).into(), untyped);
@@ -769,7 +773,7 @@ impl Scope {
         }
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -777,11 +781,11 @@ impl Scope {
     /// runs in on a method, class or file body's entry scope. Every scope
     /// derived from it, a block's included, runs in that frame.
     pub(crate) fn with_match_frame(&self, frame: std::rc::Rc<MatchFrame>) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.match_frame = Some(frame);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -829,11 +833,11 @@ impl Scope {
         if !self.fields.guard_records.contains_key(&key) {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.guard_records.remove(&key);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -851,7 +855,7 @@ impl Scope {
         if self.fields.guard_records.is_empty() {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let records: Vec<(GuardKey, TypeId)> = fields
             .guard_records
             .iter()
@@ -882,7 +886,7 @@ impl Scope {
         fields.guard_records.clear();
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -895,7 +899,7 @@ impl Scope {
         pre_guard: TypeId,
         record: bool,
     ) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let name: Name = name.into();
         fields.declaration_sourced.sourced.remove(&Var::Global(name.clone()));
         let key = GuardKey::Global(name.clone());
@@ -912,14 +916,14 @@ impl Scope {
         fields.globals.insert(name, ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
     /// `Scope#with_constant_narrowing`, keyed by the reference's spelling key
     /// (a rooted path keeps its leading `::`).
     pub(crate) fn with_constant_narrowing(&self, key: &str, ty: TypeId, pre_guard: TypeId) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let key: Name = key.into();
         let guard = GuardKey::Constant(key.clone());
         if !fields.guard_records.contains_key(&guard) {
@@ -931,7 +935,7 @@ impl Scope {
         fields.constant_narrowings.insert(key, ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -943,13 +947,13 @@ impl Scope {
         name: &str,
         class_names: &[String],
     ) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let key = kind.key(name);
         let classes = class_names.iter().map(|name| Name::from(name.as_str())).collect();
         fields.bot_guard_classes.insert(key, classes);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -963,6 +967,190 @@ impl Scope {
         self.fields.class_narrowings.get(name).map(|name| name.as_ref())
     }
 
+    pub(crate) fn class_assertion(&self, name: &str) -> Option<&str> {
+        self.fields.class_assertions.get(name).map(|name| name.as_ref())
+    }
+
+    pub(crate) fn with_class_assertion(&self, name: &str, class_name: &str) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields
+            .class_assertions
+            .insert(name.into(), class_name.into());
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn without_class_assertions(&self) -> Self {
+        if self.fields.class_assertions.is_empty() {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.class_assertions.clear();
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn chain_class_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+    ) -> Option<&str> {
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        self.fields.chain_class_narrowings.get(&key).map(|name| name.as_ref())
+    }
+
+    pub(crate) fn with_chain_class_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+        class_name: &str,
+    ) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields.chain_class_narrowings.insert(
+            ChainKey {
+                receiver: receiver_kind.var(receiver_name),
+                method: method_name.into(),
+            },
+            class_name.into(),
+        );
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn chain_class_origin(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+    ) -> Option<NodeId> {
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        self.fields.chain_class_origins.get(&key).copied()
+    }
+
+    pub(crate) fn with_chain_class_narrowing_origin(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+        origin: NodeId,
+    ) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields.chain_class_origins.insert(
+            ChainKey {
+                receiver: receiver_kind.var(receiver_name),
+                method: method_name.into(),
+            },
+            origin,
+        );
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn chain_class_guard(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+    ) -> Option<NodeId> {
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        self.fields.chain_class_guards.get(&key).copied()
+    }
+
+    pub(crate) fn with_chain_class_guard(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+        origin: NodeId,
+    ) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields.chain_class_guards.insert(
+            ChainKey {
+                receiver: receiver_kind.var(receiver_name),
+                method: method_name.into(),
+            },
+            origin,
+        );
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn has_chain_class_narrowing_rooted_at_local(&self, name: &str) -> bool {
+        self.fields
+            .chain_class_narrowings
+            .keys()
+            .any(|key| matches!(&key.receiver, Var::Local(local) if local.as_ref() == name))
+    }
+
+    pub(crate) fn without_chain_class_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+    ) -> Self {
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        if !self.fields.chain_class_narrowings.contains_key(&key)
+            && !self.fields.chain_class_origins.contains_key(&key)
+        {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.chain_class_narrowings.remove(&key);
+        fields.chain_class_origins.remove(&key);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn without_chain_class_narrowings_for(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+    ) -> Self {
+        let receiver = receiver_kind.var(receiver_name);
+        if !self
+            .fields
+            .chain_class_narrowings
+            .keys()
+            .any(|key| key.receiver == receiver)
+        {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields
+            .chain_class_narrowings
+            .retain(|key, _| key.receiver != receiver);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
     pub(crate) fn class_narrowing_origins(&self, name: &str) -> Option<&HashSet<NodeId>> {
         self.fields.class_narrowing_origins.get(name)
     }
@@ -973,7 +1161,7 @@ impl Scope {
         class_name: &str,
         origin: NodeId,
     ) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .class_narrowings
             .insert(name.into(), class_name.into());
@@ -983,30 +1171,177 @@ impl Scope {
         fields.widened_class_guards.remove(name);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// A mutation drops only the `Narrowed` class fact (legacy
+    /// `kill_cenv_narrowed`); `Bot` and `Widened` have no carrier to widen.
+    /// Legacy block/loop/begin boundary: `Narrowed` locals and every chain
+    /// fact do not cross; `Bot` and `Widened` survive (they suppress on both
+    /// sides of the boundary).
+    pub(crate) fn without_chain_class_narrowings_rooted_at_local(&self, name: &str) -> Self {
+        let has = self
+            .fields
+            .chain_class_narrowings
+            .keys()
+            .any(|key| matches!(&key.receiver, Var::Local(local) if local.as_ref() == name));
+        if !has {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields
+            .chain_class_narrowings
+            .retain(|key, _| !matches!(&key.receiver, Var::Local(local) if local.as_ref() == name));
+        fields
+            .chain_class_origins
+            .retain(|key, _| !matches!(&key.receiver, Var::Local(local) if local.as_ref() == name));
+        fields
+            .chain_class_guards
+            .retain(|key, _| !matches!(&key.receiver, Var::Local(local) if local.as_ref() == name));
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// Keep only class facts that existed identically in `entry`: a Logical
+    /// expression or a `case` arm never lets a newly minted fact escape.
+    pub(crate) fn retain_class_facts_from(&self, entry: &Self) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields.class_narrowings.retain(|name, class| {
+            entry.fields.class_narrowings.get(name) == Some(class)
+        });
+        fields.class_narrowing_origins.retain(|name, origins| {
+            entry.fields.class_narrowing_origins.get(name) == Some(origins)
+        });
+        fields.chain_class_narrowings.retain(|key, class| {
+            entry.fields.chain_class_narrowings.get(key) == Some(class)
+        });
+        fields.chain_class_origins.retain(|key, origin| {
+            entry.fields.chain_class_origins.get(key) == Some(origin)
+        });
+        fields.chain_class_guards.retain(|key, origin| {
+            entry.fields.chain_class_guards.get(key) == Some(origin)
+        });
+        fields.widened_class_guards.retain(|name| {
+            entry.fields.widened_class_guards.contains(name)
+        });
+        fields.bot_guard_classes.retain(|key, classes| {
+            entry.fields.bot_guard_classes.get(key) == Some(classes)
+        });
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn without_narrowed_class_facts_and_chains(&self) -> Self {
+        if self.fields.class_narrowings.is_empty()
+            && self.fields.class_narrowing_origins.is_empty()
+            && self.fields.chain_class_narrowings.is_empty()
+            && self.fields.chain_class_origins.is_empty()
+        {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.class_narrowings.clear();
+        fields.class_narrowing_origins.clear();
+        fields.chain_class_narrowings.clear();
+        fields.chain_class_origins.clear();
+        fields.chain_class_guards.clear();
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn without_local_class_fact(&self, name: &str) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields.class_narrowings.remove(name);
+        fields.class_narrowing_origins.remove(name);
+        fields.widened_class_guards.remove(name);
+        fields.bot_guard_classes.remove(&BotGuardKey::Local(name.into()));
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn without_narrowed_class_fact(&self, name: &str) -> Self {
+        if !self.fields.class_narrowings.contains_key(name) {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.class_narrowings.remove(name);
+        fields.class_narrowing_origins.remove(name);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
         }
     }
 
     pub(crate) fn preserve_class_narrowing(&self, name: &str, class_name: &str) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .class_narrowings
             .insert(name.into(), class_name.into());
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn restore_class_narrowing_preserved(
+        &self,
+        name: &str,
+        class_name: &str,
+        prior_origins: Option<&HashSet<NodeId>>,
+    ) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields
+            .class_narrowings
+            .insert(name.into(), class_name.into());
+        if let Some(origins) = prior_origins {
+            fields.class_narrowing_origins.insert(name.into(), origins.clone());
+        }
+        fields.widened_class_guards.remove(name);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    pub(crate) fn restore_class_narrowing(
+        &self,
+        name: &str,
+        class_name: &str,
+        origin: NodeId,
+        prior_origins: Option<&HashSet<NodeId>>,
+    ) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields
+            .class_narrowings
+            .insert(name.into(), class_name.into());
+        let mut origins = prior_origins.cloned().unwrap_or_default();
+        origins.insert(origin);
+        fields.class_narrowing_origins.insert(name.into(), origins);
+        fields.widened_class_guards.remove(name);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
         }
     }
 
     pub(crate) fn with_guard_evidence_from(&self, source: &Self) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.bot_guard_classes = source.fields.bot_guard_classes.clone();
         fields.class_narrowings = source.fields.class_narrowings.clone();
         fields.class_narrowing_origins = source.fields.class_narrowing_origins.clone();
         fields.widened_class_guards = source.fields.widened_class_guards.clone();
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1015,12 +1350,12 @@ impl Scope {
     }
 
     pub(crate) fn with_widened_class_guard(&self, name: &str) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.class_narrowings.remove(name);
         fields.widened_class_guards.insert(name.into());
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1032,7 +1367,7 @@ impl Scope {
         method_name: &str,
         ty: TypeId,
     ) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.method_chain_narrowings.insert(
             ChainKey {
                 receiver: receiver_kind.var(receiver_name),
@@ -1042,7 +1377,7 @@ impl Scope {
         );
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1062,13 +1397,16 @@ impl Scope {
         {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .method_chain_narrowings
             .retain(|key, _| key.receiver != receiver);
+        fields
+            .chain_class_narrowings
+            .retain(|key, _| key.receiver != receiver);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1081,13 +1419,13 @@ impl Scope {
         key: &Scalar,
         ty: TypeId,
     ) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .indexed_narrowings
             .insert(IndexedKey::new(receiver_kind, receiver_name, key), ty);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1105,11 +1443,11 @@ impl Scope {
         if !self.fields.indexed_narrowings.contains_key(&lookup) {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.indexed_narrowings.remove(&lookup);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1129,13 +1467,13 @@ impl Scope {
         {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields
             .indexed_narrowings
             .retain(|key, _| key.receiver != receiver);
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1184,7 +1522,7 @@ impl Scope {
         if !self.has_indexed_or_chain_facts() {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.indexed_narrowings.retain(|key, ty| {
             raise_scopes
                 .iter()
@@ -1197,18 +1535,18 @@ impl Scope {
         });
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
     /// ADR-0038's decline bit. S4 sets it when evaluation reaches a construct
     /// outside the straight-line/branch core rather than inventing its edges.
     pub(crate) fn with_declined(&self) -> Self {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.declined = true;
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1229,11 +1567,11 @@ impl Scope {
         if self.local_declined(name) {
             return self.clone();
         }
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         fields.declined_locals.insert(name.into());
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1244,7 +1582,7 @@ impl Scope {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut fields = self.fields.clone();
+        let mut fields = (*self.fields).clone();
         let before = fields.declined_locals.len();
         for name in names {
             let name = name.as_ref();
@@ -1257,7 +1595,7 @@ impl Scope {
         }
         Self {
             interner_uid: self.interner_uid,
-            fields,
+            fields: Rc::new(fields),
         }
     }
 
@@ -1266,7 +1604,7 @@ impl Scope {
         self.assert_same_unit(other, types);
         Self {
             interner_uid: self.interner_uid,
-            fields: self.fields.build_joined_scope(&other.fields, types),
+            fields: Rc::new(self.fields.build_joined_scope(&other.fields, types)),
         }
     }
 
@@ -1282,7 +1620,7 @@ impl Scope {
             .inject_missing_locals(&self.fields.locals, types.nil());
         Self {
             interner_uid: self.interner_uid,
-            fields: left.build_joined_scope(&right, types),
+            fields: Rc::new(left.build_joined_scope(&right, types)),
         }
     }
 
@@ -1396,6 +1734,26 @@ impl ScopeFields {
                 &other.class_narrowings,
                 |a, b| (a == b).then(|| a.clone()),
             ),
+            class_assertions: intersect_map(
+                &self.class_assertions,
+                &other.class_assertions,
+                |a, b| (a == b).then(|| a.clone()),
+            ),
+            chain_class_narrowings: intersect_map(
+                &self.chain_class_narrowings,
+                &other.chain_class_narrowings,
+                |a, b| (a == b).then(|| a.clone()),
+            ),
+            chain_class_origins: intersect_map(
+                &self.chain_class_origins,
+                &other.chain_class_origins,
+                |a, b| Some(if a <= b { *a } else { *b }),
+            ),
+            chain_class_guards: intersect_map(
+                &self.chain_class_guards,
+                &other.chain_class_guards,
+                |a, b| Some(if a <= b { *a } else { *b }),
+            ),
             class_narrowing_origins: intersect_map(
                 &self.class_narrowing_origins,
                 &other.class_narrowing_origins,
@@ -1454,6 +1812,15 @@ impl ScopeFields {
         fields
             .method_chain_narrowings
             .retain(|key, _| !missing_var(&key.receiver));
+        fields
+            .chain_class_narrowings
+            .retain(|key, _| !missing_var(&key.receiver));
+        fields
+            .chain_class_origins
+            .retain(|key, _| !missing_var(&key.receiver));
+        fields
+            .chain_class_guards
+            .retain(|key, _| !missing_var(&key.receiver));
         for name in names {
             let local = Var::Local(name.clone());
             if !keep_marks {
@@ -1477,6 +1844,7 @@ impl ScopeFields {
                 fields.class_narrowings.remove(name);
                 fields.class_narrowing_origins.remove(name);
                 fields.widened_class_guards.remove(name);
+                fields.class_assertions.remove(name);
             }
             fields.published_constant_sourced.remove(&local);
             fields.local_origins.remove(name);

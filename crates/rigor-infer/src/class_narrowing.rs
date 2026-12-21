@@ -27,7 +27,7 @@ impl<'i> Typer<'i> {
     /// `::URI::HTTP` all render `for URI::HTTP` on the reference.
     ///
     /// [`SourceIndex::constant_shadowed`]: crate::SourceIndex::constant_shadowed
-    fn resolved_static_constant(
+    pub(crate) fn resolved_static_constant(
         &self,
         ast: &LoweredAst,
         id: NodeId,
