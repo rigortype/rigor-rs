@@ -692,8 +692,8 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         };
         let truthy = self.narrow_truthy(current);
         let falsey = self.narrow_falsey(current);
-        let mut truthy_scope = scope.with_local(name, truthy);
-        let mut falsey_scope = scope.with_local(name, falsey);
+        let mut truthy_scope = scope.with_narrowed_local(name, truthy);
+        let mut falsey_scope = scope.with_narrowed_local(name, falsey);
         let prior_bot = scope.has_local_bot_guard(name);
         let prior_widened = scope.class_guard_widened(name);
         let prior_class = scope.class_narrowing(name).map(str::to_string);
@@ -1102,8 +1102,8 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         } else {
             (negative, positive)
         };
-        let mut truthy_scope = scope.with_local(&name, truthy);
-        let mut falsey_scope = scope.with_local(&name, falsey);
+        let mut truthy_scope = scope.with_narrowed_local(&name, truthy);
+        let mut falsey_scope = scope.with_narrowed_local(&name, falsey);
         let nil_literal = matches!(literal, Scalar::Nil);
         if nil_literal {
             if equality == "==" {
@@ -1692,45 +1692,44 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                         }
                         (false, _) => {}
                     }
-                } else if {
+                } else {
                     let current = entry.local(&name).unwrap_or(self.interner.untyped());
-                    mintable
-                        && classes.len() == 1
-                        && matches!(self.interner.get(current), Type::Dynamic(_) | Type::Top)
-                } {
-                    let class = classes[0].clone();
-                    truthy = truthy.restore_class_narrowing(
-                        &name,
-                        &class,
-                        left,
-                        prior_origins.as_ref(),
+                    let is_dynamic = matches!(
+                        self.interner.get(current),
+                        Type::Dynamic(_) | Type::Top
                     );
-                } else if let Some(fact) = {
-                    let current = entry.local(&name).unwrap_or(self.interner.untyped());
-                    if matches!(self.interner.get(current), Type::Dynamic(_) | Type::Top) {
+                    if mintable && classes.len() == 1 && is_dynamic {
+                        let class = classes[0].clone();
+                        truthy = truthy.restore_class_narrowing(
+                            &name,
+                            &class,
+                            left,
+                            prior_origins.as_ref(),
+                        );
+                    } else if let Some(fact) = if is_dynamic {
                         None
                     } else {
                         self.legacy_precise_union_meet(current, &classes, exact)
-                    }
-                } {
-                    match fact {
-                        LegacyGuardFact::Widened => {
-                            truthy = truthy.with_widened_class_guard(&name);
-                        }
-                        LegacyGuardFact::Bot => {
-                            truthy = truthy.with_bot_guard_classes(
-                                BotGuardSubject::Local,
-                                &name,
-                                &classes,
-                            );
-                        }
-                        LegacyGuardFact::Narrowed(c) => {
-                            if mintable {
-                                truthy = truthy.restore_class_narrowing_preserved(
+                    } {
+                        match fact {
+                            LegacyGuardFact::Widened => {
+                                truthy = truthy.with_widened_class_guard(&name);
+                            }
+                            LegacyGuardFact::Bot => {
+                                truthy = truthy.with_bot_guard_classes(
+                                    BotGuardSubject::Local,
                                     &name,
-                                    &c,
-                                    prior_origins.as_ref(),
+                                    &classes,
                                 );
+                            }
+                            LegacyGuardFact::Narrowed(c) => {
+                                if mintable {
+                                    truthy = truthy.restore_class_narrowing_preserved(
+                                        &name,
+                                        &c,
+                                        prior_origins.as_ref(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2060,6 +2059,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     }
 
     /// `[truthy, falsey]` for a class guard over one slot (`class_slot_scopes`).
+    #[allow(clippy::too_many_arguments)]
     fn class_slot_scopes(
         &mut self,
         scope: &Scope,
@@ -2307,7 +2307,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         }
         if self.regexp_literal(receiver) {
             let narrowed = self.regexp_case_equality_type(current);
-            return Analysis::Edges(scope.with_local(local_name, narrowed), scope.clone());
+            return Analysis::Edges(scope.with_narrowed_local(local_name, narrowed), scope.clone());
         }
         if matches!(self.ast.get(receiver), Node::IntegerLit { .. })
             && self.integer_rooted_type(current)
@@ -2319,8 +2319,8 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         };
         let narrowed = self.narrow_class(current, &target_class, false);
         Analysis::Edges(
-            scope.with_local(local_name, narrowed),
-            scope.with_local(local_name, current),
+            scope.with_narrowed_local(local_name, narrowed),
+            scope.with_narrowed_local(local_name, current),
         )
     }
 
@@ -2750,7 +2750,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     ) -> Scope {
         match slot.kind {
             SlotKind::Local => {
-                let narrowed = scope.with_local(&slot.name, ty);
+                let narrowed = scope.with_narrowed_local(&slot.name, ty);
                 // A narrowing derives from the binding it reads, so it cannot
                 // vouch for a local an earlier edge already could not: the
                 // per-local poison rides the narrowed binding. This is what

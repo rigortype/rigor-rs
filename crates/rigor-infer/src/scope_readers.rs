@@ -104,20 +104,22 @@ pub fn scope_readings_with_flow(
     let mut coarse_locals_by_scope = HashMap::new();
     let position = position_allowed_nodes(ast);
     let parents = node_parents(ast);
-    let widened_spans: Vec<(rigor_parse::Span, Vec<String>)> = ast
-        .iter()
-        .filter_map(|(id, _)| {
-            let widened = ast.closure_widened_names(id);
-            (!widened.is_empty()).then(|| (ast.get(id).span(), widened.to_vec()))
-        })
-        .collect();
-    let bound_spans: Vec<(rigor_parse::Span, Vec<String>)> = ast
-        .iter()
-        .filter_map(|(id, _)| {
-            let bound = ast.closure_bound_names(id);
-            (!bound.is_empty()).then(|| (ast.get(id).span(), bound.to_vec()))
-        })
-        .collect();
+    let closure_spans = ClosureShadowSpans {
+        widened: ast
+            .iter()
+            .filter_map(|(id, _)| {
+                let widened = ast.closure_widened_names(id);
+                (!widened.is_empty()).then(|| (ast.get(id).span(), widened.to_vec()))
+            })
+            .collect(),
+        bound: ast
+            .iter()
+            .filter_map(|(id, _)| {
+                let bound = ast.closure_bound_names(id);
+                (!bound.is_empty()).then(|| (ast.get(id).span(), bound.to_vec()))
+            })
+            .collect(),
+    };
     let dead_arm_scopes: Vec<(rigor_parse::Span, crate::Scope)> = {
         let mut out = Vec::new();
         let mut narrowing = crate::narrowing::Narrowing::new(ast, typer, interner);
@@ -304,9 +306,6 @@ pub fn scope_readings_with_flow(
                                     ast,
                                     *receiver,
                                     scope,
-                                    receiver_type,
-                                    typer,
-                                    interner,
                                     &position,
                                 ) {
                                     class_narrowing.calls.insert(id, class_name);
@@ -320,8 +319,7 @@ pub fn scope_readings_with_flow(
                                     receiver_type,
                                     typer,
                                     interner,
-                                    &widened_spans,
-                                    &bound_spans,
+                                    &closure_spans,
                                 ) {
                                     collection_shapes.insert(id, CollSnap { class, carrier });
                                 }
@@ -516,10 +514,10 @@ fn class_scope_bodies(ast: &LoweredAst) -> Vec<ClassScopeBody> {
     scopes
 }
 
-fn class_scope_for_site<'a>(
-    scopes: &'a [ClassScopeBody],
+fn class_scope_for_site(
+    scopes: &[ClassScopeBody],
     site: rigor_parse::Span,
-) -> Option<&'a ClassScopeBody> {
+) -> Option<&ClassScopeBody> {
     scopes
         .iter()
         .filter(|scope| scope.span.0 <= site.0 && site.1 <= scope.span.1)
@@ -545,9 +543,6 @@ fn narrowed_class_name(
     ast: &LoweredAst,
     receiver: NodeId,
     scope: &crate::Scope,
-    receiver_type: TypeId,
-    typer: &Typer<'_>,
-    interner: &Interner,
     position: &HashMap<NodeId, (bool, bool)>,
 ) -> Option<String> {
     if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
@@ -582,7 +577,6 @@ fn narrowed_class_name(
         }
         return None;
     }
-    let _ = (receiver_type, typer, interner);
     None
 }
 
@@ -643,6 +637,11 @@ fn legacy_receiver_kind(
     }
 }
 
+struct ClosureShadowSpans {
+    widened: Vec<(rigor_parse::Span, Vec<String>)>,
+    bound: Vec<(rigor_parse::Span, Vec<String>)>,
+}
+
 fn collection_carrier(
     ast: &LoweredAst,
     receiver: NodeId,
@@ -650,8 +649,7 @@ fn collection_carrier(
     carrier: TypeId,
     typer: &Typer<'_>,
     interner: &Interner,
-    widened_spans: &[(rigor_parse::Span, Vec<String>)],
-    bound_spans: &[(rigor_parse::Span, Vec<String>)],
+    closure_spans: &ClosureShadowSpans,
 ) -> Option<(&'static str, TypeId)> {
     let Node::LocalVariableRead { name, .. } = ast.get(receiver) else {
         return None;
@@ -660,14 +658,14 @@ fn collection_carrier(
         return None;
     }
     let site_span = ast.get(receiver).span();
-    if widened_spans.iter().any(|(span, names)| {
+    if closure_spans.widened.iter().any(|(span, names)| {
         span.0 <= site_span.0
             && site_span.1 <= span.1
             && names.iter().any(|widened| widened == name)
     }) {
         return None;
     }
-    if bound_spans.iter().any(|(span, names)| {
+    if closure_spans.bound.iter().any(|(span, names)| {
         span.0 <= site_span.0
             && site_span.1 <= span.1
             && names.iter().any(|bound| bound == name)
@@ -853,14 +851,12 @@ fn position_allowed_nodes(ast: &LoweredAst) -> HashMap<NodeId, (bool, bool)> {
                 push(&mut stack, *value, false, false);
             }
             Node::MultiWrite {
-                targets,
                 value,
                 target_exprs,
                 ..
             } => {
                 let child_stmt = stmt_pos && !matches!(ast.get(*value), Node::If { .. });
                 push(&mut stack, *value, allowed, child_stmt);
-                let _ = targets;
                 for &expr in target_exprs {
                     push(&mut stack, expr, allowed, false);
                 }

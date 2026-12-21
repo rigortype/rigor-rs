@@ -1594,36 +1594,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
 
         let mut fresh_writes = HashSet::new();
-        let mut collection_writes = 0;
         for (write_span, name) in
             crate::flow_writes::writes_within(&self.flow_writes, span)
         {
-            if span.0 <= write_span.0 && write_span.1 <= span.1 {
-                if scope.collection_class(name).is_some() {
-                    collection_writes += 1;
-                } else {
-                    fresh_writes.insert(name.as_str());
-                }
-            }
-        }
-        let mut bound_collection_writes = 0;
-        for (_, candidate) in self.ast.iter() {
-            let candidate_span = candidate.span();
-            if candidate_span == span
-                || span.0 > candidate_span.0
-                || candidate_span.1 > span.1
+            if span.0 <= write_span.0 && write_span.1 <= span.1
+                && scope.collection_class(name).is_none()
             {
-                continue;
-            }
-            if let Node::BeginRescue { clauses, .. } = candidate {
-                bound_collection_writes += clauses
-                    .iter()
-                    .filter_map(|clause| clause.bound_name.as_deref())
-                    .filter(|name| scope.collection_class(name).is_some())
-                    .count();
+                fresh_writes.insert(name.as_str());
             }
         }
-        let _ = (collection_writes, bound_collection_writes);
         fresh_writes.len() >= BEGIN_WALK_BUDGET.ilog2() as usize
     }
 

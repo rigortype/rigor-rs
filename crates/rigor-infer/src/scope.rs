@@ -559,6 +559,17 @@ impl Scope {
         self.bind_local(name, ty, false)
     }
 
+    /// A guard narrowing rebinds the local's TYPE only: the collection
+    /// carrier the legacy collection-shape env keeps is untouched.
+    pub(crate) fn with_narrowed_local(&self, name: &str, ty: TypeId) -> Self {
+        let saved = self.collection_class(name);
+        let narrowed = self.with_local(name, ty);
+        match saved {
+            Some(class) => narrowed.with_collection_class(name, class),
+            None => narrowed,
+        }
+    }
+
     /// `Scope#with_mutated_local` (scope.rb:930): rebind `name` for an
     /// in-place mutation of the object it already holds. Construction facts,
     /// declaration-sourced marks and optimistic marks stay — the binding still
