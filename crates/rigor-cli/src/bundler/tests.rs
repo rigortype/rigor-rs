@@ -9,7 +9,13 @@ fn scratch(label: &str) -> PathBuf {
 }
 
 fn env_at(cwd: &Path) -> BundlerEnv {
-    BundlerEnv { cwd: cwd.to_path_buf(), bundle_gemfile: None, spec_run: false, home: Some("/nonexistent-home".into()) }
+    BundlerEnv {
+        cwd: cwd.to_path_buf(),
+        bundle_gemfile: None,
+        bundle_lockfile: None,
+        spec_run: false,
+        home: Some("/nonexistent-home".into()),
+    }
 }
 
 /// One read gem: name, dir names, git-sourced, path source.
@@ -200,6 +206,7 @@ fn bundler_root_rules() {
     let env = |cwd: &Path, home: &str| BundlerEnv {
         cwd: cwd.to_path_buf(),
         bundle_gemfile: None,
+        bundle_lockfile: None,
         spec_run: false,
         home: Some(home.to_string()),
     };
@@ -514,6 +521,140 @@ fn gem_remotes_match_gem_uri() {
         assert_eq!(read(lock, &dir), Some(Vec::new()), "{lock:?}");
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+fn parse_error(text: &str, cwd: &Path) -> Option<LockError> {
+    match parse_specs(text, &cwd.join("Gemfile.lock"), &env_at(cwd)) {
+        Err(Stop::Raise(error)) => Some(error),
+        Err(Stop::Unmodelled) => panic!("unexpected unmodelled lockfile: {text:?}"),
+        Ok(_) => None,
+    }
+}
+
+/// Issue #1126: the exact exception class and message Bundler raises for
+/// every port `Stop::Raise` shape, recorded from Ruby 4.0.5's Bundler.
+#[test]
+fn malformed_lockfile_errors_match_bundler() {
+    let dir = scratch("malformed_errors");
+    let unreadable = |label: &str, line: usize| {
+        format!(
+            "Your lockfile is unreadable. Run `rm {label}` and then `bundle install` to \
+             generate a new lockfile. The error occurred while evaluating {label}:{line}:1"
+        )
+    };
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n",
+            "Gem::URI::InvalidURIError",
+            r#"bad Gem::URI (is not Gem::URI?): "https://a[b]/""#,
+        ),
+        (
+            "GEM\n  remote: https://a/\u{e9}\n  specs:\n    v (1.0)\n",
+            "Gem::URI::InvalidURIError",
+            r#"Gem::URI must be ascii only "https://a/\u00E9/""#,
+        ),
+        (
+            "GEM\n  remote: https://a/\t\n  specs:\n    v (1.0)\n",
+            "Gem::URI::InvalidURIError",
+            r#"bad Gem::URI (is not Gem::URI?): "https://a/\t/""#,
+        ),
+        (
+            "GEM\n  remote: https://a/#{x}\n  specs:\n    v (1.0)\n",
+            "Gem::URI::InvalidURIError",
+            r##"bad Gem::URI (is not Gem::URI?): "https://a/\#{x}/""##,
+        ),
+        (
+            "GEM\n  specs:\n    foo (1.0)\n<<<<<<< HEAD\n",
+            "Bundler::LockfileError",
+            "Your Gemfile.lock contains merge conflicts.\nRun `git checkout HEAD -- Gemfile.lock` first to get a clean lock.",
+        ),
+        ("GEM\n  specs:\n    foo (1..0)\n", "Bundler::LockfileError", ""),
+        (
+            "GEM\n  specs:\n    foo (1.0)\n      dep (~> x)\n",
+            "Bundler::LockfileError",
+            "",
+        ),
+        (
+            "GEM\n  specs:\n    foo (1.0)\n\nDEPENDENCIES\n  foo (~> zz)\n",
+            "Bundler::LockfileError",
+            "",
+        ),
+        (
+            "GEM\n  specs:\n      dep (1.0)\n    foo (1.0)\n",
+            "NoMethodError",
+            "undefined method 'dependencies' for nil",
+        ),
+        (
+            "GEM\n    foo (1.0)\n",
+            "NoMethodError",
+            "undefined method 'add_dependency_names' for nil",
+        ),
+        (
+            "PATH\n  remote: .\n  specs:\n    a (1.0)\n",
+            "Bundler::GemfileNotFound",
+            "Could not locate Gemfile or .bundle/ directory",
+        ),
+        (
+            "GEM\n  specs:\n    a (1.0)\n\nCHECKSUMS\n  a (1..0)\n",
+            "Bundler::LockfileError",
+            "",
+        ),
+    ];
+    for &(text, class, message) in cases {
+        let got = parse_error(text, &dir).unwrap_or_else(|| panic!("no error for {text:?}"));
+        assert_eq!(got.class, class, "{text:?}");
+        if message.is_empty() {
+            let line = match text {
+                t if t.contains("DEPENDENCIES") => 6,
+                t if t.contains("CHECKSUMS") => 6,
+                t if t.contains("      dep") => 4,
+                _ => 3,
+            };
+            assert_eq!(got.message, unreadable("Gemfile.lock", line), "{text:?}");
+        } else {
+            assert_eq!(got.message, message, "{text:?}");
+        }
+    }
+    // CRLF and blank-line counting feed Bundler's `Position`.
+    let crlf = parse_error("GEM\r\n  specs:\r\n    a (1..0)\r\n", &dir).unwrap();
+    assert_eq!(crlf.message, unreadable("Gemfile.lock", 3));
+    let blanks = parse_error("GEM\n\n\n  specs:\n\n    a (1..0)\n", &dir).unwrap();
+    assert_eq!(blanks.message, unreadable("Gemfile.lock", 6));
+    // A valid lockfile produces no error.
+    assert_eq!(parse_error("GEM\n  remote: https://rubygems.org/\n  specs:\n    a (1.0)\n", &dir), None);
+    // The warning line is the reference's exact `warn` text.
+    let path = dir.join("Gemfile.lock");
+    let uri = parse_error("GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n", &dir).unwrap();
+    assert_eq!(
+        malformed_warning(&path, &uri),
+        format!(
+            "rigor: ignoring malformed {} (Gem::URI::InvalidURIError: bad Gem::URI (is not \
+             Gem::URI?): \"https://a[b]/\")",
+            path.display()
+        )
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `SharedHelpers.relative_lockfile_path` for the label inside
+/// `Bundler::LockfileError`: the default lockfile relative to the cwd, or
+/// `Gemfile.lock` when no gemfile is found.
+#[test]
+fn lockfile_label_matches_bundlers_relative_default_lockfile() {
+    let root = scratch("lockfile_label");
+    let nested = root.join("a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+    let mut env = env_at(&nested);
+    assert_eq!(lockfile_label(&env), "Gemfile.lock");
+    std::fs::write(root.join("Gemfile"), "").unwrap();
+    assert_eq!(lockfile_label(&env), "../../Gemfile.lock");
+    std::fs::write(root.join("gems.rb"), "").unwrap();
+    assert_eq!(lockfile_label(&env), "../../gems.locked");
+    env.bundle_gemfile = Some(root.join("other/Gemfile").into_os_string());
+    assert_eq!(lockfile_label(&env), "../../other/Gemfile.lock");
+    env.bundle_lockfile = Some("Gemfile.lock".into());
+    assert_eq!(lockfile_label(&env), "Gemfile.lock");
+    std::fs::remove_dir_all(&root).ok();
 }
 
 /// `YAML.safe_load_file` on a `.bundle/config`, recorded from Ruby 4.0.5's

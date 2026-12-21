@@ -106,30 +106,63 @@ fn resolve_lockfile_path(cfg: &BundlerConfig, root: &Path) -> Result<Option<Path
 /// The locked gem set for a project rooted at `root` (the process cwd).
 #[must_use]
 pub fn locked_gems(cfg: &BundlerConfig, root: &Path) -> Lock {
+    locked_gems_inner(cfg, root, true)
+}
+
+/// The same read with no stderr warning, for port-internal probes that do not
+/// correspond to a reference `LockfileResolver` call (the conformance gate's
+/// collection check), so they do not duplicate the reference's warning count.
+pub fn locked_gems_quiet(cfg: &BundlerConfig, root: &Path) -> Lock {
+    locked_gems_inner(cfg, root, false)
+}
+
+fn locked_gems_inner(cfg: &BundlerConfig, root: &Path, warn: bool) -> Lock {
     let root = absolute_root(root);
+    let env = BundlerEnv::from_process(&root);
     let path = match resolve_lockfile_path(cfg, &root) {
         Err(()) => return Lock::Unmodelled,
         Ok(None) => return Lock::Parsed(BTreeMap::new()),
         Ok(Some(path)) => path,
     };
-    let Ok(bytes) = std::fs::read(&path) else {
-        // An unreadable file: the reference rescues the read error too.
-        return Lock::Parsed(BTreeMap::new());
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            // An unreadable file: the reference rescues the read error too,
+            // but warns on stderr before returning the empty set.
+            if warn {
+                if let Some(error) = read_error(&path, &err) {
+                    warn_malformed(&path, &error);
+                }
+            }
+            return Lock::Parsed(BTreeMap::new());
+        }
     };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return Lock::Unmodelled;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            // Bundler's parser raises `ArgumentError` (invalid byte sequence)
+            // on the first regex match, which its constructor wraps as an
+            // unreadable lockfile at 1:1.
+            if warn {
+                let label = lockfile_label(&env);
+                warn_malformed(&path, &LockError::lockfile_unreadable(&label, 1));
+            }
+            return Lock::Parsed(BTreeMap::new());
+        }
     };
-    parse_lockfile(&text, &path, &BundlerEnv::from_process(&root))
+    parse_lockfile_with(&text, &path, &env, warn)
 }
 
 fn absolute_root(root: &Path) -> PathBuf {
     std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-/// The process inputs Bundler's `PATH` source reads (`Bundler.root`).
+/// The process inputs Bundler's `PATH` source and lockfile-error messages
+/// read (`Bundler.root`, `Bundler.default_lockfile`).
 pub(crate) struct BundlerEnv {
     pub cwd: PathBuf,
     pub bundle_gemfile: Option<std::ffi::OsString>,
+    pub bundle_lockfile: Option<std::ffi::OsString>,
     pub spec_run: bool,
     pub home: Option<String>,
 }
@@ -139,6 +172,7 @@ impl BundlerEnv {
         BundlerEnv {
             cwd: cwd.to_path_buf(),
             bundle_gemfile: std::env::var_os("BUNDLE_GEMFILE"),
+            bundle_lockfile: std::env::var_os("BUNDLE_LOCKFILE"),
             spec_run: std::env::var_os("BUNDLER_SPEC_RUN").is_some(),
             home: crate::config::dir_home(),
         }
@@ -209,18 +243,116 @@ enum Method {
     Other,
 }
 
-/// Why a parse stopped: Bundler raises (the reference reads the empty set),
-/// or the port cannot tell.
+/// One exception Bundler raises while reading a lockfile, reduced to what the
+/// reference's warning prints: the exception class and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockError {
+    class: &'static str,
+    message: String,
+}
+
+impl LockError {
+    fn new(class: &'static str, message: impl Into<String>) -> Self {
+        LockError { class, message: message.into() }
+    }
+
+    /// `Bundler::LockfileParser`'s `rescue ArgumentError` wrapper.
+    fn lockfile_unreadable(label: &str, line: usize) -> Self {
+        LockError::new(
+            "Bundler::LockfileError",
+            format!(
+                "Your lockfile is unreadable. Run `rm {label}` and then `bundle install` to \
+                 generate a new lockfile. The error occurred while evaluating {label}:{line}:1"
+            ),
+        )
+    }
+
+    fn merge_conflicts(label: &str) -> Self {
+        LockError::new(
+            "Bundler::LockfileError",
+            format!(
+                "Your {label} contains merge conflicts.\nRun `git checkout HEAD -- {label}` first \
+                 to get a clean lock."
+            ),
+        )
+    }
+
+    fn no_method(method: &str, receiver: &str) -> Self {
+        LockError::new("NoMethodError", format!("undefined method '{method}' for {receiver}"))
+    }
+}
+
+/// Why a parse stopped: Bundler raises (the reference reads the empty set and
+/// warns on stderr), or the port cannot tell.
+#[derive(Debug, PartialEq, Eq)]
 enum Stop {
-    Raise,
+    Raise(LockError),
     Unmodelled,
+}
+
+/// The reference's warning line for a malformed lockfile.
+fn malformed_warning(path: &Path, error: &LockError) -> String {
+    format!(
+        "rigor: ignoring malformed {} ({}: {})",
+        path.display(),
+        error.class,
+        error.message
+    )
+}
+
+fn warn_malformed(path: &Path, error: &LockError) {
+    eprintln!("{}", malformed_warning(path, error));
+}
+
+/// A `File.read` failure as the Ruby exception class and message the
+/// reference warns with. Unknown kinds stay quiet rather than guess.
+fn read_error(path: &Path, err: &std::io::Error) -> Option<LockError> {
+    let (class, text) = match err.kind() {
+        std::io::ErrorKind::PermissionDenied => ("Errno::EACCES", "Permission denied"),
+        std::io::ErrorKind::NotFound => ("Errno::ENOENT", "No such file or directory"),
+        _ => return None,
+    };
+    Some(LockError::new(class, format!("{text} @ rb_sysopen - {}", path.display())))
+}
+
+/// `SharedHelpers.relative_lockfile_path`: `Bundler.default_lockfile` relative
+/// to the cwd, or `"Gemfile.lock"` when no gemfile is found.
+fn lockfile_label(env: &BundlerEnv) -> String {
+    if let Some(given) = env.bundle_lockfile.as_ref().filter(|v| !v.is_empty()) {
+        return crate::relative_path(&given.to_string_lossy(), Some(&env.cwd));
+    }
+    let gemfile = if let Some(given) = env.bundle_gemfile.as_ref().filter(|v| !v.is_empty()) {
+        crate::conformance_gate::expand_path(&env.cwd.join(given))
+    } else {
+        match search_up(&env.cwd, &["gems.rb", "Gemfile"], Path::is_file) {
+            Some(path) => path,
+            None => return "Gemfile.lock".to_string(),
+        }
+    };
+    let is_gems_rb = gemfile.file_name().is_some_and(|name| name == "gems.rb");
+    let lockfile = if is_gems_rb {
+        gemfile.with_extension("locked")
+    } else {
+        PathBuf::from(format!("{}.lock", gemfile.to_string_lossy()))
+    };
+    crate::relative_path(&lockfile.to_string_lossy(), Some(&env.cwd))
 }
 
 /// `Bundler::LockfileParser.new(text)` followed by the reference's
 /// `do_parse` fold, for the lockfile at `lockfile_path`.
+#[cfg(test)]
 pub(crate) fn parse_lockfile(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Lock {
+    parse_lockfile_with(text, lockfile_path, env, true)
+}
+
+fn parse_lockfile_with(text: &str, lockfile_path: &Path, env: &BundlerEnv, warn: bool) -> Lock {
     match parse_specs(text, lockfile_path, env) {
-        Err(Stop::Raise) => Lock::Parsed(BTreeMap::new()),
+        Err(Stop::Raise(error)) => {
+            if warn {
+                warn_malformed(lockfile_path, &error);
+            }
+            Lock::Parsed(BTreeMap::new())
+        }
         Err(Stop::Unmodelled) => Lock::Unmodelled,
         Ok(specs) => {
             let mut out: BTreeMap<String, LockedGem> = BTreeMap::new();
@@ -256,8 +388,9 @@ pub(crate) fn parse_lockfile(text: &str, lockfile_path: &Path, env: &BundlerEnv)
 }
 
 fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTreeMap<String, Spec>, Stop> {
+    let label = lockfile_label(env);
     if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"].iter().any(|m| text.contains(m)) {
-        return Err(Stop::Raise);
+        return Err(Stop::Raise(LockError::merge_conflicts(&label)));
     }
     let lockfile_dir = crate::conformance_gate::expand_path(lockfile_path)
         .parent()
@@ -270,7 +403,7 @@ fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTr
     let mut current_source: Option<Source> = None;
     let mut current_spec = false;
     let mut checksummed: BTreeSet<String> = BTreeSet::new();
-    for line in split_lines(text) {
+    for (line_no, line) in split_lines(text) {
         if line.chars().all(is_ruby_space) {
             continue;
         }
@@ -314,11 +447,12 @@ fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTr
                     opts.push((key, value));
                 } else if let Some(nv) = name_version(line) {
                     if nv.spaces == 4 {
-                        let version = gem_version(nv.version).ok_or(Stop::Raise)?;
+                        let version = gem_version(nv.version)
+                            .ok_or_else(|| Stop::Raise(LockError::lockfile_unreadable(&label, line_no)))?;
                         let platform = lock_platform(nv.platform)?;
                         let Some(source) = &current_source else {
                             // `nil.add_dependency_names` — NoMethodError.
-                            return Err(Stop::Raise);
+                            return Err(Stop::Raise(LockError::no_method("add_dependency_names", "nil")));
                         };
                         let full = full_name(nv.name, &version, platform.as_deref());
                         specs.insert(
@@ -328,16 +462,18 @@ fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTr
                         current_spec = true;
                     } else if nv.spaces == 6 {
                         if !current_spec {
-                            return Err(Stop::Raise);
+                            return Err(Stop::Raise(LockError::no_method("dependencies", "nil")));
                         }
-                        requirements_valid(nv.version)?;
+                        if !requirements_valid(nv.version) {
+                            return Err(Stop::Raise(LockError::lockfile_unreadable(&label, line_no)));
+                        }
                     }
                 }
             }
             Some(Method::Dependency) => {
                 if let Some(nv) = name_version(line) {
-                    if nv.spaces == 2 {
-                        requirements_valid(nv.version)?;
+                    if nv.spaces == 2 && !requirements_valid(nv.version) {
+                        return Err(Stop::Raise(LockError::lockfile_unreadable(&label, line_no)));
                     }
                 }
             }
@@ -346,7 +482,8 @@ fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTr
                 if nv.spaces != 2 {
                     continue;
                 }
-                let version = gem_version(nv.version).ok_or(Stop::Raise)?;
+                let version = gem_version(nv.version)
+                    .ok_or_else(|| Stop::Raise(LockError::lockfile_unreadable(&label, line_no)))?;
                 let platform = lock_platform(nv.platform)?;
                 let full = full_name(nv.name, &version, platform.as_deref());
                 if !specs.contains_key(&full) {
@@ -392,7 +529,14 @@ fn source_from_lock(
             let checks: Vec<UriCheck> =
                 opts.iter().filter(|(k, _)| k == "remote").map(|(_, r)| gem_uri_check(r)).collect();
             if checks.contains(&UriCheck::Invalid) {
-                Err(Stop::Raise)
+                let remote = opts
+                    .iter()
+                    .filter(|(k, _)| k == "remote")
+                    .map(|(_, r)| r)
+                    .find(|r| gem_uri_check(r) == UriCheck::Invalid)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                Err(Stop::Raise(gem_uri_error(remote)))
             } else if checks.contains(&UriCheck::Unmodelled) {
                 Err(Stop::Unmodelled)
             } else {
@@ -409,7 +553,10 @@ fn source_from_lock(
             }
             if !env.root_found().map_err(|()| Stop::Unmodelled)? {
                 // `Bundler.root` — `GemfileNotFound`.
-                return Err(Stop::Raise);
+                return Err(Stop::Raise(LockError::new(
+                    "Bundler::GemfileNotFound",
+                    "Could not locate Gemfile or .bundle/ directory",
+                )));
             }
             let path = if remote.starts_with('/') {
                 PathBuf::from(remote)
@@ -449,6 +596,78 @@ fn gem_uri_check(remote: &str) -> UriCheck {
     // `normalize_suffix`: a trailing `/` is appended before parsing.
     let rest = if rest.ends_with('/') { rest.to_string() } else { format!("{rest}/") };
     if rfc3986_hier_authority(rest.as_bytes()) { UriCheck::Valid } else { UriCheck::Invalid }
+}
+
+/// The `Gem::URI::InvalidURIError` message `Gem::URI(uri)` raises for a
+/// remote `gem_uri_check` called invalid. `uri` is already suffix-normalised.
+fn gem_uri_error(remote: &str) -> LockError {
+    let normalized = if remote.ends_with('/') { remote.to_string() } else { format!("{remote}/") };
+    let message = if normalized.is_ascii() {
+        format!("bad Gem::URI (is not Gem::URI?): {}", ruby_inspect_ascii(&normalized))
+    } else {
+        format!("Gem::URI must be ascii only {}", ruby_dump(&normalized))
+    };
+    LockError::new("Gem::URI::InvalidURIError", message)
+}
+
+/// Ruby's `String#inspect` for an ASCII-only string (the form `Gem::URI`
+/// reports for a syntactically invalid URI).
+fn ruby_inspect_ascii(text: &str) -> String {
+    let mut out = String::from("\"");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0c' => out.push_str("\\f"),
+            '\x0b' => out.push_str("\\v"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x1b' => out.push_str("\\e"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Ruby's `String#dump` for a valid UTF-8 string (the form `Gem::URI`
+/// reports for a non-ASCII URI).
+fn ruby_dump(text: &str) -> String {
+    let mut out = String::from("\"");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0c' => out.push_str("\\f"),
+            '\x0b' => out.push_str("\\v"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x1b' => out.push_str("\\e"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c if !c.is_ascii() => {
+                let cp = c as u32;
+                if cp <= 0xFFFF {
+                    out.push_str(&format!("\\u{cp:04X}"));
+                } else {
+                    out.push_str(&format!("\\u{{{cp:X}}}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// `RFC3986_URI` after `<scheme>://` (`[userinfo@]host[:port]`, then
@@ -600,12 +819,15 @@ fn option_line(line: &str) -> Option<(String, String)> {
     Some((rest[..key_len].to_string(), value.to_string()))
 }
 
-/// `lockfile.split(/((?:\r?\n)+)/)` without the separators.
-fn split_lines(text: &str) -> Vec<&str> {
+/// `lockfile.split(/((?:\r?\n)+)/)` without the separators, each line paired
+/// with its 1-based line number (the `Position` Bundler reports on a parse
+/// error).
+fn split_lines(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
     let mut i = 0;
+    let mut line = 1usize;
     while i < bytes.len() {
         let sep = |j: usize| -> usize {
             if bytes.get(j) == Some(&b'\n') {
@@ -621,19 +843,21 @@ fn split_lines(text: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        out.push(&text[start..i]);
+        out.push((line, &text[start..i]));
         let mut j = i + first;
+        line += 1;
         loop {
             let n = sep(j);
             if n == 0 {
                 break;
             }
+            line += 1;
             j += n;
         }
         start = j;
         i = j;
     }
-    out.push(&text[start..]);
+    out.push((line, &text[start..]));
     out
 }
 
@@ -742,8 +966,8 @@ fn version_core(v: &str) -> bool {
 
 /// `version.split(",").each(&:strip!)` then `Gem::Requirement.parse` per
 /// element; a `BadRequirementError` makes Bundler's parse raise.
-fn requirements_valid(version: Option<&str>) -> Result<(), Stop> {
-    let Some(version) = version else { return Ok(()) };
+fn requirements_valid(version: Option<&str>) -> bool {
+    let Some(version) = version else { return true };
     for element in ruby_split(version, ',') {
         let e = element.trim_matches(is_ruby_space);
         let ok = ["", "=", "!=", ">", "<", ">=", "<=", "~>"].iter().any(|op| {
@@ -751,10 +975,10 @@ fn requirements_valid(version: Option<&str>) -> Result<(), Stop> {
                 .is_some_and(|rest| version_core(rest.trim_start_matches(is_ruby_space)))
         });
         if !ok {
-            return Err(Stop::Raise);
+            return false;
         }
     }
-    Ok(())
+    true
 }
 
 /// A spec line's platform: `None` for `Gem::Platform::RUBY` (no capture, or
