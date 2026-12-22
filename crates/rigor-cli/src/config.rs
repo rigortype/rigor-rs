@@ -167,6 +167,12 @@ pub struct Config {
     /// [`Config::load`]; never (de)serialized.
     #[serde(skip)]
     present_keys: std::collections::BTreeSet<String>,
+    /// Top-level keys the loader does not own, in the reference's
+    /// `unknown_keys` order (`(data.keys.map(&:to_s) - KNOWN_KEYS).sort`).
+    /// Kept as a Vec so two keys with the same `to_s` (`1:` + `'1':`,
+    /// `on:` + `'true':`) both warn, as the reference does.
+    #[serde(skip)]
+    unknown_keys: Vec<String>,
     /// `signature_paths:` merged to an explicit null — the reference's `nil`
     /// ("not configured"), so it is NOT an explicit declaration even though
     /// the key is in [`Self::present_keys`]. Set by [`Config::read`] from the
@@ -262,6 +268,8 @@ impl BundlerValue {
             Some(v @ (serde_yaml::Value::String(_) | serde_yaml::Value::Number(_) | serde_yaml::Value::Bool(_))) => {
                 BundlerValue::Set(ruby_to_s(v))
             }
+            // The carrier values are Ruby scalars too (`to_s` is their text).
+            Some(v) if is_carrier(v) => BundlerValue::Set(ruby_to_s(v)),
             Some(_) => BundlerValue::Unmodelled,
         }
     }
@@ -315,6 +323,7 @@ impl Default for Config {
             bundler: BundlerConfig::default(),
             rigor_rs: RigorRsConfig::default(),
             present_keys: std::collections::BTreeSet::new(),
+            unknown_keys: Vec::new(),
             signature_paths_null: false,
             target_ruby: serde_yaml::Value::Null,
             core_root: serde_yaml::Value::Null,
@@ -381,7 +390,15 @@ fn ruby_to_s(v: &serde_yaml::Value) -> String {
         Value::Number(n) => ruby_number_to_s(n),
         Value::String(s) => s.clone(),
         Value::Sequence(_) | Value::Mapping(_) => ruby_inspect(v),
-        Value::Tagged(t) => ruby_to_s(&t.value),
+        Value::Tagged(t) => {
+            if let Some(digits) = tag_text(&t.tag, BIGNUM_TAG_PREFIX) {
+                digits
+            } else if let Some(name) = tag_text(&t.tag, ENCODING_TAG_PREFIX) {
+                name
+            } else {
+                ruby_to_s(&t.value)
+            }
+        }
     }
 }
 
@@ -417,7 +434,15 @@ fn ruby_inspect(v: &serde_yaml::Value) -> String {
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
-        Value::Tagged(t) => ruby_inspect(&t.value),
+        Value::Tagged(t) => {
+            if let Some(digits) = tag_text(&t.tag, BIGNUM_TAG_PREFIX) {
+                digits
+            } else if let Some(name) = tag_text(&t.tag, ENCODING_TAG_PREFIX) {
+                format!("#<Encoding:{name}>")
+            } else {
+                ruby_inspect(&t.value)
+            }
+        }
     }
 }
 
@@ -548,6 +573,11 @@ fn describe_value(v: &serde_yaml::Value) -> &'static str {
         serde_yaml::Value::String(_) => "a string",
         serde_yaml::Value::Sequence(_) => "a sequence",
         serde_yaml::Value::Mapping(_) => "a mapping",
+        serde_yaml::Value::Tagged(t)
+            if tag_text(&t.tag, BIGNUM_TAG_PREFIX).is_some() =>
+        {
+            "a number"
+        }
         serde_yaml::Value::Tagged(_) => "a tagged value",
     }
 }
@@ -682,7 +712,18 @@ impl Config {
         // `1: one` warns `` `1` `` and loads. serde_yaml would instead die
         // `invalid type: integer `1`, expected field identifier` inside
         // `from_value`. Coerce non-String keys to their `to_s` up front so
-        // they take the same unknown-key path.
+        // they take the same unknown-key path. Compute unknown_keys BEFORE
+        // stringifying so distinct keys with one `to_s` stay distinct, and
+        // keep duplicates in the reference's sorted order.
+        let unknown_keys = {
+            let mut keys: Vec<String> = merged
+                .keys()
+                .map(ruby_to_s)
+                .filter(|k| !Config::KNOWN_KEYS.contains(&k.as_str()))
+                .collect();
+            keys.sort();
+            keys
+        };
         let merged = stringify_top_level_keys(merged);
         let mut cfg: Config = match serde_yaml::from_value(serde_yaml::Value::Mapping(merged.clone()))
         {
@@ -701,6 +742,7 @@ impl Config {
             .keys()
             .filter_map(|k| k.as_str().map(str::to_string))
             .collect();
+        cfg.unknown_keys = unknown_keys;
         if includes_seen {
             // `includes:` is a load-time directive upstream — `delete`d before
             // merge so it never reaches `unknown_keys` (it IS a known key, so
@@ -757,6 +799,12 @@ impl Config {
         match serde_yaml::from_str::<Config>(text) {
             Ok(mut cfg) => {
                 cfg.present_keys = top_level_keys(text);
+                cfg.unknown_keys = cfg
+                    .present_keys
+                    .iter()
+                    .filter(|k| !Config::KNOWN_KEYS.contains(&k.as_str()))
+                    .cloned()
+                    .collect();
                 cfg.signature_paths_null = signature_paths_is_null(text);
                 cfg
             }
@@ -813,11 +861,7 @@ impl Config {
     /// tier's job — ADR-99). Empty for every conforming config.
     #[must_use]
     pub fn unknown_keys(&self) -> Vec<&str> {
-        self.present_keys
-            .iter()
-            .filter(|k| !Self::KNOWN_KEYS.contains(&k.as_str()))
-            .map(String::as_str)
-            .collect()
+        self.unknown_keys.iter().map(String::as_str).collect()
     }
 
     /// The coerced `bleeding_edge:` selector (reference
@@ -1913,10 +1957,12 @@ fn config_value_matches(v: &serde_yaml::Value, kind: &str) -> bool {
     match kind {
         "string" => matches!(untag(v), serde_yaml::Value::String(_)),
         "boolean" => matches!(untag(v), serde_yaml::Value::Bool(_)),
-        "integer" => matches!(
-            untag(v),
-            serde_yaml::Value::Number(n) if n.is_i64() || n.is_u64()
-        ),
+        "integer" => {
+            matches!(
+                untag(v),
+                serde_yaml::Value::Number(n) if n.is_i64() || n.is_u64()
+            ) || bignum_digits(untag(v)).is_some()
+        }
         "array" => matches!(untag(v), serde_yaml::Value::Sequence(_)),
         "hash" => matches!(untag(v), serde_yaml::Value::Mapping(_)),
         "any" => true,
@@ -2039,7 +2085,16 @@ fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
         ),
         code: 64,
     })?;
-    let loaded = crate::psych_doc::visit_config(&raw).map_err(crash_failure)?;
+    let loaded = crate::psych_doc::visit_config(&raw).map_err(|e| {
+        if e.starts_with("SystemStackError:") {
+            LoadFailure {
+                message: format!("analysis aborted: {e}"),
+                code: 70,
+            }
+        } else {
+            crash_failure(e)
+        }
+    })?;
     let value = loaded_to_value(loaded).map_err(|what| LoadFailure {
         message: format!("{}: unsupported config value: {what}", absolute.display()),
         code: 64,
@@ -2063,15 +2118,11 @@ fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
 /// are already Psych's. `Hash` keys keep their loaded type and order (Psych's
 /// last-wins duplicates and `<<` merges are already applied).
 ///
-/// Two Ruby values have no `Value` of their own, and a `Tagged` String would
-/// pass as text through `untag` and serde_yaml's own accessors (a port-only
-/// `plugin_loader.load-error` for `plugins: [!ruby/encoding x]` — #1108
-/// review). An Integer outside `i64`/`u64` becomes the nearest Float, as
-/// serde_yaml read it before: never a String, so the coercions reject it as
-/// upstream does, with only the number's rendering differing. An `Encoding`
-/// object (`!ruby/encoding`) has no carrier at all, so the load declines:
-/// `Err` names it, and [`read_yaml`] reports exit 64 with no rows — the
-/// safe side, and what the serde_yaml loader did for every `!ruby/*` tag.
+/// Two Ruby values have no `Value` of their own and ride a tagged carrier
+/// ([`carrier`]): an Integer outside `i64`/`u64` (exact digits) and an
+/// `Encoding` object (`!ruby/encoding`). The payload is never a String — a
+/// `Tagged` String would read through `as_str`/`get` — and [`untag`] stops at
+/// the carrier so the coercions see the Ruby class it stands for.
 fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> Result<serde_yaml::Value, String> {
     use crate::baseline::PsychScalar;
     use crate::psych_doc::Loaded;
@@ -2086,7 +2137,7 @@ fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> Result<serde_yaml::Value
                 } else if let Ok(v) = u64::try_from(i.value) {
                     Value::Number(v.into())
                 } else {
-                    Value::Number(i.digits.parse::<f64>().unwrap_or(f64::INFINITY).into())
+                    carrier(BIGNUM_TAG_PREFIX, &i.digits)
                 }
             }
             PsychScalar::Float(f) => Value::Number(f.into()),
@@ -2094,6 +2145,9 @@ fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> Result<serde_yaml::Value
             // Unreachable under the config's empty `permitted_classes` —
             // `visit_config` dies `DisallowedClass: Symbol` first.
             PsychScalar::Symbol(name) => return Err(format!(":{name}")),
+            PsychScalar::Opaque { to_s, class: "Encoding" } => {
+                carrier(ENCODING_TAG_PREFIX, &to_s)
+            }
             PsychScalar::Opaque { to_s, class } => return Err(format!("{class} {to_s}")),
         },
         Loaded::Seq(items) => Value::Sequence(
@@ -2213,10 +2267,10 @@ fn validate_severity_overrides(merged: &serde_yaml::Mapping) -> Result<(), LoadF
 // and the UNCAUGHT `TypeError`/`ArgumentError`/`NoMethodError` family (the
 // `Hash#merge` calls on `cache`/`plugins_io`/`parallel`/`bundler`/
 // `rbs_collection`, `Integer()` on `cache.max_bytes`, the `to_sym` calls on
-// `plugins_io.network`/`severity_profile`/`budget_overrun_strategy`, and all
-// of `Dependencies.from_h`), which upstream dies on with a backtrace and
-// exit 1. The port prints the same `rigor: <message>` line and takes the same
-// exit code; the backtrace itself is not reproduced.
+// `plugins_io.network`/`severity_profile`), which upstream dies on with a
+// backtrace and exit 1. `Dependencies.from_h`'s ConfigurationError family is
+// the exit-64 tier. The port prints the same `rigor: <message>` line and
+// takes the same exit code; the backtrace itself is not reproduced.
 // ---------------------------------------------------------------------------
 
 /// Exit-64 (`rescue ConfigurationError`) load failure.
@@ -2232,12 +2286,74 @@ fn crash_failure(message: String) -> LoadFailure {
     LoadFailure { message, code: 1 }
 }
 
+/// Carrier tag prefixes for Ruby values `serde_yaml::Value` has no variant
+/// for. The tag string carries the value's text and the payload is
+/// `Bool(false)` so serde_yaml's transparent `untag_ref`-backed accessors
+/// (`as_str`, `get`, `is_null`, …) never read the text through as a
+/// String/Mapping/Null; [`untag`] stops at these tags and the coercions below
+/// recognise them as the Ruby Integer / Encoding they stand for.
+const BIGNUM_TAG_PREFIX: &str = "rigor-rs/bignum:";
+const ENCODING_TAG_PREFIX: &str = "rigor-rs/encoding:";
+
+fn carrier(prefix: &str, text: &str) -> serde_yaml::Value {
+    serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
+        tag: serde_yaml::value::Tag::new(format!("{prefix}{text}")),
+        value: serde_yaml::Value::Bool(false),
+    }))
+}
+
+fn tag_text(tag: &serde_yaml::value::Tag, prefix: &str) -> Option<String> {
+    let rendered = tag.to_string();
+    rendered
+        .strip_prefix('!')
+        .and_then(|s| s.strip_prefix(prefix))
+        .map(str::to_string)
+}
+
+fn is_carrier_tag(tag: &serde_yaml::value::Tag) -> bool {
+    tag_text(tag, BIGNUM_TAG_PREFIX).is_some()
+        || tag_text(tag, ENCODING_TAG_PREFIX).is_some()
+}
+
+fn is_carrier(v: &serde_yaml::Value) -> bool {
+    matches!(v, serde_yaml::Value::Tagged(t) if is_carrier_tag(&t.tag))
+}
+
+fn bignum_digits(v: &serde_yaml::Value) -> Option<String> {
+    match v {
+        serde_yaml::Value::Tagged(t) => tag_text(&t.tag, BIGNUM_TAG_PREFIX),
+        _ => None,
+    }
+}
+
+/// A canonical decimal bignum's sign/magnitude saturated to `i128` — enough
+/// for the range/sign checks `Kernel#Integer` feeds.
+fn saturating_int_from_digits(digits: &str) -> i128 {
+    let (neg, body) = match digits.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, digits.strip_prefix('+').unwrap_or(digits)),
+    };
+    let mut value: i128 = 0;
+    for b in body.bytes() {
+        let d = u32::from(b.saturating_sub(b'0'));
+        if d <= 9 {
+            value = value.saturating_mul(10).saturating_add(i128::from(d));
+        }
+    }
+    if neg {
+        value.saturating_neg()
+    } else {
+        value
+    }
+}
+
 /// Peel `Tagged` wrappers so every validator sees the payload's real shape —
 /// `YAML.safe_load_file(aliases: false)` upstream tags carry no payload
-/// semantics a config reader consults either.
+/// semantics a config reader consults either. Our own carrier tags are the
+/// exception: they stand for non-String Ruby scalars and stop here.
 fn untag(v: &serde_yaml::Value) -> &serde_yaml::Value {
     match v {
-        serde_yaml::Value::Tagged(t) => untag(&t.value),
+        serde_yaml::Value::Tagged(t) if !is_carrier_tag(&t.tag) => untag(&t.value),
         other => other,
     }
 }
@@ -2257,6 +2373,8 @@ fn ruby_type_name(v: &serde_yaml::Value) -> &'static str {
         Value::String(_) => "String",
         Value::Sequence(_) => "Array",
         Value::Mapping(_) => "Hash",
+        Value::Tagged(t) if tag_text(&t.tag, BIGNUM_TAG_PREFIX).is_some() => "Integer",
+        Value::Tagged(t) if tag_text(&t.tag, ENCODING_TAG_PREFIX).is_some() => "Encoding",
         Value::Tagged(_) => unreachable!("untagged"),
     }
 }
@@ -2337,7 +2455,11 @@ enum IntegerRejection {
 /// (and `NaN`/`±Infinity` raise `FloatDomainError`), Strings take the strict
 /// [`ruby_integer`] grammar, everything else is a `TypeError`.
 fn coerce_integer(v: &serde_yaml::Value) -> Result<i128, IntegerRejection> {
-    match untag(v) {
+    let untagged = untag(v);
+    if let Some(digits) = bignum_digits(untagged) {
+        return Ok(saturating_int_from_digits(&digits));
+    }
+    match untagged {
         serde_yaml::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 return Ok(i128::from(i));
@@ -2690,10 +2812,10 @@ fn coerce_severity_profile(merged: &serde_yaml::Mapping) -> Result<(), LoadFailu
 }
 
 /// `Dependencies.from_h` (`configuration/dependencies.rb`) — `nil` is the
-/// empty default; any other non-Hash is the `ArgumentError`
-/// `dependencies: must be a Hash` (exit 1, uncaught upstream). Nested
+/// empty default; any other non-Hash is the `ConfigurationError`
+/// `dependencies: must be a Hash` (exit 64 upstream). Nested
 /// `source_inference` entries, `budget_per_gem` and `budget_overrun_strategy`
-/// are the same uncaught `ArgumentError` surface.
+/// are the same `ConfigurationError` surface.
 fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> {
     let Some(v) = merged.get("dependencies") else {
         return Ok(());
@@ -2703,7 +2825,7 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
         return Ok(());
     }
     let serde_yaml::Value::Mapping(dep) = v else {
-        return Err(crash_failure(format!(
+        return Err(usage_failure(format!(
             "dependencies: must be a Hash, got {}",
             ruby_inspect(v)
         )));
@@ -2712,7 +2834,7 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
         let si = untag(si);
         if !(matches!(si, serde_yaml::Value::Null | serde_yaml::Value::Bool(false))) {
             let serde_yaml::Value::Sequence(entries) = si else {
-                return Err(crash_failure(format!(
+                return Err(usage_failure(format!(
                     "dependencies.source_inference: must be a list of entries \
                      (or false / omitted to disable), got {}",
                     ruby_inspect(si)
@@ -2720,7 +2842,7 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
             };
             for raw in entries {
                 let serde_yaml::Value::Mapping(entry) = untag(raw) else {
-                    return Err(crash_failure(format!(
+                    return Err(usage_failure(format!(
                         "dependencies.source_inference[] entry must be a Hash, got {}",
                         ruby_inspect(raw)
                     )));
@@ -2729,29 +2851,27 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
                 match entry.get("gem").map(untag) {
                     Some(serde_yaml::Value::String(g)) if !g.is_empty() => {}
                     other => {
-                        return Err(crash_failure(format!(
+                        return Err(usage_failure(format!(
                             "dependencies.source_inference[].gem must be a non-empty String, got {}",
                             other.map_or_else(|| "nil".to_string(), ruby_inspect)
                         )));
                     }
                 }
-                // `mode:` — `(value || "when_missing").to_sym`: nil defaults,
-                // a String checks membership, anything else NoMethodErrors.
+                // `mode:` — `config_symbol(value || "when_missing")`: nil and
+                // false default, a String checks membership, and any other
+                // shape (including an invalid String) is the ConfigurationError
+                // naming its inspect text.
                 match entry.get("mode").map(untag) {
-                    None | Some(serde_yaml::Value::Null) => {}
+                    None
+                    | Some(serde_yaml::Value::Null)
+                    | Some(serde_yaml::Value::Bool(false)) => {}
                     Some(serde_yaml::Value::String(m))
                         if matches!(m.as_str(), "disabled" | "when_missing" | "full") => {}
-                    Some(v @ serde_yaml::Value::String(_)) => {
-                        return Err(crash_failure(format!(
+                    Some(v) => {
+                        return Err(usage_failure(format!(
                             "dependencies.source_inference[].mode must be one of \
                              [:disabled, :when_missing, :full], got {}",
                             ruby_inspect(v)
-                        )));
-                    }
-                    Some(other) => {
-                        return Err(crash_failure(format!(
-                            "undefined method 'to_sym' for {}",
-                            ruby_receiver_name(other)
                         )));
                     }
                 }
@@ -2759,7 +2879,7 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
                 // explicitly empty result (including `roots: nil`) raises.
                 if let Some(roots) = entry.get("roots") {
                     if ruby_array_raw(roots).is_empty() {
-                        return Err(crash_failure(
+                        return Err(usage_failure(
                             "dependencies.source_inference[].roots must not be empty when supplied \
                              (omit the key to fall back to the default [\"lib\"])"
                                 .to_string(),
@@ -2775,14 +2895,21 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
             serde_yaml::Value::Number(n) if n.is_i64() || n.is_u64() => {
                 let i = n.as_i64().unwrap_or_else(|| n.as_u64().map_or(i64::MAX, |u| u.min(i64::MAX as u64) as i64));
                 if !(1250..=20000).contains(&i) {
-                    return Err(crash_failure(format!(
+                    return Err(usage_failure(format!(
                         "dependencies.budget_per_gem must be in the range 1250..20000, got {}",
                         ruby_inspect(b)
                     )));
                 }
             }
+            _ if bignum_digits(b).is_some() => {
+                // Outside i64/u64, hence outside 1250..20000.
+                return Err(usage_failure(format!(
+                    "dependencies.budget_per_gem must be in the range 1250..20000, got {}",
+                    ruby_inspect(b)
+                )));
+            }
             _ => {
-                return Err(crash_failure(format!(
+                return Err(usage_failure(format!(
                     "dependencies.budget_per_gem must be an Integer, got {}",
                     ruby_inspect(b)
                 )));
@@ -2793,17 +2920,11 @@ fn coerce_dependencies(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> 
         match untag(s) {
             serde_yaml::Value::String(t)
                 if matches!(t.as_str(), "walker_cap" | "dependency_silence") => {}
-            serde_yaml::Value::String(_) => {
-                return Err(crash_failure(format!(
+            _ => {
+                return Err(usage_failure(format!(
                     "dependencies.budget_overrun_strategy must be one of \
                      [:walker_cap, :dependency_silence], got {}",
                     ruby_inspect(s)
-                )));
-            }
-            other => {
-                return Err(crash_failure(format!(
-                    "undefined method 'to_sym' for {}",
-                    ruby_receiver_name(other)
                 )));
             }
         }
@@ -2931,7 +3052,12 @@ fn load_with_includes(
     let includes = match raw.remove("includes") {
         Some(v) => {
             *includes_seen = true;
-            ruby_array_raw(&v)
+            // `Array(raw.delete("includes") || [])` — false/nil disables.
+            if matches!(untag(&v), serde_yaml::Value::Null | serde_yaml::Value::Bool(false)) {
+                Vec::new()
+            } else {
+                ruby_array_raw(&v)
+            }
         }
         None => Vec::new(),
     };
@@ -4641,24 +4767,121 @@ mod severity_config_tests {
         );
         // A list entry `on` is `true`, whose `to_s` is the rule id read.
         assert_eq!(loads("disable: [on, call]\n").disable, vec!["true", "call"]);
-        // Past serde_yaml's 128-level limit (#580). Psych itself aborts
-        // only far deeper (`SystemStackError`, ~2000 levels — not mirrored).
+        // Past serde_yaml's 128-level limit (#580).
         loads(&format!("a: {}{}\n", "[".repeat(200), "]".repeat(200)));
         let (code, msg) = fatal(&format!("{}{}\n", "[".repeat(200), "]".repeat(200)));
         assert_eq!(code, 64);
         assert!(msg.starts_with("config file must be a YAML mapping"), "{msg}");
+        // Deep enough to overflow Psych's ToRuby visitor aborts with the
+        // reference's SystemStackError (exit 70, no rows) — #1110.
+        let (code, msg) = fatal(&format!("x: {}{}\n", "[".repeat(1500), "]".repeat(1500)));
+        assert_eq!(code, 70);
+        assert_eq!(msg, "analysis aborted: SystemStackError: stack level too deep");
         // A whole-document `false`/`no` is `|| {}` upstream — the defaults.
         loads("no\n");
-        // An Integer past `u64` is never read as a String: the plugin entry
-        // is rejected (exit 64, no rows) as upstream, not loaded as a gem
-        // name (#1108 review). An `Encoding` object has no carrier and
-        // declines the load — exit 64, no rows.
+        // An Integer past `u64` keeps its exact digits through the carrier.
         let (code, msg) = fatal("plugins: [99999999999999999999999]\n");
         assert_eq!(code, 64);
-        assert!(msg.starts_with("plugin configuration entry must be a String or Hash"), "{msg}");
+        assert_eq!(
+            msg,
+            "plugin configuration entry must be a String or Hash, got 99999999999999999999999"
+        );
+        // `!ruby/encoding` loads an Encoding carrier instead of declining.
         let (code, msg) = fatal("plugins: [!ruby/encoding utf-8]\n");
         assert_eq!(code, 64);
-        assert!(msg.ends_with("unsupported config value: Encoding UTF-8"), "{msg}");
+        assert_eq!(
+            msg,
+            "plugin configuration entry must be a String or Hash, got #<Encoding:UTF-8>"
+        );
+        let cfg = loads("x: !ruby/encoding utf-8\n");
+        assert_eq!(cfg.unknown_keys(), vec!["x"]);
+        let (code, msg) = fatal("target_ruby: !ruby/encoding utf-8\n");
+        assert_eq!(code, 64);
+        assert!(msg.ends_with("got #<Encoding:UTF-8>"), "{msg}");
+        let (code, msg) = fatal("severity_profile: !ruby/encoding utf-8\n");
+        assert_eq!(code, 1);
+        assert_eq!(msg, "undefined method 'to_sym' for an instance of Encoding");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #1110 — bignum carrier, `!ruby/encoding`, mode: off, includes: false
+    /// and duplicate unknown keys, each probed against the oracle.
+    #[test]
+    fn config_psych_loader_residuals() {
+        let dir = cfg_dir("residuals");
+        let read = |yaml: &str| {
+            std::fs::write(dir.join("p.yml"), yaml).unwrap();
+            Config::read(&dir.join("p.yml"))
+        };
+        let fatal = |yaml: &str| match read(yaml) {
+            ConfigRead::Fatal(f) => (f.code, f.message),
+            _ => panic!("{yaml:?} must be fatal"),
+        };
+        let loads = |yaml: &str| match read(yaml) {
+            ConfigRead::Parsed(cfg) => *cfg,
+            ConfigRead::Fatal(f) => panic!("{yaml:?} must load: {}", f.message),
+            ConfigRead::Absent(_) => unreachable!(),
+        };
+        let big = "99999999999999999999999";
+
+        // Bignum digits survive paths/exclude/pre_eval/signature_paths.
+        let cfg = loads(&format!(
+            "paths: [{big}]\nexclude: [{big}]\npre_eval: [{big}]\nsignature_paths: [{big}]\n"
+        ));
+        assert_eq!(cfg.paths, vec![dir.join(big).display().to_string()]);
+        assert_eq!(cfg.exclude, vec![big]);
+        assert_eq!(cfg.pre_eval, vec![dir.join(big).display().to_string()]);
+        assert_eq!(cfg.signature_paths, vec![dir.join(big).display().to_string()]);
+        let (code, msg) = fatal(&format!("includes: [{big}]\n"));
+        assert_eq!(code, 64);
+        assert!(
+            msg.starts_with(&format!("include not found: {big} (referenced from")),
+            "{msg}"
+        );
+        let (code, msg) = fatal(&format!("target_ruby: {big}\n"));
+        assert_eq!(code, 64);
+        assert!(msg.ends_with(&format!("got {big}")), "{msg}");
+        let (code, msg) = fatal(&format!("severity_profile: {big}\n"));
+        assert_eq!(code, 1);
+        assert_eq!(msg, "undefined method 'to_sym' for an instance of Integer");
+        let (code, msg) = fatal(&format!("dependencies: {{budget_per_gem: {big}}}\n"));
+        assert_eq!(code, 64);
+        assert!(
+            msg.ends_with(&format!(
+                "dependencies.budget_per_gem must be in the range 1250..20000, got {big}"
+            )),
+            "{msg}"
+        );
+
+        // `!ruby/encoding` known-key messages use Encoding#inspect.
+        let (code, msg) = fatal("severity_overrides: {x: !ruby/encoding utf-8}\n");
+        assert_eq!(code, 64);
+        assert!(
+            msg.starts_with(
+                "severity_overrides[\"x\"] is #<Encoding:UTF-8>, a YAML boolean"
+            ),
+            "{msg}"
+        );
+
+        // 1.1 typing: `mode: off` is `false || "when_missing"` and runs;
+        // invalid mode shapes are ConfigurationError (exit 64), not a crash.
+        loads("dependencies: {source_inference: [{gem: foo, mode: off}]}\n");
+        let (code, msg) = fatal("dependencies: {source_inference: [{gem: foo, mode: 5}]}\n");
+        assert_eq!(code, 64);
+        assert!(
+            msg.ends_with("mode must be one of [:disabled, :when_missing, :full], got 5"),
+            "{msg}"
+        );
+
+        // `includes: false` / `off` is `Array(false || [])` — no includes.
+        loads("includes: false\n");
+        loads("includes: off\n");
+
+        // Duplicate unknown keys warn twice, sorted like the reference.
+        let cfg = loads("1: one\n'1': two\n");
+        assert_eq!(cfg.unknown_keys(), vec!["1", "1"]);
+        let cfg = loads("on: one\n'true': two\n");
+        assert_eq!(cfg.unknown_keys(), vec!["true", "true"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4828,6 +5051,9 @@ mod severity_config_tests {
             ("x: !str: {a: 1}\ny: 2024-01-01\n", "FrozenError: can't modify frozen NilClass: nil"),
             ("x: !!str {a: 1}\ny: 2024-01-01\n", "FrozenError: can't modify frozen NilClass: nil"),
             ("x: !str {str: 1, a: 2}\ny: 2024-01-01\n", "FrozenError: can't modify frozen Integer: 1"),
+            ("x: !str {str: 1, 1: 2}\n", "NameError: '@1' is not allowed"),
+            ("x: !str {str: !ruby/encoding utf-8, a: 1}\ny: 2024-01-01\n", "FrozenError: can't modify frozen Encoding: #<Encoding:UTF-8>"),
+            ("x: !str {str: !ruby/encoding utf-8, 1: 2}\ny: 2024-01-01\n", "NameError: '@1' is not allowed"),
             ("x: !str {str: foo, a: 2}\ny: 2024-01-01\n", "unspecified class: Date"),
             ("x: !str {str: foo, 1: 2}\ny: 2024-01-01\n", "NameError: '@1' is not allowed"),
             (

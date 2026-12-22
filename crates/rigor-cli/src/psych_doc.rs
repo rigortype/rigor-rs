@@ -69,6 +69,36 @@ impl Raw {
     }
 }
 
+/// Iterative drop so a deeply nested document cannot overflow the Rust stack
+/// while being discarded after the depth guard rejects it.
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let mut work: Vec<Raw> = Vec::new();
+        match self {
+            Raw::Seq { items, .. } => work.append(items),
+            Raw::Map { pairs, .. } => {
+                for (k, v) in pairs.drain(..) {
+                    work.push(k);
+                    work.push(v);
+                }
+            }
+            Raw::Scalar { .. } | Raw::Alias => {}
+        }
+        while let Some(mut node) = work.pop() {
+            match &mut node {
+                Raw::Seq { items, .. } => work.append(items),
+                Raw::Map { pairs, .. } => {
+                    for (k, v) in pairs.drain(..) {
+                        work.push(k);
+                        work.push(v);
+                    }
+                }
+                Raw::Scalar { .. } | Raw::Alias => {}
+            }
+        }
+    }
+}
+
 /// A `Psych::SyntaxError` — the libyaml parser error document 1 stops on.
 /// `line`/`column` are `context_mark + 1`, as `psych_parser.c`'s
 /// `make_exception` reports them.
@@ -311,7 +341,53 @@ pub(crate) fn load(text: &str, label: &str) -> Result<Loaded, String> {
 /// syntax error outranks every death here, as `safe_load` parses whole
 /// before it walks.
 pub(crate) fn visit_config(raw: &Raw) -> Result<Loaded, String> {
+    if exceeds_ruby_stack(raw) {
+        return Err("SystemStackError: stack level too deep".to_string());
+    }
     visit(raw, false)
+}
+
+/// Ruby's `ToRuby` visitor recurses through Ruby method frames, so a deeply
+/// nested document dies `SystemStackError` before the config is loaded. The
+/// weights reproduce the pinned Ruby 4.0.5 / Psych 5.3.1 thresholds measured
+/// against the oracle (`x: [[…]]` at 1405 levels, `x: {a: {a: …}}` at 1012):
+/// a mapping level costs ~1.388 sequence levels, and a scalar leaf ~1.
+const RUBY_MAP_COST: u64 = 1388;
+const RUBY_SEQ_COST: u64 = 1000;
+const RUBY_SCALAR_COST: u64 = 1000;
+const RUBY_STACK_LIMIT: u64 = RUBY_MAP_COST + 1_404_800;
+
+/// Walk the raw tree iteratively and return true when the reference's
+/// visitor recursion would hit `SystemStackError` (cost past the calibrated
+/// Ruby stack budget).
+fn exceeds_ruby_stack(root: &Raw) -> bool {
+    let mut stack: Vec<(&Raw, u64)> = vec![(root, 0)];
+    while let Some((node, parent)) = stack.pop() {
+        let cost = parent
+            + match node {
+                Raw::Map { .. } => RUBY_MAP_COST,
+                Raw::Seq { .. } => RUBY_SEQ_COST,
+                Raw::Scalar { .. } | Raw::Alias => RUBY_SCALAR_COST,
+            };
+        if cost > RUBY_STACK_LIMIT {
+            return true;
+        }
+        match node {
+            Raw::Seq { items, .. } => {
+                for item in items {
+                    stack.push((item, cost));
+                }
+            }
+            Raw::Map { pairs, .. } => {
+                for (k, v) in pairs {
+                    stack.push((k, cost));
+                    stack.push((v, cost));
+                }
+            }
+            Raw::Scalar { .. } | Raw::Alias => {}
+        }
+    }
+    false
 }
 
 /// `accept` one node — `NoAliasRuby#visit_Psych_Nodes_Alias` first, then the
@@ -616,18 +692,19 @@ fn visit_str_map(t: &str, pairs: &[(Raw, Raw)], sy: bool) -> Result<Loaded, Stri
     if members.is_empty() {
         return Ok(string.unwrap_or(Loaded::Scalar(PsychScalar::Nil)));
     }
-    // `init_with`: `o.instance_variable_set` per member — a frozen receiver
-    // dies first (an absent `str` member leaves `string` nil, frozen too);
-    // an invalid `@name` dies `NameError`.
+    // `init_with`: `o.instance_variable_set` per member — an invalid `@name`
+    // dies `NameError` before the receiver is inspected, then a frozen
+    // receiver (an absent `str` member leaves `string` nil, frozen too)
+    // dies `FrozenError`.
     for member_key in &members {
-        if let Some(err) = frozen_receiver(&string) {
-            return Err(err);
-        }
         let name = format!("@{}", member_key.to_s());
         if !valid_ivar_name(&name) {
             return Err(format!(
                 "NameError: '{name}' is not allowed as an instance variable name"
             ));
+        }
+        if let Some(err) = frozen_receiver(&string) {
+            return Err(err);
         }
     }
     Ok(string.unwrap_or(Loaded::Scalar(PsychScalar::Nil)))
@@ -656,6 +733,9 @@ fn frozen_receiver(string: &Option<Loaded>) -> Option<String> {
             ("Float", loaded.to_s())
         }
         Loaded::Scalar(PsychScalar::Symbol(_)) => ("Symbol", loaded.inspect()),
+        Loaded::Scalar(PsychScalar::Opaque { to_s, class }) if *class == "Encoding" => {
+            ("Encoding", format!("#<Encoding:{to_s}>"))
+        }
         _ => return None,
     };
     Some(format!("FrozenError: can't modify frozen {class}: {inspect}"))

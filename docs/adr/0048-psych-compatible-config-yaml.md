@@ -40,11 +40,13 @@ The loaded tree converts to a `serde_yaml::Value` (`loaded_to_value`), so
 `serde_yaml` stays only as a value container for the existing struct
 mapping and coercions. It no longer parses the config. All four
 compensations above are deleted (about −1,800 lines net with tests). Two
-Ruby values have no `Value` carrier, and a `Tagged` String would pass as
-text through serde_yaml's accessors. An Integer past `u64` becomes the
-nearest Float, as serde_yaml read it, so it is never taken for a String.
-An `Encoding` object (`!ruby/encoding`) declines the load: exit 64, no
-rows, the safe side.
+Ruby values have no `Value` variant: an Integer outside `i64`/`u64` and
+an `Encoding` object (`!ruby/encoding`). They ride a tagged carrier whose
+tag carries the value's text and whose payload is `Bool(false)` — never a
+`Tagged` String, which serde_yaml's transparent `as_str`/`get` accessors
+would read through — and `untag` stops at those tags so the coercions see
+the Ruby Integer / Encoding class and render exact digits / `#<Encoding:NAME>`
+(#1110).
 
 ## Alternatives
 
@@ -70,11 +72,14 @@ The issue's fresh-dir probes match the oracle on stdout, stderr and exit
 code. Exit-1 crashes (alias, date, time, symbol, and `!ruby/*` deaths)
 match on exit code and `<Class>: <message>`. The Ruby backtrace is not
 mirrored, as with every other crash. Closed nesting deeper than 128
-levels loads (#580). Past about 2000 levels the reference aborts with
-`SystemStackError` (exit 70) and the port still loads. That divergence is
-not mirrored. `severity_overrides` key names are now the typed
-keys' `to_s`, so `1_000:` warns `"1000"` and a quoted `"on":` warns
-`"on"`, as upstream. Before, both were silently declined.
+levels loads (#580). Deep nesting past the reference's Ruby-stack budget
+aborts with `analysis aborted: SystemStackError: stack level too deep`
+(exit 70, no rows), calibrated to the pinned Ruby 4.0.5 / Psych 5.3.1
+thresholds (1405 nested sequences, 1012 nested mappings; #1110).
+`severity_overrides` key names are now the typed keys' `to_s`, so
+`1_000:` warns `"1000"` and a quoted `"on":` warns `"on"`, as upstream.
+Before, both were silently declined. Duplicate unknown key spellings
+(`1:` + `'1':`) warn twice, as the reference's `unknown_keys` array does.
 
 Still out of scope: other YAML readers (`rbs_collection.lock.yaml`, effects
 data) still use `serde_yaml::from_str`. The `conforms-to` environment
