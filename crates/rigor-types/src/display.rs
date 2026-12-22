@@ -1101,7 +1101,7 @@ fn shape_key_class_name(k: &ShapeKey) -> String {
     match k {
         ShapeKey::Sym(_) => "Symbol".to_string(),
         ShapeKey::Str(_) | ShapeKey::BrokenStr(_) => "String".to_string(),
-        ShapeKey::Int(_) => "Integer".to_string(),
+        ShapeKey::Int(_) | ShapeKey::BigInt(_) => "Integer".to_string(),
         ShapeKey::Float(_) => "Float".to_string(),
         // Reference `hash_erasure_key_type`: the `true` / `false` / `nil`
         // singletons keep their literal carrier (the constant IS the class's
@@ -1397,6 +1397,7 @@ fn named_key_prefix(k: &ShapeKey) -> String {
         ShapeKey::Str(s) => format!("{} =>", ruby_inspect_dq(s)),
         ShapeKey::BrokenStr(b) => format!("{} =>", ruby_inspect_bytes(b)),
         ShapeKey::Int(v) => format!("{v} =>"),
+        ShapeKey::BigInt(digits) => format!("{digits} =>"),
         ShapeKey::Float(bits) => format!("{} =>", named_float(f64::from_bits(*bits))),
         ShapeKey::Bool(b) => format!("{b} =>"),
         ShapeKey::Nil => "nil =>".to_string(),
@@ -1684,6 +1685,7 @@ fn shape_key(k: &ShapeKey) -> String {
         ShapeKey::Str(s) => ruby_inspect_dq(s),
         ShapeKey::BrokenStr(b) => ruby_inspect_bytes(b),
         ShapeKey::Int(v) => v.to_string(),
+        ShapeKey::BigInt(digits) => digits.clone(),
         ShapeKey::Float(bits) => named_float(f64::from_bits(*bits)),
         ShapeKey::Bool(b) => b.to_string(),
         ShapeKey::Nil => "nil".to_string(),
@@ -1968,6 +1970,11 @@ mod named_tests {
                 optional: false,
             },
             ShapeMember {
+                key: ShapeKey::BigInt("18446744073709551616".to_string()),
+                value: one,
+                optional: false,
+            },
+            ShapeMember {
                 key: ShapeKey::Float(1.5f64.to_bits()),
                 value: sym,
                 optional: false,
@@ -1995,7 +2002,7 @@ mod named_tests {
         ], false));
         assert_eq!(
             describe_named(&i, shape, &resolver),
-            "{ a: 1, \"k\" => 2, 3 => 3, 1.5 => :v, true => 1, nil => 2, ?:\"a-b\" => 1, ok?: 1 }"
+            "{ a: 1, \"k\" => 2, 3 => 3, 18446744073709551616 => 1, 1.5 => :v, true => 1, nil => 2, ?:\"a-b\" => 1, ok?: 1 }"
         );
     }
 }
@@ -2197,6 +2204,11 @@ mod erase_tests {
         let int_float = i.intern(Type::HashShape(vec![
             ShapeMember {
                 key: ShapeKey::Int(1),
+                value: si,
+                optional: false,
+            },
+            ShapeMember {
+                key: ShapeKey::BigInt("18446744073709551616".to_string()),
                 value: si,
                 optional: false,
             },

@@ -22,7 +22,9 @@ fn static_shape_key_of_node(node: &Node) -> Option<ShapeKey> {
         Node::SymbolLit { raw, .. } => Some(ShapeKey::Sym(raw.clone())),
         Node::StringLit { broken: Some(bytes), .. } => Some(ShapeKey::BrokenStr(bytes.to_vec())),
         Node::StringLit { value, .. } => Some(ShapeKey::Str(value.clone())),
-        Node::IntegerLit { value, .. } => value.map(ShapeKey::Int),
+        Node::IntegerLit { value: Some(v), .. } => Some(ShapeKey::Int(*v)),
+        Node::IntegerLit { digits: Some(d), .. } => Some(ShapeKey::BigInt(d.clone())),
+        Node::IntegerLit { value: None, digits: None, .. } => None,
         Node::FloatLit { value, .. } => Some(ShapeKey::Float(value.to_bits())),
         Node::TrueLit { .. } => Some(ShapeKey::Bool(true)),
         Node::FalseLit { .. } => Some(ShapeKey::Bool(false)),
@@ -42,10 +44,7 @@ pub(crate) fn scalar_to_shape_key(s: &Scalar) -> ShapeKey {
         Scalar::Str(v) => ShapeKey::Str(v.clone()),
         Scalar::BrokenStr(v) => ShapeKey::BrokenStr(v.clone()),
         Scalar::Int(v) => ShapeKey::Int(*v),
-        // A Bignum key is a real Ruby key but `ShapeKey::Int` holds `i64`;
-        // `Other` keeps the shape honest — lookups keyed on it decline rather
-        // than pin a wrong identity (rigor-rs#194).
-        Scalar::BigInt(_) => ShapeKey::Other,
+        Scalar::BigInt(v) => ShapeKey::BigInt(v.clone()),
         Scalar::Float(f) => ShapeKey::Float(f.to_bits()),
         Scalar::Bool(b) => ShapeKey::Bool(*b),
         Scalar::Nil => ShapeKey::Nil,
@@ -62,6 +61,7 @@ pub(crate) fn shape_key_to_scalar(k: &ShapeKey) -> Option<Scalar> {
         ShapeKey::Str(v) => Scalar::Str(v.clone()),
         ShapeKey::BrokenStr(v) => Scalar::BrokenStr(v.clone()),
         ShapeKey::Int(v) => Scalar::Int(*v),
+        ShapeKey::BigInt(v) => Scalar::BigInt(v.clone()),
         ShapeKey::Float(bits) => Scalar::Float(f64::from_bits(*bits)),
         ShapeKey::Bool(b) => Scalar::Bool(*b),
         ShapeKey::Nil => Scalar::Nil,
@@ -2104,6 +2104,9 @@ impl<'i> Typer<'i> {
         };
         match literal {
             ConstWriteLiteral::Integer(v) => interner.intern(Type::Constant(Scalar::Int(*v))),
+            ConstWriteLiteral::BigInt(v) => {
+                interner.intern(Type::Constant(Scalar::BigInt(v.clone())))
+            }
             ConstWriteLiteral::Float(bits) => {
                 interner.intern(Type::Constant(Scalar::Float(f64::from_bits(*bits))))
             }
@@ -2132,6 +2135,7 @@ impl<'i> Typer<'i> {
                 for (key, value) in members {
                     let key = match key {
                         ConstWriteHashKey::Integer(v) => ShapeKey::Int(*v),
+                        ConstWriteHashKey::BigInt(v) => ShapeKey::BigInt(v.clone()),
                         ConstWriteHashKey::Float(bits) => ShapeKey::Float(*bits),
                         ConstWriteHashKey::Symbol(v) => ShapeKey::Sym(v.clone()),
                         ConstWriteHashKey::Str(v) => ShapeKey::Str(v.clone()),

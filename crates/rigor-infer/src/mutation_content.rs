@@ -232,7 +232,7 @@ impl Typer<'_> {
                     .index
                     .class_id("String")
                     .map(|class| interner.intern(Type::Nominal { class, args: vec![] })),
-                ShapeKey::Int(_) => self
+                ShapeKey::Int(_) | ShapeKey::BigInt(_) => self
                     .index
                     .class_id("Integer")
                     .map(|class| interner.intern(Type::Nominal { class, args: vec![] })),
@@ -1141,7 +1141,11 @@ impl Typer<'_> {
         match key {
             ShapeKey::Sym(_) | ShapeKey::Bool(_) | ShapeKey::Nil => false,
             ShapeKey::Int(v) => !((-(1_i64 << 62))..=((1_i64 << 62) - 1)).contains(v),
-            ShapeKey::Str(_) | ShapeKey::BrokenStr(_) | ShapeKey::Float(_) | ShapeKey::Other => true,
+            ShapeKey::Str(_)
+            | ShapeKey::BrokenStr(_)
+            | ShapeKey::BigInt(_)
+            | ShapeKey::Float(_)
+            | ShapeKey::Other => true,
         }
     }
 
