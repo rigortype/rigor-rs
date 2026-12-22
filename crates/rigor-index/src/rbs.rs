@@ -37,6 +37,7 @@ use host_resolvable::{host_class, host_resolvable_class};
 
 // `%a{rigor:v1:conforms-to _Interface}` (issue #129, ADR-0044).
 mod conformance;
+mod ospath;
 pub use conformance::{
     parse_conforms_to, ConformanceFinding, ConformanceKind, RBS_EXTENDED_UNRESOLVED,
     UNSATISFIED_CONFORMANCE,
@@ -9389,11 +9390,9 @@ fn project_sig_files(
 ) -> (std::collections::BTreeMap<String, conformance::Phase>, bool) {
     let mut files: std::collections::BTreeMap<String, conformance::Phase> =
         std::collections::BTreeMap::new();
-    // Issue #1218: the stored on-disk spelling is the DEDUP IDENTITY only; the
-    // key, printed path and stats attribution use the FIRST occurrence's
-    // configured spelling with ASCII-lettered segments replaced by their
-    // on-disk names. The map value is the phase (project wins over
-    // collection) while the map key stays the first occurrence's spelling.
+    // The key, printed path and stats attribution are the spelling Ruby's glob
+    // gives the file. Dedup composes the whole path too: names the glob READS
+    // stay raw on APFS but not on HFS+. The first occurrence's key wins.
     let mut identities: HashMap<String, String> = HashMap::new();
     let mut clean = true;
     // Issue #1122: one per-parent `read_dir` memo across every dir in the pass
@@ -9412,25 +9411,14 @@ fn project_sig_files(
             // A name the port cannot read as UTF-8: Ruby's glob sees it.
             clean &= glob_rbs(dir, &mut found);
             // Issue #159: key each file by the spelling Ruby's glob yields —
-            // the directory's literal segments as the volume spells them —
-            // so `[sig, Sig]` loads `sig/a.rbs` ONCE, as there. Issue #1122:
-            // where Ruby's UTF8-MAC composition cannot be rendered (a
-            // lettered non-ASCII segment) the scan stands down. Issue #1218:
-            // dedup by the stored on-disk spelling, but key/print/attribute
-            // by the configured spelling (ASCII-lettered segments on disk).
-            let spelled = ruby_glob_root_parts(dir, &mut roots);
-            if spelled.rendered.is_none() {
-                clean = false;
-            }
-            let key_root = spelled.keyed.as_ref().or(spelled.stored.as_ref());
-            let id_root = spelled.stored.as_ref().or(spelled.keyed.as_ref());
+            // the directory's literal segments as the volume spells them,
+            // composed — so `[sig, Sig]` loads `sig/a.rbs` ONCE, as there.
+            // The `conforms-to` scan stands down on a lettered non-ASCII
+            // segment (issue #1122).
+            let root = ruby_glob_root_parts(dir, &mut roots);
+            clean &= root.ascii_lettered && root.spelling.is_some();
             for f in found {
-                let rel = f.strip_prefix(dir).ok();
-                let keyed = match (&key_root, rel) {
-                    (Some(root), Some(rel)) => root.join(rel),
-                    _ => f.clone(),
-                };
-                let stored = match (&id_root, rel) {
+                let keyed = match (&root.spelling, f.strip_prefix(dir).ok()) {
                     (Some(root), Some(rel)) => root.join(rel),
                     _ => f,
                 };
@@ -9439,18 +9427,18 @@ fn project_sig_files(
                 // component ABOVE the sig dir, on Linux) would be keyed and
                 // re-read lossily here: stand the scan down instead.
                 let keyed = expand_path(&keyed);
-                let stored = expand_path(&stored);
-                let (Some(keyed), Some(stored)) = (keyed.to_str(), stored.to_str()) else {
+                let Some(keyed) = keyed.to_str() else {
                     clean = false;
                     continue;
                 };
-                if let Some(first) = identities.get(stored) {
+                let identity = ospath::compose(keyed).into_owned();
+                if let Some(first) = identities.get(&identity) {
                     if phase == conformance::Phase::Project {
                         files.insert(first.clone(), phase);
                     }
                     continue;
                 }
-                identities.insert(stored.to_string(), keyed.to_string());
+                identities.insert(identity, keyed.to_string());
                 files.insert(keyed.to_string(), phase);
             }
         }
@@ -10051,12 +10039,10 @@ fn glob_rbs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> bool {
 ///   symlink `lnk` → `Lnk` (the link's own name, not its target's);
 /// - a segment without one (`123`, `..`, an all-Hangul name) stays as
 ///   spelled, NFD bytes included;
-/// - a replaced non-ASCII name goes through Ruby's UTF8-MAC composition,
-///   which is not plain NFC (`U+F900` and `U+2126` stay, jamo compose,
-///   `U+0344` decomposes). The port has no tables for it and answers `None`
-///   here (the caller stands the `conforms-to` scan down); the on-disk
-///   stored spelling is still available for file-key dedup (issue #1122),
-///   as it is for a name it cannot find or read.
+/// - a replaced non-ASCII name is composed ([`ospath::compose`]). This
+///   function still answers `None` for one (the `conforms-to` scan stands
+///   down); [`GlobRootCache::glob_spelling`] returns the composed spelling.
+///   A name it cannot find or read answers `None` too.
 ///
 /// Elsewhere Ruby keeps every literal segment as spelled (`FNM_SYSCASE` is
 /// 0 off Windows and the real-basename pass is Darwin-only), so the root is
@@ -10088,16 +10074,15 @@ impl GlobRootCache {
 
     /// [`ruby_glob_root`] sharing this cache's per-parent `read_dir` memo.
     pub fn glob_root(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
-        ruby_glob_root_parts(dir, self).rendered
+        let root = ruby_glob_root_parts(dir, self);
+        root.spelling.filter(|_| root.ascii_lettered)
     }
 
-    /// [`ruby_glob_root`] with the on-disk stored spelling as fallback when
-    /// Ruby's UTF8-MAC rendering cannot be modelled (issue #1218). Used by
-    /// callers that pass the path on to the loader's keying/attribution
-    /// rather than gating an exact Ruby-spelling comparison.
-    pub fn glob_root_or_stored(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
-        let parts = ruby_glob_root_parts(dir, self);
-        parts.rendered.or(parts.stored)
+    /// [`ruby_glob_root`] without the `conforms-to` scan's stand-down on a
+    /// lettered non-ASCII segment: for callers that pass the path on to the
+    /// loader's keying and attribution.
+    pub fn glob_spelling(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
+        ruby_glob_root_parts(dir, self).spelling
     }
 
     fn entries(&mut self, parent: &std::path::Path) -> Option<&[std::ffi::OsString]> {
@@ -10115,78 +10100,58 @@ impl GlobRootCache {
     }
 }
 
-/// Every spelling one literal root yields:
-/// - `rendered` is what Ruby's glob prints (the `conforms-to` scan's gate);
-/// - `stored` is the on-disk spelling of every lettered segment — the
-///   file-key dedup identity (issue #1122), even where Ruby's UTF8-MAC
-///   composition is not modelled;
-/// - `keyed` is the configured spelling with ASCII-lettered segments
-///   replaced by their on-disk names (issue #1218): the key, printed path and
-///   stats-attribution spelling.
-///
-/// `rendered` is `None` where Ruby's spelling cannot be modelled; `stored`
-/// is `None` where the on-disk name cannot be found.
-struct GlobRootSpellings {
-    rendered: Option<PathBuf>,
-    stored: Option<PathBuf>,
-    keyed: Option<PathBuf>,
+/// The spelling Ruby's glob gives one literal root.
+struct GlobRoot {
+    /// `None` where the on-disk name of a segment cannot be found.
+    spelling: Option<PathBuf>,
+    /// `false` when a lettered segment is non-ASCII.
+    ascii_lettered: bool,
 }
 
-fn ruby_glob_root_parts(dir: &std::path::Path, cache: &mut GlobRootCache) -> GlobRootSpellings {
+fn ruby_glob_root_parts(dir: &std::path::Path, cache: &mut GlobRootCache) -> GlobRoot {
+    let unknown = GlobRoot { spelling: None, ascii_lettered: false };
     if !cfg!(target_os = "macos") {
-        let path = dir.to_path_buf();
-        return GlobRootSpellings {
-            rendered: Some(path.clone()),
-            stored: Some(path.clone()),
-            keyed: Some(path),
-        };
+        return GlobRoot { spelling: Some(dir.to_path_buf()), ascii_lettered: true };
     }
     use std::path::Component;
     let Ok(abs) = std::path::absolute(dir) else {
-        return GlobRootSpellings { rendered: None, stored: None, keyed: None };
+        return unknown;
     };
-    // `walk` is the path as spelled (what the OS resolves); `rendered` is
-    // Ruby's glob spelling, `stored` the on-disk names of every lettered
-    // segment, and `keyed` the configured spelling with ASCII-lettered
-    // segments replaced by their on-disk names.
+    // Ruby's `Dir.pwd` is composed but the port's cwd is not: leave its
+    // segments alone so keys still match the stats prefixes and path labels.
+    let cwd_len = std::env::current_dir()
+        .ok()
+        .filter(|cwd| abs.starts_with(cwd))
+        .map_or(0, |cwd| cwd.components().count());
+    // `walk` is the path as spelled (what the OS resolves).
     let mut walk = PathBuf::new();
-    let mut rendered = Some(PathBuf::new());
-    let mut stored = Some(PathBuf::new());
-    let mut keyed = Some(PathBuf::new());
-    for c in abs.components() {
+    let mut spelling = Some(PathBuf::new());
+    let mut ascii_lettered = true;
+    for (i, c) in abs.components().enumerate() {
         if let Component::Normal(os) = c {
             let Some(name) = os.to_str() else {
-                return GlobRootSpellings { rendered: None, stored: None, keyed: None };
+                return unknown;
             };
-            if name.bytes().any(|b| b.is_ascii_alphabetic()) {
-                let on_disk = on_disk_name(&walk, name, cache);
-                if name.is_ascii() {
-                    push_spelling(&mut rendered, on_disk.as_deref());
-                    push_spelling(&mut keyed, on_disk.as_deref());
-                } else {
-                    rendered = None;
-                    push_spelling(&mut keyed, Some(name));
-                }
-                push_spelling(&mut stored, on_disk.as_deref());
+            if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+                push_spelling(&mut spelling, Some(name));
+            } else if name.is_ascii() {
+                push_spelling(&mut spelling, on_disk_name(&walk, name, cache).as_deref());
             } else {
-                push_spelling(&mut rendered, Some(name));
-                push_spelling(&mut stored, Some(name));
-                push_spelling(&mut keyed, Some(name));
+                ascii_lettered = false;
+                if i < cwd_len {
+                    push_spelling(&mut spelling, Some(name));
+                } else {
+                    let found = on_disk_name(&walk, name, cache);
+                    let found = found.as_deref().unwrap_or(name);
+                    push_spelling(&mut spelling, Some(&ospath::compose(found)));
+                }
             }
-        } else {
-            if let Some(out) = rendered.as_mut() {
-                out.push(c.as_os_str());
-            }
-            if let Some(out) = stored.as_mut() {
-                out.push(c.as_os_str());
-            }
-            if let Some(out) = keyed.as_mut() {
-                out.push(c.as_os_str());
-            }
+        } else if let Some(out) = spelling.as_mut() {
+            out.push(c.as_os_str());
         }
         walk.push(c.as_os_str());
     }
-    GlobRootSpellings { rendered, stored, keyed }
+    GlobRoot { spelling, ascii_lettered }
 }
 
 /// Push one rendered segment, or clear the whole spelling when it cannot be
@@ -10203,8 +10168,8 @@ fn push_spelling(out: &mut Option<PathBuf>, part: Option<&str>) {
 /// the one entry equal to it up to ASCII case (for an ASCII name) that is
 /// the same file (`symlink_metadata`, so a link is matched as itself). For a
 /// lettered non-ASCII name (issue #1122) the file identity alone matches:
-/// APFS resolves the other normalization form to the same stored entry,
-/// whose own name is what the caller needs for dedup. `None` when the
+/// APFS resolves the other normalization form (or case) to the same stored
+/// entry, whose own name is what Ruby composes. `None` when the
 /// directory cannot be listed or no stored entry resolves.
 fn on_disk_name(parent: &std::path::Path, name: &str, cache: &mut GlobRootCache) -> Option<String> {
     #[cfg(unix)]
