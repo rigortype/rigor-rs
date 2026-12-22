@@ -915,6 +915,136 @@ fn interface_self_type_alias_original_controls_stay_buildable() {
     }
 }
 
+/// rigor-rs#1279: an alias cycle over a class/module declaration's OWN alias
+/// edges fails its definition build on the reference
+/// (`RBS::RecursiveAliasDefinitionError`), even though every name in the cycle
+/// is itself a known alias key. Both witnesses decline for the class; an
+/// extended module's cycle fails only the extender's singleton side, while an
+/// included module's fails both. A buildable control still fires.
+#[test]
+fn alias_cycles_fail_definition_build() {
+    let (idx, dir) = load(
+        "alias_cycle_class",
+        "class CA\n  alias p q\n  alias q p\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"), "instance side must decline");
+    assert!(idx.class_has_singleton_method("CA", "zork"), "singleton side must decline");
+    assert!(idx.definition_build_facts().unclassified.contains("CA"));
+    assert!(!idx.class_has_method("CK", "zork"), "control still fires");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The cycle may span reopened declarations: RBS merges the class's own
+    // members before sorting them.
+    let (idx, dir) = load_files(
+        "alias_cycle_reopen",
+        &[
+            ("a.rbs", "class CA\n  alias p q\nend\nclass CK\nend\n"),
+            ("b.rbs", "class CA\n  alias q p\nend\n"),
+        ],
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An inherited original does not break the cycle: the sorter follows only
+    // the declaration's own alias edges.
+    let (idx, dir) = load(
+        "alias_cycle_inherited_orig",
+        "module M\n  def p: () -> String\nend\nclass CA\n  include M\n  alias p q\n  alias q p\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // `extend A` folds A's instance definition into the extender's singleton
+    // build only; the extender's instance witness still fires.
+    let (idx, dir) = load(
+        "alias_cycle_extend",
+        "module A\n  alias p q\n  alias q p\nend\nclass CA\n  extend A\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("CA", "zork"), "extended cycle must decline singleton");
+    assert!(!idx.class_has_method("CA", "zork"), "instance side still builds");
+    assert!(idx.class_has_singleton_method("A", "zork"));
+    assert!(!idx.class_has_singleton_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // `include A` fails the includer's instance build too.
+    let (idx, dir) = load(
+        "alias_cycle_include",
+        "module A\n  alias p q\n  alias q p\nend\nclass CA\n  include A\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1279: an interface alias cycle is detected over the interface's
+/// own alias edges before resolving originals, so a name supplied by an
+/// included interface does not break it (`RecursiveAliasDefinitionError`).
+/// The surface declines and interface argument acceptance stays conservative.
+#[test]
+fn interface_alias_cycle_with_inherited_name_declines() {
+    let (idx, dir) = load(
+        "iface_alias_cycle_inherited",
+        "interface _A\n  def p: () -> String\nend\ninterface _B\n  include _A\n  alias p q\n  alias q p\nend\nclass T\n  def i: (_B) -> Integer\nend\nclass CK\nend\n",
+    );
+    assert!(idx.interface_methods("_A").is_some(), "included interface builds");
+    assert!(idx.interface_methods("_B").is_none(), "_B alias cycle must decline");
+    assert!(idx.interface_accepts_arg("_B", "NilClass"), "declined interface admits");
+    assert!(!idx.class_has_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1279 controls: acyclic alias chains still build and witness
+/// absence (the issue's must-still-fire row); a self-alias over an inherited
+/// original is a one-node SCC and builds on the reference; a singleton alias
+/// cycle fails only the singleton side.
+#[test]
+fn alias_cycle_controls_stay_buildable() {
+    let (idx, dir) = load(
+        "alias_chain_control",
+        "class CA\n  def y: () -> Integer\n  alias p y\n  alias q p\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"), "alias chain must still fire");
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    assert!(idx.definition_build_facts().failures.is_empty());
+    assert!(idx.definition_build_facts().unclassified.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "self_alias_inherited_control",
+        "module M\n  def p: () -> String\nend\nmodule A\n  include M\n  alias p p\nend\nclass CA\n  include A\nend\nclass B\n  def p: () -> String\nend\nclass CB < B\n  alias p p\nend\n",
+    );
+    for q in ["CA", "CB"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance side must fire");
+        assert!(!idx.class_has_singleton_method(q, "zork"), "{q}: singleton side must fire");
+    }
+    assert!(idx.definition_build_facts().failures.is_empty());
+    assert!(idx.definition_build_facts().unclassified.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "iface_self_alias_inherited_control",
+        "interface _A\n  def p: () -> String\nend\ninterface _B\n  include _A\n  alias p p\nend\nmodule A : _B\n  alias y p\nend\nclass CA\n  extend A\nend\n",
+    );
+    assert!(idx.interface_methods("_B").is_some_and(|m| m.contains(&"p")));
+    assert!(idx.class_has_singleton_method("CA", "y"));
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "singleton_alias_cycle_control",
+        "class CA\n  alias self.p self.q\n  alias self.q self.p\nend\nclass CK\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"), "instance side still builds");
+    assert!(idx.class_has_singleton_method("CA", "zork"), "singleton side must decline");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1267: a class with two independent failing ancestor links reports
 /// the first failing link, not the lexicographically smaller later one. The
 /// reference raises while walking `X`'s includes in declaration order.

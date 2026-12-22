@@ -194,6 +194,42 @@ fn blank_unbuildable(entry: &mut ClassEntry, instance: bool, singleton: bool) {
     }
 }
 
+/// Whether a declaration's OWN alias edges contain a cycle of two or more
+/// distinct names. RBS's `DefinitionBuilder::MethodBuilder::Methods::Sorter`
+/// sorts each declaration's own methods and raises
+/// `RBS::RecursiveAliasDefinitionError` for a strongly connected component of
+/// size > 1; inherited names do not break the cycle because the sorter follows
+/// only the declaration's own members. A one-node self-edge (`alias p p`) is a
+/// singleton SCC and is not a failure by itself (it builds when `p` resolves to
+/// an inherited/original method).
+fn alias_cycle_over_own_edges(
+    edges: impl Iterator<Item = (&'static str, &'static str)>,
+) -> bool {
+    let mut aliases: HashMap<&'static str, &'static str> = HashMap::new();
+    for (new_name, old_name) in edges {
+        aliases.entry(new_name).or_insert(old_name);
+    }
+    for &start in aliases.keys() {
+        let mut cur = start;
+        let mut steps = 0usize;
+        let mut seen: HashSet<&'static str> = HashSet::from([start]);
+        while let Some(&next) = aliases.get(cur) {
+            steps += 1;
+            if next == start {
+                if steps >= 2 {
+                    return true;
+                }
+                break;
+            }
+            if !seen.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+    }
+    false
+}
+
 /// The original runtime core-RBS directory (rbs-4.0.3 gem under mise). ADR-0007
 /// replaced this default with the vendored, build-time-[`EMBEDDED_RBS`] set, so
 /// it is no longer on the default load path — kept only as documentation of the
@@ -7996,6 +8032,31 @@ impl Builder {
             }
         }
 
+        // Recursive alias cycles over the class/module's OWN alias edges
+        // (`RBS::RecursiveAliasDefinitionError`), detected before resolving
+        // originals because every name in a cycle is itself a known alias key.
+        // RBS's sorter follows only the declaration's own members, so an
+        // inherited original does not break a cycle; a self-alias (`alias p p`)
+        // is a singleton SCC and is not a failure by itself.
+        let mut checked_alias_sides: HashSet<(&'static str, bool)> = HashSet::new();
+        for &(qual, _new, _old, singleton) in &tracking.alias_decls {
+            if !checked_alias_sides.insert((qual, singleton)) {
+                continue;
+            }
+            let Some(entry) = self.qualified.get(qual) else { continue };
+            let cyclic = if singleton {
+                alias_cycle_over_own_edges(
+                    entry.singleton_aliases.iter().map(|(&n, &o)| (n, o)),
+                )
+            } else {
+                alias_cycle_over_own_edges(entry.aliases.iter().map(|(&n, &o)| (n, o)))
+            };
+            if cyclic {
+                out.push((qual, singleton));
+                unsupported.insert(qual);
+            }
+        }
+
         // Unknown alias originals. Share one interface-surface memo across
         // every alias: an interface self-type is flattened once per run, not
         // once per alias (rigor-rs#1281).
@@ -9940,6 +10001,16 @@ impl Builder {
                     names.push(n);
                 }
             }
+            // RBS's `Methods::Sorter` checks the interface's OWN alias edges
+            // before resolving originals: a cycle of two or more distinct names
+            // raises `RecursiveAliasDefinitionError` even when an included
+            // interface supplies one of the names. A self-alias is a singleton
+            // SCC and stays buildable when inherited.
+            if alias_cycle_over_own_edges(raw.aliases.iter().copied()) {
+                ok = false;
+            }
+        }
+        if ok {
             // RBS's `MethodBuilder` orders interface aliases by their
             // originals; this worklist reaches the same closure in the same
             // declaration order as the old fixpoint, resolving each alias once
