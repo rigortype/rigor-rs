@@ -7266,6 +7266,30 @@ struct RawInterface {
     aliases: Vec<(&'static str, &'static str)>,
 }
 
+/// One flattened interface method surface (rigor-rs#1252/#1281): the names in
+/// emission order plus a set for O(1) membership checks.
+#[derive(Default)]
+struct InterfaceSurface {
+    names: Vec<&'static str>,
+    members: HashSet<&'static str>,
+}
+
+impl InterfaceSurface {
+    fn contains(&self, name: &str) -> bool {
+        self.members.contains(name)
+    }
+}
+
+/// rigor-rs#1281: memo shared across a batch of interface self-type checks.
+/// `surfaces` stores the completed surface (`None` for a cyclic include graph,
+/// a missing include, or an unresolved alias, which never depends on the query
+/// that computed it). `visiting` is empty between top-level flatten calls.
+#[derive(Default)]
+struct InterfaceMemo {
+    surfaces: HashMap<&'static str, Option<Arc<InterfaceSurface>>>,
+    visiting: HashSet<&'static str>,
+}
+
 /// Accumulates parsed RBS declarations into per-class entries before flattening.
 #[derive(Default)]
 struct Builder {
@@ -7972,12 +7996,15 @@ impl Builder {
             }
         }
 
-        // Unknown alias originals.
+        // Unknown alias originals. Share one interface-surface memo across
+        // every alias: an interface self-type is flattened once per run, not
+        // once per alias (rigor-rs#1281).
+        let mut interface_memo = InterfaceMemo::default();
         for &(qual, _new, old, singleton) in &tracking.alias_decls {
             let known = if singleton {
-                self.singleton_alias_original_known(qual, old)
+                self.singleton_alias_original_known(qual, old, &mut interface_memo)
             } else {
-                self.instance_alias_original_known(qual, old)
+                self.instance_alias_original_known(qual, old, &mut interface_memo)
             };
             if !known {
                 out.push((qual, singleton));
@@ -8043,8 +8070,13 @@ impl Builder {
     /// its self-types' (`Object` when it declares none). An interface self-type
     /// contributes its flattened method surface (rigor-rs#1252); a self-type
     /// the port cannot resolve answers `true` (decline).
-    fn instance_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
-        self.instance_alias_original_reachable(qual, old, &mut HashSet::new())
+    fn instance_alias_original_known(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        self.instance_alias_original_reachable(qual, old, &mut HashSet::new(), interface_memo)
     }
 
     fn instance_alias_original_reachable(
@@ -8052,6 +8084,7 @@ impl Builder {
         qual: &'static str,
         old: &'static str,
         roots: &mut HashSet<&'static str>,
+        interface_memo: &mut InterfaceMemo,
     ) -> bool {
         // A self-type cycle supplies nothing new on revisit.
         if !roots.insert(qual) {
@@ -8097,7 +8130,9 @@ impl Builder {
         }
         if entry.self_types_written.is_empty() {
             return match self.qualified.get_key_value("Object") {
-                Some((&object, _)) => self.instance_alias_original_reachable(object, old, roots),
+                Some((&object, _)) => {
+                    self.instance_alias_original_reachable(object, old, roots, interface_memo)
+                }
                 None => true,
             };
         }
@@ -8110,15 +8145,13 @@ impl Builder {
             inner.push(qual);
             match self.resolve_type_name_rbs(w, &inner) {
                 Some(t) if self.qualified.contains_key(t) && t != qual => {
-                    if self.instance_alias_original_reachable(t, old, roots) {
+                    if self.instance_alias_original_reachable(t, old, roots, interface_memo) {
                         return true;
                     }
                 }
                 Some(t) if self.interface_raw.contains_key(t) => {
-                    let mut memo = HashMap::new();
-                    let mut visiting = HashSet::new();
-                    match self.flatten_interface_methods(t, &mut memo, &mut visiting) {
-                        Some(surface) if surface.contains(&old) => return true,
+                    match self.flatten_interface_methods(t, interface_memo) {
+                        Some(surface) if surface.contains(old) => return true,
                         Some(_) => {}
                         None => return false,
                     }
@@ -8172,7 +8205,12 @@ impl Builder {
     /// The singleton twin of [`Self::instance_alias_original_known`]: the
     /// class's own and inherited singleton members, every extended module's
     /// instance surface, and finally `Class` / `Module`'s instance surface.
-    fn singleton_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
+    fn singleton_alias_original_known(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
         let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
         // A class object always has `new` (`Class#new`); a module object does
         // not (rigor-rs#290), so `alias self.make self.new` on a module walks
@@ -8213,7 +8251,7 @@ impl Builder {
         }
         let meta = if is_module { "Module" } else { "Class" };
         match self.qualified.get_key_value(meta) {
-            Some((&m, _)) => self.instance_alias_original_known(m, old),
+            Some((&m, _)) => self.instance_alias_original_known(m, old, interface_memo),
             None => true,
         }
     }
@@ -9839,31 +9877,36 @@ impl Builder {
     /// interfaces. `None` marks a cyclic or unresolvable include graph or an
     /// alias whose original no surface member declares (the reference's
     /// `build_interface` raises there, so callers must decline).
+    ///
+    /// rigor-rs#1281: the surface is built with a set for membership and an
+    /// alias worklist (one step per alias, no fixpoint passes), and the result
+    /// is cached in `memo` so callers can share one flattening across many
+    /// queries.
     fn flatten_interface_methods(
         &self,
         key: &'static str,
-        memo: &mut HashMap<&'static str, Option<Vec<&'static str>>>,
-        visiting: &mut HashSet<&'static str>,
-    ) -> Option<Vec<&'static str>> {
-        if let Some(cached) = memo.get(key) {
+        memo: &mut InterfaceMemo,
+    ) -> Option<Arc<InterfaceSurface>> {
+        if let Some(cached) = memo.surfaces.get(key) {
             return cached.clone();
         }
-        if !visiting.insert(key) {
+        if !memo.visiting.insert(key) {
             return None;
         }
         let Some(raw) = self.interface_raw.get(key) else {
-            visiting.remove(key);
+            memo.visiting.remove(key);
             // A synthesized interface stub has a leaf key only and is an empty
             // interface; a class/module cannot satisfy an interface include.
             let out = if self.qualified.contains_key(key) {
                 None
             } else {
-                Some(Vec::new())
+                Some(Arc::new(InterfaceSurface::default()))
             };
-            memo.insert(key, out.clone());
+            memo.surfaces.insert(key, out.clone());
             return out;
         };
         let mut names: Vec<&'static str> = Vec::new();
+        let mut members: HashSet<&'static str> = HashSet::new();
         let mut ok = true;
         // RBS's `interface_ancestors` visits the last `include` first.
         for (w, ctx) in raw.includes.iter().rev() {
@@ -9877,10 +9920,10 @@ impl Builder {
                 ok = false;
                 break;
             };
-            match self.flatten_interface_methods(target, memo, visiting) {
+            match self.flatten_interface_methods(target, memo) {
                 Some(sub) => {
-                    for n in sub {
-                        if !names.contains(&n) {
+                    for &n in &sub.names {
+                        if members.insert(n) {
                             names.push(n);
                         }
                     }
@@ -9893,50 +9936,64 @@ impl Builder {
         }
         if ok {
             for &n in &raw.own_methods {
-                if !names.contains(&n) {
+                if members.insert(n) {
                     names.push(n);
                 }
             }
             // RBS's `MethodBuilder` orders interface aliases by their
-            // originals; this fixpoint reaches the same closure, and a pure
-            // cycle or unknown original stays unresolved (the reference raises
+            // originals; this worklist reaches the same closure in the same
+            // declaration order as the old fixpoint, resolving each alias once
+            // instead of one full pass per alias-chain link. A pure cycle or
+            // unknown original stays unresolved (the reference raises
             // `UnknownMethodAliasError` / `RecursiveAliasDefinitionError`).
-            let mut pending = raw.aliases.clone();
-            loop {
-                let mut grew = false;
-                pending.retain(|&(new, old)| {
-                    if names.contains(&old) {
-                        if !names.contains(&new) {
-                            names.push(new);
-                            grew = true;
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if !grew {
-                    break;
+            let mut by_old: HashMap<&'static str, Vec<usize>> = HashMap::new();
+            for (idx, &(_, old)) in raw.aliases.iter().enumerate() {
+                by_old.entry(old).or_default().push(idx);
+            }
+            let mut current: BTreeSet<usize> = BTreeSet::new();
+            let mut next: BTreeSet<usize> = BTreeSet::new();
+            for &n in &names {
+                if let Some(ready) = by_old.remove(n) {
+                    current.extend(ready);
                 }
             }
-            if !pending.is_empty() {
+            let mut resolved = 0usize;
+            while !current.is_empty() {
+                while let Some(idx) = current.pop_first() {
+                    resolved += 1;
+                    let (new_name, _) = raw.aliases[idx];
+                    if members.insert(new_name) {
+                        names.push(new_name);
+                        if let Some(ready) = by_old.remove(new_name) {
+                            for j in ready {
+                                if j > idx {
+                                    current.insert(j);
+                                } else {
+                                    next.insert(j);
+                                }
+                            }
+                        }
+                    }
+                }
+                current = std::mem::take(&mut next);
+            }
+            if resolved != raw.aliases.len() {
                 ok = false;
             }
         }
-        visiting.remove(key);
-        let out = ok.then_some(names);
-        memo.insert(key, out.clone());
+        memo.visiting.remove(key);
+        let out = ok.then(|| Arc::new(InterfaceSurface { names, members }));
+        memo.surfaces.insert(key, out.clone());
         out
     }
 
     fn flattened_interface_method_names(&self) -> HashMap<&'static str, Vec<&'static str>> {
-        let mut memo: HashMap<&'static str, Option<Vec<&'static str>>> = HashMap::new();
+        let mut memo = InterfaceMemo::default();
         let mut out = HashMap::new();
         let keys: Vec<&'static str> = self.interface_raw.keys().copied().collect();
         for key in keys {
-            let mut visiting: HashSet<&'static str> = HashSet::new();
-            if let Some(names) = self.flatten_interface_methods(key, &mut memo, &mut visiting) {
-                out.insert(key, names);
+            if let Some(surface) = self.flatten_interface_methods(key, &mut memo) {
+                out.insert(key, surface.names.clone());
             }
         }
         out

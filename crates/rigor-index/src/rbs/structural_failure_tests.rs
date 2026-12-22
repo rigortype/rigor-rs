@@ -1042,3 +1042,135 @@ fn self_type_cycle_under_stacked_diamonds_is_prompt() {
     assert!(elapsed < std::time::Duration::from_secs(2), "diamond cycle took {elapsed:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1281: the interface surface is flattened once per run, not once
+/// per module alias, and membership is a set lookup. A wide interface
+/// self-type with N aliases must not scale cubically.
+#[test]
+fn interface_self_type_surface_is_shared_across_aliases() {
+    const N: usize = 600;
+    let mut src = String::from("interface _I\n");
+    for i in 0..N {
+        src.push_str(&format!("  def m{i}: () -> Integer\n"));
+    }
+    for i in 0..N {
+        src.push_str(&format!("  alias a{i} m{i}\n"));
+    }
+    src.push_str("end\nmodule A : _I\n");
+    for i in 0..N {
+        src.push_str(&format!("  alias b{i} a{i}\n"));
+    }
+    src.push_str("end\nclass C\n  extend A\nend\n");
+    let start = std::time::Instant::now();
+    let (idx, dir) = load("iface_self_type_surface_shared", &src);
+    let surface = idx.interface_methods("_I").expect("_I flattened");
+    assert_eq!(surface.len(), 2 * N);
+    assert!(surface.contains(&"m0") && surface.contains(&"a0"));
+    assert!(surface.contains(&format!("a{}", N - 1).as_str()));
+    assert!(idx.class_has_singleton_method("C", "b0"));
+    assert!(idx.class_has_singleton_method("C", &format!("b{}", N - 1)));
+    assert!(!idx.class_has_singleton_method("C", "zork"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "wide interface self-type aliases took {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1281: an interface alias chain declared in reverse order resolves
+/// through a worklist instead of one fixpoint pass per link, preserving the
+/// declaration-order closure and leaving unknown originals / cycles failing.
+#[test]
+fn interface_reversed_alias_chain_resolves_in_one_pass() {
+    const N: usize = 200;
+    let mut src = String::from("interface _I\n  def y: () -> Integer\n");
+    for i in (1..=N).rev() {
+        let old = if i == 1 {
+            "y".to_string()
+        } else {
+            format!("w{}", i - 1)
+        };
+        src.push_str(&format!("  alias w{i} {old}\n"));
+    }
+    src.push_str("end\nmodule A : _I\n  alias ya w200\nend\nclass CA\n  extend A\nend\n");
+    let (idx, dir) = load("iface_reversed_alias_chain", &src);
+    let surface = idx.interface_methods("_I").expect("_I flattened");
+    assert_eq!(surface.len(), N + 1);
+    assert_eq!(surface[0], "y");
+    assert_eq!(surface[1], "w1");
+    assert_eq!(surface[N], format!("w{N}").as_str());
+    assert!(idx.class_has_singleton_method("CA", "ya"));
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A declaration-order wave with two initial names and aliases written in
+    // the opposite name order keeps the old fixpoint's emission order.
+    let (idx, dir) = load(
+        "iface_alias_wave_order",
+        "interface _I\n  def a: () -> Integer\n  def b: () -> Integer\n  alias x b\n  alias y a\nend\nmodule A : _I\n  alias zx x\n  alias zy y\nend\nclass CA\n  extend A\nend\n",
+    );
+    assert_eq!(
+        idx.interface_methods("_I").unwrap(),
+        &["a", "b", "x", "y"][..]
+    );
+    assert!(idx.class_has_singleton_method("CA", "zx"));
+    assert!(idx.class_has_singleton_method("CA", "zy"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1281: the shared memo cannot make one alias's answer depend on
+/// another's, and a failing interface surface still declines every alias that
+/// reaches it while a sibling buildable interface keeps firing.
+#[test]
+fn interface_self_type_shared_memo_is_order_independent() {
+    let interfaces = "interface _Good\n  def y: () -> Integer\n  alias w z\n  alias z y\nend\n\
+                      interface _Cycle\n  include _Cycle\n  def q: () -> Integer\nend\n\
+                      interface _BadAlias\n  def q: () -> Integer\n  alias z missing\nend\n";
+    let modules = [
+        "module AGood : _Good\n  alias ya w\n  alias yb z\nend\n\
+         module ACycle : _Cycle\n  alias ya q\nend\n\
+         module ABadAlias : _BadAlias\n  alias ya q\nend\n",
+        "module ABadAlias : _BadAlias\n  alias ya q\nend\n\
+         module ACycle : _Cycle\n  alias ya q\nend\n\
+         module AGood : _Good\n  alias ya w\n  alias yb z\nend\n",
+    ];
+    let classes = "class CGood\n  extend AGood\nend\n\
+                   class CCycle\n  extend ACycle\nend\n\
+                   class CBadAlias\n  extend ABadAlias\nend\n";
+    for (tag, module_src) in [("good_first", modules[0]), ("bad_first", modules[1])] {
+        let src = format!("{interfaces}{module_src}{classes}");
+        let (idx, dir) = load(&format!("iface_shared_memo_{tag}"), &src);
+        assert!(
+            idx.class_has_singleton_method("CGood", "ya"),
+            "{tag}: CGood.ya"
+        );
+        assert!(
+            idx.class_has_singleton_method("CGood", "yb"),
+            "{tag}: CGood.yb"
+        );
+        assert!(
+            !idx.class_has_singleton_method("CGood", "zork"),
+            "{tag}: CGood.zork"
+        );
+        for class in ["CCycle", "CBadAlias"] {
+            assert!(
+                idx.class_has_singleton_method(class, "zork"),
+                "{tag}: {class} must decline"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Multiple aliases on one module: an unknown original still fails the
+    // build even when a known alias precedes it in the same interface surface.
+    let (idx, dir) = load(
+        "iface_shared_memo_mixed_aliases",
+        "interface _I\n  def m0: () -> Integer\n  def m1: () -> Integer\n  alias a0 m0\n  alias a1 m1\nend\n\
+         module A : _I\n  alias b0 a0\n  alias bad missing\n  alias b1 a1\nend\n\
+         class CA\n  extend A\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "b0"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
