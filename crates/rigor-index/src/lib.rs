@@ -960,6 +960,7 @@ fn scalar_class(scalar: &Scalar) -> &'static str {
         Scalar::Bool(false) => "FalseClass",
         Scalar::Nil => "NilClass",
         Scalar::Float(_) => "Float",
+        Scalar::Range(_) => "Range",
     }
 }
 

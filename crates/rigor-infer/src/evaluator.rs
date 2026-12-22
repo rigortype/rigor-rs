@@ -2362,6 +2362,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
                     Scalar::Sym(_) => "Symbol",
                     Scalar::Float(_) => "Float",
+                    Scalar::Range(_) => "Range",
                 };
                 self.typer.nominal_or_untyped(class_name, self.interner)
             }
@@ -6508,6 +6509,7 @@ fn receiver_class_name(interner: &Interner, typer: &Typer<'_>, ty: TypeId) -> Op
             Scalar::Bool(true) => Some("TrueClass".to_string()),
             Scalar::Bool(false) => Some("FalseClass".to_string()),
             Scalar::Nil => Some("NilClass".to_string()),
+            Scalar::Range(_) => Some("Range".to_string()),
         },
         Type::Refined { base, .. } | Type::Difference { base, .. } => {
             receiver_class_name(interner, typer, *base)

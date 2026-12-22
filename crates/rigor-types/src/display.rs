@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use crate::algebra::is_bool_pair;
 use crate::interner::Interner;
 use crate::ruby_print::{ruby_printable, ruby_symbol_printable, ruby_unicode_escape};
-use crate::ty::{ClassId, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId};
+use crate::ty::{ClassId, RangeScalar, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 /// The user-facing type display — a faithful port of the reference's
 /// `Type#describe(:short)` (`lib/rigor/type/*.rb`).
@@ -1002,7 +1002,76 @@ fn scalar_erase(s: &Scalar) -> String {
         Scalar::BrokenStr(b) => ruby_inspect_bytes(b),
         Scalar::Sym(v) => symbol_inspect(v),
         Scalar::Float(_) => "Float".to_string(),
+        // Reference `Constant#erase_to_rbs`: `Range[<endpoint classes>]` or
+        // `Range[untyped]` when neither endpoint is present.
+        Scalar::Range(r) => format!("Range[{}]", range_element_rbs(r)),
     }
+}
+
+/// The element bound `Constant#erase_to_rbs` spells for a Range constant:
+/// the distinct endpoint classes sorted by name, or `untyped` when the range
+/// has no endpoint.
+pub fn range_element_rbs(r: &RangeScalar) -> String {
+    let class_of = |s: &Scalar| match s {
+        Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
+        Scalar::Float(_) => "Float",
+        Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
+        _ => "untyped",
+    };
+    let mut classes: Vec<&str> = [r.begin(), r.end()]
+        .into_iter()
+        .flatten()
+        .map(class_of)
+        .filter(|c| *c != "untyped")
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    if classes.is_empty() {
+        "untyped".to_string()
+    } else {
+        classes.join(" | ")
+    }
+}
+
+/// A static `Range` as Ruby's `Range#inspect` spells it (`1..3`, `1...3`,
+/// `"a".."c"`, `1..`, `..3`). Missing endpoints print empty, matching Ruby.
+pub fn range_inspect(r: &RangeScalar) -> String {
+    let mut out = String::new();
+    if let Some(begin) = r.begin() {
+        out.push_str(&scalar_inspect(begin));
+    }
+    out.push_str(if r.exclude_end() { "..." } else { ".." });
+    if let Some(end) = r.end() {
+        out.push_str(&scalar_inspect(end));
+    }
+    out
+}
+
+/// A static `Range` as Ruby's `Range#to_s` spells it: endpoints via `to_s`
+/// (strings unquoted), missing endpoints empty (`1..`, `..3`, `"a..c"`).
+pub fn range_to_s(r: &RangeScalar) -> String {
+    let endpoint_to_s = |s: &Scalar| -> String {
+        match s {
+            Scalar::Int(v) => v.to_string(),
+            Scalar::BigInt(digits) => digits.clone(),
+            Scalar::Str(v) => v.clone(),
+            Scalar::BrokenStr(b) => String::from_utf8_lossy(b).into_owned(),
+            Scalar::Float(f) => named_float(*f),
+            Scalar::Sym(v) => v.clone(),
+            Scalar::Bool(b) => b.to_string(),
+            Scalar::Nil => String::new(),
+            Scalar::Range(inner) => range_to_s(inner),
+        }
+    };
+    let mut out = String::new();
+    if let Some(begin) = r.begin() {
+        out.push_str(&endpoint_to_s(begin));
+    }
+    out.push_str(if r.exclude_end() { "..." } else { ".." });
+    if let Some(end) = r.end() {
+        out.push_str(&endpoint_to_s(end));
+    }
+    out
 }
 
 /// A union erased (reference `Union#erase_to_rbs`): each member erased, the whole
@@ -1141,6 +1210,7 @@ pub fn scalar_inspect(s: &Scalar) -> String {
         Scalar::Float(f) => named_float(*f),
         Scalar::Bool(b) => b.to_string(),
         Scalar::Nil => "nil".to_string(),
+        Scalar::Range(r) => range_inspect(r),
     }
 }
 
@@ -1676,6 +1746,7 @@ fn scalar(s: &Scalar) -> String {
         Scalar::Bool(v) => v.to_string(),
         Scalar::Nil => "nil".to_string(),
         Scalar::Float(v) => v.to_string(),
+        Scalar::Range(r) => range_inspect(r),
     }
 }
 
@@ -2641,6 +2712,35 @@ mod depth_tests {
             describe_named(&i, non_empty_hash, &resolver),
             "non-empty-hash[String, Integer]"
         );
+    }
+}
+
+#[cfg(test)]
+mod range_display_tests {
+    use super::*;
+
+    #[test]
+    fn range_scalar_renders_inspect_to_s_and_rbs_erasure() {
+        let r = |b: Option<Scalar>, e: Option<Scalar>, exclude| {
+            RangeScalar::new(b, e, exclude).unwrap()
+        };
+        let plain = r(Some(Scalar::Int(1)), Some(Scalar::Int(3)), false);
+        assert_eq!(scalar_inspect(&Scalar::Range(plain.clone())), "1..3");
+        assert_eq!(range_to_s(&plain), "1..3");
+        assert_eq!(range_element_rbs(&plain), "Integer");
+        let mixed = r(Some(Scalar::Int(1)), Some(Scalar::Float(2.5)), true);
+        assert_eq!(scalar_inspect(&Scalar::Range(mixed.clone())), "1...2.5");
+        assert_eq!(range_element_rbs(&mixed), "Float | Integer");
+        let strings = r(Some(Scalar::Str("a".into())), Some(Scalar::Str("c".into())), false);
+        assert_eq!(scalar_inspect(&Scalar::Range(strings.clone())), "\"a\"..\"c\"");
+        assert_eq!(range_to_s(&strings), "a..c");
+        let endless = r(Some(Scalar::Int(1)), None, false);
+        assert_eq!(scalar_inspect(&Scalar::Range(endless.clone())), "1..");
+        assert_eq!(range_to_s(&endless), "1..");
+        let beginless = r(None, Some(Scalar::Int(3)), false);
+        assert_eq!(scalar_inspect(&Scalar::Range(beginless.clone())), "..3");
+        let no_ends = r(None, None, false);
+        assert_eq!(range_element_rbs(&no_ends), "untyped");
     }
 }
 

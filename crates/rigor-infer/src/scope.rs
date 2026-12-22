@@ -56,7 +56,7 @@ impl IndexedKey {
         let name = self.root_name()?;
         match &self.index {
             Index::Literal(scalar) => {
-                let shape = crate::expr_type::scalar_to_shape_key(scalar);
+                let shape = crate::expr_type::scalar_to_shape_key(scalar)?;
                 Some(indexed_narrowing_key(name, &shape))
             }
             Index::KeyExpr { .. } => None,

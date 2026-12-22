@@ -61,6 +61,115 @@ impl RefinementId {
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct HktUri(pub String);
 
+/// A Ruby `Range` literal value, mirroring the reference's
+/// `Type::Constant<Range>` (`ExpressionTyper#type_of_range`).
+///
+/// The endpoints are the static literal values the reference's
+/// `static_range_endpoint` accepts — Integer (i64 or Bignum), Float, String —
+/// or `None` for a beginless / endless range. A `Range` is carried only when
+/// the reference would build it (`Range.new` raises `ArgumentError` on an
+/// incompatible endpoint pair, which declines to `Nominal[Range]`).
+#[derive(Clone, Debug)]
+pub struct RangeScalar {
+    pub begin: Option<Box<Scalar>>,
+    pub end: Option<Box<Scalar>>,
+    pub exclude_end: bool,
+}
+
+impl RangeScalar {
+    /// Build a static range from two endpoint values, declining any endpoint
+    /// shape `static_range_endpoint` cannot produce or any pair Ruby's
+    /// `Range.new` refuses to construct.
+    pub fn new(begin: Option<Scalar>, end: Option<Scalar>, exclude_end: bool) -> Option<Self> {
+        if let Some(b) = &begin {
+            if !is_range_endpoint(b) {
+                return None;
+            }
+        }
+        if let Some(e) = &end {
+            if !is_range_endpoint(e) {
+                return None;
+            }
+        }
+        if let (Some(b), Some(e)) = (&begin, &end) {
+            if !range_endpoints_compatible(b, e) {
+                return None;
+            }
+        }
+        Some(Self {
+            begin: begin.map(Box::new),
+            end: end.map(Box::new),
+            exclude_end,
+        })
+    }
+
+    pub fn begin(&self) -> Option<&Scalar> {
+        self.begin.as_deref()
+    }
+
+    pub fn end(&self) -> Option<&Scalar> {
+        self.end.as_deref()
+    }
+
+    pub fn exclude_end(&self) -> bool {
+        self.exclude_end
+    }
+}
+
+/// The endpoint kinds `ExpressionTyper#static_range_endpoint` accepts:
+/// Integer, Float, String (the port carries Bignums as `BigInt` and
+/// non-UTF-8 strings as `BrokenStr`).
+fn is_range_endpoint(s: &Scalar) -> bool {
+    match s {
+        Scalar::Int(_) | Scalar::BigInt(_) | Scalar::Str(_) | Scalar::BrokenStr(_) => true,
+        Scalar::Float(f) => !f.is_nan(),
+        _ => false,
+    }
+}
+
+/// Whether Ruby can construct a `Range` from two non-nil endpoints:
+/// Integer/Float compare across the numeric tower, String compares with
+/// String, and anything else raises `ArgumentError: bad value for range`.
+fn range_endpoints_compatible(left: &Scalar, right: &Scalar) -> bool {
+    let numeric = |s: &Scalar| matches!(s, Scalar::Int(_) | Scalar::BigInt(_) | Scalar::Float(_));
+    (numeric(left) && numeric(right))
+        || (matches!(left, Scalar::Str(_) | Scalar::BrokenStr(_))
+            && matches!(right, Scalar::Str(_) | Scalar::BrokenStr(_)))
+}
+
+impl PartialEq for RangeScalar {
+    fn eq(&self, other: &Self) -> bool {
+        self.exclude_end == other.exclude_end
+            && self.begin == other.begin
+            && self.end == other.end
+    }
+}
+
+impl Eq for RangeScalar {}
+
+impl std::hash::Hash for RangeScalar {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.exclude_end.hash(state);
+        self.begin.hash(state);
+        self.end.hash(state);
+    }
+}
+
+impl PartialOrd for RangeScalar {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RangeScalar {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.exclude_end
+            .cmp(&other.exclude_end)
+            .then_with(|| self.begin.cmp(&other.begin))
+            .then_with(|| self.end.cmp(&other.end))
+    }
+}
+
 /// A scalar literal, carried inline (not interned) per ADR-0005.
 ///
 /// `Float` carries an `f64`; to keep `Type` totally `Eq`/`Hash`/`Ord` for
@@ -92,6 +201,8 @@ pub enum Scalar {
     Bool(bool),
     Nil,
     Float(f64),
+    /// A static Ruby `Range` literal (`1..3`, `1...3`, `"a".."c"`, `1..`).
+    Range(RangeScalar),
 }
 
 impl Scalar {
@@ -106,6 +217,7 @@ impl Scalar {
             Scalar::Sym(_) => 5,
             Scalar::BigInt(_) => 6,
             Scalar::BrokenStr(_) => 7,
+            Scalar::Range(_) => 8,
         }
     }
 
@@ -152,6 +264,7 @@ impl PartialEq for Scalar {
             // Compare floats by raw bits so the type is a true equivalence
             // relation (required for hash-consing determinism).
             (Scalar::Float(a), Scalar::Float(b)) => a.to_bits() == b.to_bits(),
+            (Scalar::Range(a), Scalar::Range(b)) => a == b,
             _ => false,
         }
     }
@@ -171,6 +284,7 @@ impl std::hash::Hash for Scalar {
             Scalar::Bool(v) => v.hash(state),
             Scalar::Nil => {}
             Scalar::Float(v) => v.to_bits().hash(state),
+            Scalar::Range(v) => v.hash(state),
         }
     }
 }
@@ -192,6 +306,7 @@ impl Ord for Scalar {
             (Scalar::Bool(a), Scalar::Bool(b)) => a.cmp(b),
             (Scalar::Nil, Scalar::Nil) => Ordering::Equal,
             (Scalar::Float(a), Scalar::Float(b)) => a.to_bits().cmp(&b.to_bits()),
+            (Scalar::Range(a), Scalar::Range(b)) => a.cmp(b),
             _ => self.tag().cmp(&other.tag()),
         }
     }
