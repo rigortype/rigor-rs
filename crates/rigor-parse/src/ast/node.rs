@@ -345,8 +345,20 @@ pub enum Node {
         args: Vec<NodeId>,
         /// Statements of an attached block (`foo { ... }` / `do…end`), lowered
         /// so calls inside the block reach the rule walk. Empty for a call with
-        /// no block. Not a *value* of the call — purely a reachability handle.
+        /// no block, and also for an EMPTY literal block (`m { }`) or a bare
+        /// anonymous block pass (`m(&)`), which still carry a block — use
+        /// `has_block` for block presence, not this emptiness test. Not a
+        /// *value* of the call — purely a reachability handle.
         block_body: Vec<NodeId>,
+        /// `true` iff the call carries a block of ANY spelling: a literal
+        /// `BlockNode` (`{ … }` / `do … end`, even an empty or comment-only
+        /// body) or a `&` block-pass (`BlockArgumentNode`, including the bare
+        /// anonymous `&` that lowers to nothing). `false` for a block-free
+        /// call. Prism's `CallNode#block.is_some()`: the reference branches on
+        /// `node.block` (not on whether the lowered body has statements), so
+        /// this is the port's block-presence fact for `expr_type.rs`'s
+        /// block-call split and `match_rebinding`'s `block_of`.
+        has_block: bool,
         /// Span of the attached LITERAL block (`{ … }` / `do … end`) — Prism's
         /// `BlockNode` location, parameters and delimiters included. `None` for
         /// a call with no block AND for a `&expr` block-pass (a

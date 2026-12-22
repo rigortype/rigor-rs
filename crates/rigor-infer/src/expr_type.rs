@@ -450,6 +450,7 @@ impl<'i> Typer<'i> {
                 method,
                 args,
                 block_body,
+                has_block,
                 block_span,
                 block_locals,
                 block_params,
@@ -463,6 +464,7 @@ impl<'i> Typer<'i> {
                     r,
                     method,
                     block_body,
+                    has_block,
                     block_span,
                     block_locals,
                     block_params,
@@ -474,6 +476,7 @@ impl<'i> Typer<'i> {
                     *r,
                     method.clone(),
                     block_body.clone(),
+                    *has_block,
                     *block_span,
                     block_locals.clone(),
                     block_params.clone(),
@@ -482,7 +485,7 @@ impl<'i> Typer<'i> {
                     *args_plain_positional,
                     *args_static_kwhash_tail,
                 );
-                if !block_body.is_empty() {
+                if has_block {
                     // Issue #479: `"a".concat("b") { }` — the reference's
                     // literal-string tier ignores the block.
                     let args = args.clone();
@@ -561,7 +564,7 @@ impl<'i> Typer<'i> {
                                 &args,
                                 args_plain_positional,
                                 args_static_kwhash_tail,
-                                block_span.is_some(),
+                                has_block,
                                 env,
                                 interner,
                                 receiver_override,
@@ -594,7 +597,7 @@ impl<'i> Typer<'i> {
                             &args,
                             args_plain_positional,
                             args_static_kwhash_tail,
-                            block_span.is_some(),
+                            has_block,
                             env,
                             interner,
                             None,
@@ -607,7 +610,7 @@ impl<'i> Typer<'i> {
                         &args,
                         args_plain_positional,
                         args_static_kwhash_tail,
-                        block_span.is_some(),
+                        has_block,
                         env,
                         interner,
                         None,

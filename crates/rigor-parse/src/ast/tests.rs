@@ -1666,6 +1666,44 @@ fn defined_operand_drops_calls_but_keeps_local_reads() {
     );
 }
 
+/// rigor-rs#1272: block presence is its own lowering fact. An EMPTY literal
+/// block (`{ }`, `{ |x| }`, comment-only `do…end`) and the bare anonymous
+/// block pass `&` all lower to an empty `block_body`, but Prism's
+/// `CallNode#block` is present for every one of them, so `has_block` is true.
+#[test]
+fn has_block_flag_marks_empty_and_anonymous_blocks() {
+    for (src, want) in [
+        (&b"m\n"[..], false),
+        (b"m()\n", false),
+        (b"m { }\n", true),
+        (b"m { |x| }\n", true),
+        (b"m do # comment\nend\n", true),
+        (b"def g(&) = m(&)\n", true),
+        (b"m(&b)\n", true),
+    ] {
+        let ast = lower(&crate::parse(src));
+        let (has_block, body_empty) = ast
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Call { method, has_block, block_body, .. } if method == "m" => {
+                    Some((*has_block, block_body.is_empty()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no `m` call in {:?}", String::from_utf8_lossy(src)));
+        assert_eq!(has_block, want, "{:?}", String::from_utf8_lossy(src));
+        // The empty-block spellings that motivated #1272 still have no body
+        // statements; only `has_block` records that a block is attached.
+        if want && !src.windows(2).any(|w| w == b"&b") {
+            assert!(
+                body_empty,
+                "expected empty block_body for {:?}",
+                String::from_utf8_lossy(src)
+            );
+        }
+    }
+}
+
 #[test]
 fn lowers_call_inside_block_body() {
     // `[1,2].each { |n| n.foo }` — the block's inner call must be lowered.
