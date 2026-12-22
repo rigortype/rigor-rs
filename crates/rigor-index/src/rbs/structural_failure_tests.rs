@@ -914,3 +914,131 @@ fn interface_self_type_alias_original_controls_stay_buildable() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// rigor-rs#1267: a class with two independent failing ancestor links reports
+/// the first failing link, not the lexicographically smaller later one. The
+/// reference raises while walking `X`'s includes in declaration order.
+#[test]
+fn first_failure_stops_at_first_failing_instance_link() {
+    let (idx, dir) = load_files(
+        "first_failure_include_cycle",
+        &[
+            (
+                "a.rbs",
+                "module Naming : Widget\nend\nclass Widget\n  include Naming\nend\n",
+            ),
+            (
+                "b.rbs",
+                "module Mm\n  include Missing\nend\nclass X\n  include Naming\n  include Mm\nend\n",
+            ),
+        ],
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let x = facts.failures.get("X").expect("X failure");
+    assert_eq!(x.error_class, "RBS::RecursiveAncestorError");
+    assert_eq!(x.member, None);
+    assert_eq!(x.files.len(), 1);
+    assert!(x.files[0].ends_with("/a.rbs"), "{:?}", x.files);
+    // The later link is still independently classified when it is demanded.
+    let mm = facts.failures.get("Mm").expect("Mm failure");
+    assert_eq!(mm.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(mm.member, Some("Missing"));
+    assert!(mm.files[0].ends_with("/b.rbs"), "{:?}", mm.files);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Declaration order, not failure class, chooses the winner.
+    let (idx, dir) = load_files(
+        "first_failure_include_missing_first",
+        &[
+            (
+                "a.rbs",
+                "module Naming : Widget\nend\nclass Widget\n  include Naming\nend\n",
+            ),
+            (
+                "b.rbs",
+                "module Mm\n  include Missing\nend\nclass X\n  include Mm\n  include Naming\nend\n",
+            ),
+        ],
+    );
+    let facts = idx.definition_build_facts();
+    let x = facts.failures.get("X").expect("X failure");
+    assert_eq!(x.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(x.member, Some("Missing"));
+    assert!(x.files[0].ends_with("/b.rbs"), "{:?}", x.files);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1267: the singleton `extend` walk reports the first failing
+/// `extend` in the reference's order (superclass chain first, then each
+/// class's declaration order), not the lexicographically smallest tuple.
+#[test]
+fn first_failure_stops_at_first_failing_extend() {
+    let (idx, dir) = load_files(
+        "first_failure_extend_same_class",
+        &[
+            ("a.rbs", "module M1\n  include Missing1\nend\n"),
+            ("b.rbs", "module M2\n  include Missing2\nend\n"),
+            ("c.rbs", "class X\n  extend M2\n  extend M1\nend\n"),
+        ],
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let x = facts.failures.get("X").expect("X failure");
+    assert_eq!(x.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(x.member, Some("Missing2"));
+    assert_eq!(x.files.len(), 1);
+    assert!(x.files[0].ends_with("/b.rbs"), "{:?}", x.files);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load_files(
+        "first_failure_extend_superclass",
+        &[
+            ("a.rbs", "module M1\n  include Missing1\nend\n"),
+            ("b.rbs", "module M2\n  include Missing2\nend\n"),
+            (
+                "c.rbs",
+                "class Y\n  extend M2\nend\nclass X < Y\n  extend M1\nend\n",
+            ),
+        ],
+    );
+    let facts = idx.definition_build_facts();
+    let x = facts.failures.get("X").expect("X failure");
+    assert_eq!(x.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(x.member, Some("Missing2"));
+    assert!(x.files[0].ends_with("/b.rbs"), "{:?}", x.files);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1267: the early exit keeps a cycle under stacked diamonds linear.
+/// Before the fix each diamond branch re-walked the root-dependent
+/// `RecursiveAncestorError` (2^N paths).
+#[test]
+fn self_type_cycle_under_stacked_diamonds_is_prompt() {
+    const N: usize = 16;
+    let mut src = String::from("module L0 : L0\nend\nmodule R0 : L0\nend\n");
+    for i in 1..=N {
+        for x in ["L", "R"] {
+            src.push_str(&format!(
+                "module {x}{i}\n  include L{}\n  include R{}\nend\n",
+                i - 1,
+                i - 1
+            ));
+        }
+    }
+    src.push_str(&format!("class C\n  include L{N}\nend\n"));
+
+    let dir = std::env::temp_dir().join("rigor_structural_failure_diamond_cycle");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sig")).unwrap();
+    std::fs::write(dir.join("sig/a.rbs"), src).unwrap();
+    let start = std::time::Instant::now();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    let elapsed = start.elapsed();
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let c = facts.failures.get("C").expect("C failure");
+    assert_eq!(c.error_class, "RBS::RecursiveAncestorError");
+    assert!(elapsed < std::time::Duration::from_secs(2), "diamond cycle took {elapsed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
