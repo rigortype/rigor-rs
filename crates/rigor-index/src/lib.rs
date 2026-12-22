@@ -738,6 +738,11 @@ impl CoreIndex {
         self.data.concrete_instance_return(class_name, method)
     }
 
+    /// See [`rbs::CoreData::instance_definition_buildable`].
+    pub fn instance_definition_buildable(&self, class_name: &str) -> bool {
+        self.data.instance_definition_buildable(class_name)
+    }
+
     /// The RETURN class of a core method together with whether the RBS return is
     /// nilable (`Optional`, `String?`) — `(class, nilable)`, or `None` when the
     /// return is not a resolvable concrete class. Used ONLY by

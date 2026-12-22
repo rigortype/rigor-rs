@@ -239,6 +239,19 @@ impl SourceIndex {
             None => RbsInstanceAnswer::Dynamic,
         };
         if rbs_known(core, qual) {
+            // A class whose RBS definition does not build has no signature
+            // surface on the reference (`instance_definition` is nil), so the
+            // project body answers instead of an RBS declaration. A module
+            // still reaches the reference's `user_class_fallback_receiver`
+            // (`Nominal[Object]`) for Object/Kernel names. rigor-rs#1269.
+            if !core.instance_definition_buildable(qual) {
+                if core.is_module(qual) || core.is_qualified_module(qual) {
+                    return core
+                        .instance_declaration("Object", method)
+                        .map(|(definer, _)| answer_for(definer));
+                }
+                return None;
+            }
             if let Some((definer, _)) = core.instance_declaration(qual, method) {
                 let project_sig = core.is_project_sig_class(definer)
                     || core.is_qualified_project_sig_class(definer);
