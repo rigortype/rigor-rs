@@ -1,7 +1,7 @@
 //! ADR-0038 interprocedural literal-tail fold: the Pass-4a tail capture (issue #113), the Pass-4b
 //! fold with its overridable degrade (#94), and its lookups.
 
-use rigor_index::CoreIndex;
+use rigor_index::{CoreIndex, RbsConcreteReturn};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -79,6 +79,23 @@ pub(crate) enum FoldExpr {
 /// class name alone would serve stale answers across keystrokes).
 pub(crate) type AncestorClosures = HashMap<String, HashSet<String>>;
 
+/// What an RBS surface answers for an instance call that shadows a project
+/// body (rigor-rs#1113 / #1241). `Dynamic` keeps the silent decline; `Return`
+/// carries the concrete, non-nilable RBS return the reference types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RbsInstanceAnswer {
+    Dynamic,
+    Return(RbsConcreteReturn),
+}
+
+/// The answer an implicit-self call resolves to: either the project body's
+/// literal fold, or the RBS return that answers ahead of it (rigor-rs#1241).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImplicitSelfAnswer {
+    Literal(Scalar),
+    Rbs(RbsConcreteReturn),
+}
+
 /// Whether `name` is declared by the loaded RBS (core, gems or project `sig/`).
 pub(crate) fn rbs_known(core: &CoreIndex, name: &str) -> bool {
     core.knows_toplevel_class(name)
@@ -117,6 +134,22 @@ impl SourceIndex {
         self_kind: DefKind,
         method: &str,
     ) -> Option<Scalar> {
+        match self.implicit_self_answer(core, self_qual, self_kind, method)? {
+            ImplicitSelfAnswer::Literal(scalar) => Some(scalar),
+            ImplicitSelfAnswer::Rbs(_) => None,
+        }
+    }
+
+    /// The implicit-self call's answer: the project body's literal fold, or
+    /// the RBS return where an RBS declaration answers ahead of it
+    /// (rigor-rs#1113 / #1241).
+    pub fn implicit_self_answer(
+        &self,
+        core: &CoreIndex,
+        self_qual: &str,
+        self_kind: DefKind,
+        method: &str,
+    ) -> Option<ImplicitSelfAnswer> {
         // A patch on the receiver's walk BETWEEN `self_qual` and the
         // resolved `owner` answers ahead of the def (the reference walks
         // from the receiver, not the definer); the fold key's own check
@@ -135,15 +168,32 @@ impl SourceIndex {
             DefKind::Instance => (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance),
         };
         let own_def = owner == self_qual;
-        let scalar = self.literal_returns.get(&(owner, method.to_string(), kind))?;
-        // `Kernel#nil?: () -> false`: a body that agrees keeps its fold.
-        if kind == DefKind::Instance
-            && !(method == "nil?" && *scalar == Scalar::Bool(false))
-            && self.rbs_answers_instance(core, self_qual, method, true, own_def)
-        {
-            return None;
+        let scalar = self.literal_returns.get(&(owner, method.to_string(), kind));
+        if kind == DefKind::Instance {
+            if method == "nil?" {
+                // rigor-rs#1237 owns `nil?`: a body that agrees keeps its fold,
+                // and any RBS answer declines the fold rather than exposing an
+                // RBS return to the nil? dispatch.
+                if scalar == Some(&Scalar::Bool(false)) {
+                    return Some(ImplicitSelfAnswer::Literal(Scalar::Bool(false)));
+                }
+                if self
+                    .rbs_instance_answer(core, self_qual, method, true, own_def)
+                    .is_some()
+                {
+                    return None;
+                }
+                return scalar.cloned().map(ImplicitSelfAnswer::Literal);
+            }
+            match self.rbs_instance_answer(core, self_qual, method, true, own_def) {
+                Some(RbsInstanceAnswer::Return(ret)) => {
+                    return Some(ImplicitSelfAnswer::Rbs(ret));
+                }
+                Some(RbsInstanceAnswer::Dynamic) => return None,
+                None => {}
+            }
         }
-        Some(scalar.clone())
+        scalar.cloned().map(ImplicitSelfAnswer::Literal)
     }
 
     /// rigor-rs#1113: whether an RBS declaration answers the instance call
@@ -156,6 +206,9 @@ impl SourceIndex {
     /// * otherwise only the `Object` fallback answers: public methods, or any
     ///   for a `self` receiver, unless a written RBS ancestor declares the name.
     ///   A `def` shadows every other inherited declaration.
+    ///
+    /// rigor-rs#1241: when the answering declaration resolves a concrete,
+    /// non-nilable RBS return, that return is answered instead of `Dynamic`.
     pub fn rbs_answers_instance(
         &self,
         core: &CoreIndex,
@@ -164,22 +217,50 @@ impl SourceIndex {
         self_receiver: bool,
         own_def: bool,
     ) -> bool {
-        // The reference's static refinement answers `__dir__` on any receiver.
+        self.rbs_instance_answer(core, qual, method, self_receiver, own_def)
+            .is_some()
+    }
+
+    pub fn rbs_instance_answer(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+    ) -> Option<RbsInstanceAnswer> {
+        // The reference's static refinement answers `__dir__` on any receiver;
+        // its type is a nilable refinement, so keep the silent Dynamic decline.
         if method == "__dir__" {
-            return true;
+            return Some(RbsInstanceAnswer::Dynamic);
         }
+        let answer_for = |definer: &str| match core.concrete_instance_return(definer, method) {
+            Some(ret) => RbsInstanceAnswer::Return(ret),
+            None => RbsInstanceAnswer::Dynamic,
+        };
         if rbs_known(core, qual) {
             if let Some((definer, _)) = core.instance_declaration(qual, method) {
                 let project_sig = core.is_project_sig_class(definer)
                     || core.is_qualified_project_sig_class(definer);
-                return definer == qual || !(own_def && project_sig);
+                if definer == qual || !(own_def && project_sig) {
+                    return Some(answer_for(definer));
+                }
+                return None;
             }
-            return core.instance_declaration("Object", method).is_some();
+            return core
+                .instance_declaration("Object", method)
+                .map(|(definer, _)| answer_for(definer));
         }
         match core.instance_declaration("Object", method) {
-            None => false,
-            Some((_, true)) if !self_receiver => false,
-            Some(_) => !self.external_ancestor_declares(core, qual, method),
+            None => None,
+            Some((_, true)) if !self_receiver => None,
+            Some((definer, _)) => {
+                if self.external_ancestor_declares(core, qual, method) {
+                    None
+                } else {
+                    Some(answer_for(definer))
+                }
+            }
         }
     }
 

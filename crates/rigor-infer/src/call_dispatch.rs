@@ -1121,19 +1121,39 @@ impl<'i> Typer<'i> {
                 return interner.untyped();
             }
             // rigor-rs#1113: an RBS declaration answers ahead of either body
-            // tier below. Declining stays silent; the RBS return is not typed.
+            // tier below. rigor-rs#1241: answer the RBS return where it is a
+            // concrete, non-nilable one; otherwise decline to Dynamic.
             let has_body_answer = self.source.method_return(&src_name, method).is_some()
                 || self.source.param_bound_return(&src_name, method).is_some();
-            if has_body_answer
-                && self.source.rbs_answers_instance(
+            if has_body_answer {
+                if let Some(answer) = self.source.rbs_instance_answer(
                     self.index,
                     &src_name,
                     method,
                     false,
                     true,
-                )
-            {
-                return interner.untyped();
+                ) {
+                    // `Object#class` is `() -> Class` in RBS, but the
+                    // reference's meta-introspection types `Nominal[Foo].class`
+                    // as `Singleton[Foo]` ahead of RBS dispatch.
+                    if method == "class" && args.is_empty() {
+                        if let Some(class) = self
+                            .source
+                            .class_id(&src_name)
+                            .or_else(|| self.index.class_id(&src_name))
+                        {
+                            return interner.intern(Type::Singleton(class));
+                        }
+                    }
+                    return match answer {
+                        crate::source_index::RbsInstanceAnswer::Dynamic => {
+                            interner.untyped()
+                        }
+                        crate::source_index::RbsInstanceAnswer::Return(ret) => {
+                            self.intern_rbs_concrete_return(ret, interner)
+                        }
+                    };
+                }
             }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
                 // The literal REFINES tier 4b's own answer, so every tier-4b

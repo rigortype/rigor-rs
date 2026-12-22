@@ -601,6 +601,18 @@ impl RbsReturnShape {
     }
 }
 
+/// A concrete, non-nilable RBS instance return that rigor-rs#1241 answers
+/// where the project body must not. `Class` is a resolved class name (type
+/// arguments dropped, like the flat return slot); `Literal` is an RBS literal
+/// type (`true` / `false` / an integer / a string / a symbol); `Bool` is the
+/// `bool` base type (`true | false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RbsConcreteReturn {
+    Class(&'static str),
+    Literal(rigor_types::Scalar),
+    Bool,
+}
+
 /// rigor-rs#878 — the retained declared type of an RBS **constant
 /// declaration** (`Float::NAN: Float`, `ARGV: Array[String]`,
 /// `ENV: RBS::Unnamed::ENVClass`) — the rigor-rs analogue of the RBS
@@ -3788,6 +3800,89 @@ impl CoreData {
             Some(owner) => core(owner),
             None => self.is_qualified_module(name).then_some(false),
         }
+    }
+
+    /// The concrete non-nilable RBS instance return for `class_name#method`,
+    /// over the same qualified-preferred chain and alias resolution as
+    /// [`Self::instance_declaration`]. Every overload must agree on the return
+    /// shape; any other shape (`void`, `self`, `instance`, `untyped`, optional,
+    /// union, tuple, alias, …) declines. rigor-rs#1241.
+    pub fn concrete_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<RbsConcreteReturn> {
+        let qualified = self.prefers_qualified_return(class_name);
+        let chain = if qualified {
+            self.qualified_ancestors_prefix(class_name)
+        } else {
+            self.ancestors(class_name).0
+        };
+        let (_definer, overloads) =
+            self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
+        let mut agreed: Option<RbsConcreteReturn> = None;
+        for ov in overloads {
+            let this = match &ov.return_shape {
+                RbsConstantShape::ClassInstance(name, _) => {
+                    // `retained_const_type` already resolved the name lexically
+                    // (an absolute `::Name` keeps its root spelling). Re-running
+                    // the member resolver here would re-resolve a root `String`
+                    // against the enclosing namespace (`App::String`, #1253).
+                    if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
+                        return None;
+                    }
+                    RbsConcreteReturn::Class(name)
+                }
+                RbsConstantShape::Literal(scalar) => {
+                    RbsConcreteReturn::Literal(scalar.clone())
+                }
+                RbsConstantShape::Bool => RbsConcreteReturn::Bool,
+                _ => return None,
+            };
+            match &agreed {
+                Some(prev) if *prev != this => return None,
+                Some(_) => {}
+                None => agreed = Some(this),
+            }
+        }
+        agreed
+    }
+
+    fn instance_overloads_with_definer(
+        &self,
+        chain: &[&'static str],
+        method: &str,
+        qualified: bool,
+        depth: usize,
+    ) -> Option<(&'static str, &[OverloadSignature])> {
+        for &anc in chain {
+            let entry = if qualified {
+                self.qualified.get(anc)
+            } else {
+                self.classes.get(anc)
+            };
+            if let Some(ov) = entry.and_then(|e| e.method_overloads.get(method)) {
+                return Some((anc, ov.as_slice()));
+            }
+        }
+        if depth >= 16 {
+            return None;
+        }
+        for &anc in chain {
+            let entry = if qualified {
+                self.qualified.get(anc)
+            } else {
+                self.classes.get(anc)
+            };
+            if let Some(&old) = entry.and_then(|e| e.aliases.get(method)) {
+                if let Some(found) =
+                    self.instance_overloads_with_definer(chain, old, qualified, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Collection-shape stage 2b: the class an RBS TOP-LEVEL object constant is

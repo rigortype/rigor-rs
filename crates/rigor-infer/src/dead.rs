@@ -956,9 +956,24 @@ impl<'i> Typer<'i> {
                     // no class table lookup.
                     CallSelf::Unmodelled => (String::new(), DefKind::Instance),
                 };
-                self.source
-                    .implicit_self_literal(self.index, &qual, kind, method)
-                    .or_else(|| self.file_def_literal(ast, method, *span, seen))
+                if let Some(answer) = self
+                    .source
+                    .implicit_self_answer(self.index, &qual, kind, method)
+                {
+                    return match answer {
+                        crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
+                            Some(!matches!(scalar, Scalar::Nil | Scalar::Bool(false)))
+                        }
+                        crate::source_index::ImplicitSelfAnswer::Rbs(ret) => match ret {
+                            rigor_index::RbsConcreteReturn::Class(_) => Some(true),
+                            rigor_index::RbsConcreteReturn::Literal(s) => {
+                                Some(!matches!(s, Scalar::Nil | Scalar::Bool(false)))
+                            }
+                            rigor_index::RbsConcreteReturn::Bool => None,
+                        },
+                    };
+                }
+                self.file_def_literal(ast, method, *span, seen)
             }
             // A `Const.m` no-arg call folds through the singleton literal-tail
             // table the call-dispatch tier-4c walk records (`def self.off? =

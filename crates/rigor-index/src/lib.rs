@@ -34,7 +34,7 @@ mod rbs;
 
 pub use rbs::{
     ClassOrdering, DefinitionBuildFacts, DefinitionBuildFailure, OverloadSignature,
-    RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
+    RbsConcreteReturn, RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
 };
 /// The build-time-embedded vendored RBS `(path, contents)` table — sig-gen
 /// reads the declared type parameters of a reopened generic class from it.
@@ -723,6 +723,15 @@ impl CoreIndex {
     /// See [`rbs::CoreData::core_nil_answer`].
     pub fn core_nil_answer(&self, class_name: &str, singleton: bool) -> Option<bool> {
         self.data.core_nil_answer(class_name, singleton)
+    }
+
+    /// See [`rbs::CoreData::concrete_instance_return`].
+    pub fn concrete_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<RbsConcreteReturn> {
+        self.data.concrete_instance_return(class_name, method)
     }
 
     /// The RETURN class of a core method together with whether the RBS return is
