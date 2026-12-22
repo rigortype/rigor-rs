@@ -825,6 +825,7 @@ enum BlockOf {
 fn block_of(ast: &LoweredAst, node: NodeId) -> BlockOf {
     let Node::Call {
         block_body,
+        has_block,
         block_span,
         ..
     } = ast.get(node)
@@ -834,15 +835,13 @@ fn block_of(ast: &LoweredAst, node: NodeId) -> BlockOf {
     if block_span.is_some() {
         return BlockOf::Literal(block_body.clone());
     }
-    if block_body.is_empty() {
-        // A bare anonymous `&` lowers to nothing; the reference counts it as
-        // a forward of the method's own block (`BlockArgumentNode` with a
-        // nil expression). The port cannot see it — the one under-count in
-        // this module, on a construct that appears only inside a forwarding
-        // `def m(&)` body, and biased against the FALLBACK arm that would
-        // extend forgetting frame-wide (see `hands_out_slot`).
+    if !*has_block {
         return BlockOf::None;
     }
+    // A bare anonymous `&` lowers to nothing but still passes a block; the
+    // reference counts it as a forward of the method's own block
+    // (`BlockArgumentNode` with a nil expression), so it is `Pass(None)`, not
+    // `None` (the under-count this module previously documented).
     BlockOf::Pass(block_body.first().copied())
 }
 
@@ -1605,6 +1604,36 @@ mod tests {
             .map(|(id, _)| id)
             .unwrap();
         assert!(!may_set(&ast, def));
+    }
+
+    /// rigor-rs#1272: `block_of` sees an EMPTY literal block as
+    /// `Literal(empty)` and the bare anonymous `&` as `Pass(None)` — neither
+    /// is a block-free call just because `block_body` is empty.
+    #[test]
+    fn block_of_keeps_empty_and_anonymous_blocks() {
+        let ast = ast_of("m { }\n");
+        let call = ast
+            .iter()
+            .find(|(_, n)| matches!(n, Node::Call { method, .. } if method == "m"))
+            .map(|(id, _)| id)
+            .unwrap();
+        assert!(matches!(block_of(&ast, call), BlockOf::Literal(body) if body.is_empty()));
+
+        let ast = ast_of("def g(&) = m(&)\n");
+        let call = ast
+            .iter()
+            .find(|(_, n)| matches!(n, Node::Call { method, .. } if method == "m"))
+            .map(|(id, _)| id)
+            .unwrap();
+        assert!(matches!(block_of(&ast, call), BlockOf::Pass(None)));
+
+        let ast = ast_of("m\n");
+        let call = ast
+            .iter()
+            .find(|(_, n)| matches!(n, Node::Call { method, .. } if method == "m"))
+            .map(|(id, _)| id)
+            .unwrap();
+        assert!(matches!(block_of(&ast, call), BlockOf::None));
     }
 
     /// `MatchRebinding.block_may_match?` (match_rebinding.rb:253): a block

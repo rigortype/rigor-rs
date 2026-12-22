@@ -7941,3 +7941,71 @@ fn rbs_answered_condition_narrows_by_truthy_type() {
         "a falsey RBS condition must not leave a possible-nil arm, got {diags:?}"
     );
 }
+
+/// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
+/// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
+/// `do…end`) — is still a block call. Before the fix, `expr_type` tested
+/// `block_body.is_empty()`, so these calls took the block-free path and #1270's
+/// `Enumerator[...]` answer (or the range/tuple constant fold) fired FPs.
+#[test]
+fn empty_and_anonymous_blocks_are_not_block_free_calls_1272() {
+    // First table: block-free Enumerator answer must not reach block calls.
+    for src in [
+        &b"def g(n, &) = (1..n).map(&).join(\",\")\n"[..],
+        b"def g(n, &) = (1..n).select(&).length\n",
+        b"def g(n, &) = (1..n).each(&).last\n",
+        b"def g(n, &) = (1..n).group_by(&).keys\n",
+        b"def g(n, &) = (1..n).find(&).upcase\n",
+        b"class K; def each(&) = (1..3).each(&); end; K.new.each { }.begin\n",
+        b"def g(&) = ENV.select(&).keys\n",
+        b"(1..3).map { }.join(\",\")\n",
+        b"(1..3).map { |x| }.join\n",
+        b"def g(n) = (1..n).each { |x| }.last\n",
+        b"ENV.select { }.keys\n",
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "expected silence for {:?}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    // Second table: folds must not ignore the block (`sum`/`min` must not pin
+    // 6/1, and count { } must not emit a wrong always-truthy warning).
+    for src in [
+        &b"def g(&) = (1..3).sum(&).zork\n"[..],
+        b"def g(&) = (1..3).min(&).zork\n",
+        b"def g(&) = [1, 2].count(&) == 2 ? 1 : 2\n",
+        b"def g(&) = (1..3).count(&) == 3 ? 1 : 2\n",
+        b"(1..3).sum { }.zork\n",
+        b"(1..3).min { }.zork\n",
+        b"[1, 2].count { } == 2 ? 1 : 2\n",
+        b"(1..3).count { } == 3 ? 1 : 2\n",
+        b"if [1, 2].count { } == 2 then 1 else 2 end\n",
+        b"if (1..3).count { } == 3 then 1 else 2 end\n",
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "block fold must decline, got {diags:?} for {:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    // Controls that were already correct: named block-pass and non-empty
+    // block stay silent; the block-FREE call must still fire.
+    for src in [
+        &b"def g(n, &b) = (1..n).map(&b).join(\",\")\n"[..],
+        b"(1..3).map { nil }.join\n",
+        b"def g(&) = [1, 2].select(&).length\n",
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "control must stay silent for {:?}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let diags = run(b"(1..3).map.join(\",\")\n");
+    assert_eq!(diags.len(), 1, "block-free control must still fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+}

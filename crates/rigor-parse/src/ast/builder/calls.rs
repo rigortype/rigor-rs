@@ -380,6 +380,7 @@ impl<'src> Builder<'src> {
                     }
                 }
             };
+            let has_block = call.block().is_some();
             let block_span = call
                 .block()
                 .and_then(|b| b.as_block_node().map(|bn| span_of(&bn.location())));
@@ -417,6 +418,7 @@ impl<'src> Builder<'src> {
                 method,
                 args,
                 block_body,
+                has_block,
                 block_span,
                 block_locals,
                 block_params,

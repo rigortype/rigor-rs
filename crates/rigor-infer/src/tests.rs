@@ -1832,6 +1832,54 @@ fn range_constant_consumers_match_reference_1259() {
     }
 }
 
+/// rigor-rs#1272: a block that lowers to nothing — an empty literal block
+/// (`{ }`, `{ |x| }`) or the bare anonymous `&` pass — is still a BLOCK call.
+/// `expr_type` must branch on `has_block`, not on `block_body.is_empty()`, so
+/// `(1..3).map { }` answers the block-overload `Array`, not the block-free
+/// `Enumerator[...]`, and `sum { }` does not constant-fold to `6`.
+#[test]
+fn empty_and_anonymous_blocks_take_the_block_call_path_1272() {
+    let index = CoreIndex::new();
+    if !index.knows_class("Enumerable") || !index.class_has_method("Range", "map") {
+        return; // stub fallback: block returns are unmodeled and the test is vacuous.
+    }
+    let typer = Typer::new(&index);
+    let describe_call = |src: &[u8], method: &str| {
+        let ast = lower_src(src);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_env(&ast, &mut i);
+        let call = find_call(&ast, method);
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, method) in [
+        (&b"(1..3).map { }\n"[..], "map"),
+        (b"(1..3).map { |x| }\n", "map"),
+        (b"(1..3).select { }\n", "select"),
+        (b"(1..3).each { }\n", "each"),
+    ] {
+        let got = describe_call(src, method);
+        assert!(
+            !got.starts_with("Enumerator"),
+            "empty block must select the block overload, got {got} for {:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    assert_eq!(describe_call(b"(1..3).map { }\n", "map"), "Array");
+    // The fold must not run on a block call: `sum { }` / `min { }` are Dynamic.
+    for (src, method) in [
+        (&b"(1..3).sum { }\n"[..], "sum"),
+        (b"(1..3).min { }\n", "min"),
+    ] {
+        assert_eq!(
+            describe_call(src, method),
+            "Dynamic[top]",
+            "{:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
 /// rigor-rs#1042 — a statically folded mixed-type Range iterates its
 /// FIRST endpoint's class (`constant_element_type` reads `first.class`),
 /// and a receiver-call `each`/`lazy` collection keeps the element through
