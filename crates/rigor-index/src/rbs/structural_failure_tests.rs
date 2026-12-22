@@ -435,3 +435,56 @@ fn extended_module_self_type_alias_deep_chain_is_prompt() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1232: the surface memo must outlive one query, or every call on an
+/// extender rebuilds every extended module's surface.
+#[test]
+fn extended_module_surface_is_shared_across_queries() {
+    const K: usize = 50;
+    const D: usize = 15;
+    let mut src = String::from("class Base\n");
+    for i in 0..K {
+        src.push_str(&format!("  def m0_{i}: () -> Integer\n"));
+    }
+    src.push_str("end\n");
+    for d in 1..=D {
+        let self_type = if d == 1 { "Base".to_string() } else { format!("M{}", d - 1) };
+        src.push_str(&format!("module M{d} : {self_type}\n"));
+        for i in 0..K {
+            src.push_str(&format!("  alias m{d}_{i} m{}_{i}\n", d - 1));
+        }
+        src.push_str("end\n");
+    }
+    src.push_str("class C\n");
+    for d in 1..=D {
+        src.push_str(&format!("  extend M{d}\n"));
+    }
+    src.push_str("end\n");
+    let (idx, dir) = load("extend_selftype_alias_wide", &src);
+    let start = std::time::Instant::now();
+    for n in 0..200 {
+        assert!(idx.class_has_singleton_method("C", &format!("m{D}_{}", n % K)));
+        assert!(!idx.class_has_singleton_method("C", &format!("nope{n}")));
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "wide self-type alias queries took {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1232: a self-type cycle declines whichever extender is asked first,
+/// so the shared memo cannot make the answer depend on query order.
+#[test]
+fn extended_module_self_type_cycle_is_order_independent() {
+    let src = "module A : B\nend\nmodule B : A\nend\n\
+               class CA\n  extend A\nend\nclass CB\n  extend B\nend\n";
+    for (tag, order) in [("ab", ["CA", "CB"]), ("ba", ["CB", "CA"])] {
+        let (idx, dir) = load(&format!("extend_selftype_cycle_{tag}"), src);
+        for class in order {
+            assert!(idx.class_has_singleton_method(class, "zork"), "{tag} {class}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
