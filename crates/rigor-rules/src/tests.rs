@@ -1252,6 +1252,96 @@ fn singleton_hook_targets_only_match_the_edge_hook_kind() {
     }
 }
 
+/// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
+/// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
+/// also listed in the (set-shaped) `includes` table, so a module both included
+/// and prepended runs only its `prepended` hook. Its `included` hook must not
+/// open the singleton chain and veto the toplevel `def`.
+#[test]
+fn module_included_and_prepended_runs_only_the_prepended_hook() {
+    let both = |hook: &str, order: &str| {
+        format!(
+            "def helper = true\nmodule M\n  def self.{hook}(base)\n    base.extend(*X)\n  end\nend\nclass Foo\n{order}  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    let binds = vec![
+        both("included", "  include M\n  prepend M\n"),
+        both("included", "  prepend M\n  include M\n"),
+        "def helper = true\nmodule M\n  class << self\n    def included(base)\n      base.extend(*X)\n    end\n  end\nend\nclass Foo\n  include M\n  prepend M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  def self.included(base)\n    base.extend(*X)\n  end\nend\nclass Foo\n  def self.a\n    include M\n  end\n  def self.b\n    prepend M\n  end\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+    ];
+    for src in binds {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "for {src}");
+    }
+    // Cross-file: the include and the prepend may live in different files;
+    // the folded tables still run only the prepended hook.
+    for (hook, expected) in [
+        ("included", FLOW_ALWAYS_TRUTHY_CONDITION),
+        ("prepended", CALL_POSSIBLE_NIL_RECEIVER),
+    ] {
+        let module =
+            format!("module M\n  def self.{hook}(base)\n    base.extend(*X)\n  end\nend\n");
+        let include_file = "def helper = true\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n";
+        let srcs = [
+            module,
+            include_file.to_string(),
+            include_file.replace("include M", "prepend M"),
+        ];
+        let asts: Vec<_> = srcs.iter().map(|s| lower(&parse(s.as_bytes()))).collect();
+        let refs: Vec<&LoweredAst> = asts.iter().collect();
+        let index = CoreIndex::new();
+        let source = rigor_infer::SourceIndex::build_project(&refs, &index);
+        let ids: Vec<_> = analyze_with_source(&asts[1], &mut Interner::new(), &index, &source)
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(ids, [expected], "cross-file {hook} hook");
+    }
+    // Must-keep controls: the matching hook on the sole edge, and the
+    // prepended hook on a module written both ways, still veto the def.
+    for src in [
+        both("included", "  include M\n"),
+        both("prepended", "  prepend M\n"),
+        both("prepended", "  include M\n  prepend M\n"),
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+}
+
+/// rigor-rs#1283: `singleton_class.send(:include, self)` taints the owner's
+/// singleton order only — the reference's `unnamed_singleton_include?` reads
+/// the outer call name, which is `send`, not `include`, so no UNNAMED mark is
+/// listed and the toplevel `def` stays visible. The direct
+/// `singleton_class.include(self)` keeps the UNNAMED veto.
+#[test]
+fn singleton_class_send_include_self_does_not_taint_unnamed() {
+    let util = |body: &str| {
+        format!(
+            "def helper = true\nmodule Util\n  {body}\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    for body in [
+        "singleton_class.send(:include, self)",
+        "singleton_class.public_send(:include, self)",
+        "singleton_class.__send__(:include, self)",
+        "singleton_class.send(:prepend, self)",
+    ] {
+        let src = util(body);
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "for {src}");
+    }
+    for body in [
+        "singleton_class.include(self)",
+        "singleton_class.prepend(self)",
+    ] {
+        let src = util(body);
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+}
+
 /// rigor-rs#1237: a project `sig/` answers `nil?` ahead of the core fold.
 #[test]
 fn project_sig_nil_question_does_not_fold() {
