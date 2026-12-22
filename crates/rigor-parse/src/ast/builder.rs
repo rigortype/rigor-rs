@@ -823,7 +823,7 @@ pub(crate) fn integer_value(int: &ruby_prism::Integer<'_>) -> Option<i64> {
 /// chunk division was quadratic and pinned `check` for seconds per giant
 /// literal (rigor-rs#860). No precision is ever lost, so an arbitrarily long
 /// literal renders exactly.
-fn integer_decimal(int: &ruby_prism::Integer<'_>) -> String {
+pub(crate) fn integer_decimal(int: &ruby_prism::Integer<'_>) -> String {
     let (negative, digits) = int.to_u32_digits();
     // Prism's digits are the little-endian `u32` limbs of the MAGNITUDE,
     // which is exactly what `BigUint::new` takes. An empty digit list

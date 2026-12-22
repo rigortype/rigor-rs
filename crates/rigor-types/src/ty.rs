@@ -212,6 +212,12 @@ pub enum ShapeKey {
     /// `{"\xFF" => 1, "\xFE" => 2}` keeps two keys (rigor-rs#280).
     BrokenStr(Vec<u8>),
     Int(i64),
+    /// An Integer key outside `i64` (a Ruby Bignum), carried as its signed
+    /// decimal spelling (mirroring [`Scalar::BigInt`]): the reference admits
+    /// Integer keys of any size (`HashShape::ALLOWED_KEY_CLASSES`). Kept
+    /// distinct from `Int` so `i64` values never have two spellings
+    /// (rigor-rs#1094).
+    BigInt(String),
     /// A float key, stored by raw bits (see the type doc): `1.0` == `1.00`,
     /// distinct from the `Int(1)` key.
     Float(u64),

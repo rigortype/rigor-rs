@@ -69,6 +69,7 @@ impl ScalarWrites {
                 matches!(
                     literal,
                     ConstWriteLiteral::Integer(_)
+                        | ConstWriteLiteral::BigInt(_)
                         | ConstWriteLiteral::Float(_)
                         | ConstWriteLiteral::Symbol(_)
                         | ConstWriteLiteral::Bool(_)
@@ -800,7 +801,9 @@ fn const_shape_key_of(node: &Node) -> Option<ShapeKey> {
         Node::SymbolLit { raw, .. } => Some(ShapeKey::Sym(raw.clone())),
         Node::StringLit { broken: Some(bytes), .. } => Some(ShapeKey::BrokenStr(bytes.to_vec())),
         Node::StringLit { value, .. } => Some(ShapeKey::Str(value.clone())),
-        Node::IntegerLit { value, .. } => value.map(ShapeKey::Int),
+        Node::IntegerLit { value: Some(v), .. } => Some(ShapeKey::Int(*v)),
+        Node::IntegerLit { digits: Some(d), .. } => Some(ShapeKey::BigInt(d.clone())),
+        Node::IntegerLit { value: None, digits: None, .. } => None,
         Node::FloatLit { value, .. } => Some(ShapeKey::Float(value.to_bits())),
         Node::TrueLit { .. } => Some(ShapeKey::Bool(true)),
         Node::FalseLit { .. } => Some(ShapeKey::Bool(false)),
@@ -983,7 +986,11 @@ pub(crate) fn mutated_constant_names(ast: &LoweredAst) -> HashSet<String> {
 /// always exactly the carrier the Typer builds for the same inline literal.
 pub(crate) fn const_lit_of(ast: &LoweredAst, node: NodeId) -> Option<ConstLit> {
     match ast.get(node) {
-        Node::IntegerLit { value, .. } => value.map(|v| ConstLit::Scalar(Scalar::Int(v))),
+        Node::IntegerLit { value: Some(v), .. } => Some(ConstLit::Scalar(Scalar::Int(*v))),
+        Node::IntegerLit { digits: Some(d), .. } => {
+            Some(ConstLit::Scalar(Scalar::BigInt(d.clone())))
+        }
+        Node::IntegerLit { value: None, digits: None, .. } => None,
         Node::FloatLit { value, .. } => Some(ConstLit::Scalar(Scalar::Float(*value))),
         Node::StringLit { value, broken, .. } => {
             Some(ConstLit::Scalar(Scalar::string_lit(value, broken.as_deref())))

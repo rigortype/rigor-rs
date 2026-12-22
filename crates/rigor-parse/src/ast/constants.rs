@@ -468,6 +468,9 @@ pub struct ConstWrite {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConstWriteLiteral {
     Integer(i64),
+    /// An Integer literal outside `i64` (a Ruby Bignum), carried as its
+    /// signed decimal spelling (mirroring `Scalar::BigInt`, rigor-rs#1094).
+    BigInt(String),
     Float(u64),
     Symbol(String),
     Bool(bool),
@@ -484,6 +487,9 @@ pub enum ConstWriteLiteral {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConstWriteHashKey {
     Integer(i64),
+    /// An Integer hash key outside `i64` (a Ruby Bignum), carried as its
+    /// signed decimal spelling (mirroring `Scalar::BigInt`, rigor-rs#1094).
+    BigInt(String),
     Float(u64),
     Symbol(String),
     Str(String),
@@ -494,7 +500,11 @@ pub enum ConstWriteHashKey {
 impl ConstWriteLiteral {
     fn from_prism(value: &PrismNode<'_>) -> Option<Self> {
         if let Some(node) = value.as_integer_node() {
-            return super::builder::integer_value(&node.value()).map(Self::Integer);
+            let int = node.value();
+            return Some(match super::builder::integer_value(&int) {
+                Some(v) => Self::Integer(v),
+                None => Self::BigInt(super::builder::integer_decimal(&int)),
+            });
         }
         if let Some(node) = value.as_float_node() {
             return Some(Self::Float(node.value().to_bits()));
@@ -565,7 +575,11 @@ fn const_write_hash_key(node: &PrismNode<'_>) -> Option<ConstWriteHashKey> {
             .map(|s| ConstWriteHashKey::Str(s.to_owned()));
     }
     if let Some(node) = node.as_integer_node() {
-        return super::builder::integer_value(&node.value()).map(ConstWriteHashKey::Integer);
+        let int = node.value();
+        return Some(match super::builder::integer_value(&int) {
+            Some(v) => ConstWriteHashKey::Integer(v),
+            None => ConstWriteHashKey::BigInt(super::builder::integer_decimal(&int)),
+        });
     }
     if let Some(node) = node.as_float_node() {
         return Some(ConstWriteHashKey::Float(node.value().to_bits()));

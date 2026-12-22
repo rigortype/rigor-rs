@@ -198,6 +198,9 @@ fn clause_write_census(
 fn key_step(key: &ShapeKey) -> ElementReadStep {
     match key {
         ShapeKey::Int(i) => ElementReadStep::Index(Some(*i)),
+        // A Bignum is an Integer position in the reference's `index_step`,
+        // which names no `HashShape` key and no in-range `Tuple` position.
+        ShapeKey::BigInt(_) => ElementReadStep::Index(None),
         ShapeKey::Sym(s) => ElementReadStep::Sym(s.clone()),
         ShapeKey::Str(s) => ElementReadStep::Str(s.clone()),
         ShapeKey::BrokenStr(b) => ElementReadStep::BrokenStr(b.clone()),
@@ -7684,6 +7687,9 @@ impl<'i> Typer<'i> {
                 interner.intern(Type::Constant(Scalar::BrokenStr(b.clone())))
             }
             ShapeKey::Int(i) => interner.intern(Type::Constant(Scalar::Int(*i))),
+            ShapeKey::BigInt(digits) => {
+                interner.intern(Type::Constant(Scalar::BigInt(digits.clone())))
+            }
             ShapeKey::Float(bits) => {
                 interner.intern(Type::Constant(Scalar::Float(f64::from_bits(*bits))))
             }

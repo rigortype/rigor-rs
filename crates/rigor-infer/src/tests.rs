@@ -2359,6 +2359,45 @@ fn hash_last_wins_keeps_first_position_last_value() {
 }
 
 #[test]
+fn hash_shape_pins_bignum_keys() {
+    // rigor-rs#1094 — Integer keys outside `i64` pin `ShapeKey::BigInt` with
+    // their canonical signed decimal spelling (the reference admits Integer
+    // keys of any size via ALLOWED_KEY_CLASSES), distinct from `Int`.
+    let ast = lower_src(
+        b"{ 18446744073709551616 => 1, -9223372036854775809 => 2, 9223372036854775807 => 3 }\n",
+    );
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_env(&ast, &mut i);
+    let ty = typer.type_of(&ast, find_hash(&ast), &env, &mut i);
+    let keys: Vec<ShapeKey> = hash_members(i.get(ty)).iter().map(|m| m.key.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            ShapeKey::BigInt("18446744073709551616".into()),
+            ShapeKey::BigInt("-9223372036854775809".into()),
+            ShapeKey::Int(i64::MAX),
+        ]
+    );
+}
+
+#[test]
+fn hash_bignum_key_canonical_spelling_collides() {
+    // Hex and decimal spellings of the same Bignum are one key (last-wins).
+    let ast = lower_src(b"{ 0x10000000000000000 => 1, 18446744073709551616 => 9 }\n");
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_env(&ast, &mut i);
+    let ty = typer.type_of(&ast, find_hash(&ast), &env, &mut i);
+    let m = hash_members(i.get(ty));
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].key, ShapeKey::BigInt("18446744073709551616".into()));
+    assert_eq!(i.get(m[0].value), &Type::Constant(Scalar::Int(9)));
+}
+
+#[test]
 fn hash_dup_integer_key_last_wins() {
     let ast = lower_src(b"{ 1 => 1, 1 => 9 }\n");
     let idx = CoreIndex::new();
@@ -2487,6 +2526,25 @@ fn hash_index_folds_present_and_missing_keys() {
 fn hash_index_on_integer_key_folds() {
     let (i, ty) = type_of_projection(b"v = { 1 => \"x\" }[1]\n", "[]");
     assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("x".into())));
+}
+
+#[test]
+fn hash_index_on_bignum_key_folds() {
+    // rigor-rs#1094 — a Bignum key is a real HashShape slot: lookup hits the
+    // exact key, a different key reads the closed shape's `nil`, and invert
+    // round-trips the Bignum as a `Constant(BigInt)` value.
+    let (i, ty) =
+        type_of_projection(b"v = { 18446744073709551616 => \"x\" }[18446744073709551616]\n", "[]");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("x".into())));
+    let (i, ty) = type_of_projection(b"v = { 18446744073709551616 => \"x\" }[1]\n", "[]");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    let (i, ty) = type_of_projection(b"v = { 1 => 18446744073709551616 }.invert\n", "invert");
+    let Type::HashShape(members, false) = i.get(ty) else {
+        panic!("invert should stay a HashShape, got {:?}", i.get(ty));
+    };
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].key, ShapeKey::BigInt("18446744073709551616".into()));
+    assert_eq!(i.get(members[0].value), &Type::Constant(Scalar::Int(1)));
 }
 
 #[test]

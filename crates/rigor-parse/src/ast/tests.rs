@@ -19,6 +19,30 @@ fn census(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn const_write_hash_literal_preserves_bignum_key_and_value() {
+    // rigor-rs#1094 — a Bignum hash key/value survives the typed const-write
+    // census with its canonical signed decimal spelling.
+    let ast = lower(&crate::parse(
+        b"C = { 0x10000000000000000 => -18446744073709551616 }\n",
+    ));
+    let write = ast
+        .const_writes()
+        .iter()
+        .find(|w| w.name == "C")
+        .expect("C write");
+    let Some(ConstWriteLiteral::Hash(members)) = write.literal.as_ref() else {
+        panic!("expected a hash literal, got {:?}", write.literal);
+    };
+    assert_eq!(
+        members,
+        &[(
+            ConstWriteHashKey::BigInt("18446744073709551616".to_string()),
+            ConstWriteLiteral::BigInt("-18446744073709551616".to_string()),
+        )]
+    );
+}
+
+#[test]
 fn const_mutation_census_records_the_three_mutating_shapes() {
     // The `Index{Or,And,Operator}Write` family has no owned arena variant —
     // it is the whole reason the census lives in the lowering.
