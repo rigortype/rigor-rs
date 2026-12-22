@@ -508,3 +508,93 @@ fn self_type_cycle_with_unknown_alias_original_terminates() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// rigor-rs#1231: an interface's surface folds its included interfaces, so a
+/// self-typed module's alias resolves through an inherited interface method
+/// (`C.y`/`C.z` present) while a typo still witnesses absence (`C.zork`).
+#[test]
+fn interface_includes_flatten_into_surface() {
+    let src = "interface _A\n  def a: () -> Integer\nend\n\
+               interface _B\n  include _A\n  def b: () -> Integer\nend\n\
+               module F : _B\n  alias y a\n  alias z b\nend\n\
+               class C\n  extend F\nend\n";
+    let (idx, dir) = load("iface_flatten_repro", src);
+    let b = idx.interface_methods("_B").expect("_B flattened");
+    assert!(b.contains(&"a") && b.contains(&"b"), "{b:?}");
+    assert!(idx.qualified_self_type_provides("F", "a"));
+    assert!(idx.qualified_self_type_provides("F", "b"));
+    assert!(idx.class_has_singleton_method("C", "y"));
+    assert!(idx.class_has_singleton_method("C", "z"));
+    assert!(!idx.class_has_singleton_method("C", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Qualified nested declarations resolve their includes in the enclosing
+    // namespace.
+    let nested = "module Ns\n  interface _A\n    def a: () -> Integer\n  end\n\
+                  interface _B\n    include _A\n    def b: () -> Integer\n  end\n\
+                  module F : _B\n    alias y a\n    alias z b\n  end\n\
+                  class C\n    extend F\n  end\nend\n";
+    let (idx, dir) = load("iface_flatten_nested", nested);
+    assert!(idx.class_has_singleton_method("Ns::C", "y"));
+    assert!(idx.class_has_singleton_method("Ns::C", "z"));
+    assert!(!idx.class_has_singleton_method("Ns::C", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1231: the `include _Iface` / `prepend _Iface` imports in a
+/// module's define-instance surface see the flattened interface too.
+#[test]
+fn interface_include_imports_are_flattened() {
+    let src = "interface _A\n  def a: () -> Integer\nend\n\
+               interface _B\n  include _A\n  def b: () -> Integer\nend\n\
+               module F\n  include _B\nend\n\
+               module P\n  prepend _B\nend\n";
+    let (idx, dir) = load("iface_include_imports", src);
+    for module in ["F", "P"] {
+        assert!(idx.qualified_extended_module_surface_has(module, "a"), "{module}.a");
+        assert!(idx.qualified_extended_module_surface_has(module, "b"), "{module}.b");
+        assert!(!idx.qualified_extended_module_surface_has(module, "zork"), "{module}.zork");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1231: an interface include graph that cannot build (a cycle or a
+/// missing include) declines instead of reading as an empty surface.
+#[test]
+fn interface_include_cycles_and_missing_decline() {
+    let cases = [
+        (
+            "selfcycle",
+            "interface _A\n  include _A\n  def a: () -> Integer\nend\n\
+             module F : _A\n  alias y a\nend\nclass C\n  extend F\nend\n",
+            "_A",
+        ),
+        (
+            "mutual",
+            "interface _A\n  include _B\n  def a: () -> Integer\nend\n\
+             interface _B\n  include _A\n  def b: () -> Integer\nend\n\
+             module F : _A\n  alias y a\nend\nclass C\n  extend F\nend\n",
+            "_A",
+        ),
+        (
+            "included_cycle",
+            "interface _A\n  include _A\n  def a: () -> Integer\nend\n\
+             interface _B\n  include _A\n  def b: () -> Integer\nend\n\
+             module F : _B\n  alias y b\nend\nclass C\n  extend F\nend\n",
+            "_B",
+        ),
+        (
+            "missing",
+            "interface _B\n  include _Missing\n  def b: () -> Integer\nend\n\
+             module F : _B\n  alias y b\nend\nclass C\n  extend F\nend\n",
+            "_B",
+        ),
+    ];
+    for (tag, src, iface) in cases {
+        let (idx, dir) = load(&format!("iface_cycle_{tag}"), src);
+        assert!(idx.interface_methods(iface).is_none(), "{tag}: {iface} must decline");
+        assert!(idx.class_has_singleton_method("C", "y"), "{tag}: C.y declines");
+        assert!(idx.class_has_singleton_method("C", "zork"), "{tag}: C.zork declines");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
