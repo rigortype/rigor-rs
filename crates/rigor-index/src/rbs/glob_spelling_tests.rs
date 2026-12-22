@@ -53,9 +53,8 @@ fn a_symlink_keeps_its_own_stored_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A lettered non-ASCII segment goes through Ruby's UTF8-MAC composition,
-/// which the port does not model: `None` (the caller stands down). A
-/// letterless one is kept as spelled.
+/// On a lettered non-ASCII segment `ruby_glob_root` answers `None` (the
+/// `conforms-to` scan stands down). A letterless one is kept as spelled.
 #[test]
 fn a_lettered_non_ascii_segment_is_not_rendered_on_darwin() {
     let dir = project("nfd");
@@ -100,13 +99,11 @@ fn case_variant_signature_paths_load_once_and_attribute_by_spelling() {
 }
 
 /// Issue #1122 item 1: two spellings of a lettered non-ASCII directory (NFC
-/// vs NFD `śg`) load the file ONCE — Ruby's glob composes the literal root
-/// through UTF8-MAC to one path, so the reference loads it once and emits no
-/// `rbs.coverage.definition-build-failed`. The port cannot model UTF8-MAC
-/// (the `conforms-to` scan still stands down), but keys by the stored on-disk
-/// name so the set deduplicates.
+/// vs NFD `śg`) load the file ONCE — Ruby's glob composes the literal root to
+/// one path, so the reference loads it once and emits no
+/// `rbs.coverage.definition-build-failed`.
 #[test]
-fn non_ascii_lettered_spellings_dedup_by_stored_name() {
+fn non_ascii_lettered_spellings_dedup_to_one_file() {
     let dir = std::env::temp_dir().join(format!("rigor_glob_spelling_nfddup_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nfc = "\u{15b}g";
@@ -132,7 +129,7 @@ fn non_ascii_lettered_spellings_dedup_by_stored_name() {
     let (files, clean) = project_sig_files(&[dir.join(nfc), dir.join(nfd)], &[]);
     assert_eq!(files.len(), if folds_norm { 1 } else { 2 }, "{files:?}");
     if folds_norm {
-        assert!(!clean, "the unrenderable spelling stands the scan down");
+        assert!(!clean, "a lettered non-ASCII segment stands the scan down");
         let idx = CoreData::load_for_project(&[], &[dir.join(nfc), dir.join(nfd)]);
         assert!(idx.class_has_method("GlobNonAsciiFoo", "bar"));
         assert!(idx.definition_build_facts().failures.is_empty(), "{:?}", idx.definition_build_facts());
@@ -144,9 +141,8 @@ fn non_ascii_lettered_spellings_dedup_by_stored_name() {
 }
 
 /// Issue #1122 item 1: `[sig, Sig]` under a lettered non-ASCII ancestor
-/// (`café/`) loads `sig/a.rbs` ONCE on a folding volume (the ancestor's
-/// UTF8-MAC spelling is not rendered, so the scan stands down, but the stored
-/// names still collapse both keys).
+/// (`café/`) loads `sig/a.rbs` ONCE on a folding volume (the scan stands
+/// down).
 #[test]
 fn case_variant_paths_under_non_ascii_lettered_ancestor_dedup() {
     let base = std::env::temp_dir().join(format!("rigor_glob_spelling_cafe_{}", std::process::id()));
@@ -174,7 +170,7 @@ fn case_variant_paths_under_non_ascii_lettered_ancestor_dedup() {
     let (files, clean) = project_sig_files(&[dir.join("sig"), dir.join("Sig")], &[]);
     assert_eq!(files.len(), if folds_case { 1 } else { 2 }, "{files:?}");
     if folds_case {
-        assert!(!clean, "the unrenderable ancestor stands the scan down");
+        assert!(!clean, "the non-ASCII ancestor stands the scan down");
         let idx = CoreData::load_for_project(&[], &[dir.join("sig"), dir.join("Sig")]);
         assert!(idx.class_has_method("GlobCafeFoo", "bar"));
         assert!(idx.definition_build_facts().failures.is_empty(), "{:?}", idx.definition_build_facts());
@@ -204,12 +200,11 @@ fn sibling_sig_dirs_share_the_per_parent_read_dir_memo() {
         .collect();
     let mut cache = GlobRootCache::new();
     let first = ruby_glob_root_parts(&dirs[0], &mut cache);
-    assert_eq!(first.rendered, Some(dirs[0].clone()));
+    assert_eq!(first.spelling, Some(dirs[0].clone()));
     let after_first = cache.read_dir_calls;
     for d in &dirs[1..] {
         let spelled = ruby_glob_root_parts(d, &mut cache);
-        assert_eq!(spelled.rendered, Some(d.clone()));
-        assert_eq!(spelled.stored, Some(d.clone()));
+        assert_eq!(spelled.spelling, Some(d.clone()));
     }
     let added = cache.read_dir_calls - after_first;
     assert!(
@@ -220,12 +215,12 @@ fn sibling_sig_dirs_share_the_per_parent_read_dir_memo() {
 }
 
 /// Issue #1218 D2: `signature_paths: ["śg"]` (NFC) over a stored NFD dir
-/// keys/prints/attributes by the configured spelling (ASCII-lettered segments
-/// on disk), so the class is attributed under `project sig/` like the
-/// reference. On a normalization-sensitive host both spellings are separate
-/// dirs; the configured one is still the key.
+/// keys/prints/attributes by the composed NFC spelling, so the class is
+/// attributed under `project sig/` like the reference. On a
+/// normalization-sensitive host both spellings are separate dirs; the
+/// configured one is the key.
 #[test]
-fn nfc_configured_non_ascii_dir_keys_and_attributes_by_configured_spelling() {
+fn nfc_configured_non_ascii_dir_keys_and_attributes_by_composed_spelling() {
     let base = std::env::temp_dir().join(format!("rigor_glob_spelling_nfc_key_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let nfc = "\u{15b}g";
@@ -252,7 +247,7 @@ fn nfc_configured_non_ascii_dir_keys_and_attributes_by_configured_spelling() {
     let key = files.keys().next().unwrap();
     assert!(
         key.ends_with("\u{15b}g/a.rbs"),
-        "key must keep the configured NFC spelling, got {key:?}"
+        "key must be the composed NFC spelling, got {key:?}"
     );
     assert!(
         !key.contains("s\u{301}g"),
@@ -264,11 +259,11 @@ fn nfc_configured_non_ascii_dir_keys_and_attributes_by_configured_spelling() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Issue #1218 D1: two distinct stored NFD dirs configured in NFC keep the
-/// configured spelling in the key set (and therefore in printed conflicting
-/// paths), while the stored spelling stays the dedup identity.
+/// Issue #1218 D1: two distinct stored NFD dirs configured in NFC put the
+/// composed spelling in the key set (and therefore in printed conflicting
+/// paths).
 #[test]
-fn nfc_configured_distinct_dirs_key_by_configured_spelling() {
+fn nfc_configured_distinct_dirs_key_by_composed_spelling() {
     let base = std::env::temp_dir().join(format!("rigor_glob_spelling_nfc_d1_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let nfc = "\u{15b}";
@@ -303,12 +298,11 @@ fn nfc_configured_distinct_dirs_key_by_configured_spelling() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Issue #1218: `glob_root_or_stored` returns the stored on-disk spelling when
-/// Ruby's UTF8-MAC composition cannot be modelled (macOS), not the configured
-/// NFC spelling.
+/// `glob_spelling` composes the stored on-disk name, whatever form was
+/// configured.
 #[test]
-fn glob_root_or_stored_falls_back_to_stored_on_darwin() {
-    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_or_stored_{}", std::process::id()));
+fn glob_spelling_composes_the_stored_name() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_composed_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let nfc = "\u{15b}g";
     let nfd = "s\u{301}g";
@@ -316,12 +310,40 @@ fn glob_root_or_stored_falls_back_to_stored_on_darwin() {
     let base = std::fs::canonicalize(&base).unwrap();
     let folds = cfg!(target_os = "macos") && base.join(nfc).is_dir();
     let mut cache = GlobRootCache::new();
-    let got = cache.glob_root_or_stored(&base.join(nfc));
-    if cfg!(target_os = "macos") && folds {
-        assert_eq!(got, Some(base.join(nfd)));
+    if folds {
+        assert_eq!(cache.glob_spelling(&base.join(nfc)), Some(base.join(nfc)));
+        assert_eq!(cache.glob_spelling(&base.join(nfd)), Some(base.join(nfc)));
     } else if !cfg!(target_os = "macos") {
         // Off macOS the renderer is the identity.
-        assert_eq!(got, Some(base.join(nfc)));
+        assert_eq!(cache.glob_spelling(&base.join(nfd)), Some(base.join(nfd)));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #1236: the key takes the composed STORED name, so a configured
+/// spelling in another case or normalization form does not match its own
+/// stats prefix (`project sig/: 0`), as on the reference.
+#[test]
+fn a_non_ascii_segment_takes_the_composed_stored_name() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_1236_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for (tag, stored, configured) in [
+        ("case", "caf\u{e9}", "Caf\u{e9}"),
+        ("upper", "cafe\u{301}", "CAF\u{c9}"),
+        ("nfd", "cafe\u{301}", "cafe\u{301}"),
+    ] {
+        let dir = base.join(tag);
+        std::fs::create_dir_all(dir.join(stored)).unwrap();
+        std::fs::write(dir.join(stored).join("a.rbs"), "class Glob1236\nend\n").unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        if !(cfg!(target_os = "macos") && dir.join(configured).is_dir()) {
+            continue;
+        }
+        let (files, _clean) = project_sig_files(&[dir.join(configured)], &[]);
+        let want = dir.join("caf\u{e9}/a.rbs");
+        assert_eq!(files.keys().collect::<Vec<_>>(), [want.to_str().unwrap()], "{tag}");
+        let idx = CoreData::load_for_project(&[], &[dir.join(configured)]);
+        assert_eq!(idx.project_sig_class_decl_count(), 0, "{tag}");
     }
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -294,11 +294,11 @@ fn discovered_sig_dirs_use_the_glob_spelling_of_the_bundle_root() {
 }
 
 /// Issue #1218: a non-ASCII bundle root whose configured spelling differs
-/// from the stored one (NFC configured over stored NFD on macOS) falls back to
-/// the stored on-disk spelling rather than the configured one, matching the
-/// spelling `project_sig_files` keys/attributes under.
+/// from the stored one (NFC configured over stored NFD on macOS) reports the
+/// composed spelling, matching the one `project_sig_files` keys and
+/// attributes under.
 #[test]
-fn discovered_sig_dirs_use_the_stored_spelling_for_non_ascii_bundle_roots() {
+fn discovered_sig_dirs_compose_non_ascii_bundle_roots() {
     let root = scratch("disc_nonascii");
     let nfc = "caf\u{e9}";
     let nfd = "cafe\u{301}";
@@ -324,7 +324,8 @@ fn discovered_sig_dirs_use_the_stored_spelling_for_non_ascii_bundle_roots() {
     let lock = locked_gems(&c, &root);
     let found = discover(&c, &root, &lock).unwrap();
     if folds {
-        assert_eq!(found.dirs, [foo]);
+        let composed = root.join(nfc).join("vendor/bundle/ruby/4.0.0/gems/foo-1.0/sig");
+        assert_eq!(found.dirs, [composed]);
         assert_eq!(found.names.iter().map(String::as_str).collect::<Vec<_>>(), ["foo"]);
     } else {
         assert_eq!(found.dirs.len(), 1);

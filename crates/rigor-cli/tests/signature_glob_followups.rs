@@ -125,10 +125,10 @@ fn case_variant_bundle_path_counts_gem_sig_classes() {
 }
 
 /// Issue #1218 D1: two distinct stored NFD dirs configured in NFC report the
-/// conflicting files with the configured NFC spelling in the message bytes,
-/// matching Ruby's UTF8-MAC spelling (macOS).
+/// conflicting files with the composed NFC spelling in the message bytes, as
+/// Ruby's glob spells them (macOS).
 #[test]
-fn nfc_configured_distinct_nfd_dirs_print_configured_spelling() {
+fn nfc_configured_distinct_nfd_dirs_print_composed_spelling() {
     let dir = TempDir::new("nfc-d1");
     let home = TempDir::new("nfc-d1-home");
     let nfc = "\u{15b}";
@@ -167,7 +167,7 @@ fn nfc_configured_distinct_nfd_dirs_print_configured_spelling() {
     );
     assert!(
         stdout.contains(&format!("{nfc}g1/a.rbs")) && stdout.contains(&format!("{nfc}g2/a.rbs")),
-        "message must print the configured NFC spelling; stdout: {stdout}\nstderr: {stderr}"
+        "message must print the composed NFC spelling; stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
         !stdout.contains(&format!("{nfd}g1/a.rbs")) && !stdout.contains(&format!("{nfd}g2/a.rbs")),
