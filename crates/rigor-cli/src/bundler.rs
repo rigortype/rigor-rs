@@ -1234,13 +1234,16 @@ pub fn discover(cfg: &BundlerConfig, root: &Path, lock: &Lock) -> Option<BundleS
     // spelling `project_sig_files` keys its files by and the run-stats prefix
     // test reads. Ruby's glob also renders the pattern's literal segments
     // (`ruby`, `gems`, `sig`), so each discovered dir goes through the same
-    // renderer; one cache keeps the shared ancestors listed once. Off Darwin
-    // `ruby_glob_root` is the identity.
+    // renderer; one cache keeps the shared ancestors listed once. Issue #1218:
+    // a lettered non-ASCII segment cannot be rendered through Ruby's UTF8-MAC
+    // composition, so fall back to the on-disk stored spelling (not the
+    // configured spelling, which would key/attribute differently from the
+    // loader). Off Darwin both are the identity.
     let mut roots = rigor_index::GlobRootCache::new();
-    let bundle = roots.glob_root(&bundle).unwrap_or(bundle);
+    let bundle = roots.glob_root_or_stored(&bundle).unwrap_or(bundle);
     let all: Vec<PathBuf> = sig_glob(&bundle)
         .into_iter()
-        .map(|dir| roots.glob_root(&dir).unwrap_or(dir))
+        .map(|dir| roots.glob_root_or_stored(&dir).unwrap_or(dir))
         .collect();
     let mut out = BundleSigs::default();
     if locked.is_empty() {

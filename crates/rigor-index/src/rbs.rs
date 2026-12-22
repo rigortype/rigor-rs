@@ -9295,6 +9295,12 @@ fn project_sig_files(
 ) -> (std::collections::BTreeMap<String, conformance::Phase>, bool) {
     let mut files: std::collections::BTreeMap<String, conformance::Phase> =
         std::collections::BTreeMap::new();
+    // Issue #1218: the stored on-disk spelling is the DEDUP IDENTITY only; the
+    // key, printed path and stats attribution use the FIRST occurrence's
+    // configured spelling with ASCII-lettered segments replaced by their
+    // on-disk names. The map value is the phase (project wins over
+    // collection) while the map key stays the first occurrence's spelling.
+    let mut identities: HashMap<String, String> = HashMap::new();
     let mut clean = true;
     // Issue #1122: one per-parent `read_dir` memo across every dir in the pass
     // so the shared ancestors (notably a bundle's `gems/` holding hundreds of
@@ -9315,29 +9321,43 @@ fn project_sig_files(
             // the directory's literal segments as the volume spells them —
             // so `[sig, Sig]` loads `sig/a.rbs` ONCE, as there. Issue #1122:
             // where Ruby's UTF8-MAC composition cannot be rendered (a
-            // lettered non-ASCII segment) the scan stands down, but the key
-            // still uses the stored on-disk spelling so `[<NFC śg>, <NFD śg>]`
-            // (or `[sig, Sig]` under `café/`) loads the file once too.
+            // lettered non-ASCII segment) the scan stands down. Issue #1218:
+            // dedup by the stored on-disk spelling, but key/print/attribute
+            // by the configured spelling (ASCII-lettered segments on disk).
             let spelled = ruby_glob_root_parts(dir, &mut roots);
             if spelled.rendered.is_none() {
                 clean = false;
             }
-            let rendered = spelled.rendered.or(spelled.stored);
+            let key_root = spelled.keyed.as_ref().or(spelled.stored.as_ref());
+            let id_root = spelled.stored.as_ref().or(spelled.keyed.as_ref());
             for f in found {
-                let f = match (&rendered, f.strip_prefix(dir)) {
-                    (Some(root), Ok(rel)) => root.join(rel),
+                let rel = f.strip_prefix(dir).ok();
+                let keyed = match (&key_root, rel) {
+                    (Some(root), Some(rel)) => root.join(rel),
+                    _ => f.clone(),
+                };
+                let stored = match (&id_root, rel) {
+                    (Some(root), Some(rel)) => root.join(rel),
                     _ => f,
                 };
                 // A file both a `signature_paths:` dir and a collection reach
                 // counts as the project's. A path that is not UTF-8 (a
                 // component ABOVE the sig dir, on Linux) would be keyed and
                 // re-read lossily here: stand the scan down instead.
-                let abs = expand_path(&f);
-                let Some(abs) = abs.to_str() else {
+                let keyed = expand_path(&keyed);
+                let stored = expand_path(&stored);
+                let (Some(keyed), Some(stored)) = (keyed.to_str(), stored.to_str()) else {
                     clean = false;
                     continue;
                 };
-                files.insert(abs.to_string(), phase);
+                if let Some(first) = identities.get(stored) {
+                    if phase == conformance::Phase::Project {
+                        files.insert(first.clone(), phase);
+                    }
+                    continue;
+                }
+                identities.insert(stored.to_string(), keyed.to_string());
+                files.insert(keyed.to_string(), phase);
             }
         }
     }
@@ -9977,6 +9997,15 @@ impl GlobRootCache {
         ruby_glob_root_parts(dir, self).rendered
     }
 
+    /// [`ruby_glob_root`] with the on-disk stored spelling as fallback when
+    /// Ruby's UTF8-MAC rendering cannot be modelled (issue #1218). Used by
+    /// callers that pass the path on to the loader's keying/attribution
+    /// rather than gating an exact Ruby-spelling comparison.
+    pub fn glob_root_or_stored(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
+        let parts = ruby_glob_root_parts(dir, self);
+        parts.rendered.or(parts.stored)
+    }
+
     fn entries(&mut self, parent: &std::path::Path) -> Option<&[std::ffi::OsString]> {
         if !self.entries.contains_key(parent) {
             #[cfg(test)]
@@ -9992,48 +10021,63 @@ impl GlobRootCache {
     }
 }
 
-/// Both spellings one literal root yields: `rendered` is what Ruby's glob
-/// prints (the `conforms-to` scan's gate), `stored` is the on-disk spelling
-/// even for a lettered non-ASCII segment whose Ruby spelling needs UTF8-MAC
-/// composition (the file-key dedup spelling, issue #1122). `rendered` is
-/// `None` where Ruby's spelling cannot be modelled; `stored` is `None` where
-/// the on-disk name cannot be found.
+/// Every spelling one literal root yields:
+/// - `rendered` is what Ruby's glob prints (the `conforms-to` scan's gate);
+/// - `stored` is the on-disk spelling of every lettered segment — the
+///   file-key dedup identity (issue #1122), even where Ruby's UTF8-MAC
+///   composition is not modelled;
+/// - `keyed` is the configured spelling with ASCII-lettered segments
+///   replaced by their on-disk names (issue #1218): the key, printed path and
+///   stats-attribution spelling.
+///
+/// `rendered` is `None` where Ruby's spelling cannot be modelled; `stored`
+/// is `None` where the on-disk name cannot be found.
 struct GlobRootSpellings {
     rendered: Option<PathBuf>,
     stored: Option<PathBuf>,
+    keyed: Option<PathBuf>,
 }
 
 fn ruby_glob_root_parts(dir: &std::path::Path, cache: &mut GlobRootCache) -> GlobRootSpellings {
     if !cfg!(target_os = "macos") {
         let path = dir.to_path_buf();
-        return GlobRootSpellings { rendered: Some(path.clone()), stored: Some(path) };
+        return GlobRootSpellings {
+            rendered: Some(path.clone()),
+            stored: Some(path.clone()),
+            keyed: Some(path),
+        };
     }
     use std::path::Component;
     let Ok(abs) = std::path::absolute(dir) else {
-        return GlobRootSpellings { rendered: None, stored: None };
+        return GlobRootSpellings { rendered: None, stored: None, keyed: None };
     };
     // `walk` is the path as spelled (what the OS resolves); `rendered` is
-    // Ruby's glob spelling and `stored` the on-disk names of every lettered
-    // segment.
+    // Ruby's glob spelling, `stored` the on-disk names of every lettered
+    // segment, and `keyed` the configured spelling with ASCII-lettered
+    // segments replaced by their on-disk names.
     let mut walk = PathBuf::new();
     let mut rendered = Some(PathBuf::new());
     let mut stored = Some(PathBuf::new());
+    let mut keyed = Some(PathBuf::new());
     for c in abs.components() {
         if let Component::Normal(os) = c {
             let Some(name) = os.to_str() else {
-                return GlobRootSpellings { rendered: None, stored: None };
+                return GlobRootSpellings { rendered: None, stored: None, keyed: None };
             };
             if name.bytes().any(|b| b.is_ascii_alphabetic()) {
                 let on_disk = on_disk_name(&walk, name, cache);
                 if name.is_ascii() {
                     push_spelling(&mut rendered, on_disk.as_deref());
+                    push_spelling(&mut keyed, on_disk.as_deref());
                 } else {
                     rendered = None;
+                    push_spelling(&mut keyed, Some(name));
                 }
                 push_spelling(&mut stored, on_disk.as_deref());
             } else {
                 push_spelling(&mut rendered, Some(name));
                 push_spelling(&mut stored, Some(name));
+                push_spelling(&mut keyed, Some(name));
             }
         } else {
             if let Some(out) = rendered.as_mut() {
@@ -10042,10 +10086,13 @@ fn ruby_glob_root_parts(dir: &std::path::Path, cache: &mut GlobRootCache) -> Glo
             if let Some(out) = stored.as_mut() {
                 out.push(c.as_os_str());
             }
+            if let Some(out) = keyed.as_mut() {
+                out.push(c.as_os_str());
+            }
         }
         walk.push(c.as_os_str());
     }
-    GlobRootSpellings { rendered, stored }
+    GlobRootSpellings { rendered, stored, keyed }
 }
 
 /// Push one rendered segment, or clear the whole spelling when it cannot be
