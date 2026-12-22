@@ -38,6 +38,10 @@ impl Drop for TempDir {
 }
 
 fn check(cwd: &Path, home: &Path, args: &[&str]) -> (String, String, i32) {
+    run_rigor("check", cwd, home, args)
+}
+
+fn run_rigor(subcommand: &str, cwd: &Path, home: &Path, args: &[&str]) -> (String, String, i32) {
     let out = Command::new(env!("CARGO_BIN_EXE_rigor"))
         .current_dir(cwd)
         .env("RIGOR_NO_RUBY", "1")
@@ -47,7 +51,7 @@ fn check(cwd: &Path, home: &Path, args: &[&str]) -> (String, String, i32) {
         .env_remove("BUNDLE_GEMFILE")
         .env_remove("BUNDLE_LOCKFILE")
         .env_remove("POSIXLY_CORRECT")
-        .arg("check")
+        .arg(subcommand)
         .args(args)
         .output()
         .expect("failed to spawn rigor binary");
@@ -147,5 +151,25 @@ fn valid_and_missing_lockfiles_do_not_warn() {
     let (missing, home) = project("missing", None);
     let (_stdout, stderr, code) = check(missing.path(), home.path(), &["--no-stats", "x.rb"]);
     assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(warning_lines(&stderr).is_empty(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn annotate_syntax_error_stops_before_lockfile_read() {
+    // `annotate` on a file Prism cannot parse reports the parse errors and exits
+    // 1 before the project environment is built, so the malformed lockfile is
+    // never read and warns nothing.
+    let (dir, home) = project(
+        "annotate-syntax",
+        Some(b"GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n"),
+    );
+    fs::write(dir.path().join("syn.rb"), "def (\n").unwrap();
+    let (stdout, stderr, code) = run_rigor("annotate", dir.path(), home.path(), &["syn.rb"]);
+    assert_eq!(code, 1, "stderr:\n{stderr}");
+    assert_eq!(stdout, "", "stderr:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.starts_with("syn.rb:1: ")),
+        "stderr:\n{stderr}"
+    );
     assert!(warning_lines(&stderr).is_empty(), "stderr:\n{stderr}");
 }
