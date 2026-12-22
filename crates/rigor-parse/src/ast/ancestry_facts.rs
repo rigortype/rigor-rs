@@ -2065,8 +2065,14 @@ impl<'pr> Census<'pr> {
                 if let Some(owner) = self.self_owner() {
                     // `unnamed_singleton_include?` / `taint_unrecorded_mixin`:
                     // an argument that names no module leaves the singleton
-                    // SET unknown (`singleton_class.include(*MODS)`).
-                    if args.iter().any(|a| opaque_mixin_argument(a)) {
+                    // SET unknown (`singleton_class.include(*MODS)`), but only
+                    // when the outer call is itself `include` / `prepend`.
+                    // The `send` / `public_send` / `__send__` spelling
+                    // (`singleton_class.send(:include, self)`) names neither,
+                    // so it taints the order alone — WILDCARD without
+                    // UNNAMED (#1283).
+                    let direct_include = call_name == "include" || call_name == "prepend";
+                    if direct_include && args.iter().any(|a| opaque_mixin_argument(a)) {
                         self.unnamed(owner, MixinSide::Extend);
                     } else {
                         self.wildcard(owner, MixinSide::Extend);

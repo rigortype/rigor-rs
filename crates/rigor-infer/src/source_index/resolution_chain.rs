@@ -2048,6 +2048,13 @@ impl SourceIndex {
     /// written mixin edges (the reference's `discovered_includes` /
     /// `discovered_prepends`). Falls back to the direct `includes` list when
     /// the census recorded no named edge.
+    ///
+    /// The reference's `each_hooked_mixin` runs `:included` only when
+    /// `includes.count(raw) > prepends.count(raw)`. Prepended names also sit
+    /// in `discovered_includes` (a set, uniq'd per file and across the fold)
+    /// while `discovered_prepends` keeps every prepend statement, so any
+    /// prepend edge naming `raw` makes the count test false: a module both
+    /// included and prepended runs only `:prepended` (#1283).
     fn hook_edge_kinds(&self, owner: &str, raw: &str) -> (bool, bool) {
         let mut included = false;
         let mut prepended = false;
@@ -2060,8 +2067,10 @@ impl SourceIndex {
                 }
             }
         }
+        if prepended {
+            return (false, true);
+        }
         if !included
-            && !prepended
             && self
                 .override_classes
                 .get(owner)
@@ -2069,7 +2078,7 @@ impl SourceIndex {
         {
             included = true;
         }
-        (included, prepended)
+        (included, false)
     }
 
     /// Upstream v0.4.5 (#2086 / issue #1722, `RbsReceiverSurface.ancestor_may_answer?`)
