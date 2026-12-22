@@ -1318,7 +1318,7 @@ impl<'pr> Census<'pr> {
         let is_nil_q = |a: &PrismNode<'_>| {
             super::definitions::literal_symbol_or_string_name(a).as_deref() == Some("nil?")
         };
-        let first = args.first().is_some_and(&is_nil_q);
+        let first = args.first().is_some_and(is_nil_q);
         let any = args.iter().any(is_nil_q);
         let singleton_frame = self.frame().singleton;
         let defines = match name {
