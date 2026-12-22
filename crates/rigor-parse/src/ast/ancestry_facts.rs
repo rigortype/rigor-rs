@@ -248,6 +248,17 @@ pub struct AncestryFacts {
     /// `class << self` (rigor-rs#666 review round 2, rigor-rs#813). Open
     /// delegations are not recorded here; they are [`Self::open_names`].
     pub single_forwardable: Vec<(String, Vec<String>)>,
+    /// Who redefines `nil?` (rigor-rs#1237), for the sides no def-walk table
+    /// answers. Instance definers no table records: a Forwardable delegator,
+    /// a `Struct`/`Data` member, `send(:define_method, :nil?)`.
+    pub nil_instance_definers: Vec<String>,
+    /// Owners with a singleton-side `def nil?` — inherited by subclasses.
+    /// `def Foo.nil?` counts only inside `Foo`'s own body.
+    pub nil_singleton_defs: Vec<String>,
+    /// Owners with a non-`def` singleton `nil?` — the owner's alone.
+    pub nil_singleton_definers: Vec<String>,
+    /// Modules under `extend self` / a bare `module_function`.
+    pub self_extends: Vec<String>,
     /// `(qualified owner, mark)` for a macro or computed definer whose
     /// methods no table can enumerate — the reference's open-names envelope
     /// marks. The singleton reader accepts `Open` and `Singleton`.
@@ -1298,6 +1309,38 @@ impl<'pr> Census<'pr> {
         f.owner.clone().or_else(|| f.eval_owner.clone())
     }
 
+    /// The receiver-less (or `self.`) body calls that redefine `nil?` on the
+    /// class object, plus `extend self` / a bare `module_function`.
+    fn note_self_nil_definers(&mut self, name: &str, args: &[PrismNode<'_>]) {
+        let Some(owner) = self.self_owner().filter(|o| !o.is_empty()) else {
+            return;
+        };
+        let is_nil_q = |a: &PrismNode<'_>| {
+            super::definitions::literal_symbol_or_string_name(a).as_deref() == Some("nil?")
+        };
+        let first = args.first().is_some_and(is_nil_q);
+        let any = args.iter().any(is_nil_q);
+        let singleton_frame = self.frame().singleton;
+        let defines = match name {
+            "define_method" | "alias_method" => singleton_frame && first,
+            "attr_reader" | "attr_accessor" | "attr" => singleton_frame && any,
+            "define_singleton_method" => !singleton_frame && first,
+            "mattr_reader" | "mattr_accessor" | "cattr_reader" | "cattr_accessor"
+            | "class_attribute" => !singleton_frame && any,
+            "module_function" => !singleton_frame && any,
+            _ => false,
+        };
+        if defines {
+            self.out.nil_singleton_definers.extend(owner.iter().cloned());
+        }
+        let extends_self = !singleton_frame
+            && ((name == "extend" && args.iter().any(|a| a.as_self_node().is_some()))
+                || (name == "module_function" && args.is_empty()));
+        if extends_self {
+            self.out.self_extends.extend(owner);
+        }
+    }
+
     fn is_direct(&self, n: &PrismNode<'_>) -> bool {
         self.in_def == 0 && self.direct.contains(&span_key(n))
     }
@@ -1578,6 +1621,9 @@ impl<'pr> Census<'pr> {
         self.declared_bare_write(&name);
         let mut cref = self.decl_prefix.clone();
         cref.push(name.clone());
+        if meta && nil_member_factory(value) {
+            self.out.nil_instance_definers.push(cref.join("::"));
+        }
         self.write_rvalue(cref, owner, meta.then_some(name), value);
     }
 
@@ -1590,6 +1636,9 @@ impl<'pr> Census<'pr> {
         let written = self
             .path_write_cref(target)
             .unwrap_or_else(|| self.decl_prefix.clone());
+        if meta && nil_member_factory(value) {
+            self.out.nil_instance_definers.push(written.join("::"));
+        }
         let owner = if meta {
             self.meta_new_self_owner(target)
         } else {
@@ -1724,6 +1773,10 @@ impl<'pr> Census<'pr> {
         // and its defs read `possible`, as the reference reads them.
         if direct {
             self.mark_direct_body(body.as_ref());
+        }
+        let superclass = n.as_class_node().and_then(|c| c.superclass());
+        if !declines && superclass.is_some_and(|s| nil_member_factory(&s)) {
+            self.out.nil_instance_definers.push(qualified.clone());
         }
         let saved_prefix = std::mem::replace(
             &mut self.prefix,
@@ -2740,6 +2793,19 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         let hook = HOOK_DEFS.contains(&name.as_str());
         if self.in_def == 0 {
             if let Some(owner) = self.owner() {
+                // `def_side`'s singleton arms; a foreign `def X.nil?` records nothing.
+                let lexical_self_const = node
+                    .receiver()
+                    .and_then(|r| constant_path::qualified_name_or_nil(&r))
+                    .is_some_and(|written| {
+                        let written = written.trim_start_matches("::");
+                        owner.iter().any(|o| {
+                            o == written || o.ends_with(&format!("::{written}"))
+                        })
+                    });
+                if name == "nil?" && (singleton_def || lexical_self_const) {
+                    self.out.nil_singleton_defs.extend(owner.iter().cloned());
+                }
                 for o in &owner {
                     if !self.out.def_owners.contains(o) {
                         self.out.def_owners.push(o.clone());
@@ -2831,6 +2897,16 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         self.in_def -= 1;
         self.hook_params.truncate(saved_hooks);
         self.hook_frames.truncate(saved_hook_frames);
+    }
+
+    fn visit_alias_method_node(&mut self, node: &ruby_prism::AliasMethodNode<'pr>) {
+        let new_name = super::definitions::literal_symbol_or_string_name(&node.new_name());
+        if self.in_def == 0 && self.frame().singleton && new_name.as_deref() == Some("nil?") {
+            if let Some(owner) = self.owner() {
+                self.out.nil_singleton_definers.extend(owner);
+            }
+        }
+        ruby_prism::visit_alias_method_node(self, node);
     }
 
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
@@ -3090,6 +3166,23 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 }
             }
         }
+        if self.in_def == 0 && recv.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+            self.note_self_nil_definers(&name, &args);
+        }
+        if self.in_def == 0
+            && matches!(name.as_str(), "send" | "__send__" | "public_send")
+            && recv.as_ref().is_none_or(|r| r.as_self_node().is_some())
+            && args.len() >= 2
+            && ["define_method", "nil?"].iter().zip(&args).all(|(want, a)| {
+                super::definitions::literal_symbol_or_string_name(a).as_deref() == Some(*want)
+            })
+        {
+            if let Some(owner) = self.self_owner() {
+                if !owner.is_empty() {
+                    self.out.nil_instance_definers.push(owner.join("::"));
+                }
+            }
+        }
         // `record_forwardable_methods` (#2793): every delegator macro the
         // syntax recognises records its literal names on its own side, and
         // every computed name records the SIDELESS open-names mark. The
@@ -3122,6 +3215,14 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                             self.out
                                 .single_forwardable
                                 .push((owner.join("::"), delegation.names.clone()));
+                        }
+                        if delegation.names.iter().any(|n| n == "nil?") {
+                            let side = if singleton_side {
+                                &mut self.out.nil_singleton_definers
+                            } else {
+                                &mut self.out.nil_instance_definers
+                            };
+                            side.push(owner.join("::"));
                         }
                         if delegation.open {
                             self.out.open_names.push((owner.join("::"), OpenNamesMark::Open));
@@ -3601,6 +3702,25 @@ fn meta_new_call(call: &ruby_prism::CallNode<'_>) -> bool {
         (Some("Class" | "::Class" | "Module" | "::Module"), "new") => true,
         (Some("Struct" | "::Struct"), "new") => struct_member_args(call),
         (Some("Data" | "::Data"), "define") => data_member_args(call),
+        _ => false,
+    }
+}
+
+/// A `Struct.new` / `Data.define` expression with a `:nil?` member, possibly
+/// wrapped in `Class.new(…)` — `record_meta_members`' shapes.
+fn nil_member_factory(node: &PrismNode<'_>) -> bool {
+    let Some(call) = node.as_call_node() else {
+        return false;
+    };
+    let receiver = call.receiver().and_then(|r| constant_path::qualified_name_or_nil(&r));
+    let receiver = receiver.as_deref().map(|r| r.trim_start_matches("::"));
+    let mut args = call.arguments().into_iter().flat_map(|a| a.arguments().iter());
+    match (receiver, constant_string(call.name().as_slice()).as_str()) {
+        (Some("Struct"), "new") | (Some("Data"), "define") => args.any(|a| {
+            a.as_symbol_node().is_some()
+                && super::definitions::literal_symbol_or_string_name(&a).as_deref() == Some("nil?")
+        }),
+        (Some("Class"), "new") => args.next().is_some_and(|a| nil_member_factory(&a)),
         _ => false,
     }
 }

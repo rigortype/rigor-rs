@@ -3743,6 +3743,52 @@ impl CoreData {
         })
     }
 
+    /// `nil?` on an RBS-known class (rigor-rs#1237): `Some(answer)` when the
+    /// resolved declaration is core `Kernel#nil?` (`false`) or `NilClass#nil?`
+    /// (`true`). `None` for any other owner, a `BasicObject` descendant with
+    /// no `nil?` at all, or an incomplete chain.
+    pub fn core_nil_answer(&self, name: &str, singleton: bool) -> Option<bool> {
+        let core = |owner: &str| match owner {
+            "Kernel" => Some(false),
+            "NilClass" => Some(true),
+            _ => None,
+        };
+        if singleton {
+            return match self.singleton_ancestor_owners(name) {
+                Some(owners) => owners
+                    .into_iter()
+                    .find(|&(owner, own_singleton)| {
+                        if own_singleton {
+                            self.singleton_declared_own(owner, "nil?")
+                        } else {
+                            self.instance_declared_own(owner, "nil?")
+                        }
+                    })
+                    .and_then(|(owner, _)| core(owner)),
+                None => (!self.classes.contains_key(name)
+                    && !self.singleton_declared_own(name, "nil?"))
+                .then_some(false),
+            };
+        }
+        if self.classes.contains_key(name) {
+            if !self.ancestors(name).1 {
+                return None;
+            }
+            return match self.declaring_ancestor(name, "nil?") {
+                Some(owner) => core(owner),
+                None => self.is_module(name).then_some(false),
+            };
+        }
+        let (chain, complete) = self.qualified_ancestors(name);
+        if !complete {
+            return None;
+        }
+        match chain.into_iter().find(|anc| self.instance_declared_own(anc, "nil?")) {
+            Some(owner) => core(owner),
+            None => self.is_qualified_module(name).then_some(false),
+        }
+    }
+
     /// Collection-shape stage 2b: the class an RBS TOP-LEVEL object constant is
     /// declared to hold (`"ENV"` ⇒ `"RBS::Unnamed::ENVClass"`), or `None`.
     /// See [`Self::object_constants`] for the recording discipline.

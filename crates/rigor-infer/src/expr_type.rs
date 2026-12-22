@@ -3193,22 +3193,55 @@ impl<'i> Typer<'i> {
         }
     }
 
-    /// The core `nil?` answer for a modelled `self` class (rigor-rs#1212):
-    /// `NilClass` instances answer `true`, every other instance and every
-    /// class/module object answers `false`. A core `BasicObject` instance has
-    /// no Kernel#nil? and declines.
-    pub(crate) fn self_nil_question_core(
-        &self,
-        qual: &str,
-        instance: bool,
-        interner: &mut Interner,
-    ) -> Option<TypeId> {
+    /// Who answers `nil?` on a modelled `self` class (rigor-rs#1237):
+    /// `Some(bool)` only when it is core `Kernel#nil?` / `NilClass#nil?`.
+    /// Follows the reference's dispatch order. RBS answers first for a class
+    /// it knows. Otherwise an instance folds past a plain `def nil?` (its
+    /// body is not read) but not past another kind of definer on the class
+    /// itself or an RBS `nil?` on a superclass, and a class object folds only
+    /// when the project defines no singleton `nil?`.
+    pub(crate) fn core_nil_answer(&self, qual: &str, singleton: bool) -> Option<bool> {
         let name = qual.trim_start_matches("::");
-        if instance && name == "BasicObject" {
+        let rbs_known = if name.contains("::") {
+            self.index.knows_qualified_class(name)
+        } else {
+            self.index.knows_toplevel_class(name)
+        };
+        if rbs_known {
+            return self.index.core_nil_answer(name, singleton);
+        }
+        if singleton {
+            return (!self.source.redefines_singleton_nil(name)).then_some(false);
+        }
+        if self.source.defines_nil_without_def(name) {
             return None;
         }
-        let is_nil = instance && name == "NilClass";
-        Some(interner.intern(Type::Constant(Scalar::Bool(is_nil))))
+        let mut current = name.to_string();
+        for _ in 0..crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
+            let Some(next) = self.source.superclass_or_written(&current) else {
+                break;
+            };
+            if next != "NilClass" && self.index.instance_declared_own(&next, "nil?") {
+                return None;
+            }
+            current = next;
+        }
+        Some(false)
+    }
+
+    /// A project `def nil?` body's literal, for a `self` whose `nil?` is not
+    /// the core one.
+    pub(crate) fn self_nil_literal(&self, qual: &str, singleton: bool) -> Option<Scalar> {
+        let kind = if singleton { DefKind::Singleton } else { DefKind::Instance };
+        self.source
+            .implicit_self_literal(self.index, qual, kind, "nil?")
+            .or_else(|| {
+                // `extend self`: the module object runs the instance `def`, so
+                // the RBS-answers-instance gate above does not apply to it.
+                (singleton && self.source.self_extends.contains(qual))
+                    .then(|| self.source.instance_literal_return(qual, "nil?"))
+                    .flatten()
+            })
     }
 
     /// Implicit-self (`receiver: None`) dispatch entry — the shared home for
@@ -3261,26 +3294,35 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        // Implicit-self `nil?` (rigor-rs#1212): Kernel#nil? is `() -> false`
-        // and NilClass#nil? is `() -> true`, so a modelled `self` (an instance
-        // of the enclosing class, a class/module body, or `def self.x`) folds
-        // the predicate and the dead arm never joins `nil` into the local.
-        // The reference's RBS dispatch reads only the core signature here —
-        // project `def nil?` overrides are ignored — so this runs ahead of
-        // `implicit_self_literal`. At file top level / an unmodelled `self`,
-        // a toplevel `def nil?` still binds first (the literal resolution
-        // below), and the Kernel fallback is `false`. A core `BasicObject`
-        // instance has no `nil?` on its RBS surface, so it declines.
+        // Implicit-self `nil?` (rigor-rs#1212): a modelled `self` whose `nil?`
+        // is the core one folds here, ahead of `implicit_self_literal`, since
+        // the reference does not read a plain `def nil?` override's body. A
+        // toplevel `def nil?` binds first unless `self` answers the name, and
+        // at file top level / an unmodelled `self` the literal resolution
+        // below and the Kernel fallback apply (rigor-rs#1237).
+        let mut nil_answered_elsewhere = false;
         if method == "nil?" && args.is_empty() {
             if let Some(site) = span {
-                match self.call_self(ast, site) {
-                    crate::dead::CallSelf::Instance(qual) => {
-                        return self.self_nil_question_core(&qual, true, interner);
+                let receiver = match self.call_self(ast, site) {
+                    crate::dead::CallSelf::Instance(qual) => Some((qual, false)),
+                    crate::dead::CallSelf::Singleton(qual) => Some((qual, true)),
+                    crate::dead::CallSelf::Unmodelled => None,
+                };
+                if let Some((qual, singleton)) = receiver {
+                    let toplevel_binds =
+                        self.source.toplevel_nil_q && !self.self_answers(ast, site, method);
+                    let core = (!toplevel_binds)
+                        .then(|| self.core_nil_answer(&qual, singleton))
+                        .flatten();
+                    if let Some(is_nil) = core {
+                        return Some(interner.intern(Type::Constant(Scalar::Bool(is_nil))));
                     }
-                    crate::dead::CallSelf::Singleton(_) => {
-                        return Some(interner.intern(Type::Constant(Scalar::Bool(false))));
+                    if !toplevel_binds {
+                        if let Some(literal) = self.self_nil_literal(&qual, singleton) {
+                            return Some(interner.intern(Type::Constant(literal)));
+                        }
                     }
-                    crate::dead::CallSelf::Unmodelled => {}
+                    nil_answered_elsewhere = true;
                 }
             }
         }
@@ -3350,6 +3392,9 @@ impl<'i> Typer<'i> {
         // on the reference — `Object`, whose Kernel#nil? is `false`. Any
         // toplevel `def nil?` was already resolved (or shadowed) above.
         if method == "nil?" && args.is_empty() && span.is_some() {
+            if nil_answered_elsewhere {
+                return None;
+            }
             return Some(interner.intern(Type::Constant(Scalar::Bool(false))));
         }
         // Only a fixed set of Kernel functions is folded on this path; every

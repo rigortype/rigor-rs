@@ -1158,10 +1158,14 @@ impl<'i> Typer<'i> {
         let mut frames: Vec<(String, bool)> = Vec::new();
         for n in chain.iter().rev() {
             match n {
-                Node::ClassDef { name, .. } | Node::ModuleDef { name, .. }
+                Node::ClassDef { name, rooted, .. } | Node::ModuleDef { name, rooted, .. }
                     if !name.is_empty() =>
                 {
-                    frames.push((name.clone(), false));
+                    // `class ::Foo` resets the lexical prefix (rigor-rs#1237).
+                    if *rooted {
+                        frames.clear();
+                    }
+                    frames.push((name.trim_start_matches("::").to_string(), false));
                 }
                 Node::Definition {
                     is_singleton_class: true,

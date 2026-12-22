@@ -202,6 +202,15 @@ impl SourceIndex {
         self.resolve_override_ancestor(class, sup)
     }
 
+    /// [`Self::project_superclass`], falling back to the as-written name of a
+    /// superclass the project does not declare (a `sig/`-only class).
+    pub(crate) fn superclass_or_written(&self, class: &str) -> Option<String> {
+        self.project_superclass(class).or_else(|| {
+            let written = self.override_classes.get(class)?.superclass.as_deref()?;
+            Some(written.trim_start_matches("::").to_string())
+        })
+    }
+
     /// The project classes `class`'s body `extend`s, resolved like an
     /// ancestor name — the reference's ScopeIndexer folds each into the
     /// extender's OWN singleton surface, so `extend M` makes `M`'s INSTANCE

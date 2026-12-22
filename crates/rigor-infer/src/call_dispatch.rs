@@ -2538,15 +2538,16 @@ impl<'i> Typer<'i> {
         site: rigor_parse::Span,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        match self.call_self(ast, site) {
-            crate::dead::CallSelf::Instance(qual) => {
-                self.self_nil_question_core(&qual, true, interner)
-            }
-            crate::dead::CallSelf::Singleton(_) => {
-                Some(interner.intern(Type::Constant(Scalar::Bool(false))))
-            }
-            crate::dead::CallSelf::Unmodelled => None,
-        }
+        let (qual, singleton) = match self.call_self(ast, site) {
+            crate::dead::CallSelf::Instance(qual) => (qual, false),
+            crate::dead::CallSelf::Singleton(qual) => (qual, true),
+            crate::dead::CallSelf::Unmodelled => return None,
+        };
+        let scalar = match self.core_nil_answer(&qual, singleton) {
+            Some(is_nil) => Scalar::Bool(is_nil),
+            None => self.self_nil_literal(&qual, singleton)?,
+        };
+        Some(interner.intern(Type::Constant(scalar)))
     }
 
     /// Kernel#nil? / NilClass#nil? inhabitance fold (rigor-rs#1207).

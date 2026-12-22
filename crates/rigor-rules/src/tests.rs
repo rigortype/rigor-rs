@@ -993,11 +993,11 @@ fn nil_question_on_never_nil_carriers_does_not_join_nil() {
 
 /// rigor-rs#1212: implicit-self and explicit-`self` `nil?` fold from the
 /// enclosing `self` class — Kernel#nil? is `false` (NilClass#nil? `true`) — so
-/// the dead arm never joins `nil` into a local. The reference's RBS dispatch
-/// ignores project `def nil?` overrides on modelled `self`, while a toplevel
-/// `def nil?` still binds at top level. Must-still-fire: an unmodelled explicit
-/// `self` at top level and a core `BasicObject` instance keep the predicate
-/// unknown and the subsequent use reports possible-nil.
+/// the dead arm never joins `nil` into a local. The reference folds past a
+/// plain instance `def nil?` without reading its body; every other redefinition
+/// is covered by `redefined_nil_question_does_not_fold`. Must-still-fire: an
+/// unmodelled explicit `self` at top level and a core `BasicObject` instance
+/// keep the predicate unknown and the subsequent use reports possible-nil.
 #[test]
 fn self_nil_question_does_not_join_nil() {
     for src in [
@@ -1036,6 +1036,119 @@ fn self_nil_question_does_not_join_nil() {
             String::from_utf8_lossy(src)
         );
     }
+}
+
+/// `class Foo` (plus `pre` before it and `body` inside it) with a method `m`
+/// that guards a local behind `!nil?` and then uses it.
+fn nil_guard_in(pre: &str, header: &str, body: &str, method: &str) -> String {
+    format!(
+        "{pre}{header}\n{body}  def {method}\n    y = 1 if !nil?\n    y.succ\n  end\nend\n"
+    )
+}
+
+/// rigor-rs#1237: a `nil?` that is not core `Kernel#nil?` / `NilClass#nil?`
+/// must not fold, so the use stays possible-nil with no always-truthy.
+#[test]
+fn redefined_nil_question_does_not_fold() {
+    let foo = "class Foo";
+    let cases = [
+        // instance side, redefined without a plain `def`
+        nil_guard_in("", foo, "  attr_reader :nil?\n", "m"),
+        nil_guard_in("", foo, "  define_method(:nil?) { @a }\n", "m"),
+        nil_guard_in("", foo, "  send(:define_method, :nil?) { @a }\n", "m"),
+        nil_guard_in("", foo, "  alias_method :nil?, :frozen?\n", "m"),
+        nil_guard_in("", foo, "  extend Forwardable\n  def_delegators :@a, :nil?\n", "m"),
+        nil_guard_in("", foo, "  extend Forwardable\n  def_delegator :@a, :x, :nil?\n", "m"),
+        nil_guard_in("", foo, "  delegate nil?: :@a\n", "m"),
+        nil_guard_in("", "class Foo < Struct.new(:nil?)", "", "m"),
+        nil_guard_in("", "class Foo < Class.new(Struct.new(:nil?))", "", "m"),
+        nil_guard_in("Foo = Data.define(:nil?)\n", foo, "", "m"),
+        // singleton side
+        nil_guard_in("", foo, "  def self.nil? = @a\n", "self.m"),
+        nil_guard_in("", foo, "  def Foo.nil? = @a\n", "self.m"),
+        nil_guard_in("", foo, "  class << self\n    def nil? = @a\n  end\n", "self.m"),
+        nil_guard_in("", foo, "  class << self\n    attr_reader :nil?\n  end\n", "self.m"),
+        nil_guard_in("", foo, "  class << self\n    alias nil? frozen?\n  end\n", "self.m"),
+        nil_guard_in("", foo, "  define_singleton_method(:nil?) { @a }\n", "self.m"),
+        nil_guard_in("", foo, "  cattr_reader :nil?\n", "self.m"),
+        nil_guard_in("", foo, "  extend SingleForwardable\n  def_delegators :@a, :nil?\n", "self.m"),
+        nil_guard_in("class << Foo\n  def nil? = @a\nend\n", foo, "", "self.m"),
+        nil_guard_in("class Base\n  def self.nil? = @a\nend\n", "class Foo < Base", "", "self.m"),
+        nil_guard_in("module Mm\n  def nil? = @a\nend\n", foo, "  extend Mm\n", "self.m"),
+        nil_guard_in("", "module Foo", "  extend self\n  def nil? = @a\n", "self.m"),
+        nil_guard_in("", "module Foo", "  module_function\n  def nil? = @a\n", "self.m"),
+        nil_guard_in("", "module Foo", "  def nil? = @a\n  module_function :nil?\n", "self.m"),
+        // a toplevel `def nil?` binds inside a class that does not answer it
+        nil_guard_in("def nil? = @a\n", foo, "", "m"),
+    ];
+    for src in &cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+}
+
+/// Must-still-fold controls for rigor-rs#1237: definitions that do not answer
+/// this `self`'s `nil?`.
+#[test]
+fn unrelated_nil_question_definitions_still_fold() {
+    let foo = "class Foo";
+    let cases = [
+        // foreign or wrong-side definitions
+        nil_guard_in("class Foo\nend\ndef Foo.nil? = true\n", foo, "", "self.m"),
+        nil_guard_in("", foo, "  Foo.define_singleton_method(:nil?) { @a }\n", "self.m"),
+        nil_guard_in("", foo, "  attr_reader :nil?\n", "self.m"),
+        nil_guard_in("", foo, "  extend Forwardable\n  def_delegator :@a, :nil?, :other\n", "m"),
+        // only a `def` is inherited; other definers belong to their owner
+        nil_guard_in("class Base\n  attr_reader :nil?\nend\n", "class Foo < Base", "", "m"),
+        nil_guard_in("module Mm\n  attr_reader :nil?\nend\n", foo, "  include Mm\n", "m"),
+        nil_guard_in(
+            "class Base\n  define_singleton_method(:nil?) { @a }\nend\n",
+            "class Foo < Base",
+            "",
+            "self.m",
+        ),
+        // `class ::NilClass` inside a namespace is still `NilClass`
+        nil_guard_in("", "module Foo", "  module_function\n  def nil? = true\n", "self.m"),
+        "module Z\n  class ::NilClass\n    def m\n      y = 1 if nil?\n      y.succ\n    end\n  end\nend\n"
+            .to_string(),
+    ];
+    for src in &cases {
+        assert!(nil_diags(src.as_bytes()).is_empty(), "for {src}: {:?}", run(src.as_bytes()));
+    }
+}
+
+/// rigor-rs#1237: a project `sig/` answers `nil?` ahead of the core fold.
+#[test]
+fn project_sig_nil_question_does_not_fold() {
+    let check = |label: &str, rbs: &str, src: &str| {
+        let dir = std::env::temp_dir()
+            .join(format!("rigor-rules-sig1237-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp sig dir");
+        std::fs::write(dir.join("t.rbs"), rbs).expect("write sig");
+        let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+        let ast = lower(&parse(src.as_bytes()));
+        let source = rigor_infer::SourceIndex::build_project(&[&ast], &index);
+        let ids: Vec<_> = analyze_with_source(&ast, &mut Interner::new(), &index, &source)
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        ids
+    };
+    let plain = nil_guard_in("", "class Foo", "", "m");
+    let sub = nil_guard_in("", "class Foo < Base", "", "m");
+    for (label, rbs, src) in [
+        ("bool", "class Foo\n  def nil?: () -> bool\nend\n", &plain),
+        ("basic", "class Foo < BasicObject\nend\n", &plain),
+        ("super", "class Base\n  def nil?: () -> bool\nend\n", &sub),
+    ] {
+        assert_eq!(check(label, rbs, src), [CALL_POSSIBLE_NIL_RECEIVER], "sig {label}");
+    }
+    assert!(
+        !check("plain", "class Foo\nend\n", &plain).contains(&CALL_POSSIBLE_NIL_RECEIVER),
+        "a sig without `nil?` still folds"
+    );
 }
 
 #[test]
