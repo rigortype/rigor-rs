@@ -1655,6 +1655,40 @@ impl SourceIndex {
             || self.project_declares_method(None, q, method)
     }
 
+    /// Whether `q` or a project ancestor on its instance chain records
+    /// `method`. An extended module answers on the singleton chain with its
+    /// whole instance closure (`extend self; include Q`, `extend M` where
+    /// `M` includes `Q`), not only its own defs — the reference's singleton
+    /// `ResolutionChain` expands the module as an instance entry. Exhaustion
+    /// reads `true`, the safe side for a pure silencer.
+    fn instance_closure_records(&self, q: &str, method: &str) -> bool {
+        let mut queue: Vec<String> = vec![q.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if self.instance_records(&current, method) {
+                return true;
+            }
+            for (from, raw) in self.instance_mixin_edges(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                if let Some(next) = self.resolve_override_ancestor(&from, &raw) {
+                    queue.push(next);
+                }
+            }
+            if let Some(sup) = self.project_superclass(&current) {
+                queue.push(sup);
+            }
+        }
+        false
+    }
+
     /// Every instance mixin edge of `q` the port holds, as `(from, raw)`:
     /// direct statements, listed (unpositioned) edges and receiver-form ones.
     fn instance_mixin_edges(&self, q: &str) -> Vec<(String, String)> {
@@ -2043,7 +2077,19 @@ impl SourceIndex {
                                 HookExtendKind::Prepended => prepended,
                                 HookExtendKind::ConstGet => true,
                             })
-                            .map(|(_, t)| (m.clone(), t.clone()))
+                            .map(|(_, t)| {
+                                // The reference's `hook_target_pair`: a
+                                // constant written in the mixin's body looks
+                                // up `Mixin::Raw` first (the mixin is the
+                                // innermost cref), then falls back to the
+                                // spelling; `<included>` hook blocks resolve
+                                // the same way to `Mixin::<included>`.
+                                let own = (!t.starts_with("::")).then(|| format!("{m}::{t}"));
+                                let resolved = own
+                                    .filter(|own| self.override_classes.contains_key(own))
+                                    .unwrap_or_else(|| t.clone());
+                                (m.clone(), resolved)
+                            })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
@@ -2262,7 +2308,7 @@ impl SourceIndex {
                 .iter()
                 .filter(|r| !mixin_marker(r))
                 .filter_map(|raw| self.resolve_override_ancestor(&current, raw))
-                .any(|q| self.instance_records(&q, method));
+                .any(|q| self.instance_closure_records(&q, method));
             if mixin_defines {
                 return true;
             }
@@ -2278,7 +2324,7 @@ impl SourceIndex {
                 .into_iter()
                 .filter(|(_, raw)| !mixin_marker(raw))
                 .filter_map(|(m, raw)| self.resolve_override_ancestor(&m, &raw))
-                .any(|q| self.instance_records(&q, method));
+                .any(|q| self.instance_closure_records(&q, method));
             if hook_defines {
                 return true;
             }

@@ -1324,49 +1324,16 @@ impl<'i> Typer<'i> {
         false
     }
 
-    /// `singleton_self_answers?` — a `def self.name` (or `class <<` def) on
-    /// `qual`, on one of its `extend`ed modules' INSTANCE surface
-    /// (ScopeIndexer folds `extend` into the extender's own singleton
-    /// entries), or on a superclass reached through
-    /// `singleton_def_through_ancestors`'s SUPERCLASS-ONLY chain
-    /// (`mixins: false` — an `include`d module's `def self.x` is not
-    /// callable on the includer); plus the RBS arm, which is own-class
-    /// only (`rbs_declared_on_class?` on the `:singleton` definition).
+    /// `singleton_self_answers?` — whether `qual`'s class object answers
+    /// `name` through the reference's singleton discovery chain: its own
+    /// singleton defs and macros, the INSTANCE surface of its `extend`ed /
+    /// hook-extended modules (and their include/prepend closure), and the
+    /// written superclass chain; plus the RBS arm, which is own-class only
+    /// (`rbs_declared_on_class?` on the `:singleton` definition), and the
+    /// unnamed-mixin arm (issue #2994).
     fn singleton_answers(&self, qual: &str, name: &str) -> bool {
-        let mut current = qual.to_string();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut visited = 0usize;
-        loop {
-            if !seen.insert(current.clone()) {
-                break;
-            }
-            visited += 1;
-            // Past the walk cap the answer is "answers" — declining the
-            // fold is the uncertainty side, mirroring
-            // `discovered_method_through_ancestors?`.
-            if visited > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
-                return true;
-            }
-            if self
-                .source
-                .owner_defines(&current, name, DefKind::Singleton)
-            {
-                return true;
-            }
-            for ext in self.source.extended_names(&current) {
-                if self.source.owner_defines(&ext, name, DefKind::Instance) {
-                    return true;
-                }
-            }
-            let Some(next) = self.source.project_superclass(&current) else {
-                break;
-            };
-            current = next;
-        }
-        // Issue #2994 — a class object on the singleton chain mixing in a
-        // module no table names (`extend(*MODS)`, a `include(*MODS)` hook)
-        // may answer `name` ahead of the toplevel `def`.
-        self.index.singleton_declared_own(qual, name)
+        self.source.singleton_def_may_be_declared(qual, name)
+            || self.index.singleton_declared_own(qual, name)
             || self.source.singleton_unnamed_mixin_on_chain(qual)
     }
 

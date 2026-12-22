@@ -1310,6 +1310,9 @@ struct HookCtx {
 struct ConcernCtx {
     concern: bool,
     class_methods: bool,
+    /// Hook extends found in `included do` / `prepended do` blocks, flushed
+    /// only when the module body turns out to be a concern.
+    pending_hooks: Vec<(HookExtendKind, Vec<String>)>,
 }
 
 /// The Forwardable modules a lexical class body has extended so far.
@@ -1875,12 +1878,15 @@ impl<'pr> Census<'pr> {
         // explicit nested `module ClassMethods` resolves against its own
         // override entry).
         let ctx = self.concern_stack.pop().flatten();
-        if ctx.is_some_and(|c| c.concern) {
+        if let Some(ctx) = ctx.filter(|c| c.concern) {
             self.out.hook_extends.push((
-                qualified,
+                qualified.clone(),
                 HookExtendKind::ConstGet,
                 vec!["ClassMethods".to_string()],
             ));
+            for (hook, targets) in ctx.pending_hooks {
+                self.out.hook_extends.push((qualified.clone(), hook, targets));
+            }
         }
         self.concern_stack = saved_concern;
         self.prefix = saved_prefix;
@@ -2526,6 +2532,97 @@ fn hook_block_def_names(body: &PrismNode<'_>) -> Option<Vec<String>> {
     } else {
         None
     }
+}
+
+/// The first required parameter of a block, when it has one (`b` in
+/// `define_singleton_method(:included) { |b| b.extend(X) }`).
+fn hook_block_parameter(block: &ruby_prism::BlockNode<'_>) -> Option<String> {
+    let params = block
+        .parameters()
+        .and_then(|p| p.as_block_parameters_node())
+        .and_then(|p| p.parameters())?;
+    let first = params.requireds().iter().next()?.as_required_parameter_node()?;
+    Some(constant_string(first.name().as_slice()))
+}
+
+/// Scans a hook block's body for mixin calls on the includer — a
+/// receiverless `extend` in an `included do` block, or `param.extend` in a
+/// `define_singleton_method(:included)` block — returning the named
+/// constant targets and whether any call opens the hook (non-constant /
+/// nested / sent / singleton_class / eval reshape). The reference's
+/// `scan_hook_body` + `hook_singleton_reshape?`.
+fn scan_hook_block_extends(body: &PrismNode<'_>, param: Option<&str>) -> (Vec<String>, bool) {
+    let target = |recv: Option<&PrismNode<'_>>| match param {
+        Some(name) => recv
+            .and_then(|r| r.as_local_variable_read_node())
+            .is_some_and(|lv| constant_string(lv.name().as_slice()) == name),
+        None => recv.is_none_or(|r| r.as_self_node().is_some()),
+    };
+    let direct: std::collections::HashSet<(usize, usize)> = body
+        .as_statements_node()
+        .map(|s| s.body().iter().map(|n| span_key(&n)).collect())
+        .unwrap_or_else(|| std::iter::once(span_key(body)).collect());
+    let mut named = Vec::new();
+    let mut open = false;
+    fn walk(
+        node: &PrismNode<'_>,
+        target: &dyn Fn(Option<&PrismNode<'_>>) -> bool,
+        direct: &std::collections::HashSet<(usize, usize)>,
+        named: &mut Vec<String>,
+        open: &mut bool,
+    ) {
+        if let Some(call) = node.as_call_node() {
+            let name = constant_string(call.name().as_slice());
+            let recv = call.receiver();
+            let args: Vec<PrismNode<'_>> =
+                call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            if name == "extend" && target(recv.as_ref()) {
+                let consts: Vec<Option<String>> = args
+                    .iter()
+                    .map(constant_path::qualified_name_or_nil)
+                    .collect();
+                if !args.is_empty() && consts.iter().all(Option::is_some) {
+                    named.extend(consts.into_iter().flatten());
+                    if !direct.contains(&span_key(node)) {
+                        *open = true;
+                    }
+                } else {
+                    *open = true;
+                }
+            } else {
+                let sent_extend = matches!(name.as_str(), "send" | "public_send" | "__send__")
+                    && args
+                        .first()
+                        .and_then(super::definitions::literal_symbol_or_string_name)
+                        .as_deref()
+                        == Some("extend")
+                    && target(recv.as_ref());
+                let singleton_mixin = matches!(name.as_str(), "include" | "prepend")
+                    && recv.as_ref().and_then(|r| r.as_call_node()).is_some_and(|sc| {
+                        constant_string(sc.name().as_slice()) == "singleton_class"
+                            && sc.arguments().is_none()
+                            && target(sc.receiver().as_ref())
+                    });
+                let eval = matches!(
+                    name.as_str(),
+                    "class_eval"
+                        | "class_exec"
+                        | "module_eval"
+                        | "module_exec"
+                        | "instance_eval"
+                        | "instance_exec"
+                ) && target(recv.as_ref());
+                if sent_extend || singleton_mixin || eval {
+                    *open = true;
+                }
+            }
+        }
+        for child in compact_children(node) {
+            walk(&child, target, direct, named, open);
+        }
+    }
+    walk(body, &target, &direct, &mut named, &mut open);
+    (named, open)
 }
 
 /// `runs_body_block_once?` (scope_indexer.rb, the extends walk's block
@@ -3220,22 +3317,98 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                             }
                         }
                     } else if matches!(name.as_str(), "included" | "prepended") {
+                        let hook_kind = if name == "included" {
+                            HookExtendKind::Included
+                        } else {
+                            HookExtendKind::Prepended
+                        };
                         if let Some(names) = body.and_then(|b| hook_block_def_names(&b)) {
                             let segment = format!("<{name}>");
                             if !names.is_empty() {
                                 self.out
                                     .concern_blocks
                                     .push((format!("{owner}::{segment}"), names));
-                                let hook_kind = if name == "included" {
-                                    HookExtendKind::Included
-                                } else {
-                                    HookExtendKind::Prepended
-                                };
-                                self.out
-                                    .hook_extends
-                                    .push((owner, hook_kind, vec![segment]));
+                                self.out.hook_extends.push((
+                                    owner.clone(),
+                                    hook_kind,
+                                    vec![segment],
+                                ));
                             }
                         }
+                        // `included do; extend(X) end` extends the includer
+                        // like a hook body's `base.extend(X)`; only a
+                        // concern's block runs, so defer until the body's
+                        // `extend ActiveSupport::Concern` mark is known.
+                        if let Some(block_body) =
+                            concern_block.as_ref().and_then(|b| b.body())
+                        {
+                            let (targets, open) =
+                                scan_hook_block_extends(&block_body, None);
+                            if let Some(Some(c)) = self.concern_stack.last_mut() {
+                                if !targets.is_empty() {
+                                    c.pending_hooks.push((hook_kind, targets));
+                                }
+                                if open {
+                                    c.pending_hooks
+                                        .push((hook_kind, vec![WILDCARD.to_string()]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Issue #1282 — a module's `included` / `prepended` hook defined by
+        // `define_singleton_method(:included) { |b| b.extend(X) }` (the
+        // reference's `record_hook_definer_calls` / `record_hook_block`):
+        // scan the block as a hook body. A call whose parameter or block is
+        // not readable opens the hook (which hook definition Ruby keeps is
+        // not a fact the tables can place).
+        if recv.is_none()
+            && self.in_def == 0
+            && !self.frame().singleton
+            && matches!(self.concern_stack.last(), Some(Some(_)))
+            && name == "define_singleton_method"
+        {
+            if let Some(hook) = args
+                .first()
+                .and_then(super::definitions::literal_symbol_or_string_name)
+                .filter(|h| matches!(h.as_str(), "included" | "prepended"))
+            {
+                if let Some(owner) = self.owner().filter(|o| !o.is_empty()) {
+                    let owner = owner.join("::");
+                    let hook_kind = if hook == "included" {
+                        HookExtendKind::Included
+                    } else {
+                        HookExtendKind::Prepended
+                    };
+                    let block = node.block().and_then(|b| b.as_block_node());
+                    let param = if direct && args.len() == 1 {
+                        block.as_ref().and_then(hook_block_parameter)
+                    } else {
+                        None
+                    };
+                    if let (Some(param), Some(block)) = (param, block) {
+                        let (targets, open) = block
+                            .body()
+                            .map(|b| scan_hook_block_extends(&b, Some(&param)))
+                            .unwrap_or_default();
+                        if !targets.is_empty() {
+                            self.out.hook_extends.push((owner.clone(), hook_kind, targets));
+                        }
+                        if open {
+                            self.out.hook_extends.push((
+                                owner,
+                                hook_kind,
+                                vec![WILDCARD.to_string()],
+                            ));
+                        }
+                    } else {
+                        self.out.hook_extends.push((
+                            owner,
+                            hook_kind,
+                            vec![WILDCARD.to_string()],
+                        ));
                     }
                 }
             }
