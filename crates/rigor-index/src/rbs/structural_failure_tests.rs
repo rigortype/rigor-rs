@@ -764,3 +764,153 @@ fn self_type_cycle_primary_decl_file_matches_reference() {
     assert!(naming.files[0].ends_with("/a.rbs"), "{:?}", naming.files);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1252: an interface self-type's method surface decides whether a
+/// module's alias original is known. An original absent from `Comparable` /
+/// `Enumerable` / a project interface fails the build (`UnknownMethodAliasError`),
+/// so the extender/includer witnesses decline; a valid self-type keeps the
+/// control firing.
+#[test]
+fn interface_self_type_unknown_alias_original_fails() {
+    let cases = [
+        (
+            "comparable_extend",
+            "module A : Comparable\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "comparable_include",
+            "module A : Comparable\n  alias ya y\nend\nclass CA\n  include A\nend\n",
+            "CA",
+            true,
+        ),
+        (
+            "enumerable",
+            "module A : Enumerable[Integer]\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "project_iface",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "project_iface_include",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  include A\nend\n",
+            "CA",
+            true,
+        ),
+        (
+            "nested_iface",
+            "module Ns\n  interface _I\n    def q: () -> Integer\n  end\n  module A : _I\n    alias ya y\n  end\n  class CA\n    extend A\n  end\nend\n",
+            "Ns::CA",
+            false,
+        ),
+        (
+            "included_iface",
+            "interface _J\n  def q: () -> Integer\nend\ninterface _I\n  include _J\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "interface_bad_alias",
+            "interface _I\n  def y: () -> Integer\n  alias z q\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "interface_cycle",
+            "interface _I\n  include _I\n  def y: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "interface_missing_include",
+            "interface _I\n  include _Missing\n  def y: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+    ];
+    for (tag, src, class, instance_declines) in cases {
+        let (idx, dir) = load(&format!("iface_selftype_unknown_{tag}"), src);
+        assert!(
+            idx.class_has_singleton_method(class, "zork"),
+            "{tag}: singleton side must decline"
+        );
+        assert_eq!(
+            idx.class_has_method(class, "zork"),
+            instance_declines,
+            "{tag}: instance side"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1252 controls: a known original on the interface surface (own,
+/// included, alias, core interface, own module member, or a later self-type)
+/// keeps the extender buildable and the singleton witness firing.
+#[test]
+fn interface_self_type_alias_original_controls_stay_buildable() {
+    let cases = [
+        (
+            "project_def",
+            "interface _I\n  def y: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "included_def",
+            "interface _J\n  def y: () -> Integer\nend\ninterface _I\n  include _J\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "included_alias",
+            "interface _J\n  def y: () -> Integer\nend\ninterface _I\n  include _J\n  alias z y\nend\nmodule A : _I\n  alias ya z\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "alias_chain",
+            "interface _I\n  def y: () -> Integer\n  alias z y\n  alias w z\nend\nmodule A : _I\n  alias ya w\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "comparable_spaceship",
+            "module A : Comparable\n  alias ya <=>\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "enumerable_each",
+            "module A : Enumerable[Integer]\n  alias ya each\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "own_member_over_missing_iface",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  def y: () -> Integer\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "multi_selftype",
+            "interface _I\n  def q: () -> Integer\nend\nclass K\n  def y: () -> Integer\nend\nmodule A : _I, K\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+        ),
+        (
+            "nested_include",
+            "module Ns\n  interface _J\n    def y: () -> Integer\n  end\n  interface _I\n    include _J\n  end\n  module A : _I\n    alias ya y\n  end\n  class CA\n    extend A\n  end\nend\n",
+            "Ns::CA",
+        ),
+    ];
+    for (tag, src, class) in cases {
+        let (idx, dir) = load(&format!("iface_selftype_control_{tag}"), src);
+        assert!(
+            idx.class_has_singleton_method(class, "ya"),
+            "{tag}: aliased method must be present"
+        );
+        assert!(
+            !idx.class_has_singleton_method(class, "zork"),
+            "{tag}: singleton side must still witness absence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
