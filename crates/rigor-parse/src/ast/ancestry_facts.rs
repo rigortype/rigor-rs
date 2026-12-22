@@ -31,6 +31,12 @@
 //! * [`AncestryFacts::dirty_owners`] — an owner defining a mixin hook
 //!   (`self.included` & co.) or `method_missing`: `Relevance` never reads its
 //!   closure as unable to answer a name.
+//! * [`AncestryFacts::hook_owners`] — an owner recording hook evidence beyond
+//!   `dirty_owners`: a mixin hook `def` on its INSTANCE side (`def inherited`
+//!   & co.) or a literal hook name in a class-body call envelope.
+//!   `SingletonHookDecline.records_hook?` counts either side and the
+//!   envelope table when asking whether a project module mixed into a core
+//!   class opens its surface (rigor-rs#1284).
 //! * [`AncestryFacts::def_owners`] — owners with any `def`, so a module that
 //!   holds only a hook or only conditional defs still counts as a project
 //!   entry on a chain.
@@ -136,6 +142,15 @@ pub struct AncestryFacts {
     pub possible_methods: Vec<(String, String)>,
     pub contested_visibilities: Vec<(String, String)>,
     pub dirty_owners: Vec<String>,
+    /// Owners recording hook evidence beyond [`Self::dirty_owners`]: a
+    /// mixin hook as an INSTANCE `def` (`Relevance::HOOKS` on the instance
+    /// side), or a literal hook name in a class-body call envelope
+    /// (`define_method(:included)`, `define_singleton_method(:inherited)`,
+    /// `singleton_class.define_method(:inherited)`). `dirty_owners` keeps
+    /// the singleton `def` side for `Relevance`; `SingletonHookDecline.
+    /// records_hook?` counts either side and the envelope table, so the
+    /// open-surface `hook_capable` reader also asks this table.
+    pub hook_owners: Vec<String>,
     pub direct_mixins: Vec<(String, bool, Vec<String>)>,
     /// rigor-rs#905 — every instance-side `include`/`prepend` edge the
     /// census records, in write order: `direct_mixins`, the named half of
@@ -2327,8 +2342,24 @@ impl<'pr> Census<'pr> {
         let Some(owner) = owner else { return };
         let args: Vec<PrismNode<'_>> =
             call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-        if self.is_direct(n) && singleton_class_named_call(&name, &args) {
-            return;
+        if singleton_class_named_call(&name, &args) {
+            // `record_singleton_class_names` files a `[:singleton, name]`
+            // envelope for each literal name the call rewrites; a hook name
+            // there is `SingletonHookDecline.records_hook?` evidence.
+            let first_only = matches!(name.as_str(), "alias_method" | "define_method");
+            for (i, a) in args.iter().enumerate() {
+                if first_only && i > 0 {
+                    continue;
+                }
+                if let Some(lit) = super::definitions::literal_symbol_or_string_name(a) {
+                    if ALL_HOOKS.contains(&lit.as_str()) {
+                        self.out.hook_owners.extend(owner.iter().cloned());
+                    }
+                }
+            }
+            if self.is_direct(n) {
+                return;
+            }
         }
         let up_level = self.frame().singleton && lexical_self;
         // Upstream v0.4.8 `singleton_class_include_recorded?` (#2998): a
@@ -2380,6 +2411,9 @@ impl<'pr> Census<'pr> {
                     let pair = (o.clone(), lit.clone());
                     if !self.out.macro_names.contains(&pair) {
                         self.out.macro_names.push(pair);
+                    }
+                    if ALL_HOOKS.contains(&lit.as_str()) {
+                        self.out.hook_owners.push(o.clone());
                     }
                 }
             }
@@ -2883,6 +2917,12 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                     }
                     if name == "method_missing" {
                         self.out.dirty_owners.extend(owner.iter().cloned());
+                    }
+                    // `SingletonHookDecline.records_hook?` counts a hook
+                    // `def` on EITHER side: a module's instance
+                    // `def inherited` is a hook once extended.
+                    if ALL_HOOKS.contains(&name.as_str()) {
+                        self.out.hook_owners.extend(owner.iter().cloned());
                     }
                     // `INSTANCE_EXTEND_HOOKS` — the instance-side hooks an
                     // `extend` runs on the extended module.

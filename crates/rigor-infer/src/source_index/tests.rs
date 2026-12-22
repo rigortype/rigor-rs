@@ -2270,6 +2270,100 @@ fn ancestor_mixin_chain_limit_counts_the_ancestor_entry() {
 }
 
 #[test]
+fn instance_side_hook_def_opens_core_mixin_surface() {
+    // rigor-rs#1284: `SingletonHookDecline.records_hook?` counts a hook `def`
+    // on either side, so a project module mixed into a core class with an
+    // instance-side `def inherited` (and the other six hooks) is hook-capable
+    // and silences `5.zzz` / `Integer.zzz`.
+    let core = CoreIndex::new();
+    for hook in [
+        "included",
+        "extended",
+        "prepended",
+        "inherited",
+        "append_features",
+        "extend_object",
+        "prepend_features",
+    ] {
+        let src = format!(
+            "module Q\n  def {hook}(b); end\nend\nclass Integer\n  include Q\nend\n"
+        );
+        let (_a, idx) = build_one(src.as_bytes(), &core);
+        assert!(
+            idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance hook {hook} must open Integer's instance surface"
+        );
+        let ext_src = format!(
+            "module Q\n  def {hook}(b); end\nend\nclass Integer\n  extend Q\nend\n"
+        );
+        let (_b, ext_idx) = build_one(ext_src.as_bytes(), &core);
+        assert!(
+            ext_idx.core_singleton_mixin_may_answer(&core, "Integer", "zzz"),
+            "instance hook {hook} on an extended module must open Integer's singleton surface"
+        );
+    }
+
+    // The same through prepend, receiver form, a nested module and extend
+    // self, and for the singleton surface through extend.
+    let (_a, prepend) = build_one(
+        b"module Q\n  def inherited(b); end\nend\nclass Integer\n  prepend Q\nend\n",
+        &core,
+    );
+    assert!(prepend.core_ancestor_may_answer(&core, "Integer", "zzz"));
+    let (_b, receiver_form) = build_one(
+        b"module Q\n  def inherited(b); end\nend\nInteger.include Q\n",
+        &core,
+    );
+    assert!(receiver_form.core_ancestor_may_answer(&core, "Integer", "zzz"));
+    let (_c, nested) = build_one(
+        b"module Q\n  def inherited(b); end\nend\nmodule R\n  include Q\nend\nclass Integer\n  include R\nend\n",
+        &core,
+    );
+    assert!(nested.core_ancestor_may_answer(&core, "Integer", "zzz"));
+    let (_d, extend_self) = build_one(
+        b"module Q\n  extend self\n  def inherited(b); end\nend\nclass Integer\n  include Q\nend\n",
+        &core,
+    );
+    assert!(extend_self.core_ancestor_may_answer(&core, "Integer", "zzz"));
+    let (_e, receiver_extend) = build_one(
+        b"module Q\n  def inherited(b); end\nend\nInteger.extend Q\n",
+        &core,
+    );
+    assert!(receiver_extend.core_singleton_mixin_may_answer(&core, "Integer", "zzz"));
+
+    // `records_hook?`'s envelope half: a literal hook name in a class-body
+    // call envelope opens the surface too.
+    let (_i, macro_call) = build_one(
+        b"module Q\n  define_method(:included) { |b| }\nend\nclass Integer\n  include Q\nend\n",
+        &core,
+    );
+    assert!(macro_call.core_ancestor_may_answer(&core, "Integer", "zzz"));
+    let (_j, singleton_class_macro) = build_one(
+        b"module Q\n  singleton_class.define_method(:inherited) { |b| }\nend\nclass Integer\n  include Q\nend\n",
+        &core,
+    );
+    assert!(singleton_class_macro.core_ancestor_may_answer(&core, "Integer", "zzz"));
+
+    // Must-still-fire controls: a non-hook instance def does not open either
+    // surface, and a singleton-side hook already did before this fix.
+    let (_f, control) = build_one(
+        b"module Q\n  def method_added(b); end\nend\nclass Integer\n  include Q\nend\n",
+        &core,
+    );
+    assert!(!control.core_ancestor_may_answer(&core, "Integer", "zzz"));
+    let (_g, control_ext) = build_one(
+        b"module Q\n  def method_added(b); end\nend\nclass Integer\n  extend Q\nend\n",
+        &core,
+    );
+    assert!(!control_ext.core_singleton_mixin_may_answer(&core, "Integer", "zzz"));
+    let (_h, singleton_hook) = build_one(
+        b"module Q\n  def self.inherited(b); end\nend\nclass Integer\n  include Q\nend\n",
+        &core,
+    );
+    assert!(singleton_hook.core_ancestor_may_answer(&core, "Integer", "zzz"));
+}
+
+#[test]
 fn singleton_mixin_chain_limit_counts_the_root_entry() {
     // `extends_answer?`'s singleton chain roots at the class object itself:
     // `Comparable`'s singleton entry plus 100 modules truncates.

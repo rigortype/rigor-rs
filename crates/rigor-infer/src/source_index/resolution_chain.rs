@@ -87,6 +87,9 @@ pub(crate) struct AncestryIndex {
     possible: HashSet<(String, String)>,
     contested: HashSet<(String, String)>,
     dirty: HashSet<String>,
+    /// Owners recording hook evidence beyond `dirty`
+    /// ([`AncestryFacts::hook_owners`]).
+    hook_owners: HashSet<String>,
     /// Per owner, its direct mixin statements in order: `(prepend?, group)`.
     groups: HashMap<String, Vec<(bool, Vec<String>)>>,
     /// Per owner, EVERY recorded instance mixin edge in write order —
@@ -171,6 +174,7 @@ impl AncestryIndex {
         self.possible.extend(facts.possible_methods.iter().cloned());
         self.contested.extend(facts.contested_visibilities.iter().cloned());
         self.dirty.extend(facts.dirty_owners.iter().cloned());
+        self.hook_owners.extend(facts.hook_owners.iter().cloned());
         self.extend_hook_owners.extend(facts.extend_hook_owners.iter().cloned());
         self.def_owners.extend(facts.def_owners.iter().cloned());
         self.required_features.extend(facts.required_features.iter().cloned());
@@ -1671,10 +1675,11 @@ impl SourceIndex {
     }
 
     /// `SingletonHookDecline.entry_hook_capable?` for a project module: it
-    /// records a hook (or a `method_missing`), lists the wildcard on either
-    /// side, or extends `ActiveSupport::Concern`.
+    /// records a hook on either side (or a `method_missing`), lists the
+    /// wildcard on either side, or extends `ActiveSupport::Concern`.
     fn hook_capable(&self, q: &str) -> bool {
         self.ancestry.dirty.contains(q)
+            || self.ancestry.hook_owners.contains(q)
             || self.ancestry.wildcard_include(q)
             || self
                 .ancestry
@@ -1890,9 +1895,12 @@ impl SourceIndex {
 
     /// Upstream v0.4.6 (#2094, `RbsReceiverSurface.open_extend?`) — `owner`
     /// extends a module whose surface is open (hook-capable, or one neither
-    /// RBS nor the project declares), or its singleton chain was cut.
+    /// RBS nor the project declares), or its singleton chain was cut. The
+    /// singleton chain's level 0 starts with `owner`'s own singleton entry,
+    /// so `owner` itself being hook-capable opens it too.
     fn open_extend(&self, core: &CoreIndex, owner: &str) -> bool {
         self.singleton_truncated(core, owner)
+            || self.hook_capable(owner)
             || self
                 .singleton_raws(owner)
                 .iter()
