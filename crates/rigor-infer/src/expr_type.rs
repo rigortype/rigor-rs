@@ -2679,6 +2679,30 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// Intern a concrete, non-nilable RBS instance return (rigor-rs#1241).
+    pub(crate) fn intern_rbs_concrete_return(
+        &self,
+        ret: rigor_index::RbsConcreteReturn,
+        interner: &mut Interner,
+    ) -> TypeId {
+        match ret {
+            rigor_index::RbsConcreteReturn::Class(name) => self
+                .index
+                .class_id(name)
+                .or_else(|| self.source.class_id(name))
+                .map(|class| interner.intern(Type::Nominal { class, args: vec![] }))
+                .unwrap_or_else(|| interner.untyped()),
+            rigor_index::RbsConcreteReturn::Literal(scalar) => {
+                interner.intern(Type::Constant(scalar))
+            }
+            rigor_index::RbsConcreteReturn::Bool => {
+                let t = interner.intern(Type::Constant(Scalar::Bool(true)));
+                let f = interner.intern(Type::Constant(Scalar::Bool(false)));
+                self.union_members(vec![t, f], interner)
+            }
+        }
+    }
+
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a
     /// [`Type::Tuple`] of interned element shapes. See [`Self::intern_rbs_shape`].
     pub(crate) fn intern_rbs_tuple(
@@ -3371,7 +3395,17 @@ impl<'i> Typer<'i> {
             self.index.knows_toplevel_class(name)
         };
         if rbs_known {
-            return self.index.core_nil_answer(name, singleton);
+            if let Some(answer) = self.index.core_nil_answer(name, singleton) {
+                return Some(answer);
+            }
+            if !singleton {
+                if let Some(rigor_index::RbsConcreteReturn::Literal(Scalar::Bool(answer))) =
+                    self.index.concrete_instance_return(name, "nil?")
+                {
+                    return Some(answer);
+                }
+            }
+            return None;
         }
         if singleton {
             return (!self.source.redefines_singleton_nil(name)).then_some(false);
@@ -3503,10 +3537,17 @@ impl<'i> Typer<'i> {
                         (String::new(), DefKind::Instance)
                     }
                 };
-                if let Some(scalar) =
-                    self.source.implicit_self_literal(self.index, &qual, kind, method)
+                if let Some(answer) =
+                    self.source.implicit_self_answer(self.index, &qual, kind, method)
                 {
-                    return Some(interner.intern(Type::Constant(scalar)));
+                    return Some(match answer {
+                        crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
+                            interner.intern(Type::Constant(scalar))
+                        }
+                        crate::source_index::ImplicitSelfAnswer::Rbs(ret) => {
+                            self.intern_rbs_concrete_return(ret, interner)
+                        }
+                    });
                 }
                 // A same-file TOPLEVEL `def helper = "top"` folds the same
                 // way (rigor-rs#368's predicate-path precedent;

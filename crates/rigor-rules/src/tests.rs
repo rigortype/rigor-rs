@@ -1216,6 +1216,64 @@ fn project_sig_nil_question_does_not_fold() {
     );
 }
 
+/// rigor-rs#1241: a project `sig/` `nil?` literal return folds, for implicit
+/// and explicit `self` alike.
+#[test]
+fn project_sig_nil_literal_return_folds() {
+    for (decl, polarity) in [("false", "truthy"), ("true", "falsey")] {
+        for (suffix, expr) in [("implicit", "!nil?"), ("explicit", "!self.nil?")] {
+            let rbs = format!("class Foo\n  def nil?: () -> {decl}\nend\n");
+            let src = format!(
+                "class Foo\n  def m\n    y = 1 if {expr}\n    y.succ\n  end\nend\n"
+            );
+            let diags = run_with_project_sig(
+                &format!("nil-literal-{decl}-{suffix}"),
+                &rbs,
+                src.as_bytes(),
+            );
+            let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+            assert_eq!(
+                ids,
+                [FLOW_ALWAYS_TRUTHY_CONDITION],
+                "sig -> {decl}, {expr}: {diags:?}"
+            );
+            assert!(
+                diags[0].message.contains(&format!("always {polarity}")),
+                "sig -> {decl}, {expr}: {diags:?}"
+            );
+        }
+    }
+}
+
+/// rigor-rs#1253: an absolute `::Name` return keeps its root spelling, while
+/// a relative name still resolves through the enclosing namespace.
+#[test]
+fn project_sig_absolute_return_stays_rooted() {
+    let abs_rbs = "class Config\n  def path: () -> String\nend\nmodule App\n  class String\n    def odd: () -> Integer\n  end\n  class Config\n    def env: () -> Symbol\n  end\n  class Server\n    def label: () -> ::String\n    def config: () -> ::Config\n  end\nend\n";
+    let abs_src = b"module App\n  class Server\n    def label = \"server\"\n    def config = 1\n    def go = label.upcase\n    def go2 = config.path\n    def go3 = label.upcase.zzz\n    def go4 = config.env\n  end\nend\n";
+    let diags = run_with_project_sig("abs-return-rooted", abs_rbs, abs_src);
+    assert_eq!(
+        diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        [
+            "undefined method `zzz' for String",
+            "undefined method `env' for Config",
+        ],
+        "absolute returns resolve at root, got {diags:?}"
+    );
+
+    let rel_rbs = "module App\n  class String\n    def odd: () -> Integer\n  end\n  class Config\n    def env: () -> Symbol\n  end\n  class Server\n    def label: () -> String\n    def config: () -> Config\n  end\nend\n";
+    let rel_src = b"module App\n  class Server\n    def label = \"server\"\n    def config = 1\n    def go = label.odd\n    def go2 = config.env\n    def go3 = label.upcase\n    def go4 = config.path\n  end\nend\n";
+    let diags = run_with_project_sig("rel-return-ns", rel_rbs, rel_src);
+    assert_eq!(
+        diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        [
+            "undefined method `upcase' for App::String",
+            "undefined method `path' for App::Config",
+        ],
+        "relative returns resolve through App, got {diags:?}"
+    );
+}
+
 #[test]
 fn nil_receiver_silent_on_method_present_on_nilclass() {
     // `to_s` lives on NilClass ⇒ the call is sound on the nil arm ⇒ silent
@@ -7796,12 +7854,16 @@ fn both_arms_bottom_if_keeps_reference_scope() {
 
 /// rigor-rs#1113: an `Object` / `Kernel` declaration answers an explicit
 /// receiver ahead of the project body; a name no RBS declares still types.
+/// rigor-rs#1241: the RBS return (`String` for `to_s`) is answered instead of
+/// `Dynamic`, while a `self`/nilable return (`tap`, `dup`, `__dir__`) stays
+/// declined.
 #[test]
 fn object_override_declines_the_body_answer() {
     let src = b"class Foo\n  def to_s = 1\n  def tap = 1\n  def dup = 1\n  def __dir__ = 1\n  def custom = 1\nend\nFoo.new.to_s.zzz\nFoo.new.tap.zzz\nFoo.new.dup.zzz\nFoo.new.__dir__.zzz\nFoo.new.custom.zzz\n";
     let diags = run(src);
-    assert_eq!(diags.len(), 1, "only the unshadowed name fires, got {diags:?}");
-    assert_eq!(diags[0].message, "undefined method `zzz' for 1");
+    assert_eq!(diags.len(), 2, "to_s (String) and custom (1) fire, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zzz' for String");
+    assert_eq!(diags[1].message, "undefined method `zzz' for 1");
 }
 
 /// rigor-rs#1113: a private `Object` method (module functions included) does
@@ -7825,10 +7887,57 @@ fn written_kernel_include_keeps_the_body_answer() {
 
 /// rigor-rs#1113: a project `sig/` declaration answers ahead of the body,
 /// for explicit and implicit self; an own `def` shadows a project ancestor's.
+/// rigor-rs#1241: the implicit call answers the sig's concrete `String` return
+/// (`first.b1` for `String`), not the body literal (`42`).
 #[test]
 fn project_sig_declaration_declines_the_body_answer() {
     let rbs = "class Feature\n  def name: () -> untyped\n  def v: () -> void\n  def first: () -> String\nend\nclass Kid < Feature\nend\n";
     let src = b"class Feature\n  def name = 1\n  def v = 1\n  def first = 42\n  def use\n    first.b1\n  end\nend\nclass Kid < Feature\n  def v = 7\nend\nf = Feature.new\nf.name.zzz\nf.v.zzz\nKid.new.v.zzz\n";
     let diags = run_with_sig("rbs-surface-1113", rbs, src);
-    assert_eq!(diags.len(), 1, "only Kid's own def fires, got {diags:?}");
+    assert_eq!(
+        diags,
+        vec![(6, Some("String".into())), (15, Some("Integer".into()))],
+        "implicit first (String) and Kid's own def fire, got {diags:?}"
+    );
+}
+
+/// rigor-rs#1241: a declined RBS-answered call used as a condition narrows by
+/// the RBS truthy type instead of leaving the nil arm live.
+#[test]
+fn rbs_answered_condition_narrows_by_truthy_type() {
+    let explicit = b"class O\n  def to_s = \"o\"\n  def hash = 1\nend\nc = nil\nc = 1 if O.new.to_s\nc.succ\nd = nil\nd = 1 if O.new.hash\nd.succ\n";
+    let diags = run(explicit);
+    assert!(
+        diags.is_empty(),
+        "explicit Object-override condition must narrow truthy, got {diags:?}"
+    );
+
+    let implicit = b"class O\n  def to_s = \"o\"\n  def use\n    x = nil\n    x = 1 if to_s\n    x.succ\n  end\nend\n";
+    let diags = run(implicit);
+    assert!(
+        diags.is_empty(),
+        "implicit-self condition must narrow truthy, got {diags:?}"
+    );
+
+    let rbs = "class Feature\n  def name: () -> String\n  def yes: () -> true\n  def no: () -> false\nend\n";
+    let sig_src = b"class Feature\n  def name = 1\n  def yes = 1\n  def no = 1\n  def use\n    c = nil\n    c = 1 if name\n    c.succ\n    d = nil\n    d = 1 if yes\n    d.succ\n  end\nend\n";
+    let diags: Vec<_> = run_with_project_sig("rbs-condition-1241", rbs, sig_src)
+        .into_iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .collect();
+    assert!(
+        diags.is_empty(),
+        "project-sig String/true conditions must narrow truthy, got {diags:?}"
+    );
+
+    // `false` keeps its falsey edge (the then-arm is dead, `e` stays nil).
+    let false_src = b"class Feature\n  def no = 1\n  def use\n    e = nil\n    e = 1 if no\n    e.succ\n  end\nend\n";
+    let diags: Vec<_> = run_with_project_sig("rbs-condition-false-1241", rbs, false_src)
+        .into_iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .collect();
+    assert!(
+        diags.is_empty(),
+        "a falsey RBS condition must not leave a possible-nil arm, got {diags:?}"
+    );
 }
