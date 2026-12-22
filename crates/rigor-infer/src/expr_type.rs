@@ -357,8 +357,6 @@ impl<'i> Typer<'i> {
                 block_params,
                 explicit_arg_list,
                 safe_nav,
-                attribute_write,
-                last_arg_splat,
                 args_plain_positional,
                 args_static_kwhash_tail,
                 ..
@@ -372,8 +370,6 @@ impl<'i> Typer<'i> {
                     block_params,
                     explicit_arg_list,
                     safe_nav,
-                    attribute_write,
-                    last_arg_splat,
                     args_plain_positional,
                     args_static_kwhash_tail,
                 ) = (
@@ -385,8 +381,6 @@ impl<'i> Typer<'i> {
                     block_params.clone(),
                     *explicit_arg_list,
                     *safe_nav,
-                    *attribute_write,
-                    *last_arg_splat,
                     *args_plain_positional,
                     *args_static_kwhash_tail,
                 );
@@ -435,15 +429,7 @@ impl<'i> Typer<'i> {
                         env,
                         interner,
                     );
-                    self.attribute_write_value(
-                        ast,
-                        attribute_write,
-                        &args,
-                        last_arg_splat,
-                        ty,
-                        env,
-                        interner,
-                    )
+                    self.attribute_write_value(ast, id, ty, env, interner)
                 } else {
                     let args = args.clone();
                     if safe_nav {
@@ -488,9 +474,7 @@ impl<'i> Typer<'i> {
                             // in when the receiver could be nil (#1128).
                             let result = self.attribute_write_value(
                                 ast,
-                                attribute_write,
-                                &args,
-                                last_arg_splat,
+                                id,
                                 dispatched,
                                 env,
                                 interner,
@@ -530,15 +514,7 @@ impl<'i> Typer<'i> {
                         interner,
                         None,
                     );
-                    self.attribute_write_value(
-                        ast,
-                        attribute_write,
-                        &args,
-                        last_arg_splat,
-                        ty,
-                        env,
-                        interner,
-                    )
+                    self.attribute_write_value(ast, id, ty, env, interner)
                 }
             }
             // An IMPLICIT-SELF call (`p x`, `format(...)`, …) never reaches
@@ -984,14 +960,21 @@ impl<'i> Typer<'i> {
     fn attribute_write_value(
         &self,
         ast: &LoweredAst,
-        attribute_write: bool,
-        args: &[NodeId],
-        last_arg_splat: bool,
+        node: NodeId,
         result: TypeId,
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
-        if !attribute_write || last_arg_splat {
+        let Node::Call {
+            attribute_write,
+            last_arg_splat,
+            args,
+            ..
+        } = ast.get(node)
+        else {
+            return result;
+        };
+        if !*attribute_write || *last_arg_splat {
             return result;
         }
         let Some(&rhs) = args.last() else {
