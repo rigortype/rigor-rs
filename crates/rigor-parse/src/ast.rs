@@ -61,7 +61,7 @@ pub use constant_path::{
     qualified_name_or_nil, render, rooted, self_anchored, LoweredConstantPath,
 };
 pub use constants::{ConstMutation, ConstWrite, ConstWriteHashKey, ConstWriteLiteral};
-pub use ancestry_facts::{AncestryFacts, GATED_FEATURES, MixinSide, OpenNamesMark, UnpositionedMixin, WILDCARD as MIXIN_WILDCARD, UNNAMED as MIXIN_UNNAMED};
+pub use ancestry_facts::{AncestryFacts, GATED_FEATURES, HookExtendKind, MixinSide, OpenNamesMark, UnpositionedMixin, WILDCARD as MIXIN_WILDCARD, UNNAMED as MIXIN_UNNAMED};
 pub(crate) use ancestry_facts::collect_ancestry_facts;
 pub use singleton_locals::SingletonLocals;
 pub use rebind_sites::{RebindDef, RebindFacts, RebindReceiver, RebindRow, RebindSite, METHOD_OBJECT_CALLS as REBIND_METHOD_OBJECT_CALLS};

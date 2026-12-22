@@ -29,7 +29,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rigor_index::CoreIndex;
-use rigor_parse::{AncestryFacts, MixinSide, OpenNamesMark, MIXIN_UNNAMED, MIXIN_WILDCARD};
+use rigor_parse::{
+    AncestryFacts, HookExtendKind, MIXIN_UNNAMED, MIXIN_WILDCARD, MixinSide, OpenNamesMark,
+};
 
 /// `?` ([`MIXIN_UNNAMED`]) rides beside `*` ([`MIXIN_WILDCARD`]) in every list
 /// the census writes — `UNNAMED_LIST` is `["*", "?"]` — so a name-reader that
@@ -126,8 +128,9 @@ pub(crate) struct AncestryIndex {
     /// rigor-rs#666 — per module owner, the modules its `included` /
     /// `prepended` hook extends the INCLUDER with ([`AncestryFacts::
     /// hook_extends`], the reference's `include_hook_edges`), the
-    /// WILDCARD (an extend the census cannot place) included.
-    pub(crate) hook_extends: HashMap<String, Vec<String>>,
+    /// WILDCARD (an extend the census cannot place) included, each entry
+    /// carrying the hook that runs it.
+    pub(crate) hook_extends: HashMap<String, Vec<(HookExtendKind, String)>>,
     /// rigor-rs#813 — `(owner, mark)` open-names envelope facts
     /// ([`AncestryFacts::open_names`]).
     open_names: HashSet<(String, OpenNamesMark)>,
@@ -194,11 +197,12 @@ impl AncestryIndex {
                 list.push(ns.clone());
             }
         }
-        for (owner, targets) in &facts.hook_extends {
+        for (owner, hook, targets) in &facts.hook_extends {
             let list = self.hook_extends.entry(owner.clone()).or_default();
             for t in targets {
-                if !list.contains(t) {
-                    list.push(t.clone());
+                let entry = (*hook, t.clone());
+                if !list.contains(&entry) {
+                    list.push(entry);
                 }
             }
         }
@@ -2018,19 +2022,54 @@ impl SourceIndex {
                 self.resolve_override_ancestor(&from, &raw)
                     .map(|m| (m, raw))
             })
-            .flat_map(|(m, _)| {
+            .flat_map(|(m, raw)| {
+                let (included, prepended) = self.hook_edge_kinds(class_name, &raw);
                 self.ancestry
                     .hook_extends
                     .get(&m)
                     .map(|targets| {
                         targets
                             .iter()
-                            .map(|t| (m.clone(), t.clone()))
+                            .filter(|(kind, _)| match kind {
+                                HookExtendKind::Included => included,
+                                HookExtendKind::Prepended => prepended,
+                                HookExtendKind::ConstGet => true,
+                            })
+                            .map(|(_, t)| (m.clone(), t.clone()))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
             })
             .collect()
+    }
+
+    /// The hooks an instance-side edge of `owner` to `raw` runs: `included`
+    /// for an `include`, `prepended` for a `prepend`, read from the census's
+    /// written mixin edges (the reference's `discovered_includes` /
+    /// `discovered_prepends`). Falls back to the direct `includes` list when
+    /// the census recorded no named edge.
+    fn hook_edge_kinds(&self, owner: &str, raw: &str) -> (bool, bool) {
+        let mut included = false;
+        let mut prepended = false;
+        for (prepend, names) in self.ancestry.written.get(owner).into_iter().flatten() {
+            if names.iter().any(|n| n == raw) {
+                if *prepend {
+                    prepended = true;
+                } else {
+                    included = true;
+                }
+            }
+        }
+        if !included
+            && !prepended
+            && self
+                .override_classes
+                .get(owner)
+                .is_some_and(|e| e.includes.iter().any(|r| r == raw))
+        {
+            included = true;
+        }
+        (included, prepended)
     }
 
     /// Upstream v0.4.5 (#2086 / issue #1722, `RbsReceiverSurface.ancestor_may_answer?`)

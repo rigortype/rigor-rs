@@ -77,6 +77,17 @@ pub enum MixinSide {
     Extend,
 }
 
+/// Which hook of a module extends the includer with a target — the
+/// reference's `[ENVELOPE_HOOK_EXTEND_KIND, target, hook]` third element,
+/// plus `:const_get` for an ActiveSupport::Concern's `ClassMethods`
+/// (#1592 / #2986).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookExtendKind {
+    Included,
+    Prepended,
+    ConstGet,
+}
+
 /// The reference's open-names envelope marks (`DiscoveryIndex`'s
 /// `ENVELOPE_OPEN_NAMES_MARK` and its sided twins): a class-body macro or
 /// computed definer may define methods whose names the syntax does not spell.
@@ -231,8 +242,10 @@ pub struct AncestryFacts {
     /// `Owner::<included>` segment (#3005 — Ruby runs that block in the
     /// includer's class body). The WILDCARD marks an extend the census
     /// cannot place (conditional, non-constant, sent, nested), the
-    /// reference's `[ENVELOPE_HOOK_EXTEND_OPEN_KIND]`.
-    pub hook_extends: Vec<(String, Vec<String>)>,
+    /// reference's `[ENVELOPE_HOOK_EXTEND_OPEN_KIND]`. Each entry carries
+    /// the hook it belongs to so a singleton chain draws only the targets
+    /// of the hook its edge runs (#1592, #1264).
+    pub hook_extends: Vec<(String, HookExtendKind, Vec<String>)>,
     /// The SYNTHETIC modules a concern's blocks define the methods of
     /// (`class_methods do … end` ⇒ `Owner::ClassMethods`, an
     /// `included`/`prepended` block ⇒ `Owner::<hook>`): `(qualified
@@ -1269,6 +1282,8 @@ struct Census<'pr> {
 struct HookCtx {
     /// The module whose hook this is (qualified).
     owner: String,
+    /// Which hook this is (`included` or `prepended`).
+    hook: HookExtendKind,
     /// The spans of the hook body's DIRECT statements.
     direct: std::collections::HashSet<(usize, usize)>,
 }
@@ -1846,9 +1861,11 @@ impl<'pr> Census<'pr> {
         // override entry).
         let ctx = self.concern_stack.pop().flatten();
         if ctx.is_some_and(|c| c.concern) {
-            self.out
-                .hook_extends
-                .push((qualified, vec!["ClassMethods".to_string()]));
+            self.out.hook_extends.push((
+                qualified,
+                HookExtendKind::ConstGet,
+                vec!["ClassMethods".to_string()],
+            ));
         }
         self.concern_stack = saved_concern;
         self.prefix = saved_prefix;
@@ -1938,32 +1955,32 @@ impl<'pr> Census<'pr> {
                 (true, _) | (false, "extend") => MixinSide::Extend,
                 _ => MixinSide::Include,
             };
-            if side == MixinSide::Extend {
-                if let Some(owner) = self.self_owner() {
-                    // `self` as an argument names the owner itself.
-                    // Upstream v0.4.8 `singleton_mixin_recorded?` +
-                    // `record_extend_targets` (#2995): a lexical-self call in
-                    // ANY spelling records its constant targets; an argument
-                    // the walk cannot name leaves them UNNAMED — the port's
-                    // WILDCARD, plus `?` whenever the argument list is not
-                    // fully named (`record_extend_targets`'s
-                    // `note(complete: false)` → `taint(unnamed: true)`).
-                    let all_named = !args.is_empty()
-                        && args.iter().all(|a| {
-                            constant_path::qualified_name_or_nil(a).is_some()
-                                || a.as_self_node().is_some()
-                        });
-                    let mut listed: Vec<String> = args
-                        .iter()
-                        .filter_map(|a| {
-                            if a.as_self_node().is_some() {
-                                Some(owner[0].clone())
-                            } else {
-                                constant_path::qualified_name_or_nil(a)
-                            }
-                        })
-                        .collect();
-                    if !all_named {
+            let owner = self.self_owner();
+            // `self` as an argument names the owner itself. Upstream v0.4.8
+            // `singleton_mixin_recorded?` + `record_extend_targets` (#2995):
+            // a lexical-self call in ANY spelling records its constant
+            // targets AND maps `self` to the owner, so `extend self` /
+            // `extend self, N` are fully recorded — not an UNNAMED argument
+            // (#1264). An argument the walk cannot name leaves them UNNAMED
+            // — the port's WILDCARD, plus `?` whenever the argument list is
+            // not fully named (`record_extend_targets`'s
+            // `note(complete: false)` → `taint(unnamed: true)`).
+            let (names, complete) = if side == MixinSide::Extend {
+                let targets: Vec<Option<String>> = args
+                    .iter()
+                    .map(|a| {
+                        if a.as_self_node().is_some() {
+                            owner.as_ref().and_then(|o| o.first().cloned())
+                        } else {
+                            constant_path::qualified_name_or_nil(a)
+                        }
+                    })
+                    .collect();
+                let complete = !targets.is_empty() && targets.iter().all(Option::is_some);
+                let names: Vec<String> = targets.into_iter().flatten().collect();
+                if let Some(owner) = owner.clone() {
+                    let mut listed = names.clone();
+                    if !complete {
                         listed.push(WILDCARD.to_string());
                         if !args.is_empty() {
                             listed.push(UNNAMED.to_string());
@@ -1971,8 +1988,11 @@ impl<'pr> Census<'pr> {
                     }
                     self.out.singleton_mixins.push((owner, listed));
                 }
-            }
-            let Some(owner) = self.self_owner() else { return };
+                (names, complete)
+            } else {
+                (names, complete)
+            };
+            let Some(owner) = owner else { return };
             // Upstream v0.4.8 `instance_mixin_recorded?` (#2995): a
             // lexical-self call — a bare `include M`, `self.include M`, or a
             // `send` / `public_send` / `__send__` spelling — records its
@@ -2912,7 +2932,16 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                         }
                     }
                 }
-                self.hook_frames.push(HookCtx { owner: owner.join("::"), direct });
+                let hook_kind = if name == "included" {
+                    HookExtendKind::Included
+                } else {
+                    HookExtendKind::Prepended
+                };
+                self.hook_frames.push(HookCtx {
+                    owner: owner.join("::"),
+                    hook: hook_kind,
+                    direct,
+                });
             }
         }
         self.in_def += 1;
@@ -3097,11 +3126,15 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                         && !args.is_empty()
                         && consts.len() == args.len();
                     if placeable {
-                        self.out.hook_extends.push((f.owner.clone(), consts));
-                    } else {
                         self.out
                             .hook_extends
-                            .push((f.owner.clone(), vec![WILDCARD.to_string()]));
+                            .push((f.owner.clone(), f.hook, consts));
+                    } else {
+                        self.out.hook_extends.push((
+                            f.owner.clone(),
+                            f.hook,
+                            vec![WILDCARD.to_string()],
+                        ));
                     }
                 }
             }
@@ -3147,7 +3180,14 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                                 self.out
                                     .concern_blocks
                                     .push((format!("{owner}::{segment}"), names));
-                                self.out.hook_extends.push((owner, vec![segment]));
+                                let hook_kind = if name == "included" {
+                                    HookExtendKind::Included
+                                } else {
+                                    HookExtendKind::Prepended
+                                };
+                                self.out
+                                    .hook_extends
+                                    .push((owner, hook_kind, vec![segment]));
                             }
                         }
                     }
