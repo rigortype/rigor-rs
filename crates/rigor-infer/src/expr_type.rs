@@ -414,7 +414,7 @@ impl<'i> Typer<'i> {
                     // passes (no splat / keyword hash / `...`), which the
                     // block-overload arity fallback reads.
                     let plain_arg_count = args_plain_positional.then_some(args.len());
-                    self.type_block_call(
+                    let ty = self.type_block_call(
                         ast,
                         r,
                         recv_ty,
@@ -428,7 +428,8 @@ impl<'i> Typer<'i> {
                         safe_nav,
                         env,
                         interner,
-                    )
+                    );
+                    self.attribute_write_value(ast, id, ty, env, interner)
                 } else {
                     let args = args.clone();
                     if safe_nav {
@@ -452,10 +453,10 @@ impl<'i> Typer<'i> {
                         }
                         let recv_ty = self.type_of(ast, r, env, interner);
                         let non_nil = self.narrow_non_nil(recv_ty, interner);
-                        if !matches!(interner.get(non_nil), Type::Bottom | Type::Dynamic(_))
-                            && non_nil != recv_ty
-                        {
-                            let inner = self.type_call(
+                        if !matches!(interner.get(non_nil), Type::Bottom | Type::Dynamic(_)) {
+                            let receiver_override =
+                                (non_nil != recv_ty).then_some(non_nil);
+                            let dispatched = self.type_call(
                                 ast,
                                 r,
                                 &method,
@@ -465,13 +466,43 @@ impl<'i> Typer<'i> {
                                 block_span.is_some(),
                                 env,
                                 interner,
-                                Some(non_nil),
+                                receiver_override,
                             );
+                            // `safe_navigation_call_type` applies the
+                            // attribute-write RHS override to the nil-stripped
+                            // dispatch, then unions the skipped-call nil back
+                            // in when the receiver could be nil (#1128).
+                            let result = self.attribute_write_value(
+                                ast,
+                                id,
+                                dispatched,
+                                env,
+                                interner,
+                            );
+                            if non_nil == recv_ty {
+                                return result;
+                            }
                             let nil_ty = interner.intern(Type::Constant(Scalar::Nil));
-                            return rigor_types::Algebra::join(interner, inner, nil_ty);
+                            return rigor_types::Algebra::join(interner, result, nil_ty);
                         }
+                        // Bot / Dynamic fragments keep the plain dispatch
+                        // result without the attribute-write override,
+                        // exactly as the reference's `safe_navigation_call_type`
+                        // does.
+                        return self.type_call(
+                            ast,
+                            r,
+                            &method,
+                            &args,
+                            args_plain_positional,
+                            args_static_kwhash_tail,
+                            block_span.is_some(),
+                            env,
+                            interner,
+                            None,
+                        );
                     }
-                    self.type_call(
+                    let ty = self.type_call(
                         ast,
                         r,
                         &method,
@@ -482,7 +513,8 @@ impl<'i> Typer<'i> {
                         env,
                         interner,
                         None,
-                    )
+                    );
+                    self.attribute_write_value(ast, id, ty, env, interner)
                 }
             }
             // An IMPLICIT-SELF call (`p x`, `format(...)`, …) never reaches
@@ -916,6 +948,39 @@ impl<'i> Typer<'i> {
             // container-element typing.
             _ => interner.untyped(),
         }
+    }
+
+    /// The RHS-value override for plain attribute / index writes
+    /// (`attribute_write_value`, `expression_typer.rb:2026`, upstream #520):
+    /// Ruby defines the value of `x.attr = v` / `h[k] = v` as the RHS object
+    /// itself, whatever the writer method returns. The dispatch pipeline
+    /// still runs for its side observations, but its RESULT is replaced by
+    /// the last argument's type unless the call is not an attribute write,
+    /// has no arguments, or ends in a direct `SplatNode` (rigor-rs#1128).
+    fn attribute_write_value(
+        &self,
+        ast: &LoweredAst,
+        node: NodeId,
+        result: TypeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let Node::Call {
+            attribute_write,
+            last_arg_splat,
+            args,
+            ..
+        } = ast.get(node)
+        else {
+            return result;
+        };
+        if !*attribute_write || *last_arg_splat {
+            return result;
+        }
+        let Some(&rhs) = args.last() else {
+            return result;
+        };
+        self.type_of(ast, rhs, env, interner)
     }
 
     /// The value a compound index write stores (`index_write_stored_type`,

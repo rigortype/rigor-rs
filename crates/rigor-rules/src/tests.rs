@@ -3496,6 +3496,54 @@ fn project_sig_attr_writer_checks_argument_type() {
     );
 }
 
+/// rigor-rs#1128: an attribute write to an RBS-declared setter types the
+/// expression as the RHS value, not the setter's declared return. The
+/// safe-navigation spelling follows the reference's
+/// `safe_navigation_call_type`: the RHS override applies to the nil-stripped
+/// dispatch and a skipped-call nil is unioned back in (or returned alone for
+/// a literal `nil` receiver).
+#[test]
+fn project_sig_attr_write_types_as_rhs() {
+    for (label, sig, src, want) in [
+        (
+            "attr-write-rhs",
+            "class Plain\n  def x=: (String) -> String\nend\n",
+            &b"p = Plain.new\n(p.x = \"a\").n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+        (
+            "attr-write-return-other-class",
+            "class Plain\n  def x=: (String) -> Integer\nend\n",
+            &b"p = Plain.new\n(p.x = \"a\").n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+        (
+            "attr-write-explicit-setter",
+            "class Plain\n  def x=: (String) -> Integer\nend\n",
+            &b"p = Plain.new\n(p.x=(\"a\")).n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+        (
+            "attr-write-safe-nav-non-nil",
+            "class Plain\n  def x=: (String) -> Integer\nend\n",
+            &b"p = Plain.new\n(p&.x = \"a\").n5\n"[..],
+            "undefined method `n5' for \"a\"",
+        ),
+        (
+            "attr-write-safe-nav-literal-nil",
+            "class Plain\n  def x=: (String) -> Integer\nend\n",
+            &b"(nil&.x = \"a\").n5\n"[..],
+            "undefined method `n5' for nil",
+        ),
+    ] {
+        let diags = run_with_project_sig(label, sig, src);
+        assert!(
+            diags.iter().any(|d| d.rule_id == CALL_UNDEFINED_METHOD && d.message == want),
+            "expected `{want}` for {label}, got {diags:?}"
+        );
+    }
+}
+
 /// rigor-rs#286: a nilable attr return seeds `call.possible-nil-receiver`,
 /// while a method absent on both union arms stays silent.
 #[test]
