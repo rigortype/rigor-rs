@@ -969,6 +969,72 @@ fn first_failure_stops_at_first_failing_instance_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1277: a module's self-type clause resolves in the module's INNER
+/// lexical context (`Environment#resolve_declaration` passes `inner_context`
+/// for `self_types`), so every reader agrees with the alias check: a nested
+/// name builds without a false `definition-build-failed` row, a nested name
+/// shadows an outer one, and the buildable controls still witness `zork`.
+#[test]
+fn module_self_type_resolves_in_inner_lexical_context() {
+    // Buildable shapes: all must build and witness `zork`.
+    let src = "\
+module A1 : K1\n  class K1\n    def y1: () -> Integer\n  end\nend\n\
+class CA1\n  extend A1\nend\n\
+class K2\n  def q2: () -> Integer\nend\n\
+module A2 : K2\n  class K2\n    def y2: () -> Integer\n  end\n  alias ya2 y2\nend\n\
+class CA2\n  extend A2\nend\n\
+module A3 : _I3\n  interface _I3\n    def y3: () -> Integer\n  end\nend\n\
+class CA3\n  extend A3\nend\n\
+module Ns6\n  class K6\n    def q6: () -> Integer\n  end\n  module A6 : K6\n    alias ya6 q6\n  end\nend\n\
+class CA6\n  extend Ns6::A6\nend\n\
+module Ns7\n  class K7\n    def q7: () -> Integer\n  end\nend\n\
+module Ns7::A7 : K7\n  class K7\n    def y7: () -> Integer\n  end\n  alias ya7 y7\nend\n\
+class CA7\n  extend Ns7::A7\nend\n\
+class K8\n  def rootq8: () -> Integer\nend\n\
+module Ns8\n  class K8\n    def nestedq8: () -> Integer\n  end\n  module A8 : ::K8\n    alias ya8 rootq8\n  end\nend\n\
+class CA8\n  extend Ns8::A8\nend\n\
+class K9\n  def q9: () -> Integer\nend\n\
+module A9 : K9\n  alias ya9 q9\nend\n\
+class CA9\n  extend A9\nend\n\
+module A10 : K10\n  class K10\n    def y10: () -> Integer\n  end\nend\n\
+class CA10\n  include A10\nend\n";
+    let (idx, dir) = load("selftype_inner_buildable", src);
+    for class in ["CA1", "CA2", "CA3", "CA6", "CA7", "CA8", "CA9"] {
+        assert!(
+            !idx.class_has_singleton_method(class, "zork"),
+            "{class}: must build and witness absence"
+        );
+    }
+    for (class, method) in [
+        ("CA2", "ya2"),
+        ("CA6", "ya6"),
+        ("CA7", "ya7"),
+        ("CA8", "ya8"),
+        ("CA9", "ya9"),
+    ] {
+        assert!(idx.class_has_singleton_method(class, method), "{class}.{method}");
+    }
+    assert!(!idx.class_has_method("CA10", "zork"));
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.is_empty(), "{facts:?}");
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Must still fire: `module Ns::A : K` does not see `Ns::K`; its context is
+    // `::Ns::A`, then root, so the self-type fails to build and the witness
+    // declines.
+    let (idx, dir) = load(
+        "selftype_inner_no_outer_control",
+        "module Ns\n  class K\n    def q: () -> Integer\n  end\nend\nmodule Ns::A : K\n  alias ya q\nend\nclass CA\n  extend Ns::A\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("CA").expect("CA failure");
+    assert_eq!(failure.error_class, "RBS::NoSelfTypeFoundError");
+    assert_eq!(failure.member, Some("K"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1267: the singleton `extend` walk reports the first failing
 /// `extend` in the reference's order (superclass chain first, then each
 /// class's declaration order), not the lexicographically smallest tuple.
