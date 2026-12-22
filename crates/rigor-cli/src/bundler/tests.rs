@@ -294,6 +294,46 @@ fn discovered_sig_dirs_use_the_glob_spelling_of_the_bundle_root() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Issue #1218: a non-ASCII bundle root whose configured spelling differs
+/// from the stored one (NFC configured over stored NFD on macOS) falls back to
+/// the stored on-disk spelling rather than the configured one, matching the
+/// spelling `project_sig_files` keys/attributes under.
+#[test]
+fn discovered_sig_dirs_use_the_stored_spelling_for_non_ascii_bundle_roots() {
+    let root = scratch("disc_nonascii");
+    let nfc = "caf\u{e9}";
+    let nfd = "cafe\u{301}";
+    let stored = root.join(nfd).join("vendor/bundle");
+    let foo = touch_sig(&stored, "ruby/4.0.0/gems/foo-1.0");
+    let folds = cfg!(target_os = "macos") && root.join(nfc).is_dir();
+    if !folds {
+        let configured = root.join(nfc).join("vendor/bundle");
+        touch_sig(&configured, "ruby/4.0.0/gems/foo-1.0");
+    }
+    std::fs::create_dir_all(root.join(".bundle")).unwrap();
+    std::fs::write(
+        root.join(".bundle/config"),
+        format!("---\nBUNDLE_PATH: \"{nfc}/vendor/bundle\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    foo (1.0)\n",
+    )
+    .unwrap();
+    let c = cfg(BundlerValue::Unset, true);
+    let lock = locked_gems(&c, &root);
+    let found = discover(&c, &root, &lock).unwrap();
+    if folds {
+        assert_eq!(found.dirs, [foo]);
+        assert_eq!(found.names.iter().map(String::as_str).collect::<Vec<_>>(), ["foo"]);
+    } else {
+        assert_eq!(found.dirs.len(), 1);
+        assert_eq!(found.names.iter().map(String::as_str).collect::<Vec<_>>(), ["foo"]);
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn discovery_with_a_lockfile_filters_by_variant_and_git_source() {
     let root = scratch("disc_lock");

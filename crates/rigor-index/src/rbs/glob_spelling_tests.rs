@@ -218,3 +218,110 @@ fn sibling_sig_dirs_share_the_per_parent_read_dir_memo() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Issue #1218 D2: `signature_paths: ["śg"]` (NFC) over a stored NFD dir
+/// keys/prints/attributes by the configured spelling (ASCII-lettered segments
+/// on disk), so the class is attributed under `project sig/` like the
+/// reference. On a normalization-sensitive host both spellings are separate
+/// dirs; the configured one is still the key.
+#[test]
+fn nfc_configured_non_ascii_dir_keys_and_attributes_by_configured_spelling() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_nfc_key_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let nfc = "\u{15b}g";
+    let nfd = "s\u{301}g";
+    std::fs::create_dir_all(base.join(nfd)).unwrap();
+    std::fs::write(
+        base.join(nfd).join("a.rbs"),
+        "class GlobNfcKeyFoo\n  def bar: () -> Integer\nend\n",
+    )
+    .unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let folds = cfg!(target_os = "macos") && base.join(nfc).is_dir();
+    if !folds {
+        std::fs::create_dir_all(base.join(nfc)).unwrap();
+        std::fs::write(
+            base.join(nfc).join("a.rbs"),
+            "class GlobNfcKeyFoo\n  def bar: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    let configured = base.join(nfc);
+    let (files, _clean) = project_sig_files(&[configured.clone()], &[]);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let key = files.keys().next().unwrap();
+    assert!(
+        key.ends_with("\u{15b}g/a.rbs"),
+        "key must keep the configured NFC spelling, got {key:?}"
+    );
+    assert!(
+        !key.contains("s\u{301}g"),
+        "key must not use the stored NFD spelling, got {key:?}"
+    );
+    let idx = CoreData::load_for_project(&[], &[configured]);
+    assert_eq!(idx.project_sig_class_decl_count(), 1);
+    assert!(idx.is_qualified_project_sig_class("GlobNfcKeyFoo"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #1218 D1: two distinct stored NFD dirs configured in NFC keep the
+/// configured spelling in the key set (and therefore in printed conflicting
+/// paths), while the stored spelling stays the dedup identity.
+#[test]
+fn nfc_configured_distinct_dirs_key_by_configured_spelling() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_nfc_d1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let nfc = "\u{15b}";
+    let nfd = "s\u{301}";
+    for i in ["1", "2"] {
+        std::fs::create_dir_all(base.join(format!("{nfd}g{i}"))).unwrap();
+        std::fs::write(
+            base.join(format!("{nfd}g{i}")).join("a.rbs"),
+            "class GlobNfcD1Foo\n  def bar: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    let base = std::fs::canonicalize(&base).unwrap();
+    let folds = cfg!(target_os = "macos") && base.join(format!("{nfc}g1")).is_dir();
+    if !folds {
+        for i in ["1", "2"] {
+            std::fs::create_dir_all(base.join(format!("{nfc}g{i}"))).unwrap();
+            std::fs::write(
+                base.join(format!("{nfc}g{i}")).join("a.rbs"),
+                "class GlobNfcD1Foo\n  def bar: () -> Integer\nend\n",
+            )
+            .unwrap();
+        }
+    }
+    let dirs = vec![base.join(format!("{nfc}g1")), base.join(format!("{nfc}g2"))];
+    let (files, _clean) = project_sig_files(&dirs, &[]);
+    let keys: Vec<&String> = files.keys().collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.iter().all(|k| k.contains("\u{15b}g") && !k.contains("s\u{301}g")), "{keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with("\u{15b}g1/a.rbs")), "{keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with("\u{15b}g2/a.rbs")), "{keys:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #1218: `glob_root_or_stored` returns the stored on-disk spelling when
+/// Ruby's UTF8-MAC composition cannot be modelled (macOS), not the configured
+/// NFC spelling.
+#[test]
+fn glob_root_or_stored_falls_back_to_stored_on_darwin() {
+    let base = std::env::temp_dir().join(format!("rigor_glob_spelling_or_stored_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let nfc = "\u{15b}g";
+    let nfd = "s\u{301}g";
+    std::fs::create_dir_all(base.join(nfd)).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let folds = cfg!(target_os = "macos") && base.join(nfc).is_dir();
+    let mut cache = GlobRootCache::new();
+    let got = cache.glob_root_or_stored(&base.join(nfc));
+    if cfg!(target_os = "macos") && folds {
+        assert_eq!(got, Some(base.join(nfd)));
+    } else if !cfg!(target_os = "macos") {
+        // Off macOS the renderer is the identity.
+        assert_eq!(got, Some(base.join(nfc)));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

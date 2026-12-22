@@ -123,3 +123,147 @@ fn case_variant_bundle_path_counts_gem_sig_classes() {
         "expected project sig/: {want} on this host; stderr:\n{stderr}"
     );
 }
+
+/// Issue #1218 D1: two distinct stored NFD dirs configured in NFC report the
+/// conflicting files with the configured NFC spelling in the message bytes,
+/// matching Ruby's UTF8-MAC spelling (macOS).
+#[test]
+fn nfc_configured_distinct_nfd_dirs_print_configured_spelling() {
+    let dir = TempDir::new("nfc-d1");
+    let home = TempDir::new("nfc-d1-home");
+    let nfc = "\u{15b}";
+    let nfd = "s\u{301}";
+    for i in ["1", "2"] {
+        let stored = dir.path().join(format!("{nfd}g{i}"));
+        fs::create_dir_all(&stored).unwrap();
+        fs::write(
+            stored.join("a.rbs"),
+            "class GlobNfcD1Foo\n  def bar: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    let folds = cfg!(target_os = "macos") && dir.path().join(format!("{nfc}g1")).is_dir();
+    if !folds {
+        for i in ["1", "2"] {
+            let configured = dir.path().join(format!("{nfc}g{i}"));
+            fs::create_dir_all(&configured).unwrap();
+            fs::write(
+                configured.join("a.rbs"),
+                "class GlobNfcD1Foo\n  def bar: () -> Integer\nend\n",
+            )
+            .unwrap();
+        }
+    }
+    fs::write(
+        dir.path().join(".rigor.yml"),
+        format!("signature_paths:\n  - \"{nfc}g1\"\n  - \"{nfc}g2\"\n"),
+    )
+    .unwrap();
+    fs::write(dir.path().join("a.rb"), "GlobNfcD1Foo.new.bar\n").unwrap();
+    let (stdout, stderr, _) = check(dir.path(), home.path(), &["--format", "json", "a.rb"]);
+    assert!(
+        stdout.contains("rbs.coverage.definition-build-failed"),
+        "two distinct dirs must fail the definition build; stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("{nfc}g1/a.rbs")) && stdout.contains(&format!("{nfc}g2/a.rbs")),
+        "message must print the configured NFC spelling; stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains(&format!("{nfd}g1/a.rbs")) && !stdout.contains(&format!("{nfd}g2/a.rbs")),
+        "message must not print stored NFD spelling; stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// Issue #1218 D2: `signature_paths: ["śg"]` (NFC) over a stored NFD dir
+/// reports `project sig/: 1` under `--stats`, like the reference.
+#[test]
+fn nfc_configured_nfd_dir_counts_project_sig_class() {
+    let dir = TempDir::new("nfc-d2");
+    let home = TempDir::new("nfc-d2-home");
+    let nfc = "\u{15b}g";
+    let nfd = "s\u{301}g";
+    fs::create_dir_all(dir.path().join(nfd)).unwrap();
+    fs::write(
+        dir.path().join(nfd).join("a.rbs"),
+        "class GlobNfcD2Foo\n  def bar: () -> Integer\nend\n",
+    )
+    .unwrap();
+    let folds = cfg!(target_os = "macos") && dir.path().join(nfc).is_dir();
+    if !folds {
+        fs::create_dir_all(dir.path().join(nfc)).unwrap();
+        fs::write(
+            dir.path().join(nfc).join("a.rbs"),
+            "class GlobNfcD2Foo\n  def bar: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join(".rigor.yml"),
+        format!("signature_paths:\n  - \"{nfc}\"\n"),
+    )
+    .unwrap();
+    fs::write(dir.path().join("a.rb"), "GlobNfcD2Foo.new.bar\n").unwrap();
+    let (_stdout, stderr, code) = check(dir.path(), home.path(), &["--stats", "a.rb"]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("project sig/:        1"),
+        "expected the class attributed to project sig/; stderr:\n{stderr}"
+    );
+}
+
+/// Issue #1218 D3: a bundle root configured with an NFC café and ASCII
+/// case-variant segments (`café/VENDOR/BUNDLE`) over a stored NFD
+/// `café/vendor/bundle` counts both the project and the gem `sig/` class.
+#[test]
+fn non_ascii_case_variant_bundle_path_counts_gem_sig_classes() {
+    let dir = TempDir::new("bundle-nonascii");
+    let home = TempDir::new("bundle-nonascii-home");
+    let nfc = "caf\u{e9}";
+    let nfd = "cafe\u{301}";
+    fs::create_dir_all(dir.path().join("sig")).unwrap();
+    fs::write(
+        dir.path().join("sig/a.rbs"),
+        "class ProjNonAsciiBundle\n  def p: () -> Integer\nend\n",
+    )
+    .unwrap();
+    let stored = dir.path().join(nfd).join("vendor/bundle");
+    fs::create_dir_all(stored.join("ruby/4.0.0/gems/foo-1.0/sig")).unwrap();
+    fs::write(
+        stored.join("ruby/4.0.0/gems/foo-1.0/sig/a.rbs"),
+        "class GemNonAsciiBundle\n  def g: () -> Integer\nend\n",
+    )
+    .unwrap();
+    let folds = cfg!(target_os = "macos") && dir.path().join(nfc).is_dir();
+    if !folds {
+        let configured = dir.path().join(nfc).join("VENDOR/BUNDLE");
+        fs::create_dir_all(configured.join("ruby/4.0.0/gems/foo-1.0/sig")).unwrap();
+        fs::write(
+            configured.join("ruby/4.0.0/gems/foo-1.0/sig/a.rbs"),
+            "class GemNonAsciiBundle\n  def g: () -> Integer\nend\n",
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(dir.path().join(".bundle")).unwrap();
+    fs::write(
+        dir.path().join(".bundle/config"),
+        format!("---\nBUNDLE_PATH: \"{nfc}/VENDOR/BUNDLE\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    foo (1.0)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("a.rb"),
+        "ProjNonAsciiBundle.new.p\nGemNonAsciiBundle.new.g\n",
+    )
+    .unwrap();
+    let (_stdout, stderr, code) = check(dir.path(), home.path(), &["--stats", "a.rb"]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("project sig/:        2"),
+        "expected both project and gem sig/ classes; stderr:\n{stderr}"
+    );
+}
