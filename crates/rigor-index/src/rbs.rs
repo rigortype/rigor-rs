@@ -5378,6 +5378,13 @@ impl CoreData {
                 for target in links {
                     let inherited = instance_status_at(data, target, tracking, memo, stack);
                     status = better(status, inherited);
+                    // The reference raises on the first failing link and stops
+                    // walking: visiting the rest can replace it with a later
+                    // failure (and re-walk a root-dependent cycle
+                    // exponentially above stacked diamonds).
+                    if !matches!(status, BuildStatus::Builds) {
+                        break;
+                    }
                 }
             }
             stack.remove(&qual);
@@ -5419,6 +5426,13 @@ impl CoreData {
             if !matches!(status, BuildStatus::Builds) {
                 return status;
             }
+            // The reference's `singleton_ancestors` recurses the singleton
+            // superclass chain first, then walks each class's `extend`s from
+            // the rootmost ancestor down to `qual`, raising on the first
+            // failing `extend`. Collect that chain and visit it in the same
+            // order; `better` across links would instead pick the
+            // lexicographically smallest tuple.
+            let mut chain: Vec<&'static str> = Vec::new();
             let mut seen = HashSet::new();
             let mut cur = Some(qual);
             while let Some(key) = cur {
@@ -5427,6 +5441,22 @@ impl CoreData {
                 }
                 let Some(entry) = data.qualified.get(key) else {
                     break;
+                };
+                chain.push(key);
+                if entry.is_module {
+                    break;
+                }
+                cur = match &entry.superclass_written {
+                    Some((w, ctx)) => data.resolve_written_ref(w, ctx),
+                    None if key != "BasicObject" => {
+                        data.qualified.get_key_value("Object").map(|(&k, _)| k)
+                    }
+                    None => None,
+                };
+            }
+            for key in chain.into_iter().rev() {
+                let Some(entry) = data.qualified.get(key) else {
+                    continue;
                 };
                 for (w, ctx) in &entry.extends_written {
                     if let Some(target) = data.resolve_written_ref(w, ctx) {
@@ -5439,19 +5469,12 @@ impl CoreData {
                                 &mut HashSet::new(),
                             );
                             status = better(status, inherited);
+                            if !matches!(status, BuildStatus::Builds) {
+                                return status;
+                            }
                         }
                     }
                 }
-                if entry.is_module {
-                    break;
-                }
-                cur = match &entry.superclass_written {
-                    Some((w, ctx)) => data.resolve_written_ref(w, ctx),
-                    None if key != "BasicObject" => {
-                        data.qualified.get_key_value("Object").map(|(&k, _)| k)
-                    }
-                    None => None,
-                };
             }
             status
         }
