@@ -1281,10 +1281,13 @@ pub struct CoreData {
     /// translated-describe label expands the alias. Read via
     /// [`Self::type_alias_params`].
     type_alias_params: HashMap<&'static str, Vec<&'static str>>,
-    /// ATM substrate (Slice 1): `interface` name → its declared method names, in
-    /// declaration order (`interface _ToStr; def to_str: ...; end` ⇒
-    /// `"_ToStr" → ["to_str"]`). Read only via [`Self::interface_methods`]; no
-    /// rule wires it yet.
+    /// ATM substrate (Slice 1): `interface` name → its method names, flattened
+    /// over its included interfaces (`interface _ToStr; def to_str: ...; end` ⇒
+    /// `"_ToStr" → ["to_str"]`; `interface _B; include _A; ...` carries `_A`'s
+    /// methods too). Read via [`Self::interface_methods`] and the self-type /
+    /// extended-module surface walks. A cyclic or unresolvable include graph is
+    /// omitted (the reference's `build_interface` raises there), so callers
+    /// read `None` and decline.
     interface_method_names: HashMap<&'static str, Vec<&'static str>>,
     /// ADR-0042 Slice 1: the qualified-key registry — `"ERB::Util"` and
     /// `"CGI::Util"` are DISTINCT entries here, unlike `classes` where both
@@ -2203,13 +2206,15 @@ impl CoreData {
         let mut imported: HashSet<&'static str> = HashSet::new();
         let mut uncertain = false;
         // `define_instance` walks included modules before importing the
-        // module's own members. An included interface contributes its declared
-        // method names (the port keeps those keyed by leaf).
+        // module's own members. An included interface contributes its flattened
+        // method names (the port keeps those keyed by leaf; `None` = unknown or
+        // unbuildable include graph, so the module's surface is uncertain).
         for (w, ctx) in &entry.includes_written {
             let leaf = w.rsplit("::").next().unwrap_or(w);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2259,8 +2264,9 @@ impl CoreData {
         for (w, ctx) in &entry.prepends_written {
             let leaf = w.rsplit("::").next().unwrap_or(w);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2463,8 +2469,9 @@ impl CoreData {
         for &inc in &entry.includes {
             let leaf = inc.rsplit("::").next().unwrap_or(inc);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2507,8 +2514,9 @@ impl CoreData {
         for &pre in &entry.prepends {
             let leaf = pre.rsplit("::").next().unwrap_or(pre);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -5574,8 +5582,10 @@ impl CoreData {
             .map(|v| v.as_slice())
     }
 
-    /// The declared method names of an `interface`, in declaration order, or
-    /// `None` if the interface is unknown.
+    /// The method names required by an `interface`, flattened over its included
+    /// interfaces, or `None` if the interface is unknown or its include graph
+    /// cannot be built (a cycle or missing include, where the reference's
+    /// `build_interface` raises).
     pub fn interface_methods(&self, name: &str) -> Option<&[&'static str]> {
         self.interface_method_names
             .get(name.strip_prefix("::").unwrap_or(name))
@@ -6806,6 +6816,15 @@ type BuiltData = (
     HashSet<&'static str>,
 );
 
+/// One ingested `interface` declaration before flattening its included
+/// interfaces: its own declared method names plus the `include` members as
+/// `(written name, enclosing context)` pairs.
+#[derive(Clone, Default)]
+struct RawInterface {
+    own_methods: Vec<&'static str>,
+    includes: Vec<(&'static str, Vec<&'static str>)>,
+}
+
 /// Accumulates parsed RBS declarations into per-class entries before flattening.
 #[derive(Default)]
 struct Builder {
@@ -6840,10 +6859,11 @@ struct Builder {
     /// (`type range[T] = ...` ⇒ `"range" → ["T"]`), parallel to
     /// `type_alias_defs` — the substitution names for a generic alias use site.
     type_alias_params: HashMap<&'static str, Vec<&'static str>>,
-    /// ATM substrate (Slice 1): global `interface` method-name sets, folded from
-    /// every top-level AND nested `interface _X ... end` declaration. First
-    /// write wins.
-    interface_method_names: HashMap<&'static str, Vec<&'static str>>,
+    /// ATM substrate (Slice 1): raw `interface` declarations, folded from every
+    /// top-level AND nested `interface _X ... end` declaration (qualified and
+    /// leaf keys, first write wins). Flattened over included interfaces by
+    /// [`Self::finish`] into [`CoreData::interface_method_names`].
+    interface_raw: HashMap<&'static str, RawInterface>,
     /// ADR-0042 Slice 1: the NEW qualified-key registry, keyed by
     /// [`qualified_name`] instead of the short leaf. Populated ALONGSIDE
     /// `classes` (every class/module ingest writes to BOTH); PURELY ADDITIVE —
@@ -7877,7 +7897,7 @@ impl Builder {
                     self.ingest_constant_decl(&c, &[], ctx);
                 }
                 Node::TypeAlias(ta) => self.ingest_type_alias(&ta, code, &[], ctx),
-                Node::Interface(i) => self.ingest_interface(&i, &[]),
+                Node::Interface(i) => self.ingest_interface(&i, &[], ctx),
                 Node::ClassAlias(ca) => self.record_class_alias(
                     &ca.new_name(),
                     &ca.old_name(),
@@ -8010,32 +8030,51 @@ impl Builder {
         }
     }
 
-    /// Fold one `interface _X ... end` into the global map (ATM substrate),
-    /// recording its declared instance-method names in declaration order. First
-    /// write wins on reopen.
-    fn ingest_interface(&mut self, i: &InterfaceNode, enclosing: &[&'static str]) {
+    /// Fold one `interface _X ... end` into the global raw map (ATM
+    /// substrate), recording its declared instance-method names in declaration
+    /// order and its `include` members. First write wins on reopen.
+    fn ingest_interface(
+        &mut self,
+        i: &InterfaceNode,
+        enclosing: &[&'static str],
+        ctx: Option<&FileSigCtx>,
+    ) {
         let Some(name) = type_name_str(&i.name()) else {
             return;
         };
         let qual = qualified_name(enclosing, &i.name());
         self.known_type_names.insert(qual);
-        let mut names: Vec<&'static str> = Vec::new();
+        let mut own_methods: Vec<&'static str> = Vec::new();
+        let mut includes: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
         for member in i.members().iter() {
-            if let Node::MethodDefinition(md) = member {
-                let mname = intern(md.name().as_str());
-                if !names.contains(&mname) {
-                    names.push(mname);
+            match member {
+                Node::MethodDefinition(md) => {
+                    let mname = intern(md.name().as_str());
+                    if !own_methods.contains(&mname) {
+                        own_methods.push(mname);
+                    }
                 }
+                Node::Include(inc) => {
+                    if let Some(w) = written_ref_ctx(ctx, &inc.name()) {
+                        let pair = (w, enclosing.to_vec());
+                        if !includes.contains(&pair) {
+                            includes.push(pair);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        let raw = RawInterface {
+            own_methods,
+            includes,
+        };
         // rigor-rs#811: qualified + leaf keys (see [`Self::ingest_type_alias`])
         // — a retained `Hash::_Pair` hits the qualified key, an unresolved
         // `_Pair` keeps finding the leaf entry.
-        self.interface_method_names
-            .entry(qual)
-            .or_insert_with(|| names.clone());
+        self.interface_raw.entry(qual).or_insert_with(|| raw.clone());
         if qual != name {
-            self.interface_method_names.entry(name).or_insert(names);
+            self.interface_raw.entry(name).or_insert(raw);
         }
     }
 
@@ -8881,7 +8920,7 @@ impl Builder {
                 // simple name — consistent with how nested classes/modules are
                 // registered by simple name above.
                 Node::TypeAlias(ta) => self.ingest_type_alias(&ta, code, enclosing, ctx),
-                Node::Interface(i) => self.ingest_interface(&i, enclosing),
+                Node::Interface(i) => self.ingest_interface(&i, enclosing, ctx),
                 // A NESTED class/module alias (`class X = Y` inside a body) is
                 // a known type and a name-resolution alias exactly like the
                 // top-level form — the reference registers it under its
@@ -9261,6 +9300,114 @@ impl Builder {
         }
     }
 
+    /// Resolve an interface `include` reference over the loaded declarations,
+    /// mirroring the RBS `TypeNameResolver` lookup
+    /// ([`CoreData::resolve_type_name_rbs`]'s rule).
+    fn resolve_interface_ref(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        if let Some(abs) = written.strip_prefix("::") {
+            if let Some(&k) = self.known_type_names.get(abs) {
+                return Some(k);
+            }
+            return self.class_alias_targets.get_key_value(abs).map(|(&k, _)| k);
+        }
+        for scope in ctx.iter().rev() {
+            let cand = format!("{scope}::{written}");
+            if let Some(&k) = self.known_type_names.get(cand.as_str()) {
+                return Some(k);
+            }
+            if let Some((&k, _)) = self.class_alias_targets.get_key_value(cand.as_str()) {
+                return Some(k);
+            }
+        }
+        if let Some(&k) = self.known_type_names.get(written) {
+            return Some(k);
+        }
+        self.class_alias_targets
+            .get_key_value(written)
+            .map(|(&k, _)| k)
+    }
+
+    /// Flatten one interface's declared methods over its included interfaces.
+    /// `None` marks a cyclic or unresolvable include graph (the reference's
+    /// `build_interface` raises there, so callers must decline).
+    fn flatten_interface_methods(
+        &self,
+        key: &'static str,
+        memo: &mut HashMap<&'static str, Option<Vec<&'static str>>>,
+        visiting: &mut HashSet<&'static str>,
+    ) -> Option<Vec<&'static str>> {
+        if let Some(cached) = memo.get(key) {
+            return cached.clone();
+        }
+        if !visiting.insert(key) {
+            return None;
+        }
+        let Some(raw) = self.interface_raw.get(key) else {
+            visiting.remove(key);
+            // A synthesized interface stub has a leaf key only and is an empty
+            // interface; a class/module cannot satisfy an interface include.
+            let out = if self.qualified.contains_key(key) {
+                None
+            } else {
+                Some(Vec::new())
+            };
+            memo.insert(key, out.clone());
+            return out;
+        };
+        let mut names: Vec<&'static str> = Vec::new();
+        let mut ok = true;
+        // RBS's `interface_ancestors` visits the last `include` first.
+        for (w, ctx) in raw.includes.iter().rev() {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if !leaf.starts_with('_') {
+                // A module/class/alias name included into an interface is
+                // silently ignored upstream.
+                continue;
+            }
+            let Some(target) = self.resolve_interface_ref(w, ctx) else {
+                ok = false;
+                break;
+            };
+            match self.flatten_interface_methods(target, memo, visiting) {
+                Some(sub) => {
+                    for n in sub {
+                        if !names.contains(&n) {
+                            names.push(n);
+                        }
+                    }
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for &n in &raw.own_methods {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        visiting.remove(key);
+        let out = ok.then_some(names);
+        memo.insert(key, out.clone());
+        out
+    }
+
+    fn flattened_interface_method_names(&self) -> HashMap<&'static str, Vec<&'static str>> {
+        let mut memo: HashMap<&'static str, Option<Vec<&'static str>>> = HashMap::new();
+        let mut out = HashMap::new();
+        let keys: Vec<&'static str> = self.interface_raw.keys().copied().collect();
+        for key in keys {
+            let mut visiting: HashSet<&'static str> = HashSet::new();
+            if let Some(names) = self.flatten_interface_methods(key, &mut memo, &mut visiting) {
+                out.insert(key, names);
+            }
+        }
+        out
+    }
+
     /// Finish: apply implicit-`Object` superclass defaulting (every class except
     /// `BasicObject` and modules implicitly inherits `Object` when no `< X` was
     /// given) and return the class map plus the set of names declared at genuine
@@ -9294,12 +9441,13 @@ impl Builder {
             .copied()
             .chain(self.class_alias_targets.keys().copied())
             .collect();
+        let interface_method_names = self.flattened_interface_method_names();
         (
             self.classes,
             self.toplevel_classes,
             self.type_alias_defs,
             self.type_alias_params,
-            self.interface_method_names,
+            interface_method_names,
             self.qualified,
             self.short_to_qualified,
             self.object_constants,
@@ -9972,7 +10120,7 @@ fn synthesize_stub(builder: &mut Builder, name: &str, names: &BTreeSet<String>) 
         // `qualified_self_type_provides` walk must know exists-but-is-empty
         // (it answers "provides nothing" rather than "unknown ⇒ assume
         // provided"). Not a class decl ⇒ stays out of `synthesized_type_names`.
-        builder.interface_method_names.entry(intern(leaf)).or_default();
+        builder.interface_raw.entry(intern(leaf)).or_default();
         builder.known_type_names.insert(intern(name));
         true
     } else if leaf.chars().next().is_some_and(|c| c.is_lowercase()) {
