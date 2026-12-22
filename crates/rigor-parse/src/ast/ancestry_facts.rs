@@ -1522,6 +1522,18 @@ impl<'pr> Census<'pr> {
                 None => break,
             }
         }
+        // Upstream v0.4.8 (#2968, `record_meta_members`): a meta-new
+        // constant write whose member list splats (`K = Struct.new(*F)`)
+        // opens the written class's instance side.
+        if written_name.is_some() && meta_members_open_factory(&v, true) {
+            let written = written_prefix.join("::");
+            if !written.is_empty() {
+                self.out.open_names.push((written, OpenNamesMark::Instance));
+            }
+            if let Some(named) = meta_factory_named_struct(&v) {
+                self.out.open_names.push((named, OpenNamesMark::Instance));
+            }
+        }
         if let Some(call) = v.as_call_node() {
             if meta_new_call(&call) && call.block().is_some_and(|b| b.as_block_node().is_some()) {
                 self.rvalue_cref = Some((written_prefix, self_owner));
@@ -1775,8 +1787,19 @@ impl<'pr> Census<'pr> {
             self.mark_direct_body(body.as_ref());
         }
         let superclass = n.as_class_node().and_then(|c| c.superclass());
-        if !declines && superclass.is_some_and(|s| nil_member_factory(&s)) {
-            self.out.nil_instance_definers.push(qualified.clone());
+        if !declines {
+            if let Some(s) = &superclass {
+                if nil_member_factory(s) {
+                    self.out.nil_instance_definers.push(qualified.clone());
+                }
+                // Upstream v0.4.8 (#2968): `class Foo < Struct.new(*F)` opens
+                // Foo's instance side (`record_meta_superclass_members`).
+                if meta_members_open_factory(s, false) {
+                    self.out
+                        .open_names
+                        .push((qualified.clone(), OpenNamesMark::Instance));
+                }
+            }
         }
         let saved_prefix = std::mem::replace(
             &mut self.prefix,
@@ -3703,6 +3726,107 @@ fn meta_new_call(call: &ruby_prism::CallNode<'_>) -> bool {
         (Some("Struct" | "::Struct"), "new") => struct_member_args(call),
         (Some("Data" | "::Data"), "define") => data_member_args(call),
         _ => false,
+    }
+}
+
+/// `record_meta_members`' member-list splat: whether `node` is a
+/// `Struct.new` / `Data.define` factory (possibly wrapped in one
+/// `Class.new(…)`, as the reference unwraps it) whose member list contains a
+/// splat, so its members are unknown. `allow_outer_block` mirrors the
+/// reference's flag: a class-header superclass declines a block form.
+fn meta_members_open_factory(node: &PrismNode<'_>, allow_outer_block: bool) -> bool {
+    let mut current = node_copy(node);
+    let mut wrapped = false;
+    loop {
+        let Some(call) = current.as_call_node() else {
+            return false;
+        };
+        let name = constant_string(call.name().as_slice());
+        let receiver = call
+            .receiver()
+            .and_then(|r| constant_path::qualified_name_or_nil(&r));
+        let receiver = receiver.as_deref().map(|r| r.trim_start_matches("::"));
+        if matches!(receiver, Some("Class")) && name == "new" {
+            if (wrapped || !allow_outer_block) && call.block().is_some() {
+                return false;
+            }
+            let Some(args) = call.arguments() else {
+                return false;
+            };
+            let positional: Vec<PrismNode<'_>> = args.arguments().iter().collect();
+            if positional.len() != 1 {
+                return false;
+            }
+            current = node_copy(&positional[0]);
+            wrapped = true;
+            continue;
+        }
+        let is_struct =
+            matches!(receiver, Some("Struct")) && name == "new" && struct_member_args(&call);
+        let is_data =
+            matches!(receiver, Some("Data")) && name == "define" && data_member_args(&call);
+        if !is_struct && !is_data {
+            return false;
+        }
+        if (wrapped || !allow_outer_block) && call.block().is_some() {
+            return false;
+        }
+        let Some(args) = call.arguments() else {
+            return false;
+        };
+        let mut positional: Vec<PrismNode<'_>> = args.arguments().iter().collect();
+        if is_struct
+            && positional
+                .last()
+                .is_some_and(|a| a.as_keyword_hash_node().is_some())
+        {
+            positional.pop();
+        }
+        return positional
+            .iter()
+            .any(|a| a.as_splat_node().is_some());
+    }
+}
+
+/// `AnonymousMetaClass.struct_class_name`: the leading String of a
+/// `Struct.new("Named", …)` names `Struct::Named`.
+fn meta_factory_named_struct(node: &PrismNode<'_>) -> Option<String> {
+    let mut current = node_copy(node);
+    loop {
+        let call = current.as_call_node()?;
+        let name = constant_string(call.name().as_slice());
+        let receiver = call
+            .receiver()
+            .and_then(|r| constant_path::qualified_name_or_nil(&r));
+        let receiver = receiver.as_deref().map(|r| r.trim_start_matches("::"));
+        if matches!(receiver, Some("Class")) && name == "new" {
+            let args = call.arguments()?;
+            let positional: Vec<PrismNode<'_>> = args.arguments().iter().collect();
+            if positional.len() != 1 {
+                return None;
+            }
+            current = node_copy(&positional[0]);
+            continue;
+        }
+        if !(matches!(receiver, Some("Struct")) && name == "new" && struct_member_args(&call)) {
+            return None;
+        }
+        let args = call.arguments()?;
+        let first = args.arguments().iter().next()?;
+        let s = first.as_string_node()?;
+        let raw = String::from_utf8_lossy(s.unescaped()).into_owned();
+        let valid = raw
+            .chars()
+            .enumerate()
+            .all(|(i, c)| {
+                if i == 0 {
+                    c.is_ascii_uppercase()
+                } else {
+                    c.is_ascii_alphanumeric() || c == '_'
+                }
+            })
+            && !raw.is_empty();
+        return valid.then(|| format!("Struct::{raw}"));
     }
 }
 
