@@ -34,12 +34,13 @@ pub const STRING_FOLD_BYTE_LIMIT: usize = 4096;
 // Kernel#String(v)
 // ---------------------------------------------------------------------------
 
-/// Ruby `Kernel#String(v)` / `v.to_s` for a value-pinned scalar. Every rigor-rs
-/// `Scalar` kind is a literal-carrier whose `to_s` is a deterministic pure
-/// function, so this is total over the scalar set (the reference restricts to
-/// `STRING_SAFE_CLASSES`; rigor-rs's scalar set is a subset of it). Floats reuse
-/// [`ruby_float_to_s`] so `String(3.0) == "3.0"`. `None` for a broken-UTF-8
-/// String ([`Scalar::BrokenStr`]), whose value a Rust `String` cannot hold.
+/// Ruby `Kernel#String(v)` / `v.to_s` for a value-pinned scalar, restricted to
+/// the reference `KernelDispatch::STRING_SAFE_CLASSES` (String, Symbol,
+/// Integer, Float, Rational, Complex, NilClass, TrueClass, FalseClass). Floats
+/// reuse [`ruby_float_to_s`] so `String(3.0) == "3.0"`. `None` for a broken-UTF-8
+/// String ([`Scalar::BrokenStr`]), whose value a Rust `String` cannot hold, and
+/// for a `Range` — `Range` is not in `STRING_SAFE_CLASSES`, so `String(1..3)`
+/// declines to the RBS `String` envelope instead of folding `"1..3"`.
 pub fn ruby_string_of(s: &Scalar) -> Option<String> {
     Some(match s {
         Scalar::Int(n) => n.to_string(),
@@ -51,8 +52,19 @@ pub fn ruby_string_of(s: &Scalar) -> Option<String> {
         Scalar::Bool(b) => b.to_string(),
         Scalar::Nil => String::new(),
         Scalar::Float(f) => ruby_float_to_s(*f),
-        Scalar::Range(r) => rigor_types::display::range_to_s(r),
+        Scalar::Range(_) => return None,
     })
+}
+
+/// Ruby's `to_s` as `Kernel#format` / `sprintf`'s `%s` applies it: unlike
+/// `Kernel#String(v)` (which is gated on `STRING_SAFE_CLASSES`), `format` runs
+/// `to_s` on any value-pinned `Constant`, a `Range` included (`format("%s",
+/// 1..3)` folds to `"1..3"` in the reference's `fold_format_constant`).
+fn format_string_of(s: &Scalar) -> Option<String> {
+    match s {
+        Scalar::Range(r) => Some(rigor_types::display::range_to_s(r)),
+        _ => ruby_string_of(s),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -424,7 +436,7 @@ pub fn sprintf(template: &str, args: &[Scalar]) -> Option<String> {
             's' => {
                 let arg = args.get(argi)?;
                 argi += 1;
-                fmt_string(&ruby_string_of(arg)?, flags, width, precision)?
+                fmt_string(&format_string_of(arg)?, flags, width, precision)?
             }
             'p' => {
                 let arg = args.get(argi)?;
@@ -864,5 +876,14 @@ mod tests {
         assert_eq!(ruby_string_of(&Scalar::Float(3.0)).as_deref(), Some("3.0"));
         assert_eq!(ruby_string_of(&Scalar::Float(3.14)).as_deref(), Some("3.14"));
         assert_eq!(ruby_string_of(&s("hi")).as_deref(), Some("hi"));
+        // `Range` is not in the reference `STRING_SAFE_CLASSES`: `String(1..3)`
+        // declines to the RBS `String` envelope (rigor-rs#1259).
+        let range = Scalar::Range(
+            rigor_types::RangeScalar::new(Some(Scalar::Int(1)), Some(Scalar::Int(3)), false)
+                .unwrap(),
+        );
+        assert_eq!(ruby_string_of(&range), None);
+        // `format("%s", 1..3)` still folds: Ruby's `%s` calls `to_s` on the value.
+        assert_eq!(format_string_of(&range).as_deref(), Some("1..3"));
     }
 }

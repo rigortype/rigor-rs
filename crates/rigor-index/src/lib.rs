@@ -61,7 +61,7 @@ pub use rbs::{ruby_glob_root, GlobRootCache};
 // the carrier for nominal round-tripping in the current slice (ADR-0004). It is
 // the surface the inference engine mints `Nominal { class }` ids against, so it
 // only lists the concrete value classes a return type can resolve TO.
-const CORE_CLASSES: [&str; 22] = [
+const CORE_CLASSES: [&str; 23] = [
     "String",
     "Integer",
     "Float",
@@ -95,6 +95,10 @@ const CORE_CLASSES: [&str; 22] = [
     // `RegexpFolding.fold_last_match`). Appended so every earlier ClassId
     // keeps its number.
     "MatchData",
+    // The block-free `Enumerator[...]` return carrier the reference mints for
+    // `Range#select` / `#map` / `#each` (rigor-rs#1259). Appended so every
+    // earlier ClassId keeps its number.
+    "Enumerator",
 ];
 
 /// A real, RBS-backed core index. For each loaded class it holds the resolved

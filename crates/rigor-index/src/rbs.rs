@@ -3887,26 +3887,22 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&'static str> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if entry.methods.contains_key(method) {
-                    // First definer: its slot is the only admissible answer.
-                    return entry.block_free_returns.get(method).copied();
-                }
-            }
-        }
+        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
+        // alias both outrank anything a LATER ancestor defines (Kernel#select
+        // must not shadow Enumerable's alias select find_all on a Range).
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) =
-                        self.lookup_block_free_return_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.classes.get(anc) else {
+                continue;
+            };
+            if entry.methods.contains_key(method) {
+                // First definer: its slot is the only admissible answer.
+                return entry.block_free_returns.get(method).copied();
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.lookup_block_free_return_on_chain(chain, old, depth + 1);
             }
         }
         None
@@ -5592,23 +5588,22 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&[OverloadSignature]> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(ov) = entry.method_overloads.get(method) {
-                    return Some(ov.as_slice());
-                }
-            }
-        }
+        // Walk in Ruby MRO order: an ancestor's direct overloads or alias both
+        // outrank a later ancestor's direct definition. Checking all direct
+        // definitions first let Kernel#select shadow Enumerable's alias select
+        // find_all on Range (rigor-rs#1259).
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_overloads_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.classes.get(anc) else {
+                continue;
+            };
+            if let Some(ov) = entry.method_overloads.get(method) {
+                return Some(ov.as_slice());
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.lookup_overloads_on_chain(chain, old, depth + 1);
             }
         }
         None

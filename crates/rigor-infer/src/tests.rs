@@ -1777,6 +1777,61 @@ fn range_literals_type_constant_and_nominal() {
     assert_eq!(x_of("def g; rand(3); end\nr = g..3\na, b = r", "b"), "nil");
 }
 
+/// rigor-rs#1259 — `Constant<Range>` consumers: `String()`/`Array()` do not
+/// over-fold a Range; `size`/`count`/union reads keep the reference's answers;
+/// a blockless `Range#select` types the `Enumerator[...]` return.
+#[test]
+fn range_constant_consumers_match_reference_1259() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, want) in [
+        // `String()` / `Array()` over-fold guards.
+        ("x = String(1..3)", "String"),
+        ("x = String(1..3).size", "non-negative-int"),
+        ("x = Array(1..3)", "Array[1..3]"),
+        ("x = Array(1..3).size", "non-negative-int"),
+        // Range#size / #count across endpoint shapes.
+        ("x = (1..2.5).size", "2"),
+        ("x = (1..Float::INFINITY).size", "Infinity"),
+        ("x = (0..2**64).size", "18446744073709551617"),
+        ("x = (0..2**64).count", "18446744073709551617"),
+        ("x = (1..).count", "Float | Integer"),
+        ("x = (\"a\"..\"e\").count", "Float | Integer"),
+        ("x = (1.0..2.0).count", "Float | Integer"),
+        // Union of Constant<Range> receivers folds catalog leaves only.
+        ("c = rand(2); r = c == 0 ? (1..2) : (3..4); x = r.size", "2"),
+        (
+            "c = rand(2); r = c == 0 ? (1..2) : (3..5); x = r.size",
+            "2 | 3",
+        ),
+        (
+            "c = rand(2); r = c == 0 ? (1..2) : (3..4); x = r.count",
+            "Float | Integer",
+        ),
+        (
+            "c = rand(2); r = c == 0 ? (1..2) : (3..4); x = r.to_s",
+            "\"1..2\" | \"3..4\"",
+        ),
+        // Block-free Enumerator returns.
+        (
+            "x = (1..3).select",
+            "Enumerator[Dynamic[top], Array[Dynamic[top]]]",
+        ),
+        ("x = (1..3).each", "Enumerator[Dynamic[top], Range]"),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+}
+
 /// rigor-rs#1042 — a statically folded mixed-type Range iterates its
 /// FIRST endpoint's class (`constant_element_type` reads `first.class`),
 /// and a receiver-call `each`/`lazy` collection keeps the element through
