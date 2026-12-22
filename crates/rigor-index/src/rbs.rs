@@ -7232,12 +7232,15 @@ type BuiltData = (
 );
 
 /// One ingested `interface` declaration before flattening its included
-/// interfaces: its own declared method names plus the `include` members as
-/// `(written name, enclosing context)` pairs.
+/// interfaces: its own declared method names, the `include` members as
+/// `(written name, enclosing context)` pairs, and its instance aliases
+/// (rigor-rs#1252). Flattened over included interfaces and aliases by
+/// [`Self::finish`] into [`CoreData::interface_method_names`].
 #[derive(Clone, Default)]
 struct RawInterface {
     own_methods: Vec<&'static str>,
     includes: Vec<(&'static str, Vec<&'static str>)>,
+    aliases: Vec<(&'static str, &'static str)>,
 }
 
 /// Accumulates parsed RBS declarations into per-class entries before flattening.
@@ -8014,9 +8017,9 @@ impl Builder {
 
     /// rigor-rs#1105: whether `old` is a method the instance definition of
     /// `qual` can alias — its own members, any ancestor's, or (for a module)
-    /// its self-types' (`Object` when it declares none). An unresolvable or
-    /// non-class link (an interface mixin) answers `true`: the port cannot
-    /// see that surface, and reporting a failure there would only decline.
+    /// its self-types' (`Object` when it declares none). An interface self-type
+    /// contributes its flattened method surface (rigor-rs#1252); a self-type
+    /// the port cannot resolve answers `true` (decline).
     fn instance_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
         self.instance_alias_original_reachable(qual, old, &mut HashSet::new())
     }
@@ -8075,14 +8078,32 @@ impl Builder {
                 None => true,
             };
         }
-        entry.self_types_written.iter().any(|(w, ctx)| {
-            match self.resolve_type_name_rbs(w, ctx) {
+        for (w, ctx) in &entry.self_types_written {
+            // RBS resolves a module's self-type clause in the module's INNER
+            // context (`Environment#resolve_declaration`), so
+            // `module Comparable : _WithSpaceshipOperator` finds
+            // `Comparable::_WithSpaceshipOperator`.
+            let mut inner: Vec<&'static str> = ctx.to_vec();
+            inner.push(qual);
+            match self.resolve_type_name_rbs(w, &inner) {
                 Some(t) if self.qualified.contains_key(t) && t != qual => {
-                    self.instance_alias_original_reachable(t, old, roots)
+                    if self.instance_alias_original_reachable(t, old, roots) {
+                        return true;
+                    }
                 }
-                _ => true,
+                Some(t) if self.interface_raw.contains_key(t) => {
+                    let mut memo = HashMap::new();
+                    let mut visiting = HashSet::new();
+                    match self.flatten_interface_methods(t, &mut memo, &mut visiting) {
+                        Some(surface) if surface.contains(&old) => return true,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                _ => return true,
             }
-        })
+        }
+        false
     }
 
     /// rigor-rs#1139: the instance surface an `extend`ed module contributes to
@@ -8482,7 +8503,8 @@ impl Builder {
 
     /// Fold one `interface _X ... end` into the global raw map (ATM
     /// substrate), recording its declared instance-method names in declaration
-    /// order and its `include` members. First write wins on reopen.
+    /// order, its `include` members, and its instance aliases (rigor-rs#1252).
+    /// First write wins on reopen.
     fn ingest_interface(
         &mut self,
         i: &InterfaceNode,
@@ -8494,31 +8516,35 @@ impl Builder {
         };
         let qual = qualified_name(enclosing, &i.name());
         self.known_type_names.insert(qual);
-        let mut own_methods: Vec<&'static str> = Vec::new();
-        let mut includes: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+        let mut raw = RawInterface::default();
         for member in i.members().iter() {
             match member {
                 Node::MethodDefinition(md) => {
                     let mname = intern(md.name().as_str());
-                    if !own_methods.contains(&mname) {
-                        own_methods.push(mname);
+                    if !raw.own_methods.contains(&mname) {
+                        raw.own_methods.push(mname);
                     }
                 }
                 Node::Include(inc) => {
                     if let Some(w) = written_ref_ctx(ctx, &inc.name()) {
                         let pair = (w, enclosing.to_vec());
-                        if !includes.contains(&pair) {
-                            includes.push(pair);
+                        if !raw.includes.contains(&pair) {
+                            raw.includes.push(pair);
+                        }
+                    }
+                }
+                Node::Alias(a) => {
+                    if a.kind() == AliasKind::Instance {
+                        let new_name = intern(a.new_name().as_str());
+                        let old_name = intern(a.old_name().as_str());
+                        if !raw.aliases.contains(&(new_name, old_name)) {
+                            raw.aliases.push((new_name, old_name));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        let raw = RawInterface {
-            own_methods,
-            includes,
-        };
         // rigor-rs#811: qualified + leaf keys (see [`Self::ingest_type_alias`])
         // — a retained `Hash::_Pair` hits the qualified key, an unresolved
         // `_Pair` keeps finding the leaf entry.
@@ -9786,8 +9812,9 @@ impl Builder {
             .map(|(&k, _)| k)
     }
 
-    /// Flatten one interface's declared methods over its included interfaces.
-    /// `None` marks a cyclic or unresolvable include graph (the reference's
+    /// Flatten one interface's declared methods and aliases over its included
+    /// interfaces. `None` marks a cyclic or unresolvable include graph or an
+    /// alias whose original no surface member declares (the reference's
     /// `build_interface` raises there, so callers must decline).
     fn flatten_interface_methods(
         &self,
@@ -9846,6 +9873,31 @@ impl Builder {
                 if !names.contains(&n) {
                     names.push(n);
                 }
+            }
+            // RBS's `MethodBuilder` orders interface aliases by their
+            // originals; this fixpoint reaches the same closure, and a pure
+            // cycle or unknown original stays unresolved (the reference raises
+            // `UnknownMethodAliasError` / `RecursiveAliasDefinitionError`).
+            let mut pending = raw.aliases.clone();
+            loop {
+                let mut grew = false;
+                pending.retain(|&(new, old)| {
+                    if names.contains(&old) {
+                        if !names.contains(&new) {
+                            names.push(new);
+                            grew = true;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !grew {
+                    break;
+                }
+            }
+            if !pending.is_empty() {
+                ok = false;
             }
         }
         visiting.remove(key);
