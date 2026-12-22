@@ -577,6 +577,214 @@ impl SourceIndex {
             .any(|m| m.listed.iter().any(|n| n == MIXIN_UNNAMED))
     }
 
+    /// The reference's `known_user_class?` under the `:methods` flavor,
+    /// without the port's broader `include_listed` arm: the strict set of
+    /// project entries a `ResolutionChain` expands. A class whose only
+    /// project fact is an unnamed mixin (`include(*MODS)`, `extend(*MODS)`)
+    /// is an EXTERNAL entry on its own; its marks are read only when a
+    /// reader asks its chain directly (`unnamed_mixin_on_chain?`'s external
+    /// recursion), not when it is reached as an ancestor.
+    fn strict_known_user(&self, name: &str) -> bool {
+        self.override_classes.get(name).is_some_and(|e| {
+            e.superclass.is_some()
+                || !e.methods.is_empty()
+                || !e.includes.is_empty()
+                || !e.method_visibilities.is_empty()
+                || self.ancestry.def_owners.contains(name)
+        })
+    }
+
+    /// The instance-side open-names marks (`Open` or `Instance`) on `owner`.
+    fn instance_open_marked(&self, owner: &str) -> bool {
+        self.ancestry
+            .open_names
+            .contains(&(owner.to_string(), OpenNamesMark::Open))
+            || self
+                .ancestry
+                .open_names
+                .contains(&(owner.to_string(), OpenNamesMark::Instance))
+    }
+
+    /// `Scope#ancestor_name_candidates`: the lexical candidates `raw` names
+    /// from `owner`, most-qualified first, then the bare spelling; a rooted
+    /// spelling stands alone.
+    fn lexical_candidates(&self, owner: &str, raw: &str) -> Vec<String> {
+        if let Some(rooted) = raw.strip_prefix("::") {
+            return vec![rooted.to_string()];
+        }
+        let segments: Vec<&str> = owner.split("::").collect();
+        let mut out: Vec<String> = (1..segments.len())
+            .rev()
+            .map(|i| format!("{}::{}", segments[..i].join("::"), raw))
+            .collect();
+        out.push(raw.to_string());
+        out
+    }
+
+    /// Resolve a written ancestor `raw` from `owner` to a project class the
+    /// reference's `:methods` chain expands (`project?`), respecting a
+    /// rooted `::` spelling.
+    fn resolve_strict(&self, owner: &str, raw: &str) -> Option<String> {
+        let resolved = if let Some(rooted) = raw.strip_prefix("::") {
+            self.override_classes
+                .contains_key(rooted)
+                .then(|| rooted.to_string())
+        } else {
+            self.resolve_override_ancestor(owner, raw)
+        }?;
+        self.strict_known_user(&resolved).then_some(resolved)
+    }
+
+    /// Upstream v0.4.8 (#2968, `DiscoveryIndex.open_names_on_chain?`):
+    /// whether a class on `class_name`'s instance-side chain carries the
+    /// open-names mark a computed definer or a splatted `Struct.new(*F)` /
+    /// `attr_accessor(*N)` writes: no name is provably missing there, so a
+    /// toplevel `def` never binds ahead of it. A pure SILENCER.
+    pub fn instance_open_names_on_chain(&self, class_name: &str) -> bool {
+        let mut queue: Vec<String> = vec![class_name.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > CHAIN_LIMIT * 4 {
+                return true;
+            }
+            if self.instance_open_marked(&current) {
+                return true;
+            }
+            let mut raws: Vec<String> = self
+                .instance_mixin_edges(&current)
+                .into_iter()
+                .map(|(_, raw)| raw)
+                .collect();
+            if let Some(entry) = self.override_classes.get(&current) {
+                if let Some(sup) = &entry.superclass {
+                    raws.push(sup.clone());
+                }
+            }
+            for raw in raws {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                let candidates = self.lexical_candidates(&current, &raw);
+                if candidates.iter().any(|c| self.instance_open_marked(c)) {
+                    return true;
+                }
+                if let Some(q) = self.resolve_strict(&current, &raw) {
+                    queue.push(q);
+                }
+            }
+        }
+        false
+    }
+
+    /// The instance-chain UNNAMED marks of a project entry reached through a
+    /// singleton chain's `extend` expansion: its own include side and the
+    /// `extend_hook_taint` mark.
+    fn instance_chain_unnamed_mark(&self, node: &str) -> bool {
+        self.ancestry
+            .include_listed
+            .get(node)
+            .is_some_and(|l| l.iter().any(|n| n == MIXIN_UNNAMED))
+            || self
+                .extend_hook_taint(node)
+                .iter()
+                .any(|n| n == MIXIN_UNNAMED)
+    }
+
+    /// Upstream v0.4.8 (#2994, `ExpressionTyper#singleton_self_answers?`'s
+    /// `ResolutionChain.for(..., :singleton, :methods).unnamed_mixin?`):
+    /// whether a class object on `class_name`'s singleton chain mixes in a
+    /// module no table names — `extend(*MODS)`, `class << self;
+    /// prepend(*MODS)`, a class whose instance side has `include(*MODS)` (its
+    /// `included` hook may extend it), or a strict project module its
+    /// `extend` draws in whose instance chain carries an unnamed mixin. A
+    /// pure SILENCER.
+    pub fn singleton_unnamed_mixin_on_chain(&self, class_name: &str) -> bool {
+        let mut singleton: Vec<String> = vec![class_name.to_string()];
+        let mut instance: Vec<String> = Vec::new();
+        let mut seen_singleton: HashSet<String> = HashSet::new();
+        let mut seen_instance: HashSet<String> = HashSet::new();
+        loop {
+            if let Some(node) = singleton.pop() {
+                if !seen_singleton.insert(node.clone()) {
+                    continue;
+                }
+                if seen_singleton.len() + seen_instance.len() > CHAIN_LIMIT * 4 {
+                    return true;
+                }
+                if self
+                    .ancestry
+                    .extend_listed
+                    .get(&node)
+                    .is_some_and(|l| l.iter().any(|n| n == MIXIN_UNNAMED))
+                    || self.unnamed_instance_mixin(&node)
+                    || self
+                        .singleton_hook_targets(&node)
+                        .iter()
+                        .any(|(_, raw)| mixin_marker(raw))
+                {
+                    return true;
+                }
+                if let Some(entry) = self.override_classes.get(&node) {
+                    if let Some(sup) = &entry.superclass {
+                        if let Some(q) = self.resolve_strict(&node, sup) {
+                            singleton.push(q);
+                        }
+                    }
+                }
+                for raw in self.singleton_raws(&node) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(q) = self.resolve_strict(&node, &raw) {
+                        instance.push(q);
+                    }
+                }
+                for (mixin, raw) in self.singleton_hook_targets(&node) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(q) = self.resolve_strict(&mixin, &raw) {
+                        instance.push(q);
+                    }
+                }
+            } else if let Some(node) = instance.pop() {
+                if !seen_instance.insert(node.clone()) {
+                    continue;
+                }
+                if seen_singleton.len() + seen_instance.len() > CHAIN_LIMIT * 4 {
+                    return true;
+                }
+                if self.instance_chain_unnamed_mark(&node) {
+                    return true;
+                }
+                let mut raws: Vec<String> = self
+                    .instance_mixin_edges(&node)
+                    .into_iter()
+                    .map(|(_, raw)| raw)
+                    .collect();
+                if let Some(entry) = self.override_classes.get(&node) {
+                    if let Some(sup) = &entry.superclass {
+                        raws.push(sup.clone());
+                    }
+                }
+                for raw in raws {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(q) = self.resolve_strict(&node, &raw) {
+                        instance.push(q);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
     /// `ResolutionChain::Builder#marks` over `class`'s chain — collected even
     /// for a chain the build cannot settle (`unnamed_mixin?` reads them).
     fn chain_marks(&self, class: &str) -> Vec<Mark> {

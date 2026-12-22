@@ -1117,6 +1117,71 @@ fn unrelated_nil_question_definitions_still_fold() {
     }
 }
 
+/// rigor-rs#1249: a toplevel `def` must not bind inside a class whose methods
+/// or mixins no table names — the reference's `self_type_answers?` vetoes via
+/// `open_names_on_chain?`, `unnamed_mixin_on_chain?`, and the singleton chain's
+/// `unnamed_mixin?`. The body is `y = 1 if helper; y.succ`, so the veto leaves
+/// `possible-nil-receiver` and a must-still-fire control folds always-truthy.
+#[test]
+fn toplevel_def_vetoed_by_open_names_and_unnamed_mixins() {
+    let instance = |pre: &str, body: &str| {
+        format!("def helper = true\n{pre}class Foo\n{body}  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n")
+    };
+    let singleton = |pre: &str, body: &str| {
+        format!(
+            "def helper = true\n{pre}class Foo\n{body}  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    for src in [
+        // The brief's rows.
+        instance("", "  include(*MODS)\n"),
+        instance("", "  attr_accessor(*MODS)\n"),
+        "def helper = true\nclass Foo < Struct.new(*F)\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        singleton("", "  extend(*MODS)\n"),
+        // Adjacent open-name / unnamed-mixin shapes on both sides.
+        instance("", "  include helper\n"),
+        singleton("", "  include(*MODS)\n"),
+        singleton("", "  class << self\n    prepend(*MODS)\n  end\n"),
+        singleton("", "  class << self\n    include(*MODS)\n  end\n"),
+        "def helper = true\nFoo = Struct.new(*F)\nclass Foo\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        "def helper = true\nclass Foo < Data.define(*F)\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        "def helper = true\nclass Base\n  include(*MODS)\nend\nclass Foo < Base\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        "def helper = true\nclass Base\n  attr_accessor(*MODS)\nend\nclass Foo < Base\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        instance("module M\n  include(*MODS)\nend\n", "  include M\n"),
+        instance("module M\n  attr_accessor(*MODS)\nend\n", "  include M\n"),
+        singleton(
+            "module M\n  include(*MODS)\n  def x; end\nend\n",
+            "  extend M\n",
+        ),
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+    // Must-still-fire controls: a class with no open name / unnamed mixin on
+    // the queried side, and a strict module whose own unnamed mark is not
+    // reached through `extend`.
+    for src in [
+        instance("", ""),
+        singleton("", "  attr_accessor(*MODS)\n"),
+        instance("", "  extend(*MODS)\n"),
+        singleton("", "  class << self\n    attr_accessor(*MODS)\n  end\n"),
+        "def helper = true\nclass Base\n  include(*MODS)\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        "def helper = true\nclass Base\n  extend(*MODS)\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+            .to_string(),
+        singleton("module M\n  include(*MODS)\nend\n", "  extend M\n"),
+        singleton("", "  define_singleton_method(:q) { 1 }\n"),
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "for {src}");
+    }
+}
+
 /// rigor-rs#1237: a project `sig/` answers `nil?` ahead of the core fold.
 #[test]
 fn project_sig_nil_question_does_not_fold() {

@@ -1257,6 +1257,11 @@ impl<'i> Typer<'i> {
         self.source
             .project_declares_method_through_ancestors(self.file_key(), qual, name)
             || self.rbs_ancestor_answers(qual, name)
+            // Issue #2968 / #2994 — a class on the chain whose methods or
+            // mixins no table names (`attr_accessor(*N)`, `Struct.new(*F)`,
+            // `include(*MODS)`) may answer `name` ahead of the toplevel `def`.
+            || self.source.instance_open_names_on_chain(qual)
+            || self.source.unnamed_mixin_on_chain(qual)
     }
 
     /// `rbs_ancestor_answers?` — whether an RBS surface the enclosing class
@@ -1343,7 +1348,11 @@ impl<'i> Typer<'i> {
             };
             current = next;
         }
+        // Issue #2994 — a class object on the singleton chain mixing in a
+        // module no table names (`extend(*MODS)`, a `include(*MODS)` hook)
+        // may answer `name` ahead of the toplevel `def`.
         self.index.singleton_declared_own(qual, name)
+            || self.source.singleton_unnamed_mixin_on_chain(qual)
     }
 
     /// The locals a folded-dead predicate narrows on the ARM's edge —
