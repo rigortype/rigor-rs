@@ -781,7 +781,7 @@ impl<'i> Typer<'i> {
                 // rescue Float(q).w)`, whose `q` reads the PREVIOUS binding,
                 // not this write (rigor-rs#386).
                 LocalEvent::Write { span, value_span, write } => {
-                    if dead.write_reaches(*span, use_span)
+                    if dead.write_reaches(ast, *span, use_span)
                         && !idx.closure_bound_elsewhere(*span, root, use_span)
                         && !contains(*value_span, use_span)
                     {
@@ -791,12 +791,12 @@ impl<'i> Typer<'i> {
                 // A `for` index binds the element type, which this analysis
                 // cannot see into: decline (rigor-rs#151).
                 LocalEvent::ForIndex(spans) => {
-                    if spans.iter().any(|&s| dead.write_reaches(s, use_span)) {
+                    if spans.iter().any(|&s| dead.write_reaches(ast, s, use_span)) {
                         return (Reach::UNKNOWN, None);
                     }
                 }
                 LocalEvent::RescueBinding(spans) => {
-                    if spans.iter().any(|&s| dead.write_reaches(s, use_span)) {
+                    if spans.iter().any(|&s| dead.write_reaches(ast, s, use_span)) {
                         return (Reach::OPAQUE, None);
                     }
                 }
@@ -1012,7 +1012,7 @@ impl<'i> Typer<'i> {
                         || (!use_in_def
                             && !in_case_clause(span)
                             && !ast.in_blocked_carrier(span)
-                            && dead.write_reaches(span, use_span)))
+                            && dead.write_reaches(ast, span, use_span)))
             })
             .collect();
         let mut def: Option<(rigor_parse::Span, NodeId)> = None;
@@ -1047,7 +1047,7 @@ impl<'i> Typer<'i> {
                         if contains(d, span)
                             && span.0 >= kill.0
                             && (loopy || span.1 <= use_span.0)
-                            && dead.write_reaches(span, use_span)
+                            && dead.write_reaches(ast, span, use_span)
                         {
                             reach = reach.join(self.expr_reach(ast, value, seen));
                         }
@@ -1096,7 +1096,7 @@ impl<'i> Typer<'i> {
                     && (scope.def_of(*span).is_some()
                         || (!use_in_def
                             && !ast.in_blocked_carrier(*span)
-                            && dead.write_reaches(*span, use_span)))
+                            && dead.write_reaches(ast, *span, use_span)))
                 {
                     writes.push(*value);
                 }

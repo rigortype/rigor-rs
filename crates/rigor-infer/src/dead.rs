@@ -142,61 +142,30 @@ pub(crate) struct DeadPositions {
     /// write it contains reaches a read it contains on a LATER pass even
     /// when the same-pass scope ordering would drop it.
     loops: Vec<Span>,
-    /// The evaluated-but-join-dropped spans `LoweredAst` recorded
-    /// (rigor-rs#362): a terminated `if`/`case`/`in`/rescue-clause arm or an
-    /// exiting `and`/`or` right side. Unlike `folded`, the region RUNS —
-    /// its writes reach reads inside it and die with it at the join.
-    dropped: Vec<Span>,
-    /// Every `while`/`until`/block/lambda body span — a region the
-    /// reference's content-writeback TEXT scans cover
-    /// (`loop_content_writeback`, `content_writeback_block_captures`). A
-    /// scan-visible content mutation inside one lands its drop on the
-    /// post-region scope even when the write's own position never lands —
-    /// a folded `if` arm, a join-dropped `break`-terminated `rescue`
-    /// clause — because the scan reads the body textually
-    /// (rigor-rs#363 review; [`Self::mutation_reaches`]).
-    iterated: Vec<Span>,
-    /// The `bare_locals_only` spans `LoweredAst` recorded — a `for`'s
-    /// `break` argument, whose scope lands on `join_break_scopes` with
-    /// NO writeback pass to rescue it: an iterated body nested inside
-    /// the argument (a block in `break (xs.each { h[:a] = 9 })`) must
-    /// not un-suppress the write.
-    bare: Vec<Span>,
-    /// The iterated `locals_only` spans — `while`/`until` `break`
-    /// argument positions. A scanned write inside one lands its drop on
-    /// the post-join scope only: a read inside the argument still sees
-    /// the record (`break (h[:a] ||= 9; h[:a].m)` fires `"s" | 1`
-    /// in-argument, declines post-loop — rigor-rs#363 review).
-    locals_only: Vec<Span>,
+    /// The project-aware re-judgment of the lowering's join-dropped spans
+    /// (`LoweredAst::discarded_spans`): `None` keeps the lowering's own list
+    /// without copying it; `Some` is the filtered list. Unlike `folded`, the
+    /// region RUNS — its writes reach reads inside it and die with it at the
+    /// join.
+    dropped_override: Option<Vec<Span>>,
     /// The spans of the compound attribute writes (`Node::AttrWrite`,
     /// `h.default ||= 0`) inside a `locals_only` argument. At v0.4.7 only
     /// these keep their drop off the post-join scope; a mutator CALL there
     /// (`break h.merge!(…)`, `h.clear`) reaches it like a scanned one
     /// (`flow_writes::break_join_suppresses`).
     locals_only_attr_writes: Vec<Span>,
-    /// `break` argument spans inside a BLOCK/LAMBDA body —
-    /// `join_block_break_bindings` drops every scope effect (a slot
-    /// mutation's widening, a mutator's record drop) while a rebind
-    /// still unions into the post-call scope and a scan-visible
-    /// mutation lands past the block's join through
-    /// `content_writeback_block_captures` (rigor-rs#407).
-    block_break: Vec<Span>,
-    /// The `scanned_inert` carriers — `END { }`/`BEGIN { }`/`super(…)`/
-    /// `yield(…)` operands inside an iterated body: never evaluated (the
-    /// write's own position lands nothing) but covered by the body's
-    /// writeback text scan, so a scanned mutation there reaches ONLY a
-    /// use past the body's join (rigor-rs#363 review).
-    scanned_inert: Vec<Span>,
-    /// `(argument span, owning lexical-loop body span)` per valued `next`
-    /// under a lexical loop — the argument's marks join the fixpoint (a
-    /// post-loop use sees the drop) but a use inside the owning body —
-    /// in-argument, earlier or later in-body — keeps the record
-    /// (`while c; next (h[:a] = 9; h[:a].m); end` fires in-argument on
-    /// the oracle — rigor-rs#363 review).
-    next_args: Vec<(Span, Span)>,
 }
 
 impl DeadPositions {
+    /// The evaluated-but-join-dropped spans (rigor-rs#362): a terminated
+    /// `if`/`case`/`in`/rescue-clause arm or an exiting `and`/`or` right
+    /// side.
+    fn dropped<'a>(&'a self, ast: &'a LoweredAst) -> &'a [Span] {
+        self.dropped_override
+            .as_deref()
+            .unwrap_or_else(|| ast.discarded_spans())
+    }
+
     /// Whether a write at `write` can bind for a read at `use_` — the
     /// reference's live-branch / live-rescue drop (rigor-rs#368).
     ///
@@ -206,7 +175,7 @@ impl DeadPositions {
     /// when the arm falls through (`live`); reads elsewhere — a sibling arm,
     /// the `else` clause — keep the write, as the reference evaluates them
     /// from the arm's entry scope.
-    pub(crate) fn write_reaches(&self, write: Span, use_: Span) -> bool {
+    pub(crate) fn write_reaches(&self, ast: &LoweredAst, write: Span, use_: Span) -> bool {
         if self.folded.iter().any(|(d, _)| contains(*d, write)) {
             return false;
         }
@@ -220,7 +189,7 @@ impl DeadPositions {
         // dead arm's writes reach the post-scope (`c && (w; return)`,
         // where the dropped RHS ends at the statement's own end).
         if self
-            .dropped
+            .dropped(ast)
             .iter()
             .any(|&d| contains(d, write) && !(d.0 <= use_.0 && use_.0 < d.1))
         {
@@ -266,14 +235,12 @@ impl DeadPositions {
         // (`while c; for i; break (h = {}); end; h.f; end`) does see the
         // landed scope. A `while`/`until` `break` argument's rebind
         // still reaches in-body reads — its fixpoint replays it.
-        if self.bare.iter().any(|&b| contains(b, write))
+        let bare = ast.bare_locals_only_spans();
+        if bare.iter().any(|&b| contains(b, write))
             // The argument's own evaluated scope is exempt, not ANY
             // bare span — a sibling `break` argument reads the body's
             // env, not this argument's discarded one.
-            && !self
-                .bare
-                .iter()
-                .any(|&b| contains(b, write) && contains(b, use_))
+            && !bare.iter().any(|&b| contains(b, write) && contains(b, use_))
             && self
                 .loops
                 .iter()
@@ -296,9 +263,9 @@ impl DeadPositions {
         // The owning carrier is the SMALLEST iterated body holding the
         // write — the block body itself; a read later in an OUTER
         // loop's body still sees the landed scope.
-        if self.block_break.iter().any(|&b| contains(b, write))
-            && self
-                .iterated
+        if ast.block_break_locals_only_spans().iter().any(|&b| contains(b, write))
+            && ast
+                .iterated_body_spans()
                 .iter()
                 .filter(|&&b| contains(b, write))
                 .min_by_key(|b| b.1 - b.0)
@@ -330,7 +297,14 @@ impl DeadPositions {
     /// rigor-rs#363 review). A read inside the same body evaluates
     /// normally and keeps the prior record, so the exemption only holds
     /// for a `use_` the body does not contain.
-    pub(crate) fn mutation_reaches(&self, write: Span, use_: Span, scanned: bool) -> bool {
+    pub(crate) fn mutation_reaches(
+        &self,
+        ast: &LoweredAst,
+        write: Span,
+        use_: Span,
+        scanned: bool,
+    ) -> bool {
+        let iterated = ast.iterated_body_spans();
         // A write inside a `locals_only` `break` argument lands on the
         // argument's discarded scope — for a SCANNED method the
         // writeback rebind carries the drop to the post-join scope, but
@@ -352,21 +326,17 @@ impl DeadPositions {
         // argument does not widen the reach — the owning block body
         // bound is the minimum, so a `for` inside the argument keeps
         // the suppression.
-        if self.block_break.iter().any(|&b| contains(b, write)) {
+        if ast.block_break_locals_only_spans().iter().any(|&b| contains(b, write)) {
             return scanned
-                && self
-                    .iterated
+                && iterated
                     .iter()
                     .filter(|&&b| contains(b, write))
                     .min_by_key(|b| b.1 - b.0)
                     .is_some_and(|&b| !(b.0 <= use_.0 && use_.0 < b.1));
         }
-        if self.locals_only.iter().any(|&l| contains(l, write)) {
+        if ast.locals_only_spans().iter().any(|&l| contains(l, write)) {
             return (scanned || !self.locals_only_attr_writes.contains(&write))
-                && self
-                    .iterated
-                    .iter()
-                    .any(|&b| contains(b, write) && !contains(b, use_));
+                && iterated.iter().any(|&b| contains(b, write) && !contains(b, use_));
         }
         // A valued `next` argument joins the iteration fixpoint — its
         // marks DO land on the post-loop scope (`next h[:a] = 9`
@@ -374,8 +344,8 @@ impl DeadPositions {
         // contains evaluates pre-join and keeps the record
         // (`while c; next (h[:a] = 9; h[:a].m); end` fires in-argument;
         // `h[:a].before; next h[:a] = 9` fires — rigor-rs#363 review).
-        if self
-            .next_args
+        if ast
+            .next_arg_spans()
             .iter()
             .any(|&(a, b)| contains(a, write) && contains(b, use_))
         {
@@ -387,27 +357,21 @@ impl DeadPositions {
         // the body's join: `while c; END { h[:a] = 9 }; break; end`
         // declines post-loop while `END { h[:a] = 9; h[:a].m }` keeps
         // the record inside the operand (rigor-rs#363 review).
-        if self.scanned_inert.iter().any(|&s| contains(s, write)) {
+        if ast.scanned_inert_spans().iter().any(|&s| contains(s, write)) {
             return scanned
-                && self
-                    .iterated
-                    .iter()
-                    .any(|&b| contains(b, write) && !contains(b, use_));
+                && iterated.iter().any(|&b| contains(b, write) && !contains(b, use_));
         }
-        self.write_reaches(write, use_)
+        self.write_reaches(ast, write, use_)
             || (scanned
-                && !self.bare.iter().any(|&s| contains(s, write))
-                && self
-                    .iterated
-                    .iter()
-                    .any(|&b| contains(b, write) && !contains(b, use_)))
+                && !ast.bare_locals_only_spans().iter().any(|&s| contains(s, write))
+                && iterated.iter().any(|&b| contains(b, write) && !contains(b, use_)))
     }
 
     /// Whether `span` lies inside an iterated body's writeback-scan
-    /// region (see `iterated`) — for the keep-the-mark question the
-    /// folded-arm retain asks before any use site is known.
-    pub(crate) fn inside_iterated(&self, span: Span) -> bool {
-        self.iterated.iter().any(|&b| contains(b, span))
+    /// region — for the keep-the-mark question the folded-arm retain asks
+    /// before any use site is known.
+    pub(crate) fn inside_iterated(&self, ast: &LoweredAst, span: Span) -> bool {
+        ast.iterated_body_spans().iter().any(|&b| contains(b, span))
     }
 
     /// Whether `span` sits inside a folded-dead arm — for questions with no
@@ -494,11 +458,11 @@ impl<'i> Typer<'i> {
     /// twin) find live is no longer dropped — its writes reach the join,
     /// the decline side. Without a project toplevel `def` of an exit name
     /// nothing changes, so the walk is skipped.
-    fn typed_discarded_spans(&self, ast: &LoweredAst) -> Vec<Span> {
+    fn typed_discarded_spans(&self, ast: &LoweredAst) -> Option<Vec<Span>> {
         use crate::class_narrowing::{branch_terminates, value_branch_terminates};
         let spans = ast.discarded_spans();
         if spans.is_empty() || !EXIT_CALLS.iter().any(|m| self.source.is_project_toplevel_def(m)) {
-            return spans.to_vec();
+            return None;
         }
         let body_span = |body: &[NodeId]| match (body.first(), body.last()) {
             (Some(&f), Some(&l)) => Some((ast.get(f).span().0, ast.get(l).span().1)),
@@ -571,7 +535,8 @@ impl<'i> Typer<'i> {
                 _ => {}
             }
         }
-        spans.iter().copied().filter(|sp| !live.contains(sp)).collect()
+        let out: Vec<Span> = spans.iter().copied().filter(|sp| !live.contains(sp)).collect();
+        (out.as_slice() != spans).then_some(out)
     }
 
     /// Compute the file's [`DeadPositions`], memoized on the [`Typer`] per
@@ -606,21 +571,16 @@ impl<'i> Typer<'i> {
             return self.dead_partial.borrow().clone();
         }
         let mut dead = DeadPositions {
-            dropped: self.typed_discarded_spans(ast),
-            iterated: ast.iterated_body_spans().to_vec(),
-            bare: ast.bare_locals_only_spans().to_vec(),
-            locals_only: ast.locals_only_spans().to_vec(),
-            block_break: ast.block_break_locals_only_spans().to_vec(),
-            scanned_inert: ast.scanned_inert_spans().to_vec(),
-            next_args: ast.next_arg_spans().to_vec(),
+            dropped_override: self.typed_discarded_spans(ast),
             ..Default::default()
         };
-        if !dead.locals_only.is_empty() {
+        let locals_only = ast.locals_only_spans();
+        if !locals_only.is_empty() {
             dead.locals_only_attr_writes = ast
                 .iter()
                 .filter_map(|(_, n)| match n {
                     Node::AttrWrite { span, .. }
-                        if dead.locals_only.iter().any(|&l| contains(l, *span)) =>
+                        if locals_only.iter().any(|&l| contains(l, *span)) =>
                     {
                         Some(*span)
                     }
