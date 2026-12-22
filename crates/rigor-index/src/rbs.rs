@@ -799,6 +799,13 @@ pub struct OverloadSignature {
     /// must mint a union or a parameterized class rather than only compare
     /// erased heads.
     pub return_shape: RbsConstantShape,
+    /// `true` when the method carries a member-level
+    /// `%a{rigor:v1:return: …}` annotation. The reference's RBS::Extended
+    /// layer replaces the declared return with that override, which the port
+    /// does not translate here, so [`CoreData::concrete_instance_return`]
+    /// declines the method rather than answering the overridden declared
+    /// return. rigor-rs#1269.
+    pub return_override: bool,
 }
 
 /// Sentinel for a return type that is only knowable at the CALL SITE: a block
@@ -3841,15 +3848,24 @@ impl CoreData {
         method: &str,
     ) -> Option<RbsConcreteReturn> {
         let qualified = self.prefers_qualified_return(class_name);
-        let chain = if qualified {
-            self.qualified_ancestors_prefix(class_name)
-        } else {
-            self.ancestors(class_name).0
-        };
-        let (_definer, overloads) =
+        // A definition the reference cannot build has no RBS surface at all
+        // (`instance_definition` is nil), so no signature return answers.
+        // rigor-rs#1269: an incomplete port ancestor walk is not by itself a
+        // build failure (interfaces and class/module aliases resolve on the
+        // reference); only a known build failure declines here.
+        if !self.instance_definition_buildable(class_name) {
+            return None;
+        }
+        let (chain, _) = self.instance_chain(class_name);
+        let (_definer, overloads, via_alias) =
             self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
         let mut agreed: Option<RbsConcreteReturn> = None;
         for ov in overloads {
+            // The reference reads the `return:` override off the member's own
+            // annotations; an alias does not carry its target's annotation.
+            if ov.return_override && !via_alias {
+                return None;
+            }
             let this = match &ov.return_shape {
                 RbsConstantShape::ClassInstance(name, _) => {
                     // `retained_const_type` already resolved the name lexically
@@ -3882,33 +3898,35 @@ impl CoreData {
         method: &str,
         qualified: bool,
         depth: usize,
-    ) -> Option<(&'static str, &[OverloadSignature])> {
+    ) -> Option<(&'static str, &[OverloadSignature], bool)> {
         for &anc in chain {
             let entry = if qualified {
                 self.qualified.get(anc)
             } else {
                 self.classes.get(anc)
             };
-            if let Some(ov) = entry.and_then(|e| e.method_overloads.get(method)) {
-                return Some((anc, ov.as_slice()));
+            let Some(entry) = entry else {
+                continue;
+            };
+            let declares = entry.methods.contains_key(method)
+                || entry.aliases.contains_key(method)
+                || entry.attr_methods.contains(method);
+            if !declares {
+                continue;
             }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for &anc in chain {
-            let entry = if qualified {
-                self.qualified.get(anc)
-            } else {
-                self.classes.get(anc)
-            };
-            if let Some(&old) = entry.and_then(|e| e.aliases.get(method)) {
-                if let Some(found) =
-                    self.instance_overloads_with_definer(chain, old, qualified, depth + 1)
-                {
-                    return Some(found);
+            // The nearest class declaring the name wins, whether by `def`,
+            // `alias` or `attr_*` — an inherited `def` must not shadow a
+            // nearer alias (`class Foo < Base; alias title heading; end`).
+            // rigor-rs#1269.
+            if let Some(ov) = entry.method_overloads.get(method) {
+                return Some((anc, ov.as_slice(), depth > 0));
+            }
+            if depth < 16 {
+                if let Some(&old) = entry.aliases.get(method) {
+                    return self.instance_overloads_with_definer(chain, old, qualified, depth + 1);
                 }
             }
+            return None;
         }
         None
     }
@@ -5667,6 +5685,42 @@ impl CoreData {
     fn prefers_qualified_return(&self, class_name: &str) -> bool {
         self.qualified_project_sig_classes.contains(class_name)
             || (!self.classes.contains_key(class_name) && self.qualified.contains_key(class_name))
+    }
+
+    /// The instance ancestor chain for `class_name` together with the
+    /// COMPLETENESS bit: `false` when the reference cannot build the instance
+    /// definition (an unresolvable superclass/include/prepend, a module
+    /// self-type failure, a cycle, or an unbuildable entry).
+    fn instance_chain(&self, class_name: &str) -> (Vec<&'static str>, bool) {
+        if self.prefers_qualified_return(class_name) {
+            self.qualified_ancestors(class_name)
+        } else {
+            self.ancestors(class_name)
+        }
+    }
+
+    /// Whether the reference can build `class_name`'s instance RBS definition
+    /// — the precondition for its signature answering ahead of the project
+    /// body. rigor-rs#1269: an incomplete port walk is not enough by itself
+    /// (interfaces and class/module aliases are not resolved by the port's
+    /// chain walk but build on the reference); require either a complete walk
+    /// or no established build failure.
+    pub fn instance_definition_buildable(&self, class_name: &str) -> bool {
+        self.instance_chain(class_name).1 || !self.instance_build_known_failed(class_name)
+    }
+
+    /// Whether the port has established that the reference cannot build
+    /// `class_name`'s instance definition. Deliberately excludes
+    /// `definition_build_facts.unclassified`: a plain `include _I` lands there
+    /// even though the reference builds the class. rigor-rs#1269.
+    fn instance_build_known_failed(&self, class_name: &str) -> bool {
+        self.definition_build_facts
+            .failures
+            .contains_key(class_name)
+            || self
+                .qualified
+                .get(class_name)
+                .is_some_and(|e| e.instance_unbuildable)
     }
 
     /// The `(return class, nilable)` of `class_name#method` for a receiver the
@@ -8837,6 +8891,7 @@ impl Builder {
             return_shape: retained_return_shape.clone(),
             implicitly_returns_nil: false,
             return_type: param.clone(),
+            return_override: false,
         };
         let tuple_ret = match ty {
             Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
@@ -11648,6 +11703,19 @@ fn project_member_name(
     }
 }
 
+/// Whether an annotation string is the reference's `rigor:v1:return:`
+/// directive: the reference pattern requires whitespace after the colon and a
+/// non-empty payload (`\Arigor:v1:return:\s+(?<payload>\S(?:.*\S)?)\s*\z`).
+fn is_return_override_directive(annotation: &str) -> bool {
+    let Some(rest) = annotation.strip_prefix("rigor:v1:return:") else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    first.is_whitespace() && !rest.trim().is_empty()
+}
+
 /// Whether one RBS overload node carries `%a{implicitly-returns-nil}` — the
 /// overload annotation the reference reads through
 /// `OptimisticOrigin.optimistic_overload?`.
@@ -11674,6 +11742,12 @@ fn method_overloads(
     enclosing: &[&'static str],
     b: &Builder,
 ) -> Vec<OverloadSignature> {
+    let return_override = md.annotations().iter().any(|annotation| {
+        matches!(
+            annotation,
+            Node::Annotation(a) if is_return_override_directive(a.string().as_str())
+        )
+    });
     let mut out: Vec<OverloadSignature> = Vec::new();
     for overload in md.overloads().iter() {
         let Node::MethodDefinitionOverload(ov) = overload else {
@@ -11731,6 +11805,7 @@ fn method_overloads(
             return_type: retained_param_type(&ft.return_type(), code, ctx, enclosing, b),
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
             return_shape: retained_const_type(&ft.return_type(), ctx, enclosing, b),
+            return_override,
         });
     }
     out

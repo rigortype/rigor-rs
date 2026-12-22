@@ -3401,9 +3401,13 @@ impl<'i> Typer<'i> {
             if let Some(answer) = self.index.core_nil_answer(name, singleton) {
                 return Some(answer);
             }
-            if !singleton {
-                if let Some(rigor_index::RbsConcreteReturn::Literal(Scalar::Bool(answer))) =
-                    self.index.concrete_instance_return(name, "nil?")
+            if !singleton && self.index.instance_declaration(name, "nil?").is_some() {
+                let own_def = self.source.owner_defines(name, "nil?", DefKind::Instance);
+                if let Some(crate::source_index::RbsInstanceAnswer::Return(
+                    rigor_index::RbsConcreteReturn::Literal(Scalar::Bool(answer)),
+                )) = self
+                    .source
+                    .rbs_instance_answer(self.index, name, "nil?", true, own_def)
                 {
                     return Some(answer);
                 }

@@ -1405,6 +1405,255 @@ fn project_sig_nil_literal_return_folds() {
     }
 }
 
+/// rigor-rs#1269: a project-sig class whose RBS definition does not build
+/// (missing include / superclass) has no signature surface on the reference,
+/// so its declared return must not answer ahead of the project body.
+#[test]
+fn unbuildable_project_sig_declines_concrete_return() {
+    let without_coverage = |mut diags: Vec<Diagnostic>| {
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+
+    let label_sig = "class Foo\n  include Missing\n  def label: () -> String\nend\n";
+    let label_src = b"class Foo\n  def label = compute\n  def go = label.squish\nend\n";
+    assert!(
+        without_coverage(run_with_project_sig(
+            "unbuildable-label",
+            label_sig,
+            label_src
+        ))
+        .is_empty(),
+        "an unbuildable signature must not type label as String"
+    );
+    // Falling through to the body keeps the reference's literal typing.
+    let literal_src = b"class Foo\n  def label = \"x\"\n  def go = label.squish\nend\n";
+    let literal = without_coverage(run_with_project_sig(
+        "unbuildable-label-literal",
+        label_sig,
+        literal_src,
+    ));
+    assert_eq!(
+        literal.len(),
+        1,
+        "literal body must still fire, got {literal:?}"
+    );
+    assert_eq!(literal[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(literal[0].message, "undefined method `squish' for \"x\"");
+
+    let pred_sig = "class Foo < Missing::Base\n  def ready?: () -> true\nend\n";
+    let pred_src =
+        b"class Foo\n  def ready? = compute\n  def go\n    return 1 unless ready?\n  end\nend\n";
+    assert!(
+        without_coverage(run_with_project_sig("unbuildable-pred", pred_sig, pred_src)).is_empty(),
+        "an unbuildable predicate signature must not fold the condition"
+    );
+
+    let nil_sig = "class Foo\n  include Missing\n  def nil?: () -> true\nend\n";
+    let nil_src =
+        b"class Foo\n  def nil? = compute\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let nil_diags = without_coverage(run_with_project_sig("unbuildable-nil", nil_sig, nil_src));
+    assert_eq!(
+        nil_diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [CALL_POSSIBLE_NIL_RECEIVER],
+        "unbuildable nil? sig must not fold, got {nil_diags:?}"
+    );
+}
+
+/// rigor-rs#1269 review: an incomplete port ancestor walk (interfaces, class
+/// aliases, module aliases) is not an RBS build failure; the signature still
+/// answers ahead of the project body.
+#[test]
+fn project_sig_interface_and_alias_links_keep_the_signature() {
+    let cases = [
+        (
+            "interface",
+            "interface _Interface\nend\nclass Foo\n  include _Interface\n  def enabled?: () -> bool\n  def label: () -> String\nend\n",
+        ),
+        (
+            "to-s",
+            "class Foo\n  include _ToS\n  def enabled?: () -> bool\n  def label: () -> String\nend\n",
+        ),
+        (
+            "class-alias",
+            "class Base\nend\nclass Base2 = Base\nclass Foo < Base2\n  def enabled?: () -> bool\n  def label: () -> String\nend\n",
+        ),
+        (
+            "module-alias",
+            "module M\nend\nmodule M2 = M\nclass Foo\n  include M2\n  def enabled?: () -> bool\n  def label: () -> String\nend\n",
+        ),
+    ];
+    for (label, rbs) in cases {
+        let bool_src =
+            b"class Foo\n  def enabled? = false\n  def go\n    return 1 if enabled?\n    2\n  end\nend\n";
+        let diags = run_with_project_sig(&format!("{label}-bool"), rbs, bool_src);
+        assert!(
+            !diags.iter().any(|d| d.rule_id == FLOW_ALWAYS_TRUTHY_CONDITION),
+            "{label}: bool signature must stay silent over a literal body, got {diags:?}"
+        );
+
+        let string_src = b"class Foo\n  def label = compute\n  def go = label.squish\nend\n";
+        let diags: Vec<_> = run_with_project_sig(&format!("{label}-string"), rbs, string_src)
+            .into_iter()
+            .filter(|d| d.rule_id != "rbs.coverage.definition-build-failed")
+            .collect();
+        assert_eq!(
+            diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+            [CALL_UNDEFINED_METHOD],
+            "{label}: String signature must still fire, got {diags:?}"
+        );
+        assert!(diags[0].message.contains("for String"), "got {diags:?}");
+    }
+}
+
+/// rigor-rs#1269 review: an unbuildable module still reaches the reference's
+/// `Nominal[Object]` fallback for Object/Kernel names.
+#[test]
+fn unbuildable_module_keeps_object_fallback() {
+    let rbs = "module Foo\n  include Missing\nend\n";
+    let src = b"module Foo\n  def hash = \"x\"\n  def to_s = 1\n  def go\n    hash.abs\n    to_s.squeeze\n  end\nend\n";
+    let diags: Vec<_> = run_with_project_sig("unbuildable-module-object", rbs, src)
+        .into_iter()
+        .filter(|d| d.rule_id != "rbs.coverage.definition-build-failed")
+        .collect();
+    assert!(
+        diags.is_empty(),
+        "unbuildable module must keep the Object fallback, got {diags:?}"
+    );
+}
+
+/// rigor-rs#1269: a nearer `alias` in the RBS wins over an inherited `def`
+/// of the same name; an inherited def must not shadow the class's own alias.
+#[test]
+fn nearer_rbs_alias_shadows_inherited_def() {
+    let alias_sig = "class Base\n  def title: () -> String\nend\nclass Foo < Base\n  def heading: () -> Symbol\n  alias title heading\nend\n";
+    let alias_src =
+        b"class Foo < Base\n  def title = heading\n  def heading = compute\n  def go = title.to_proc\nend\n";
+    assert!(
+        run_with_project_sig("alias-title", alias_sig, alias_src).is_empty(),
+        "a nearer alias must answer Symbol, not the inherited String"
+    );
+
+    let to_s_sig = "class Base\n  def to_s: () -> String\nend\nclass Foo < Base\n  def label: () -> Symbol\n  alias to_s label\nend\n";
+    let to_s_src =
+        b"class Foo < Base\n  def to_s = label\n  def label = compute\n  def go = to_s.to_proc\nend\n";
+    assert!(
+        run_with_project_sig("alias-to-s", to_s_sig, to_s_src).is_empty(),
+        "a nearer alias must answer Symbol, not the inherited String"
+    );
+
+    let nil_sig = "class Base\n  def nil?: () -> false\nend\nclass Foo < Base\n  def yes: () -> true\n  alias nil? yes\nend\n";
+    let nil_src = b"class Foo < Base\n  def nil? = yes\n  def yes = compute\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("alias-nil", nil_sig, nil_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [FLOW_ALWAYS_TRUTHY_CONDITION],
+        "alias nil? -> true must fold falsey, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("always falsey"), "got {diags:?}");
+}
+
+/// rigor-rs#1269: an inherited project-sig `nil?` yields to the class's own
+/// `def nil?` (body-typed), while an absent own def still inherits the sig.
+#[test]
+fn inherited_project_sig_nil_question_yields_to_own_def() {
+    let rbs = "class Base\n  def nil?: () -> false\nend\nclass Foo < Base\nend\n";
+    let compute_src = b"class Foo < Base\n  def nil? = compute\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("inherited-nil-compute", rbs, compute_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [CALL_POSSIBLE_NIL_RECEIVER],
+        "own def nil? must win over inherited sig, got {diags:?}"
+    );
+
+    let literal_src = b"class Foo < Base\n  def nil? = true\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("inherited-nil-literal", rbs, literal_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [FLOW_ALWAYS_TRUTHY_CONDITION],
+        "literal body true must fold falsey, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("always falsey"), "got {diags:?}");
+
+    let inherited_src = b"class Foo < Base\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("inherited-nil-sig", rbs, inherited_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [FLOW_ALWAYS_TRUTHY_CONDITION],
+        "inherited sig without an own def still folds, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("always truthy"), "got {diags:?}");
+}
+
+/// rigor-rs#1269: a member-level `%a{rigor:v1:return: …}` override replaces
+/// the declared return; the port declines rather than folding the declared
+/// literal (`nil? -> true` under a `return: String` override must not fire
+/// always-truthy).
+#[test]
+fn return_override_annotation_declines_concrete_nil_return() {
+    let rbs = "class Foo\n  %a{rigor:v1:return: String}\n  def nil?: () -> true\nend\n";
+    let src =
+        b"class Foo\n  def nil? = compute\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("return-override-nil", rbs, src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [CALL_POSSIBLE_NIL_RECEIVER],
+        "return override must decline the declared true, got {diags:?}"
+    );
+}
+
+/// rigor-rs#1269 review: the directive requires whitespace after the colon
+/// and is not carried through an `alias` member.
+#[test]
+fn return_override_annotation_requires_space_and_skips_alias() {
+    let no_space = "class Foo\n  %a{rigor:v1:return:Symbol}\n  def label: () -> String\nend\n";
+    let src = b"class Foo\n  def label = compute\n  def go = label.squish\nend\n";
+    let diags = run_with_project_sig("return-override-no-space", no_space, src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [CALL_UNDEFINED_METHOD],
+        "a no-space directive must keep the declared String, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("for String"), "got {diags:?}");
+
+    let alias = "class Foo\n  %a{rigor:v1:return: String}\n  def q: () -> true\n  alias nil? q\nend\n";
+    let alias_src =
+        b"class Foo\n  def nil? = compute\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("return-override-alias", alias, alias_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [FLOW_ALWAYS_TRUTHY_CONDITION],
+        "an alias must keep the declared true, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("always falsey"), "got {diags:?}");
+}
+
+/// rigor-rs#1269 must-still-fire controls: a buildable signature still answers
+/// ahead of the body.
+#[test]
+fn concrete_rbs_return_must_still_fire() {
+    let label_sig = "class Foo\n  def label: () -> String\nend\n";
+    let label_src = b"class Foo\n  def label = compute\n  def go = label.squish\nend\n";
+    let diags = run_with_project_sig("control-label", label_sig, label_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [CALL_UNDEFINED_METHOD],
+        "buildable String return must still fire, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("for String"), "got {diags:?}");
+
+    let nil_sig = "class Foo\n  def nil?: () -> false\nend\n";
+    let nil_src =
+        b"class Foo\n  def nil? = compute\n  def go\n    y = 1 if !nil?\n    y.succ\n  end\nend\n";
+    let diags = run_with_project_sig("control-nil", nil_sig, nil_src);
+    assert_eq!(
+        diags.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [FLOW_ALWAYS_TRUTHY_CONDITION],
+        "buildable false nil? must still fold truthy, got {diags:?}"
+    );
+    assert!(diags[0].message.contains("always truthy"), "got {diags:?}");
+}
+
 /// rigor-rs#1253: an absolute `::Name` return keeps its root spelling, while
 /// a relative name still resolves through the enclosing namespace.
 #[test]
