@@ -1393,6 +1393,16 @@ enum SurfaceKind {
     SelfType,
 }
 
+/// Mutable state of one `qualified_ancestors` walk.
+#[derive(Default)]
+struct QualifiedWalk {
+    order: Vec<&'static str>,
+    seen: HashSet<&'static str>,
+    on_stack: HashSet<&'static str>,
+    checked: HashSet<&'static str>,
+    ok: bool,
+}
+
 impl CoreData {
     /// Build from the real RBS universe (the reference's default: ALL of
     /// `core/*.rbs` ⊕ the `DEFAULT_LIBRARIES` stdlib set). Never panics: any
@@ -3235,12 +3245,22 @@ impl CoreData {
             for &module in &entry.extends {
                 // `extend M` folds M's INSTANCE methods into this class object,
                 // so an M whose instance definition does not build truncates the
-                // singleton surface just as an unloaded M does.
+                // singleton surface just as an unloaded M does. `singleton_ancestors`
+                // recurses `instance_ancestors(M)`, so an unbuildable self-type
+                // (cycle / missing target) truncates it too.
                 if self
                     .classes
                     .get(module)
                     .is_none_or(|m| m.instance_unbuildable && !m.instance_def_nil)
                 {
+                    complete = false;
+                }
+                let q = if self.qualified.contains_key(module) {
+                    Some(module)
+                } else {
+                    self.resolve_short_unambiguous(module)
+                };
+                if q.is_some_and(|q| !self.qualified_ancestors(q).1) {
                     complete = false;
                 }
             }
@@ -4208,15 +4228,169 @@ impl CoreData {
     }
 
     fn qualified_ancestors(&self, qname: &str) -> (Vec<&'static str>, bool) {
-        let mut order: Vec<&'static str> = Vec::new();
         let Some((&start, _)) = self.qualified.get_key_value(qname) else {
-            return (order, false);
+            return (Vec::new(), false);
         };
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut on_stack: HashSet<&'static str> = HashSet::new();
+        let mut walk = QualifiedWalk { ok: true, ..Default::default() };
+        self.collect_qualified(start, &mut walk, true);
+        (walk.order, walk.ok)
+    }
+
+    /// The class/module self-type targets `RBS::DefinitionBuilder::AncestorBuilder#instance_ancestors`
+    /// recurses into for a MODULE entry: its declared non-interface self-types,
+    /// or the implicit `Object` self-type when none is written. Interfaces are
+    /// skipped (`mod.name.class?` is false there). A project-introduced module
+    /// whose written self-type is not buildable (`NoSelfTypeFoundError` and
+    /// kin) or does not resolve answers `None`, which every caller treats as an
+    /// incomplete/failed build.
+    fn qualified_self_type_links(
+        &self,
+        key: &'static str,
+        entry: &ClassEntry,
+    ) -> Option<Vec<&'static str>> {
+        if !entry.is_module {
+            return Some(Vec::new());
+        }
+        let project = self.qualified_project_sig_classes.contains(key);
+        if project
+            && entry
+                .self_types_written
+                .iter()
+                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
+        {
+            return None;
+        }
+        if entry.self_types_written.is_empty() {
+            let mut links = Vec::new();
+            if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                links.push(object);
+            }
+            return Some(links);
+        }
+        let mut links = Vec::new();
+        for (w, ctx) in &entry.self_types_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                continue;
+            }
+            match self.resolve_written_ref(w, ctx) {
+                Some(target) if self.qualified.contains_key(target) => {
+                    if !links.contains(&target) {
+                        links.push(target);
+                    }
+                }
+                _ if project => return None,
+                _ => {}
+            }
+        }
+        Some(links)
+    }
+
+    /// Whether the reference's `instance_ancestors(key)` completes without
+    /// raising, used for a module's self-type target. Mirrors the reference's
+    /// recursion order (superclass, self-types, includes, prepends), sharing
+    /// `on_stack` with the enclosing `collect_qualified` walk so a back edge to
+    /// the including class/module is the reference's `RecursiveAncestorError`.
+    /// `main_seen` is the enclosing walk's completed set (the reference's
+    /// `instance_ancestors_cache`); `checked` memoises this side walk's own
+    /// successful targets without adding them to the method-resolution order.
+    fn qualified_instance_ancestors_ok(
+        &self,
+        key: &'static str,
+        at_start: bool,
+        on_stack: &mut HashSet<&'static str>,
+        checked: &mut HashSet<&'static str>,
+        main_seen: &HashSet<&'static str>,
+    ) -> bool {
+        if on_stack.contains(key) {
+            return false;
+        }
+        if main_seen.contains(key) || checked.contains(key) {
+            return true;
+        }
+        let Some(entry) = self.qualified.get(key) else {
+            return false;
+        };
+        if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
+            return false;
+        }
+        on_stack.insert(key);
         let mut ok = true;
-        self.collect_qualified(start, &mut order, &mut seen, &mut on_stack, &mut ok, true);
-        (order, ok)
+        if !entry.is_module && key != "BasicObject" {
+            match &entry.superclass_written {
+                Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
+                    Some(s) if self.qualified.get(s).is_some_and(|e| !e.is_module) => {
+                        ok = self.qualified_instance_ancestors_ok(
+                            s, false, on_stack, checked, main_seen,
+                        );
+                    }
+                    _ => ok = false,
+                },
+                None => {
+                    if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                        ok = self.qualified_instance_ancestors_ok(
+                            object, false, on_stack, checked, main_seen,
+                        );
+                    }
+                }
+            }
+        }
+        if ok && entry.is_module {
+            match self.qualified_self_type_links(key, entry) {
+                Some(links) => {
+                    for target in links {
+                        if !self.qualified_instance_ancestors_ok(
+                            target, true, on_stack, checked, main_seen,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                None => ok = false,
+            }
+        }
+        if ok {
+            for (w, ctx) in &entry.includes_written {
+                match self.resolve_written_ref(w, ctx) {
+                    Some(m) if self.qualified.get(m).is_some_and(|e| e.is_module) => {
+                        if !self.qualified_instance_ancestors_ok(
+                            m, false, on_stack, checked, main_seen,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            for (w, ctx) in &entry.prepends_written {
+                match self.resolve_written_ref(w, ctx) {
+                    Some(m) if self.qualified.get(m).is_some_and(|e| e.is_module) => {
+                        if !self.qualified_instance_ancestors_ok(
+                            m, false, on_stack, checked, main_seen,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        on_stack.remove(key);
+        if ok {
+            checked.insert(key);
+        }
+        ok
     }
 
     /// `on_stack` holds the entries whose walk is still open: revisiting one
@@ -4224,25 +4398,25 @@ impl CoreData {
     /// `class B < A`, `M1 ⇄ M2`) — which the reference's ancestor builder
     /// rejects with `RBS::RecursiveAncestorError` (upstream v0.4.7 #2573:
     /// the class reads `Dynamic[top]`), so the chain is incomplete. A plain
-    /// revisit (`seen`, not on the stack) is a diamond and stays legal.
+    /// revisit (`seen`, not on the stack) is a diamond and stays legal. A
+    /// module's class-like self-type is recursed the same way (including the
+    /// implicit `Object` self-type), so a self-type cycle or an unbuildable
+    /// self-type target also makes the chain incomplete.
     fn collect_qualified(
         &self,
         key: &'static str,
-        order: &mut Vec<&'static str>,
-        seen: &mut HashSet<&'static str>,
-        on_stack: &mut HashSet<&'static str>,
-        ok: &mut bool,
+        walk: &mut QualifiedWalk,
         at_start: bool,
     ) {
-        if !*ok {
+        if !walk.ok {
             return;
         }
-        if on_stack.contains(key) {
-            *ok = false;
+        if walk.on_stack.contains(key) {
+            walk.ok = false;
             return;
         }
         let Some(entry) = self.qualified.get(key) else {
-            *ok = false;
+            walk.ok = false;
             return;
         };
         // An unbuildable instance definition has no known surface (its tables
@@ -4256,75 +4430,83 @@ impl CoreData {
         // still inconclusive — `qualified_ancestors("Hash")` must not stand
         // behind `h.zzz`.
         if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
-            *ok = false;
+            walk.ok = false;
             return;
         }
-        // A project module whose self-type clause cannot build collapses the
-        // definition on the reference (`RBS::NoSelfTypeFoundError` and kin),
-        // so its surface — and every includer's — is inconclusive rather than
-        // proven-empty. Restricted to project-introduced entries: the bundled
-        // surface uses self-type shapes this slice does not fully elaborate.
-        if self.qualified_project_sig_classes.contains(key)
-            && entry
-                .self_types_written
-                .iter()
-                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
-        {
-            *ok = false;
+        if !walk.seen.insert(key) {
             return;
         }
-        if !seen.insert(key) {
-            return;
+        walk.on_stack.insert(key);
+        if entry.is_module {
+            let mut self_ok = true;
+            match self.qualified_self_type_links(key, entry) {
+                Some(links) => {
+                    for target in links {
+                        if !self.qualified_instance_ancestors_ok(
+                            target,
+                            true,
+                            &mut walk.on_stack,
+                            &mut walk.checked,
+                            &walk.seen,
+                        ) {
+                            self_ok = false;
+                            break;
+                        }
+                    }
+                }
+                None => self_ok = false,
+            }
+            if !self_ok {
+                walk.on_stack.remove(key);
+                walk.ok = false;
+                return;
+            }
         }
-        on_stack.insert(key);
-        self.collect_qualified_edges(key, entry, order, seen, on_stack, ok);
-        on_stack.remove(key);
+        self.collect_qualified_edges(key, entry, walk);
+        walk.on_stack.remove(key);
     }
 
     fn collect_qualified_edges(
         &self,
         key: &'static str,
         entry: &ClassEntry,
-        order: &mut Vec<&'static str>,
-        seen: &mut HashSet<&'static str>,
-        on_stack: &mut HashSet<&'static str>,
-        ok: &mut bool,
+        walk: &mut QualifiedWalk,
     ) {
         // See `collect`: a PREPENDED module precedes the prepending class.
         for (w, ctx) in &entry.prepends_written {
             match self.resolve_written_ref(w, ctx) {
                 Some(m) => {
                     if self.qualified.get(m).is_some_and(|e| !e.is_module) {
-                        *ok = false;
+                        walk.ok = false;
                         return;
                     }
-                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                    self.collect_qualified(m, walk, false);
                 }
                 None => {
-                    *ok = false;
+                    walk.ok = false;
                     return;
                 }
             }
-            if !*ok {
+            if !walk.ok {
                 return;
             }
         }
-        order.push(key);
+        walk.order.push(key);
         for (w, ctx) in &entry.includes_written {
             match self.resolve_written_ref(w, ctx) {
                 Some(m) => {
                     if self.qualified.get(m).is_some_and(|e| !e.is_module) {
-                        *ok = false;
+                        walk.ok = false;
                         return;
                     }
-                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                    self.collect_qualified(m, walk, false);
                 }
                 None => {
-                    *ok = false;
+                    walk.ok = false;
                     return;
                 }
             }
-            if !*ok {
+            if !walk.ok {
                 return;
             }
         }
@@ -4332,7 +4514,7 @@ impl CoreData {
             Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
                 Some(s) => Some(s),
                 None => {
-                    *ok = false;
+                    walk.ok = false;
                     return;
                 }
             },
@@ -4345,10 +4527,10 @@ impl CoreData {
             // made this reachable: a synthesized `module` namespace stub can
             // sit where a project `< X` points.
             if self.qualified.get(s).is_some_and(|e| e.is_module) {
-                *ok = false;
+                walk.ok = false;
                 return;
             }
-            self.collect_qualified(s, order, seen, on_stack, ok, false);
+            self.collect_qualified(s, walk, false);
         }
     }
 
@@ -5014,7 +5196,22 @@ impl CoreData {
             exacts.into_iter().fold(BuildStatus::Builds, better)
         }
 
-        fn status_at(
+        fn primary_decl_file(
+            data: &CoreData,
+            tracking: &DefinitionTracking,
+            qual: &'static str,
+        ) -> Option<&'static str> {
+            if !data.qualified_project_sig_classes.contains(qual) {
+                return None;
+            }
+            tracking
+                .decl_super_file
+                .get(qual)
+                .or_else(|| tracking.decl_first_file.get(qual))
+                .copied()
+        }
+
+        fn instance_status_at(
             data: &CoreData,
             qual: &'static str,
             tracking: &DefinitionTracking,
@@ -5025,44 +5222,146 @@ impl CoreData {
                 return status.clone();
             }
             if !stack.insert(qual) {
-                // RecursiveAncestorError is a real reference failure, but its
-                // exact member/location tuple is outside this slice.
-                return BuildStatus::Unsupported;
+                // `RBS::RecursiveAncestorError` carries no member; its location
+                // is the repeated class's `primary_decl` (the first declaration
+                // with a superclass, else the first declaration). Only a
+                // project-introduced class's primary declaration file is
+                // reconstructed exactly; anything else declines the row.
+                return match primary_decl_file(data, tracking, qual) {
+                    Some(file) => BuildStatus::Exact {
+                        error_class: "RBS::RecursiveAncestorError",
+                        member: None,
+                        files: vec![file],
+                    },
+                    None => BuildStatus::Unsupported,
+                };
             }
             let mut status = direct_status(data, qual, tracking);
             if matches!(status, BuildStatus::Builds) {
                 // A definition build fails with the first failing ancestor's
                 // exception. Propagate the tuple unchanged; importantly, its
-                // files remain the ancestor declaration's files.
+                // files remain the ancestor declaration's files. The reference
+                // recurses superclass, module self-types (including the
+                // implicit `Object`), includes, prepends.
                 let mut links: Vec<&'static str> = Vec::new();
                 if let Some(entry) = data.qualified.get(qual) {
                     if let Some((w, ctx)) = &entry.superclass_written {
                         if let Some(target) = data.resolve_written_ref(w, ctx) {
                             links.push(target);
                         }
+                    } else if !entry.is_module && qual != "BasicObject" {
+                        if let Some((&object, _)) = data.qualified.get_key_value("Object") {
+                            links.push(object);
+                        }
                     }
-                    for (w, ctx) in entry
-                        .includes_written
-                        .iter()
-                        .chain(&entry.prepends_written)
-                        .chain(&entry.extends_written)
-                    {
+                    if entry.is_module {
+                        if entry.self_types_written.is_empty() {
+                            if let Some((&object, _)) = data.qualified.get_key_value("Object") {
+                                links.push(object);
+                            }
+                        } else {
+                            for (w, ctx) in &entry.self_types_written {
+                                let leaf = w.rsplit("::").next().unwrap_or(w);
+                                if leaf.starts_with('_') {
+                                    continue;
+                                }
+                                if let Some(target) = data.resolve_written_ref(w, ctx) {
+                                    if data.qualified.contains_key(target) {
+                                        links.push(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (w, ctx) in &entry.includes_written {
+                        if let Some(target) = data.resolve_written_ref(w, ctx) {
+                            links.push(target);
+                        }
+                    }
+                    for (w, ctx) in &entry.prepends_written {
                         if let Some(target) = data.resolve_written_ref(w, ctx) {
                             links.push(target);
                         }
                     }
                 }
                 for target in links {
-                    if target == qual {
-                        status = better(status, BuildStatus::Unsupported);
-                        continue;
-                    }
-                    let inherited = status_at(data, target, tracking, memo, stack);
+                    let inherited = instance_status_at(data, target, tracking, memo, stack);
                     status = better(status, inherited);
                 }
             }
             stack.remove(&qual);
-            memo.insert(qual, status.clone());
+            // A cycle's location is relative to the traversal entry, so its
+            // exact tuple must not be shared across roots (the reference's
+            // failed builds are never cached either).
+            let root_dependent = matches!(
+                &status,
+                BuildStatus::Exact { error_class, .. }
+                    if *error_class == "RBS::RecursiveAncestorError"
+            );
+            if !root_dependent {
+                memo.insert(qual, status.clone());
+            }
+            status
+        }
+
+        /// The singleton-side failure the reference reports for `qual`:
+        /// `build_singleton0` calls `build_instance(qual)`, so the instance
+        /// failure always rides along, and `singleton_ancestors` recurses
+        /// `instance_ancestors` for each extended module on the singleton
+        /// superclass chain. That recursion uses a fresh build stack (only
+        /// `Singleton(owner)` is on it, which `instance_ancestors` ignores), so
+        /// an extended module's implicit `Object` self-type is not a cycle
+        /// with the owner's instance chain.
+        fn singleton_status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+        ) -> BuildStatus {
+            let mut status = instance_status_at(
+                data,
+                qual,
+                tracking,
+                memo,
+                &mut HashSet::new(),
+            );
+            if !matches!(status, BuildStatus::Builds) {
+                return status;
+            }
+            let mut seen = HashSet::new();
+            let mut cur = Some(qual);
+            while let Some(key) = cur {
+                if !seen.insert(key) {
+                    break;
+                }
+                let Some(entry) = data.qualified.get(key) else {
+                    break;
+                };
+                for (w, ctx) in &entry.extends_written {
+                    if let Some(target) = data.resolve_written_ref(w, ctx) {
+                        if data.qualified.get(target).is_some_and(|e| e.is_module) {
+                            let inherited = instance_status_at(
+                                data,
+                                target,
+                                tracking,
+                                memo,
+                                &mut HashSet::new(),
+                            );
+                            status = better(status, inherited);
+                        }
+                    }
+                }
+                if entry.is_module {
+                    break;
+                }
+                cur = match &entry.superclass_written {
+                    Some((w, ctx)) => data.resolve_written_ref(w, ctx),
+                    None if key != "BasicObject" => {
+                        data.qualified.get_key_value("Object").map(|(&k, _)| k)
+                    }
+                    None => None,
+                };
+            }
             status
         }
 
@@ -5085,8 +5384,7 @@ impl CoreData {
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
         for qual in candidates {
-            let mut stack = HashSet::new();
-            match status_at(self, qual, tracking, &mut memo, &mut stack) {
+            match singleton_status_at(self, qual, tracking, &mut memo) {
                 BuildStatus::Exact { error_class, member, mut files } => {
                     files.sort_unstable();
                     files.dedup();
@@ -6315,6 +6613,35 @@ impl CoreData {
         if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
             *complete = false;
         }
+        // A project module whose self-type clause fails to build, or whose
+        // class-like self-type target has an unbuildable instance chain,
+        // collapses its own definition and every includer's on the reference
+        // (`NoSelfTypeFoundError` / `RecursiveAncestorError`). The short walk
+        // covers the core-id dispatch path (`String.new.foo`); the qualified
+        // path does the same in `collect_qualified`.
+        if entry.is_module && self.qualified_project_sig_classes.contains(key) {
+            if entry
+                .self_types_written
+                .iter()
+                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
+            {
+                *complete = false;
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    if leaf.starts_with('_') {
+                        continue;
+                    }
+                    if let Some(target) = self.resolve_written_ref(w, ctx) {
+                        if !self.qualified_ancestors(target).1 {
+                            *complete = false;
+                        }
+                    } else {
+                        *complete = false;
+                    }
+                }
+            }
+        }
         // PREPENDED modules sit AHEAD of the class in Ruby's MRO, so they are
         // pushed before it — a `prepend`ed definition wins first-definer-wins
         // over the class's own. (`seen` already holds `key`, so a module that
@@ -6977,6 +7304,13 @@ struct DefinitionTracking {
     /// Issue #1105: classes whose definition build fails in a shape this
     /// slice detects but cannot print (the run-level row declines on them).
     structural_unsupported: HashSet<&'static str>,
+    /// First project/collection declaration file of each class/module, and the
+    /// first one carrying a superclass clause. `RBS::Environment::ClassEntry`
+    /// picks `primary_decl` as the first declaration with a superclass (else
+    /// the first declaration); `RecursiveAncestorError`'s location is that
+    /// declaration's file.
+    decl_first_file: HashMap<&'static str, &'static str>,
+    decl_super_file: HashMap<&'static str, &'static str>,
 }
 
 /// Issue #1105: where a project-phase type application sits. RBS checks the
@@ -7844,6 +8178,34 @@ impl Builder {
         links
     }
 
+    /// The links `health_failed` closes over: the instance ancestor links
+    /// (`superclass` / `include` / `prepend`) plus a module's class-like
+    /// self-types — or its implicit `Object` self-type when none is written —
+    /// which `RBS::DefinitionBuilder::AncestorBuilder#instance_ancestors`
+    /// recurses into (`mod.name.class?`; interfaces are skipped). A missing
+    /// self-type answers `None`, which reads as a failed build.
+    fn health_failure_links(&self, key: &'static str) -> Vec<Option<&'static str>> {
+        let mut links = self.health_links(key);
+        let Some(entry) = self.qualified.get(key) else {
+            return links;
+        };
+        if !entry.is_module {
+            return links;
+        }
+        if entry.self_types_written.is_empty() {
+            links.push(self.qualified.get_key_value("Object").map(|(&k, _)| k));
+        } else {
+            for (w, ctx) in &entry.self_types_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                if leaf.starts_with('_') {
+                    continue;
+                }
+                links.push(self.resolve_type_name_rbs(w, ctx));
+            }
+        }
+        links
+    }
+
     fn health_failed(
         &self,
         key: &'static str,
@@ -7858,7 +8220,7 @@ impl Builder {
             return true;
         }
         let failed = direct.contains(key) || {
-            self.health_links(key).into_iter().any(|l| match l {
+            self.health_failure_links(key).into_iter().any(|l| match l {
                 Some(t) if self.qualified.contains_key(t) => {
                     self.health_failed(t, direct, memo, stack)
                 }
@@ -8135,6 +8497,12 @@ impl Builder {
         // context a NESTED decl within its members will qualify against.
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
+        if let Some(file) = self.current_definition_file() {
+            self.definition_tracking.decl_first_file.entry(qual).or_insert(file);
+            if c.super_class().is_some() {
+                self.definition_tracking.decl_super_file.entry(qual).or_insert(file);
+            }
+        }
         if let Some((written, ctx)) = &entry.superclass_written {
             if let Some(sc) = c.super_class() {
                 self.track_type_app(
@@ -8212,6 +8580,9 @@ impl Builder {
         }
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
+        if let Some(file) = self.current_definition_file() {
+            self.definition_tracking.decl_first_file.entry(qual).or_insert(file);
+        }
         for st in m.self_types().iter() {
             if let Node::ModuleSelf(ms) = st {
                 if let Some(w) = written_ref_ctx(ctx, &ms.name()) {
