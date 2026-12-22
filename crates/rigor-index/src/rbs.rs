@@ -5145,6 +5145,7 @@ impl CoreData {
             data: &CoreData,
             qual: &'static str,
             tracking: &DefinitionTracking,
+            singleton: bool,
         ) -> BuildStatus {
             let Some(entry) = data.qualified.get(qual) else {
                 return BuildStatus::Builds;
@@ -5164,7 +5165,8 @@ impl CoreData {
 
             // A member redeclared in project signatures, or an overloading
             // reopen with no original. The member spelling is absolute in the
-            // reference (`::Foo#x` / `::Foo.x`).
+            // reference (`::Foo#x` / `::Foo.x`). Each side validates only its
+            // own member table: `def self.x` fails the singleton build alone.
             let member_detail = |key: MemberKey, error_class: &'static str| {
                 let (class, name, single) = key;
                 let member = intern(&format!(
@@ -5178,7 +5180,7 @@ impl CoreData {
                 }
             };
             for &key in &tracking.duplicate_keys {
-                if key.0 == qual {
+                if key.0 == qual && key.2 == singleton {
                     if tracking.duplicate_exact_keys.contains(&key) {
                         exacts.push(member_detail(key, "RBS::DuplicatedMethodDefinitionError"));
                     } else {
@@ -5187,52 +5189,121 @@ impl CoreData {
                 }
             }
             for &key in &tracking.invalid_overload_keys {
-                if key.0 == qual {
+                if key.0 == qual && key.2 == singleton {
                     exacts.push(member_detail(key, "RBS::InvalidOverloadMethodError"));
                 }
             }
 
-            // Explicit superclass clauses. Multiple distinct resolved targets
-            // are a superclass mismatch; one unresolvable target is the
-            // missing-superclass failure; a module target is inherit-module.
-            if let Some(clauses) = tracking.superclass_clauses.get(qual) {
-                let mut resolved: Vec<&'static str> = Vec::new();
-                for clause in clauses {
-                    if let Some(target) = data.resolve_written_ref(clause.written, &clause.ctx) {
-                        if !resolved.contains(&target) {
-                            resolved.push(target);
+            // Explicit superclass clauses, module self-types and
+            // `include`/`prepend` are instance-side: `build_instance` walks
+            // `instance_ancestors` and never `build_singleton`.
+            if !singleton {
+                // Multiple distinct resolved targets are a superclass
+                // mismatch; one unresolvable target is the missing-superclass
+                // failure; a module target is inherit-module.
+                if let Some(clauses) = tracking.superclass_clauses.get(qual) {
+                    let mut resolved: Vec<&'static str> = Vec::new();
+                    for clause in clauses {
+                        if let Some(target) =
+                            data.resolve_written_ref(clause.written, &clause.ctx)
+                        {
+                            if !resolved.contains(&target) {
+                                resolved.push(target);
+                            }
+                        }
+                    }
+                    if resolved.len() > 1 {
+                        let mut files: Vec<&'static str> =
+                            clauses.iter().map(|c| c.file).collect();
+                        files.sort_unstable();
+                        files.dedup();
+                        exacts.push(BuildStatus::Exact {
+                            error_class: "RBS::SuperclassMismatchError",
+                            member: Some(intern(&format!("::{qual}"))),
+                            files,
+                        });
+                    } else if let Some(clause) = clauses.first() {
+                        match data.resolve_written_ref(clause.written, &clause.ctx) {
+                            None => {
+                                if data.type_name_known(clause.written, &clause.ctx) {
+                                    // A declared alias/interface/wrong-kind shape
+                                    // is not the missing-name error this slice prints.
+                                    unsupported = true;
+                                } else {
+                                    exacts.push(BuildStatus::Exact {
+                                        error_class: "RBS::NoSuperclassFoundError",
+                                        member: Some(clause.written),
+                                        files: vec![clause.file],
+                                    });
+                                }
+                            }
+                            Some(target)
+                                if data
+                                    .qualified
+                                    .get(target)
+                                    .is_some_and(|e| e.is_module) =>
+                            {
+                                exacts.push(BuildStatus::Exact {
+                                    error_class: "RBS::InheritModuleError",
+                                    member: None,
+                                    files: vec![clause.file],
+                                });
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
-                if resolved.len() > 1 {
-                    let mut files: Vec<&'static str> =
-                        clauses.iter().map(|c| c.file).collect();
-                    files.sort_unstable();
-                    files.dedup();
-                    exacts.push(BuildStatus::Exact {
-                        error_class: "RBS::SuperclassMismatchError",
-                        member: Some(intern(&format!("::{qual}"))),
-                        files,
-                    });
-                } else if let Some(clause) = clauses.first() {
-                    match data.resolve_written_ref(clause.written, &clause.ctx) {
-                        None => {
+
+                // A module self-type must resolve to a buildable
+                // class/module or interface. `self_type_buildable` already
+                // models that acceptance; only a wholly undeclared name is
+                // the exact NoSelfTypeFoundError.
+                if let Some(clauses) = tracking.selftype_clauses.get(qual) {
+                    for clause in clauses {
+                        if !data.self_type_buildable(clause.written, &clause.ctx) {
                             if data.type_name_known(clause.written, &clause.ctx) {
-                                // A declared alias/interface/wrong-kind shape
-                                // is not the missing-name error this slice prints.
                                 unsupported = true;
                             } else {
                                 exacts.push(BuildStatus::Exact {
-                                    error_class: "RBS::NoSuperclassFoundError",
+                                    error_class: "RBS::NoSelfTypeFoundError",
                                     member: Some(clause.written),
                                     files: vec![clause.file],
                                 });
                             }
                         }
-                        Some(target) if data.qualified.get(target).is_some_and(|e| e.is_module) => {
+                    }
+                }
+            }
+
+            // Mixins are split by side: `include`/`prepend` are instance-side
+            // (`instance_ancestors`), while `extend` is singleton-side
+            // (`one_singleton_ancestors`). Only the instance half recurses
+            // through mixin and self-type links.
+            let mixin_table = if singleton {
+                &tracking.extend_clauses
+            } else {
+                &tracking.mixin_clauses
+            };
+            if let Some(clauses) = mixin_table.get(qual) {
+                for clause in clauses {
+                    match data.resolve_written_ref(clause.written, &clause.ctx) {
+                        None => {
+                            if data.type_name_known(clause.written, &clause.ctx) {
+                                unsupported = true;
+                            } else {
+                                exacts.push(BuildStatus::Exact {
+                                    error_class: "RBS::NoMixinFoundError",
+                                    member: Some(clause.written),
+                                    files: vec![clause.file],
+                                });
+                            }
+                        }
+                        Some(target)
+                            if data.qualified.get(target).is_some_and(|e| !e.is_module) =>
+                        {
                             exacts.push(BuildStatus::Exact {
-                                error_class: "RBS::InheritModuleError",
-                                member: None,
+                                error_class: "RBS::MixinClassError",
+                                member: Some(intern(&format!("::{qual}"))),
                                 files: vec![clause.file],
                             });
                         }
@@ -5241,61 +5312,9 @@ impl CoreData {
                 }
             }
 
-            // A module self-type must resolve to a buildable class/module or
-            // interface. `self_type_buildable` already models that acceptance;
-            // only a wholly undeclared name is the exact NoSelfTypeFoundError.
-            if let Some(clauses) = tracking.selftype_clauses.get(qual) {
-                for clause in clauses {
-                    if !data.self_type_buildable(clause.written, &clause.ctx) {
-                        if data.type_name_known(clause.written, &clause.ctx) {
-                            unsupported = true;
-                        } else {
-                            exacts.push(BuildStatus::Exact {
-                                error_class: "RBS::NoSelfTypeFoundError",
-                                member: Some(clause.written),
-                                files: vec![clause.file],
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Mixins. `extend` is singleton-side, but `.new` itself demands
-            // the singleton definition, so the constant-receiver demand scan
-            // can use the union without side precision.
-            for table in [&tracking.mixin_clauses, &tracking.extend_clauses] {
-                if let Some(clauses) = table.get(qual) {
-                    for clause in clauses {
-                        match data.resolve_written_ref(clause.written, &clause.ctx) {
-                            None => {
-                                if data.type_name_known(clause.written, &clause.ctx) {
-                                    unsupported = true;
-                                } else {
-                                    exacts.push(BuildStatus::Exact {
-                                        error_class: "RBS::NoMixinFoundError",
-                                        member: Some(clause.written),
-                                        files: vec![clause.file],
-                                    });
-                                }
-                            }
-                            Some(target)
-                                if data.qualified.get(target).is_some_and(|e| !e.is_module) =>
-                            {
-                                exacts.push(BuildStatus::Exact {
-                                    error_class: "RBS::MixinClassError",
-                                    member: Some(intern(&format!("::{qual}"))),
-                                    files: vec![clause.file],
-                                });
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
-            }
-
             // rigor-rs#1105: a failure shape this slice detects (for the
             // witnesses) but cannot print.
-            if tracking.structural_unsupported.contains(qual) {
+            if tracking.structural_unsupported.contains(&(qual, singleton)) {
                 unsupported = true;
             }
 
@@ -5345,7 +5364,7 @@ impl CoreData {
                     None => BuildStatus::Unsupported,
                 };
             }
-            let mut status = direct_status(data, qual, tracking);
+            let mut status = direct_status(data, qual, tracking, false);
             if matches!(status, BuildStatus::Builds) {
                 // A definition build fails with the first failing ancestor's
                 // exception. Propagate the tuple unchanged; importantly, its
@@ -5422,12 +5441,13 @@ impl CoreData {
 
         /// The singleton-side failure the reference reports for `qual`:
         /// `build_singleton0` calls `build_instance(qual)`, so the instance
-        /// failure always rides along, and `singleton_ancestors` recurses
-        /// `instance_ancestors` for each extended module on the singleton
-        /// superclass chain. That recursion uses a fresh build stack (only
-        /// `Singleton(owner)` is on it, which `instance_ancestors` ignores), so
-        /// an extended module's implicit `Object` self-type is not a cycle
-        /// with the owner's instance chain.
+        /// failure always rides along. The singleton-only half is the direct
+        /// singleton validation (`extend`, singleton members) on `qual` and
+        /// every class of its singleton superclass chain, plus the
+        /// `instance_ancestors` / `define_instance` walk of each extended
+        /// module on that chain. An extended module's own singleton build is
+        /// NOT recursed, so its singleton-only failure stays off the extender
+        /// and every includer/self-type link.
         fn singleton_status_at(
             data: &CoreData,
             qual: &'static str,
@@ -5444,12 +5464,12 @@ impl CoreData {
             if !matches!(status, BuildStatus::Builds) {
                 return status;
             }
-            // The reference's `singleton_ancestors` recurses the singleton
-            // superclass chain first, then walks each class's `extend`s from
-            // the rootmost ancestor down to `qual`, raising on the first
-            // failing `extend`. Collect that chain and visit it in the same
-            // order; `better` across links would instead pick the
-            // lexicographically smallest tuple.
+            // Collect the singleton superclass chain (`qual` first, then its
+            // superclasses; a module's chain is just itself). The reference's
+            // `singleton_ancestors` validates `one_singleton_ancestors` down
+            // that chain first, then walks each class's `extend`s from the
+            // rootmost ancestor back down to `qual`, raising on the first
+            // failure.
             let mut chain: Vec<&'static str> = Vec::new();
             let mut seen = HashSet::new();
             let mut cur = Some(qual);
@@ -5472,7 +5492,17 @@ impl CoreData {
                     None => None,
                 };
             }
-            for key in chain.into_iter().rev() {
+            // Direct singleton-side validation on each class of the chain,
+            // nearest-first (the reference raises in `one_singleton_ancestors`
+            // before recursing into the superclass's singleton ancestors).
+            for &key in &chain {
+                let direct = direct_status(data, key, tracking, true);
+                status = better(status, direct);
+                if !matches!(status, BuildStatus::Builds) {
+                    return status;
+                }
+            }
+            for &key in chain.iter().rev() {
                 let Some(entry) = data.qualified.get(key) else {
                     continue;
                 };
@@ -5511,7 +5541,7 @@ impl CoreData {
         for key in tracking.member_files.keys() {
             candidates.insert(key.0);
         }
-        candidates.extend(tracking.structural_unsupported.iter().copied());
+        candidates.extend(tracking.structural_unsupported.iter().map(|&(q, _)| q));
 
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
@@ -7495,9 +7525,10 @@ struct DefinitionTracking {
     /// Issue #1105: `(class, new name, old name, singleton?)` for every
     /// project-phase `alias` member.
     alias_decls: Vec<(&'static str, &'static str, &'static str, bool)>,
-    /// Issue #1105: classes whose definition build fails in a shape this
-    /// slice detects but cannot print (the run-level row declines on them).
-    structural_unsupported: HashSet<&'static str>,
+    /// Issue #1105: `(class, singleton side?)` whose definition build fails
+    /// in a shape this slice detects but cannot print (the run-level row
+    /// declines on them).
+    structural_unsupported: HashSet<(&'static str, bool)>,
     /// First project/collection declaration file of each class/module, and the
     /// first one carrying a superclass clause. `RBS::Environment::ClassEntry`
     /// picks `primary_decl` as the first declaration with a superclass (else
@@ -7993,7 +8024,7 @@ impl Builder {
     fn structural_build_failures(&mut self) -> Vec<(&'static str, bool)> {
         let tracking = std::mem::take(&mut self.definition_tracking);
         let mut out: Vec<(&'static str, bool)> = Vec::new();
-        let mut unsupported: HashSet<&'static str> = HashSet::new();
+        let mut unsupported: HashSet<(&'static str, bool)> = HashSet::new();
 
         // Superclass mismatch.
         let mut supers: HashMap<&'static str, Vec<&TrackedTypeApp>> = HashMap::new();
@@ -8013,7 +8044,7 @@ impl Builder {
             if keys.len() > 1 {
                 out.push((qual, false));
                 if names.len() <= 1 {
-                    unsupported.insert(qual);
+                    unsupported.insert((qual, false));
                 }
             }
         }
@@ -8027,8 +8058,9 @@ impl Builder {
             let [max] = entry.decl_type_params[..] else { continue };
             let min = entry.type_param_required.unwrap_or(max).min(max);
             if app.argc < min || app.argc > max {
-                out.push((app.qual, app.kind == TypeAppKind::Extend));
-                unsupported.insert(app.qual);
+                let singleton = app.kind == TypeAppKind::Extend;
+                out.push((app.qual, singleton));
+                unsupported.insert((app.qual, singleton));
             }
         }
 
@@ -8046,7 +8078,7 @@ impl Builder {
             };
             if !inherited {
                 out.push((qual, class_ivar));
-                unsupported.insert(qual);
+                unsupported.insert((qual, class_ivar));
             }
         }
 
@@ -8062,7 +8094,7 @@ impl Builder {
             };
             if !known {
                 out.push((qual, singleton));
-                unsupported.insert(qual);
+                unsupported.insert((qual, singleton));
             }
         }
 
