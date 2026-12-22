@@ -304,7 +304,21 @@ impl<'i> Typer<'i> {
         // reference's `widen_optimistic_predicate_constant` would restore to
         // bool).
         if method == "nil?" && args.is_empty() {
-            if let Some(ty) = self.fold_nil_question(recv_ty, interner) {
+            if matches!(ast.get(receiver), Node::SelfExpr { .. }) {
+                // Explicit `self.nil?` inside a modelled class/module body or
+                // method body (rigor-rs#1212): the reference types `self` as
+                // the enclosing Nominal/Singleton, so Kernel#nil? folds false
+                // (NilClass#nil? true). At file top level / an unmodelled
+                // `def Foo.m` the reference's `self_type` is nil and `self`
+                // types Dynamic — keep the predicate unknown there.
+                if let Some(ty) = self.fold_explicit_self_nil_question(
+                    ast,
+                    ast.get(receiver).span(),
+                    interner,
+                ) {
+                    return ty;
+                }
+            } else if let Some(ty) = self.fold_nil_question(recv_ty, interner) {
                 return ty;
             }
         }
@@ -2496,6 +2510,28 @@ impl<'i> Typer<'i> {
                 Type::Nominal { class, .. }
                     if self.index.class_name_for_id(*class) == Some("String")
             )
+    }
+
+    /// Explicit `self.nil?` in a modelled self context (rigor-rs#1212).
+    /// Mirrors the reference's `type_of(SelfNode)` → `scope.self_type`:
+    /// `Nominal[path]` / `Singleton[path]` fold from the core nil? signature,
+    /// while a nil `self_type` (top level, receiver-bearing def) stays
+    /// Dynamic.
+    fn fold_explicit_self_nil_question(
+        &self,
+        ast: &LoweredAst,
+        site: rigor_parse::Span,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match self.call_self(ast, site) {
+            crate::dead::CallSelf::Instance(qual) => {
+                self.self_nil_question_core(&qual, true, interner)
+            }
+            crate::dead::CallSelf::Singleton(_) => {
+                Some(interner.intern(Type::Constant(Scalar::Bool(false))))
+            }
+            crate::dead::CallSelf::Unmodelled => None,
+        }
     }
 
     /// Kernel#nil? / NilClass#nil? inhabitance fold (rigor-rs#1207).
