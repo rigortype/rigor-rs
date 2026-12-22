@@ -147,6 +147,17 @@ pub fn cmd_annotate(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // A file Prism could not parse stops here, before the project environment is
+    // built (so the lockfile is never read): the reference reports each Prism
+    // error as `file:line: message` and exits 1 without annotating.
+    if parsed.errors().next().is_some() {
+        let lines = rigor_parse::LineIndex::new(source.as_bytes());
+        for error in parsed.errors() {
+            let (line, _column) = lines.line_col(error.location().start_offset());
+            eprintln!("{file}:{line}: {}", error.message());
+        }
+        return ExitCode::from(1);
+    }
     let ast = lower(&parsed);
     let index = CoreIndex::new();
     let source_index = SourceIndex::build_with_pre_eval(&ast, &index, pre_eval);
