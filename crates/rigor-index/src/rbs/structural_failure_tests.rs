@@ -1240,3 +1240,125 @@ fn interface_self_type_shared_memo_is_order_independent() {
     assert!(idx.class_has_singleton_method("CA", "b0"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1293: an instance `alias` declared in a module whose original
+/// comes from the module's self-type (`module A : K; alias ya y; end`) is
+/// imported into an includer/prepender by RBS's `define_instance`, so
+/// `CA.new.ya` resolves while the self-type's `y` itself does NOT leak to CA.
+/// Covers top-level, lexical and nested self-types, interfaces, alias chains,
+/// prepend and the must-still-fire controls.
+#[test]
+fn module_self_type_alias_reaches_instance_surface() {
+    // One load for every shape: each case has its own numeric suffix so the
+    // combined fixture stays cheap (the suite has timing-sensitive self-type
+    // tests).
+    let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+        (
+            "CA1",
+            "module A1 : K1\n  class K1\n    def y: () -> Integer\n  end\n  alias ya y\nend\nclass CA1\n  include A1\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA2",
+            "module A2 : K2\n  class K2\n    def y: () -> Integer\n  end\n  alias ya y\nend\nclass CA2\n  prepend A2\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA3",
+            "interface _I3\n  def y: () -> Integer\nend\nmodule A3 : _I3\n  alias ya y\nend\nclass CA3\n  include A3\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA4",
+            "interface _J4\n  def y: () -> Integer\nend\ninterface _I4\n  include _J4\nend\nmodule A4 : _I4\n  alias ya y\nend\nclass CA4\n  include A4\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA5",
+            "class K5\n  def y: () -> Integer\nend\nmodule A5 : K5\n  alias z5 y\n  alias ya z5\nend\nclass CA5\n  include A5\nend\n",
+            vec!["z5", "ya"],
+        ),
+        (
+            "CA6",
+            "class Base6\n  def y: () -> Integer\nend\nclass K6 < Base6\nend\nmodule A6 : K6\n  alias ya y\nend\nclass CA6\n  include A6\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA7",
+            "class K7\n  def foo: () -> Integer\n  alias y foo\nend\nmodule A7 : K7\n  alias ya y\nend\nclass CA7\n  include A7\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA8",
+            "class K8\n  def y: () -> Integer\nend\nmodule A8 : K8\n  alias ya y\nend\nclass CA8\n  include A8\n  alias z8 ya\nend\n",
+            vec!["ya", "z8"],
+        ),
+        (
+            "CA9",
+            "class K9\n  def y: () -> Integer\nend\nmodule A9 : K9\n  alias ya y\nend\nmodule B9\n  include A9\nend\nclass CA9\n  include B9\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA10",
+            "class K10\n  def y: () -> Integer\nend\nmodule A10 : K10\n  alias ya y\nend\nclass B10\n  include A10\nend\nclass CA10 < B10\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "CA11",
+            "module A11\n  class K11\n    def y: () -> Integer\n  end\nend\nmodule A11 : K11\n  alias ya y\nend\nclass CA11\n  include A11\nend\n",
+            vec!["ya"],
+        ),
+        (
+            "A12",
+            "module A12 : K12\n  class K12\n    def y: () -> Integer\n  end\n  alias ya y\nend\n",
+            vec!["ya", "y"],
+        ),
+    ];
+    let mut src = String::new();
+    for (_, case_src, _) in &cases {
+        src.push_str(case_src);
+    }
+    src.push_str("\
+module Ns1\n  class K\n    def y: () -> Integer\n  end\n  module A : K\n    alias ya y\n  end\n  class CA\n    include A\n  end\nend\n\
+module Ns2\n  class K\n    def y: () -> Integer\n  end\n  module A : K\n    alias ya y\n  end\n  class CA\n    prepend A\n  end\nend\n");
+    let (idx, dir) = load("instance_selftype_alias", &src);
+    for (class, _, present) in &cases {
+        let module_own = *class == "A12";
+        for m in present {
+            assert!(idx.class_has_method(class, m), "{class}.{m} must be present");
+            assert!(
+                idx.qualified_class_has_method(class, m),
+                "qualified {class}.{m} must be present"
+            );
+        }
+        // Must-still-fire controls: the self-type's own methods do NOT leak to
+        // an includer/prepender, and a typo still witnesses absence. (A
+        // module's own definition folds its self-type methods, so `y` is
+        // present on A12 itself.)
+        let absent: &[&str] = if module_own { &["zork"] } else { &["y", "zork"] };
+        for m in absent {
+            assert!(
+                !idx.class_has_method(class, m),
+                "{class}.{m} must witness absence"
+            );
+            assert!(
+                !idx.qualified_class_has_method(class, m),
+                "qualified {class}.{m} must witness absence"
+            );
+        }
+    }
+    // Lexical and prepend variants inside namespaces (qualified names).
+    for class in ["Ns1::CA", "Ns2::CA"] {
+        assert!(
+            idx.qualified_class_has_method(class, "ya"),
+            "{class}.ya must be present"
+        );
+        for m in ["y", "zork"] {
+            assert!(
+                !idx.qualified_class_has_method(class, m),
+                "{class}.{m} must witness absence"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
