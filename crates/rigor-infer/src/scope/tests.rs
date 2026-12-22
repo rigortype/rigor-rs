@@ -2,6 +2,11 @@ use super::*;
 use imbl::{hashmap, hashset, vector};
 use rigor_types::ShapeMember;
 
+fn fields_mut(scope: &mut Scope) -> &mut ScopeFields {
+    Rc::make_mut(&mut scope.fields)
+}
+
+
 fn edges(types: &Interner) -> (Scope, Scope) {
     let left = Scope::new(types);
     (left.clone(), left)
@@ -13,14 +18,14 @@ fn joins_shared_bindings_without_adding_one_sided_names() {
     let mut t = Interner::new();
     let (one, two) = (t.int(1), t.int(2));
     let (mut l, mut r) = edges(&t);
-    l.fields.locals = hashmap!["x".into() => one, "left".into() => one];
-    r.fields.locals = hashmap!["x".into() => two, "right".into() => two];
-    l.fields.ivars = hashmap!["@x".into() => one, "@left".into() => one];
-    r.fields.ivars = hashmap!["@x".into() => two];
-    l.fields.cvars = hashmap!["@@x".into() => one];
-    r.fields.cvars = hashmap!["@@x".into() => two, "@@right".into() => two];
-    l.fields.globals = hashmap!["$x".into() => one, "$left".into() => one];
-    r.fields.globals = hashmap!["$x".into() => two];
+    fields_mut(&mut l).locals = hashmap!["x".into() => one, "left".into() => one];
+    fields_mut(&mut r).locals = hashmap!["x".into() => two, "right".into() => two];
+    fields_mut(&mut l).ivars = hashmap!["@x".into() => one, "@left".into() => one];
+    fields_mut(&mut r).ivars = hashmap!["@x".into() => two];
+    fields_mut(&mut l).cvars = hashmap!["@@x".into() => one];
+    fields_mut(&mut r).cvars = hashmap!["@@x".into() => two, "@@right".into() => two];
+    fields_mut(&mut l).globals = hashmap!["$x".into() => one, "$left".into() => one];
+    fields_mut(&mut r).globals = hashmap!["$x".into() => two];
     let j = l.join(&r, &mut t).fields;
     let expected = Algebra::union(&mut t, &[one, two]);
     assert_eq!(j.locals, hashmap!["x".into() => expected]);
@@ -45,12 +50,12 @@ fn unbinds_split_last_line() {
     let mut t = Interner::new();
     let (one, nil) = (t.int(1), t.nil());
     let (mut l, mut r) = edges(&t);
-    l.fields.globals = hashmap!["$_".into() => one, "$1".into() => one];
-    r.fields.globals = hashmap!["$_".into() => nil, "$1".into() => nil];
+    fields_mut(&mut l).globals = hashmap!["$_".into() => one, "$1".into() => one];
+    fields_mut(&mut r).globals = hashmap!["$_".into() => nil, "$1".into() => nil];
     let j = l.join(&r, &mut t).fields;
     assert!(!j.globals.contains_key("$_"));
     assert_eq!(j.globals["$1"], Algebra::union(&mut t, &[one, nil]));
-    r.fields.globals.insert("$_".into(), one);
+    fields_mut(&mut r).globals.insert("$_".into(), one);
     assert_eq!(l.join(&r, &mut t).fields.globals["$_"], one);
 }
 
@@ -110,11 +115,11 @@ fn injects_nil_into_locals_only() {
     let mut t = Interner::new();
     let (a, b, nil) = (t.int(1), t.int(2), t.nil());
     let (mut l, mut r) = edges(&t);
-    l.fields.locals = hashmap!["both".into() => a, "left".into() => a];
-    l.fields.ivars = hashmap!["@l".into() => a];
-    l.fields.cvars = hashmap!["@@l".into() => a];
-    r.fields.locals = hashmap!["both".into() => b, "right".into() => b];
-    r.fields.globals = hashmap!["$r".into() => b];
+    fields_mut(&mut l).locals = hashmap!["both".into() => a, "left".into() => a];
+    fields_mut(&mut l).ivars = hashmap!["@l".into() => a];
+    fields_mut(&mut l).cvars = hashmap!["@@l".into() => a];
+    fields_mut(&mut r).locals = hashmap!["both".into() => b, "right".into() => b];
+    fields_mut(&mut r).globals = hashmap!["$r".into() => b];
     let j = l.join_with_nil_injection(&r, &mut t).fields;
     assert_eq!(
         j.locals,
@@ -145,8 +150,8 @@ fn joins_matching_facts_in_left_order() {
     let mut t = Interner::new();
     let (a, b) = (t.int(1), t.int(2));
     let (mut l, mut r) = edges(&t);
-    l.fields.fact_store = vector![eq_fact("x", a), eq_fact("y", b), eq_fact("z", a)];
-    r.fields.fact_store = vector![eq_fact("y", b), eq_fact("x", a), eq_fact("z", b)];
+    fields_mut(&mut l).fact_store = vector![eq_fact("x", a), eq_fact("y", b), eq_fact("z", a)];
+    fields_mut(&mut r).fact_store = vector![eq_fact("y", b), eq_fact("x", a), eq_fact("z", b)];
     assert_eq!(
         l.join(&r, &mut t).fields.fact_store,
         vector![eq_fact("x", a), eq_fact("y", b)]
@@ -158,10 +163,10 @@ fn joins_matching_facts_in_left_order() {
 fn keeps_self_type_only_on_agreement() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    l.fields.self_type = Some(t.int(1));
-    r.fields.self_type = Some(t.int(1));
+    fields_mut(&mut l).self_type = Some(t.int(1));
+    fields_mut(&mut r).self_type = Some(t.int(1));
     assert_eq!(l.join(&r, &mut t).fields.self_type, l.fields.self_type);
-    r.fields.self_type = Some(t.int(2));
+    fields_mut(&mut r).self_type = Some(t.int(2));
     assert_eq!(l.join(&r, &mut t).fields.self_type, None);
 }
 
@@ -185,8 +190,8 @@ fn joins_shared_indexed_narrowings() {
     let mut t = Interner::new();
     let (a, b) = (t.int(1), t.int(2));
     let (mut l, mut r) = edges(&t);
-    l.fields.indexed_narrowings = hashmap![index("h", "k") => a, index("h", "l") => a];
-    r.fields.indexed_narrowings = hashmap![index("h", "k") => b, index("h", "r") => b];
+    fields_mut(&mut l).indexed_narrowings = hashmap![index("h", "k") => a, index("h", "l") => a];
+    fields_mut(&mut r).indexed_narrowings = hashmap![index("h", "k") => b, index("h", "r") => b];
     assert_eq!(
         l.join(&r, &mut t).fields.indexed_narrowings,
         hashmap![index("h", "k") => Algebra::union(&mut t, &[a, b])]
@@ -199,8 +204,8 @@ fn joins_shared_method_chain_narrowings() {
     let mut t = Interner::new();
     let (a, b) = (t.int(1), t.int(2));
     let (mut l, mut r) = edges(&t);
-    l.fields.method_chain_narrowings = hashmap![chain("a", "first") => a, chain("b", "first") => a];
-    r.fields.method_chain_narrowings = hashmap![chain("a", "first") => b, chain("a", "last") => b];
+    fields_mut(&mut l).method_chain_narrowings = hashmap![chain("a", "first") => a, chain("b", "first") => a];
+    fields_mut(&mut r).method_chain_narrowings = hashmap![chain("a", "first") => b, chain("a", "last") => b];
     assert_eq!(
         l.join(&r, &mut t).fields.method_chain_narrowings,
         hashmap![chain("a", "first") => Algebra::union(&mut t, &[a, b])]
@@ -214,7 +219,7 @@ fn joins_declaration_marks_by_kind() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
     let local = |name: &str| Var::Local(name.into());
-    l.fields.declaration_sourced = DeclarationMarks {
+    fields_mut(&mut l).declaration_sourced = DeclarationMarks {
         sourced: hashset![
             local("x"),
             local("left"),
@@ -226,7 +231,7 @@ fn joins_declaration_marks_by_kind() {
         inferred_params: hashset!["left".into()],
         global_copies: hashmap!["one_copy".into() => vector!["$l".into()], "two_copies".into() => vector!["$l".into()]],
     };
-    r.fields.declaration_sourced = DeclarationMarks {
+    fields_mut(&mut r).declaration_sourced = DeclarationMarks {
         sourced: hashset![
             local("x"),
             local("one_copy"),
@@ -237,7 +242,7 @@ fn joins_declaration_marks_by_kind() {
         inferred_params: hashset!["right".into()],
         global_copies: hashmap!["right_copy".into() => vector!["$r".into()], "two_copies".into() => vector!["$r".into(), "$l".into()]],
     };
-    let j = l.join(&r, &mut t).fields.declaration_sourced;
+    let j = l.join(&r, &mut t).fields.declaration_sourced.clone();
     assert_eq!(j.sourced, hashset![local("x"), local("two_copies")]);
     assert_eq!(j.gradual_narrowings, hashset!["x".into()]);
     assert_eq!(j.inferred_params, hashset!["left".into(), "right".into()]);
@@ -254,8 +259,8 @@ fn unions_published_constant_marks() {
     let (mut l, mut r) = edges(&t);
     let a = Var::Local("x".into());
     let b = Var::Ivar("@x".into());
-    l.fields.published_constant_sourced = hashset![a.clone()];
-    r.fields.published_constant_sourced = hashset![b.clone()];
+    fields_mut(&mut l).published_constant_sourced = hashset![a.clone()];
+    fields_mut(&mut r).published_constant_sourced = hashset![b.clone()];
     assert_eq!(
         l.join(&r, &mut t).fields.published_constant_sourced,
         hashset![a, b]
@@ -267,8 +272,8 @@ fn unions_published_constant_marks() {
 fn intersects_struct_fold_safety() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    l.fields.struct_fold_safe_locals = hashset!["s".into(), "left".into()];
-    r.fields.struct_fold_safe_locals = hashset!["s".into(), "right".into()];
+    fields_mut(&mut l).struct_fold_safe_locals = hashset!["s".into(), "left".into()];
+    fields_mut(&mut r).struct_fold_safe_locals = hashset!["s".into(), "right".into()];
     assert_eq!(
         l.join(&r, &mut t).fields.struct_fold_safe_locals,
         hashset!["s".into()]
@@ -287,9 +292,9 @@ fn preserves_decline_opacity_and_singleton_body_from_either_arm() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
     assert!(!l.join(&r, &mut t).fields.declined);
-    l.fields.opaque_block_self = true;
-    r.fields.singleton_class_body = true;
-    r.fields.declined = true;
+    fields_mut(&mut l).opaque_block_self = true;
+    fields_mut(&mut r).singleton_class_body = true;
+    fields_mut(&mut r).declined = true;
     for (a, b) in [(&l, &r), (&r, &l)] {
         let j = a.join(b, &mut t).fields;
         assert!(j.opaque_block_self && j.singleton_class_body && j.declined);
@@ -309,8 +314,8 @@ fn joins_block_self_unknown_without_ordering_the_symbolic_marks() {
         (Refinement, Unknown, Unknown),
         (Unknown, Preserved, Unknown),
     ] {
-        l.fields.block_self_unknown = a;
-        r.fields.block_self_unknown = b;
+        fields_mut(&mut l).block_self_unknown = a;
+        fields_mut(&mut r).block_self_unknown = b;
         assert_eq!(l.join(&r, &mut t).fields.block_self_unknown, want);
     }
 }
@@ -321,13 +326,13 @@ fn joins_block_self_unknown_without_ordering_the_symbolic_marks() {
 fn carries_the_receivers_lexical_nesting_and_advisory_handle() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    l.fields.lexical_nesting = Some(vector!["L".into()]);
-    r.fields.lexical_nesting = Some(vector!["R".into()]);
-    l.fields.advisory = Rc::new(AdvisoryTables {
+    fields_mut(&mut l).lexical_nesting = Some(vector!["L".into()]);
+    fields_mut(&mut r).lexical_nesting = Some(vector!["R".into()]);
+    fields_mut(&mut l).advisory = Rc::new(AdvisoryTables {
         plugin_typed_calls: hashset![NodeId(1)],
         ..AdvisoryTables::default()
     });
-    r.fields.advisory = Rc::new(AdvisoryTables {
+    fields_mut(&mut r).advisory = Rc::new(AdvisoryTables {
         plugin_typed_calls: hashset![NodeId(2)],
         ..AdvisoryTables::default()
     });
@@ -343,12 +348,12 @@ fn unions_local_and_ivar_origins_with_left_precedence() {
     use DynamicOrigin::*;
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    l.fields.local_origins = hashmap!["x".into() => ExplicitUntyped];
-    r.fields.local_origins =
+    fields_mut(&mut l).local_origins = hashmap!["x".into() => ExplicitUntyped];
+    fields_mut(&mut r).local_origins =
         hashmap!["x".into() => AnalyzerBudgetCutoff, "r".into() => UnsupportedSyntax];
-    l.fields.ivar_origins =
+    fields_mut(&mut l).ivar_origins =
         hashmap!["@x".into() => ExplicitUntyped, "@l".into() => UnsupportedSyntax];
-    r.fields.ivar_origins = hashmap!["@x".into() => AnalyzerBudgetCutoff];
+    fields_mut(&mut r).ivar_origins = hashmap!["@x".into() => AnalyzerBudgetCutoff];
     let j = l.join(&r, &mut t).fields;
     assert_eq!(
         j.local_origins,
@@ -371,10 +376,10 @@ fn joins_optimistic_marks_without_inventing_a_miss_value() {
     };
     let nil = t.nil();
     let (mut l, mut r) = edges(&t);
-    l.fields.optimistic_locals =
+    fields_mut(&mut l).optimistic_locals =
         hashmap!["x".into() => mark(nil), "y".into() => mark(nil), "l".into() => mark(nil)];
-    r.fields.optimistic_locals = hashmap!["x".into() => mark(t.false_()), "y".into() => mark(nil)];
-    r.fields.optimistic_ivars = hashmap!["@r".into() => mark(nil)];
+    fields_mut(&mut r).optimistic_locals = hashmap!["x".into() => mark(t.false_()), "y".into() => mark(nil)];
+    fields_mut(&mut r).optimistic_ivars = hashmap!["@r".into() => mark(nil)];
     let j = l.join(&r, &mut t).fields;
     assert_eq!(
         j.optimistic_locals["x"].cause,
@@ -392,12 +397,12 @@ fn joins_construction_facts_with_the_grown_exception() {
     use ConstructionFact::*;
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    l.fields.construction_facts = hashmap![
+    fields_mut(&mut l).construction_facts = hashmap![
         "x".into() => hashset![Synthesised, Defaulted, Grown],
         "gone".into() => hashset![Grown],
         "no_agreement".into() => hashset![Defaulted],
     ];
-    r.fields.construction_facts =
+    fields_mut(&mut r).construction_facts =
         hashmap!["x".into() => hashset![Defaulted], "no_agreement".into() => hashset![Synthesised]];
     for (a, b) in [(&l, &r), (&r, &l)] {
         assert_eq!(
@@ -412,8 +417,8 @@ fn joins_construction_facts_with_the_grown_exception() {
 fn unions_repeated_or_write_sites() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
-    l.fields.repeated_or_writes = hashset![NodeId(1), NodeId(2)];
-    r.fields.repeated_or_writes = hashset![NodeId(2), NodeId(3)];
+    fields_mut(&mut l).repeated_or_writes = hashset![NodeId(1), NodeId(2)];
+    fields_mut(&mut r).repeated_or_writes = hashset![NodeId(2), NodeId(3)];
     assert_eq!(
         l.join(&r, &mut t).fields.repeated_or_writes,
         hashset![NodeId(1), NodeId(2), NodeId(3)]
@@ -428,14 +433,14 @@ fn shares_the_first_present_match_frame() {
     let (mut l, mut r) = edges(&t);
     let first = MatchFrame::new(Vec::new());
     let second = MatchFrame::new(Vec::new());
-    r.fields.match_frame = Some(second.clone());
+    fields_mut(&mut r).match_frame = Some(second.clone());
     assert!(Rc::ptr_eq(
-        &l.join(&r, &mut t).fields.match_frame.unwrap(),
+        l.join(&r, &mut t).fields.match_frame.as_ref().unwrap(),
         &second
     ));
-    l.fields.match_frame = Some(first.clone());
+    fields_mut(&mut l).match_frame = Some(first.clone());
     assert!(Rc::ptr_eq(
-        &l.join(&r, &mut t).fields.match_frame.unwrap(),
+        l.join(&r, &mut t).fields.match_frame.as_ref().unwrap(),
         &first
     ));
 }
@@ -446,8 +451,8 @@ fn unions_declared_refinements_in_order() {
     let mut t = Interner::new();
     let (mut l, mut r) = edges(&t);
     let module = |name: &str| Refinement::Module(name.into());
-    l.fields.declared_refinements = vector![module("A"), Refinement::Unknown, module("C")];
-    r.fields.declared_refinements = vector![module("C"), module("B"), Refinement::Unknown];
+    fields_mut(&mut l).declared_refinements = vector![module("A"), Refinement::Unknown, module("C")];
+    fields_mut(&mut r).declared_refinements = vector![module("C"), module("B"), Refinement::Unknown];
     assert_eq!(
         l.join(&r, &mut t).fields.declared_refinements,
         vector![module("A"), Refinement::Unknown, module("C"), module("B")]
@@ -460,8 +465,8 @@ fn joins_only_shared_constant_narrowings() {
     let mut t = Interner::new();
     let (a, b) = (t.int(1), t.int(2));
     let (mut l, mut r) = edges(&t);
-    l.fields.constant_narrowings = hashmap!["::C".into() => a, "D".into() => a];
-    r.fields.constant_narrowings = hashmap!["::C".into() => b, "C".into() => b];
+    fields_mut(&mut l).constant_narrowings = hashmap!["::C".into() => a, "D".into() => a];
+    fields_mut(&mut r).constant_narrowings = hashmap!["::C".into() => b, "C".into() => b];
     assert_eq!(
         l.join(&r, &mut t).fields.constant_narrowings,
         hashmap!["::C".into() => Algebra::union(&mut t, &[a, b])]
@@ -480,14 +485,14 @@ fn filters_joined_guard_records_by_binding_kind() {
     let constant = GuardKey::Constant("C".into());
     let lost_const = GuardKey::Constant("D".into());
     let (mut l, mut r) = edges(&t);
-    l.fields.globals = hashmap!["$g".into() => a, "$_".into() => a];
-    r.fields.globals = hashmap!["$g".into() => a, "$_".into() => b];
-    l.fields.ivars = hashmap!["@i".into() => a];
-    r.fields.ivars = hashmap!["@i".into() => a];
-    l.fields.constant_narrowings = hashmap!["C".into() => a, "D".into() => a];
-    r.fields.constant_narrowings = hashmap!["C".into() => a];
-    l.fields.guard_records = hashmap![global.clone() => a, ivar.clone() => a, last_line.clone() => a, lost_const.clone() => a];
-    r.fields.guard_records =
+    fields_mut(&mut l).globals = hashmap!["$g".into() => a, "$_".into() => a];
+    fields_mut(&mut r).globals = hashmap!["$g".into() => a, "$_".into() => b];
+    fields_mut(&mut l).ivars = hashmap!["@i".into() => a];
+    fields_mut(&mut r).ivars = hashmap!["@i".into() => a];
+    fields_mut(&mut l).constant_narrowings = hashmap!["C".into() => a, "D".into() => a];
+    fields_mut(&mut r).constant_narrowings = hashmap!["C".into() => a];
+    fields_mut(&mut l).guard_records = hashmap![global.clone() => a, ivar.clone() => a, last_line.clone() => a, lost_const.clone() => a];
+    fields_mut(&mut r).guard_records =
         hashmap![global.clone() => b, constant.clone() => b, last_line => b, lost_const => b];
     let j = l.join(&r, &mut t).fields;
     assert_eq!(
@@ -503,9 +508,9 @@ fn joins_bot_guard_classes_only_for_common_keys() {
     let common = BotGuardKey::Guard(GuardKey::Ivar("@i".into()));
     let one = BotGuardKey::Local("x".into());
     let (mut l, mut r) = edges(&t);
-    l.fields.bot_guard_classes =
+    fields_mut(&mut l).bot_guard_classes =
         hashmap![common.clone() => vector!["B".into(), "A".into()], one => vector!["Z".into()]];
-    r.fields.bot_guard_classes = hashmap![common.clone() => vector!["A".into(), "C".into()]];
+    fields_mut(&mut r).bot_guard_classes = hashmap![common.clone() => vector!["A".into(), "C".into()]];
     assert_eq!(
         l.join(&r, &mut t).fields.bot_guard_classes,
         hashmap![common => vector!["B".into(), "A".into(), "C".into()]]
@@ -527,23 +532,23 @@ fn nil_injection_runs_local_rebind_invalidations() {
         },
     };
     let (mut l, _) = edges(&t);
-    l.fields.indexed_narrowings =
+    fields_mut(&mut l).indexed_narrowings =
         hashmap![index("x", "k") => a, key_expr => a, index("other", "k") => a];
-    l.fields.method_chain_narrowings = hashmap![chain("x", "m") => a, chain("other", "m") => a];
-    l.fields.fact_store = vector![eq_fact("x", a), eq_fact("other", a)];
-    l.fields.declaration_sourced.sourced = hashset![local.clone()];
-    l.fields.declaration_sourced.gradual_narrowings = hashset!["x".into()];
-    l.fields.declaration_sourced.inferred_params = hashset!["x".into()];
-    l.fields.declaration_sourced.global_copies = hashmap!["x".into() => vector!["$g".into()]];
-    l.fields.published_constant_sourced = hashset![local];
-    l.fields.local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
-    l.fields.optimistic_locals = hashmap!["x".into() => OptimisticMark {
+    fields_mut(&mut l).method_chain_narrowings = hashmap![chain("x", "m") => a, chain("other", "m") => a];
+    fields_mut(&mut l).fact_store = vector![eq_fact("x", a), eq_fact("other", a)];
+    fields_mut(&mut l).declaration_sourced.sourced = hashset![local.clone()];
+    fields_mut(&mut l).declaration_sourced.gradual_narrowings = hashset!["x".into()];
+    fields_mut(&mut l).declaration_sourced.inferred_params = hashset!["x".into()];
+    fields_mut(&mut l).declaration_sourced.global_copies = hashmap!["x".into() => vector!["$g".into()]];
+    fields_mut(&mut l).published_constant_sourced = hashset![local];
+    fields_mut(&mut l).local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
+    fields_mut(&mut l).optimistic_locals = hashmap!["x".into() => OptimisticMark {
         cause: OptimisticCause::ImplicitlyReturnsNil, miss: Some(a),
     }];
-    l.fields.construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Grown]];
-    l.fields.bot_guard_classes = hashmap![BotGuardKey::Local("x".into()) => vector!["A".into()]];
+    fields_mut(&mut l).construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Grown]];
+    fields_mut(&mut l).bot_guard_classes = hashmap![BotGuardKey::Local("x".into()) => vector!["A".into()]];
     let mut r = l.clone();
-    r.fields.locals.insert("x".into(), a);
+    fields_mut(&mut r).locals.insert("x".into(), a);
     let aug = l.fields.inject_missing_locals(&r.fields.locals, t.nil());
     assert_eq!(aug.locals["x"], t.nil());
     assert!(aug.declaration_sourced.sourced.is_empty());
@@ -580,23 +585,23 @@ fn with_local_rebind_invalidates_what_depends_on_the_old_binding() {
         },
     };
     let (mut scope, _) = edges(&t);
-    scope.fields.locals.insert("x".into(), old);
-    scope.fields.fact_store = vector![eq_fact("x", old), eq_fact("other", old)];
-    scope.fields.indexed_narrowings =
+    fields_mut(&mut scope).locals.insert("x".into(), old);
+    fields_mut(&mut scope).fact_store = vector![eq_fact("x", old), eq_fact("other", old)];
+    fields_mut(&mut scope).indexed_narrowings =
         hashmap![index("x", "k") => old, key_expr => old, index("other", "k") => old];
-    scope.fields.method_chain_narrowings =
+    fields_mut(&mut scope).method_chain_narrowings =
         hashmap![chain("x", "m") => old, chain("other", "m") => old];
-    scope.fields.declaration_sourced.sourced = hashset![local.clone()];
-    scope.fields.declaration_sourced.gradual_narrowings = hashset!["x".into()];
-    scope.fields.declaration_sourced.inferred_params = hashset!["x".into()];
-    scope.fields.declaration_sourced.global_copies = hashmap!["x".into() => vector!["$g".into()]];
-    scope.fields.published_constant_sourced = hashset![local];
-    scope.fields.construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Grown]];
-    scope.fields.local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
-    scope.fields.optimistic_locals = hashmap!["x".into() => OptimisticMark {
+    fields_mut(&mut scope).declaration_sourced.sourced = hashset![local.clone()];
+    fields_mut(&mut scope).declaration_sourced.gradual_narrowings = hashset!["x".into()];
+    fields_mut(&mut scope).declaration_sourced.inferred_params = hashset!["x".into()];
+    fields_mut(&mut scope).declaration_sourced.global_copies = hashmap!["x".into() => vector!["$g".into()]];
+    fields_mut(&mut scope).published_constant_sourced = hashset![local];
+    fields_mut(&mut scope).construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Grown]];
+    fields_mut(&mut scope).local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
+    fields_mut(&mut scope).optimistic_locals = hashmap!["x".into() => OptimisticMark {
         cause: OptimisticCause::ImplicitlyReturnsNil, miss: Some(old),
     }];
-    scope.fields.bot_guard_classes =
+    fields_mut(&mut scope).bot_guard_classes =
         hashmap![BotGuardKey::Local("x".into()) => vector!["A".into()]];
 
     let rebound = scope.with_local("x", new);
@@ -641,21 +646,21 @@ fn with_mutated_local_keeps_marks_the_write_would_drop() {
     let (old, new) = (t.int(1), t.int(2));
     let local = Var::Local("x".into());
     let (mut scope, _) = edges(&t);
-    scope.fields.locals.insert("x".into(), old);
-    scope.fields.indexed_narrowings = hashmap![index("x", "k") => old, index("other", "k") => old];
-    scope.fields.method_chain_narrowings =
+    fields_mut(&mut scope).locals.insert("x".into(), old);
+    fields_mut(&mut scope).indexed_narrowings = hashmap![index("x", "k") => old, index("other", "k") => old];
+    fields_mut(&mut scope).method_chain_narrowings =
         hashmap![chain("x", "m") => old, chain("other", "m") => old];
-    scope.fields.declaration_sourced.sourced = hashset![local.clone()];
-    scope.fields.declaration_sourced.gradual_narrowings = hashset!["x".into()];
-    scope.fields.published_constant_sourced = hashset![local];
-    scope.fields.construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Synthesised]];
-    scope.fields.local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
-    scope.fields.optimistic_locals = hashmap!["x".into() => OptimisticMark {
+    fields_mut(&mut scope).declaration_sourced.sourced = hashset![local.clone()];
+    fields_mut(&mut scope).declaration_sourced.gradual_narrowings = hashset!["x".into()];
+    fields_mut(&mut scope).published_constant_sourced = hashset![local];
+    fields_mut(&mut scope).construction_facts = hashmap!["x".into() => hashset![ConstructionFact::Synthesised]];
+    fields_mut(&mut scope).local_origins = hashmap!["x".into() => DynamicOrigin::ExplicitUntyped];
+    fields_mut(&mut scope).optimistic_locals = hashmap!["x".into() => OptimisticMark {
         cause: OptimisticCause::ImplicitlyReturnsNil, miss: Some(old),
     }];
-    scope.fields.bot_guard_classes =
+    fields_mut(&mut scope).bot_guard_classes =
         hashmap![BotGuardKey::Local("x".into()) => vector!["A".into()]];
-    scope.fields.declined_locals = hashset!["x".into()];
+    fields_mut(&mut scope).declined_locals = hashset!["x".into()];
 
     let rebound = scope.with_mutated_local("x", new);
     assert_eq!(rebound.local("x"), Some(new));

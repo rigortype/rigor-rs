@@ -11,9 +11,9 @@ Port map: [PORT_BACKLOG.md](PORT_BACKLOG.md). Hard byte budget
 
 ## Now / Next
 
-▶ Flow work runs through the #1074 slice sequence (ADR-0047, #1069); S12
-landed (#1205). Next pick: S13 #1155. Do not pull F1a/F1g issues
-piecemeal — the epic names the slices.
+▶ Flow work runs through the #1074 slice sequence (ADR-0047, #1069); S14
+landed (#1156). Next pick: S15 #1157 (reach/dead_positions deletion;
+re-time). Do not pull F1a/F1g issues piecemeal — the epic names the slices.
 - **Flow-env residuals to route, not patch piecemeal**: #1071 decided
   short-circuit exits, #1072 begin-checkpoint memory (perf, S15
   re-measures).

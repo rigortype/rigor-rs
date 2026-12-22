@@ -133,6 +133,8 @@ pub const SCOPE_BINDERS_SWITCH_DEFAULT: bool = true;
 /// flip that switch here.
 pub const BLOCK_CLOSURES_SWITCH_DEFAULT: bool = true;
 
+const BEGIN_WALK_BUDGET: usize = 64;
+
 /// `NodeId → Scope` at entry, the port of the reference ScopeIndexer's
 /// `on_enter` record. Propagation fills expression-interior nodes from their
 /// nearest recorded ancestor; unlike the reference's identity-keyed hash, the
@@ -152,6 +154,14 @@ impl ScopeTable {
     /// ScopeIndexer propagation fills only nodes the evaluator did not visit.
     fn propagate(&mut self, node: NodeId, scope: &Scope) {
         self.entries.entry(node).or_insert_with(|| scope.clone());
+    }
+
+    fn clear_descendants(&mut self, ast: &LoweredAst, root: NodeId) {
+        let mut pending = propagation_children_of(ast.get(root));
+        while let Some(node) = pending.pop() {
+            self.entries.remove(&node);
+            pending.extend(propagation_children_of(ast.get(node)));
+        }
     }
 
     pub fn get(&self, node: NodeId) -> Option<&Scope> {
@@ -260,6 +270,8 @@ pub struct Evaluation {
     /// Whether each real rescue clause contributes a live exit scope to its
     /// begin's join (`live_rescue_results`). Keyed by the lowered clause span.
     pub rescue_live: HashMap<rigor_parse::Span, bool>,
+    /// Roots of arms the evaluator folded dead.
+    pub dead: HashSet<NodeId>,
 }
 
 /// Evaluate `ast`'s root in shadow from an empty S3 scope. `typer` is the
@@ -359,9 +371,11 @@ fn evaluate_program_with_shadow(
         interner,
         table: ScopeTable::default(),
         indexed: crate::flow_writes::collect_indexed_flow(ast),
+        flow_writes: crate::flow_writes::collect_flow_writes(ast),
         deferred: Vec::new(),
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
+        collection_declined_interiors: HashSet::new(),
         unmodeled_writes: collect_unmodeled_writes(ast),
         unmodeled_effects: HashMap::new(),
         record_scopes: true,
@@ -374,6 +388,8 @@ fn evaluate_program_with_shadow(
         break_value_sink: None,
         iterated_depth: 0,
         unevaluated_operand: 0,
+        skip_chain_kill_for: None,
+        chain_receiver_operand: None,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -383,6 +399,7 @@ fn evaluate_program_with_shadow(
         table: evaluator.table,
         deferred: evaluator.deferred,
         rescue_live: evaluator.rescue_live,
+        dead: evaluator.dead,
     }
 }
 
@@ -439,7 +456,13 @@ impl RetryKind {
 
     fn rebind(self, scope: &Scope, name: &str, ty: TypeId) -> Scope {
         match self {
-            Self::Local => scope.with_local(name, ty),
+            Self::Local => {
+                let collection_class = scope.collection_class(name);
+                let rebound = scope.with_local(name, ty);
+                collection_class
+                    .map(|class| rebound.with_collection_class(name, class))
+                    .unwrap_or(rebound)
+            }
             Self::Ivar => scope.with_ivar(name, ty),
         }
     }
@@ -484,6 +507,7 @@ struct Evaluator<'a, 'i> {
     /// the table's memo makes the reach query proportional to the mutation
     /// sites rather than to every re-entered begin pass.
     indexed: IndexedFlow,
+    flow_writes: Vec<(Span, String)>,
     deferred: Vec<DeferredStep>,
     /// Roots of arms a decidable predicate proved dead. Propagation must not
     /// synthesize scopes for them: in the reference they are never evaluated
@@ -494,6 +518,7 @@ struct Evaluator<'a, 'i> {
     /// too, because a read after an unevaluated operand write must not inherit
     /// the pre-write entry scope as though it were exact.
     declined_interiors: HashSet<NodeId>,
+    collection_declined_interiors: HashSet<NodeId>,
     /// Floating pattern/unmodeled write markers by span. They are not
     /// structural children, so scanning the arena once up front keeps every
     /// span-containment query out of the evaluator's per-write hot path.
@@ -546,6 +571,12 @@ struct Evaluator<'a, 'i> {
     /// must not write the rebuilt carrier: the argument never ran
     /// (rigor-rs#993).
     unevaluated_operand: u32,
+    /// Receiver-read node of a live chain address whose root mention must
+    /// not invalidate the chain fact it reads (legacy `f11`).
+    skip_chain_kill_for: Option<NodeId>,
+    /// Node id of the direct receiver currently being evaluated as a call
+    /// operand; a live chain-address read there must not clear its own fact.
+    chain_receiver_operand: Option<NodeId>,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -799,6 +830,24 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 if rhs_reads_poisoned || rhs_poisoned_name {
                     next = next.with_declined_local(&name);
                 }
+                let collection_class = match self.ast.get(value) {
+                    Node::LocalVariableRead {
+                        name: source_name, ..
+                    } if !post_rhs.local_declined(source_name) => {
+                        post_rhs
+                            .collection_class(source_name)
+                            .or_else(|| self.shape_carrier_class(rhs))
+                    }
+                    _ => self.shape_carrier_class(rhs).or_else(|| {
+                        self.constructed_carrier_class(rhs).filter(|class| {
+                            matches!(*class, "Array" | "Hash")
+                                || self.synthesised_construction(value, class)
+                        })
+                    }),
+                };
+                if let Some(class) = collection_class {
+                    next = next.with_collection_class(&name, class);
+                }
                 if MUTATION_CONTENT_SWITCH_DEFAULT
                     && self.synthesised_write(value, rhs, &name, scope)
                 {
@@ -981,6 +1030,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         post = post.with_ivar(&name, ty).without_ivar_guard(&name);
                     } else {
                         post = post.with_local(&name, ty);
+                        let collection_class = self.shape_carrier_class(ty).or_else(|| {
+                            self.constructed_carrier_class(ty)
+                                .filter(|class| matches!(*class, "Array" | "Hash"))
+                        });
+                        if let Some(class) = collection_class {
+                            post = post.with_collection_class(&name, class);
+                        }
                     }
                 }
                 // Index targets store through `[]=` after the destructuring
@@ -1181,16 +1237,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 index_writes,
                 kind,
                 ..
-            } if self.loop_shadow => self.eval_loop_node(
-                node,
-                predicate,
-                &body,
-                &index,
-                index_target.as_ref(),
-                &index_writes,
-                kind,
-                scope,
-            ),
+            } if self.loop_shadow => {
+                let (ty, post) = self.eval_loop_node(
+                    node,
+                    predicate,
+                    &body,
+                    &index,
+                    index_target.as_ref(),
+                    &index_writes,
+                    kind,
+                    scope,
+                );
+                (ty, post.without_narrowed_class_facts_and_chains())
+            }
             // `eval_match_write` (statement_evaluator.rb:10246):
             // `/(?<year>\d+)/ =~ str` lowers to the `Recovered` carrier of
             // the wrapped `=~` call plus an `UnmodeledWrite` marker naming
@@ -1246,7 +1305,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } if self.exception_shadow
                 && (!clauses.is_empty() || !ensure_body.is_empty() || has_else) =>
             {
-                self.eval_begin_node(
+                let (ty, post) = self.eval_begin_node(
                     node,
                     &body,
                     &main_body,
@@ -1254,7 +1313,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     has_else,
                     &clauses,
                     scope,
-                )
+                );
+                (ty, post.without_narrowed_class_facts_and_chains())
             }
             Node::BeginRescue { body, clauses, .. }
                 if clauses.is_empty()
@@ -1478,6 +1538,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let edge = exception_flow::retry_edge_for(self.ast, main_body, clauses);
+        if edge.is_some()
+            && ensure_body.is_empty()
+            && self.retrying_begin_scope_over_budget(_node, scope)
+        {
+            return self.decline_begin_for_budget(_node, clauses, scope);
+        }
         if clauses.is_empty() {
             return self.eval_begin(_node, body, main_body, ensure_body, has_else, clauses, scope, edge);
         }
@@ -1499,6 +1565,77 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         );
         self.restore_error_info_in_sinks_since(scope, marks);
         (ty, exception_flow::restore_error_info(&after, scope))
+    }
+
+    fn retrying_begin_scope_over_budget(&self, node: NodeId, scope: &Scope) -> bool {
+        if !scope.has_collection_classes() {
+            return false;
+        }
+        let span = self.ast.get(node).span();
+        let retrying_begins = self
+            .ast
+            .iter()
+            .filter(|(_, candidate)| {
+                let candidate_span = candidate.span();
+                if candidate_span == span
+                    || span.0 > candidate_span.0
+                    || candidate_span.1 > span.1
+                {
+                    return false;
+                }
+                let Node::BeginRescue {
+                    main_body, clauses, ..
+                } = candidate
+                else {
+                    return false;
+                };
+                exception_flow::retry_edge_for(self.ast, main_body, clauses).is_some()
+            })
+            .count()
+            + 1;
+        if retrying_begins <= BEGIN_WALK_BUDGET.ilog2() as usize {
+            return false;
+        }
+
+        let mut fresh_writes = HashSet::new();
+        for (write_span, name) in
+            crate::flow_writes::writes_within(&self.flow_writes, span)
+        {
+            if span.0 <= write_span.0 && write_span.1 <= span.1
+                && scope.collection_class(name).is_none()
+            {
+                fresh_writes.insert(name.as_str());
+            }
+        }
+        fresh_writes.len() >= BEGIN_WALK_BUDGET.ilog2() as usize
+    }
+
+    fn decline_begin_for_budget(
+        &mut self,
+        node: NodeId,
+        clauses: &[rigor_parse::RescueClause],
+        scope: &Scope,
+    ) -> (TypeId, Scope) {
+        self.table.clear_descendants(self.ast, node);
+        self.declined_interiors.insert(node);
+        self.collection_declined_interiors.insert(node);
+        let span = self.ast.get(node).span();
+        let untyped = self.interner.untyped();
+        let mut after = scope.clone();
+        let writes: Vec<String> = crate::flow_writes::writes_within(&self.flow_writes, span)
+            .iter()
+            .filter(|(write_span, _)| span.0 <= write_span.0 && write_span.1 <= span.1)
+            .map(|(_, name)| name.clone())
+            .collect();
+        for name in writes
+            .into_iter()
+            .chain(clauses.iter().filter_map(|clause| clause.bound_name.clone()))
+        {
+            after = after
+                .with_local(&name, untyped)
+                .with_declined_local(&name);
+        }
+        (untyped, after)
     }
 
     /// `eval_begin` (statement_evaluator.rb:2778): primary path, rescue-chain
@@ -1548,6 +1685,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             edge.as_ref(),
             writes.as_ref(),
             raise_scopes.as_deref(),
+            Some(&primary_scope),
         );
 
         if let Some(edge) = edge.as_ref() {
@@ -1566,29 +1704,57 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         }
 
-        let live: Vec<&RescueArm> = rescue_chain
-            .iter()
-            .filter(|arm| {
-                !exits::body_terminates_with(self.ast, &arm.body, || {
-                    matches!(self.interner.get(arm.ty), Type::Bottom)
-                })
-            })
-            .collect();
-        let live_spans: HashSet<Span> = live.iter().map(|arm| arm.span).collect();
+        // The reference's live rescue arms drive `locals` and the other
+        // reference fields. The legacy collection walker kept an additional
+        // arm live when a collection carrier is in scope and its tail is Bot
+        // without a structural collection exit; apply that superset only to
+        // the legacy fact fields below.
+        let mut reference_live: Vec<&RescueArm> = Vec::new();
+        let mut legacy_live: Vec<&RescueArm> = Vec::new();
+        for arm in rescue_chain.iter() {
+            let terminates = exits::body_terminates_with(self.ast, &arm.body, || {
+                matches!(self.interner.get(arm.ty), Type::Bottom)
+            });
+            let retrying = edge.as_ref().is_some_and(|edge| {
+                edge.borrow().retrying_arms.contains(&arm.span)
+            });
+            let legacy_extra = entry.has_collection_classes()
+                && !retrying
+                && !exits::body_terminates_with(self.ast, &arm.body, || {
+                    exits::collection_body_proves_bot(self.typer, self.ast, &arm.body)
+                });
+            if !terminates {
+                reference_live.push(arm);
+            }
+            if !terminates || legacy_extra {
+                legacy_live.push(arm);
+            }
+        }
+        let live_spans: HashSet<Span> = reference_live.iter().map(|arm| arm.span).collect();
         for clause in clauses {
             self.rescue_live
                 .insert(clause.span, live_spans.contains(&clause.span));
         }
-        let (exit_type, mut exit_scope) = if live.is_empty() {
-            (primary_type, primary_scope)
+        let (exit_type, reference_exit_scope) = if reference_live.is_empty() {
+            (primary_type, primary_scope.clone())
         } else {
             let mut ty = primary_type;
-            let mut scopes = vec![primary_scope];
-            for arm in live {
+            let mut scopes = vec![primary_scope.clone()];
+            for arm in &reference_live {
                 ty = combinator_union(self.interner, ty, arm.ty);
                 scopes.push(arm.scope.clone());
             }
             (ty, self.reduce_scopes_with_nil_injection(&scopes))
+        };
+        let mut exit_scope = if legacy_live.len() == reference_live.len() {
+            reference_exit_scope
+        } else {
+            let mut scopes = vec![primary_scope];
+            for arm in &legacy_live {
+                scopes.push(arm.scope.clone());
+            }
+            let legacy_scope = self.reduce_scopes_with_nil_injection(&scopes);
+            reference_exit_scope.with_legacy_fact_fields_from(&legacy_scope)
         };
         if !ensure_body.is_empty() {
             exit_scope = self.eval_begin_ensure(
@@ -1667,7 +1833,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             collector.as_ref(),
         );
         let raise_scopes = collector.as_ref().map(|c| c.borrow().raise_scopes.clone());
-        let chain = self.collect_rescue_chain_results(clauses, entry, edge, None, raise_scopes.as_deref());
+        let chain = self.collect_rescue_chain_results(
+            clauses,
+            entry,
+            edge,
+            None,
+            raise_scopes.as_deref(),
+            Some(&primary_scope),
+        );
         (primary_type, primary_scope, chain)
     }
 
@@ -1682,6 +1855,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
         writes: Option<&exception_flow::ClauseWrites>,
         raise_scopes: Option<&[Scope]>,
+        legacy_guard_scope: Option<&Scope>,
     ) -> Vec<RescueArm> {
         // Issue #2691's `clause_fact_scope`: the entry keeps only the indexed
         // and method-chain facts every raise point of the primary body still
@@ -1704,7 +1878,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.interner,
             );
             let arm_entry_base = widened.as_ref().unwrap_or(entry);
-            let rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
+            let mut rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
+            if !exits::switch_on() {
+                if let Some(source) = legacy_guard_scope {
+                    rescue_scope = rescue_scope.with_guard_evidence_from(source);
+                }
+            }
             // `retry_scope_recorder` (:3269): the entry scope of each `retry`
             // the chain reaches is a scope control carries back into the
             // primary body. The edge frame stays installed over the arm for
@@ -3750,6 +3929,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let Some(binding) = variable_binding(&scope, name) else {
             return scope;
         };
+        let literal_carrier = matches!(
+            self.interner.get(binding),
+            Type::Tuple(_) | Type::HashShape(_, _)
+        );
         let synthesised = MUTATION_CONTENT_SWITCH_DEFAULT
             && !name.starts_with('@')
             && !name.starts_with('$')
@@ -3764,7 +3947,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return scope;
         };
         if MUTATION_CONTENT_SWITCH_DEFAULT {
-            rebind_mutated_variable(&scope, name, widened)
+            let mut scope = rebind_mutated_variable(&scope, name, widened);
+            if literal_carrier && scope.collection_class(name).is_some() {
+                scope = scope.with_construction_fact(name, ConstructionFact::Grown);
+            }
+            scope
         } else {
             rebind_variable(&scope, name, widened)
         }
@@ -3879,6 +4066,28 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
             _ => None,
         }
+    }
+
+    fn shape_carrier_class(&self, ty: TypeId) -> Option<&'static str> {
+        let members = match self.interner.get(ty) {
+            Type::Tuple(_) => return Some("Array"),
+            Type::HashShape(_, _) => return Some("Hash"),
+            Type::Union(members) => members,
+            _ => return None,
+        };
+        let mut class = None;
+        for &member in members.iter() {
+            let member_class = match self.interner.get(member) {
+                Type::Tuple(_) => "Array",
+                Type::HashShape(_, _) => "Hash",
+                _ => return None,
+            };
+            if class.is_some_and(|class| class != member_class) {
+                return None;
+            }
+            class = Some(member_class);
+        }
+        class
     }
 
     /// `for` writes no fixpoint, so UntypedRejoin reads the collection/body as
@@ -4234,15 +4443,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         // Symmetric else/elsif termination. The reference passes the raw
         // subsequent node here, not a synthesized statement list.
-        if !then_body.is_empty() && self.subsequent_terminates(else_body, else_type) {
+        let else_terminates =
+            !then_body.is_empty() && self.subsequent_terminates(else_body, else_type);
+        let certain_exit = !else_body.is_empty()
+            && exits::branch_certainly_exits_body(self.typer, self.ast, then_body);
+        let unconditional_exit = !else_body.is_empty()
+            && exits::branch_unconditionally_exits_body(self.ast, then_body);
+        let both_arms_bottom = matches!(self.interner.get(then_type), Type::Bottom)
+            && matches!(self.interner.get(else_type), Type::Bottom);
+        let legacy_gate = exits::switch_on() || !both_arms_bottom;
+        let reference_early1 = else_terminates;
+        let reference_early2 = certain_exit;
+        let legacy_early1 = else_terminates && legacy_gate;
+        let legacy_early2 = legacy_gate
+            && !else_body.is_empty()
+            && (certain_exit || (!exits::switch_on() && unconditional_exit));
+        if reference_early1 && legacy_early1 {
             return (result_type, then_scope);
         }
-
-        // `if_join` (:2368): the strict syntactic-only predicate can select
-        // the else's exit scope even when `branch_terminates?` could not.
-        if !else_body.is_empty()
-            && exits::branch_certainly_exits_body(self.typer, self.ast, then_body)
-        {
+        if reference_early2 && legacy_early2 {
             return (result_type, else_scope);
         }
 
@@ -4252,7 +4471,36 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .chain(else_body.iter())
             .copied()
             .collect();
-        (result_type, self.untyped_rejoin(&joined, &post_pred, &arms))
+        let untyped_joined = self.untyped_rejoin(&joined, &post_pred, &arms);
+        let reference_scope = if reference_early1 {
+            then_scope.clone()
+        } else if reference_early2 {
+            else_scope.clone()
+        } else {
+            untyped_joined.clone()
+        };
+        let legacy_scope = if legacy_early1 {
+            then_scope
+        } else if legacy_early2 {
+            else_scope
+        } else {
+            let mut scope = untyped_joined;
+            if !exits::switch_on() {
+                match (
+                    matches!(self.interner.get(then_type), Type::Bottom),
+                    matches!(self.interner.get(else_type), Type::Bottom),
+                ) {
+                    (true, false) => scope = scope.with_guard_evidence_from(&else_scope),
+                    (false, true) => scope = scope.with_guard_evidence_from(&then_scope),
+                    _ => {}
+                }
+            }
+            scope
+        };
+        (
+            result_type,
+            reference_scope.with_legacy_fact_fields_from(&legacy_scope),
+        )
     }
 
     /// `branch_terminates?(node.subsequent, else_type)`: an `elsif` is the
@@ -4480,10 +4728,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     if let Some(&pattern) = body.first() {
                         self.record_entry(pattern, &falsey_scope);
                     }
-                    self.defer(branch, DeferredKind::PatternBindings);
                     saw_pattern = true;
                     let arm_body = body.get(1..).unwrap_or(&[]);
-                    let declined_entry = falsey_scope.with_declined();
+                    let bare_class = predicate.and_then(|subject| {
+                        body.first().filter(|&&pattern| {
+                            matches!(self.ast.get(pattern), Node::ConstantRead { .. })
+                        }).map(|&pattern| (subject, pattern))
+                    });
+                    let declined_entry = if let Some((subject, pattern)) = bare_class {
+                        let (body_scope, next_falsey, _) =
+                            self.case_when_scopes(subject, &[pattern], &falsey_scope);
+                        falsey_scope = next_falsey;
+                        body_scope.with_declined()
+                    } else {
+                        self.defer(branch, DeferredKind::PatternBindings);
+                        falsey_scope.with_declined()
+                    };
                     self.record_entry(branch, &declined_entry);
                     let result = self.eval_statements(arm_body, &declined_entry);
                     results.push(result);
@@ -4538,8 +4798,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .copied()
             .collect();
         joined = self.untyped_rejoin(&joined, &post_pred, &arms);
+        joined = joined.retain_class_facts_from(&post_pred);
         if saw_pattern {
             joined = joined.with_declined();
+            if else_body.is_empty()
+                && !results.is_empty()
+                && results
+                    .iter()
+                    .all(|(ty, _)| matches!(self.interner.get(*ty), Type::Bottom))
+            {
+                joined = joined.without_collection_classes();
+            }
         }
         (result_type, joined)
     }
@@ -4584,7 +4853,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let (ty, post, _, _) = self.and_or_with_edges(node, scope, false);
-        (ty, post)
+        (ty, post.retain_class_facts_from(scope))
     }
 
     /// `eval_with_edges` (:4449). The ordinary path evaluates the operand and
@@ -4788,7 +5057,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut operand_types = HashMap::new();
         let mut operand_has_effect = false;
         let recv_ty = if let Some(receiver) = receiver {
+            let prev_skip = self.skip_chain_kill_for;
+            let prev_receiver_operand = self.chain_receiver_operand;
+            self.chain_receiver_operand = Some(receiver);
+            if let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) {
+                if post_scope
+                    .method_chain_narrowing(ChainReceiverKind::Local, name, method)
+                    .is_some()
+                {
+                    self.skip_chain_kill_for = Some(receiver);
+                }
+            }
             let (ty, post) = self.evaluate(receiver, &post_scope);
+            self.skip_chain_kill_for = prev_skip;
+            self.chain_receiver_operand = prev_receiver_operand;
             operand_types.insert(receiver, ty);
             operand_has_effect |= self.has_operand_effect(receiver);
             post_scope = post;
@@ -4848,6 +5130,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     post_scope,
                 );
             }
+            post_scope = post_scope.without_narrowed_class_facts_and_chains();
         }
 
         // `IndexedNarrowing.invalidate_chain_after_call`: the call's own read
@@ -4856,8 +5139,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if let Some(receiver) = receiver {
             match self.ast.get(receiver) {
                 Node::LocalVariableRead { name, .. } => {
-                    post_scope = post_scope
-                        .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    let live_address = post_scope
+                        .method_chain_narrowing(ChainReceiverKind::Local, name, method)
+                        .is_some();
+                    let receiver_read =
+                        live_address && self.chain_receiver_operand == Some(node);
+                    if !receiver_read {
+                        post_scope = post_scope
+                            .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    }
+                    if crate::flow_writes::MUTATOR_METHODS.contains(&method) {
+                        post_scope = post_scope.without_narrowed_class_fact(name);
+                    }
                 }
                 Node::VariableRead { name, .. }
                     if name.starts_with('@') && !name.starts_with("@@") =>
@@ -5069,6 +5362,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
 
         let mut entry = self.block_entry_scope(node, outer, block_params, recv_ty, method);
+        entry = entry.without_narrowed_class_facts_and_chains();
         let jumps = self.loop_jumps(block_body);
         // Repeating blocks run 0..N times. A content-mutated capture's
         // pre-call literal (`prefix = []; each { prefix.last; prefix << n }`)
@@ -5296,6 +5590,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 continuation = self.bind_capture(&continuation, name, ty);
             } else {
                 continuation = continuation.with_mutated_local(name, ty);
+                if continuation.collection_class(name).is_some() {
+                    continuation =
+                        continuation.with_construction_fact(name, ConstructionFact::Grown);
+                }
             }
         }
         continuation
@@ -5448,6 +5746,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             | Node::Alias { .. } => self.defer(node, DeferredKind::NonLocalWrites),
             _ => {}
         }
+        if let Node::LocalVariableRead { name, .. } = self.ast.get(node) {
+            if self.skip_chain_kill_for != Some(node) {
+                post_scope = post_scope
+                    .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+            }
+        }
         let mut ty = type_of_in_scope_with_operand_types(
             self.ast,
             self.typer,
@@ -5480,13 +5784,24 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // typed above, which is exactly the reference's ordering.
         if let Node::Call {
             receiver: Some(receiver),
+            method,
             ..
         } = self.ast.get(node)
         {
             match self.ast.get(*receiver) {
                 Node::LocalVariableRead { name, .. } => {
-                    post_scope = post_scope
-                        .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    let live_address = post_scope
+                        .method_chain_narrowing(ChainReceiverKind::Local, name, method)
+                        .is_some();
+                    let receiver_read =
+                        live_address && self.chain_receiver_operand == Some(node);
+                    if !receiver_read {
+                        post_scope = post_scope
+                            .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
+                    }
+                    if crate::flow_writes::MUTATOR_METHODS.contains(&method.as_str()) {
+                        post_scope = post_scope.without_narrowed_class_fact(name);
+                    }
                 }
                 Node::VariableRead { name, .. }
                     if name.starts_with('@') && !name.starts_with("@@") =>
@@ -5828,6 +6143,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `x = 1; arr = [(x = "s"), x]`).
         let interior = if self.declined_interiors.contains(&node) {
             let mut interior = current.with_declined();
+            if self.collection_declined_interiors.contains(&node) {
+                interior = interior.with_collection_locals_declined();
+            }
             if let Some(effects) = self.unmodeled_effects.get(&node) {
                 // Interior reads cannot use the node's pre-write bindings as
                 // though they were post-write evidence. The exact ordering is
@@ -6550,7 +6868,7 @@ fn local_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     out
 }
 
-fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+pub(crate) fn local_read_names_in(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
     fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
         match ast.get(node) {
             // Def/class/module bodies do not close over outer locals. Their
@@ -7367,9 +7685,11 @@ mod tests {
             interner: &mut interner,
             table: ScopeTable::default(),
             indexed: crate::flow_writes::collect_indexed_flow(&ast),
+            flow_writes: crate::flow_writes::collect_flow_writes(&ast),
             deferred: Vec::new(),
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),
+            collection_declined_interiors: HashSet::new(),
             unmodeled_writes: collect_unmodeled_writes(&ast),
             unmodeled_effects: HashMap::new(),
             record_scopes: true,
@@ -7382,6 +7702,8 @@ mod tests {
             break_value_sink: None,
             iterated_depth: 0,
             unevaluated_operand: 0,
+            skip_chain_kill_for: None,
+            chain_receiver_operand: None,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
@@ -7389,6 +7711,7 @@ mod tests {
             table,
             deferred,
             rescue_live,
+            dead,
             ..
         } = evaluator;
         (
@@ -7400,6 +7723,7 @@ mod tests {
                 table,
                 deferred,
                 rescue_live,
+                dead,
             },
         )
     }

@@ -7446,3 +7446,77 @@ fn undefined_method_names_the_project_definition_site() {
         .collect();
     assert_eq!(msgs[0], "undefined method `twice_m' for \"s\"");
 }
+
+/// PR #1219 review B1: the legacy collection walker's rescue-arm liveness
+/// must not change the reference scope `locals`. A collection literal in
+/// scope must not turn a rescue arm whose tail is non-syntactic Bot
+/// (`Process.exit`, `exit!`, `Kernel.raise`, `raise ... unless false`) into a
+/// live join arm that introduces a port-only possible-nil reading.
+#[test]
+fn collection_rescue_live_arm_does_not_change_reference_scope() {
+    const PRELUDE: &str = "def m\n";
+    const WITH_OPTS: &str = "  opts = { a: 1 }\n";
+    const BODY: &str = "  x = [1, nil].sample\n  begin\n    x = 1\n  rescue\n    x = nil\n";
+    const SUFFIX: &str = "  end\n  x.succ\nend\n";
+    let src = |opts: bool, tail: &str| {
+        format!(
+            "{PRELUDE}{}{BODY}{tail}{SUFFIX}",
+            if opts { WITH_OPTS } else { "" }
+        )
+    };
+    let cases = [
+        ("opts + Process.exit(1)", src(true, "    Process.exit(1)\n")),
+        ("no opts control", src(false, "    Process.exit(1)\n")),
+        ("exit!", src(true, "    exit!\n")),
+        ("Kernel.raise e", src(true, "    Kernel.raise e\n")),
+        ("Kernel.raise(e)", src(true, "    Kernel.raise(e)\n")),
+        (
+            "raise unless false",
+            src(true, "    raise ArgumentError, \"a\" unless false\n"),
+        ),
+    ];
+    for (label, source) in cases {
+        let diags = run(source.as_bytes());
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.rule_id != CALL_POSSIBLE_NIL_RECEIVER),
+            "{label}: unexpected possible-nil: {diags:?}"
+        );
+    }
+    // The reference's always-truthy warning survives the same collection
+    // prelude (B1 g05).
+    let if_src = format!(
+        "{PRELUDE}{WITH_OPTS}{BODY}    Process.exit(1)\n  end\n  if x\n  end\nend\n"
+    );
+    let diags = run(if_src.as_bytes());
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.rule_id != CALL_POSSIBLE_NIL_RECEIVER),
+        "unexpected possible-nil: {diags:?}"
+    );
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|d| d.rule_id == FLOW_ALWAYS_TRUTHY_CONDITION)
+            .count(),
+        1,
+        "expected reference always-truthy warning, got {diags:?}"
+    );
+}
+
+/// PR #1219 review B2: when both arms of an `if` end in Bot, the legacy
+/// both-arms-Bot rejoin may shape only the legacy fact fields, never the
+/// reference receiver scope. Master is silent here (reference emits
+/// undefined-method on nil); the legacy join must not introduce a port-only
+/// `call.possible-nil-receiver`.
+#[test]
+fn both_arms_bottom_if_keeps_reference_scope() {
+    let src = b"def m(c)\n  x = 1\n  if c\n    x = nil\n    Kernel.raise \"a\"\n  else\n    x = 2\n    Kernel.raise \"b\"\n  end\n  x.succ\nend\n";
+    let diags = run(src);
+    assert!(
+        diags.is_empty(),
+        "both-arms-Bot if must stay silent like master, got {diags:?}"
+    );
+}
