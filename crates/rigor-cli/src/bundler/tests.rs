@@ -303,7 +303,7 @@ fn discovered_sig_dirs_compose_non_ascii_bundle_roots() {
     let nfc = "caf\u{e9}";
     let nfd = "cafe\u{301}";
     let stored = root.join(nfd).join("vendor/bundle");
-    let foo = touch_sig(&stored, "ruby/4.0.0/gems/foo-1.0");
+    touch_sig(&stored, "ruby/4.0.0/gems/foo-1.0");
     let folds = cfg!(target_os = "macos") && root.join(nfc).is_dir();
     if !folds {
         let configured = root.join(nfc).join("vendor/bundle");
