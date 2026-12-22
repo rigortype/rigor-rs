@@ -1354,6 +1354,10 @@ pub struct CoreData {
     /// chain's `type_call` asked the same `("Array", "push")` queries once
     /// per level.
     method_memo: Mutex<HashMap<&'static str, MethodMemo>>,
+    /// rigor-rs#1223/#1232 — module surfaces of the `extend` walk, kept
+    /// across queries: rebuilding them per query is polynomial on wide or
+    /// deep self-type alias chains.
+    extended_surface_memo: Mutex<ExtendedSurfaceMemo>,
     /// ADR-26 — the `open_receivers:` of every loaded plugin or ADR-72
     /// overlay (reference `registry.open_receiver?` and
     /// `GEM_OVERLAY_OPEN_RECEIVERS` behind `gem_overlay_loaded?`). Kept when
@@ -1362,17 +1366,19 @@ pub struct CoreData {
     open_receivers: Vec<&'static str>,
 }
 
-/// rigor-rs#1223: per-query memo for the extended-module surface walk.
-/// `qualified` distinguishes the qualified registry (`true`) from the
-/// short-key registry (`false`); each map stores the completed surface, or
-/// `None` for a cyclic/unresolved one (callers treat that conservatively as
-/// present). Threading this memo through the walk keeps each module surface
-/// computed once per query instead of once per (alias, method) probe.
+/// A module's completed method surface; `None` for a cyclic or unresolved one
+/// (callers treat that conservatively as present).
+type Surface = Option<Arc<HashSet<&'static str>>>;
+
+/// rigor-rs#1223: memo for the extended-module surface walk, keyed by
+/// `(qualified registry?, module)`. A surface is `Some` only when its whole
+/// dependency graph is acyclic and resolved, so a cached value never depends on
+/// which query computed it. `stack` is empty between queries.
 #[derive(Default)]
 struct ExtendedSurfaceMemo {
-    define_instance: HashMap<(bool, &'static str), Option<HashSet<&'static str>>>,
-    build_instance: HashMap<(bool, &'static str), Option<HashSet<&'static str>>>,
-    self_type: HashMap<(bool, &'static str), Option<HashSet<&'static str>>>,
+    define_instance: HashMap<(bool, &'static str), Surface>,
+    build_instance: HashMap<(bool, &'static str), Surface>,
+    self_type: HashMap<(bool, &'static str), Surface>,
     stack: HashSet<(SurfaceKind, bool, &'static str)>,
 }
 
@@ -1865,6 +1871,7 @@ impl CoreData {
                 definition_build_facts: DefinitionBuildFacts::default(),
                 ancestors_memo: Mutex::new(HashMap::new()),
                 method_memo: Mutex::new(HashMap::new()),
+                extended_surface_memo: Mutex::default(),
                 open_receivers: plugins
                     .iter()
                     .flat_map(|(p, _)| p.open_receivers.iter().copied())
@@ -2166,7 +2173,7 @@ impl CoreData {
         qname: &'static str,
         method: &str,
     ) -> bool {
-        let mut memo = ExtendedSurfaceMemo::default();
+        let mut memo = self.extended_surface_memo.lock().unwrap();
         match self.qualified_define_instance_surface(qname, &mut memo) {
             Some(surface) => surface.contains(method),
             None => true,
@@ -2177,7 +2184,7 @@ impl CoreData {
         &self,
         qname: &'static str,
         memo: &mut ExtendedSurfaceMemo,
-    ) -> Option<HashSet<&'static str>> {
+    ) -> Surface {
         let key = (true, qname);
         if let Some(cached) = memo.define_instance.get(&key) {
             return cached.clone();
@@ -2188,7 +2195,7 @@ impl CoreData {
         }
         let Some(entry) = self.qualified.get(qname) else {
             memo.stack.remove(&stack_key);
-            let out = Some(HashSet::new());
+            let out = Some(Arc::default());
             memo.define_instance.insert(key, out.clone());
             return out;
         };
@@ -2208,7 +2215,7 @@ impl CoreData {
             if let Some(k) = self.resolve_written_ref(w, ctx) {
                 if self.qualified.get(k).is_some_and(|e| e.is_module) {
                     match self.qualified_define_instance_surface(k, memo) {
-                        Some(surface) => imported.extend(surface),
+                        Some(surface) => imported.extend(surface.iter().copied()),
                         None => uncertain = true,
                     }
                 }
@@ -2218,7 +2225,7 @@ impl CoreData {
             Some(surface) => surface,
             None => {
                 uncertain = true;
-                HashSet::new()
+                Arc::default()
             }
         };
         let mut own: HashSet<&'static str> = HashSet::new();
@@ -2259,14 +2266,14 @@ impl CoreData {
             if let Some(k) = self.resolve_written_ref(w, ctx) {
                 if self.qualified.get(k).is_some_and(|e| e.is_module) {
                     match self.qualified_define_instance_surface(k, memo) {
-                        Some(surface) => imported.extend(surface),
+                        Some(surface) => imported.extend(surface.iter().copied()),
                         None => uncertain = true,
                     }
                 }
             }
         }
         memo.stack.remove(&stack_key);
-        let out = if uncertain { None } else { Some(imported) };
+        let out = (!uncertain).then(|| Arc::new(imported));
         memo.define_instance.insert(key, out.clone());
         out
     }
@@ -2283,7 +2290,7 @@ impl CoreData {
         &self,
         qname: &'static str,
         memo: &mut ExtendedSurfaceMemo,
-    ) -> Option<HashSet<&'static str>> {
+    ) -> Surface {
         let key = (true, qname);
         if let Some(cached) = memo.self_type.get(&key) {
             return cached.clone();
@@ -2299,7 +2306,7 @@ impl CoreData {
         };
         if !entry.is_module {
             memo.stack.remove(&stack_key);
-            let out = Some(HashSet::new());
+            let out = Some(Arc::default());
             memo.self_type.insert(key, out.clone());
             return out;
         }
@@ -2322,7 +2329,7 @@ impl CoreData {
                 }
                 match self.resolve_written_ref(w, ctx) {
                     Some(k) => match self.qualified_build_instance_surface(k, memo) {
-                        Some(s) => surface.extend(s),
+                        Some(s) => surface.extend(s.iter().copied()),
                         None => {
                             ok = false;
                             break;
@@ -2334,11 +2341,7 @@ impl CoreData {
                     }
                 }
             }
-            if ok {
-                Some(surface)
-            } else {
-                None
-            }
+            ok.then(|| Arc::new(surface))
         };
         memo.stack.remove(&stack_key);
         memo.self_type.insert(key, out.clone());
@@ -2353,7 +2356,7 @@ impl CoreData {
         &self,
         qname: &'static str,
         memo: &mut ExtendedSurfaceMemo,
-    ) -> Option<HashSet<&'static str>> {
+    ) -> Surface {
         let key = (true, qname);
         if let Some(cached) = memo.build_instance.get(&key) {
             return cached.clone();
@@ -2398,7 +2401,7 @@ impl CoreData {
         }
         if entry.is_module {
             match self.qualified_define_instance_surface(qname, memo) {
-                Some(s) => surface.extend(s),
+                Some(s) => surface.extend(s.iter().copied()),
                 None => {
                     memo.stack.remove(&stack_key);
                     memo.build_instance.insert(key, None);
@@ -2406,7 +2409,7 @@ impl CoreData {
                 }
             }
             match self.qualified_module_self_type_surface(qname, memo) {
-                Some(s) => surface.extend(s),
+                Some(s) => surface.extend(s.iter().copied()),
                 None => {
                     memo.stack.remove(&stack_key);
                     memo.build_instance.insert(key, None);
@@ -2415,7 +2418,7 @@ impl CoreData {
             }
         }
         memo.stack.remove(&stack_key);
-        let out = Some(surface);
+        let out = Some(Arc::new(surface));
         memo.build_instance.insert(key, out.clone());
         out
     }
@@ -2428,7 +2431,7 @@ impl CoreData {
         module_name: &'static str,
         method: &str,
     ) -> bool {
-        let mut memo = ExtendedSurfaceMemo::default();
+        let mut memo = self.extended_surface_memo.lock().unwrap();
         match self.short_define_instance_surface(module_name, &mut memo) {
             Some(surface) => surface.contains(method),
             None => true,
@@ -2439,7 +2442,7 @@ impl CoreData {
         &self,
         name: &'static str,
         memo: &mut ExtendedSurfaceMemo,
-    ) -> Option<HashSet<&'static str>> {
+    ) -> Surface {
         let key = (false, name);
         if let Some(cached) = memo.define_instance.get(&key) {
             return cached.clone();
@@ -2450,7 +2453,7 @@ impl CoreData {
         }
         let Some(entry) = self.classes.get(name) else {
             memo.stack.remove(&stack_key);
-            let out = Some(HashSet::new());
+            let out = Some(Arc::default());
             memo.define_instance.insert(key, out.clone());
             return out;
         };
@@ -2466,7 +2469,7 @@ impl CoreData {
             }
             if self.classes.get(inc).is_some_and(|e| e.is_module) {
                 match self.short_define_instance_surface(inc, memo) {
-                    Some(surface) => imported.extend(surface),
+                    Some(surface) => imported.extend(surface.iter().copied()),
                     None => uncertain = true,
                 }
             }
@@ -2475,7 +2478,7 @@ impl CoreData {
             Some(surface) => surface,
             None => {
                 uncertain = true;
-                HashSet::new()
+                Arc::default()
             }
         };
         let mut own: HashSet<&'static str> = HashSet::new();
@@ -2510,13 +2513,13 @@ impl CoreData {
             }
             if self.classes.get(pre).is_some_and(|e| e.is_module) {
                 match self.short_define_instance_surface(pre, memo) {
-                    Some(surface) => imported.extend(surface),
+                    Some(surface) => imported.extend(surface.iter().copied()),
                     None => uncertain = true,
                 }
             }
         }
         memo.stack.remove(&stack_key);
-        let out = if uncertain { None } else { Some(imported) };
+        let out = (!uncertain).then(|| Arc::new(imported));
         memo.define_instance.insert(key, out.clone());
         out
     }
@@ -2525,7 +2528,7 @@ impl CoreData {
         &self,
         name: &'static str,
         memo: &mut ExtendedSurfaceMemo,
-    ) -> Option<HashSet<&'static str>> {
+    ) -> Surface {
         let key = (false, name);
         if let Some(cached) = memo.self_type.get(&key) {
             return cached.clone();
@@ -2541,7 +2544,7 @@ impl CoreData {
         };
         if !entry.is_module {
             memo.stack.remove(&stack_key);
-            let out = Some(HashSet::new());
+            let out = Some(Arc::default());
             memo.self_type.insert(key, out.clone());
             return out;
         }
@@ -2564,7 +2567,7 @@ impl CoreData {
                 }
                 match self.resolve_written_ref(w, ctx) {
                     Some(k) => match self.qualified_build_instance_surface(k, memo) {
-                        Some(s) => surface.extend(s),
+                        Some(s) => surface.extend(s.iter().copied()),
                         None => {
                             ok = false;
                             break;
@@ -2573,7 +2576,7 @@ impl CoreData {
                     None => {
                         if self.classes.contains_key(leaf) {
                             match self.short_build_instance_surface(leaf, memo) {
-                                Some(s) => surface.extend(s),
+                                Some(s) => surface.extend(s.iter().copied()),
                                 None => {
                                     ok = false;
                                     break;
@@ -2586,11 +2589,7 @@ impl CoreData {
                     }
                 }
             }
-            if ok {
-                Some(surface)
-            } else {
-                None
-            }
+            ok.then(|| Arc::new(surface))
         };
         memo.stack.remove(&stack_key);
         memo.self_type.insert(key, out.clone());
@@ -2601,7 +2600,7 @@ impl CoreData {
         &self,
         name: &'static str,
         memo: &mut ExtendedSurfaceMemo,
-    ) -> Option<HashSet<&'static str>> {
+    ) -> Surface {
         let key = (false, name);
         if let Some(cached) = memo.build_instance.get(&key) {
             return cached.clone();
@@ -2646,7 +2645,7 @@ impl CoreData {
         }
         if entry.is_module {
             match self.short_define_instance_surface(name, memo) {
-                Some(s) => surface.extend(s),
+                Some(s) => surface.extend(s.iter().copied()),
                 None => {
                     memo.stack.remove(&stack_key);
                     memo.build_instance.insert(key, None);
@@ -2654,7 +2653,7 @@ impl CoreData {
                 }
             }
             match self.short_module_self_type_surface(name, memo) {
-                Some(s) => surface.extend(s),
+                Some(s) => surface.extend(s.iter().copied()),
                 None => {
                     memo.stack.remove(&stack_key);
                     memo.build_instance.insert(key, None);
@@ -2663,7 +2662,7 @@ impl CoreData {
             }
         }
         memo.stack.remove(&stack_key);
-        let out = Some(surface);
+        let out = Some(Arc::new(surface));
         memo.build_instance.insert(key, out.clone());
         out
     }
@@ -6601,6 +6600,7 @@ impl CoreData {
             definition_build_facts: DefinitionBuildFacts::default(),
             ancestors_memo: Mutex::new(HashMap::new()),
             method_memo: Mutex::new(HashMap::new()),
+            extended_surface_memo: Mutex::default(),
             open_receivers: Vec::new(),
         }
     }
