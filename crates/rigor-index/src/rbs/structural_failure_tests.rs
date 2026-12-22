@@ -598,3 +598,169 @@ fn interface_include_cycles_and_missing_decline() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// rigor-rs#1251: a class including a module whose self-type cannot build
+/// (cycle / missing target) is unbuildable on the reference (`Dynamic[top]`
+/// for instance and singleton calls alike), so both absence witnesses must
+/// decline.
+#[test]
+fn included_module_unbuildable_self_type_declines_both_sides() {
+    let (idx, dir) = load(
+        "selftype_cycle_include",
+        "module Naming : Widget\n  def label: () -> String\nend\nclass Widget\n  include Naming\n  def name: () -> String\nend\nclass Sub < Widget\nend\n",
+    );
+    for q in ["Widget", "Naming", "Sub"] {
+        assert!(idx.class_has_method(q, "zork"), "{q}: instance side must decline");
+        assert!(
+            idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton side must decline"
+        );
+    }
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let widget = facts.failures.get("Widget").expect("Widget failure");
+    assert_eq!(widget.error_class, "RBS::RecursiveAncestorError");
+    assert_eq!(widget.member, None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "selftype_cycle_two_modules",
+        "module A : B\nend\nmodule B : A\nend\nclass IA\n  include A\nend\nmodule SelfCyc : SelfCyc\nend\nclass IC\n  include SelfCyc\nend\n",
+    );
+    for q in ["IA", "IC"] {
+        assert!(idx.class_has_method(q, "zork"), "{q}: instance side must decline");
+        assert!(
+            idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton side must decline"
+        );
+    }
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["A", "B", "IA", "IC"] {
+        assert_eq!(
+            facts.failures.get(q).map(|f| f.error_class),
+            Some("RBS::RecursiveAncestorError"),
+            "{q}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // `extend` fails the extender's singleton build through the extended
+    // module's instance ancestors; its instance side still builds.
+    let (idx, dir) = load(
+        "selftype_cycle_extend",
+        "module Naming : Widget\nend\nclass Widget\n  include Naming\nend\nclass X\n  extend Naming\nend\n",
+    );
+    assert!(
+        idx.class_has_singleton_method("X", "zork"),
+        "extend X singleton side must decline"
+    );
+    assert!(
+        !idx.class_has_method("X", "zork"),
+        "extend leaves the instance side buildable"
+    );
+    assert_eq!(
+        idx.definition_build_facts()
+            .failures
+            .get("X")
+            .map(|f| f.error_class),
+        Some("RBS::RecursiveAncestorError")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1251: an unresolvable self-type one hop away fails the module and
+/// every includer, and the run-level failure tuple names the missing self type
+/// for all demanded classes (not only the direct includer).
+#[test]
+fn included_module_missing_self_type_propagates_to_includers() {
+    let (idx, dir) = load(
+        "selftype_missing_hop",
+        "module A : B\nend\nmodule B : Nope\nend\nclass CA\n  include A\nend\nclass CB\n  include B\nend\nclass CE\n  extend A\nend\n",
+    );
+    for q in ["CA", "CB"] {
+        assert!(idx.class_has_method(q, "zork"), "{q}: instance side must decline");
+        assert!(
+            idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton side must decline"
+        );
+    }
+    assert!(
+        idx.class_has_singleton_method("CE", "zork"),
+        "extend of the failing module must decline"
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["CA", "CB", "CE"] {
+        let failure = facts.failures.get(q).unwrap_or_else(|| panic!("{q} failure"));
+        assert_eq!(failure.error_class, "RBS::NoSelfTypeFoundError", "{q}");
+        assert_eq!(failure.member, Some("Nope"), "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A self-type target whose own definition fails is also unbuildable.
+    let (idx, dir) = load(
+        "selftype_target_fails",
+        "class Bad\n  alias y nope\nend\nmodule M : Bad\nend\nclass C\n  include M\nend\nclass D\n  extend M\nend\n",
+    );
+    assert!(idx.class_has_method("C", "zork"));
+    assert!(idx.class_has_singleton_method("C", "zork"));
+    assert!(idx.class_has_singleton_method("D", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1251 controls: valid self-types and the issue's "must still fire"
+/// shapes stay buildable and still witness absence.
+#[test]
+fn self_type_controls_stay_buildable() {
+    let (idx, dir) = load(
+        "selftype_ctrl_fire",
+        "module Naming : Widget\n  def label: () -> String\nend\nclass Widget\n  def name: () -> String\nend\nclass Sub < Widget\n  include Naming\nend\n",
+    );
+    for q in ["Widget", "Sub"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance witness must fire");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton witness must fire"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "selftype_ctrl_valid_chain",
+        "module C1\nend\nmodule B1 : C1\nend\nmodule A1 : B1\nend\nclass K1\n  include A1\nend\ninterface _Has\nend\nmodule IM : _Has\nend\nclass CI\n  include IM\nend\n",
+    );
+    for q in ["K1", "CI"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance witness must fire");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton witness must fire"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1251: the `RecursiveAncestorError` tuple's file is the repeated
+/// class's primary declaration file (first declaration with a superclass, else
+/// the first declaration), matching the reference on multi-file cycles.
+#[test]
+fn self_type_cycle_primary_decl_file_matches_reference() {
+    let (idx, dir) = load_files(
+        "selftype_cycle_multifile",
+        &[
+            ("a.rbs", "module Naming : Widget\nend\n"),
+            ("b.rbs", "class Widget\n  include Naming\nend\n"),
+        ],
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let widget = facts.failures.get("Widget").expect("Widget failure");
+    assert_eq!(widget.error_class, "RBS::RecursiveAncestorError");
+    assert_eq!(widget.member, None);
+    assert_eq!(widget.files.len(), 1);
+    assert!(widget.files[0].ends_with("/b.rbs"), "{:?}", widget.files);
+    let naming = facts.failures.get("Naming").expect("Naming failure");
+    assert_eq!(naming.files.len(), 1);
+    assert!(naming.files[0].ends_with("/a.rbs"), "{:?}", naming.files);
+    let _ = std::fs::remove_dir_all(&dir);
+}
