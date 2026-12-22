@@ -991,6 +991,53 @@ fn nil_question_on_never_nil_carriers_does_not_join_nil() {
     );
 }
 
+/// rigor-rs#1212: implicit-self and explicit-`self` `nil?` fold from the
+/// enclosing `self` class — Kernel#nil? is `false` (NilClass#nil? `true`) — so
+/// the dead arm never joins `nil` into a local. The reference's RBS dispatch
+/// ignores project `def nil?` overrides on modelled `self`, while a toplevel
+/// `def nil?` still binds at top level. Must-still-fire: an unmodelled explicit
+/// `self` at top level and a core `BasicObject` instance keep the predicate
+/// unknown and the subsequent use reports possible-nil.
+#[test]
+fn self_nil_question_does_not_join_nil() {
+    for src in [
+        &b"class Foo\n  def m\n    y = 1 unless nil?\n    y.succ\n  end\nend\n"[..],
+        &b"class Foo\n  def m\n    y = 1 unless self.nil?\n    y.succ\n  end\nend\n"[..],
+        &b"class Foo\n  def m\n    y = 1 if self.nil?\n    y.succ\n  end\nend\n"[..],
+        &b"y = 1 unless nil?\ny.succ\n"[..],
+        &b"def m\n  y = 1 unless nil?\n  y.succ\nend\n"[..],
+        &b"class Foo\n  y = 1 unless nil?\n  y.succ\nend\n"[..],
+        &b"module M\n  def m\n    y = 1 unless nil?\n    y.succ\n  end\nend\n"[..],
+        &b"class Foo\n  def self.bar\n    y = 1 unless self.nil?\n    y.succ\n  end\nend\n"[..],
+        &b"class Foo\n  def m\n    [1].each do\n      y = 1 unless nil?\n      y.succ\n    end\n  end\nend\n"[..],
+        &b"class Foo\n  def nil? = true\n  def m\n    y = 1 unless nil?\n    y.succ\n  end\nend\n"[..],
+        &b"def nil? = true\ny = if nil? then 1 else nil end\ny.succ\n"[..],
+        &b"class NilClass\n  def m\n    y = 1 unless nil?\n    y.succ\n  end\nend\n"[..],
+        &b"class NilClass\n  def m\n    y = 1 unless self.nil?\n    y.succ\n  end\nend\n"[..],
+        &b"class Foo < BasicObject\n  def m\n    y = 1 unless nil?\n    y.succ\n  end\nend\n"[..],
+    ] {
+        assert!(
+            run(src).is_empty(),
+            "self `nil?` must not join nil for {}, got {:?}",
+            String::from_utf8_lossy(src),
+            run(src)
+        );
+    }
+
+    for src in [
+        &b"y = 1 unless self.nil?\ny.succ\n"[..],
+        &b"class BasicObject\n  def m\n    y = 1 unless nil?\n    y.succ\n  end\nend\n"[..],
+    ] {
+        let diags = nil_diags(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "unknown self nil? must still fire possible-nil for {}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
 #[test]
 fn nil_receiver_silent_on_method_present_on_nilclass() {
     // `to_s` lives on NilClass ⇒ the call is sound on the nil arm ⇒ silent

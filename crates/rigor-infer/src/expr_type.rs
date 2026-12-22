@@ -3193,6 +3193,24 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// The core `nil?` answer for a modelled `self` class (rigor-rs#1212):
+    /// `NilClass` instances answer `true`, every other instance and every
+    /// class/module object answers `false`. A core `BasicObject` instance has
+    /// no Kernel#nil? and declines.
+    pub(crate) fn self_nil_question_core(
+        &self,
+        qual: &str,
+        instance: bool,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let name = qual.trim_start_matches("::");
+        if instance && name == "BasicObject" {
+            return None;
+        }
+        let is_nil = instance && name == "NilClass";
+        Some(interner.intern(Type::Constant(Scalar::Bool(is_nil))))
+    }
+
     /// Implicit-self (`receiver: None`) dispatch entry — the shared home for
     /// receiverless Kernel folds (ADR-0038 inference-cluster spec). Returns
     /// `Some(ty)` when a fold applies, `None` to decline (the caller falls to
@@ -3243,6 +3261,29 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
+        // Implicit-self `nil?` (rigor-rs#1212): Kernel#nil? is `() -> false`
+        // and NilClass#nil? is `() -> true`, so a modelled `self` (an instance
+        // of the enclosing class, a class/module body, or `def self.x`) folds
+        // the predicate and the dead arm never joins `nil` into the local.
+        // The reference's RBS dispatch reads only the core signature here —
+        // project `def nil?` overrides are ignored — so this runs ahead of
+        // `implicit_self_literal`. At file top level / an unmodelled `self`,
+        // a toplevel `def nil?` still binds first (the literal resolution
+        // below), and the Kernel fallback is `false`. A core `BasicObject`
+        // instance has no `nil?` on its RBS surface, so it declines.
+        if method == "nil?" && args.is_empty() {
+            if let Some(site) = span {
+                match self.call_self(ast, site) {
+                    crate::dead::CallSelf::Instance(qual) => {
+                        return self.self_nil_question_core(&qual, true, interner);
+                    }
+                    crate::dead::CallSelf::Singleton(_) => {
+                        return Some(interner.intern(Type::Constant(Scalar::Bool(false))));
+                    }
+                    crate::dead::CallSelf::Unmodelled => {}
+                }
+            }
+        }
         // A bare `e` resolves to the enclosing scope's own zero-arg method —
         // the reference's implicit-self literal-tail fold pins `def e = "m";
         // e` to `Constant["m"]`, so `e.nope` witnesses `for "m"`
@@ -3303,6 +3344,13 @@ impl<'i> Typer<'i> {
             {
                 return None;
             }
+        }
+        // An unmodelled implicit self (file top level, a toplevel `def`, a
+        // receiver-bearing `def Foo.m`) falls back to `implicit_top_level_self`
+        // on the reference — `Object`, whose Kernel#nil? is `false`. Any
+        // toplevel `def nil?` was already resolved (or shadowed) above.
+        if method == "nil?" && args.is_empty() && span.is_some() {
+            return Some(interner.intern(Type::Constant(Scalar::Bool(false))));
         }
         // Only a fixed set of Kernel functions is folded on this path; every
         // other implicit-self call declines (a cheap membership test on the hot
