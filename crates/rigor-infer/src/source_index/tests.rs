@@ -1152,7 +1152,17 @@ fn class_name_collision_declines_harvest() {
 fn range_constant_harvests_as_range() {
     let core = CoreIndex::new();
     let (_a, idx) = build_one(b"class K\n  R = 1..1024\nend\n", &core);
-    assert_eq!(idx.literal_constant("R", &seg(&["K"]), _a.file_key()), Some(&ConstLit::Range));
+    assert_eq!(
+        idx.literal_constant("R", &seg(&["K"]), _a.file_key()),
+        Some(&ConstLit::Range(
+            rigor_types::RangeScalar::new(
+                Some(Scalar::Int(1)),
+                Some(Scalar::Int(1024)),
+                false
+            )
+            .unwrap()
+        ))
+    );
 }
 
 // --- slice B: partially-literal containers ⇒ INERT bare nominals ----------
@@ -1200,7 +1210,10 @@ fn fully_literal_harvest_is_unchanged_by_the_widening() {
     assert!(matches!(idx.literal_constant("H", &k, a.file_key()), Some(ConstLit::Hash(m)) if m.len() == 1));
     assert_eq!(idx.literal_constant("E", &k, a.file_key()), Some(&ConstLit::Tuple(vec![])));
     assert_eq!(idx.literal_constant("EH", &k, a.file_key()), Some(&ConstLit::Hash(vec![])));
-    assert_eq!(idx.literal_constant("R", &k, a.file_key()), Some(&ConstLit::Range));
+    assert!(matches!(
+        idx.literal_constant("R", &k, a.file_key()),
+        Some(ConstLit::Range(r)) if r.begin() == Some(&Scalar::Int(1)) && r.end() == Some(&Scalar::Int(9))
+    ));
 }
 
 #[test]

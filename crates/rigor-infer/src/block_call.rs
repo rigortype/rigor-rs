@@ -313,8 +313,8 @@ impl<'i> Typer<'i> {
     /// port's `explicit_arg_list`), a literal `BlockNode` (`block_span` — a
     /// `&:sym` / `&proc` pass declines, where the reference additionally
     /// folds the SymbolNode shorthand), a non-empty body, and a Tuple with
-    /// at least one element. The reference's `Constant<Range>` element source
-    /// is not ported — a range receiver declines too.
+    /// at least one element or a finite integer-bounded `Constant<Range>` of
+    /// at most eight elements (`PER_ELEMENT_RANGE_LIMIT`).
     ///
     /// Three further gates are the port's FP-safe subset of machinery the
     /// reference threads and this walk does not:
@@ -357,9 +357,42 @@ impl<'i> Typer<'i> {
         }
         let block_span = block_span?;
         let &tail = block_body.last()?;
-        let Type::Tuple(elements) = interner.get(recv_ty).clone() else {
-            return None;
+        let (elements, from_range) = match interner.get(recv_ty).clone() {
+            Type::Tuple(elements) => (elements, false),
+            // Reference `constant_range_elements` (`expression_typer.rb:6627`):
+            // a finite Integer-bounded `Constant<Range>` with at most
+            // `PER_ELEMENT_RANGE_LIMIT` (8) elements folds per position too.
+            Type::Constant(Scalar::Range(range)) => {
+                let (Some(Scalar::Int(begin)), Some(Scalar::Int(end))) =
+                    (range.begin(), range.end())
+                else {
+                    return None;
+                };
+                const PER_ELEMENT_RANGE_LIMIT: i128 = 8;
+                let begin = i128::from(*begin);
+                let end = i128::from(*end);
+                let cardinality = if range.exclude_end() {
+                    end - begin
+                } else {
+                    end - begin + 1
+                };
+                if cardinality <= 0 || cardinality > PER_ELEMENT_RANGE_LIMIT {
+                    return None;
+                }
+                let elements: Vec<TypeId> = (0..cardinality)
+                    .map(|offset| {
+                        interner.intern(Type::Constant(Scalar::Int((begin + offset) as i64)))
+                    })
+                    .collect();
+                (elements, true)
+            }
+            _ => return None,
         };
+        // Reference `ARRAY_ONLY_PER_ELEMENT_METHODS`: `index` (and the
+        // unported `rindex` / `rfind`) only fold on a Tuple receiver.
+        if from_range && matches!(method, "index" | "rindex" | "rfind") {
+            return None;
+        }
         if elements.is_empty()
             || !self.block_level_jumps(ast, block_span).is_empty()
             || self.fold_body_has_unmodelled_write(ast, block_body, block_span, block_locals, env)
@@ -387,7 +420,7 @@ impl<'i> Typer<'i> {
                 self.stmt_value_type(ast, tail, &benv, interner)
             })
             .collect();
-        self.assemble_fold_result(method, &per_position, &elements, interner)
+        self.assemble_fold_result(method, &per_position, &elements, from_range, interner)
     }
 
     /// `assemble_per_element_result` (`expression_typer.rb:5178`) over the
@@ -398,6 +431,7 @@ impl<'i> Typer<'i> {
         method: &str,
         per_position: &[TypeId],
         elements: &[TypeId],
+        from_range: bool,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let constant = |t: TypeId| matches!(interner.get(t), Type::Constant(_));
@@ -415,7 +449,7 @@ impl<'i> Typer<'i> {
             // `Array[union(elements)]` for a Tuple receiver (pins kept).
             "select" | "filter" | "reject" => {
                 if !all_constant {
-                    return self.filter_family_floor(elements, interner);
+                    return self.filter_family_floor(elements, from_range, interner);
                 }
                 let keep_on_truthy = method != "reject";
                 let kept: Vec<TypeId> = elements
@@ -514,14 +548,16 @@ impl<'i> Typer<'i> {
         }
     }
 
-    /// `filter_family_floor` (`expression_typer.rb:4565`) for a Tuple
-    /// receiver: `Array[union(*elements)]` — which positions survive is
-    /// undecided, what they are is not. A `Constant<Range>` receiver's
-    /// widening arm is unported (ranges never reach the fold). `None` — the
-    /// decline — when `Array` is not a known class.
+    /// `filter_family_floor` (`expression_typer.rb:4565`): `Array[union]` over
+    /// the receiver's elements — which positions survive is undecided, what
+    /// they are is not. A `Constant<Range>` receiver widens the element pin
+    /// (`widen_value_pinned`), so the floor is `Array[Integer]` rather than
+    /// `Array[1 | 2 | 3]`. `None` — the decline — when `Array` is not a known
+    /// class.
     fn filter_family_floor(
         &self,
         elements: &[TypeId],
+        from_range: bool,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let class = self.index.class_id("Array")?;
@@ -530,6 +566,11 @@ impl<'i> Typer<'i> {
             .copied()
             .reduce(|a, b| rigor_types::Algebra::join(interner, a, b))
             .expect("non-empty tuple");
+        let joined = if from_range {
+            self.widen_value_pinned(joined, interner)
+        } else {
+            joined
+        };
         Some(interner.intern(Type::Nominal { class, args: vec![joined] }))
     }
 

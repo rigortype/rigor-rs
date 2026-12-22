@@ -6220,25 +6220,23 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
-        // A direct definition anywhere on the chain wins.
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&def) = entry.methods.get(method) {
-                    return Some(def);
-                }
-            }
-        }
-        // Else: follow the first alias for `method` found on the chain. Bound
-        // the recursion to defend against a pathological alias cycle in RBS.
+        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
+        // alias both outrank anything a LATER ancestor defines. Checking all
+        // direct definitions before any alias let `Kernel#select` shadow
+        // `Enumerable`'s `alias select find_all` on a `Range` receiver.
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_on_chain_depth(chain, old, depth + 1) {
-                        return Some(found);
-                    }
+            let Some(entry) = self.classes.get(anc) else {
+                continue;
+            };
+            if let Some(&def) = entry.methods.get(method) {
+                return Some(def);
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                if let Some(found) = self.lookup_on_chain_depth(chain, old, depth + 1) {
+                    return Some(found);
                 }
             }
         }

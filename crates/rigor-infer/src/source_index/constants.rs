@@ -979,6 +979,27 @@ pub(crate) fn mutated_constant_names(ast: &LoweredAst) -> HashSet<String> {
     out
 }
 
+/// A range literal endpoint's static value (`static_range_endpoint`'s literal
+/// half): `None` endpoint is static nil, and a literal Integer / Float /
+/// String is its pinned scalar. Any other endpoint declines so the typed
+/// in-source table types the range with endpoint classes.
+fn literal_range_endpoint(ast: &LoweredAst, endpoint: Option<NodeId>) -> Option<Option<Scalar>> {
+    let Some(id) = endpoint else {
+        return Some(None);
+    };
+    let value = match ast.get(id) {
+        Node::IntegerLit { value: Some(v), .. } => Scalar::Int(*v),
+        Node::IntegerLit { digits: Some(d), .. } => Scalar::BigInt(d.clone()),
+        Node::IntegerLit { value: None, digits: None, .. } => return None,
+        Node::FloatLit { value, .. } => Scalar::Float(*value),
+        Node::StringLit { value, broken, .. } => {
+            Scalar::string_lit(value, broken.as_deref())
+        }
+        _ => return None,
+    };
+    Some(Some(value))
+}
+
 /// C5: harvest a `ConstLit` from a constant's RHS `node`, or `None` when the RHS
 /// is not FULLY literal (declining the whole constant). Recurses into array /
 /// hash elements — any non-literal element declines the entire structure (a
@@ -1041,7 +1062,12 @@ pub(crate) fn const_lit_of(ast: &LoweredAst, node: NodeId) -> Option<ConstLit> {
             }
             Some(ConstLit::Hash(members))
         }
-        Node::Range { .. } => Some(ConstLit::Range),
+        Node::Range { left, right, exclude_end, .. } => {
+            let left = literal_range_endpoint(ast, *left)?;
+            let right = literal_range_endpoint(ast, *right)?;
+            rigor_types::RangeScalar::new(left, right, *exclude_end)
+                .map(ConstLit::Range)
+        }
         // `.freeze` is identity on the literal (M2-GO slice 1): the ubiquitous
         // `CONST = %w[...].freeze` / `{...}.freeze` spelling (RuboCop's
         // Style/MutableConstant autocorrect) harvests as the literal underneath.

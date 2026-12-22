@@ -34,12 +34,12 @@ fn static_shape_key_of_node(node: &Node) -> Option<ShapeKey> {
 }
 
 /// The [`ShapeKey`] a value-pinned [`Scalar`] denotes when used as a hash key.
-/// Every rigor-rs `Scalar` is a valid `HashShape` key (they are exactly the
-/// reference's `ALLOWED_KEY_CLASSES`), so this is total — used by the projection
-/// tier to resolve a `Constant`-typed argument to a lookup key and by `invert`
-/// to key on a member's value.
-pub(crate) fn scalar_to_shape_key(s: &Scalar) -> ShapeKey {
-    match s {
+/// Every scalar except `Range` is a valid `HashShape` key (the reference's
+/// `ALLOWED_KEY_CLASSES`), so this is total over that set — used by the
+/// projection tier to resolve a `Constant`-typed argument to a lookup key and
+/// by `invert` to key on a member's value.
+pub(crate) fn scalar_to_shape_key(s: &Scalar) -> Option<ShapeKey> {
+    Some(match s {
         Scalar::Sym(v) => ShapeKey::Sym(v.clone()),
         Scalar::Str(v) => ShapeKey::Str(v.clone()),
         Scalar::BrokenStr(v) => ShapeKey::BrokenStr(v.clone()),
@@ -48,7 +48,9 @@ pub(crate) fn scalar_to_shape_key(s: &Scalar) -> ShapeKey {
         Scalar::Float(f) => ShapeKey::Float(f.to_bits()),
         Scalar::Bool(b) => ShapeKey::Bool(*b),
         Scalar::Nil => ShapeKey::Nil,
-    }
+        // A Range is not a HashShape key (`HashShape::ALLOWED_KEY_CLASSES`).
+        Scalar::Range(_) => return None,
+    })
 }
 
 /// The [`Scalar`] a [`ShapeKey`] denotes — the inverse of [`scalar_to_shape_key`],
@@ -88,8 +90,8 @@ impl<'i> Typer<'i> {
     /// C5: re-intern a harvested [`ConstLit`] against the local interner into the
     /// SAME carrier the Typer builds for the equivalent inline literal — a scalar
     /// → `Constant`, an array → `Tuple`, a static-keyed hash → `HashShape`, a
-    /// range → `Nominal[Range]`. This is what makes a literal-constant diagnostic
-    /// render identically to the reference's value-pinned receiver.
+    /// static range → `Constant<Range>`. This is what makes a literal-constant
+    /// diagnostic render identically to the reference's value-pinned receiver.
     fn intern_const_lit(&self, lit: &ConstLit, interner: &mut Interner) -> TypeId {
         match lit {
             ConstLit::Scalar(s) => interner.intern(Type::Constant(s.clone())),
@@ -109,9 +111,11 @@ impl<'i> Typer<'i> {
                     .collect();
                 interner.intern(Type::HashShape(ms, false))
             }
-            // Range types to `Nominal[Range]` so witnessing resolves against
-            // Range's RBS (an `IntegerRange` would erase to `Integer`).
-            ConstLit::Range => self.nominal_or_untyped("Range", interner),
+            // A static range carries its endpoints as `Constant<Range>`, the
+            // same carrier the inline literal produces.
+            ConstLit::Range(range) => {
+                interner.intern(Type::Constant(Scalar::Range(range.clone())))
+            }
             // Slice B: a partially-literal container. `nominal_or_untyped`
             // yields `Nominal { args: [] }` — the projection-inert carrier (see
             // the `ConstLit::BareArray` docs); it degrades to Dynamic when the
@@ -127,6 +131,97 @@ impl<'i> Typer<'i> {
                 let t = self.intern_const_lit(inner, interner);
                 interner.intern(Type::Dynamic(t))
             }
+        }
+    }
+
+    /// Reference `ExpressionTyper#type_of_range` (`expression_typer.rb:1359`):
+    /// a Range literal whose endpoints are both static (a literal, or an
+    /// endpoint expression that types to a pinned Integer / Float / String,
+    /// with a missing endpoint counting as static nil) folds to
+    /// `Constant<Range>`; Ruby's `Range.new` rejecting an incompatible pair
+    /// (`1.."a"`) declines that fold. Otherwise the endpoint element types
+    /// derive `Nominal[Range, [T]]` (bare `Range` when neither endpoint
+    /// contributes a typable shape).
+    pub(crate) fn type_of_range(
+        &self,
+        ast: &LoweredAst,
+        left: Option<NodeId>,
+        right: Option<NodeId>,
+        exclude_end: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let left_static = self.static_range_endpoint(ast, left, env, interner);
+        let right_static = self.static_range_endpoint(ast, right, env, interner);
+        if let (Some(left_value), Some(right_value)) = (left_static, right_static) {
+            if let Some(range) =
+                rigor_types::RangeScalar::new(left_value, right_value, exclude_end)
+            {
+                return interner.intern(Type::Constant(Scalar::Range(range)));
+            }
+        }
+        let mut endpoints = Vec::new();
+        for endpoint in [left, right].into_iter().flatten() {
+            let ty = self.range_endpoint_element_type(ast, endpoint, env, interner);
+            if !matches!(interner.get(ty), Type::Dynamic(_) | Type::Top) {
+                endpoints.push(ty);
+            }
+        }
+        if endpoints.is_empty() {
+            return self.nominal_or_untyped("Range", interner);
+        }
+        let element = rigor_types::Algebra::union(interner, &endpoints);
+        self.nominal_args(interner, "Range", vec![element])
+            .unwrap_or_else(|| interner.untyped())
+    }
+
+    /// Reference `static_range_endpoint` (`expression_typer.rb:1427`): a
+    /// missing endpoint is static nil; any present endpoint is static when its
+    /// evaluated type is a `Constant` carrying an Integer / Float / String
+    /// (literal nodes reach the same answer through `type_of`). `None` when
+    /// the endpoint is not statically pinned.
+    fn static_range_endpoint(
+        &self,
+        ast: &LoweredAst,
+        endpoint: Option<NodeId>,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Option<Scalar>> {
+        let Some(id) = endpoint else {
+            return Some(None);
+        };
+        let ty = self.type_of(ast, id, env, interner);
+        match interner.get(ty) {
+            Type::Constant(
+                s @ (Scalar::Int(_)
+                | Scalar::BigInt(_)
+                | Scalar::Float(_)
+                | Scalar::Str(_)
+                | Scalar::BrokenStr(_)),
+            ) => Some(Some(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// Reference `range_endpoint_element_type` (`expression_typer.rb:1391`):
+    /// lift a `Constant` endpoint to its class nominal (nil contributes
+    /// nothing), an `IntegerRange` to `Integer`, and keep any other typed
+    /// endpoint shape as-is.
+    fn range_endpoint_element_type(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let ty = self.type_of(ast, id, env, interner);
+        match interner.get(ty).clone() {
+            Type::Constant(Scalar::Nil) => interner.untyped(),
+            Type::Constant(s) => {
+                self.nominal_or_untyped(crate::folding::scalar_class(&s), interner)
+            }
+            Type::IntegerRange { .. } => self.nominal_or_untyped("Integer", interner),
+            _ => ty,
         }
     }
 
@@ -274,7 +369,10 @@ impl<'i> Typer<'i> {
             Node::FloatLit { value, .. } => {
                 interner.intern(Type::Constant(Scalar::Float(*value)))
             }
-            Node::Range { .. } => self.nominal_or_untyped("Range", interner),
+            Node::Range { left, right, exclude_end, .. } => {
+                let (left, right, exclude_end) = (*left, *right, *exclude_end);
+                self.type_of_range(ast, left, right, exclude_end, env, interner)
+            }
             Node::SymbolLit { raw, .. } => {
                 interner.intern(Type::Constant(Scalar::Sym(raw.clone())))
             }
@@ -1383,8 +1481,8 @@ impl<'i> Typer<'i> {
 
     /// Whether the `union_index_read` argument selects the `(Range)`
     /// `Array#[]` overload upstream rather than the `(int)` fallback the
-    /// element envelope answers: a `Range` carrier (literal ranges type
-    /// `Dynamic` today, so they are covered by the first arm) or an
+    /// element envelope answers: a `Range` carrier (a static range literal
+    /// is `Constant<Range>`, a dynamic one `Nominal[Range]`) or an
     /// argument whose type is not resolved at all. Every other carrier —
     /// an `Integer` constant or bounded `IntegerRange`, a `String`, `nil`,
     /// a `Tuple` — hits the `int` fallback upstream and keeps the envelope
@@ -1392,6 +1490,7 @@ impl<'i> Typer<'i> {
     fn index_arg_declines_union_read(&self, ty: TypeId, interner: &Interner) -> bool {
         match interner.get(ty) {
             Type::Dynamic(_) | Type::Top => true,
+            Type::Constant(Scalar::Range(_)) => true,
             Type::Nominal { class, .. } => {
                 self.index.class_name_for_id(*class) == Some("Range")
                     || self.source.class_name_for_id(*class) == Some("Range")
@@ -2734,6 +2833,17 @@ impl<'i> Typer<'i> {
             }
         }
 
+        // Reference `range_new_lift` (`method_dispatcher.rb:1714`):
+        // `Range.new(b, e)` / `Range.new(b, e, excl)` folds to `Constant[Range]`
+        // when both endpoints are homogeneous Integer or String constants and
+        // the optional third argument is a pinned bool; every other form falls
+        // through to the ordinary Nominal[Range] mint below.
+        if name == "Range" {
+            if let Some(ty) = self.range_new_lift(ast, args, env, interner) {
+                return Some(ty);
+            }
+        }
+
         // Reference `meta_new` constant-constructor lifts (faithful decline
         // set): for a curated set of immutable value classes, an all-pinned
         // `.new` is lifted by the reference to a pinned VALUE carrier
@@ -2799,6 +2909,59 @@ impl<'i> Typer<'i> {
             return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
         }
         None
+    }
+
+    /// Reference `MethodDispatcher.range_new_lift` + `range_new_excl`
+    /// (`method_dispatcher.rb:1714`): a homogeneous Integer or String
+    /// endpoint pair (plus an optional pinned bool `exclude_end`) folds to
+    /// `Constant<Range>`; anything else declines so the caller keeps its
+    /// `Nominal[Range]` mint.
+    fn range_new_lift(
+        &self,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !(2..=3).contains(&args.len()) {
+            return None;
+        }
+        let begin_ty = self.type_of(ast, args[0], env, interner);
+        let end_ty = self.type_of(ast, args[1], env, interner);
+        let (Type::Constant(begin), Type::Constant(end)) =
+            (interner.get(begin_ty).clone(), interner.get(end_ty).clone())
+        else {
+            return None;
+        };
+        let homogeneous_int = matches!(
+            (&begin, &end),
+            (
+                Scalar::Int(_) | Scalar::BigInt(_),
+                Scalar::Int(_) | Scalar::BigInt(_)
+            )
+        );
+        let homogeneous_str = matches!(
+            (&begin, &end),
+            (
+                Scalar::Str(_) | Scalar::BrokenStr(_),
+                Scalar::Str(_) | Scalar::BrokenStr(_)
+            )
+        );
+        if !homogeneous_int && !homogeneous_str {
+            return None;
+        }
+        let exclude_end = match args.get(2) {
+            None => false,
+            Some(&third) => {
+                let third_ty = self.type_of(ast, third, env, interner);
+                match interner.get(third_ty) {
+                    Type::Constant(Scalar::Bool(value)) => *value,
+                    _ => return None,
+                }
+            }
+        };
+        let range = rigor_types::RangeScalar::new(Some(begin), Some(end), exclude_end)?;
+        Some(interner.intern(Type::Constant(Scalar::Range(range))))
     }
 
     /// Fold a no-arg accessor / constant-index read on a value-pinned `Tuple`
@@ -3000,7 +3163,7 @@ impl<'i> Typer<'i> {
     ) -> Option<ShapeKey> {
         let ty = self.type_of(ast, id, env, interner);
         match interner.get(ty) {
-            Type::Constant(s) => Some(scalar_to_shape_key(s)),
+            Type::Constant(s) => scalar_to_shape_key(s),
             _ => None,
         }
     }
@@ -3178,7 +3341,7 @@ impl<'i> Typer<'i> {
                         Type::Constant(s) => s.clone(),
                         _ => return None,
                     };
-                    let new_key = scalar_to_shape_key(&vs);
+                    let new_key = scalar_to_shape_key(&vs)?;
                     if out.iter().any(|o| o.key == new_key) {
                         return None;
                     }

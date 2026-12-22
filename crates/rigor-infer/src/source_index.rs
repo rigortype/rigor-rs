@@ -58,7 +58,7 @@ mod harvest;
 use std::collections::{HashMap, HashSet};
 
 use rigor_parse::{FileKey, NodeId, Visibility};
-use rigor_types::{Scalar, ShapeKey};
+use rigor_types::{RangeScalar, Scalar, ShapeKey};
 pub(crate) use method_returns::*;
 pub(crate) use constants::*;
 pub(crate) use literal_fold::*;
@@ -78,7 +78,8 @@ pub(crate) use override_index::*;
 /// [`Interner`] at the `ConstantRead` use site (interners are per-file). Mirrors
 /// exactly the carriers the Typer builds for the same inline literal so the
 /// resulting diagnostic renders identically — a scalar → `Constant`, an array →
-/// `Tuple`, a static-keyed hash → `HashShape`, a range → `Nominal[Range]`.
+/// `Tuple`, a static-keyed hash → `HashShape`, a static range →
+/// `Constant<Range>`.
 ///
 /// [`Interner`]: rigor_types::Interner
 #[derive(Clone, Debug, PartialEq)]
@@ -90,10 +91,11 @@ pub enum ConstLit {
     /// A per-key hash shape (`{ t: 10 }`) — every key a static scalar, every
     /// value fully literal, last-wins on a duplicate key (mirroring the Typer).
     Hash(Vec<(ShapeKey, ConstLit)>),
-    /// A range literal (`1..1024`). Types to `Nominal[Range]` so method
-    /// witnessing resolves against Range's RBS (SOUND — `IntegerRange` would
-    /// erase to `Integer` and false-positive on real Range methods).
-    Range,
+    /// A static range literal (`1..1024`, `"a".."z"`, `1..`). Types to
+    /// `Constant<Range>` exactly as the reference's `type_of_range` does; a
+    /// dynamic or unbuildable range is not harvested here (the typed
+    /// in-source table types it as `Nominal[Range, [T]]`).
+    Range(RangeScalar),
     /// Slice B: a container LITERAL whose elements are not all literal — a
     /// lambda value, a `ConstantRead`, a splat, a dynamic key, an interpolated
     /// string, a call. Types to a BARE `Nominal[Array]` / `Nominal[Hash]` with

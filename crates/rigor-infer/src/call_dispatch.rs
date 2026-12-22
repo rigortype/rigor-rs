@@ -2763,5 +2763,6 @@ fn scalar_class_name(scalar: &rigor_types::Scalar) -> &'static str {
         Scalar::Bool(false) => "FalseClass",
         Scalar::Nil => "NilClass",
         Scalar::Float(_) => "Float",
+        Scalar::Range(_) => "Range",
     }
 }

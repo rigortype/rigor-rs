@@ -51,6 +51,7 @@ pub fn ruby_string_of(s: &Scalar) -> Option<String> {
         Scalar::Bool(b) => b.to_string(),
         Scalar::Nil => String::new(),
         Scalar::Float(f) => ruby_float_to_s(*f),
+        Scalar::Range(r) => rigor_types::display::range_to_s(r),
     })
 }
 

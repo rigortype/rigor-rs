@@ -1727,6 +1727,56 @@ fn arm_scope_join_reads_operands_index_and_post_pred() {
     }
 }
 
+/// rigor-rs#1208 — static range literals type `Constant<Range>` (endpoint
+/// values and `Range#inspect` rendering), dynamic / unbuildable ranges type
+/// `Nominal[Range, [T]]`, and the constant folds (endpoint methods, per-element
+/// block folds, `to_s`, `Range.new`) answer the reference's values. Also
+/// pins the conversion-free multi-assignment of a scalar Range RHS.
+#[test]
+fn range_literals_type_constant_and_nominal() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env.get(name).unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| {
+            index.class_name_for_id(c).map(str::to_string)
+        })
+    };
+    for (src, want) in [
+        ("x = 1..3", "1..3"),
+        ("x = 1...3", "1...3"),
+        ("x = \"a\"..\"c\"", "\"a\"..\"c\""),
+        ("x = 1.0..2.0", "1.0..2.0"),
+        ("x = 1..2.0", "1..2.0"),
+        ("x = 1..\"a\"", "Range[Integer | String]"),
+        ("x = nil..3", "Range[Integer]"),
+        ("x = (1..)", "1.."),
+        ("x = (..3)", "..3"),
+        ("v = 3; x = v..6", "3..6"),
+        ("x = (1..3).size", "3"),
+        ("x = (1..3).to_s", "\"1..3\""),
+        ("x = (1..3).to_a", "[1, 2, 3]"),
+        ("x = (1..3).map { |i| i * 2 }", "[2, 4, 6]"),
+        ("x = (1..3).select { |i| i > 1 }", "[2, 3]"),
+        ("x = Range.new(1, 3)", "1..3"),
+        ("x = Range.new(1, 3, true)", "1...3"),
+        ("x = Range.new(1, \"a\")", "Range"),
+        ("r = 1..2; x = r || 5", "1..2"),
+        ("r = 1..2; x = r && 5", "5"),
+        ("r = 1..2; x = r.nil?", "false"),
+        ("def g; rand(3); end\nr = g..3\nx = r", "Range[Integer]"),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+    assert_eq!(x_of("a, b = 1..2", "a"), "1..2");
+    assert_eq!(x_of("a, b = 1..2", "b"), "nil");
+    assert_eq!(x_of("def g; rand(3); end\nr = g..3\na, b = r", "a"), "Range[Integer]");
+    assert_eq!(x_of("def g; rand(3); end\nr = g..3\na, b = r", "b"), "nil");
+}
+
 /// rigor-rs#1042 — a statically folded mixed-type Range iterates its
 /// FIRST endpoint's class (`constant_element_type` reads `first.class`),
 /// and a receiver-call `each`/`lazy` collection keeps the element through
