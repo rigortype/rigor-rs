@@ -255,6 +255,12 @@ pub fn cmd_effects(args: &[String]) -> ExitCode {
 
     let project_root =
         std::env::current_dir().and_then(|dir| dir.canonicalize()).unwrap_or_else(|_| ".".into());
+    // Reference `effects` runs `Analysis::Runner#run`, which parses the
+    // lockfile twice (environment build + `rbs.coverage` pass), even when the
+    // analysed set is empty. `carries_effect_annotations` reads the signature
+    // dirs quietly so it does not add a third parse.
+    let _ = crate::bundler::locked_gems(&cfg.bundler, &project_root);
+    let _ = crate::bundler::locked_gems(&cfg.bundler, &project_root);
     // rigor-rs#469: the selection set — the units a POSITIONAL path names —
     // versus the units the analysis ran over (config `paths:` + positionals),
     // is what `unselected` and the `showing N of M` header count. `files`
@@ -368,7 +374,7 @@ fn carries_effect_annotations(
         return true;
     }
     let mut sources: Vec<PathBuf> = Vec::new();
-    for dir in cfg.all_signature_dirs(project_root) {
+    for dir in cfg.all_signature_dirs_quiet(project_root) {
         let mut found = Vec::new();
         collect_rbs_files(&dir, &mut found);
         sources.extend(found);

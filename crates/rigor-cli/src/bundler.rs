@@ -322,7 +322,7 @@ fn lockfile_label(env: &BundlerEnv) -> String {
         return crate::relative_path(&given.to_string_lossy(), Some(&env.cwd));
     }
     let gemfile = if let Some(given) = env.bundle_gemfile.as_ref().filter(|v| !v.is_empty()) {
-        crate::conformance_gate::expand_path(&env.cwd.join(given))
+        expand_bundle_gemfile(&given.to_string_lossy(), &env.cwd, env.home.as_deref())
     } else {
         match search_up(&env.cwd, &["gems.rb", "Gemfile"], Path::is_file) {
             Some(path) => path,
@@ -336,6 +336,23 @@ fn lockfile_label(env: &BundlerEnv) -> String {
         PathBuf::from(format!("{}.lock", gemfile.to_string_lossy()))
     };
     crate::relative_path(&lockfile.to_string_lossy(), Some(&env.cwd))
+}
+
+/// `Bundler.default_gemfile`: `Pathname.new(ENV["BUNDLE_GEMFILE"]).expand_path`,
+/// which expands a leading `~`/`~/` with `Dir.home` and folds a relative
+/// spelling against the process cwd.
+fn expand_bundle_gemfile(given: &str, cwd: &Path, home: Option<&str>) -> PathBuf {
+    let text = if given == "~" || given.starts_with("~/") {
+        match home {
+            Some(home) => format!("{home}{}", &given[1..]),
+            None => given.to_string(),
+        }
+    } else {
+        given.to_string()
+    };
+    let path = Path::new(&text);
+    let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+    crate::conformance_gate::expand_path(&joined)
 }
 
 /// `Bundler::LockfileParser.new(text)` followed by the reference's
@@ -442,7 +459,14 @@ fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTr
             None | Some(Method::Other) => {}
             Some(Method::Source) => {
                 if line == "  specs:" {
-                    current_source = Some(source_from_lock(source_type, &opts, &lockfile_dir, env)?);
+                    current_source = Some(source_from_lock(
+                        source_type,
+                        &opts,
+                        &lockfile_dir,
+                        env,
+                        &label,
+                        line_no,
+                    )?);
                 } else if let Some((key, value)) = option_line(line) {
                     opts.push((key, value));
                 } else if let Some(nv) = name_version(line) {
@@ -515,6 +539,8 @@ fn source_from_lock(
     opts: &[(String, String)],
     lockfile_dir: &Path,
     env: &BundlerEnv,
+    label: &str,
+    line_no: usize,
 ) -> Result<Source, Stop> {
     let remote = opts.iter().find(|(k, _)| k == "remote").map(|(_, v)| v.as_str());
     // A repeated key becomes an Array upstream. `GEM` reads its remotes as
@@ -524,20 +550,26 @@ fn source_from_lock(
         "GIT" if repeated => Err(Stop::Unmodelled),
         "GIT" => Ok(Source::Git),
         "GEM" => {
-            // `Rubygems#add_remote` → `normalize_uri` raises on a remote
-            // `Gem::URI` rejects; any raise wins over an unmodelled spelling.
-            let checks: Vec<UriCheck> =
-                opts.iter().filter(|(k, _)| k == "remote").map(|(_, r)| gem_uri_check(r)).collect();
-            if checks.contains(&UriCheck::Invalid) {
-                let remote = opts
-                    .iter()
-                    .filter(|(k, _)| k == "remote")
-                    .map(|(_, r)| r)
-                    .find(|r| gem_uri_check(r) == UriCheck::Invalid)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                Err(Stop::Raise(gem_uri_error(remote)))
-            } else if checks.contains(&UriCheck::Unmodelled) {
+            // `Rubygems#add_remote` walks the remotes in FILE order (the
+            // parser's reverse and `from_lock`'s reverse cancel out):
+            // `normalize_uri` raises `Gem::URI::InvalidURIError` on a URI
+            // `Gem::URI` rejects, and `ArgumentError` (wrapped by the parser
+            // as an unreadable lockfile at this `specs:` line) on a relative
+            // one or an HTTP(S) URI with no host. The first raise wins; a
+            // spelling the port does not model is skipped so a later known
+            // raise still matches the reference.
+            let mut unmodelled = false;
+            for (_, remote) in opts.iter().filter(|(k, _)| k == "remote") {
+                match gem_uri_check(remote) {
+                    UriCheck::Invalid => return Err(Stop::Raise(gem_uri_error(remote))),
+                    UriCheck::NotAbsolute => {
+                        return Err(Stop::Raise(LockError::lockfile_unreadable(label, line_no)))
+                    }
+                    UriCheck::Valid => {}
+                    UriCheck::Unmodelled => unmodelled = true,
+                }
+            }
+            if unmodelled {
                 Err(Stop::Unmodelled)
             } else {
                 Ok(Source::Gem)
@@ -576,26 +608,87 @@ enum UriCheck {
     Valid,
     /// `Gem::URI::InvalidURIError`.
     Invalid,
+    /// `normalize_uri`'s `ArgumentError` (`!uri.absolute?` or an HTTP(S) URI
+    /// with no host), which `LockfileParser` wraps as an unreadable lockfile.
+    NotAbsolute,
     Unmodelled,
 }
 
-/// `Gem::URI(URINormalizer.normalize_suffix(remote))` for a `http://`,
-/// `https://` or `file://` remote: `RFC3986_Parser#split` raises on a
-/// non-ASCII string or one `RFC3986_URI` does not match. Other spellings
-/// are unmodelled.
+/// `Gem::URI(URINormalizer.normalize_suffix(remote))` for a `GEM` remote:
+/// `RFC3986_Parser#split` raises on a non-ASCII string or one `RFC3986_URI`
+/// does not match; a parsed relative URI (or an HTTP(S) one without a host)
+/// raises `normalize_uri`'s `ArgumentError`. Other spellings are unmodelled.
 fn gem_uri_check(remote: &str) -> UriCheck {
     if !remote.is_ascii() {
         return UriCheck::Invalid;
     }
-    let Some((scheme, rest)) = remote.split_once("://") else {
-        return UriCheck::Unmodelled;
-    };
-    if !matches!(scheme, "http" | "https" | "file") {
-        return UriCheck::Unmodelled;
+    if let Some((scheme, rest)) = remote.split_once("://") {
+        let rest = if rest.ends_with('/') { rest.to_string() } else { format!("{rest}/") };
+        if !rfc3986_hier_authority(rest.as_bytes()) {
+            return UriCheck::Invalid;
+        }
+        return if matches!(scheme, "http" | "https" | "file") {
+            UriCheck::Valid
+        } else {
+            UriCheck::Unmodelled
+        };
     }
-    // `normalize_suffix`: a trailing `/` is appended before parsing.
-    let rest = if rest.ends_with('/') { rest.to_string() } else { format!("{rest}/") };
-    if rfc3986_hier_authority(rest.as_bytes()) { UriCheck::Valid } else { UriCheck::Invalid }
+    // A scheme without `//`: only HTTP(S) hits `normalize_uri`'s host check;
+    // any other absolute scheme parses upstream and stays unmodelled here.
+    if let Some((scheme, rest)) = remote.split_once(':') {
+        if is_uri_scheme(scheme) {
+            return if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                if relative_reference_safe(rest) { UriCheck::NotAbsolute } else { UriCheck::Invalid }
+            } else {
+                UriCheck::Unmodelled
+            };
+        }
+    }
+    if relative_reference_safe(remote) {
+        UriCheck::NotAbsolute
+    } else {
+        UriCheck::Unmodelled
+    }
+}
+
+/// `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` before `:`.
+fn is_uri_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// A conservative check that `text` is a syntactically valid relative
+/// reference (or opaque path) for `Gem::URI`: only RFC3986 path/query/
+/// fragment characters and `%XX` escapes. Anything outside stays unmodelled
+/// rather than risking a warning the reference would not print.
+fn relative_reference_safe(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let ok = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
+                    | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' | b'#'
+            );
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The `Gem::URI::InvalidURIError` message `Gem::URI(uri)` raises for a

@@ -105,12 +105,20 @@ pub fn cmd_doctor(args: &[String]) -> ExitCode {
     // --- RBS source (audit-R1) ----------------------------------------------
     // The keystone: surface whether coverage comes from the embedded vendored
     // set (the standalone default), a RIGOR_RBS_CORE_DIR override, or the stub.
-    let (configured, overlays) = cfg.effective_plugin_sets(std::path::Path::new("."));
+    // Reference `doctor` runs a read-only (`--no-cache`) check: with no
+    // analysable files its environment build is skipped and only the coverage
+    // pass parses the lockfile; with files both parses run.
+    let root = std::path::Path::new(".");
+    let (configured, overlays) = if crate::reference_has_ruby_files(&cfg, &[]) {
+        cfg.effective_plugin_sets(root)
+    } else {
+        cfg.effective_plugin_sets_quiet(root)
+    };
     let index = CoreIndex::for_project_overlays(
         &configured,
         &overlays,
         &cfg.signature_dirs(),
-        &cfg.dependency_signature_dirs(std::path::Path::new(".")),
+        &cfg.dependency_signature_dirs(root),
         cfg.validate_core_root().ok().flatten().as_deref(),
     );
     let count = index.class_count();

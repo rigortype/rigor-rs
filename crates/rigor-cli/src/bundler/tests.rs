@@ -187,7 +187,6 @@ fn unmodelled_shapes_decline() {
     std::fs::write(dir.join("Gemfile"), "").unwrap();
     for lock in [
         "PLUGIN SOURCE\n  remote: x\n  type: y\n  specs:\n    foo (1.0)\n",
-        "GEM\n  remote: foo\n  specs:\n    a (1.0)\n",
         "GEM\n  specs:\n    a (1.0-current)\n",
         "PATH\n  remote: ~/x\n  specs:\n    a (1.0)\n",
         "PATH\n  specs:\n    a (1.0)\n",
@@ -507,12 +506,18 @@ fn gem_remotes_match_gem_uri() {
         let want = if ok { UriCheck::Valid } else { UriCheck::Invalid };
         assert_eq!(gem_uri_check(remote), want, "{remote:?}");
     }
-    // Other schemes and scheme-relative spellings stay unmodelled.
-    for remote in ["HTTPS://a/", "s3://a/", "https:a", "foo"] {
-        assert_eq!(gem_uri_check(remote), UriCheck::Unmodelled, "{remote:?}");
+    // Other absolute schemes and scheme-relative spellings stay unmodelled.
+    for remote in ["HTTPS://a/", "s3://a/", "s3://a[b]/"] {
+        let want = if remote == "s3://a[b]/" { UriCheck::Invalid } else { UriCheck::Unmodelled };
+        assert_eq!(gem_uri_check(remote), want, "{remote:?}");
+    }
+    // Relative references and HTTP(S) URIs without a host hit `normalize_uri`'s
+    // `ArgumentError` (wrapped by the parser as an unreadable lockfile).
+    for remote in ["foo", "foo/", "", "foo/bar", "./x", "/abs/path", "https:a", "http:foo"] {
+        assert_eq!(gem_uri_check(remote), UriCheck::NotAbsolute, "{remote:?}");
     }
     // A rejected remote makes the lockfile read as empty, even beside an
-    // unmodelled one.
+    // unmodelled one (upstream's `s3://x/` parses, then the next raises).
     let dir = scratch("gem_uri");
     for lock in [
         "GEM\n  remote: https://a[b]/\n  specs:\n    a (1.0)\n",
@@ -520,6 +525,28 @@ fn gem_remotes_match_gem_uri() {
     ] {
         assert_eq!(read(lock, &dir), Some(Vec::new()), "{lock:?}");
     }
+    // Remotes are walked in file order: an earlier relative remote raises at
+    // the `specs:` line before a later invalid URI is parsed.
+    let rel_first = parse_error(
+        "GEM\n  remote: foo\n  remote: https://a[b]/\n  specs:\n    a (1.0)\n",
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(rel_first.class, "Bundler::LockfileError");
+    assert_eq!(
+        rel_first.message,
+        "Your lockfile is unreadable. Run `rm Gemfile.lock` and then `bundle install` to \
+         generate a new lockfile. The error occurred while evaluating Gemfile.lock:4:1"
+    );
+    let rel_alone = parse_error("GEM\n  remote: foo\n  specs:\n    a (1.0)\n", &dir).unwrap();
+    assert_eq!(rel_alone.class, "Bundler::LockfileError");
+    assert!(rel_alone.message.contains("Gemfile.lock:3:1"), "{}", rel_alone.message);
+    let invalid_first = parse_error(
+        "GEM\n  remote: https://a[b]/\n  remote: foo\n  specs:\n    a (1.0)\n",
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(invalid_first.class, "Gem::URI::InvalidURIError");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -652,6 +679,11 @@ fn lockfile_label_matches_bundlers_relative_default_lockfile() {
     assert_eq!(lockfile_label(&env), "../../gems.locked");
     env.bundle_gemfile = Some(root.join("other/Gemfile").into_os_string());
     assert_eq!(lockfile_label(&env), "../../other/Gemfile.lock");
+    // `Pathname#expand_path` expands a literal `~`/`~/` head with `Dir.home`.
+    let mut tilde = env_at(Path::new("/work/proj/sub"));
+    tilde.home = Some("/home/me".into());
+    tilde.bundle_gemfile = Some("~/gems.rb".into());
+    assert_eq!(lockfile_label(&tilde), "../../../home/me/gems.locked");
     env.bundle_lockfile = Some("Gemfile.lock".into());
     assert_eq!(lockfile_label(&env), "Gemfile.lock");
     std::fs::remove_dir_all(&root).ok();
