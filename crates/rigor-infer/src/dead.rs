@@ -1045,9 +1045,6 @@ impl<'i> Typer<'i> {
         site: Span,
         seen: &mut Vec<String>,
     ) -> Option<Scalar> {
-        if self.self_answers(ast, site, name) {
-            return None;
-        }
         // The LAST same-named `def` wins a call (Ruby re-definition), so a
         // shadowing second `def` never lets the first one's literal fold.
         // A receiver-bearing `def Foo.bar` / `def obj.x` files under
@@ -1060,7 +1057,8 @@ impl<'i> Typer<'i> {
         // O(calls × nodes) path (rigor-rs#980).
         //
         // [`ReachIndex`]: crate::reach_index::ReachIndex
-        self.reach_index(ast)
+        let tail = self
+            .reach_index(ast)
             .file_literal_def_candidates(name)
             .iter()
             .rev()
@@ -1082,8 +1080,13 @@ impl<'i> Typer<'i> {
                     return None;
                 }
                 body.last().copied()
-            })
-            .and_then(|tail| self.expr_scalar(ast, tail, seen))
+            })?;
+        // Only pay for the singleton-chain veto when this file actually has a
+        // candidate to fold — most implicit-self calls have none.
+        if self.self_answers(ast, site, name) {
+            return None;
+        }
+        self.expr_scalar(ast, tail, seen)
     }
 
     /// `self_type_answers?` (`expression_typer.rb:1541`) — whether the call

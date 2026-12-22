@@ -275,6 +275,13 @@ pub(crate) enum ChainEntry {
     External { raw: String, from: String },
 }
 
+/// The answer of one module's instance closure for a method name.
+enum InstanceDefiner {
+    Found(String),
+    Absent,
+    Unknown,
+}
+
 /// A node whose mixin order is not a fact: its listed names (or the wildcard)
 /// and whether the multi-file rule fired.
 struct Mark {
@@ -1687,6 +1694,104 @@ impl SourceIndex {
             }
         }
         false
+    }
+
+    /// The first project owner on `q`'s instance chain that defines
+    /// `method`, for singleton-chain literal folding. `Unknown` where the
+    /// chain cannot settle (fork, cycle, cut) or the two fork worlds disagree
+    /// on the owner; the caller declines rather than guessing an order.
+    fn instance_chain_definer(&self, q: &str, method: &str) -> InstanceDefiner {
+        let Some(chain) = self.instance_chain(q) else {
+            return InstanceDefiner::Unknown;
+        };
+        let first = |entries: &[ChainEntry]| {
+            entries.iter().find_map(|entry| match entry {
+                ChainEntry::Project(owner)
+                    if self.owner_defines(owner, method, DefKind::Instance) =>
+                {
+                    Some(owner.clone())
+                }
+                _ => None,
+            })
+        };
+        let master = first(&chain.entries);
+        match (&chain.retro, master) {
+            (None, Some(owner)) => InstanceDefiner::Found(owner),
+            (None, None) => InstanceDefiner::Absent,
+            (Some(retro), Some(owner)) => match first(retro) {
+                Some(other) if other == owner => InstanceDefiner::Found(owner),
+                _ => InstanceDefiner::Unknown,
+            },
+            (Some(retro), None) => {
+                if first(retro).is_some() {
+                    InstanceDefiner::Unknown
+                } else {
+                    InstanceDefiner::Absent
+                }
+            }
+        }
+    }
+
+    /// The `(owner, kind)` an implicit-self call inside a singleton `self`
+    /// resolves `method` against — the reference's
+    /// `singleton_def_through_ancestors` (`scope.rb:2179`): the class's own
+    /// singleton table first, then the INSTANCE surface of every module its
+    /// singleton side extends / hook-extends (through that module's whole
+    /// instance closure), then the written superclass's singleton, in that
+    /// order. A level with more than one answering module has no order the
+    /// port can vouch for, so the walk declines (`None`) instead of guessing;
+    /// `module_function`'s bare toggle is the self-edge.
+    pub(crate) fn resolve_singleton_definer(
+        &self,
+        qual: &str,
+        method: &str,
+    ) -> Option<(String, DefKind)> {
+        let mut current = qual.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        while seen.insert(current.clone()) {
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return None;
+            }
+            if self.owner_defines(&current, method, DefKind::Singleton) {
+                return Some((current, DefKind::Singleton));
+            }
+            let mut owners: Vec<String> = Vec::new();
+            for raw in self.singleton_raws(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                let Some(q) = self.resolve_override_ancestor(&current, &raw) else {
+                    continue;
+                };
+                match self.instance_chain_definer(&q, method) {
+                    InstanceDefiner::Found(owner) => owners.push(owner),
+                    InstanceDefiner::Absent => {}
+                    InstanceDefiner::Unknown => return None,
+                }
+            }
+            for (mixin, raw) in self.singleton_hook_targets(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                let Some(q) = self.resolve_override_ancestor(&mixin, &raw) else {
+                    continue;
+                };
+                match self.instance_chain_definer(&q, method) {
+                    InstanceDefiner::Found(owner) => owners.push(owner),
+                    InstanceDefiner::Absent => {}
+                    InstanceDefiner::Unknown => return None,
+                }
+            }
+            owners.sort();
+            owners.dedup();
+            match owners.len() {
+                0 => {}
+                1 => return Some((owners.pop()?, DefKind::Instance)),
+                _ => return None,
+            }
+            current = self.project_superclass(&current)?;
+        }
+        None
     }
 
     /// Every instance mixin edge of `q` the port holds, as `(from, raw)`:

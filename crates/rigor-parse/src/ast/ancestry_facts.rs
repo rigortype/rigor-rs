@@ -2550,8 +2550,13 @@ fn hook_block_parameter(block: &ruby_prism::BlockNode<'_>) -> Option<String> {
 /// `define_singleton_method(:included)` block — returning the named
 /// constant targets and whether any call opens the hook (non-constant /
 /// nested / sent / singleton_class / eval reshape). The reference's
-/// `scan_hook_body` + `hook_singleton_reshape?`.
-fn scan_hook_block_extends(body: &PrismNode<'_>, param: Option<&str>) -> (Vec<String>, bool) {
+/// `scan_hook_body` + `hook_singleton_reshape?`; a concern block passes only
+/// `send_extend?` (`record_concern_hook_block`), not the reshape arm.
+fn scan_hook_block_extends(
+    body: &PrismNode<'_>,
+    param: Option<&str>,
+    allow_reshape: bool,
+) -> (Vec<String>, bool) {
     let target = |recv: Option<&PrismNode<'_>>| match param {
         Some(name) => recv
             .and_then(|r| r.as_local_variable_read_node())
@@ -2568,6 +2573,7 @@ fn scan_hook_block_extends(body: &PrismNode<'_>, param: Option<&str>) -> (Vec<St
         node: &PrismNode<'_>,
         target: &dyn Fn(Option<&PrismNode<'_>>) -> bool,
         direct: &std::collections::HashSet<(usize, usize)>,
+        allow_reshape: bool,
         named: &mut Vec<String>,
         open: &mut bool,
     ) {
@@ -2597,31 +2603,34 @@ fn scan_hook_block_extends(body: &PrismNode<'_>, param: Option<&str>) -> (Vec<St
                         .as_deref()
                         == Some("extend")
                     && target(recv.as_ref());
-                let singleton_mixin = matches!(name.as_str(), "include" | "prepend")
+                let singleton_mixin = allow_reshape
+                    && matches!(name.as_str(), "include" | "prepend")
                     && recv.as_ref().and_then(|r| r.as_call_node()).is_some_and(|sc| {
                         constant_string(sc.name().as_slice()) == "singleton_class"
                             && sc.arguments().is_none()
                             && target(sc.receiver().as_ref())
                     });
-                let eval = matches!(
-                    name.as_str(),
-                    "class_eval"
-                        | "class_exec"
-                        | "module_eval"
-                        | "module_exec"
-                        | "instance_eval"
-                        | "instance_exec"
-                ) && target(recv.as_ref());
+                let eval = allow_reshape
+                    && matches!(
+                        name.as_str(),
+                        "class_eval"
+                            | "class_exec"
+                            | "module_eval"
+                            | "module_exec"
+                            | "instance_eval"
+                            | "instance_exec"
+                    )
+                    && target(recv.as_ref());
                 if sent_extend || singleton_mixin || eval {
                     *open = true;
                 }
             }
         }
         for child in compact_children(node) {
-            walk(&child, target, direct, named, open);
+            walk(&child, target, direct, allow_reshape, named, open);
         }
     }
-    walk(body, &target, &direct, &mut named, &mut open);
+    walk(body, &target, &direct, allow_reshape, &mut named, &mut open);
     (named, open)
 }
 
@@ -3328,11 +3337,12 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                                 self.out
                                     .concern_blocks
                                     .push((format!("{owner}::{segment}"), names));
-                                self.out.hook_extends.push((
-                                    owner.clone(),
-                                    hook_kind,
-                                    vec![segment],
-                                ));
+                                if let Some(Some(c)) = self.concern_stack.last_mut() {
+                                    c.pending_hooks.push((
+                                        hook_kind,
+                                        vec![segment],
+                                    ));
+                                }
                             }
                         }
                         // `included do; extend(X) end` extends the includer
@@ -3343,7 +3353,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                             concern_block.as_ref().and_then(|b| b.body())
                         {
                             let (targets, open) =
-                                scan_hook_block_extends(&block_body, None);
+                                scan_hook_block_extends(&block_body, None, false);
                             if let Some(Some(c)) = self.concern_stack.last_mut() {
                                 if !targets.is_empty() {
                                     c.pending_hooks.push((hook_kind, targets));
@@ -3391,7 +3401,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                     if let (Some(param), Some(block)) = (param, block) {
                         let (targets, open) = block
                             .body()
-                            .map(|b| scan_hook_block_extends(&b, Some(&param)))
+                            .map(|b| scan_hook_block_extends(&b, Some(&param), true))
                             .unwrap_or_default();
                         if !targets.is_empty() {
                             self.out.hook_extends.push((owner.clone(), hook_kind, targets));
