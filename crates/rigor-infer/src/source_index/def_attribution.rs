@@ -180,6 +180,9 @@ pub(crate) fn def_root_cx() -> DefCx {
 ///   (`discovered_method?`'s kind-precise half, rigor-rs#666).
 #[derive(Default)]
 pub(crate) struct DefTables {
+    /// A receiver-less `def nil?` filed under `<toplevel>`: the one a bare
+    /// `nil?` inside a class binds (rigor-rs#1237).
+    pub(crate) toplevel_nil_q: bool,
     pub(crate) toplevel: HashSet<String>,
     pub(crate) macro_methods: HashMap<String, HashSet<String>>,
     pub(crate) def_names: HashMap<String, HashSet<String>>,
@@ -585,6 +588,7 @@ fn file_def(
     // `def_nodes["<toplevel>"]` merges PROJECT-WIDE: a `def helper` in one
     // file resolves `helper` in a sibling (`top_level_def_for`).
     if owner.is_empty() {
+        tables.toplevel_nil_q |= name == Some("nil?");
         for nm in [name, receiver_def_name].into_iter().flatten() {
             tables.toplevel.insert(nm.to_string());
         }
@@ -602,6 +606,7 @@ fn file_def(
     // (`record_anonymous_body_def_as_toplevel` — a `Module.new { def m }`
     // method still resolves a bare call, upstream #319).
     if owner.len() == 1 && owner[0] == ANONYMOUS_META_OWNER {
+        tables.toplevel_nil_q |= name == Some("nil?");
         for nm in [name, receiver_def_name].into_iter().flatten() {
             tables.toplevel.insert(nm.to_string());
         }

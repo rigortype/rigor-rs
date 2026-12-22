@@ -720,6 +720,11 @@ impl CoreIndex {
         self.data.instance_declaration(class_name, method)
     }
 
+    /// See [`rbs::CoreData::core_nil_answer`].
+    pub fn core_nil_answer(&self, class_name: &str, singleton: bool) -> Option<bool> {
+        self.data.core_nil_answer(class_name, singleton)
+    }
+
     /// The RETURN class of a core method together with whether the RBS return is
     /// nilable (`Optional`, `String?`) — `(class, nilable)`, or `None` when the
     /// return is not a resolvable concrete class. Used ONLY by

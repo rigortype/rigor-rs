@@ -105,6 +105,41 @@ impl SourceIndex {
         self.toplevel_defs.contains(name)
     }
 
+    /// Whether something other than a `def` gives `owner`'s instances a
+    /// `nil?`: an `attr_*` / `define_method` / `alias_method` row or a
+    /// [`Self::nil_definers`] one. A def-backed name is not in
+    /// `discovered_methods`, so a plain `def nil?` answers `false` here.
+    pub(crate) fn defines_nil_without_def(&self, owner: &str) -> bool {
+        self.nil_instance_definers.contains(owner)
+            || self.discovered_methods.get(owner).is_some_and(|m| m.contains("nil?"))
+    }
+
+    /// Whether the project redefines `nil?` on `owner`'s class object, as the
+    /// reference's `singleton_self_answers?` reads it: a non-`def` definer on
+    /// `owner` itself, or a `def` on it, its superclasses or an extended module.
+    pub(crate) fn redefines_singleton_nil(&self, owner: &str) -> bool {
+        if self.nil_singleton_definers.contains(owner) {
+            return true;
+        }
+        let mut current = owner.to_string();
+        for _ in 0..OVERRIDE_ANCESTOR_WALK_LIMIT {
+            let extends_instance_def = |module: &str| {
+                self.owner_defines(module, "nil?", crate::DefKind::Instance)
+            };
+            if self.nil_singleton_defs.contains(&current)
+                || (self.self_extends.contains(&current) && extends_instance_def(&current))
+                || self.extended_names(&current).iter().any(|m| extends_instance_def(m))
+            {
+                return true;
+            }
+            match self.project_superclass(&current) {
+                Some(next) => current = next,
+                None => return false,
+            }
+        }
+        true
+    }
+
     pub fn is_toplevel_def(&self, file: Option<&FileKey>, name: &str) -> bool {
         if self.toplevel_defs.contains(name) {
             return true;

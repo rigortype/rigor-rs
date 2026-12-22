@@ -188,6 +188,7 @@ impl SourceIndex {
             }
         }
         h.toplevel_defs = std::mem::take(&mut tables.toplevel);
+        h.toplevel_nil_q = tables.toplevel_nil_q;
         h.macro_methods = std::mem::take(&mut tables.macro_methods);
         h.def_names = std::mem::take(&mut tables.def_names);
         // `record_def_node`'s later-wins slot: the last writer per name.
@@ -492,6 +493,10 @@ impl SourceIndex {
             // surface: their literal names are enumerable here, while a
             // delegation whose names the syntax hides rides the open-names
             // census instead.
+            idx.nil_instance_definers.extend(facts.nil_instance_definers.iter().cloned());
+            idx.nil_singleton_defs.extend(facts.nil_singleton_defs.iter().cloned());
+            idx.nil_singleton_definers.extend(facts.nil_singleton_definers.iter().cloned());
+            idx.self_extends.extend(facts.self_extends.iter().cloned());
             for (owner, names) in &facts.single_forwardable {
                 let entry = idx
                     .singleton_methods
@@ -585,6 +590,7 @@ impl SourceIndex {
             let h = h.borrow();
             idx.file_index.insert(ast.file_key().clone(), i);
             idx.toplevel_defs.extend(h.toplevel_defs.iter().cloned());
+            idx.toplevel_nil_q |= h.toplevel_nil_q;
             idx.defined_method_names.extend(h.defined_method_names.iter().cloned());
             for (owner, methods) in &h.macro_methods {
                 idx.discovered_methods

@@ -448,6 +448,7 @@ pub struct Harvest {
     // --- pure unions (order-free) ------------------------------------------
     /// Pass 1c: this file's toplevel `def` names ⇒ `toplevel_defs`.
     toplevel_defs: HashSet<String>,
+    toplevel_nil_q: bool,
     /// Pass 1d, cross-file half: CALL-INTRODUCED instance-method names per
     /// qualified owner (`define_method`/`attr_*`/module-attr/`alias_method`)
     /// ⇒ `discovered_methods` after the merge's `subtract_def_methods`.
@@ -580,6 +581,14 @@ pub struct SourceIndex {
     /// `def` in file A satisfies a call in file B that `require`s it), so the rule
     /// suppresses on this cross-file set — matching the reference's project-mode
     /// resolution and staying zero-FP on the multi-file corpus.
+    /// A project-wide receiver-less toplevel `def nil?` (rigor-rs#1237).
+    pub(crate) toplevel_nil_q: bool,
+    /// The `nil?` redefiners of [`rigor_parse::AncestryFacts`], unioned over
+    /// the files.
+    pub(crate) nil_instance_definers: HashSet<String>,
+    pub(crate) nil_singleton_defs: HashSet<String>,
+    pub(crate) nil_singleton_definers: HashSet<String>,
+    pub(crate) self_extends: HashSet<String>,
     toplevel_defs: HashSet<String>,
     /// ADR-0038 interprocedural literal-tail fold: `(qualified owner, method,
     /// kind) -> folded scalar literal`. Populated in Pass 4 of [`build_project`]
