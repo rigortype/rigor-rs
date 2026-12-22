@@ -612,6 +612,26 @@ impl<'i> Typer<'i> {
         // zero-FP: a non-pinned arg means we can't prove the result, so we
         // decline and widen to the nominal return / Dynamic below — never
         // guess). The nullary case (`args` empty) folds the no-arg core.
+        //
+        // A union of `Constant<Range>` receivers (rigor-rs#1259) folds its
+        // members through the reference's `ConstantFolding` generic set path
+        // (`numeric_set_of` -> `try_fold_unary_set`): the range-specific
+        // single-receiver arm declines for `receiver_values.size != 1`, so
+        // only the `RANGE_CATALOG` leaf methods (`size`, `to_s`, `begin`, `end`,
+        // `exclude_end?`) fold — `count`/`first`/... stay for the RBS tier.
+        if args.is_empty() {
+            if let Type::Union(members) = interner.get(recv_ty).clone() {
+                if !members.is_empty()
+                    && members
+                        .iter()
+                        .all(|&m| matches!(interner.get(m), Type::Constant(Scalar::Range(_))))
+                {
+                    if let Some(ty) = self.fold_constant_range_union(&members, method, interner) {
+                        return ty;
+                    }
+                }
+            }
+        }
         if let Type::Constant(scalar) = interner.get(recv_ty).clone() {
             if let Some(arg_scalars) = self.pin_arg_scalars(ast, args, env, interner) {
                 // ConstantFolding `try_fold_self_return`
@@ -760,6 +780,22 @@ impl<'i> Typer<'i> {
             }
         }
 
+        // `Constant<Range>#count` that did not fold (the range-specific arm
+        // requires BOTH Integer endpoints) reaches the reference's RbsDispatch,
+        // whose `Range#count: () -> (Integer | Float)` returns the union — a
+        // carrier `call.undefined-method` witnesses on (`(1..).count.upcase`
+        // is `for Float | Integer` on the oracle, rigor-rs#1259). The
+        // nominal `Range` path keeps ShapeDispatch's `non-negative-int`; this
+        // arm is only the Constant / Constant-union receiver.
+        if method == "count"
+            && args.is_empty()
+            && Self::is_constant_range_receiver(interner, recv_ty)
+        {
+            let float = self.nominal_or_untyped("Float", interner);
+            let int = self.nominal_or_untyped("Integer", interner);
+            return rigor_types::Algebra::join(interner, float, int);
+        }
+
         // Tier 2: value-pinned shape projection on a `Tuple` receiver (reference
         // ShapeDispatch). A no-arg accessor / constant-index read on a
         // value-pinned Tuple folds to the pinned element or arity — `[1, 2].first`
@@ -888,6 +924,21 @@ impl<'i> Typer<'i> {
             if let Some(shapes) = self.index.method_tuple_return(class_name, method) {
                 return self.intern_rbs_tuple(shapes, interner);
             }
+            // A block-free `Range` call that selects an `Enumerator[...]`
+            // return overload (`select`/`find_all`/`filter`/`map`/`each`/…):
+            // the reference's `RbsDispatch` translates the overload's generic
+            // `Enumerator[E, Array[E]]` / `Enumerator[E, self]` return, with
+            // the unbound `E` erased to `Dynamic[top]` (rigor-rs#1259). The
+            // flat/block-free slots only carry the bare head class, so answer
+            // the structured return here.
+            if let Some(ty) = self.block_free_enumerator_return(
+                class_name,
+                method,
+                args_plain_positional,
+                interner,
+            ) {
+                return ty;
+            }
             // Collection-shape stage 2c: the instance twin of the singleton
             // block-free arm above. `String#split: (…) -> Array[String] | (…)
             // { … } -> self` loses its return to the flat slot's
@@ -900,6 +951,13 @@ impl<'i> Typer<'i> {
                 .method_return(class_name, method)
                 .or_else(|| self.index.method_return_block_free(class_name, method))
             {
+                // A bare `Enumerator` head is only a placeholder for the
+                // structured `Enumerator[...]` return the Range translation
+                // above already minted; without it, stay Dynamic instead of
+                // emitting the reference-drifted bare class name.
+                if ret_class == "Enumerator" {
+                    return interner.untyped();
+                }
                 // #521 in the GENERIC dispatch (issue #118). The flat return
                 // slot answers a BARE `Nominal[C]`; the reference answers what
                 // the surviving overloads actually join to. When those differ —
@@ -2721,6 +2779,159 @@ fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
 }
 
 impl crate::Typer<'_> {
+    /// Whether `ty` is a single `Constant<Range>` or a union whose every
+    /// member is one (rigor-rs#1259).
+    fn is_constant_range_receiver(interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Constant(Scalar::Range(_)) => true,
+            Type::Union(members) => {
+                !members.is_empty()
+                    && members
+                        .iter()
+                        .all(|&m| matches!(interner.get(m), Type::Constant(Scalar::Range(_))))
+            }
+            _ => false,
+        }
+    }
+
+    /// Fold a union of `Constant<Range>` members through the reference's
+    /// generic `ConstantFolding` set path (`try_fold_unary_set`): each member
+    /// runs the `RANGE_CATALOG` leaf `fold_range_catalog_unary`, and the
+    /// successful results union (deduping identical results, dropping a member
+    /// whose fold declines). `None` when the method is not a catalog leaf for
+    /// Range or the result is an oversized String (which declines the whole
+    /// fold upstream).
+    fn fold_constant_range_union(
+        &self,
+        members: &[TypeId],
+        method: &str,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !folding::range_catalog_unary_allowed(method) {
+            return None;
+        }
+        let mut results: Vec<TypeId> = Vec::new();
+        for &member in members {
+            let Type::Constant(Scalar::Range(range)) = interner.get(member).clone() else {
+                return None;
+            };
+            // `None` — this member's fold was skipped (Ruby raised / result not
+            // scalar); a `Declined` outcome is the whole-fold oversized-String
+            // decline.
+            let Some(outcome) = folding::fold_range_catalog_unary(&range, method) else {
+                continue;
+            };
+            match outcome {
+                folding::FoldOutcome::Value(scalar) => {
+                    results.push(interner.intern(Type::Constant(scalar)));
+                }
+                folding::FoldOutcome::Widened(class) => {
+                    results.push(self.nominal_or_untyped(class, interner));
+                }
+                folding::FoldOutcome::Declined
+                | folding::FoldOutcome::Tuple(_)
+                | folding::FoldOutcome::Unrepresentable => return None,
+            }
+        }
+        if results.is_empty() {
+            return None;
+        }
+        Some(rigor_types::Algebra::union(interner, &results))
+    }
+
+    /// A block-free `Range` call whose unique matching overload returns an
+    /// `Enumerator[...]` (`select`/`find_all`/`filter`/`map`/`collect`/
+    /// `reject`/`each`/`each_with_index`): translate the retained return shape
+    /// as the reference's `RbsDispatch` does. An unbound type variable (`E`)
+    /// erases to `Dynamic[top]`; `self` resolves to the receiver's erased
+    /// class (`Range`); `Array[E]` becomes `Array[Dynamic[top]]`. Returns
+    /// `None` for every other receiver/method/return shape (rigor-rs#1259).
+    fn block_free_enumerator_return(
+        &self,
+        class_name: &str,
+        method: &str,
+        args_plain_positional: bool,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if class_name != "Range" || !args_plain_positional {
+            return None;
+        }
+        let overloads = self.index.method_overloads(class_name, method)?;
+        let mut block_free = overloads.iter().filter(|ov| {
+            !ov.block_required
+                && !ov.has_required_keywords
+                && !ov.has_trailing_positionals
+                && ov.required_positionals.is_empty()
+        });
+        let ov = block_free.next()?;
+        if block_free.next().is_some() {
+            return None;
+        }
+        match &ov.return_type {
+            RetainedParamType::ClassInstance(name, _)
+                if *name == "Enumerator" || *name == "Enumerator::Lazy" => {}
+            _ => return None,
+        }
+        self.translate_retained_return(&ov.return_type, class_name, interner)
+    }
+
+    /// Translate a retained RBS return type into a rigor-rs carrier for
+    /// [`Self::block_free_enumerator_return`]: class instances keep their type
+    /// arguments, an unbound type variable erases to `Dynamic[top]`, `self`
+    /// resolves to `receiver_class`, and unions/optionals/tuples recurse.
+    fn translate_retained_return(
+        &self,
+        ty: &RetainedParamType,
+        receiver_class: &str,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match ty {
+            RetainedParamType::ClassInstance(name, args) => {
+                let class = self
+                    .index
+                    .class_id(name)
+                    .or_else(|| self.source.class_id(name))?;
+                let args = args
+                    .iter()
+                    .map(|a| self.translate_retained_return(a, receiver_class, interner))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(interner.intern(Type::Nominal { class, args }))
+            }
+            RetainedParamType::Variable(_) => Some(interner.untyped()),
+            RetainedParamType::Optional(inner) => {
+                let inner = self.translate_retained_return(inner, receiver_class, interner)?;
+                let nil = interner.nil();
+                Some(rigor_types::Algebra::join(interner, inner, nil))
+            }
+            RetainedParamType::Union(members) => {
+                let members = members
+                    .iter()
+                    .map(|m| self.translate_retained_return(m, receiver_class, interner))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(rigor_types::Algebra::union(interner, &members))
+            }
+            RetainedParamType::Tuple(members) => {
+                let members = members
+                    .iter()
+                    .map(|m| self.translate_retained_return(m, receiver_class, interner))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(interner.intern(Type::Tuple(members)))
+            }
+            RetainedParamType::Other(written) => match written.as_str() {
+                "self" | "instance" => Some(self.nominal_or_untyped(receiver_class, interner)),
+                "untyped" => Some(interner.untyped()),
+                "nil" => Some(interner.nil()),
+                "bool" => {
+                    let t = interner.true_();
+                    let f = interner.false_();
+                    Some(rigor_types::Algebra::join(interner, t, f))
+                }
+                _ => None,
+            },
+            RetainedParamType::Alias(_, _) | RetainedParamType::Interface(_, _) => None,
+        }
+    }
+
     /// rigor-rs#202: whether an RBS surface may answer `qual#name` ahead of
     /// the project body on the reference. `MethodDispatcher.dispatch` runs
     /// before `try_user_method_inference`, so the body's literal never

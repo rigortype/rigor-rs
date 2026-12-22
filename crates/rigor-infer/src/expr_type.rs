@@ -3750,6 +3750,12 @@ impl<'i> Typer<'i> {
         // the RBS envelope pins `Array(...) -> Array` regardless of the
         // argument (probed: the reference witnesses `Array(c).presence` on
         // `Array[Dynamic[top]]`; rigor-rs was silent).
+        //
+        // A `Constant<Range>` is the exception (rigor-rs#1259): the
+        // reference's `try_array` -> `element_type_of` treats any other
+        // Constant as `[v]`, but `Type::Combinator.nominal_of("Array",
+        // type_args: [element])` keeps the range element as `Array[1..3]` —
+        // not a one-element `Tuple[1..3]`, whose size would fold to `1`.
         if method == "Array" {
             let [only] = args else {
                 return None; // 0-arg raises; 2+ has no overload.
@@ -3758,6 +3764,9 @@ impl<'i> Typer<'i> {
             return Some(match interner.get(arg_ty).clone() {
                 Type::Tuple(_) => arg_ty,
                 Type::Constant(Scalar::Nil) => interner.intern(Type::Tuple(vec![])),
+                Type::Constant(Scalar::Range(_)) => self
+                    .nominal_args(interner, "Array", vec![arg_ty])
+                    .unwrap_or_else(|| self.nominal_or_untyped("Array", interner)),
                 Type::Constant(_) => interner.intern(Type::Tuple(vec![arg_ty])),
                 _ => self.nominal_or_untyped("Array", interner),
             });
