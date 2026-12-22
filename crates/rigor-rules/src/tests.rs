@@ -1182,6 +1182,76 @@ fn toplevel_def_vetoed_by_open_names_and_unnamed_mixins() {
     }
 }
 
+/// rigor-rs#1264: `extend self` (and its spellings) records `self` as the
+/// owner in `record_extend_targets`, so it never taints the extend side
+/// UNNAMED. A toplevel `def` still binds inside the singleton methods of an
+/// `extend self` class/module; `extend(*MODS)`, `extend self, h` and a
+/// constant receiver `Foo.extend(self)` keep the veto.
+#[test]
+fn extend_self_does_not_taint_the_singleton_chain() {
+    let wrapped = |decl: &str, body: &str| {
+        format!(
+            "def helper = true\n{decl}\n{body}  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    let binds = vec![
+        wrapped("module Util", "  extend self\n"),
+        wrapped("class Util", "  extend self\n"),
+        wrapped("module Util", "  extend(self)\n"),
+        wrapped("module Util", "  self.extend self\n"),
+        wrapped("module Util", "  send(:extend, self)\n"),
+        "def helper = true\nmodule N; end\nmodule Util\n  extend self, N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule N; end\nmodule Util\n  extend N, self\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        wrapped("module Util", "  class << self\n    include self\n  end\n"),
+        "def helper = true\nmodule Util\n  extend self\n  class << self\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+        "def helper = true\nclass Base\n  extend self\n  def x; end\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        // Must-keep controls: named self-extend and module_function bind.
+        wrapped("module Foo", "  extend Foo\n"),
+        wrapped("module Foo", "  module_function\n"),
+    ];
+    // The exact main row from the issue: silent on both engines.
+    assert!(
+        run(b"def die(msg)\n  raise msg\nend\nmodule Util\n  extend self\n  def self.m(a)\n    if a\n      x = 1\n    else\n      die('x')\n    end\n    x.succ\n  end\nend\n")
+            .is_empty()
+    );
+    for src in binds {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "for {src}");
+    }
+    // Must-keep vetoes: an unnamed extend, an incomplete `extend self, h`,
+    // and a constant-receiver `Foo.extend(self)`.
+    for src in [
+        wrapped("module Foo", "  extend(*MODS)\n"),
+        wrapped("class Foo", "  Foo.extend(self)\n"),
+        wrapped("class Other", "  Other.extend(self)\n"),
+        "def helper = true\nmodule Util\n  extend self, h\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+}
+
+/// rigor-rs#1264: a module's `included` / `prepended` hook extends only the
+/// includer reached through the matching edge; a wrong-kind hook must not
+/// open the singleton chain and veto the toplevel `def`.
+#[test]
+fn singleton_hook_targets_only_match_the_edge_hook_kind() {
+    let hook = |hook: &str, edge: &str| {
+        format!(
+            "def helper = true\nmodule M\n  def self.{hook}(base)\n    base.extend(*X)\n  end\nend\nclass Foo\n  {edge} M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    for src in [hook("prepended", "include"), hook("included", "prepend")] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "for {src}");
+    }
+    // Must-keep controls: the matching hook still opens the singleton chain.
+    for src in [hook("included", "include"), hook("prepended", "prepend")] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+}
+
 /// rigor-rs#1237: a project `sig/` answers `nil?` ahead of the core fold.
 #[test]
 fn project_sig_nil_question_does_not_fold() {
