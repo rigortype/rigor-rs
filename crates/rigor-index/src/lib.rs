@@ -711,6 +711,15 @@ impl CoreIndex {
         self.data.declaring_ancestor(class_name, method)
     }
 
+    /// See [`rbs::CoreData::instance_declaration`].
+    pub fn instance_declaration(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<(&'static str, bool)> {
+        self.data.instance_declaration(class_name, method)
+    }
+
     /// The RETURN class of a core method together with whether the RBS return is
     /// nilable (`Optional`, `String?`) — `(class, nilable)`, or `None` when the
     /// return is not a resolvable concrete class. Used ONLY by

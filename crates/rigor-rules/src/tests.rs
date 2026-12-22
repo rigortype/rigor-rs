@@ -7615,3 +7615,42 @@ fn both_arms_bottom_if_keeps_reference_scope() {
         "both-arms-Bot if must stay silent like master, got {diags:?}"
     );
 }
+
+/// rigor-rs#1113: an `Object` / `Kernel` declaration answers an explicit
+/// receiver ahead of the project body; a name no RBS declares still types.
+#[test]
+fn object_override_declines_the_body_answer() {
+    let src = b"class Foo\n  def to_s = 1\n  def tap = 1\n  def dup = 1\n  def __dir__ = 1\n  def custom = 1\nend\nFoo.new.to_s.zzz\nFoo.new.tap.zzz\nFoo.new.dup.zzz\nFoo.new.__dir__.zzz\nFoo.new.custom.zzz\n";
+    let diags = run(src);
+    assert_eq!(diags.len(), 1, "only the unshadowed name fires, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zzz' for 1");
+}
+
+/// rigor-rs#1113: a private `Object` method (module functions included) does
+/// not answer an explicit receiver, so the body still types it.
+#[test]
+fn private_object_name_keeps_the_body_answer() {
+    for name in ["format", "raise", "puts", "sprintf"] {
+        let src = format!("class Foo\n  def {name}(*a) = 1\nend\nFoo.new.{name}.zzz\n");
+        let diags = run(src.as_bytes());
+        assert_eq!(diags.len(), 1, "{name}: got {diags:?}");
+    }
+}
+
+/// rigor-rs#1113: a written `include Kernel` puts its declarations ahead of
+/// the `Object` fallback, so the body answers.
+#[test]
+fn written_kernel_include_keeps_the_body_answer() {
+    let src = b"class Foo\n  include Kernel\n  def to_s = 1\nend\nFoo.new.to_s.zzz\n";
+    assert_eq!(run(src).len(), 1);
+}
+
+/// rigor-rs#1113: a project `sig/` declaration answers ahead of the body,
+/// for explicit and implicit self; an own `def` shadows a project ancestor's.
+#[test]
+fn project_sig_declaration_declines_the_body_answer() {
+    let rbs = "class Feature\n  def name: () -> untyped\n  def v: () -> void\n  def first: () -> String\nend\nclass Kid < Feature\nend\n";
+    let src = b"class Feature\n  def name = 1\n  def v = 1\n  def first = 42\n  def use\n    first.b1\n  end\nend\nclass Kid < Feature\n  def v = 7\nend\nf = Feature.new\nf.name.zzz\nf.v.zzz\nKid.new.v.zzz\n";
+    let diags = run_with_sig("rbs-surface-1113", rbs, src);
+    assert_eq!(diags.len(), 1, "only Kid's own def fires, got {diags:?}");
+}

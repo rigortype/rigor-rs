@@ -1120,6 +1120,21 @@ impl<'i> Typer<'i> {
             {
                 return interner.untyped();
             }
+            // rigor-rs#1113: an RBS declaration answers ahead of either body
+            // tier below. Declining stays silent; the RBS return is not typed.
+            let has_body_answer = self.source.method_return(&src_name, method).is_some()
+                || self.source.param_bound_return(&src_name, method).is_some();
+            if has_body_answer
+                && self.source.rbs_answers_instance(
+                    self.index,
+                    &src_name,
+                    method,
+                    false,
+                    true,
+                )
+            {
+                return interner.untyped();
+            }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
                 // The literal REFINES tier 4b's own answer, so every tier-4b
                 // gate (a superseding `attr_*` / `alias_method`, an explicit
@@ -2705,11 +2720,7 @@ impl crate::Typer<'_> {
         if self.index.class_has_method("Object", name) {
             return true;
         }
-        let rbs_known = |n: &str| {
-            self.index.knows_toplevel_class(n)
-                || self.index.knows_qualified_class(n)
-                || self.index.is_qualified_project_sig_class(n)
-        };
+        let rbs_known = |n: &str| crate::source_index::rbs_known(self.index, n);
         let mut queue: Vec<String> = vec![qual.to_string()];
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         while let Some(current) = queue.pop() {
