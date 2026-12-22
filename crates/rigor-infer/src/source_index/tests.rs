@@ -2364,6 +2364,152 @@ fn instance_side_hook_def_opens_core_mixin_surface() {
 }
 
 #[test]
+fn residual_hook_evidence_forms_open_core_mixin_surface() {
+    // rigor-rs#1294: every shape `SingletonHookDecline.records_hook?` reads
+    // beyond an instance hook def opens a module mixed into a core class, and
+    // the two coverage losses from #1291 (attr_writer, refine body) do not.
+    let core = CoreIndex::new();
+    let instance_rows: &[(&str, &[u8])] = &[
+        (
+            "def Q.included inside Q",
+            b"module Q\n  def Q.included(b); end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "def Q.included at top level",
+            b"module Q\nend\ndef Q.included(b); end\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.define_method(:included) inside Q",
+            b"module Q\n  Q.define_method(:included) { |b| }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.define_singleton_method(:included) inside Q",
+            b"module Q\n  Q.define_singleton_method(:included) { |b| }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.define_singleton_method(:included) at top level",
+            b"module Q\nend\nQ.define_singleton_method(:included) { |b| }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.singleton_class.class_eval { def included }",
+            b"module Q\n  Q.singleton_class.class_eval { def included(b); end }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.singleton_class.send(:define_method, :included)",
+            b"module Q\n  Q.singleton_class.send(:define_method, :included) { |b| }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "alias included foo",
+            b"module Q\n  def foo; end\n  alias included foo\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self; alias included foo",
+            b"module Q\n  def foo; end\n  class << self\n    alias included foo\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "alias foo included",
+            b"module Q\n  def foo; end\n  alias foo included\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "undef included",
+            b"module Q\n  undef included\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q extends S; S includes hook module R",
+            b"module R\n  def self.included(b); end\nend\nmodule S\n  include R\nend\nmodule Q\n  extend S\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q extends S; S extends R with def inherited",
+            b"module R\n  def inherited(*a); end\nend\nmodule S\n  extend R\nend\nmodule Q\n  extend S\nend\nclass Integer\n  include Q\nend\n",
+        ),
+    ];
+    for (label, src) in instance_rows {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance surface must open for {label}"
+        );
+    }
+
+    // The singleton surface's `method_missing` fold: an RBS-known core module
+    // reopened with `method_missing` and extended onto a core class, and a
+    // core class extending itself after defining it, both answer any name.
+    let (_a, enumerable_ext) = build_one(
+        b"module Enumerable\n  def method_missing(*a); end\nend\nclass Integer\n  extend Enumerable\nend\n",
+        &core,
+    );
+    assert!(enumerable_ext.core_singleton_hook(&core, "Integer"));
+    let (_b, string_self) = build_one(
+        b"class String\n  def method_missing(*a); end\n  extend self\nend\n",
+        &core,
+    );
+    assert!(string_self.core_singleton_hook(&core, "String"));
+    // `include(*M)` in an extended module's body leaves its module set unknown.
+    let (_c, enumerable_unnamed) = build_one(
+        b"module Enumerable\n  include(*M)\nend\nclass Integer\n  extend Enumerable\nend\n",
+        &core,
+    );
+    assert!(enumerable_unnamed.core_singleton_mixin_may_answer(&core, "Integer", "zzz"));
+
+    // Must-still-fire controls: no hook evidence keeps both surfaces closed.
+    let controls: &[(&str, &[u8])] = &[
+        (
+            "empty module",
+            b"module Q\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "non-hook instance def",
+            b"module Q\n  def method_added(b); end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "singleton_class.attr_writer only writes included=",
+            b"module Q\n  singleton_class.attr_writer :included\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "hook def inside refine body is not class evidence",
+            b"module Q\n  refine(Integer) { def included(b); end }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "hook def inside refine body with self",
+            b"module Q\n  refine(Integer) { def self.included(b); end }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "def self.included inside class << self defines one level out",
+            b"module Q\n  class << self\n    def self.included(b); end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+    ];
+    for (label, src) in controls {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            !idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance control must keep firing: {label}"
+        );
+    }
+    let (_d, no_extend) = build_one(
+        b"class String\n  def method_missing(*a); end\nend\n",
+        &core,
+    );
+    assert!(!no_extend.core_singleton_hook(&core, "String"));
+    let (_e, include_enumerable) = build_one(
+        b"module Enumerable\n  def method_missing(*a); end\nend\nclass Integer\n  include Enumerable\nend\n",
+        &core,
+    );
+    assert!(!include_enumerable.core_singleton_hook(&core, "Integer"));
+    assert!(!include_enumerable.core_singleton_mixin_may_answer(&core, "Integer", "zzz"));
+    let (_f, plain_extend) = build_one(
+        b"class String\n  extend self\nend\n",
+        &core,
+    );
+    assert!(!plain_extend.core_singleton_hook(&core, "String"));
+    assert!(!plain_extend.core_singleton_mixin_may_answer(&core, "String", "zzz"));
+    let (_g, include_does_not_extend) = build_one(
+        b"module Q\n  def inherited(b); end\nend\nclass Integer\n  include Q\nend\n",
+        &core,
+    );
+    assert!(!include_does_not_extend.core_singleton_mixin_may_answer(&core, "Integer", "zzz"));
+}
+
+#[test]
 fn singleton_mixin_chain_limit_counts_the_root_entry() {
     // `extends_answer?`'s singleton chain roots at the class object itself:
     // `Comparable`'s singleton entry plus 100 modules truncates.
