@@ -148,6 +148,9 @@ pub fn cmd_annotate(args: &[String]) -> ExitCode {
         }
     };
     let ast = lower(&parsed);
+    // Reference `base_scope` builds `ProjectEnvironment.build`, which parses
+    // the lockfile once (warning when malformed) before typing.
+    let _ = crate::bundler::locked_gems(&cfg.bundler, Path::new("."));
     let index = CoreIndex::new();
     let source_index = SourceIndex::build_with_pre_eval(&ast, &index, pre_eval);
     let typer = Typer::with_source(&index, &source_index);

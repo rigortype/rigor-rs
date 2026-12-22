@@ -1505,6 +1505,15 @@ impl Config {
         dirs
     }
 
+    /// [`Self::all_signature_dirs`] with no malformed-lockfile warning, for a
+    /// caller that already emits the reference's lockfile parse count itself.
+    #[must_use]
+    pub fn all_signature_dirs_quiet(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
+        let mut dirs = self.signature_dirs();
+        dirs.extend(self.dependency_signature_dirs_quiet(project_root));
+        dirs
+    }
+
     /// The signature directories the project's dependencies contribute
     /// beside `signature_paths:`: each bundle gem's own `sig/` (issue #171,
     /// `BundleSigDiscovery`) and the `rbs collection` gem dirs (ADR-0034).
@@ -1512,7 +1521,25 @@ impl Config {
     /// files, and neither is the project's `sig/` (issue #129).
     #[must_use]
     pub fn dependency_signature_dirs(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
-        let lock = crate::bundler::locked_gems(&self.bundler, project_root);
+        self.dependency_signature_dirs_inner(project_root, true)
+    }
+
+    /// [`Self::dependency_signature_dirs`] without the lockfile warning.
+    #[must_use]
+    pub fn dependency_signature_dirs_quiet(&self, project_root: &Path) -> Vec<std::path::PathBuf> {
+        self.dependency_signature_dirs_inner(project_root, false)
+    }
+
+    fn dependency_signature_dirs_inner(
+        &self,
+        project_root: &Path,
+        warn: bool,
+    ) -> Vec<std::path::PathBuf> {
+        let lock = if warn {
+            crate::bundler::locked_gems(&self.bundler, project_root)
+        } else {
+            crate::bundler::locked_gems_quiet(&self.bundler, project_root)
+        };
         let mut dirs = crate::bundler::discover(&self.bundler, project_root, &lock)
             .map(|b| b.dirs)
             .unwrap_or_default();
@@ -1540,9 +1567,27 @@ impl Config {
     /// — the two load differently once a file stands down (issue #170).
     #[must_use]
     pub fn effective_plugin_sets(&self, project_root: &Path) -> (Vec<String>, Vec<String>) {
+        self.effective_plugin_sets_inner(project_root, true)
+    }
+
+    /// [`Self::effective_plugin_sets`] without the lockfile warning.
+    #[must_use]
+    pub fn effective_plugin_sets_quiet(&self, project_root: &Path) -> (Vec<String>, Vec<String>) {
+        self.effective_plugin_sets_inner(project_root, false)
+    }
+
+    fn effective_plugin_sets_inner(
+        &self,
+        project_root: &Path,
+        warn: bool,
+    ) -> (Vec<String>, Vec<String>) {
         let plugins = self.plugin_resolution(project_root).activated;
         let mut overlays: Vec<String> = Vec::new();
-        let lock = crate::bundler::locked_gems(&self.bundler, project_root);
+        let lock = if warn {
+            crate::bundler::locked_gems(&self.bundler, project_root)
+        } else {
+            crate::bundler::locked_gems_quiet(&self.bundler, project_root)
+        };
         let bundle = crate::bundler::discover(&self.bundler, project_root, &lock);
         let collection = self.collection_signature_dirs_for(project_root, &lock);
         let project_gems = self.project_path_gems(project_root, &lock);

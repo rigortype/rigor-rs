@@ -175,6 +175,16 @@ pub fn cmd_type_of(args: &[String]) -> ExitCode {
     // (`ProjectEnvironment.project_patched_methods`).
     let pre_eval = crate::pre_eval::load(&cfg.pre_eval);
 
+    // Reference `type-of` builds the project environment (one lockfile parse)
+    // and then `TypeOfProjectScope.build` fingerprints the configured files
+    // (a second parse when `configured_files` is non-empty), both before the
+    // file-existence check.
+    let root = Path::new(".");
+    let _ = crate::bundler::locked_gems(&cfg.bundler, root);
+    if crate::reference_configured_files_nonempty(&cfg) {
+        let _ = crate::bundler::locked_gems(&cfg.bundler, root);
+    }
+
     // The file must exist on disk (no editor-mode buffer binding in this port).
     if !Path::new(file).is_file() {
         eprintln!("type-of: file not found: {file}");

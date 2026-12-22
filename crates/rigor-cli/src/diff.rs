@@ -110,18 +110,19 @@ pub fn cmd_diff(args: &[String]) -> ExitCode {
     };
     let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
 
-    let Some(baseline) = load_diagnostics(baseline_path) else {
-        return ExitCode::from(64);
-    };
+    let baseline = load_diagnostics(baseline_path);
     let current = match current_path {
-        Some(p) => match load_diagnostics(&p) {
-            Some(c) => c,
-            None => return ExitCode::from(64),
-        },
+        Some(p) => load_diagnostics(&p),
         None => match run_current(explicit_config.as_deref(), &path_refs) {
-            Ok(c) => c,
+            Ok(c) => Some(c),
             Err(code) => return code,
         },
+    };
+    // Reference `DiffCommand#run` loads the baseline, then still runs the
+    // implicit check for the current diagnostics before rejecting a missing /
+    // invalid baseline.
+    let (Some(baseline), Some(current)) = (baseline, current) else {
+        return ExitCode::from(64);
     };
 
     let diff = compute_diff(&baseline, &current);

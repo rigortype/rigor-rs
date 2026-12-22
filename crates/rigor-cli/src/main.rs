@@ -200,6 +200,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         Some("trace") => cmd_deferred("trace", &TRACE_PARSER, &args[1..]),
         Some("type-scan") => cmd_deferred("type-scan", &TYPE_SCAN_PARSER, &args[1..]),
         Some("unused") => cmd_unused(&args[1..]),
+        Some("lens") => cmd_lens_deferred(&args[1..]),
         // `run_upgrade`: ignores argv entirely — prints the queued notice and
         // exits 0 upstream.
         Some("upgrade") => {
@@ -429,6 +430,92 @@ fn cmd_deferred(name: &str, parser: &optparse::OptParser, args: &[String]) -> Ex
             ExitCode::from(2)
         }
         Err(code) => code,
+    }
+}
+
+/// `rigor lens` — deferred, but a well-formed invocation still mirrors the
+/// reference's lockfile parses on stderr (the incremental session fingerprint
+/// parses twice, the `rbs.coverage` pass once, and the environment build once
+/// when the configured paths yield a Ruby file) so malformed-lockfile warning
+/// counts stay in step until the command itself lands.
+fn cmd_lens_deferred(args: &[String]) -> ExitCode {
+    emit_lens_lockfile_warnings(args);
+    eprintln!("rigor-rs: `lens` is recognized but not yet implemented in this phase");
+    ExitCode::from(2)
+}
+
+fn emit_lens_lockfile_warnings(args: &[String]) {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return;
+    }
+    let mut config_path: Option<String> = None;
+    let mut format = "text";
+    let mut workers: Option<i64> = None;
+    let mut claims = false;
+    let mut positionals = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positionals += args.len() - i - 1;
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            config_path = Some(value.to_string());
+        } else if arg == "--config" {
+            i += 1;
+            let Some(value) = args.get(i) else { return };
+            config_path = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--format=") {
+            if !matches!(value, "text" | "json") {
+                return;
+            }
+            format = value;
+        } else if arg == "--format" {
+            i += 1;
+            let Some(value) = args.get(i) else { return };
+            if !matches!(value.as_str(), "text" | "json") {
+                return;
+            }
+            format = value;
+        } else if let Some(value) = arg.strip_prefix("--workers=") {
+            let Ok(n) = value.parse::<i64>() else { return };
+            workers = Some(n);
+        } else if arg == "--workers" {
+            i += 1;
+            let Some(value) = args.get(i) else { return };
+            let Ok(n) = value.parse::<i64>() else { return };
+            workers = Some(n);
+        } else if let Some(value) = arg.strip_prefix("--claims=") {
+            claims = true;
+            if value.is_empty() {
+                return;
+            }
+        } else if arg == "--claims" {
+            i += 1;
+            let Some(_value) = args.get(i) else { return };
+            claims = true;
+        } else if arg.starts_with('-') {
+            return;
+        } else {
+            positionals += 1;
+        }
+        i += 1;
+    }
+    if positionals == 0 || (claims && format != "json") {
+        return;
+    }
+    let Ok(cfg) = Config::load(config_path.as_deref().map(Path::new)) else {
+        return;
+    };
+    // Two fingerprint parses + the coverage parse, plus the environment parse
+    // when the configured paths yield a file (and one per positive worker).
+    let mut count = 3 + usize::from(reference_has_ruby_files(&cfg, &[]));
+    if workers.is_some_and(|n| n > 0) {
+        count += 1;
+    }
+    for _ in 0..count {
+        let _ = crate::bundler::locked_gems(&cfg.bundler, Path::new("."));
     }
 }
 
@@ -1105,7 +1192,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     std::env::var_os("POSIXLY_CORRECT").as_deref(),
                     std::env::var_os("RIGOR_RACTOR_WORKERS").as_deref(),
                 );
-            let (findings, had_io_error, (rbs_total, rbs_project)) = analyze_files(
+            let (findings, had_io_error, (rbs_total, rbs_project)) = analyze_files_no_cache(
                 &expanded,
                 // `None` on the `paths:` fallback ⇒ `paths ==
                 // configuration.paths` ⇒ the reference never widens discovery
@@ -2033,6 +2120,56 @@ fn analyze_files(
     bleeding_edge: &config::BleedingEdgeSelector,
     ref_has_files: bool,
 ) -> AnalysisOutcome {
+    analyze_files_impl(
+        files,
+        argv_roots,
+        cfg,
+        verb,
+        folder,
+        bleeding_edge,
+        ref_has_files,
+        true,
+    )
+}
+
+/// [`analyze_files`] for `check`, which models the reference's `--no-cache`
+/// run (the port has no persistent result cache): with no analysable files the
+/// reference skips the environment build, so only the `rbs.coverage` parse of
+/// the lockfile remains. The cacheable runner path (`diff`, `triage`,
+/// `baseline`) builds the environment even over an empty file set and parses
+/// twice.
+fn analyze_files_no_cache(
+    files: &[&str],
+    argv_roots: Option<&[&str]>,
+    cfg: &Config,
+    verb: &str,
+    folder: Option<&(dyn rigor_infer::RubyFolder + Sync)>,
+    bleeding_edge: &config::BleedingEdgeSelector,
+    ref_has_files: bool,
+) -> AnalysisOutcome {
+    analyze_files_impl(
+        files,
+        argv_roots,
+        cfg,
+        verb,
+        folder,
+        bleeding_edge,
+        ref_has_files,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_files_impl(
+    files: &[&str],
+    argv_roots: Option<&[&str]>,
+    cfg: &Config,
+    verb: &str,
+    folder: Option<&(dyn rigor_infer::RubyFolder + Sync)>,
+    bleeding_edge: &config::BleedingEdgeSelector,
+    ref_has_files: bool,
+    cached_runner: bool,
+) -> AnalysisOutcome {
     let disable_matcher = cfg.disable_matcher();
     // ADR-8 "Severity profile" — the resolution inputs, computed once: the
     // configured profile, the user's per-rule/family overrides, and the merged
@@ -2088,7 +2225,13 @@ fn analyze_files(
     for line in &plugin_resolution.stderr {
         eprintln!("{line}");
     }
-    let (configured_plugins, overlay_plugins) = cfg.effective_plugin_sets(root);
+    let (configured_plugins, overlay_plugins) = if files.is_empty() && !cached_runner {
+        // The reference's uncached run skips the environment build with no
+        // files; its one remaining lockfile parse is the coverage pass below.
+        cfg.effective_plugin_sets_quiet(root)
+    } else {
+        cfg.effective_plugin_sets(root)
+    };
     // The dependency dirs (bundle gem `sig/`, issue #171; rbs-collection gem
     // dirs) ride apart from `signature_paths:` so the `conforms-to` scan can
     // tell them apart (issue #129); every rule reads both.
@@ -3053,6 +3196,22 @@ pub(crate) fn reference_has_ruby_files(cfg: &Config, positional: &[&str]) -> boo
         cfg.config_base_dir(),
         &cfg.exclude,
     )
+}
+
+/// Whether the reference's `Analysis::PathExpansion.configured_files` is
+/// non-empty: a non-directory entry is kept verbatim (even a missing path),
+/// while a directory entry contributes only its non-excluded `**/*.rb` files.
+pub(crate) fn reference_configured_files_nonempty(cfg: &Config) -> bool {
+    let excludes = exclude_set(cfg);
+    cfg.paths.iter().any(|entry| {
+        let path = Path::new(entry);
+        if !path.is_dir() {
+            return true;
+        }
+        let mut files = Vec::new();
+        collect_rb_files(path, &mut files);
+        files.iter().any(|f| !excludes.excludes(f))
+    })
 }
 
 /// Issue #129 — whether the `conforms-to` scan runs at all. The reference gates
