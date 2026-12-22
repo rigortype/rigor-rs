@@ -2127,6 +2127,373 @@ impl CoreData {
         false
     }
 
+    /// rigor-rs#1223: the instance surface an `extend`ed module contributes to
+    /// the extender's singleton definition. RBS's `build_singleton0` folds
+    /// each extended module through `define_instance`, which:
+    /// 1. imports its included modules' surfaces,
+    /// 2. imports its own methods/attributes/aliases — an alias original
+    ///    resolves through the module's own members, earlier imports, or the
+    ///    module's SELF-TYPE methods (`self_type_methods`), and
+    /// 3. imports its prepended modules' surfaces.
+    ///
+    /// A self-type method is NOT itself imported into the extender; only an
+    /// alias declared inside the extended module may resolve through it.
+    /// Unresolvable self-type links answer present (decline), mirroring the
+    /// other conservative surface walks.
+    fn qualified_extended_module_surface_has(
+        &self,
+        qname: &'static str,
+        method: &str,
+    ) -> bool {
+        self.qualified_extended_module_surface_has_at(qname, method, 0)
+    }
+
+    fn qualified_extended_module_surface_has_at(
+        &self,
+        qname: &'static str,
+        method: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        let mut imported: HashSet<&'static str> = HashSet::new();
+        let mut stack: HashSet<&'static str> = HashSet::new();
+        self.collect_qualified_define_instance(qname, &mut imported, &mut stack, depth);
+        imported.contains(method)
+    }
+
+    fn collect_qualified_define_instance(
+        &self,
+        qname: &'static str,
+        imported: &mut HashSet<&'static str>,
+        stack: &mut HashSet<&'static str>,
+        depth: usize,
+    ) {
+        if depth >= 32 || !stack.insert(qname) {
+            return;
+        }
+        let Some(entry) = self.qualified.get(qname) else {
+            stack.remove(qname);
+            return;
+        };
+        // `define_instance` walks included modules before importing the
+        // module's own members. An included interface contributes its declared
+        // method names (the port keeps those keyed by leaf).
+        for (w, ctx) in &entry.includes_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if let Some(k) = self.resolve_written_ref(w, ctx) {
+                if self.qualified.get(k).is_some_and(|e| e.is_module) {
+                    self.collect_qualified_define_instance(k, imported, stack, depth + 1);
+                }
+            }
+        }
+        let mut own: HashSet<&'static str> = HashSet::new();
+        own.extend(entry.methods.keys().copied());
+        own.extend(entry.attr_methods.iter().copied());
+        // Alias originals resolve against own members, earlier imports, or
+        // the module's self-types. The reference's Sorter orders alias chains;
+        // this fixpoint reaches the same closure (a pure cycle stays absent
+        // and fails the reference's build).
+        loop {
+            let mut grew = false;
+            for (&new_name, &old_name) in &entry.aliases {
+                if own.contains(new_name) {
+                    continue;
+                }
+                if own.contains(old_name)
+                    || imported.contains(old_name)
+                    || self.qualified_module_self_type_provides(qname, old_name, depth + 1)
+                {
+                    own.insert(new_name);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        imported.extend(own);
+        // Prepended modules are imported after the module's own members.
+        for (w, ctx) in &entry.prepends_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if let Some(k) = self.resolve_written_ref(w, ctx) {
+                if self.qualified.get(k).is_some_and(|e| e.is_module) {
+                    self.collect_qualified_define_instance(k, imported, stack, depth + 1);
+                }
+            }
+        }
+        stack.remove(qname);
+    }
+
+    /// The qualified twin of the self-type clause resolution in
+    /// [`Self::qualified_extended_module_surface_has`]: whether a module's
+    /// self-types supply `method` (the reference's `self_type_methods` hash).
+    /// A module with no written self-type has the implicit `Object` self-type;
+    /// an interface self-type contributes its declared method names; a
+    /// class/module self-type contributes that type's own instance definition
+    /// (which folds its own self-types too). An unresolvable self-type answers
+    /// `true` (decline).
+    fn qualified_module_self_type_provides(
+        &self,
+        qname: &'static str,
+        method: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        let Some(entry) = self.qualified.get(qname) else {
+            return true;
+        };
+        if !entry.is_module {
+            return false;
+        }
+        if entry.self_types_written.is_empty() {
+            return self.qualified_build_instance_has("Object", method, depth + 1);
+        }
+        for (w, ctx) in &entry.self_types_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => {
+                        if names.contains(&method) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+                continue;
+            }
+            match self.resolve_written_ref(w, ctx) {
+                Some(k) => {
+                    if self.qualified_build_instance_has(k, method, depth + 1) {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// Whether `method` is on `qname`'s own instance definition surface — the
+    /// reference's `build_instance` / `define_interface` target a self-type
+    /// clause names. A module's own definition also folds its self-types.
+    fn qualified_build_instance_has(
+        &self,
+        qname: &'static str,
+        method: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        let Some(entry) = self.qualified.get(qname) else {
+            return true;
+        };
+        let (chain, complete) = self.qualified_ancestors(qname);
+        if !complete {
+            return true;
+        }
+        if self.qualified_lookup_on_chain(&chain, method, 0).is_some()
+            || self.qualified_attr_on_chain(&chain, method)
+        {
+            return true;
+        }
+        if entry.is_module {
+            return self.qualified_extended_module_surface_has_at(qname, method, depth + 1)
+                || self.qualified_module_self_type_provides(qname, method, depth + 1);
+        }
+        false
+    }
+
+    /// The short-key twin of [`Self::qualified_extended_module_surface_has`].
+    /// Short-key entries keep leaf mixin names and have no written contexts;
+    /// their self-types are resolved through the qualified registry.
+    fn short_extended_module_surface_has(
+        &self,
+        module_name: &'static str,
+        method: &str,
+    ) -> bool {
+        self.short_extended_module_surface_has_at(module_name, method, 0)
+    }
+
+    fn short_extended_module_surface_has_at(
+        &self,
+        module_name: &'static str,
+        method: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        let mut imported: HashSet<&'static str> = HashSet::new();
+        let mut stack: HashSet<&'static str> = HashSet::new();
+        self.collect_short_define_instance(module_name, &mut imported, &mut stack, depth);
+        imported.contains(method)
+    }
+
+    fn collect_short_define_instance(
+        &self,
+        name: &'static str,
+        imported: &mut HashSet<&'static str>,
+        stack: &mut HashSet<&'static str>,
+        depth: usize,
+    ) {
+        if depth >= 32 || !stack.insert(name) {
+            return;
+        }
+        let Some(entry) = self.classes.get(name) else {
+            stack.remove(name);
+            return;
+        };
+        for &inc in &entry.includes {
+            let leaf = inc.rsplit("::").next().unwrap_or(inc);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if self.classes.get(inc).is_some_and(|e| e.is_module) {
+                self.collect_short_define_instance(inc, imported, stack, depth + 1);
+            }
+        }
+        let mut own: HashSet<&'static str> = HashSet::new();
+        own.extend(entry.methods.keys().copied());
+        own.extend(entry.attr_methods.iter().copied());
+        loop {
+            let mut grew = false;
+            for (&new_name, &old_name) in &entry.aliases {
+                if own.contains(new_name) {
+                    continue;
+                }
+                if own.contains(old_name)
+                    || imported.contains(old_name)
+                    || self.short_module_self_type_provides(name, old_name, depth + 1)
+                {
+                    own.insert(new_name);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        imported.extend(own);
+        for &pre in &entry.prepends {
+            let leaf = pre.rsplit("::").next().unwrap_or(pre);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if self.classes.get(pre).is_some_and(|e| e.is_module) {
+                self.collect_short_define_instance(pre, imported, stack, depth + 1);
+            }
+        }
+        stack.remove(name);
+    }
+
+    fn short_module_self_type_provides(
+        &self,
+        name: &'static str,
+        method: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        let Some(entry) = self.classes.get(name) else {
+            return true;
+        };
+        if !entry.is_module {
+            return false;
+        }
+        if entry.self_types_written.is_empty() {
+            return self.short_build_instance_has("Object", method, depth + 1);
+        }
+        for (w, ctx) in &entry.self_types_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => {
+                        if names.contains(&method) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+                continue;
+            }
+            match self.resolve_written_ref(w, ctx) {
+                Some(k) => {
+                    if self.qualified_build_instance_has(k, method, depth + 1) {
+                        return true;
+                    }
+                    if !self.qualified.contains_key(k)
+                        && self.classes.contains_key(leaf)
+                        && self.short_build_instance_has(leaf, method, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                None => {
+                    if self.classes.contains_key(leaf) {
+                        if self.short_build_instance_has(leaf, method, depth + 1) {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn short_build_instance_has(
+        &self,
+        name: &'static str,
+        method: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        let Some(entry) = self.classes.get(name) else {
+            return true;
+        };
+        let (chain, complete) = self.ancestors(name);
+        if !complete {
+            return true;
+        }
+        if self.lookup_on_chain(&chain, method).is_some()
+            || self.attr_on_chain(&chain, method)
+        {
+            return true;
+        }
+        if entry.is_module {
+            return self.short_extended_module_surface_has_at(name, method, depth + 1)
+                || self.short_module_self_type_provides(name, method, depth + 1);
+        }
+        false
+    }
+
     /// Whether the `extend` member `(written, ctx)` resolves to a MODULE
     /// whose INSTANCE surface contains `method` — resolved as written
     /// through [`Self::resolve_written_ref`] (rigor-rs#908 review: a flat
@@ -2150,6 +2517,7 @@ impl CoreData {
         let (mod_chain, _) = self.qualified_ancestors(q);
         self.qualified_lookup_on_chain(&mod_chain, method, 0).is_some()
             || self.qualified_attr_on_chain(&mod_chain, method)
+            || self.qualified_extended_module_surface_has(q, method)
     }
 
     /// Whether the `extend` member `(written, ctx)` resolves to a MODULE
@@ -2726,6 +3094,7 @@ impl CoreData {
                         let (mod_chain, _) = self.ancestors(module);
                         if self.lookup_on_chain(&mod_chain, method).is_some()
                             || self.attr_on_chain(&mod_chain, method)
+                            || self.short_extended_module_surface_has(module, method)
                         {
                             return true;
                         }
@@ -5452,6 +5821,12 @@ impl CoreData {
                             // cannot spell. Decline to Dynamic rather than
                             // guess.
                             return (drop_call_site_return(ret), true, complete);
+                        }
+                        if self.short_extended_module_surface_has(module, method) {
+                            // Present via an alias resolved through the
+                            // extended module's self-types; the flat return
+                            // slot cannot name the target's return (DROP).
+                            return (None, true, complete);
                         }
                     }
                 }
@@ -8413,6 +8788,14 @@ impl Builder {
         for ext in entry.extends {
             if !slot.extends.contains(&ext) {
                 slot.extends.push(ext);
+            }
+        }
+        // rigor-rs#1223: the short-key entry carries the module's written
+        // self-types too, so the short singleton-surface witness can resolve
+        // an extended module's alias originals through them.
+        for pair in entry.self_types_written {
+            if !slot.self_types_written.contains(&pair) {
+                slot.self_types_written.push(pair);
             }
         }
         // Record the authoritative superclass claim AFTER the `slot` borrow of
