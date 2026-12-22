@@ -3714,6 +3714,36 @@ impl CoreData {
         })
     }
 
+    /// rigor-rs#1113: the first entry on `class_name`'s instance chain that
+    /// declares `method` (def, alias or attribute), and whether it marks it
+    /// private. A truncated chain still answers for the prefix it walked.
+    pub fn instance_declaration(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<(&'static str, bool)> {
+        let (chain, table) = if self.prefers_qualified_return(class_name) {
+            (self.qualified_ancestors_prefix(class_name), &self.qualified)
+        } else {
+            (self.ancestors(class_name).0, &self.classes)
+        };
+        chain.into_iter().find_map(|anc| {
+            let entry = table.get(anc)?;
+            (entry.methods.contains_key(method)
+                || entry.aliases.contains_key(method)
+                || entry.attr_methods.contains(method))
+            .then(|| {
+                // An alias has its target's visibility; `initialize` is
+                // private however it is written.
+                let target = entry.aliases.get(method).copied().unwrap_or(method);
+                let private = method == "initialize"
+                    || entry.private_methods.contains(method)
+                    || entry.private_methods.contains(target);
+                (anc, private)
+            })
+        })
+    }
+
     /// Collection-shape stage 2b: the class an RBS TOP-LEVEL object constant is
     /// declared to hold (`"ENV"` ⇒ `"RBS::Unnamed::ENVClass"`), or `None`.
     /// See [`Self::object_constants`] for the recording discipline.
@@ -8403,7 +8433,12 @@ impl Builder {
                         // Visibility rides the same first-write-wins gate as
                         // `void_methods`: it belongs to the definition being
                         // recorded, so a later reopen must not restate it.
-                        if is_private && !overloading && !entry.methods.contains_key(mname) {
+                        // RBS makes a `def self?.x` instance half private.
+                        let module_function = kind == MethodDefinitionKind::SingletonInstance;
+                        if (is_private || module_function)
+                            && !overloading
+                            && !entry.methods.contains_key(mname)
+                        {
                             entry.private_methods.insert(mname);
                         }
                         if let Some(shapes) = tuple_ret.clone().filter(|_| !overloading) {

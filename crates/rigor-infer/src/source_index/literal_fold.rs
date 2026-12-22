@@ -79,6 +79,13 @@ pub(crate) enum FoldExpr {
 /// class name alone would serve stale answers across keystrokes).
 pub(crate) type AncestorClosures = HashMap<String, HashSet<String>>;
 
+/// Whether `name` is declared by the loaded RBS (core, gems or project `sig/`).
+pub(crate) fn rbs_known(core: &CoreIndex, name: &str) -> bool {
+    core.knows_toplevel_class(name)
+        || core.knows_qualified_class(name)
+        || core.is_qualified_project_sig_class(name)
+}
+
 impl SourceIndex {
     /// ADR-0038 interprocedural literal-tail fold — the folded scalar literal a
     /// `Const.method` SINGLETON call yields, or `None` to decline (Dynamic,
@@ -127,9 +134,82 @@ impl SourceIndex {
             DefKind::Singleton => self.resolve_singleton_slot(self_qual, method)?,
             DefKind::Instance => (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance),
         };
-        self.literal_returns
-            .get(&(owner, method.to_string(), kind))
-            .cloned()
+        let own_def = owner == self_qual;
+        let scalar = self.literal_returns.get(&(owner, method.to_string(), kind))?;
+        // `Kernel#nil?: () -> false`: a body that agrees keeps its fold.
+        if kind == DefKind::Instance
+            && !(method == "nil?" && *scalar == Scalar::Bool(false))
+            && self.rbs_answers_instance(core, self_qual, method, true, own_def)
+        {
+            return None;
+        }
+        Some(scalar.clone())
+    }
+
+    /// rigor-rs#1113: whether an RBS declaration answers the instance call
+    /// `qual#method` on the reference, so the project body must not.
+    /// `MethodDispatcher.dispatch` runs ahead of the body inference tiers.
+    ///
+    /// * `qual` has its own RBS: any declaration on its chain answers, except
+    ///   one inherited from a project `sig/` ancestor when `qual` has its own
+    ///   `def` (ADR-110).
+    /// * otherwise only the `Object` fallback answers: public methods, or any
+    ///   for a `self` receiver, unless a written RBS ancestor declares the name.
+    ///   A `def` shadows every other inherited declaration.
+    pub fn rbs_answers_instance(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+    ) -> bool {
+        // The reference's static refinement answers `__dir__` on any receiver.
+        if method == "__dir__" {
+            return true;
+        }
+        if rbs_known(core, qual) {
+            if let Some((definer, _)) = core.instance_declaration(qual, method) {
+                let project_sig = core.is_project_sig_class(definer)
+                    || core.is_qualified_project_sig_class(definer);
+                return definer == qual || !(own_def && project_sig);
+            }
+            return core.instance_declaration("Object", method).is_some();
+        }
+        match core.instance_declaration("Object", method) {
+            None => false,
+            Some((_, true)) if !self_receiver => false,
+            Some(_) => !self.external_ancestor_declares(core, qual, method),
+        }
+    }
+
+    /// Whether an RBS ancestor written on `qual` or a project ancestor, other
+    /// than the `Object` surface, declares `method`.
+    fn external_ancestor_declares(&self, core: &CoreIndex, qual: &str, method: &str) -> bool {
+        let mut queue = vec![qual.to_string()];
+        let mut seen = HashSet::new();
+        while let Some(current) = queue.pop() {
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT || !seen.insert(current.clone()) {
+                continue;
+            }
+            for raw in self.written_ancestor_names(&current) {
+                match self.resolve_override_ancestor(&current, &raw) {
+                    Some(project) => queue.push(project),
+                    None => {
+                        // A written `include Kernel` counts; `< Object` does not.
+                        let kernel = raw.trim_start_matches("::") == "Kernel";
+                        let declared = rbs_known(core, &raw)
+                            && core.instance_declaration(&raw, method).is_some_and(|(d, _)| {
+                                kernel || !matches!(d, "Object" | "Kernel" | "BasicObject")
+                            });
+                        if declared {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// rigor-rs#202: the folded scalar literal an EXPLICIT-receiver instance
