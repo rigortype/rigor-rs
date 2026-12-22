@@ -292,3 +292,146 @@ fn extended_module_instance_original_controls_stay_buildable() {
     assert!(idx.class_has_singleton_method("E4", "make"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1223: an alias declared INSIDE an extended module resolves its
+/// original through that module's self-types (RBS `define_instance` computes
+/// `self_type_methods` for the extended module), so the alias lands on the
+/// extender's singleton surface. The self-type methods themselves are NOT
+/// imported, and a typo on the extender still witnesses absence.
+#[test]
+fn extended_module_self_type_alias_reaches_singleton_surface() {
+    let src = "class FooN\n  def new: () -> Integer\n  def foo: () -> Integer\nend\nmodule F4 : FooN\n  alias y new\nend\nmodule E4\n  extend F4\n  alias self.make self.y\nend\nclass C\n  extend F4\nend\n";
+    let (idx, dir) = load("extend_selftype_alias_issue", src);
+    for (q, m) in [("E4", "y"), ("E4", "make"), ("C", "y")] {
+        assert!(idx.class_has_singleton_method(q, m), "{q}.{m} must be present");
+    }
+    for (q, m) in [("E4", "zork"), ("C", "zork"), ("E4", "foo")] {
+        assert!(!idx.class_has_singleton_method(q, m), "{q}.{m} must witness absence");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let qualified = "module Outer\n  class FooN\n    def new: () -> Integer\n    def foo: () -> Integer\n  end\n  module F4 : FooN\n    alias y new\n  end\n  module E4\n    extend F4\n    alias self.make self.y\n  end\n  class C\n    extend F4\n  end\nend\n";
+    let (idx, dir) = load("extend_selftype_alias_issue_q", qualified);
+    for (q, m) in [("Outer::E4", "y"), ("Outer::E4", "make"), ("Outer::C", "y")] {
+        assert!(idx.class_has_singleton_method(q, m), "{q}.{m} must be present");
+    }
+    for (q, m) in [("Outer::E4", "zork"), ("Outer::C", "zork"), ("Outer::C", "foo")] {
+        assert!(!idx.class_has_singleton_method(q, m), "{q}.{m} must witness absence");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1223 edge shapes: chained aliases, self-type inheritance /
+/// interfaces / aliases, included and prepended self-typed modules, implicit
+/// `Object` self-types, multi-module extends, and the #1139 negative control
+/// (an extender alias original is still NOT supplied by an extended module's
+/// self-types).
+#[test]
+fn extended_module_self_type_alias_edge_shapes() {
+    let cases = [
+        (
+            "chain",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\n  alias z y\n  alias y new\nend\nclass C\n  extend F4\nend\n",
+            &["y", "z"][..],
+        ),
+        (
+            "inherit",
+            "class Base\n  def new: () -> Integer\nend\nclass FooN < Base\nend\nmodule F4 : FooN\n  alias y new\nend\nclass C\n  extend F4\nend\n",
+            &["y"][..],
+        ),
+        (
+            "interface",
+            "interface _HasNew\n  def new: () -> Integer\nend\nmodule F4 : _HasNew\n  alias y new\nend\nclass C\n  extend F4\nend\n",
+            &["y"][..],
+        ),
+        (
+            "class_alias",
+            "class FooN\n  def foo: () -> Integer\n  alias new foo\nend\nmodule F4 : FooN\n  alias y new\nend\nclass C\n  extend F4\nend\n",
+            &["y"][..],
+        ),
+        (
+            "include",
+            "class FooN\n  def new: () -> Integer\nend\nmodule G : FooN\n  alias y new\nend\nmodule F4\n  include G\nend\nclass C\n  extend F4\nend\n",
+            &["y"][..],
+        ),
+        (
+            "prepend",
+            "class FooN\n  def new: () -> Integer\nend\nmodule P : FooN\n  alias y new\nend\nmodule F4\n  prepend P\nend\nclass C\n  extend F4\nend\n",
+            &["y"][..],
+        ),
+        (
+            "implicit_object",
+            "module F4\n  alias y to_s\nend\nclass C\n  extend F4\nend\n",
+            &["y"][..],
+        ),
+        (
+            "selftype_module_alias",
+            "class FooN\n  def foo: () -> Integer\nend\nmodule G : FooN\n  alias y foo\nend\nmodule F4 : G\n  alias z y\nend\nclass C\n  extend F4\nend\n",
+            &["z"][..],
+        ),
+        (
+            "multi_module",
+            "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\n  alias y new\nend\nmodule F5 : FooN\n  alias w new\nend\nclass C\n  extend F4\n  extend F5\nend\n",
+            &["y", "w"][..],
+        ),
+    ];
+    for (tag, src, present) in cases {
+        let (idx, dir) = load(&format!("extend_selftype_alias_{tag}"), src);
+        for &m in present {
+            assert!(
+                idx.class_has_singleton_method("C", m),
+                "{tag}: C.{m} must be present"
+            );
+        }
+        assert!(
+            !idx.class_has_singleton_method("C", "zork"),
+            "{tag}: C.zork must witness absence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #1139 negative control: `alias self.make self.new` on the extender must
+    // NOT see the extended module's self-type `new`; the singleton build
+    // fails and the witness declines.
+    let (idx, dir) = load(
+        "extend_selftype_alias_1139_negative",
+        "class FooN\n  def new: () -> Integer\nend\nmodule F4 : FooN\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("E4", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1223: a deep chain of self-typed modules that alias through their
+/// self-types must be walked once per query (memoised), not re-walked per
+/// (alias, method) pair — K^D blew up to >120s at K=20, D=8 before the memo.
+#[test]
+fn extended_module_self_type_alias_deep_chain_is_prompt() {
+    const K: usize = 20;
+    const D: usize = 8;
+    let mut src = String::from("class Base\n");
+    for i in 0..K {
+        src.push_str(&format!("  def m0_{i}: () -> Integer\n"));
+    }
+    src.push_str("end\n");
+    for d in 1..=D {
+        let self_type = if d == 1 { "Base".to_string() } else { format!("M{}", d - 1) };
+        src.push_str(&format!("module M{d} : {self_type}\n"));
+        for i in 0..K {
+            src.push_str(&format!("  alias m{d}_{i} m{}_{i}\n", d - 1));
+        }
+        src.push_str("end\n");
+    }
+    src.push_str(&format!("class C\n  extend M{D}\nend\n"));
+    let (idx, dir) = load("extend_selftype_alias_deep", &src);
+    let present = format!("m{D}_1");
+    let start = std::time::Instant::now();
+    assert!(idx.class_has_singleton_method("C", &present));
+    assert!(!idx.class_has_singleton_method("C", "zork"));
+    assert!(idx.class_has_singleton_method("C", "new"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "deep self-type alias walk took {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

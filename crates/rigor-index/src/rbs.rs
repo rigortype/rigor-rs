@@ -1362,6 +1362,27 @@ pub struct CoreData {
     open_receivers: Vec<&'static str>,
 }
 
+/// rigor-rs#1223: per-query memo for the extended-module surface walk.
+/// `qualified` distinguishes the qualified registry (`true`) from the
+/// short-key registry (`false`); each map stores the completed surface, or
+/// `None` for a cyclic/unresolved one (callers treat that conservatively as
+/// present). Threading this memo through the walk keeps each module surface
+/// computed once per query instead of once per (alias, method) probe.
+#[derive(Default)]
+struct ExtendedSurfaceMemo {
+    define_instance: HashMap<(bool, &'static str), Option<HashSet<&'static str>>>,
+    build_instance: HashMap<(bool, &'static str), Option<HashSet<&'static str>>>,
+    self_type: HashMap<(bool, &'static str), Option<HashSet<&'static str>>>,
+    stack: HashSet<(SurfaceKind, bool, &'static str)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SurfaceKind {
+    DefineInstance,
+    BuildInstance,
+    SelfType,
+}
+
 impl CoreData {
     /// Build from the real RBS universe (the reference's default: ALL of
     /// `core/*.rbs` ⊕ the `DEFAULT_LIBRARIES` stdlib set). Never panics: any
@@ -2127,6 +2148,526 @@ impl CoreData {
         false
     }
 
+    /// rigor-rs#1223: the instance surface an `extend`ed module contributes to
+    /// the extender's singleton definition. RBS's `build_singleton0` folds
+    /// each extended module through `define_instance`, which:
+    /// 1. imports its included modules' surfaces,
+    /// 2. imports its own methods/attributes/aliases — an alias original
+    ///    resolves through the module's own members, earlier imports, or the
+    ///    module's SELF-TYPE methods (`self_type_methods`), and
+    /// 3. imports its prepended modules' surfaces.
+    ///
+    /// A self-type method is NOT itself imported into the extender; only an
+    /// alias declared inside the extended module may resolve through it.
+    /// Unresolvable self-type links answer present (decline), mirroring the
+    /// other conservative surface walks.
+    fn qualified_extended_module_surface_has(
+        &self,
+        qname: &'static str,
+        method: &str,
+    ) -> bool {
+        let mut memo = ExtendedSurfaceMemo::default();
+        match self.qualified_define_instance_surface(qname, &mut memo) {
+            Some(surface) => surface.contains(method),
+            None => true,
+        }
+    }
+
+    fn qualified_define_instance_surface(
+        &self,
+        qname: &'static str,
+        memo: &mut ExtendedSurfaceMemo,
+    ) -> Option<HashSet<&'static str>> {
+        let key = (true, qname);
+        if let Some(cached) = memo.define_instance.get(&key) {
+            return cached.clone();
+        }
+        let stack_key = (SurfaceKind::DefineInstance, true, qname);
+        if !memo.stack.insert(stack_key) {
+            return None;
+        }
+        let Some(entry) = self.qualified.get(qname) else {
+            memo.stack.remove(&stack_key);
+            let out = Some(HashSet::new());
+            memo.define_instance.insert(key, out.clone());
+            return out;
+        };
+        let mut imported: HashSet<&'static str> = HashSet::new();
+        let mut uncertain = false;
+        // `define_instance` walks included modules before importing the
+        // module's own members. An included interface contributes its declared
+        // method names (the port keeps those keyed by leaf).
+        for (w, ctx) in &entry.includes_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if let Some(k) = self.resolve_written_ref(w, ctx) {
+                if self.qualified.get(k).is_some_and(|e| e.is_module) {
+                    match self.qualified_define_instance_surface(k, memo) {
+                        Some(surface) => imported.extend(surface),
+                        None => uncertain = true,
+                    }
+                }
+            }
+        }
+        let self_type = match self.qualified_module_self_type_surface(qname, memo) {
+            Some(surface) => surface,
+            None => {
+                uncertain = true;
+                HashSet::new()
+            }
+        };
+        let mut own: HashSet<&'static str> = HashSet::new();
+        own.extend(entry.methods.keys().copied());
+        own.extend(entry.attr_methods.iter().copied());
+        // Alias originals resolve against own members, earlier imports, or
+        // the module's self-types. The reference's Sorter orders alias chains;
+        // this fixpoint reaches the same closure (a pure cycle stays absent
+        // and fails the reference's build).
+        loop {
+            let mut grew = false;
+            for (&new_name, &old_name) in &entry.aliases {
+                if own.contains(new_name) {
+                    continue;
+                }
+                if own.contains(old_name)
+                    || imported.contains(old_name)
+                    || self_type.contains(old_name)
+                {
+                    own.insert(new_name);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        imported.extend(own);
+        // Prepended modules are imported after the module's own members.
+        for (w, ctx) in &entry.prepends_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if let Some(k) = self.resolve_written_ref(w, ctx) {
+                if self.qualified.get(k).is_some_and(|e| e.is_module) {
+                    match self.qualified_define_instance_surface(k, memo) {
+                        Some(surface) => imported.extend(surface),
+                        None => uncertain = true,
+                    }
+                }
+            }
+        }
+        memo.stack.remove(&stack_key);
+        let out = if uncertain { None } else { Some(imported) };
+        memo.define_instance.insert(key, out.clone());
+        out
+    }
+
+    /// The qualified twin of the self-type clause resolution in
+    /// [`Self::qualified_extended_module_surface_has`]: the set of methods a
+    /// module's self-types supply (the reference's `self_type_methods` hash).
+    /// A module with no written self-type has the implicit `Object` self-type;
+    /// an interface self-type contributes its declared method names; a
+    /// class/module self-type contributes that type's own instance definition
+    /// (which folds its own self-types too). An unresolvable self-type yields
+    /// `None` (decline).
+    fn qualified_module_self_type_surface(
+        &self,
+        qname: &'static str,
+        memo: &mut ExtendedSurfaceMemo,
+    ) -> Option<HashSet<&'static str>> {
+        let key = (true, qname);
+        if let Some(cached) = memo.self_type.get(&key) {
+            return cached.clone();
+        }
+        let stack_key = (SurfaceKind::SelfType, true, qname);
+        if !memo.stack.insert(stack_key) {
+            return None;
+        }
+        let Some(entry) = self.qualified.get(qname) else {
+            memo.stack.remove(&stack_key);
+            memo.self_type.insert(key, None);
+            return None;
+        };
+        if !entry.is_module {
+            memo.stack.remove(&stack_key);
+            let out = Some(HashSet::new());
+            memo.self_type.insert(key, out.clone());
+            return out;
+        }
+        let out = if entry.self_types_written.is_empty() {
+            self.qualified_build_instance_surface("Object", memo)
+        } else {
+            let mut surface: HashSet<&'static str> = HashSet::new();
+            let mut ok = true;
+            for (w, ctx) in &entry.self_types_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                if leaf.starts_with('_') {
+                    match self.interface_method_names.get(leaf) {
+                        Some(names) => surface.extend(names.iter().copied()),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                match self.resolve_written_ref(w, ctx) {
+                    Some(k) => match self.qualified_build_instance_surface(k, memo) {
+                        Some(s) => surface.extend(s),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                Some(surface)
+            } else {
+                None
+            }
+        };
+        memo.stack.remove(&stack_key);
+        memo.self_type.insert(key, out.clone());
+        out
+    }
+
+    /// The full instance-definition surface of `qname` — the reference's
+    /// `build_instance` / `define_interface` target a self-type clause names.
+    /// A module's own definition also folds its self-types. `None` marks an
+    /// unknown/unresolvable surface (conservative decline).
+    fn qualified_build_instance_surface(
+        &self,
+        qname: &'static str,
+        memo: &mut ExtendedSurfaceMemo,
+    ) -> Option<HashSet<&'static str>> {
+        let key = (true, qname);
+        if let Some(cached) = memo.build_instance.get(&key) {
+            return cached.clone();
+        }
+        let stack_key = (SurfaceKind::BuildInstance, true, qname);
+        if !memo.stack.insert(stack_key) {
+            return None;
+        }
+        let Some(entry) = self.qualified.get(qname) else {
+            memo.stack.remove(&stack_key);
+            memo.build_instance.insert(key, None);
+            return None;
+        };
+        let (chain, complete) = self.qualified_ancestors(qname);
+        if !complete {
+            memo.stack.remove(&stack_key);
+            memo.build_instance.insert(key, None);
+            return None;
+        }
+        let mut surface: HashSet<&'static str> = HashSet::new();
+        for anc in &chain {
+            if let Some(e) = self.qualified.get(anc) {
+                surface.extend(e.methods.keys().copied());
+                surface.extend(e.attr_methods.iter().copied());
+            }
+        }
+        loop {
+            let mut grew = false;
+            for anc in &chain {
+                if let Some(e) = self.qualified.get(anc) {
+                    for (&new_name, &old_name) in &e.aliases {
+                        if !surface.contains(new_name) && surface.contains(old_name) {
+                            surface.insert(new_name);
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        if entry.is_module {
+            match self.qualified_define_instance_surface(qname, memo) {
+                Some(s) => surface.extend(s),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+            match self.qualified_module_self_type_surface(qname, memo) {
+                Some(s) => surface.extend(s),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+        }
+        memo.stack.remove(&stack_key);
+        let out = Some(surface);
+        memo.build_instance.insert(key, out.clone());
+        out
+    }
+
+    /// The short-key twin of [`Self::qualified_extended_module_surface_has`].
+    /// Short-key entries keep leaf mixin names and have no written contexts;
+    /// their self-types are resolved through the qualified registry.
+    fn short_extended_module_surface_has(
+        &self,
+        module_name: &'static str,
+        method: &str,
+    ) -> bool {
+        let mut memo = ExtendedSurfaceMemo::default();
+        match self.short_define_instance_surface(module_name, &mut memo) {
+            Some(surface) => surface.contains(method),
+            None => true,
+        }
+    }
+
+    fn short_define_instance_surface(
+        &self,
+        name: &'static str,
+        memo: &mut ExtendedSurfaceMemo,
+    ) -> Option<HashSet<&'static str>> {
+        let key = (false, name);
+        if let Some(cached) = memo.define_instance.get(&key) {
+            return cached.clone();
+        }
+        let stack_key = (SurfaceKind::DefineInstance, false, name);
+        if !memo.stack.insert(stack_key) {
+            return None;
+        }
+        let Some(entry) = self.classes.get(name) else {
+            memo.stack.remove(&stack_key);
+            let out = Some(HashSet::new());
+            memo.define_instance.insert(key, out.clone());
+            return out;
+        };
+        let mut imported: HashSet<&'static str> = HashSet::new();
+        let mut uncertain = false;
+        for &inc in &entry.includes {
+            let leaf = inc.rsplit("::").next().unwrap_or(inc);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if self.classes.get(inc).is_some_and(|e| e.is_module) {
+                match self.short_define_instance_surface(inc, memo) {
+                    Some(surface) => imported.extend(surface),
+                    None => uncertain = true,
+                }
+            }
+        }
+        let self_type = match self.short_module_self_type_surface(name, memo) {
+            Some(surface) => surface,
+            None => {
+                uncertain = true;
+                HashSet::new()
+            }
+        };
+        let mut own: HashSet<&'static str> = HashSet::new();
+        own.extend(entry.methods.keys().copied());
+        own.extend(entry.attr_methods.iter().copied());
+        loop {
+            let mut grew = false;
+            for (&new_name, &old_name) in &entry.aliases {
+                if own.contains(new_name) {
+                    continue;
+                }
+                if own.contains(old_name)
+                    || imported.contains(old_name)
+                    || self_type.contains(old_name)
+                {
+                    own.insert(new_name);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        imported.extend(own);
+        for &pre in &entry.prepends {
+            let leaf = pre.rsplit("::").next().unwrap_or(pre);
+            if leaf.starts_with('_') {
+                if let Some(names) = self.interface_method_names.get(leaf) {
+                    imported.extend(names.iter().copied());
+                }
+                continue;
+            }
+            if self.classes.get(pre).is_some_and(|e| e.is_module) {
+                match self.short_define_instance_surface(pre, memo) {
+                    Some(surface) => imported.extend(surface),
+                    None => uncertain = true,
+                }
+            }
+        }
+        memo.stack.remove(&stack_key);
+        let out = if uncertain { None } else { Some(imported) };
+        memo.define_instance.insert(key, out.clone());
+        out
+    }
+
+    fn short_module_self_type_surface(
+        &self,
+        name: &'static str,
+        memo: &mut ExtendedSurfaceMemo,
+    ) -> Option<HashSet<&'static str>> {
+        let key = (false, name);
+        if let Some(cached) = memo.self_type.get(&key) {
+            return cached.clone();
+        }
+        let stack_key = (SurfaceKind::SelfType, false, name);
+        if !memo.stack.insert(stack_key) {
+            return None;
+        }
+        let Some(entry) = self.classes.get(name) else {
+            memo.stack.remove(&stack_key);
+            memo.self_type.insert(key, None);
+            return None;
+        };
+        if !entry.is_module {
+            memo.stack.remove(&stack_key);
+            let out = Some(HashSet::new());
+            memo.self_type.insert(key, out.clone());
+            return out;
+        }
+        let out = if entry.self_types_written.is_empty() {
+            self.short_build_instance_surface("Object", memo)
+        } else {
+            let mut surface: HashSet<&'static str> = HashSet::new();
+            let mut ok = true;
+            for (w, ctx) in &entry.self_types_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                if leaf.starts_with('_') {
+                    match self.interface_method_names.get(leaf) {
+                        Some(names) => surface.extend(names.iter().copied()),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                match self.resolve_written_ref(w, ctx) {
+                    Some(k) => match self.qualified_build_instance_surface(k, memo) {
+                        Some(s) => surface.extend(s),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        if self.classes.contains_key(leaf) {
+                            match self.short_build_instance_surface(leaf, memo) {
+                                Some(s) => surface.extend(s),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                Some(surface)
+            } else {
+                None
+            }
+        };
+        memo.stack.remove(&stack_key);
+        memo.self_type.insert(key, out.clone());
+        out
+    }
+
+    fn short_build_instance_surface(
+        &self,
+        name: &'static str,
+        memo: &mut ExtendedSurfaceMemo,
+    ) -> Option<HashSet<&'static str>> {
+        let key = (false, name);
+        if let Some(cached) = memo.build_instance.get(&key) {
+            return cached.clone();
+        }
+        let stack_key = (SurfaceKind::BuildInstance, false, name);
+        if !memo.stack.insert(stack_key) {
+            return None;
+        }
+        let Some(entry) = self.classes.get(name) else {
+            memo.stack.remove(&stack_key);
+            memo.build_instance.insert(key, None);
+            return None;
+        };
+        let (chain, complete) = self.ancestors(name);
+        if !complete {
+            memo.stack.remove(&stack_key);
+            memo.build_instance.insert(key, None);
+            return None;
+        }
+        let mut surface: HashSet<&'static str> = HashSet::new();
+        for anc in &chain {
+            if let Some(e) = self.classes.get(anc) {
+                surface.extend(e.methods.keys().copied());
+                surface.extend(e.attr_methods.iter().copied());
+            }
+        }
+        loop {
+            let mut grew = false;
+            for anc in &chain {
+                if let Some(e) = self.classes.get(anc) {
+                    for (&new_name, &old_name) in &e.aliases {
+                        if !surface.contains(new_name) && surface.contains(old_name) {
+                            surface.insert(new_name);
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        if entry.is_module {
+            match self.short_define_instance_surface(name, memo) {
+                Some(s) => surface.extend(s),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+            match self.short_module_self_type_surface(name, memo) {
+                Some(s) => surface.extend(s),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+        }
+        memo.stack.remove(&stack_key);
+        let out = Some(surface);
+        memo.build_instance.insert(key, out.clone());
+        out
+    }
+
     /// Whether the `extend` member `(written, ctx)` resolves to a MODULE
     /// whose INSTANCE surface contains `method` — resolved as written
     /// through [`Self::resolve_written_ref`] (rigor-rs#908 review: a flat
@@ -2150,6 +2691,7 @@ impl CoreData {
         let (mod_chain, _) = self.qualified_ancestors(q);
         self.qualified_lookup_on_chain(&mod_chain, method, 0).is_some()
             || self.qualified_attr_on_chain(&mod_chain, method)
+            || self.qualified_extended_module_surface_has(q, method)
     }
 
     /// Whether the `extend` member `(written, ctx)` resolves to a MODULE
@@ -2726,6 +3268,7 @@ impl CoreData {
                         let (mod_chain, _) = self.ancestors(module);
                         if self.lookup_on_chain(&mod_chain, method).is_some()
                             || self.attr_on_chain(&mod_chain, method)
+                            || self.short_extended_module_surface_has(module, method)
                         {
                             return true;
                         }
@@ -5452,6 +5995,12 @@ impl CoreData {
                             // cannot spell. Decline to Dynamic rather than
                             // guess.
                             return (drop_call_site_return(ret), true, complete);
+                        }
+                        if self.short_extended_module_surface_has(module, method) {
+                            // Present via an alias resolved through the
+                            // extended module's self-types; the flat return
+                            // slot cannot name the target's return (DROP).
+                            return (None, true, complete);
                         }
                     }
                 }
@@ -8413,6 +8962,14 @@ impl Builder {
         for ext in entry.extends {
             if !slot.extends.contains(&ext) {
                 slot.extends.push(ext);
+            }
+        }
+        // rigor-rs#1223: the short-key entry carries the module's written
+        // self-types too, so the short singleton-surface witness can resolve
+        // an extended module's alias originals through them.
+        for pair in entry.self_types_written {
+            if !slot.self_types_written.contains(&pair) {
+                slot.self_types_written.push(pair);
             }
         }
         // Record the authoritative superclass claim AFTER the `slot` borrow of
