@@ -400,3 +400,38 @@ fn extended_module_self_type_alias_edge_shapes() {
     assert!(idx.class_has_singleton_method("E4", "zork"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1223: a deep chain of self-typed modules that alias through their
+/// self-types must be walked once per query (memoised), not re-walked per
+/// (alias, method) pair — K^D blew up to >120s at K=20, D=8 before the memo.
+#[test]
+fn extended_module_self_type_alias_deep_chain_is_prompt() {
+    const K: usize = 20;
+    const D: usize = 8;
+    let mut src = String::from("class Base\n");
+    for i in 0..K {
+        src.push_str(&format!("  def m0_{i}: () -> Integer\n"));
+    }
+    src.push_str("end\n");
+    for d in 1..=D {
+        let self_type = if d == 1 { "Base".to_string() } else { format!("M{}", d - 1) };
+        src.push_str(&format!("module M{d} : {self_type}\n"));
+        for i in 0..K {
+            src.push_str(&format!("  alias m{d}_{i} m{}_{i}\n", d - 1));
+        }
+        src.push_str("end\n");
+    }
+    src.push_str(&format!("class C\n  extend M{D}\nend\n"));
+    let (idx, dir) = load("extend_selftype_alias_deep", &src);
+    let present = format!("m{D}_1");
+    let start = std::time::Instant::now();
+    assert!(idx.class_has_singleton_method("C", &present));
+    assert!(!idx.class_has_singleton_method("C", "zork"));
+    assert!(idx.class_has_singleton_method("C", "new"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "deep self-type alias walk took {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
