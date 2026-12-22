@@ -64,9 +64,21 @@ pub(crate) fn open_receiver(index: &CoreIndex, class_name: &str) -> bool {
 }
 
 /// The receiver classes `call.undefined-method` declines on BOTH sides: the
-/// generic metaclasses and the open receivers.
+/// generic metaclasses, the open receivers, and Rigor's SYNTHESIZED stubs.
+///
+/// rigor-rs#1280: a type name project `sig/` only REFERENCES (never declares)
+/// gets an empty placeholder entry, which the reference's
+/// `unbounded_receiver_surface?` declines on both sides (`synthesized_stub_receiver?`,
+/// via `try_synthesized_stub_type`). On a namespaced stub the singleton path
+/// otherwise witnesses against the empty qualified entry and fires a false
+/// `call.undefined-method` (`Google::Protobuf::Any.pack`,
+/// `Arel::Nodes.build_quoted`) where the oracle is silent. A declared
+/// namespaced class beside it keeps witnessing (`Ns::Missing.zork` in the
+/// control), so the gate is the stub set, not the `::` spelling.
 fn unenumerable_receiver_class(index: &CoreIndex, class_name: &str) -> bool {
-    unenumerable_metaclass_receiver(class_name) || open_receiver(index, class_name)
+    unenumerable_metaclass_receiver(class_name)
+        || open_receiver(index, class_name)
+        || index.is_synthesized_stub(class_name.strip_prefix("::").unwrap_or(class_name))
 }
 
 /// Whether `call.undefined-method` must DECLINE on an INSTANCE-side receiver whose
@@ -103,21 +115,14 @@ fn unenumerable_receiver_class(index: &CoreIndex, class_name: &str) -> bool {
 /// silent there on both engines (row c6), because `.class` on a Dynamic receiver
 /// yields no witnessable carrier.
 ///
-/// rigor-rs#288: plus a SYNTHESIZED stub — a type name project `sig/` only
-/// references (`def t: () -> Arel::Table`) gets an empty placeholder entry,
-/// which the reference's `unbounded_receiver_surface?` declines
-/// (`synthesized_stub_receiver?`). It became reachable once the qualified
-/// arm admitted every `::` name: `Arel::Table.new(:x)[:y]` fired `for
-/// Arel::Table` on gitlab-foss where the oracle is silent. INSTANCE side
-/// only: the singleton path already witnessed qualified names on master and
-/// matches the oracle there (`build_quoted' for singleton(Arel::Nodes)`
-/// fires on both engines on gitlab-foss), and the port's stub set also
-/// names namespaces a loaded collection declares, so applying it there
-/// dropped 13 of those true positives.
+/// rigor-rs#288 / #1280: the synthesized-stub half now lives in
+/// [`unenumerable_receiver_class`], because the reference declines stubs on
+/// both sides (`unbounded_receiver_surface?` is asked by
+/// `unenumerable_receiver?` for instance and singleton receivers alike).
+/// Instance-only additions stay here: an RBS module's instance surface is its
+/// includers' arbitrary surface.
 fn unenumerable_instance_receiver(index: &CoreIndex, class_name: &str) -> bool {
-    unenumerable_receiver_class(index, class_name)
-        || index.is_qualified_module(class_name)
-        || index.is_synthesized_stub(class_name.strip_prefix("::").unwrap_or(class_name))
+    unenumerable_receiver_class(index, class_name) || index.is_qualified_module(class_name)
 }
 
 /// Upstream v0.4.8 (#2991/#3006, `last_resort_surface_answers?`'s
