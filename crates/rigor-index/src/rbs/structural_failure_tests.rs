@@ -488,3 +488,23 @@ fn extended_module_self_type_cycle_is_order_independent() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// rigor-rs#1239: an alias original that no module of a self-type cycle
+/// declares must terminate the lookup, not overflow the stack.
+#[test]
+fn self_type_cycle_with_unknown_alias_original_terminates() {
+    let cases = [
+        ("two", "module A : B\n  alias ya y\nend\nmodule B : A\n  alias yb y\nend\n"),
+        ("three", "module A : B\n  alias ya y\nend\nmodule B : C\nend\nmodule C : A\nend\n"),
+        ("lead", "module A : B\n  alias ya y\nend\nmodule B : C\nend\nmodule C : B\nend\n"),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(
+            &format!("selftype_cycle_alias_{tag}"),
+            &format!("{src}class CA\n  extend A\nend\nclass CK\nend\n"),
+        );
+        assert!(idx.class_has_singleton_method("CA", "zork"), "{tag}: cycle must decline");
+        assert!(!idx.class_has_singleton_method("CK", "zork"), "{tag}: control still fires");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

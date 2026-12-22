@@ -7529,6 +7529,19 @@ impl Builder {
     /// non-class link (an interface mixin) answers `true`: the port cannot
     /// see that surface, and reporting a failure there would only decline.
     fn instance_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
+        self.instance_alias_original_reachable(qual, old, &mut HashSet::new())
+    }
+
+    fn instance_alias_original_reachable(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        roots: &mut HashSet<&'static str>,
+    ) -> bool {
+        // A self-type cycle supplies nothing new on revisit.
+        if !roots.insert(qual) {
+            return false;
+        }
         let mut seen: HashSet<&'static str> = HashSet::new();
         let mut queue: std::collections::VecDeque<&'static str> =
             std::collections::VecDeque::from([qual]);
@@ -7569,14 +7582,14 @@ impl Builder {
         }
         if entry.self_types_written.is_empty() {
             return match self.qualified.get_key_value("Object") {
-                Some((&object, _)) => self.instance_alias_original_known(object, old),
+                Some((&object, _)) => self.instance_alias_original_reachable(object, old, roots),
                 None => true,
             };
         }
         entry.self_types_written.iter().any(|(w, ctx)| {
             match self.resolve_type_name_rbs(w, ctx) {
                 Some(t) if self.qualified.contains_key(t) && t != qual => {
-                    self.instance_alias_original_known(t, old)
+                    self.instance_alias_original_reachable(t, old, roots)
                 }
                 _ => true,
             }
