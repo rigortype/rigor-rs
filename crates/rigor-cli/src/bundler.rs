@@ -555,9 +555,8 @@ fn source_from_lock(
             // `normalize_uri` raises `Gem::URI::InvalidURIError` on a URI
             // `Gem::URI` rejects, and `ArgumentError` (wrapped by the parser
             // as an unreadable lockfile at this `specs:` line) on a relative
-            // one or an HTTP(S) URI with no host. The first raise wins; a
-            // spelling the port does not model is skipped so a later known
-            // raise still matches the reference.
+            // one or an HTTP(S) URI with no host. The first raise wins, so
+            // the walk ends at a remote that might raise unmodelled.
             let mut unmodelled = false;
             for (_, remote) in opts.iter().filter(|(k, _)| k == "remote") {
                 match gem_uri_check(remote) {
@@ -566,7 +565,8 @@ fn source_from_lock(
                         return Err(Stop::Raise(LockError::lockfile_unreadable(label, line_no)))
                     }
                     UriCheck::Valid => {}
-                    UriCheck::Unmodelled => unmodelled = true,
+                    UriCheck::Accepted => unmodelled = true,
+                    UriCheck::Unmodelled => return Err(Stop::Unmodelled),
                 }
             }
             if unmodelled {
@@ -611,44 +611,97 @@ enum UriCheck {
     /// `normalize_uri`'s `ArgumentError` (`!uri.absolute?` or an HTTP(S) URI
     /// with no host), which `LockfileParser` wraps as an unreadable lockfile.
     NotAbsolute,
+    /// Upstream accepts it, but the port does not model the source.
+    Accepted,
+    /// May raise something the port does not model.
     Unmodelled,
 }
 
 /// `Gem::URI(URINormalizer.normalize_suffix(remote))` for a `GEM` remote:
-/// `RFC3986_Parser#split` raises on a non-ASCII string or one `RFC3986_URI`
-/// does not match; a parsed relative URI (or an HTTP(S) one without a host)
-/// raises `normalize_uri`'s `ArgumentError`. Other spellings are unmodelled.
+/// `RFC3986_Parser#split` raises on a non-ASCII string or one matching
+/// neither `RFC3986_URI` nor `RFC3986_relative_ref`; a parsed relative URI
+/// (or an HTTP(S) one without a host) raises `normalize_uri`'s
+/// `ArgumentError`.
 fn gem_uri_check(remote: &str) -> UriCheck {
     if !remote.is_ascii() {
         return UriCheck::Invalid;
     }
-    if let Some((scheme, rest)) = remote.split_once("://") {
-        let rest = if rest.ends_with('/') { rest.to_string() } else { format!("{rest}/") };
-        if !rfc3986_hier_authority(rest.as_bytes()) {
+    let uri = if remote.ends_with('/') { remote.to_string() } else { format!("{remote}/") };
+    let Some((scheme, rest)) = uri.split_once(':').filter(|(s, _)| is_uri_scheme(s)) else {
+        return relative_ref_check(&uri);
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let http = matches!(scheme.as_str(), "http" | "https");
+    if let Some(authority) = rest.strip_prefix("//") {
+        if !rfc3986_hier_authority(authority.as_bytes()) {
             return UriCheck::Invalid;
         }
-        return if matches!(scheme, "http" | "https" | "file") {
-            UriCheck::Valid
-        } else {
-            UriCheck::Unmodelled
+        return match scheme.as_str() {
+            // Their `initialize` raises on some well-formed URIs.
+            "mailto" | "ldap" | "ldaps" => UriCheck::Unmodelled,
+            "http" | "https" | "file" if uri.starts_with(&scheme) => UriCheck::Valid,
+            _ => UriCheck::Accepted,
         };
     }
-    // A scheme without `//`: only HTTP(S) hits `normalize_uri`'s host check;
-    // any other absolute scheme parses upstream and stays unmodelled here.
-    if let Some((scheme, rest)) = remote.split_once(':') {
-        if is_uri_scheme(scheme) {
-            return if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                if relative_reference_safe(rest) { UriCheck::NotAbsolute } else { UriCheck::Invalid }
-            } else {
-                UriCheck::Unmodelled
-            };
-        }
+    let Some((path, query)) = split_path_query(rest) else {
+        return UriCheck::Invalid;
+    };
+    if !is_path_chars(path) {
+        return UriCheck::Invalid;
     }
-    if relative_reference_safe(remote) {
-        UriCheck::NotAbsolute
-    } else {
-        UriCheck::Unmodelled
+    // `Generic#query=` runs unless the query is folded into an opaque part.
+    let opaque = !path.is_empty() && !path.starts_with('/');
+    if !http || (!opaque && query.is_some_and(bad_query_escape)) {
+        return UriCheck::Unmodelled;
     }
+    UriCheck::NotAbsolute
+}
+
+/// `RFC3986_relative_ref` for a string with no scheme.
+fn relative_ref_check(uri: &str) -> UriCheck {
+    let Some((path, query)) = split_path_query(uri) else {
+        return UriCheck::Invalid;
+    };
+    if !is_path_chars(path) {
+        // `//authority` also admits an IP literal's brackets.
+        return if path.starts_with("//") { UriCheck::Unmodelled } else { UriCheck::Invalid };
+    }
+    // `path-noscheme`: no `:` in the first segment.
+    if !path.starts_with('/') && path.split('/').next().is_some_and(|s| s.contains(':')) {
+        return UriCheck::Invalid;
+    }
+    if query.is_some_and(bad_query_escape) {
+        return UriCheck::Unmodelled;
+    }
+    UriCheck::NotAbsolute
+}
+
+/// `path [ "?" query ] [ "#" fragment ]`; `None` on a bad fragment (which
+/// excludes a second `#`). The query is `[^#]*`.
+fn split_path_query(text: &str) -> Option<(&str, Option<&str>)> {
+    let (head, fragment) = match text.split_once('#') {
+        Some((head, fragment)) => (head, Some(fragment)),
+        None => (text, None),
+    };
+    let fragment_ok = fragment.is_none_or(|f| {
+        pct_run(f.as_bytes(), 0, |c| seg_char(c) || c == b'?') == f.len()
+    });
+    fragment_ok.then(|| match head.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (head, None),
+    })
+}
+
+fn is_path_chars(path: &str) -> bool {
+    pct_run(path.as_bytes(), 0, seg_char) == path.len()
+}
+
+/// `Generic#query=`: `%\H\H` after dropping `\t\r\n`.
+fn bad_query_escape(query: &str) -> bool {
+    let bytes: Vec<u8> = query.bytes().filter(|c| !b"\t\r\n".contains(c)).collect();
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'%' && !w[1].is_ascii_hexdigit() && !w[2].is_ascii_hexdigit())
 }
 
 /// `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` before `:`.
@@ -656,39 +709,6 @@ fn is_uri_scheme(scheme: &str) -> bool {
     let mut chars = scheme.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// A conservative check that `text` is a syntactically valid relative
-/// reference (or opaque path) for `Gem::URI`: only RFC3986 path/query/
-/// fragment characters and `%XX` escapes. Anything outside stays unmodelled
-/// rather than risking a warning the reference would not print.
-fn relative_reference_safe(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return false;
-            }
-            i += 3;
-            continue;
-        }
-        let ok = b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
-                    | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' | b'#'
-            );
-        if !ok {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// The `Gem::URI::InvalidURIError` message `Gem::URI(uri)` raises for a
@@ -793,9 +813,7 @@ fn rfc3986_hier_authority(b: &[u8]) -> bool {
     }
     if b.get(i) == Some(&b'?') {
         let end = i + b[i..].iter().position(|&c| c == b'#').unwrap_or(b.len() - i);
-        // `Generic#query=` drops `\t\r\n`, then raises on `%\H\H`.
-        let query: Vec<u8> = b[i + 1..end].iter().copied().filter(|c| !b"\t\r\n".contains(c)).collect();
-        if query.windows(3).any(|w| w[0] == b'%' && !w[1].is_ascii_hexdigit() && !w[2].is_ascii_hexdigit()) {
+        if std::str::from_utf8(&b[i + 1..end]).is_ok_and(bad_query_escape) {
             return false;
         }
         i = end;

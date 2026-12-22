@@ -157,7 +157,6 @@ fn valid_and_missing_lockfiles_do_not_warn() {
     assert!(warning_lines(&stderr).is_empty(), "stderr:\n{stderr}");
 }
 
-
 #[test]
 fn gem_remotes_are_walked_in_file_order() {
     let (dir, home) = project(
@@ -192,6 +191,53 @@ fn no_analysable_files_warn_once_for_check_and_doctor() {
     for args in [&["check", "--no-stats"][..], &["doctor"][..]] {
         let (_stdout, stderr, _code) = run(dir.path(), home.path(), args, &[]);
         assert_eq!(warning_lines(&stderr).len(), 2, "{args:?}: stderr:\n{stderr}");
+    }
+}
+
+#[test]
+fn doctor_parses_the_root_lockfile_again_when_a_config_is_discovered() {
+    let malformed = b"GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n";
+    let doctor = |name: &str, config: &str, text: &str, lib: bool| {
+        let (dir, home) = project(name, Some(malformed));
+        std::fs::write(dir.path().join(config), text).unwrap();
+        if lib {
+            std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+            std::fs::write(dir.path().join("lib/a.rb"), "x = 1\n").unwrap();
+        }
+        let args: &[&str] = if config == "my.yml" {
+            &["doctor", "--config", "my.yml"]
+        } else {
+            &["doctor"]
+        };
+        let (_stdout, stderr, _code) = run(dir.path(), home.path(), args, &[]);
+        warning_lines(&stderr).len()
+    };
+    assert_eq!(doctor("gap_local", ".rigor.yml", "paths: [lib]\n", false), 2);
+    assert_eq!(doctor("gap_dist", ".rigor.dist.yml", "paths: [lib]\n", false), 2);
+    assert_eq!(doctor("gap_excluded", ".rigor.yml", "paths: [vendor]\nexclude: [vendor/**]\n", false), 2);
+    assert_eq!(doctor("gap_nonexist", ".rigor.yml", "paths: [nonexist]\n", false), 2);
+    assert_eq!(doctor("gap_files", ".rigor.yml", "paths: [lib]\n", true), 3);
+    // Discovery is cwd-based: an explicit `--config` alone adds no parse.
+    assert_eq!(doctor("gap_explicit", "my.yml", "paths: [lib]\n", false), 1);
+}
+
+#[test]
+fn doctor_plugin_gap_parse_ignores_the_configured_lockfile() {
+    let malformed = b"GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n";
+    let (dir, home) = project("gap_configured", Some(malformed));
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/other.lock"), malformed).unwrap();
+    std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+    std::fs::write(dir.path().join("lib/a.rb"), "x = 1\n").unwrap();
+    for config in [
+        "bundler:\n  lockfile: sub/other.lock\n",
+        "bundler:\n  lockfile: sub/other.lock\n  auto_detect: false\n",
+    ] {
+        std::fs::write(dir.path().join(".rigor.yml"), config).unwrap();
+        let (_stdout, stderr, _code) = run(dir.path(), home.path(), &["doctor"], &[]);
+        let lines = warning_lines(&stderr);
+        let other = lines.iter().filter(|l| l.contains("sub/other.lock (")).count();
+        assert_eq!((lines.len(), other), (3, 2), "{config:?}: stderr:\n{stderr}");
     }
 }
 
@@ -240,7 +286,8 @@ fn bundle_gemfile_tilde_expands_in_the_lockfile_label() {
     let from: Vec<_> = dir.path().components().collect();
     let to: Vec<_> = target.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let mut parts: Vec<String> = std::iter::repeat_n("..".to_string(), from.len() - common).collect();
+    let mut parts: Vec<String> =
+        std::iter::repeat_n("..".to_string(), from.len() - common).collect();
     parts.extend(to[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
     let label = parts.join("/");
     let want = format!(

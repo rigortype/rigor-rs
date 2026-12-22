@@ -107,7 +107,8 @@ pub fn cmd_doctor(args: &[String]) -> ExitCode {
     // set (the standalone default), a RIGOR_RBS_CORE_DIR override, or the stub.
     // Reference `doctor` runs a read-only (`--no-cache`) check: with no
     // analysable files its environment build is skipped and only the coverage
-    // pass parses the lockfile; with files both parses run.
+    // pass parses the lockfile; with files both parses run. Its plugin-gap
+    // check parses once more, below.
     let root = std::path::Path::new(".");
     let (configured, overlays) = if crate::reference_has_ruby_files(&cfg, &[]) {
         cfg.effective_plugin_sets(root)
@@ -121,6 +122,12 @@ pub fn cmd_doctor(args: &[String]) -> ExitCode {
         &cfg.dependency_signature_dirs(root),
         cfg.validate_core_root().ok().flatten().as_deref(),
     );
+    // `DoctorCommand#check_plugin_gap`: with a config file in cwd (whether or
+    // not `--config` names another), `<cwd>/Gemfile.lock` is read whatever
+    // `bundler.lockfile:` / `auto_detect:` say.
+    if Config::discover().is_some() {
+        let _ = crate::bundler::locked_gems(&Default::default(), root);
+    }
     let count = index.class_count();
     match index.rbs_source() {
         RbsSource::Embedded => {

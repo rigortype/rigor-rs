@@ -506,15 +506,33 @@ fn gem_remotes_match_gem_uri() {
         let want = if ok { UriCheck::Valid } else { UriCheck::Invalid };
         assert_eq!(gem_uri_check(remote), want, "{remote:?}");
     }
-    // Other absolute schemes and scheme-relative spellings stay unmodelled.
-    for remote in ["HTTPS://a/", "s3://a/", "s3://a[b]/"] {
-        let want = if remote == "s3://a[b]/" { UriCheck::Invalid } else { UriCheck::Unmodelled };
-        assert_eq!(gem_uri_check(remote), want, "{remote:?}");
+    // Other spellings upstream accepts, which the walk may pass.
+    for remote in ["HTTPS://a/", "FILE:///x", "s3://a/", "ftp://a/x;type=q"] {
+        assert_eq!(gem_uri_check(remote), UriCheck::Accepted, "{remote:?}");
+    }
+    // These may raise something the port does not model.
+    for remote in [
+        "mailto:x", "mailto://a/", "ldap://a/#x", "ldap:x", "ftp:x", "s3:x", "//[::1]/",
+        "?%zz", "http:/a?%zz",
+    ] {
+        assert_eq!(gem_uri_check(remote), UriCheck::Unmodelled, "{remote:?}");
     }
     // Relative references and HTTP(S) URIs without a host hit `normalize_uri`'s
     // `ArgumentError` (wrapped by the parser as an unreadable lockfile).
-    for remote in ["foo", "foo/", "", "foo/bar", "./x", "/abs/path", "https:a", "http:foo"] {
+    for remote in [
+        "foo", "foo/", "", "foo/bar", "./x", "/abs/path", "https:a", "http:foo", "a/b:c",
+        "./a:b", "a?b:c", "?a", "#a", "//a/", "//a:b:c/", "//a@b@c/", "foo%20", "foo?a=b#c",
+        "http:/foo", "http:", "HTTP:foo", "~/x", "http:foo:bar", "foo?a b", "http:a?b c",
+        "http:a?%zz",
+    ] {
         assert_eq!(gem_uri_check(remote), UriCheck::NotAbsolute, "{remote:?}");
+    }
+    // Neither `RFC3986_URI` nor `RFC3986_relative_ref` matches.
+    for remote in [
+        ":foo", "-:x", ".a:b", "%41:b", "1http:foo", "1http://a/", "foo#a#b", "http:foo#a#b",
+        "foo[1]", "foo bar", "http:a b", "f\u{f3}o",
+    ] {
+        assert_eq!(gem_uri_check(remote), UriCheck::Invalid, "{remote:?}");
     }
     // A rejected remote makes the lockfile read as empty, even beside an
     // unmodelled one (upstream's `s3://x/` parses, then the next raises).
@@ -547,6 +565,22 @@ fn gem_remotes_match_gem_uri() {
     )
     .unwrap();
     assert_eq!(invalid_first.class, "Gem::URI::InvalidURIError");
+    // An earlier remote that may raise hides every later one.
+    for remote in ["mailto:x", "mailto://a/", "ldap:x", "//[::1]/"] {
+        for later in ["foo", "https://a[b]/"] {
+            let lock = format!("GEM\n  remote: {remote}\n  remote: {later}\n  specs:\n    a (1.0)\n");
+            assert_eq!(read(&lock, &dir), None, "{lock:?}");
+        }
+    }
+    // An accepted one does not.
+    let after_s3 = parse_error("GEM\n  remote: s3://x/\n  remote: foo\n  specs:\n    a (1.0)\n", &dir);
+    assert_eq!(after_s3.unwrap().class, "Bundler::LockfileError");
+    for first in ["foo[1]", "foo bar", ":foo"] {
+        let lock = format!("GEM\n  remote: {first}\n  remote: foo\n  specs:\n    a (1.0)\n");
+        let error = parse_error(&lock, &dir).unwrap();
+        assert_eq!(error.class, "Gem::URI::InvalidURIError", "{first:?}");
+        assert!(error.message.ends_with(&format!("\"{first}/\"")), "{}", error.message);
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
