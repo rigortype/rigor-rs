@@ -7399,10 +7399,8 @@ impl CoreData {
             let leaf = w.rsplit("::").next().unwrap_or(w);
             let iface = self.resolve_interface_key(w, ctx);
             if leaf.starts_with('_') || iface.is_some() {
-                let Some(iface) = iface else { return None };
-                let Some(members) = self.interface_members.get(iface) else {
-                    return None;
-                };
+                let iface = iface?;
+                let members = self.interface_members.get(iface)?;
                 if let Some((&name, _)) = members.methods.get_key_value(method) {
                     return Some(ResolvedMethod {
                         table: MethodTable::Interface,
@@ -7418,10 +7416,8 @@ impl CoreData {
                 MethodTable::Qualified => self.resolve_written_ref(w, ctx),
                 MethodTable::Interface => None,
             };
-            let Some(target) = target else { return None };
-            let Some(target_entry) = self.method_table_entry(table, target) else {
-                return None;
-            };
+            let target = target?;
+            let target_entry = self.method_table_entry(table, target)?;
             if target_entry.instance_unbuildable || visits.full.contains(&(table, target)) {
                 return None;
             }
@@ -7488,9 +7484,7 @@ impl CoreData {
                 if !e.includes_written.is_empty() || !e.includes.is_empty() {
                     let interfaces = self.direct_interface_keys(e)?;
                     for iface in interfaces {
-                        let Some(members) = self.interface_members.get(iface) else {
-                            return None;
-                        };
+                        let members = self.interface_members.get(iface)?;
                         if let Some((&name, _)) = members.methods.get_key_value(method) {
                             return Some(ResolvedMethod {
                                 table: MethodTable::Interface,
@@ -8145,6 +8139,13 @@ impl CoreData {
             .count()
     }
 }
+
+/// The flattened interface name and signature tables [`Builder::finish`] hands
+/// back.
+type InterfaceTables = (
+    HashMap<&'static str, Vec<&'static str>>,
+    HashMap<&'static str, Arc<InterfaceMembers>>,
+);
 
 /// What [`Builder::finish`] hands back: the per-class map, the genuine-top-level
 /// name set, and the two ATM-substrate global tables (type aliases + interface
@@ -11138,12 +11139,7 @@ impl Builder {
         out
     }
 
-    fn flattened_interface_data(
-        &self,
-    ) -> (
-        HashMap<&'static str, Vec<&'static str>>,
-        HashMap<&'static str, Arc<InterfaceMembers>>,
-    ) {
+    fn flattened_interface_data(&self) -> InterfaceTables {
         let mut memo = InterfaceMemo::default();
         let mut names_out = HashMap::new();
         let mut sig_out = HashMap::new();

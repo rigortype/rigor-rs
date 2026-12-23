@@ -1683,7 +1683,14 @@ module Ns2\n  class K\n    def y: () -> Integer\n  end\n  module A : K\n    alia
 /// and the must-still-fire controls.
 #[test]
 fn module_self_type_alias_signature_resolves() {
-    let cases: Vec<(&str, &str, &str, Option<(&str, bool)>, Option<(usize, Option<usize>)>)> = vec![
+    type SigCase = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<(&'static str, bool)>,
+        Option<(usize, Option<usize>)>,
+    );
+    let cases: Vec<SigCase> = vec![
         (
             "sig_basic",
             "class K1\n  def y: () -> Integer\nend\nmodule A1 : K1\n  alias ya y\nend\nclass CA1\n  include A1\nend\n",
