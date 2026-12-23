@@ -249,6 +249,17 @@ struct OverrideClass {
     refines: Vec<Refinement>,
 }
 
+/// The memoised singleton-chain table: `(root class/module, hooks_first)` to
+/// its lazily built chain. See the `singleton_chains` field.
+type SingletonChainCache = std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (String, bool),
+            Option<std::sync::Arc<resolution_chain::SingletonChain>>,
+        >,
+    >,
+>;
+
 /// One harvested constant value: `(defining namespace segments, the
 /// [`FileKey`] of the ASSIGNING file, the value)`. The file key is slice A's
 /// per-file consumption gate; see [`SourceIndex::literal_constant`].
@@ -933,17 +944,12 @@ pub struct SourceIndex {
     /// fingerprint — it holds no harvest content, only a derived view of
     /// fields the fingerprint already covers.
     object_mixins: std::sync::OnceLock<resolution_chain::ObjectMixins>,
-    /// Memoised singleton chains keyed by the root class/module name (the
-    /// reference memoises `ResolutionChain` the same way). A pure function of
-    /// the frozen discovery tables; built lazily and never mutated after.
-    singleton_chains: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                String,
-                Option<std::sync::Arc<resolution_chain::SingletonChain>>,
-            >,
-        >,
-    >,
+    /// Memoised singleton chains keyed by the root class/module name and
+    /// whether hooks come first (the reference memoises `ResolutionChain` the
+    /// same way; both orders are cached so the hook-order split does not
+    /// rebuild the chain per call, rigor-rs#1318 finding 3). A pure function
+    /// of the frozen discovery tables; built lazily and never mutated after.
+    singleton_chains: SingletonChainCache,
 }
 
 /// ADR-0023 tier-4b call-site param-binding descriptor (see

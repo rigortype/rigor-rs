@@ -1872,6 +1872,74 @@ fn singleton_cross_file_empty_or_conditional_second_def_keeps_fold() {
     }
 }
 
+/// rigor-rs#1318 (PR #1309 review): a same-last-name-segment class's
+/// superseded def-node slot must not cancel another namespace's fold, and an
+/// extend-only base class extending a module with an instance `def` is a
+/// known project class (reference `fold_extends_into_singleton_tables` +
+/// `known_user_class?`).
+#[test]
+fn singleton_fold_withhold_regressions_issue_1318() {
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "unrelated Bar::Foo class_methods def does not cancel Foo",
+            "class Foo\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nmodule Bar\n  module Foo\n    extend ActiveSupport::Concern\n    class_methods do\n      def helper = compute\n    end\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "unrelated Bar::Foo instance def+attr_reader does not cancel Foo",
+            "class Foo\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nmodule Bar\n  module Foo\n    def helper; end\n    attr_reader :helper\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "concern B ClassMethods attr_reader does not cancel concern A",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n    attr_reader :helper\n  end\nend\nclass Foo\n  include A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "concern B conditional ClassMethods def does not cancel A",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = compute if $x\n  end\nend\nclass Foo\n  include A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "extend-only base class is a known project class",
+            "module P\n  def helper = true\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "extend-only base class true positive nil method",
+            "module P\n  def logger = nil\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    logger.info(\"x\")\n  end\nend\n".to_string(),
+            CALL_UNDEFINED_METHOD,
+        ),
+        (
+            "extend-only base class true positive division by zero",
+            "module P\n  def width = 0\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    1 / width\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_RAISES,
+        ),
+        // Must-still-fire controls: an empty module extend stays unknown, and
+        // a module with only a singleton def does not make the extender known.
+        (
+            "extend of an empty module stays unknown",
+            "module P\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "extend of a singleton-def-only module stays unknown",
+            "module P\n  def self.helper = true\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        // A conditional def in the concern actually included still withholds.
+        (
+            "conditional def in the included concern still withholds",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = compute if $x\n  end\nend\nclass Foo\n  include B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+    ];
+    for (label, src, rule) in cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+    }
+}
+
 /// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
 /// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
 /// also listed in the (set-shaped) `includes` table, so a module both included
