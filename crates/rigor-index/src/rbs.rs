@@ -8841,9 +8841,12 @@ struct TrackedTypeRef {
     written: &'static str,
     ctx: Vec<&'static str>,
     file: &'static str,
-    /// `file:line:col...line:col` in the reference's `RBS::Location#to_s`
-    /// shape (line 1-based, column 0-based characters).
-    location: String,
+    /// The file's interned RBS source (one shared copy per file), kept so the
+    /// `RBS::Location#to_s` position is rendered only for the reference that
+    /// ends up failing the build.
+    code: &'static str,
+    start: i32,
+    end: i32,
     /// `true` for an instance-side reference (method/attribute signature,
     /// superclass/self-type/include/prepend argument); `false` for an
     /// `extend` argument, which only the singleton build validates.
@@ -9029,7 +9032,7 @@ impl Builder {
         qual: Option<&'static str>,
         refs: &[TypeNodeRef],
         ctx: &[&'static str],
-        code: &str,
+        code: &'static str,
         instance_side: bool,
         priority: u8,
     ) {
@@ -9049,7 +9052,9 @@ impl Builder {
                 written: r.name,
                 ctx: ctx.to_vec(),
                 file,
-                location: rbs_location_string(file, code, r.start, r.end),
+                code,
+                start: r.start,
+                end: r.end,
                 instance_side,
                 priority,
             });
@@ -9575,7 +9580,9 @@ impl Builder {
                     UnresolvedTypeFailure {
                         member,
                         token,
-                        location: intern(&r.location),
+                        location: intern(&rbs_location_string(
+                            r.file, r.code, r.start, r.end,
+                        )),
                         file: r.file,
                     },
                 );
@@ -9991,7 +9998,7 @@ impl Builder {
     /// the per-file resolution context a PROJECT signature ingests under
     /// (issue #168 — `use` imports and `# resolve-type-names: false`); `None`
     /// is the bundled/plugin path, byte-identical to the previous behaviour.
-    fn ingest_sig(&mut self, code: &str, sig: &SignatureNode<'_>, ctx: Option<&FileSigCtx>) {
+    fn ingest_sig(&mut self, code: &'static str, sig: &SignatureNode<'_>, ctx: Option<&FileSigCtx>) {
         self.conformance.walk(code, sig.directives(), sig.declarations());
         for decl in sig.declarations().iter() {
             // `false` = top-level (file-level) declaration: only these may enter
@@ -10152,7 +10159,7 @@ impl Builder {
         &mut self,
         i: &InterfaceNode,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let Some(name) = type_name_str(&i.name()) else {
@@ -10242,7 +10249,7 @@ impl Builder {
         c: &ClassNode,
         nested: bool,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let tn = c.name();
@@ -10350,7 +10357,7 @@ impl Builder {
         m: &ModuleNode,
         nested: bool,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let tn = m.name();
@@ -10625,7 +10632,7 @@ impl Builder {
         members: impl Iterator<Item = Node<'a>>,
         entry: &mut ClassEntry,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         // A bare `private` / `public` member is a SECTION modifier: it applies to
@@ -10695,7 +10702,12 @@ impl Builder {
                         if project {
                             names.extend(refs.iter().map(|r| r.name));
                         }
-                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
+                        // A `| ...`-overloading member's own types are never
+                        // resolved (`validate_type_params` skips it); only a
+                        // plain member can fail the build on an unresolved ref.
+                        if !md.overloading() {
+                            self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
+                        }
                         Self::record_ref_names(entry, names.clone());
                         // rigor-rs#493 item 12: an `...`-overloading member's
                         // own types are never resolved (the overlay's

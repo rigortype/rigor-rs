@@ -2164,12 +2164,16 @@ fn unresolved_core_reopen_propagation_and_controls() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let (idx, dir) = load(
-        "core_reopen_selfonly",
-        "class Integer\n  def self.zed: (Missing) -> Missing\nend\nclass String\n  def initialize(m: Missing)\n  end\nend\n",
+        "core_reopen_selfonly_init",
+        "class Integer\n  def self.zed: (Missing) -> Missing\n  def initialize: (Missing) -> void\nend\n",
     );
     assert!(!idx.class_has_method("Integer", "zork"), "self-only missing type builds");
     assert!(!idx.class_has_singleton_method("Integer", "zork"));
-    assert!(!idx.class_has_method("String", "zork"), "initialize is not validated");
+    assert!(
+        !idx.definition_build_facts().failures.contains_key("Integer"),
+        "initialize is not variance-validated: {:?}",
+        idx.definition_build_facts()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // An unresolved `include` argument fails both sides; the member keeps the
@@ -2186,6 +2190,36 @@ fn unresolved_core_reopen_propagation_and_controls() {
     assert_eq!(f.member, Some("Missing"));
     assert!(!idx.class_has_method("String", "zork"), "extend arg leaves instance side");
     assert!(idx.class_has_singleton_method("String", "zork"), "extend arg singleton declines");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320 review B2: a `| ...`-overloading member's own types are never
+/// variance-validated, so an unresolved type in its signature must not fail
+/// the class build (the usual way to extend a core operator).
+#[test]
+fn overloading_reopen_with_unresolved_type_still_builds() {
+    let (idx, dir) = load(
+        "core_reopen_overloading_missing",
+        "class Integer\n  def +: (Money) -> Money | ...\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "overloading member must build");
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    assert!(idx.method_arity("Integer", "+").is_some());
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.is_empty(), "{facts:?}");
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A plain member beside the `| ...` overload still fails the build, and
+    // the first failure names its own unresolved type.
+    let (idx, dir) = load(
+        "core_reopen_overloading_plus_plain",
+        "class Integer\n  def +: (Money) -> Money | ...\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"));
+    let f = idx.definition_build_facts().failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
