@@ -1583,6 +1583,84 @@ fn namespaced_core_module_merge_keeps_core_witnesses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1319: a namespaced same-leaf `Comparable` / `Object` / `Kernel` /
+/// `BasicObject` / `Enumerable` that DEFINES a method (or includes a loaded
+/// module defining one) must not leak that method into core receivers through
+/// the merged short-key chain. The qualified walk resolves the core class's
+/// own written ancestors, so both the short and qualified witnesses fire while
+/// the namespaced entries keep their own method.
+#[test]
+fn namespaced_core_module_method_definition_does_not_leak() {
+    let (idx, dir) = load(
+        "namespaced_core_method_leak",
+        "module AppA\n  module Comparable\n    def zork: () -> Integer\n  end\nend\n\
+         module AppB\n  module Object\n    def zork: () -> Integer\n  end\nend\n\
+         module AppC\n  module Kernel\n    def zork: () -> Integer\n  end\nend\n\
+         module AppD\n  module BasicObject\n    def zork: () -> Integer\n  end\nend\n\
+         module AppE\n  module Enumerable\n    def zork: () -> Integer\n  end\nend\n\
+         module AppF\n  module Helper\n    def zork: () -> Integer\n  end\n  module Comparable\n    include Helper\n  end\nend\n\
+         module AppG\n  class String\n    def zork: () -> Integer\n  end\nend\n\
+         class PlainControl\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "NilClass",
+        "Comparable",
+        "Object",
+        "Kernel",
+        "BasicObject",
+        "Enumerable",
+    ] {
+        assert!(
+            !idx.class_has_method(class, "zork"),
+            "{class}: short-key witness must fire"
+        );
+        assert!(
+            !idx.qualified_class_has_method(class, "zork"),
+            "{class}: qualified witness must fire"
+        );
+    }
+    // The namespaced entries keep their own method (own def or loaded include).
+    for q in [
+        "AppA::Comparable",
+        "AppB::Object",
+        "AppC::Kernel",
+        "AppD::BasicObject",
+        "AppE::Enumerable",
+        "AppF::Comparable",
+        "AppG::String",
+    ] {
+        assert!(
+            idx.qualified_class_has_method(q, "zork"),
+            "{q}.zork must stay present"
+        );
+    }
+    // Must-still-fire controls: real core methods stay present and a buildable
+    // project class still witnesses absence.
+    for (class, method) in [
+        ("String", "upcase"),
+        ("Integer", "to_s"),
+        ("Array", "each"),
+        ("Comparable", "<"),
+        ("Object", "frozen?"),
+        ("Kernel", "tap"),
+    ] {
+        assert!(
+            idx.class_has_method(class, method),
+            "{class}#{method} must stay present"
+        );
+        assert!(
+            idx.qualified_class_has_method(class, method),
+            "qualified {class}#{method} must stay present"
+        );
+    }
+    assert!(!idx.class_has_method("PlainControl", "zork"));
+    assert!(!idx.qualified_class_has_method("PlainControl", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1293: an instance `alias` declared in a module whose original
 /// comes from the module's self-type (`module A : K; alias ya y; end`) is
 /// imported into an includer/prepender by RBS's `define_instance`, so
