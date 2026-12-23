@@ -3979,6 +3979,23 @@ impl CoreData {
         arg_count: Option<usize>,
         has_block: bool,
     ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for_call(class_name, method, arg_count, has_block, None)
+    }
+
+    /// Argument-type-aware twin of [`Self::concrete_instance_return_for`]
+    /// (rigor-rs#1311): `arg_classes` carries the concrete argument classes
+    /// when every positional argument is known, so an overload selected by
+    /// argument type (`(Integer) -> Time | (String) -> nil`) answers its own
+    /// return truthiness instead of requiring every same-arity overload to
+    /// agree. `None` keeps the arity-only agreement discipline.
+    pub fn concrete_instance_return_for_call(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsConcreteReturn> {
         let qualified = self.prefers_qualified_return(class_name);
         // A definition the reference cannot build has no RBS surface at all
         // (`instance_definition` is nil), so no signature return answers.
@@ -4044,7 +4061,7 @@ impl CoreData {
             }
         }
         // Otherwise carry the selected overloads' truthiness (rigor-rs#1258).
-        let selected = Self::select_overloads_for_shape(overloads, arg_count, has_block);
+        let selected = self.select_overloads_for_shape(overloads, arg_count, has_block, arg_classes);
         let mut truth: Option<bool> = None;
         for ov in selected {
             let t = self.shape_truthiness(&ov.return_shape)?;
@@ -4060,26 +4077,40 @@ impl CoreData {
         }
     }
 
-    /// Mirror the reference `OverloadSelector`'s arity / block-shape filter
-    /// enough to pick which overload(s) answer a condition (rigor-rs#1258):
-    /// a block-less call skips block-required overloads; an arity match picks
-    /// the compatible overloads; with no match the reference's
-    /// `no_match_fallback` picks the first non-block-required overload (else
-    /// the first). A block call or an imprecise call shape returns every
-    /// overload so callers require agreement.
-    fn select_overloads_for_shape(
-        overloads: &[OverloadSignature],
+    /// Mirror the reference `OverloadSelector`'s arity / block-shape / argument
+    /// class filter enough to pick which overload(s) answer a condition
+    /// (rigor-rs#1258, #1311): a block-less call skips block-required
+    /// overloads; a block call prefers block-required overloads when the method
+    /// declares any; an arity/argument-class match picks the compatible
+    /// overloads; with no match the reference's `no_match_fallback` picks the
+    /// first non-block-required overload (else the first). An imprecise call
+    /// shape returns every overload so callers require agreement.
+    fn select_overloads_for_shape<'a>(
+        &self,
+        overloads: &'a [OverloadSignature],
         arg_count: Option<usize>,
         has_block: bool,
-    ) -> Vec<&OverloadSignature> {
-        if has_block || arg_count.is_none() {
+        arg_classes: Option<&[&str]>,
+    ) -> Vec<&'a OverloadSignature> {
+        if arg_count.is_none() {
             return overloads.iter().collect();
         }
         let n = arg_count.unwrap_or(0);
+        let block_matches_block = |ov: &&OverloadSignature| {
+            if has_block {
+                true
+            } else {
+                !ov.block_required
+            }
+        };
+        // A block call prefers the block-required overloads when the method
+        // declares any; otherwise the block shape does not narrow.
+        let prefer_block = has_block && overloads.iter().any(|ov| ov.block_required);
         let matches: Vec<&OverloadSignature> = overloads
             .iter()
             .filter(|ov| {
-                !ov.block_required
+                block_matches_block(ov)
+                    && (!prefer_block || ov.block_required)
                     && !ov.has_required_keywords
                     && {
                         let min = ov.required_positionals.len()
@@ -4088,6 +4119,9 @@ impl CoreData {
                             && (ov.has_rest_positionals
                                 || n <= min + ov.optional_positionals.len())
                     }
+                    && arg_classes.is_none_or(|classes| {
+                        classes.len() == n && self.overload_accepts_arg_classes(ov, classes)
+                    })
             })
             .collect();
         if !matches.is_empty() {
@@ -4099,6 +4133,29 @@ impl CoreData {
             .or_else(|| overloads.first())
             .into_iter()
             .collect()
+    }
+
+    /// Whether every engaged positional parameter of `ov` accepts the
+    /// corresponding concrete argument class. Unknown/gradual parameter shapes
+    /// admit conservatively through [`Self::param_accepts_arg_class`].
+    fn overload_accepts_arg_classes(
+        &self,
+        ov: &OverloadSignature,
+        arg_classes: &[&str],
+    ) -> bool {
+        if arg_classes.len() < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = arg_classes.len() - ov.required_positionals.len();
+        let engaged: Vec<&RetainedParamType> = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(needed))
+            .collect();
+        engaged
+            .iter()
+            .zip(arg_classes)
+            .all(|(p, a)| self.param_accepts_arg_class(p, a))
     }
 
     /// The truthiness of one retained RBS return shape: `Some(true)` always
@@ -4146,15 +4203,44 @@ impl CoreData {
             RbsConstantShape::Intersection(members) => members
                 .iter()
                 .find_map(|m| self.shape_truthiness_depth(m, depth)),
-            RbsConstantShape::Alias(name, _) => {
+            RbsConstantShape::Alias(name, args) => {
                 if depth >= Self::ALIAS_EXPANSION_CAP {
                     return None;
                 }
-                self.resolve_type_alias(name)
-                    .and_then(|rhs| self.retained_truthiness_depth(rhs, depth + 1))
+                let args: Vec<RetainedParamType> =
+                    args.iter().map(shape_to_retained).collect();
+                self.alias_truthiness(name, &args, depth + 1)
             }
             RbsConstantShape::Unknown => None,
         }
+    }
+
+    /// Resolve `name`'s alias RHS with `args` substituted for its declared type
+    /// parameters (`type t[T] = T; t[String]` ⇒ `String`), then read its
+    /// truthiness.
+    fn alias_truthiness(
+        &self,
+        name: &str,
+        args: &[RetainedParamType],
+        depth: usize,
+    ) -> Option<bool> {
+        if depth >= Self::ALIAS_EXPANSION_CAP {
+            return None;
+        }
+        let rhs = self.resolve_type_alias(name)?.clone();
+        let params = self.type_alias_params(name);
+        let rhs = match params {
+            Some(params) if !params.is_empty() && params.len() == args.len() => {
+                let subst: Vec<(&'static str, RetainedParamType)> = params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (*p, a.clone()))
+                    .collect();
+                rhs.substitute_vars(&subst)
+            }
+            _ => rhs,
+        };
+        self.retained_truthiness_depth(&rhs, depth)
     }
 
     fn retained_truthiness_depth(
@@ -4167,13 +4253,7 @@ impl CoreData {
                 name.strip_prefix("::").unwrap_or(name),
                 "NilClass" | "FalseClass"
             )),
-            RetainedParamType::Alias(name, _) => {
-                if depth >= Self::ALIAS_EXPANSION_CAP {
-                    return None;
-                }
-                self.resolve_type_alias(name)
-                    .and_then(|rhs| self.retained_truthiness_depth(rhs, depth + 1))
-            }
+            RetainedParamType::Alias(name, args) => self.alias_truthiness(name, args, depth + 1),
             RetainedParamType::Interface(_, _)
             | RetainedParamType::Variable(_) => None,
             RetainedParamType::Union(members) => {
@@ -12303,6 +12383,48 @@ fn param_node_name(param: &Node) -> Option<&'static str> {
 /// `resolve_lexical_type_name` against the live [`Builder`]); anything whose
 /// translation needs a context a constant never has — a variable, `self`,
 /// `instance`, an interface — collapses to [`RbsConstantShape::Unknown`].
+/// Convert one retained constant shape to a retained parameter shape for
+/// generic alias substitution (`type t[T] = T; t[String]`). Only the
+/// truthiness-relevant leaves are exact; the rest keep the same truthiness
+/// through the `Other` spelling (rigor-rs#1311).
+fn shape_to_retained(shape: &RbsConstantShape) -> RetainedParamType {
+    match shape {
+        RbsConstantShape::ClassInstance(name, args) => RetainedParamType::ClassInstance(
+            name,
+            args.iter().map(shape_to_retained).collect(),
+        ),
+        RbsConstantShape::ClassSingleton(name) => {
+            RetainedParamType::Other(format!("singleton({name})"))
+        }
+        RbsConstantShape::Proc => RetainedParamType::Other("^".to_string()),
+        RbsConstantShape::Tuple(items) => {
+            RetainedParamType::Tuple(items.iter().map(shape_to_retained).collect())
+        }
+        RbsConstantShape::Record(_) => RetainedParamType::Other("{".to_string()),
+        RbsConstantShape::Literal(scalar) => RetainedParamType::Other(match scalar {
+            rigor_types::Scalar::Nil => "nil".to_string(),
+            rigor_types::Scalar::Bool(false) => "false".to_string(),
+            _ => "true".to_string(),
+        }),
+        RbsConstantShape::Nil => RetainedParamType::Other("nil".to_string()),
+        RbsConstantShape::Bool => RetainedParamType::Other("bool".to_string()),
+        RbsConstantShape::SelfType => RetainedParamType::Other("self".to_string()),
+        RbsConstantShape::InstanceType => RetainedParamType::Other("instance".to_string()),
+        RbsConstantShape::Optional(inner) => {
+            RetainedParamType::Optional(Box::new(shape_to_retained(inner)))
+        }
+        RbsConstantShape::Union(items) => {
+            RetainedParamType::Union(items.iter().map(shape_to_retained).collect())
+        }
+        RbsConstantShape::Intersection(_) => RetainedParamType::Other("untyped".to_string()),
+        RbsConstantShape::Alias(name, args) => RetainedParamType::Alias(
+            name,
+            args.iter().map(shape_to_retained).collect(),
+        ),
+        RbsConstantShape::Unknown => RetainedParamType::Other("untyped".to_string()),
+    }
+}
+
 fn retained_const_type(
     node: &Node,
     ctx: Option<&FileSigCtx>,

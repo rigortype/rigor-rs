@@ -750,6 +750,24 @@ impl CoreIndex {
             .concrete_instance_return_for(class_name, method, arg_count, has_block)
     }
 
+    /// See [`rbs::CoreData::concrete_instance_return_for_call`].
+    pub fn concrete_instance_return_for_call(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsConcreteReturn> {
+        self.data.concrete_instance_return_for_call(
+            class_name,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+        )
+    }
+
     /// See [`rbs::CoreData::instance_definition_buildable`].
     pub fn instance_definition_buildable(&self, class_name: &str) -> bool {
         self.data.instance_definition_buildable(class_name)

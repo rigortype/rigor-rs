@@ -628,10 +628,19 @@ impl<'i> Typer<'i> {
             // change off the `p`/`pp` path). A block does NOT block the fold —
             // `p(x) { }` still types to `x` — because block reachability is the
             // rule walk's concern, not this value query.
-            Node::Call { receiver: None, method, args, span, .. } => {
-                let (method, args, span) = (method.clone(), args.clone(), *span);
-                self.type_implicit_self_call(ast, &method, &args, Some(span), env, interner)
-                    .unwrap_or_else(|| interner.untyped())
+            Node::Call { receiver: None, method, args, span, has_block, .. } => {
+                let (method, args, span, has_block) =
+                    (method.clone(), args.clone(), *span, *has_block);
+                self.type_implicit_self_call(
+                    ast,
+                    &method,
+                    &args,
+                    has_block,
+                    Some(span),
+                    env,
+                    interner,
+                )
+                .unwrap_or_else(|| interner.untyped())
             }
             // A bare constant read (`Time`, `Array`) types to the CLASS OBJECT
             // itself — `Type::Singleton(class)` — so a class-method typo on it
@@ -3548,11 +3557,13 @@ impl<'i> Typer<'i> {
     ///   (under-emit is safe; probe p07);
     /// - a splat / forwarding argument makes the positional arity (and thus
     ///   identity-vs-`Tuple`) statically unknown ⇒ decline (probe p08).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn type_implicit_self_call(
         &self,
         ast: &LoweredAst,
         method: &str,
         args: &[NodeId],
+        has_block: bool,
         span: Option<rigor_parse::Span>,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -3589,40 +3600,48 @@ impl<'i> Typer<'i> {
                 }
             }
         }
-        // A bare `e` resolves to the enclosing scope's own zero-arg method —
-        // the reference's implicit-self literal-tail fold pins `def e = "m";
-        // e` to `Constant["m"]`, so `e.nope` witnesses `for "m"`
-        // (rigor-rs#553). Own-surface only inside `implicit_self_literal`;
-        // `None` for unresolvable names falls through to the Kernel folds.
-        if args.is_empty() {
-            if let Some(span) = span {
-                let (qual, kind) = match self.call_self(ast, span) {
-                    crate::dead::CallSelf::Singleton(q) => (q, DefKind::Singleton),
-                    crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
-                    crate::dead::CallSelf::Unmodelled => {
-                        (String::new(), DefKind::Instance)
+        // A bare `e` resolves to the enclosing scope's own method — the
+        // reference's implicit-self RBS/literal dispatch (rigor-rs#553,
+        // rigor-rs#1311: positional arguments and blocks participate in the
+        // call shape too, so a `def m: (Integer) -> Time` answers `m(1)` and a
+        // block overload answers `m { ... }`). Own-surface only inside
+        // `implicit_self_literal`; `None` for unresolvable names falls through
+        // to the Kernel folds.
+        if let Some(span) = span {
+            let (qual, kind) = match self.call_self(ast, span) {
+                crate::dead::CallSelf::Singleton(q) => (q, DefKind::Singleton),
+                crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
+                crate::dead::CallSelf::Unmodelled => (String::new(), DefKind::Instance),
+            };
+            let plain_args = args
+                .iter()
+                .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));
+            let arg_count = plain_args.then_some(args.len());
+            let arg_classes = self.rbs_arg_classes(ast, args, env, interner);
+            let arg_refs: Option<Vec<&str>> =
+                arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            if let Some(answer) = self.source.implicit_self_answer_for_call(
+                self.index,
+                &qual,
+                kind,
+                method,
+                arg_count,
+                has_block,
+                arg_refs.as_deref(),
+            ) {
+                return Some(match answer {
+                    crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
+                        interner.intern(Type::Constant(scalar))
                     }
-                };
-                let plain_args = args.iter().all(|&a| {
-                    !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. })
+                    crate::source_index::ImplicitSelfAnswer::Rbs(ret) => {
+                        self.intern_rbs_concrete_return(ret, interner)
+                    }
                 });
-                let arg_count = plain_args.then_some(args.len());
-                if let Some(answer) = self.source.implicit_self_answer_for(
-                    self.index, &qual, kind, method, arg_count, false,
-                ) {
-                    return Some(match answer {
-                        crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
-                            interner.intern(Type::Constant(scalar))
-                        }
-                        crate::source_index::ImplicitSelfAnswer::Rbs(ret) => {
-                            self.intern_rbs_concrete_return(ret, interner)
-                        }
-                    });
-                }
-                // A same-file TOPLEVEL `def helper = "top"` folds the same
-                // way (rigor-rs#368's predicate-path precedent;
-                // `self_type_answers?` still vetoes inside a scope that
-                // defines the name).
+            }
+            // A same-file TOPLEVEL `def helper = "top"` folds the same way
+            // (rigor-rs#368's predicate-path precedent; `self_type_answers?`
+            // still vetoes inside a scope that defines the name).
+            if args.is_empty() {
                 if let Some(scalar) =
                     self.file_def_literal(ast, method, span, &mut Vec::new())
                 {

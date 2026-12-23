@@ -189,6 +189,9 @@ struct CarrierSpans {
     /// content-writeback text scan covers — a subset of `inert`
     /// (rigor-rs#312; [`LoweredAst::in_scanned_inert_carrier`]).
     scanned_inert: Vec<Span>,
+    /// The spans of `__FILE__` (`SourceFileNode`) leaves, which lower to
+    /// `Node::Other` like the rest of the unowned long tail (rigor-rs#1311).
+    source_files: Vec<Span>,
     /// The spans of recovered children the walk reached inside a position
     /// whose post-scope the reference DISCARDS or never evaluates —
     /// [`Recovered::blocked`]: a `when`/`in` condition or guard flattened by
@@ -541,6 +544,11 @@ impl LoweredAst {
         self.carrier_spans.match_last_line.binary_search(&span).is_ok()
     }
 
+    /// Whether `span` is a `__FILE__` (`SourceFileNode`) leaf.
+    pub fn is_source_file(&self, span: Span) -> bool {
+        self.carrier_spans.source_files.binary_search(&span).is_ok()
+    }
+
     /// The `(argument, owning body)` span pairs of valued `next`s under
     /// a lexical loop — `DeadPositions::mutation_reaches` consumes them:
     /// the argument's marks land post-loop through the fixpoint join but
@@ -828,6 +836,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         else_carrier_ids,
         inert: inert_spans,
         scanned_inert: builder.scanned_inert_spans,
+        source_files: collect_source_file_spans(&root_prism),
         blocked: builder.blocked_spans,
         iterative_blocked: builder.blocked_iterative_spans,
         discarded: builder.discarded_spans,
@@ -876,6 +885,24 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         }),
         ancestry_facts,
     }
+}
+
+/// The sorted spans of every `SourceFileNode` (`__FILE__`) in the file.
+fn collect_source_file_spans(root: &crate::ruby_prism::Node<'_>) -> Vec<Span> {
+    use crate::ruby_prism::{self, Visit};
+    struct Walk(Vec<Span>);
+    impl<'pr> Visit<'pr> for Walk {
+        fn visit_source_file_node(&mut self, node: &ruby_prism::SourceFileNode<'pr>) {
+            self.0.push(super::span_of(&node.location()));
+            ruby_prism::visit_source_file_node(self, node);
+        }
+    }
+    let mut walk = Walk(Vec::new());
+    walk.visit(root);
+    let mut spans = walk.0;
+    spans.sort_unstable();
+    spans.dedup();
+    spans
 }
 
 /// The sorted spans of every `MatchLastLineNode` /

@@ -165,6 +165,24 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
     ) -> Option<ImplicitSelfAnswer> {
+        self.implicit_self_answer_for_call(
+            core, self_qual, self_kind, method, arg_count, has_block, None,
+        )
+    }
+
+    /// Argument-type-aware twin of [`Self::implicit_self_answer_for`]
+    /// (rigor-rs#1311).
+    #[allow(clippy::too_many_arguments)]
+    pub fn implicit_self_answer_for_call(
+        &self,
+        core: &CoreIndex,
+        self_qual: &str,
+        self_kind: DefKind,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<ImplicitSelfAnswer> {
         // A patch on the receiver's walk BETWEEN `self_qual` and the
         // resolved `owner` answers ahead of the def (the reference walks
         // from the receiver, not the definer); the fold key's own check
@@ -178,11 +196,37 @@ impl SourceIndex {
         ) {
             return None;
         }
-        let (owner, kind) = match self_kind {
-            DefKind::Singleton => self.resolve_singleton_slot(self_qual, method)?,
-            DefKind::Instance => (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance),
+        let resolved = match self_kind {
+            DefKind::Singleton => self
+                .resolve_singleton_slot(self_qual, method)
+                .map(|(owner, kind)| {
+                    let own = owner == self_qual;
+                    (owner, kind, own)
+                }),
+            DefKind::Instance => self
+                .resolve_instance_owner(core, self_qual, method)
+                .map(|owner| {
+                    let own = owner == self_qual;
+                    (owner, DefKind::Instance, own)
+                }),
         };
-        let own_def = owner == self_qual;
+        // An RBS-declared member with no fold-harvested `def` body (a source
+        // `attr_reader`, or a sig-only method) still answers through the RBS
+        // surface on the receiver's own class (rigor-rs#1311).
+        let (owner, kind, own_def) = match resolved {
+            Some(v) => v,
+            None if !self_qual.is_empty() && rbs_known(core, self_qual) => {
+                let own = match self_kind {
+                    DefKind::Instance => self.project_declares_method(None, self_qual, method),
+                    DefKind::Singleton => self
+                        .singleton_methods
+                        .get(self_qual)
+                        .is_some_and(|m| m.contains(method)),
+                };
+                (self_qual.to_string(), self_kind, own)
+            }
+            None => return None,
+        };
         let scalar = self.literal_returns.get(&(owner, method.to_string(), kind));
         if kind == DefKind::Instance {
             if method == "nil?" {
@@ -193,8 +237,15 @@ impl SourceIndex {
                     return Some(ImplicitSelfAnswer::Literal(Scalar::Bool(false)));
                 }
                 if self
-                    .rbs_instance_answer_for(
-                        core, self_qual, method, true, own_def, arg_count, has_block,
+                    .rbs_instance_answer_for_call(
+                        core,
+                        self_qual,
+                        method,
+                        true,
+                        own_def,
+                        arg_count,
+                        has_block,
+                        arg_classes,
                     )
                     .is_some()
                 {
@@ -202,8 +253,15 @@ impl SourceIndex {
                 }
                 return scalar.cloned().map(ImplicitSelfAnswer::Literal);
             }
-            match self.rbs_instance_answer_for(
-                core, self_qual, method, true, own_def, arg_count, has_block,
+            match self.rbs_instance_answer_for_call(
+                core,
+                self_qual,
+                method,
+                true,
+                own_def,
+                arg_count,
+                has_block,
+                arg_classes,
             ) {
                 Some(RbsInstanceAnswer::Return(ret)) => {
                     return Some(ImplicitSelfAnswer::Rbs(ret));
@@ -262,13 +320,38 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
     ) -> Option<RbsInstanceAnswer> {
+        self.rbs_instance_answer_for_call(
+            core, qual, method, self_receiver, own_def, arg_count, has_block, None,
+        )
+    }
+
+    /// Argument-type-aware twin of [`Self::rbs_instance_answer_for`]
+    /// (rigor-rs#1311).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rbs_instance_answer_for_call(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsInstanceAnswer> {
         // The reference's static refinement answers `__dir__` on any receiver;
         // its type is a nilable refinement, so keep the silent Dynamic decline.
         if method == "__dir__" {
             return Some(RbsInstanceAnswer::Dynamic);
         }
         let answer_for = |definer: &str| {
-            match core.concrete_instance_return_for(definer, method, arg_count, has_block) {
+            match core.concrete_instance_return_for_call(
+                definer,
+                method,
+                arg_count,
+                has_block,
+                arg_classes,
+            ) {
                 Some(ret) => RbsInstanceAnswer::Return(ret),
                 None => RbsInstanceAnswer::Dynamic,
             }
