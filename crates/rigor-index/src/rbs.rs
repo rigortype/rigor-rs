@@ -4427,23 +4427,22 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&'static str> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&ret) = entry.block_returns.get(method) {
-                    return Some(ret);
-                }
-            }
-        }
+        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
+        // alias both outrank anything a LATER ancestor defines (Kernel#select
+        // must not shadow Enumerable's alias select find_all on a Range).
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_block_return_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.classes.get(anc) else {
+                continue;
+            };
+            if entry.methods.contains_key(method) {
+                // First definer: its slot is the only admissible answer.
+                return entry.block_returns.get(method).copied();
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.lookup_block_return_on_chain(chain, old, depth + 1);
             }
         }
         None
@@ -5155,24 +5154,20 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<(&'static str, &'static str)> {
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&ret) = entry.block_returns.get(method) {
-                    return Some((anc, ret));
-                }
-            }
-        }
+        // MRO order, matching `lookup_block_return_on_chain`: a direct
+        // definition or alias on an earlier ancestor outranks a later one.
         if depth >= 16 {
             return None;
         }
         for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.qualified_block_return_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.qualified.get(anc) else {
+                continue;
+            };
+            if entry.methods.contains_key(method) {
+                return entry.block_returns.get(method).map(|&ret| (anc, ret));
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.qualified_block_return_on_chain(chain, old, depth + 1);
             }
         }
         None
@@ -5284,25 +5279,21 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&[OverloadSignature]> {
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(ov) = entry.method_overloads.get(method) {
-                    return Some(ov.as_slice());
-                }
-            }
-        }
+        // Walk in Ruby MRO order: an ancestor's direct overloads or alias both
+        // outrank a later ancestor's direct definition (Kernel#select must not
+        // shadow Enumerable's alias select find_all on a Range).
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) =
-                        self.qualified_lookup_overloads_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.qualified.get(anc) else {
+                continue;
+            };
+            if let Some(ov) = entry.method_overloads.get(method) {
+                return Some(ov.as_slice());
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.qualified_lookup_overloads_on_chain(chain, old, depth + 1);
             }
         }
         None

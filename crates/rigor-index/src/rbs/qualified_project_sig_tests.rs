@@ -69,3 +69,32 @@ fn memberless_project_class_tracks_surface_and_authorship() {
     assert_eq!(idx.memberless_project_superclass("Full::Klass"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1273 — the qualified overload lookup walks the ancestor chain in
+/// Ruby MRO order, so `Enumerable`'s `alias select find_all` (earlier in the
+/// chain) wins over `Kernel#select` (later, with a required positional).
+#[test]
+fn qualified_overload_lookup_walks_mro_order() {
+    let dir = std::env::temp_dir().join("rigor_qual_overload_mro_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("n.rbs"),
+        "module N\n  class R\n    include Enumerable[Integer]\n    def each: () { (Integer) -> void } -> void\n  end\nend\n",
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    if !idx.knows_qualified_class("N::R") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // stub fallback.
+    }
+    let ov = idx
+        .qualified_method_overloads("N::R", "select")
+        .expect("N::R#select resolves through Enumerable");
+    assert!(
+        ov.iter().all(|o| o.required_positionals.is_empty()),
+        "MRO must reach Enumerable's alias find_all, not Kernel#select: {ov:?}"
+    );
+    assert!(ov.iter().any(|o| o.block_required));
+    let _ = std::fs::remove_dir_all(&dir);
+}

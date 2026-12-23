@@ -203,10 +203,15 @@ fn kernel_array_and_rand_type() {
         let t = typer.type_of(&ast, call_id, &env, &mut i);
         rigor_types::describe(&i, t)
     };
-    // Tuple identity / nil collapse / scalar wrap / nominal fallback.
-    assert_eq!(ty(b"Array([1, 2])\n"), "Tuple[Constant[1], Constant[2]]");
-    assert_eq!(ty(b"Array(nil)\n"), "Tuple[]");
-    assert_eq!(ty(b"Array(5)\n"), "Tuple[Constant[5]]");
+    // `Array(v)` is always `Nominal[Array, [element]]` (reference
+    // `try_array` -> `element_type_of`): a Tuple contributes the union of
+    // its elements, nil contributes bot, and a scalar wraps as its element.
+    assert_eq!(
+        ty(b"Array([1, 2])\n"),
+        "Class<4>[Constant[1] | Constant[2]]"
+    );
+    assert_eq!(ty(b"Array(nil)\n"), "Class<4>[bot]");
+    assert_eq!(ty(b"Array(5)\n"), "Class<4>[Constant[5]]");
     // An UNTYPED argument declines since #521 (both `Array` overloads match
     // and their returns differ) — the nominal `Class<4>` this row asserted
     // before the re-pin was the retracted pin.
@@ -214,8 +219,7 @@ fn kernel_array_and_rand_type() {
     // …but a REBOUND local is typed on the REFERENCE, so the decline must
     // not reach it and the nominal fallback stands. (rigor-rs's own env is
     // empty inside a method body — see `arg_reach` — so the
-    // answer here is the nominal `Class<4>`, not the Tuple the reference
-    // sees; that gap is older than this slice.)
+    // answer here is the nominal `Class<4>`; that gap is older than this slice.)
     assert_eq!(ty(b"def f(c)\n  c = [1, 2]\n  Array(c)\nend\n"), "Class<4>");
     // #1021: a CONDITIONAL rebind leaves the parameter reachable — the
     // reference's `Dynamic[top] | [1, 2]` is imprecise and declines too.
