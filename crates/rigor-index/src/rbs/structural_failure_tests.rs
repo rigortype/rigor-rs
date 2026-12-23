@@ -1501,6 +1501,58 @@ fn interface_self_type_shared_memo_is_order_independent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1301: a namespaced `Object` / `Kernel` / `Comparable` declared as a
+/// module merges into the short-key leaf entry, where it can form a
+/// self-type/self-include cycle that exists in neither real definition. The
+/// short surface must not read that `None` as present: core receivers still
+/// witness absence (so `call.undefined-method` fires), and `String` still
+/// witnesses absence (so `call.possible-nil-receiver` stays silent on a
+/// nilable `String`). A genuine top-level cycle still declines conservatively.
+#[test]
+fn namespaced_core_module_merge_keeps_core_witnesses() {
+    let (idx, dir) = load(
+        "namespaced_core_merge_cycle",
+        "module App1\n  module Helpers\n  end\n  class Object\n    include Helpers\n  end\nend\n\
+         module App2\n  module Helpers\n  end\n  module Kernel\n    include Helpers\n  end\nend\n\
+         module App3\n  module Comparable\n    include ::Comparable\n  end\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "Hash",
+        "Symbol",
+        "Float",
+        "Range",
+        "NilClass",
+        "StandardError",
+    ] {
+        assert!(
+            !idx.class_has_method(class, "zork"),
+            "{class}: short-key witness must fire"
+        );
+        assert!(
+            !idx.qualified_class_has_method(class, "zork"),
+            "{class}: qualified witness must fire"
+        );
+    }
+    assert!(idx.class_has_method("String", "upcase"));
+    assert!(idx.qualified_class_has_method("String", "upcase"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: a GENUINE top-level cycle (`module Comparable; include
+    // ::Comparable`) fails the reference's build for String/Integer, so those
+    // witnesses decline while a class outside that chain still fires.
+    let (idx, dir) = load(
+        "reopened_comparable_cycle",
+        "module Comparable\n  include ::Comparable\nend\n",
+    );
+    assert!(idx.class_has_method("String", "zork"), "String build fails on the reference");
+    assert!(idx.class_has_method("Integer", "zork"), "Integer build fails on the reference");
+    assert!(!idx.class_has_method("Array", "zork"), "Array still witnesses absence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1293: an instance `alias` declared in a module whose original
 /// comes from the module's self-type (`module A : K; alias ya y; end`) is
 /// imported into an includer/prepender by RBS's `define_instance`, so

@@ -2829,12 +2829,32 @@ impl CoreData {
         // ancestor chain. Consult the memoised build-instance surface as an
         // additional PRESENT source (the self-type methods themselves are not
         // imported, only the alias names).
-        if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+        //
+        // rigor-rs#1301: consult the QUALIFIED surface for a top-level name.
+        // The short registry merges every same-leaf declaration, so a
+        // namespaced `App::Object` / `App::Comparable` module makes the short
+        // `Object` / `Comparable` entry a module with an implicit-`Object`
+        // self-type (or self-include) cycle that exists in neither real
+        // definition, and `None` there is NOT evidence of a build failure the
+        // reference shares. The qualified entry does not merge leaves; a
+        // `None` from it is a genuine cyclic/unresolvable definition the
+        // reference also fails to build, so only that one stays present. The
+        // short surface remains a positive-only fallback for a short key with
+        // no qualified twin.
+        {
             let mut memo = self.extended_surface_memo.lock().unwrap();
-            match self.short_build_instance_surface(key, &mut memo) {
-                Some(surface) if surface.contains(method) => return true,
-                None => return true,
-                _ => {}
+            if let Some((&qkey, _)) = self.qualified.get_key_value(class_name) {
+                match self.qualified_build_instance_surface(qkey, &mut memo) {
+                    Some(surface) if surface.contains(method) => return true,
+                    None => return true,
+                    _ => {}
+                }
+            } else if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+                if let Some(surface) = self.short_build_instance_surface(key, &mut memo) {
+                    if surface.contains(method) {
+                        return true;
+                    }
+                }
             }
         }
         // Not found across the chain. Only witness absence if the chain is
