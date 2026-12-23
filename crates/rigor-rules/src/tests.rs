@@ -1933,10 +1933,79 @@ fn singleton_fold_withhold_regressions_issue_1318() {
             "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = compute if $x\n  end\nend\nclass Foo\n  include B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
             CALL_POSSIBLE_NIL_RECEIVER,
         ),
+        // PR #1327 round 1: nested eval receivers must qualify via
+        // `eval_constant_receiver_prefix` (declared-name walk), not the
+        // last segment / self-reopen shortcut alone.
+        (
+            "nested eval class_eval define_method",
+            "module M\n  module P\n    def helper = true\n  end\n  P.class_eval do\n    define_method(:helper) { false }\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested eval class_eval alias_method",
+            "module M\n  module P\n    def helper = true\n    def other = false\n  end\n  P.class_eval do\n    alias_method :helper, :other\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested eval class_eval alias",
+            "module M\n  module P\n    def helper = true\n    def other = false\n  end\n  P.class_eval do\n    alias helper other\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested eval class_eval def_delegator",
+            "module M\n  module P\n    def helper = true\n  end\n  P.class_eval do\n    extend Forwardable\n    def_delegator :@x, :helper\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "compact N::P.module_eval inside M",
+            "module M\n  module N\n    module P\n      def helper = true\n    end\n  end\n  N::P.module_eval do\n    define_method(:helper) { false }\n  end\n  class Foo\n    extend N::P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested class Foo.class_eval define_method",
+            "module M\n  class Foo\n    def helper = true\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  Foo.class_eval do\n    define_method(:helper) { nil }\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested class Foo.class_eval alias_method",
+            "module M\n  class Foo\n    def helper = true\n    def other = false\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  Foo.class_eval do\n    alias_method :helper, :other\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "inherited Base.class_eval define_method",
+            "module M\n  class Base\n    def helper = true\n  end\n  class Foo < Base\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  Base.class_eval do\n    define_method(:helper) { nil }\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "ClassMethods.module_eval after module ClassMethods via extend",
+            "module M\n  module ClassMethods\n    def helper = true\n  end\n  ClassMethods.module_eval do\n    define_method(:helper) { false }\n  end\nend\nclass Foo\n  extend M::ClassMethods\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "included P.class_eval define_method",
+            "module M\n  module P\n    def helper = true\n  end\n  class Foo\n    include P\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  P.class_eval do\n    define_method(:helper) { nil }\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
     ];
     for (label, src, rule) in cases {
         let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
         assert_eq!(ids, [rule], "{label}: {src}");
+    }
+    // Inverse: a later define_method that replaces a nil def must not
+    // emit a port-only undefined-method (the original def is superseded).
+    let silent = [
+        (
+            "nested class Foo.class_eval inverse",
+            "module M\n  class Foo\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  Foo.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+        ),
+        (
+            "nested eval class_eval inverse",
+            "module M\n  module P\n    def helper = nil\n  end\n  P.class_eval do\n    define_method(:helper) { 1 }\n  end\n  class Foo\n    extend P\n    def self.m\n      helper.foo\n    end\n  end\nend\n",
+        ),
+    ];
+    for (label, src) in silent {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert!(ids.is_empty(), "{label}: {src} -> {ids:?}");
     }
 }
 

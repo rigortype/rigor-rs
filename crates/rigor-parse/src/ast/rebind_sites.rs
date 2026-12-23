@@ -28,6 +28,7 @@ use crate::ruby_prism::{self, Node as PrismNode, Visit};
 use super::constant_path;
 use super::constant_string;
 use super::definitions::{literal_symbol_or_string_name, visibility_call_parts};
+use super::name_trie::NameTrie;
 
 /// The receiver of a block call as the rule needs it to ask whether the
 /// callee resolves on it (the reference's `Dispatch.resolves_on_receiver?`).
@@ -293,9 +294,12 @@ struct Frame {
     /// The owner's last constant segment, `None` for an owner the walk
     /// cannot name (`class << obj`), `Some("<toplevel>")` at the top.
     owner: Option<String>,
-    /// The LEXICAL qualified owner prefix (for qualifying nested
-    /// declarations), `None` at the top level or under an unnameable cref.
-    qual_owner: Option<String>,
+    /// The LEXICAL declaration prefix (one element per `class`/`module`
+    /// keyword, matching `Source::ConstantPath.declaration_prefix`), `None`
+    /// at the top level or under an unnameable cref. Compact headers stay
+    /// one element (`["M::N"]`), so `eval_const_prefix`'s nesting walk
+    /// does not invent a `M` rung.
+    qual_owner: Option<Vec<String>>,
     /// The qualified owner a `def` / non-`def` definer here files its
     /// supersede bookkeeping under (`supersede_def_nodes`'s
     /// `qualified_prefix`; an eval block re-anchors it on its receiver).
@@ -311,7 +315,9 @@ struct Frame {
     uncertain: bool,
 }
 
-struct Walk {
+struct Walk<'d> {
+    /// The file's declared-constant oracle (`AncestryFacts::declared_names`).
+    declared: &'d NameTrie,
     out: RebindFacts,
     bodies: Vec<((usize, usize), Option<u32>)>,
     heredocs: Vec<(usize, usize, usize)>,
@@ -351,7 +357,7 @@ struct Walk {
     superseded: HashSet<(String, String)>,
 }
 
-impl Walk {
+impl<'d> Walk<'d> {
     fn add_site(&mut self, site: RebindSite) -> u32 {
         self.out.sites.push(site);
         (self.out.sites.len() - 1) as u32
@@ -396,7 +402,7 @@ impl Walk {
         &mut self,
         n: &PrismNode<'_>,
         owner: Option<String>,
-        qual_owner: Option<String>,
+        qual_owner: Option<Vec<String>>,
         singleton: bool,
         body: Option<PrismNode<'_>>,
     ) {
@@ -407,7 +413,11 @@ impl Walk {
         let vis_owner = if singleton { None } else { owner.clone() };
         let parent_qual = self.frames.last().and_then(|f| f.qual_owner.clone());
         let lexical_qual = if singleton { parent_qual } else { qual_owner.clone() };
-        let supersede_owner = if singleton { None } else { qual_owner };
+        let supersede_owner = if singleton {
+            None
+        } else {
+            qual_owner.map(|p| p.join("::")).filter(|s| !s.is_empty())
+        };
         self.frames.push(Frame {
             owner,
             qual_owner: lexical_qual,
@@ -423,36 +433,43 @@ impl Walk {
         self.frames.pop();
     }
 
-    /// The lexical qualified name a `class` / `module` header opens,
+    /// The lexical declaration prefix a `class` / `module` header opens,
     /// resolved from the enclosing declaration prefix
-    /// (`Source::ConstantPath.declaration_prefix`).
-    fn qualified_declaration(&self, path: &PrismNode<'_>) -> Option<String> {
-        let outer: Vec<String> = self
+    /// (`Source::ConstantPath.declaration_prefix`). Compact headers stay
+    /// one element so the eval-receiver walk matches `eval_const_prefix`.
+    fn qualified_declaration(&self, path: &PrismNode<'_>) -> Option<Vec<String>> {
+        let outer: &[String] = self
             .frames
             .last()
             .and_then(|f| f.qual_owner.as_deref())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.split("::").map(str::to_string).collect())
-            .unwrap_or_default();
-        constant_path::declaration_prefix(&outer, path).map(|p| p.join("::"))
+            .unwrap_or(&[]);
+        constant_path::declaration_prefix(outer, path)
     }
 
-    /// The qualified owner an eval-block receiver names: the written
-    /// constant path, except that a self-reopen (`class K; K.class_eval`)
-    /// resolves to the enclosing lexical owner.
+    /// The qualified owner an eval-block receiver names —
+    /// `eval_constant_receiver_prefix` / `eval_const_prefix`. A `::`-rooted
+    /// receiver names the top level; a receiver spelling the lexically
+    /// enclosing class keeps that prefix; otherwise the first
+    /// `<nesting>::<head>` `AncestryFacts::declared_names` answers,
+    /// innermost first, wins — falling back to the name as written. A
+    /// naive walk of every frame's joined `qual_owner` is not a substitute:
+    /// compact headers must not invent a parent-segment rung
+    /// (`ClassMethods.module_eval` after `module ClassMethods`).
     fn eval_receiver_owner(&self, receiver: &PrismNode<'_>, last: &str) -> Option<String> {
         let Some(rendered) = constant_path::qualified_name_or_nil(receiver) else {
             return Some(last.to_string());
         };
-        if constant_path::rooted(receiver) {
-            return Some(rendered);
-        }
-        if let Some(parent) = self.frames.last().and_then(|f| f.qual_owner.as_deref()) {
-            if parent == rendered || parent.rsplit("::").next() == Some(rendered.as_str()) {
-                return Some(parent.to_string());
-            }
-        }
-        Some(rendered)
+        let lexical: &[String] = self
+            .frames
+            .last()
+            .and_then(|f| f.qual_owner.as_deref())
+            .unwrap_or(&[]);
+        Some(eval_const_prefix(
+            &rendered,
+            constant_path::rooted(receiver),
+            lexical,
+            self.declared,
+        ))
     }
 
     /// One certain visibility write — the events a replacer's `settled`
@@ -549,7 +566,7 @@ impl Walk {
     }
 }
 
-impl<'pr> Visit<'pr> for Walk {
+impl<'pr, 'd> Visit<'pr> for Walk<'d> {
     fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
         for s in node.statements().body().iter() {
             self.direct.insert(span_of_node(&s));
@@ -1025,6 +1042,36 @@ fn superseded_names(n: &PrismNode<'_>) -> Vec<String> {
     Vec::new()
 }
 
+/// `eval_constant_receiver_prefix` / the infer crate's `eval_const_prefix`.
+/// Returns the joined qualified owner. `lexical` is the declaration-level
+/// prefix (compact headers as one element), matching
+/// `lexical_nesting_for_prefix`.
+fn eval_const_prefix(
+    rendered: &str,
+    rooted: bool,
+    lexical: &[String],
+    declared: &NameTrie,
+) -> String {
+    let segments: Vec<&str> = rendered.split("::").collect();
+    if rooted || lexical.is_empty() {
+        return rendered.to_string();
+    }
+    if lexical.last().map(String::as_str) == Some(rendered) {
+        return lexical.join("::");
+    }
+    for n in (1..=lexical.len()).rev() {
+        let entry = lexical[..n].join("::");
+        let candidate = format!("{entry}::{}", segments[0]);
+        if declared.contains(&candidate) {
+            if segments.len() == 1 {
+                return candidate;
+            }
+            return format!("{candidate}::{}", segments[1..].join("::"));
+        }
+    }
+    rendered.to_string()
+}
+
 fn last_segment(path: &PrismNode<'_>) -> Option<String> {
     if let Some(c) = path.as_constant_read_node() {
         return Some(constant_string(c.name().as_slice()));
@@ -1120,8 +1167,9 @@ impl<'pr> Visit<'pr> for Escape {
     }
 }
 
-pub(crate) fn collect(root: &PrismNode<'_>) -> RebindFacts {
+pub(crate) fn collect(root: &PrismNode<'_>, declared: &NameTrie) -> RebindFacts {
     let mut w = Walk {
+        declared,
         out: RebindFacts::default(),
         bodies: Vec::new(),
         heredocs: Vec::new(),
