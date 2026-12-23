@@ -1805,8 +1805,14 @@ fn rbs_ancestors(core: &CoreIndex, class_name: &str) -> Vec<String> {
     names
 }
 
+/// Whether `cand` is a class or module the loaded RBS declares — bundled or
+/// project `sig/` (`Rigor::Reflection.rbs_class_known?`).
+fn rbs_known_candidate(core: &CoreIndex, cand: &str) -> bool {
+    core.knows_qualified_class(cand) || (!cand.contains("::") && core.knows_toplevel_class(cand))
+}
+
 /// Whether some lexical candidate of `raw` (written from `from`) is a class or
-/// module the bundled RBS declares.
+/// module the loaded RBS declares.
 fn rbs_knows_candidate(core: &CoreIndex, from: &str, raw: &str) -> bool {
     let raw = raw.strip_prefix("::").unwrap_or(raw);
     let segments: Vec<&str> = from.split("::").collect();
@@ -1816,7 +1822,7 @@ fn rbs_knows_candidate(core: &CoreIndex, from: &str, raw: &str) -> bool {
         } else {
             format!("{}::{}", segments[..i].join("::"), raw)
         };
-        core.knows_qualified_class(&cand) || (!cand.contains("::") && core.knows_toplevel_class(&cand))
+        rbs_known_candidate(core, &cand)
     })
 }
 
@@ -3006,8 +3012,7 @@ impl SourceIndex {
                 }
                 None => {
                     if !hook_only
-                        && (external_may_define(core, &from, &raw, method, true)
-                            || (open && !rbs_knows_candidate(core, &from, &raw)))
+                        && self.external_may_answer(core, &from, &raw, method, open)
                     {
                         return true;
                     }
@@ -3183,15 +3188,57 @@ impl SourceIndex {
         false
     }
 
-    /// `external_may_answer?` for an entry written `raw` from `from`.
+    /// Whether a lexical candidate is still a project entry on the
+    /// reference's `ResolutionChain` (`known_user_class?`): a known user (a
+    /// superclass, method, visibility or include row), a `def` node, a
+    /// discovered/macro method key, or an include edge under it.
+    fn candidate_project_entry(&self, cand: &str) -> bool {
+        self.known_user(cand)
+            || self.ancestry.def_owners.contains(cand)
+            || self.discovered_methods.contains_key(cand)
+            || self.ancestry.include_listed.contains_key(cand)
+    }
+
+    /// `external_may_answer?` for an entry written `raw` from `from`: an
+    /// external no project class resolves to still answers through any
+    /// candidate's RBS method table, macro-named slot, or open surface
+    /// (`open_extend?`: a project module's hook evidence, a concern, or an
+    /// extended module closure — a module declared only in project `sig/`
+    /// keeps its `def Q.included` hook evidence here). A candidate that is
+    /// still a project entry (`candidate_project_entry`: a project-`sig/`-only
+    /// module with its own `def`s or a `define_method`) is read like the
+    /// project-entry branch — RBS-known answers only from the discovered/core
+    /// method tables, otherwise from its instance records, macros and open
+    /// hook — but without `chain_answers?`'s `method_missing` check or a walk
+    /// of the entry's own include edges. Only an external no candidate
+    /// declares is opaque under `open`. Shared by the instance and singleton
+    /// mixin walks.
     fn external_may_answer(&self, core: &CoreIndex, from: &str, raw: &str, method: &str, open: bool) -> bool {
         if external_may_define(core, from, raw, method, true) {
             return true;
         }
-        if let Some(q) = self.resolve_override_ancestor(from, raw) {
-            return self.macro_named(&q, method) || (open && self.open_extend(core, &q));
+        let candidates = self.lexical_candidates(from, raw);
+        let answers = |c: &str| {
+            if self.candidate_project_entry(c) {
+                if rbs_known_candidate(core, c) {
+                    self.discovered_methods.get(c).is_some_and(|m| m.contains(method))
+                        || core.qualified_class_has_method(c, method)
+                } else {
+                    self.instance_records(c, method)
+                        || self.macro_named(c, method)
+                        || (open && (self.hook_capable(c) || self.open_extend(core, c)))
+                }
+            } else {
+                self.macro_named(c, method) || (open && self.open_extend(core, c))
+            }
+        };
+        if candidates.iter().any(|c| answers(c)) {
+            return true;
         }
-        open && !rbs_knows_candidate(core, from, raw)
+        open
+            && !candidates
+                .iter()
+                .any(|c| self.discovered_classes.contains(c) || rbs_known_candidate(core, c))
     }
 
     /// Upstream v0.4.6 (#2269 / #2094, `RbsReceiverSurface.singleton_mixin_may_answer?`)
