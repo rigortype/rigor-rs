@@ -388,27 +388,7 @@ impl SourceIndex {
     /// into the extender's own singleton), then the SUPERCLASS chain alone —
     /// an `include`d module's `def self.x` is not callable on the includer.
     fn resolve_singleton_slot(&self, qual: &str, method: &str) -> Option<(String, DefKind)> {
-        let mut current = qual.to_string();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut visited = 0usize;
-        loop {
-            if !seen.insert(current.clone()) {
-                return None;
-            }
-            visited += 1;
-            if visited > OVERRIDE_ANCESTOR_WALK_LIMIT {
-                return None;
-            }
-            if self.owner_defines(&current, method, DefKind::Singleton) {
-                return Some((current, DefKind::Singleton));
-            }
-            for ext in self.extended_names(&current) {
-                if self.owner_defines(&ext, method, DefKind::Instance) {
-                    return Some((ext, DefKind::Instance));
-                }
-            }
-            current = self.project_superclass(&current)?;
-        }
+        self.resolve_singleton_definer(qual, method)
     }
 
     // -----------------------------------------------------------------------
@@ -1003,6 +983,7 @@ pub(crate) fn walk_fold_defs(
                 written.clone()
             };
             let child_written = child_written.push(name.clone());
+            let is_module = matches!(ast.get(node), Node::ModuleDef { .. });
             for &child in body {
                 match ast.get(child) {
                     // `class << <operand>` — its `def`s file on the
@@ -1072,6 +1053,29 @@ pub(crate) fn walk_fold_defs(
                             }
                         }
                     }
+                    // The synthetic modules a concern's blocks define on:
+                    // `class_methods do; def x = …` ⇒ `Owner::ClassMethods`,
+                    // `included do; def self.x = …` ⇒ `Owner::<included>`
+                    // (#2986/#3005). The reference's literal fold reads the
+                    // def nodes filed on those synthetic owners.
+                    Node::Call { receiver: None, method, block_body, .. }
+                        if is_module
+                            && !block_body.is_empty()
+                            && matches!(
+                                method.as_str(),
+                                "class_methods" | "included" | "prepended"
+                            ) =>
+                    {
+                        let (owner, mode) = if method == "class_methods" {
+                            (format!("{qualified}::ClassMethods"), SyntheticBlockDefs::ClassMethods)
+                        } else {
+                            (
+                                format!("{qualified}::<{method}>"),
+                                SyntheticBlockDefs::IncludedBlock,
+                            )
+                        };
+                        walk_synthetic_block_fold_defs(ast, block_body, &owner, mode, out);
+                    }
                     _ => {}
                 }
             }
@@ -1080,6 +1084,109 @@ pub(crate) fn walk_fold_defs(
             }
         }
         _ => {}
+    }
+}
+
+/// Which synthetic concern-block owner a fold-def walk is collecting for.
+#[derive(Clone, Copy)]
+enum SyntheticBlockDefs {
+    /// `class_methods do … end` ⇒ `Owner::ClassMethods`, receiverless defs.
+    ClassMethods,
+    /// `included do … end` / `prepended do … end` ⇒ `Owner::<hook>`,
+    /// `def self.x` (and receiverless defs in `class << self`).
+    IncludedBlock,
+}
+
+/// Walks a concern block body like the reference's
+/// `record_class_methods_block` / `record_hook_block_singleton_defs`,
+/// capturing the defs it files on the synthetic owner (`Owner::ClassMethods`,
+/// `Owner::<included>`). Stops at a nested def, class, module or
+/// `class << self` body the way `CONCERN_BLOCK_STOPS` does.
+fn walk_synthetic_block_fold_defs(
+    ast: &LoweredAst,
+    ids: &[NodeId],
+    owner: &str,
+    mode: SyntheticBlockDefs,
+    out: &mut Vec<HarvestedFoldDef>,
+) {
+    for &id in ids {
+        let node = ast.get(id);
+        match node {
+            Node::Definition {
+                is_singleton_class: true,
+                body: sclass_body,
+                ..
+            } => {
+                if matches!(mode, SyntheticBlockDefs::IncludedBlock) {
+                    for &child in sclass_body {
+                        if let Node::Definition {
+                            name: Some(method),
+                            singleton_name: None,
+                            receiver_def_name: None,
+                            body: def_body,
+                            has_explicit_return,
+                            param_shape,
+                            ..
+                        } = ast.get(child)
+                        {
+                            if let Some(&tail) = def_body.last() {
+                                out.push(HarvestedFoldDef {
+                                    owner: owner.to_string(),
+                                    method: method.clone(),
+                                    kind: DefKind::Instance,
+                                    tail: capture_fold_tail(ast, tail, 0),
+                                    has_explicit_return: *has_explicit_return,
+                                    arity: fold_arity(param_shape),
+                                    params: param_shape.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Node::Definition {
+                name,
+                singleton_name,
+                receiver_def_name,
+                body: def_body,
+                has_explicit_return,
+                param_shape,
+                ..
+            } => {
+                let method = match mode {
+                    SyntheticBlockDefs::ClassMethods
+                        if receiver_def_name.is_none() && singleton_name.is_none() =>
+                    {
+                        name.clone()
+                    }
+                    SyntheticBlockDefs::IncludedBlock
+                        if receiver_def_name.is_none() && name.is_none() =>
+                    {
+                        singleton_name.clone()
+                    }
+                    _ => None,
+                };
+                if let Some(method) = method {
+                    if let Some(&tail) = def_body.last() {
+                        out.push(HarvestedFoldDef {
+                            owner: owner.to_string(),
+                            method,
+                            kind: DefKind::Instance,
+                            tail: capture_fold_tail(ast, tail, 0),
+                            has_explicit_return: *has_explicit_return,
+                            arity: fold_arity(param_shape),
+                            params: param_shape.clone(),
+                        });
+                    }
+                }
+            }
+            Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+            _ => {
+                let mut children = Vec::new();
+                super::def_attribution::def_walk_children(node, &mut children);
+                walk_synthetic_block_fold_defs(ast, &children, owner, mode, out);
+            }
+        }
     }
 }
 

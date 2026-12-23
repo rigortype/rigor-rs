@@ -151,6 +151,14 @@ pub struct AncestryFacts {
     /// records_hook?` counts either side and the envelope table, so the
     /// open-surface `hook_capable` reader also asks this table.
     pub hook_owners: Vec<String>,
+    /// Owners with a receiverless instance `def` of a mixin hook (the
+    /// extends fold's source: `fold_extends_into_singleton_tables` copies a
+    /// module's INSTANCE def nodes onto its extender's singleton, so
+    /// `hook_capable` reads them through `extend` too).
+    pub instance_hook_def_owners: Vec<String>,
+    /// Owners with a receiverless instance `def method_missing` (the
+    /// extends fold's `singleton_hook?` source).
+    pub instance_method_missing_owners: Vec<String>,
     pub direct_mixins: Vec<(String, bool, Vec<String>)>,
     /// rigor-rs#905 — every instance-side `include`/`prepend` edge the
     /// census records, in write order: `direct_mixins`, the named half of
@@ -742,6 +750,10 @@ const ALL_HOOKS: [&str; 7] = [
     "prepend_features",
 ];
 
+fn recv_self_in_singleton(node: &ruby_prism::DefNode<'_>, singleton: bool) -> bool {
+    singleton && node.receiver().is_some_and(|r| r.as_self_node().is_some())
+}
+
 fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
     let l = n.location();
     (l.start_offset(), l.end_offset())
@@ -1291,6 +1303,11 @@ struct Census<'pr> {
     /// (`record_concern_class_methods`) — `None` for a `class` body, a
     /// module's `Some(ConcernCtx)` otherwise.
     concern_stack: Vec<Option<ConcernCtx>>,
+    /// Inside a literal-target `refine(Const) { … }` block of a module (or
+    /// top level), whose `def`s the reference files in the refinement table
+    /// and nowhere else. Hook evidence there must not open the module's
+    /// class tables (rigor-rs#1294).
+    refine_depth: usize,
 }
 
 /// One `included`/`prepended` hook body being walked.
@@ -1310,6 +1327,9 @@ struct HookCtx {
 struct ConcernCtx {
     concern: bool,
     class_methods: bool,
+    /// Hook extends found in `included do` / `prepended do` blocks, flushed
+    /// only when the module body turns out to be a concern.
+    pending_hooks: Vec<(HookExtendKind, Vec<String>)>,
 }
 
 /// The Forwardable modules a lexical class body has extended so far.
@@ -1447,6 +1467,29 @@ impl<'pr> Census<'pr> {
             .collect();
         out.push(raw.to_string());
         out
+    }
+
+    /// Whether a literal-target `refine` at this position is the reference's
+    /// `record_literal_target_refine` arm: a module body's own `refine`, or a
+    /// top-level one, never a class body's DSL (`class_body_refine?`).
+    fn refine_targets_here(&self) -> bool {
+        self.concern_stack.last().is_none_or(|ctx| ctx.is_some())
+    }
+
+    /// Record `owner`'s hook evidence unless inside a literal-target refine
+    /// body (whose `def`s never reach the class tables).
+    fn note_hook_owner(&mut self, owner: &str) {
+        if self.refine_depth == 0 && !self.out.hook_owners.iter().any(|o| o == owner) {
+            self.out.hook_owners.push(owner.to_string());
+        }
+    }
+
+    fn note_hook_owners(&mut self, owners: &[String]) {
+        if self.refine_depth == 0 {
+            for owner in owners {
+                self.note_hook_owner(owner);
+            }
+        }
     }
 
     /// `qualified_prefix.join("::") + name` for the declared-name scan —
@@ -1875,12 +1918,15 @@ impl<'pr> Census<'pr> {
         // explicit nested `module ClassMethods` resolves against its own
         // override entry).
         let ctx = self.concern_stack.pop().flatten();
-        if ctx.is_some_and(|c| c.concern) {
+        if let Some(ctx) = ctx.filter(|c| c.concern) {
             self.out.hook_extends.push((
-                qualified,
+                qualified.clone(),
                 HookExtendKind::ConstGet,
                 vec!["ClassMethods".to_string()],
             ));
+            for (hook, targets) in ctx.pending_hooks {
+                self.out.hook_extends.push((qualified.clone(), hook, targets));
+            }
         }
         self.concern_stack = saved_concern;
         self.prefix = saved_prefix;
@@ -2345,17 +2391,37 @@ impl<'pr> Census<'pr> {
         if singleton_class_named_call(&name, &args) {
             // `record_singleton_class_names` files a `[:singleton, name]`
             // envelope for each literal name the call rewrites; a hook name
-            // there is `SingletonHookDecline.records_hook?` evidence.
-            let first_only = matches!(name.as_str(), "alias_method" | "define_method");
-            for (i, a) in args.iter().enumerate() {
-                if first_only && i > 0 {
-                    continue;
-                }
-                if let Some(lit) = super::definitions::literal_symbol_or_string_name(a) {
-                    if ALL_HOOKS.contains(&lit.as_str()) {
-                        self.out.hook_owners.extend(owner.iter().cloned());
+            // there is `SingletonHookDecline.records_hook?` evidence. An
+            // `attr_writer :x` rewrites only `x=` (#1936).
+            let names: Vec<String> = match name.as_str() {
+                "alias_method" | "define_method" => args
+                    .first()
+                    .and_then(super::definitions::literal_symbol_or_string_name)
+                    .into_iter()
+                    .collect(),
+                "remove_method" => args
+                    .iter()
+                    .filter_map(super::definitions::literal_symbol_or_string_name)
+                    .collect(),
+                "attr_reader" | "attr_writer" | "attr_accessor" => {
+                    let mut names = Vec::new();
+                    for base in args
+                        .iter()
+                        .filter_map(super::definitions::literal_symbol_or_string_name)
+                    {
+                        if name != "attr_writer" {
+                            names.push(base.clone());
+                        }
+                        if name != "attr_reader" {
+                            names.push(format!("{base}="));
+                        }
                     }
+                    names
                 }
+                _ => Vec::new(),
+            };
+            if names.iter().any(|lit| ALL_HOOKS.contains(&lit.as_str())) {
+                self.note_hook_owners(&owner);
             }
             if self.is_direct(n) {
                 return;
@@ -2383,6 +2449,16 @@ impl<'pr> Census<'pr> {
                     return;
                 }
             }
+        }
+        // `singleton_class_rewrite_tainted?`'s `accumulator.taint(owner,
+        // :extend, unnamed: unnamed_singleton_include?(node))` — the
+        // unpositioned singleton-side mark the open-surface readers read.
+        let unnamed_include = matches!(name.as_str(), "include" | "prepend")
+            && args.iter().any(opaque_mixin_argument);
+        if unnamed_include {
+            self.unnamed(owner.clone(), MixinSide::Extend);
+        } else {
+            self.wildcard(owner.clone(), MixinSide::Extend);
         }
         self.out.singleton_mixins.push((owner, vec![WILDCARD.to_string()]));
     }
@@ -2412,8 +2488,8 @@ impl<'pr> Census<'pr> {
                     if !self.out.macro_names.contains(&pair) {
                         self.out.macro_names.push(pair);
                     }
-                    if ALL_HOOKS.contains(&lit.as_str()) {
-                        self.out.hook_owners.push(o.clone());
+                    if ALL_HOOKS.contains(&lit.as_str()) && self.refine_depth == 0 {
+                        self.note_hook_owner(o);
                     }
                 }
             }
@@ -2526,6 +2602,106 @@ fn hook_block_def_names(body: &PrismNode<'_>) -> Option<Vec<String>> {
     } else {
         None
     }
+}
+
+/// The first required parameter of a block, when it has one (`b` in
+/// `define_singleton_method(:included) { |b| b.extend(X) }`).
+fn hook_block_parameter(block: &ruby_prism::BlockNode<'_>) -> Option<String> {
+    let params = block
+        .parameters()
+        .and_then(|p| p.as_block_parameters_node())
+        .and_then(|p| p.parameters())?;
+    let first = params.requireds().iter().next()?.as_required_parameter_node()?;
+    Some(constant_string(first.name().as_slice()))
+}
+
+/// Scans a hook block's body for mixin calls on the includer — a
+/// receiverless `extend` in an `included do` block, or `param.extend` in a
+/// `define_singleton_method(:included)` block — returning the named
+/// constant targets and whether any call opens the hook (non-constant /
+/// nested / sent / singleton_class / eval reshape). The reference's
+/// `scan_hook_body` + `hook_singleton_reshape?`; a concern block passes only
+/// `send_extend?` (`record_concern_hook_block`), not the reshape arm.
+fn scan_hook_block_extends(
+    body: &PrismNode<'_>,
+    param: Option<&str>,
+    allow_reshape: bool,
+) -> (Vec<String>, bool) {
+    let target = |recv: Option<&PrismNode<'_>>| match param {
+        Some(name) => recv
+            .and_then(|r| r.as_local_variable_read_node())
+            .is_some_and(|lv| constant_string(lv.name().as_slice()) == name),
+        None => recv.is_none_or(|r| r.as_self_node().is_some()),
+    };
+    let direct: std::collections::HashSet<(usize, usize)> = body
+        .as_statements_node()
+        .map(|s| s.body().iter().map(|n| span_key(&n)).collect())
+        .unwrap_or_else(|| std::iter::once(span_key(body)).collect());
+    let mut named = Vec::new();
+    let mut open = false;
+    fn walk(
+        node: &PrismNode<'_>,
+        target: &dyn Fn(Option<&PrismNode<'_>>) -> bool,
+        direct: &std::collections::HashSet<(usize, usize)>,
+        allow_reshape: bool,
+        named: &mut Vec<String>,
+        open: &mut bool,
+    ) {
+        if let Some(call) = node.as_call_node() {
+            let name = constant_string(call.name().as_slice());
+            let recv = call.receiver();
+            let args: Vec<PrismNode<'_>> =
+                call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            if name == "extend" && target(recv.as_ref()) {
+                let consts: Vec<Option<String>> = args
+                    .iter()
+                    .map(constant_path::qualified_name_or_nil)
+                    .collect();
+                if !args.is_empty() && consts.iter().all(Option::is_some) {
+                    named.extend(consts.into_iter().flatten());
+                    if !direct.contains(&span_key(node)) {
+                        *open = true;
+                    }
+                } else {
+                    *open = true;
+                }
+            } else {
+                let sent_extend = matches!(name.as_str(), "send" | "public_send" | "__send__")
+                    && args
+                        .first()
+                        .and_then(super::definitions::literal_symbol_or_string_name)
+                        .as_deref()
+                        == Some("extend")
+                    && target(recv.as_ref());
+                let singleton_mixin = allow_reshape
+                    && matches!(name.as_str(), "include" | "prepend")
+                    && recv.as_ref().and_then(|r| r.as_call_node()).is_some_and(|sc| {
+                        constant_string(sc.name().as_slice()) == "singleton_class"
+                            && sc.arguments().is_none()
+                            && target(sc.receiver().as_ref())
+                    });
+                let eval = allow_reshape
+                    && matches!(
+                        name.as_str(),
+                        "class_eval"
+                            | "class_exec"
+                            | "module_eval"
+                            | "module_exec"
+                            | "instance_eval"
+                            | "instance_exec"
+                    )
+                    && target(recv.as_ref());
+                if sent_extend || singleton_mixin || eval {
+                    *open = true;
+                }
+            }
+        }
+        for child in compact_children(node) {
+            walk(&child, target, direct, allow_reshape, named, open);
+        }
+    }
+    walk(body, &target, &direct, allow_reshape, &mut named, &mut open);
+    (named, open)
 }
 
 /// `runs_body_block_once?` (scope_indexer.rb, the extends walk's block
@@ -2895,14 +3071,21 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                     }
                 }
                 if singleton_def {
-                    if ALL_HOOKS.contains(&name.as_str()) {
-                        self.out.dirty_owners.extend(owner.iter().cloned());
-                    }
-                    // `extend_reshapes_instance?` — `extended` / `extend_object`
-                    // on the extended module's singleton is a hook `extend`
-                    // runs.
-                    if ["extended", "extend_object"].contains(&name.as_str()) {
-                        self.out.extend_hook_owners.extend(owner.iter().cloned());
+                    // `def_side` answers nil for `def self.x` inside a
+                    // `class << self` body (it defines on the singleton's own
+                    // singleton), so it records no hook on the enclosing owner.
+                    let real_singleton_def =
+                        !(recv_self_in_singleton(node, self.frame().singleton));
+                    if self.refine_depth == 0 && real_singleton_def {
+                        if ALL_HOOKS.contains(&name.as_str()) {
+                            self.out.dirty_owners.extend(owner.iter().cloned());
+                        }
+                        // `extend_reshapes_instance?` — `extended` / `extend_object`
+                        // on the extended module's singleton is a hook `extend`
+                        // runs.
+                        if ["extended", "extend_object"].contains(&name.as_str()) {
+                            self.out.extend_hook_owners.extend(owner.iter().cloned());
+                        }
                     }
                 } else if node.receiver().is_none() {
                     let key = span_key(&node.as_node());
@@ -2917,12 +3100,26 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                     }
                     if name == "method_missing" {
                         self.out.dirty_owners.extend(owner.iter().cloned());
+                        if self.refine_depth == 0 {
+                            for o in &owner {
+                                if !self.out.instance_method_missing_owners.contains(o) {
+                                    self.out.instance_method_missing_owners.push(o.clone());
+                                }
+                            }
+                        }
                     }
                     // `SingletonHookDecline.records_hook?` counts a hook
                     // `def` on EITHER side: a module's instance
                     // `def inherited` is a hook once extended.
                     if ALL_HOOKS.contains(&name.as_str()) {
-                        self.out.hook_owners.extend(owner.iter().cloned());
+                        self.note_hook_owners(&owner);
+                        if self.refine_depth == 0 {
+                            for o in &owner {
+                                if !self.out.instance_hook_def_owners.contains(o) {
+                                    self.out.instance_hook_def_owners.push(o.clone());
+                                }
+                            }
+                        }
                     }
                     // `INSTANCE_EXTEND_HOOKS` — the instance-side hooks an
                     // `extend` runs on the extended module.
@@ -2941,6 +3138,24 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                                 let owners = self.candidates(&raw);
                                 self.out.extend_hook_owners.extend(owners);
                             }
+                        }
+                    }
+                }
+            }
+            // A `def Const.hook` (`record_foreign_singleton_def`'s envelope
+            // and `record_def_method`'s singleton entry) is hook evidence on
+            // every candidate the constant can denote, inside the class or
+            // at the top level.
+            if ALL_HOOKS.contains(&name.as_str()) {
+                if let Some(r) = node.receiver() {
+                    if r.as_self_node().is_none() {
+                        if let Some(raw) = constant_path::qualified_name_or_nil(&r) {
+                            let owners = if constant_path::rooted(&r) {
+                                vec![raw]
+                            } else {
+                                self.candidates(&raw)
+                            };
+                            self.note_hook_owners(&owners);
                         }
                     }
                 }
@@ -3004,7 +3219,42 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 self.out.nil_singleton_definers.extend(owner);
             }
         }
+        if self.in_def == 0 && self.refine_depth == 0 {
+            // `record_alias_method` files the new name on the body's side
+            // and `record_method_envelope_opaque` the old name on both sides:
+            // either literal hook name is hook evidence.
+            let old_name = super::definitions::literal_symbol_or_string_name(&node.old_name());
+            let hook = [new_name.as_deref(), old_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|n| ALL_HOOKS.contains(&n));
+            if hook {
+                if let Some(owner) = self.owner().filter(|o| !o.is_empty()) {
+                    self.note_hook_owners(&owner);
+                }
+            }
+        }
         ruby_prism::visit_alias_method_node(self, node);
+    }
+
+    fn visit_undef_node(&mut self, node: &ruby_prism::UndefNode<'pr>) {
+        if self.in_def == 0 && self.refine_depth == 0 {
+            // `record_undef` files every literal name's opaque envelope on
+            // both sides: a hook name there is hook evidence.
+            let hook = node
+                .names()
+                .iter()
+                .any(|n| {
+                    super::definitions::literal_symbol_or_string_name(&n)
+                        .is_some_and(|lit| ALL_HOOKS.contains(&lit.as_str()))
+                });
+            if hook {
+                if let Some(owner) = self.owner().filter(|o| !o.is_empty()) {
+                    self.note_hook_owners(&owner);
+                }
+            }
+        }
+        ruby_prism::visit_undef_node(self, node);
     }
 
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
@@ -3032,6 +3282,54 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
         let recv = node.receiver();
         let direct = self.is_direct(&n);
+        // `record_define_method` / `record_constant_define_method` /
+        // `record_constant_singleton_definer`: a literal hook name a
+        // `define_method` / `define_singleton_method` defines on a constant
+        // receiver (or the lexical self) is hook evidence for that owner.
+        if self.in_def == 0 && self.refine_depth == 0 {
+            let literal_hook = |idx: usize| {
+                args.get(idx)
+                    .and_then(super::definitions::literal_symbol_or_string_name)
+                    .filter(|lit| ALL_HOOKS.contains(&lit.as_str()))
+            };
+            if name == "define_method" && literal_hook(0).is_some() {
+                if let Some(r) = recv.as_ref() {
+                    if r.as_self_node().is_none() {
+                        if let Some(raw) = constant_path::qualified_name_or_nil(r) {
+                            let owners = if constant_path::rooted(r) {
+                                vec![raw]
+                            } else {
+                                self.candidates(&raw)
+                            };
+                            self.note_hook_owners(&owners);
+                        } else if let Some(owner) = self.owner() {
+                            self.note_hook_owners(&owner);
+                        }
+                    } else if let Some(owner) = self.owner() {
+                        self.note_hook_owners(&owner);
+                    }
+                } else if let Some(owner) = self.owner() {
+                    self.note_hook_owners(&owner);
+                }
+            } else if name == "define_singleton_method" && literal_hook(0).is_some() {
+                if let Some(r) = recv.as_ref() {
+                    if r.as_self_node().is_none() {
+                        if let Some(raw) = constant_path::qualified_name_or_nil(r) {
+                            let owners = if constant_path::rooted(r) {
+                                vec![raw]
+                            } else {
+                                self.candidates(&raw)
+                            };
+                            self.note_hook_owners(&owners);
+                        }
+                    } else if let Some(owner) = self.owner() {
+                        self.note_hook_owners(&owner);
+                    }
+                } else if let Some(owner) = self.owner() {
+                    self.note_hook_owners(&owner);
+                }
+            }
+        }
         let mut direct_modifier = false;
         // Reference v0.4.4 `visibility_call_parts` (#1633): receiverless, on
         // `self`, or `send(:private, …)`; a block is ignored.
@@ -3220,22 +3518,99 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                             }
                         }
                     } else if matches!(name.as_str(), "included" | "prepended") {
+                        let hook_kind = if name == "included" {
+                            HookExtendKind::Included
+                        } else {
+                            HookExtendKind::Prepended
+                        };
                         if let Some(names) = body.and_then(|b| hook_block_def_names(&b)) {
                             let segment = format!("<{name}>");
                             if !names.is_empty() {
                                 self.out
                                     .concern_blocks
                                     .push((format!("{owner}::{segment}"), names));
-                                let hook_kind = if name == "included" {
-                                    HookExtendKind::Included
-                                } else {
-                                    HookExtendKind::Prepended
-                                };
-                                self.out
-                                    .hook_extends
-                                    .push((owner, hook_kind, vec![segment]));
+                                if let Some(Some(c)) = self.concern_stack.last_mut() {
+                                    c.pending_hooks.push((
+                                        hook_kind,
+                                        vec![segment],
+                                    ));
+                                }
                             }
                         }
+                        // `included do; extend(X) end` extends the includer
+                        // like a hook body's `base.extend(X)`; only a
+                        // concern's block runs, so defer until the body's
+                        // `extend ActiveSupport::Concern` mark is known.
+                        if let Some(block_body) =
+                            concern_block.as_ref().and_then(|b| b.body())
+                        {
+                            let (targets, open) =
+                                scan_hook_block_extends(&block_body, None, false);
+                            if let Some(Some(c)) = self.concern_stack.last_mut() {
+                                if !targets.is_empty() {
+                                    c.pending_hooks.push((hook_kind, targets));
+                                }
+                                if open {
+                                    c.pending_hooks
+                                        .push((hook_kind, vec![WILDCARD.to_string()]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Issue #1282 — a module's `included` / `prepended` hook defined by
+        // `define_singleton_method(:included) { |b| b.extend(X) }` (the
+        // reference's `record_hook_definer_calls` / `record_hook_block`):
+        // scan the block as a hook body. A call whose parameter or block is
+        // not readable opens the hook (which hook definition Ruby keeps is
+        // not a fact the tables can place).
+        if recv.is_none()
+            && self.in_def == 0
+            && !self.frame().singleton
+            && matches!(self.concern_stack.last(), Some(Some(_)))
+            && name == "define_singleton_method"
+        {
+            if let Some(hook) = args
+                .first()
+                .and_then(super::definitions::literal_symbol_or_string_name)
+                .filter(|h| matches!(h.as_str(), "included" | "prepended"))
+            {
+                if let Some(owner) = self.owner().filter(|o| !o.is_empty()) {
+                    let owner = owner.join("::");
+                    let hook_kind = if hook == "included" {
+                        HookExtendKind::Included
+                    } else {
+                        HookExtendKind::Prepended
+                    };
+                    let block = node.block().and_then(|b| b.as_block_node());
+                    let param = if direct && args.len() == 1 {
+                        block.as_ref().and_then(hook_block_parameter)
+                    } else {
+                        None
+                    };
+                    if let (Some(param), Some(block)) = (param, block) {
+                        let (targets, open) = block
+                            .body()
+                            .map(|b| scan_hook_block_extends(&b, Some(&param), true))
+                            .unwrap_or_default();
+                        if !targets.is_empty() {
+                            self.out.hook_extends.push((owner.clone(), hook_kind, targets));
+                        }
+                        if open {
+                            self.out.hook_extends.push((
+                                owner,
+                                hook_kind,
+                                vec![WILDCARD.to_string()],
+                            ));
+                        }
+                    } else {
+                        self.out.hook_extends.push((
+                            owner,
+                            hook_kind,
+                            vec![WILDCARD.to_string()],
+                        ));
                     }
                 }
             }
@@ -3642,6 +4017,16 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         } else {
             None
         };
+        // `record_literal_target_refine`: a module body's (or top level's)
+        // `refine(Const) { … }` body files its `def`s in the refinement table
+        // and nowhere else, so hook evidence inside it must not reach the
+        // module's class tables.
+        let literal_refine = self.in_def == 0
+            && name == "refine"
+            && recv.as_ref().is_none_or(|r| r.as_self_node().is_some())
+            && args.len() == 1
+            && constant_path::qualified_name_or_nil(&args[0]).is_some()
+            && self.refine_targets_here();
         let pushed = frame.is_some();
         if let Some(f) = frame {
             self.frames.push(f);
@@ -3677,7 +4062,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         } else {
             None
         };
+        if literal_refine {
+            self.refine_depth += 1;
+        }
         ruby_prism::visit_block_node(self, &b);
+        if literal_refine {
+            self.refine_depth -= 1;
+        }
         match saved_decl {
             Some(Some(s)) => self.decl_prefix = s,
             Some(None) => {
@@ -4002,6 +4393,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
         class_bodies: Vec::new(),
         class_body_calls: std::collections::HashMap::new(),
         class_bodies_read: 0,
+        refine_depth: 0,
     };
     c.visit(root);
     c.out.singleton_locals = super::singleton_locals::collect(root);

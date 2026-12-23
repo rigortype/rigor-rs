@@ -3591,9 +3591,9 @@ impl<'i> Typer<'i> {
         // inside a literal block the Kernel binding still stands, so the
         // shadow does not reach there.
         if let Some(site) = span {
-            if !self.inside_block(ast, site)
+            if self.source.is_toplevel_def(self.file_key(), method)
+                && !self.inside_block(ast, site)
                 && !self.self_answers(ast, site, method)
-                && self.source.is_toplevel_def(self.file_key(), method)
             {
                 return None;
             }

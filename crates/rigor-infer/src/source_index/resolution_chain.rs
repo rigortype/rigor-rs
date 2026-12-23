@@ -90,6 +90,12 @@ pub(crate) struct AncestryIndex {
     /// Owners recording hook evidence beyond `dirty`
     /// ([`AncestryFacts::hook_owners`]).
     hook_owners: HashSet<String>,
+    /// Owners with a receiverless instance hook `def`
+    /// ([`AncestryFacts::instance_hook_def_owners`]).
+    instance_hook_def_owners: HashSet<String>,
+    /// Owners with a receiverless instance `def method_missing`
+    /// ([`AncestryFacts::instance_method_missing_owners`]).
+    instance_method_missing_owners: HashSet<String>,
     /// Per owner, its direct mixin statements in order: `(prepend?, group)`.
     groups: HashMap<String, Vec<(bool, Vec<String>)>>,
     /// Per owner, EVERY recorded instance mixin edge in write order —
@@ -175,6 +181,9 @@ impl AncestryIndex {
         self.contested.extend(facts.contested_visibilities.iter().cloned());
         self.dirty.extend(facts.dirty_owners.iter().cloned());
         self.hook_owners.extend(facts.hook_owners.iter().cloned());
+        self.instance_hook_def_owners.extend(facts.instance_hook_def_owners.iter().cloned());
+        self.instance_method_missing_owners
+            .extend(facts.instance_method_missing_owners.iter().cloned());
         self.extend_hook_owners.extend(facts.extend_hook_owners.iter().cloned());
         self.def_owners.extend(facts.def_owners.iter().cloned());
         self.required_features.extend(facts.required_features.iter().cloned());
@@ -273,6 +282,13 @@ impl AncestryIndex {
 pub(crate) enum ChainEntry {
     Project(String),
     External { raw: String, from: String },
+}
+
+/// The answer of one module's instance closure for a method name.
+enum InstanceDefiner {
+    Found(String),
+    Absent,
+    Unknown,
 }
 
 /// A node whose mixin order is not a fact: its listed names (or the wildcard)
@@ -1587,6 +1603,17 @@ const OBJECT_ROOTS: &[&str] = &["Object", "Kernel", "BasicObject"];
 const CLASS_OBJECT_INSTANCE_ROOTS: &[&str] = &["Class", "Module", "Object", "Kernel", "BasicObject"];
 /// `SingletonHookDecline::CONCERN`.
 const CONCERN: &str = "ActiveSupport::Concern";
+/// `Relevance::HOOKS` — every singleton hook Ruby calls while a module enters
+/// another's ancestry, the names `SingletonHookDecline.records_hook?` tests.
+const RELEVANCE_HOOKS: &[&str] = &[
+    "included",
+    "extended",
+    "prepended",
+    "inherited",
+    "append_features",
+    "extend_object",
+    "prepend_features",
+];
 /// The reference's `OPENING_HOOKS` — the hooks whose presence on a class
 /// leaves its singleton surface open for `open_project_singleton?`.
 const OPENING_HOOKS: &[&str] = &[
@@ -1655,6 +1682,138 @@ impl SourceIndex {
             || self.project_declares_method(None, q, method)
     }
 
+    /// Whether `q` or a project ancestor on its instance chain records
+    /// `method`. An extended module answers on the singleton chain with its
+    /// whole instance closure (`extend self; include Q`, `extend M` where
+    /// `M` includes `Q`), not only its own defs — the reference's singleton
+    /// `ResolutionChain` expands the module as an instance entry. Exhaustion
+    /// reads `true`, the safe side for a pure silencer.
+    fn instance_closure_records(&self, q: &str, method: &str) -> bool {
+        let mut queue: Vec<String> = vec![q.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if self.instance_records(&current, method) {
+                return true;
+            }
+            for (from, raw) in self.instance_mixin_edges(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                if let Some(next) = self.resolve_override_ancestor(&from, &raw) {
+                    queue.push(next);
+                }
+            }
+            if let Some(sup) = self.project_superclass(&current) {
+                queue.push(sup);
+            }
+        }
+        false
+    }
+
+    /// The first project owner on `q`'s instance chain that defines
+    /// `method`, for singleton-chain literal folding. `Unknown` where the
+    /// chain cannot settle (fork, cycle, cut) or the two fork worlds disagree
+    /// on the owner; the caller declines rather than guessing an order.
+    fn instance_chain_definer(&self, q: &str, method: &str) -> InstanceDefiner {
+        let Some(chain) = self.instance_chain(q) else {
+            return InstanceDefiner::Unknown;
+        };
+        let first = |entries: &[ChainEntry]| {
+            entries.iter().find_map(|entry| match entry {
+                ChainEntry::Project(owner)
+                    if self.owner_defines(owner, method, DefKind::Instance) =>
+                {
+                    Some(owner.clone())
+                }
+                _ => None,
+            })
+        };
+        let master = first(&chain.entries);
+        match (&chain.retro, master) {
+            (None, Some(owner)) => InstanceDefiner::Found(owner),
+            (None, None) => InstanceDefiner::Absent,
+            (Some(retro), Some(owner)) => match first(retro) {
+                Some(other) if other == owner => InstanceDefiner::Found(owner),
+                _ => InstanceDefiner::Unknown,
+            },
+            (Some(retro), None) => {
+                if first(retro).is_some() {
+                    InstanceDefiner::Unknown
+                } else {
+                    InstanceDefiner::Absent
+                }
+            }
+        }
+    }
+
+    /// The `(owner, kind)` an implicit-self call inside a singleton `self`
+    /// resolves `method` against — the reference's
+    /// `singleton_def_through_ancestors` (`scope.rb:2179`): the class's own
+    /// singleton table first, then the INSTANCE surface of every module its
+    /// singleton side extends / hook-extends (through that module's whole
+    /// instance closure), then the written superclass's singleton, in that
+    /// order. A level with more than one answering module has no order the
+    /// port can vouch for, so the walk declines (`None`) instead of guessing;
+    /// `module_function`'s bare toggle is the self-edge.
+    pub(crate) fn resolve_singleton_definer(
+        &self,
+        qual: &str,
+        method: &str,
+    ) -> Option<(String, DefKind)> {
+        let mut current = qual.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        while seen.insert(current.clone()) {
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return None;
+            }
+            if self.owner_defines(&current, method, DefKind::Singleton) {
+                return Some((current, DefKind::Singleton));
+            }
+            let mut owners: Vec<String> = Vec::new();
+            for raw in self.singleton_raws(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                let Some(q) = self.resolve_override_ancestor(&current, &raw) else {
+                    continue;
+                };
+                match self.instance_chain_definer(&q, method) {
+                    InstanceDefiner::Found(owner) => owners.push(owner),
+                    InstanceDefiner::Absent => {}
+                    InstanceDefiner::Unknown => return None,
+                }
+            }
+            for (mixin, raw) in self.singleton_hook_targets(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                let Some(q) = self.resolve_override_ancestor(&mixin, &raw) else {
+                    continue;
+                };
+                match self.instance_chain_definer(&q, method) {
+                    InstanceDefiner::Found(owner) => owners.push(owner),
+                    InstanceDefiner::Absent => {}
+                    InstanceDefiner::Unknown => return None,
+                }
+            }
+            owners.sort();
+            owners.dedup();
+            match owners.len() {
+                0 => {}
+                1 => return Some((owners.pop()?, DefKind::Instance)),
+                _ => return None,
+            }
+            current = self.project_superclass(&current)?;
+        }
+        None
+    }
+
     /// Every instance mixin edge of `q` the port holds, as `(from, raw)`:
     /// direct statements, listed (unpositioned) edges and receiver-form ones.
     fn instance_mixin_edges(&self, q: &str) -> Vec<(String, String)> {
@@ -1674,6 +1833,37 @@ impl SourceIndex {
         edges
     }
 
+    /// Whether one of `q`'s direct `extend`s has an INSTANCE hook `def`:
+    /// the reference's extends fold copies those into the extender's
+    /// singleton `discovered_methods` (`fold_extends_into_singleton_tables`),
+    /// so `records_hook?` sees them on `q`'s singleton side without a
+    /// singleton `def` of `q`'s own (rigor-rs#1294).
+    fn extends_instance_hook(&self, q: &str) -> bool {
+        self.singleton_raws(q)
+            .iter()
+            .filter(|raw| !mixin_marker(raw))
+            .filter_map(|raw| self.resolve_override_ancestor(q, raw))
+            .any(|p| {
+                self.ancestry.instance_hook_def_owners.contains(&p)
+                    || RELEVANCE_HOOKS
+                        .iter()
+                        .any(|hook| self.owner_defines(&p, hook, DefKind::Instance))
+            })
+    }
+
+    /// Whether one of `q`'s direct `extend`s has an INSTANCE
+    /// `def method_missing`: the same extends fold feeds `singleton_hook?`.
+    fn extends_instance_method_missing(&self, q: &str) -> bool {
+        self.singleton_raws(q)
+            .iter()
+            .filter(|raw| !mixin_marker(raw))
+            .filter_map(|raw| self.resolve_override_ancestor(q, raw))
+            .any(|p| {
+                self.ancestry.instance_method_missing_owners.contains(&p)
+                    || self.owner_defines(&p, MISSING_HOOK, DefKind::Instance)
+            })
+    }
+
     /// `SingletonHookDecline.entry_hook_capable?` for a project module: it
     /// records a hook on either side (or a `method_missing`), lists the
     /// wildcard on either side, or extends `ActiveSupport::Concern`.
@@ -1689,6 +1879,10 @@ impl SourceIndex {
             || self.override_classes.get(q).is_some_and(|e| {
                 e.extends.iter().any(|x| x.strip_prefix("::").unwrap_or(x) == CONCERN)
             })
+            || RELEVANCE_HOOKS
+                .iter()
+                .any(|hook| self.owner_defines(q, hook, DefKind::Instance))
+            || self.extends_instance_hook(q)
     }
 
     /// `chain_answers?` over the mixin closure of the RBS ancestor `a` (its
@@ -1897,15 +2091,52 @@ impl SourceIndex {
     /// extends a module whose surface is open (hook-capable, or one neither
     /// RBS nor the project declares), or its singleton chain was cut. The
     /// singleton chain's level 0 starts with `owner`'s own singleton entry,
-    /// so `owner` itself being hook-capable opens it too.
+    /// then the instance chains of the modules it extends (their own
+    /// include/prepend closure), plus the modules its instance mixins' hooks
+    /// extend it with; every one of those entries is tested
+    /// (`entry_hook_capable?`), not only the direct `extend` spellings
+    /// (rigor-rs#1294).
     fn open_extend(&self, core: &CoreIndex, owner: &str) -> bool {
-        self.singleton_truncated(core, owner)
-            || self.hook_capable(owner)
-            || self
-                .singleton_raws(owner)
-                .iter()
-                .filter(|r| !mixin_marker(r))
-                .any(|raw| self.entry_hook_capable(core, owner, raw))
+        if self.singleton_truncated(core, owner) || self.hook_capable(owner) {
+            return true;
+        }
+        let mut queue: Vec<(String, String)> = self
+            .singleton_raws(owner)
+            .into_iter()
+            .filter(|r| !mixin_marker(r))
+            .map(|raw| (owner.to_string(), raw))
+            .collect();
+        for (m, raw) in self.singleton_hook_targets(owner) {
+            if !mixin_marker(&raw) {
+                queue.push((m, raw));
+            }
+        }
+        let mut seen: HashSet<String> = [owner.to_string()].into_iter().collect();
+        while let Some((from, raw)) = queue.pop() {
+            if self.entry_hook_capable(core, &from, &raw) {
+                return true;
+            }
+            let Some(q) = self.resolve_override_ancestor(&from, &raw) else {
+                continue;
+            };
+            if !self.known_user(&q) || !seen.insert(q.clone()) {
+                continue;
+            }
+            if seen.len() > CHAIN_LIMIT {
+                return true;
+            }
+            for (from2, raw2) in self.instance_mixin_edges(&q) {
+                if !mixin_marker(&raw2) {
+                    queue.push((from2, raw2));
+                }
+            }
+            if let Some(sup) = self.project_superclass(&q) {
+                if seen.insert(sup.clone()) {
+                    queue.push((q.clone(), sup));
+                }
+            }
+        }
+        false
     }
 
     /// `external_may_answer?` for an entry written `raw` from `from`.
@@ -1971,6 +2202,37 @@ impl SourceIndex {
             })
     }
 
+    /// Whether `q` or a module in its instance include/prepend closure lists
+    /// the wildcard/unnamed mixin mark — the marks the reference's singleton
+    /// chain absorbs from the extended module's instance chain
+    /// (`chain.wildcard_mixin?`, rigor-rs#1294).
+    fn instance_closure_wildcard(&self, q: &str) -> bool {
+        let mut queue: Vec<(String, String)> = self.instance_mixin_edges(q);
+        let mut seen: HashSet<String> = [q.to_string()].into_iter().collect();
+        if self.ancestry.wildcard_include(q) || self.unnamed_instance_mixin(q) {
+            return true;
+        }
+        while let Some((from, raw)) = queue.pop() {
+            if mixin_marker(&raw) {
+                return true;
+            }
+            let Some(p) = self.resolve_override_ancestor(&from, &raw) else {
+                continue;
+            };
+            if !seen.insert(p.clone()) {
+                continue;
+            }
+            if seen.len() > CHAIN_LIMIT {
+                return true;
+            }
+            if self.ancestry.wildcard_include(&p) || self.unnamed_instance_mixin(&p) {
+                return true;
+            }
+            queue.extend(self.instance_mixin_edges(&p));
+        }
+        false
+    }
+
     /// One singleton-side mixin entry (the class's own `extend` raw or a
     /// hook-extended module): [`Self::core_singleton_mixin_may_answer`]'s
     /// per-raw arm, extracted so the hook edges reuse it with the MIXIN as
@@ -1990,6 +2252,13 @@ impl SourceIndex {
         // closure too (`module Ext; include Inner`), read as the
         // instance-side closure is. A union, so a superset.
         if let Some(q) = self.resolve_override_ancestor(from, raw) {
+            // The reference's singleton chain draws the extended module's
+            // instance chain, so a wildcard/unnamed include anywhere in that
+            // closure makes `chain.wildcard_mixin?` true and opens the
+            // singleton surface under `open_mixins` (rigor-rs#1294).
+            if open && self.instance_closure_wildcard(&q) {
+                return true;
+            }
             if q != from && self.mixin_closure_may_answer(core, &q, method, open, false) {
                 return true;
             }
@@ -2043,7 +2312,19 @@ impl SourceIndex {
                                 HookExtendKind::Prepended => prepended,
                                 HookExtendKind::ConstGet => true,
                             })
-                            .map(|(_, t)| (m.clone(), t.clone()))
+                            .map(|(_, t)| {
+                                // The reference's `hook_target_pair`: a
+                                // constant written in the mixin's body looks
+                                // up `Mixin::Raw` first (the mixin is the
+                                // innermost cref), then falls back to the
+                                // spelling; `<included>` hook blocks resolve
+                                // the same way to `Mixin::<included>`.
+                                let own = (!t.starts_with("::")).then(|| format!("{m}::{t}"));
+                                let resolved = own
+                                    .filter(|own| self.override_classes.contains_key(own))
+                                    .unwrap_or_else(|| t.clone());
+                                (m.clone(), resolved)
+                            })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
@@ -2262,7 +2543,7 @@ impl SourceIndex {
                 .iter()
                 .filter(|r| !mixin_marker(r))
                 .filter_map(|raw| self.resolve_override_ancestor(&current, raw))
-                .any(|q| self.instance_records(&q, method));
+                .any(|q| self.instance_closure_records(&q, method));
             if mixin_defines {
                 return true;
             }
@@ -2278,7 +2559,7 @@ impl SourceIndex {
                 .into_iter()
                 .filter(|(_, raw)| !mixin_marker(raw))
                 .filter_map(|(m, raw)| self.resolve_override_ancestor(&m, &raw))
-                .any(|q| self.instance_records(&q, method));
+                .any(|q| self.instance_closure_records(&q, method));
             if hook_defines {
                 return true;
             }
@@ -2340,7 +2621,10 @@ impl SourceIndex {
     pub fn core_singleton_hook(&self, core: &CoreIndex, class_name: &str) -> bool {
         rbs_ancestors(core, class_name)
             .iter()
-            .any(|a| self.owner_defines(a, MISSING_HOOK, DefKind::Singleton))
+            .any(|a| {
+                self.owner_defines(a, MISSING_HOOK, DefKind::Singleton)
+                    || self.extends_instance_method_missing(a)
+            })
             || CLASS_OBJECT_INSTANCE_ROOTS.iter().any(|r| {
                 self.instance_records(r, MISSING_HOOK)
                     || self.mixin_closure_may_answer(core, r, MISSING_HOOK, false, true)

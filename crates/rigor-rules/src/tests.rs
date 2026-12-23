@@ -1252,6 +1252,208 @@ fn singleton_hook_targets_only_match_the_edge_hook_kind() {
     }
 }
 
+/// rigor-rs#1282: a toplevel `def helper = true` must not bind inside a
+/// singleton method when the class object answers `helper` through the whole
+/// singleton chain — `extend self`, `class << self; include self`, an extended
+/// module's macros / include closure, `module_function`, or a mixin hook.
+/// The body is `y = 1 if helper; y.succ`, so the veto leaves
+/// `possible-nil-receiver`; must-still-fire controls fold always-truthy.
+#[test]
+fn toplevel_def_vetoed_by_singleton_chain_answers() {
+    let module_body = |body: &str| {
+        format!(
+            "def helper = true\nmodule Util\n{body}  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    let wrapped = |decl: &str, body: &str| {
+        format!(
+            "def helper = true\n{decl}\n{body}  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    let mut vetoes: Vec<String> = Vec::new();
+    for decl in [
+        "  extend self",
+        "  extend N, self",
+        "  class << self\n    include self\n  end",
+    ] {
+        for body in [
+            "  def helper; @x; end\n",
+            "  attr_reader :helper\n",
+            "  alias helper z\n",
+            "  define_method(:helper) { @x }\n",
+        ] {
+            vetoes.push(wrapped(&format!("module Util\n{decl}\n"), body));
+        }
+    }
+    vetoes.extend([
+        "def helper = true\nmodule Q; def helper; @x; end; end\nmodule Util\n  extend self\n  include Q\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nclass Base\n  extend self\n  def helper; @x; end\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        module_body("  extend Util\n  attr_reader :helper\n"),
+        module_body("  extend Util\n  define_method(:helper) { @x }\n"),
+        "def helper = true\nmodule Q; def helper; @x; end; end\nmodule Util\n  extend Util\n  include Q\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule N; attr_reader :helper; end\nmodule Util\n  extend N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule Util\n  def helper; @x; end\nend\nclass Foo\n  class << self\n    include Util\n  end\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        module_body("  module_function\n  def helper; @x; end\n"),
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper; @x; end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper; @x; end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    def self.helper; @x; end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule CM; def helper; @x; end; end\nmodule M\n  def self.included(b); b.extend CM; end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  def self.included(b); b.extend CM; end\n  module CM; def helper; @x; end; end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule X; def helper; @x; end; end\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    extend(*X)\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule X; def helper; @x; end; end\nmodule M\n  define_singleton_method(:included) { |b| b.extend(*X) }\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        // The falsey toplevel def keeps the same veto (no message drift).
+        "def helper = nil\nmodule Util\n  extend self\n  def helper; @x; end\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        // Coverage: a module `die` under `extend self` keeps the call open.
+        "def die(m); raise m; end\nmodule Util\n  extend self\n  def die(m); puts m; end\n  def self.m(a)\n    if a\n      x = 1\n    else\n      die('x')\n    end\n    x.succ\n  end\nend\n".to_string(),
+    ]);
+    for src in vetoes {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "for {src}");
+    }
+    // Must-still-fire controls: an extend that does not define the name, an
+    // `extend self` with no matching method, and a non-concern `included do`
+    // block whose extend never runs.
+    for src in [
+        "def helper = true\nmodule N; end\nmodule Util\n  extend N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        module_body("  extend self\n"),
+        "def helper = true\nmodule M\n  included do\n    extend(*X)\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        // Non-concern `included do; def self.x` never runs as a hook.
+        "def helper = true\nmodule M\n  included do\n    def self.helper; @x; end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        // A concern block only opens on `send_extend?`, not eval-family /
+        // singleton_class reshape calls.
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    class_eval { foo }\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    self.class_eval { foo }\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    instance_eval { foo }\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+        "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    singleton_class.include X\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "for {src}");
+    }
+}
+
+/// rigor-rs#1282 review round 1: a literal-bodied method in the module that
+/// answers the singleton-chain call must fold to that module body — `nil` /
+/// `false` give `condition is always falsey`, `true` / `1` give always
+/// truthy — across every singleton-chain shape the veto now recognises.
+#[test]
+fn singleton_chain_literal_body_folds_across_shapes() {
+    let util_body = |body: &str| {
+        format!(
+            "def helper = true\nmodule Util\n{body}  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        )
+    };
+    type ShapeBuilder = Box<dyn Fn(&str) -> String>;
+    let shapes: Vec<(&str, ShapeBuilder)> = vec![
+        (
+            "extend self",
+            Box::new(move |lit| {
+                util_body(&format!(
+                    "  extend self\n  def helper = {lit}\n"
+                ))
+            }),
+        ),
+        (
+            "class << self; include self",
+            Box::new(move |lit| {
+                util_body(&format!(
+                    "  class << self\n    include self\n  end\n  def helper = {lit}\n"
+                ))
+            }),
+        ),
+        (
+            "extend self + include Q",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nmodule Q\n  def helper = {lit}\nend\nmodule Util\n  extend self\n  include Q\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+        (
+            "module_function",
+            Box::new(move |lit| {
+                util_body(&format!(
+                    "  module_function\n  def helper = {lit}\n"
+                ))
+            }),
+        ),
+        (
+            "Base extend self",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nclass Base\n  extend self\n  def helper = {lit}\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+        (
+            "concern ClassMethods module",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = {lit}\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+        (
+            "concern class_methods block",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = {lit}\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+        (
+            "concern included do def self",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  included do\n    def self.helper = {lit}\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+        (
+            "included def extend CM",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nmodule CM\n  def helper = {lit}\nend\nmodule M\n  def self.included(b); b.extend CM; end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+        (
+            "class << self; include Util",
+            Box::new(|lit| {
+                format!(
+                    "def helper = true\nmodule Util\n  def helper = {lit}\nend\nclass Foo\n  class << self\n    include Util\n  end\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+                )
+            }),
+        ),
+    ];
+    for (label, build) in &shapes {
+        for lit in ["nil", "false", "true", "1"] {
+            let src = build(lit);
+            let diags = run(src.as_bytes());
+            let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+            assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "{label} / {lit}: {src}");
+            let word = if matches!(lit, "nil" | "false") {
+                "always falsey"
+            } else {
+                "always truthy"
+            };
+            assert!(
+                diags[0].message.contains(word),
+                "{label} / {lit}: expected {word}, got {:?}",
+                diags[0].message
+            );
+        }
+    }
+    // Without a toplevel def the module body still folds on its own.
+    for lit in ["nil", "true"] {
+        let src = format!(
+            "module Util\n  extend self\n  def helper = {lit}\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n"
+        );
+        let diags = run(src.as_bytes());
+        let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "{src}");
+    }
+}
+
 /// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
 /// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
 /// also listed in the (set-shaped) `includes` table, so a module both included
