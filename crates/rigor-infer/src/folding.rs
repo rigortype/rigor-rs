@@ -146,6 +146,14 @@ pub fn fold_outcome(receiver: &Scalar, method: &str, args: &[Scalar]) -> FoldOut
     {
         return FoldOutcome::Unrepresentable;
     }
+    // `Constant<String>#split` lifts the Array result to a
+    // `Tuple[Constant<String>…]` (reference `ConstantFolding`
+    // `STRING_ARRAY_UNARY_METHODS` / `STRING_ARRAY_BINARY_METHODS` +
+    // `lift_array_result`, capped at `STRING_ARRAY_LIFT_LIMIT`). Kept out of
+    // `fold_str` because its answer is a Tuple, not a scalar.
+    if let (Scalar::Str(a), "split") = (receiver, method) {
+        return fold_str_split(a, args);
+    }
     match receiver {
         Scalar::Int(a) => fold_int(*a, method, args),
         // A Bignum folds the members whose answer needs only the decimal
@@ -201,7 +209,8 @@ pub fn is_foldable(class: &str, method: &str) -> bool {
             "upcase" | "downcase" | "reverse" | "length" | "size" | "+" | "*"
                 | "==" | "empty?" | "[]" | "slice" | "byteslice" | "index"
                 | "getbyte" | "rindex" | "byteindex" | "byterindex" | "+@"
-                | "-@" | "to_s" | "to_str" | "between?"
+                | "-@" | "to_s" | "to_str" | "to_sym" | "intern" | "split"
+                | "between?"
         ),
         // Range catalog leaf methods plus the endpoint/tuple projections the
         // range-specific fold answers (`constant_folding.rb`).
@@ -1516,7 +1525,7 @@ fn chunks_pow(d: &str, e: u64) -> String {
 
 /// Ordering of two integer scalars at any width — `i64` pairs compare
 /// directly, `BigInt`s through their decimal spellings.
-fn int_scalar_cmp(a: &Scalar, b: &Scalar) -> Option<std::cmp::Ordering> {
+pub(crate) fn int_scalar_cmp(a: &Scalar, b: &Scalar) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Scalar::Int(x), Scalar::Int(y)) => Some(x.cmp(y)),
         (Scalar::Int(x), Scalar::BigInt(d)) => Some(decimal_cmp(&x.to_string(), d)),
@@ -3605,6 +3614,9 @@ fn fold_str(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
         ("+@" | "-@" | "to_s" | "to_str", []) => {
             return Some(Scalar::Str(a.to_string()))
         }
+        // `String#to_sym` / `#intern` (reference `STRING_UNARY`): pure read of
+        // the literal's text, pinned as a Symbol.
+        ("to_sym" | "intern", []) => return Some(Scalar::Sym(a.to_string())),
         ("empty?", []) => return Some(Scalar::Bool(a.is_empty())),
         ("upcase", []) if a.is_ascii() => return Some(Scalar::Str(a.to_ascii_uppercase())),
         ("downcase", []) if a.is_ascii() => return Some(Scalar::Str(a.to_ascii_lowercase())),
@@ -3637,6 +3649,65 @@ fn fold_str(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
         ) => fold_str_lookup(a, method, args),
         _ => None,
     }
+}
+
+/// `Constant<String>#split` — the reference's `lift_array_result` lifts the
+/// Ruby Array to a `Tuple[Constant<String>…]`, capped at
+/// `STRING_ARRAY_LIFT_LIMIT` (32). Only the no-arg and single-String-argument
+/// forms fold (the reference's unary/binary arities).
+fn fold_str_split(a: &str, args: &[Scalar]) -> FoldOutcome {
+    const STRING_ARRAY_LIFT_LIMIT: usize = 32;
+    let parts: Vec<&str> = match args {
+        [] => split_ascii_whitespace(a),
+        [Scalar::Str(sep)] => {
+            if sep == " " {
+                split_ascii_whitespace(a)
+            } else if sep.is_empty() {
+                a.char_indices().map(|(i, c)| &a[i..i + c.len_utf8()]).collect()
+            } else {
+                let mut out: Vec<&str> = Vec::new();
+                let mut start = 0;
+                while let Some(pos) = a[start..].find(sep.as_str()) {
+                    let end = start + pos;
+                    out.push(&a[start..end]);
+                    start = end + sep.len();
+                }
+                if start <= a.len() {
+                    out.push(&a[start..]);
+                }
+                // Ruby's default limit 0 strips trailing empty fields.
+                while out.last().is_some_and(|part| part.is_empty()) {
+                    out.pop();
+                }
+                out
+            }
+        }
+        _ => return FoldOutcome::Declined,
+    };
+    if parts.len() > STRING_ARRAY_LIFT_LIMIT {
+        return FoldOutcome::Declined;
+    }
+    FoldOutcome::Tuple(parts.into_iter().map(|p| Scalar::Str(p.to_string())).collect())
+}
+
+/// Ruby's default `String#split` / `split(" ")`: skip leading whitespace,
+/// split on runs of ASCII whitespace, drop trailing empties.
+fn split_ascii_whitespace(a: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, b) in a.bytes().enumerate() {
+        if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            if let Some(s) = start.take() {
+                out.push(&a[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push(&a[s..]);
+    }
+    out
 }
 
 /// String folds on a broken-UTF-8 literal ([`Scalar::BrokenStr`],
@@ -4486,6 +4557,44 @@ mod tests {
 
     /// Issue #121 step 1 — every expectation is the pinned reference's measured
     /// fold (and plain Ruby's answer).
+    /// rigor-rs#1321: `String#split` lifts to a `Tuple[Constant<String>…]`
+    /// (no-arg whitespace, single-space awk split, empty separator, literal
+    /// separator with trailing-empty removal), `String#to_sym` pins the
+    /// symbol, and the 32-element lift cap declines.
+    #[test]
+    fn folds_string_split_and_to_sym_1321() {
+        let s = |v: &str| Scalar::Str(v.into());
+        let split = |src: &str, args: &[Scalar]| fold_outcome(&s(src), "split", args);
+        assert_eq!(split("a b", &[]), FoldOutcome::Tuple(vec![s("a"), s("b")]));
+        assert_eq!(split(" a  b ", &[]), FoldOutcome::Tuple(vec![s("a"), s("b")]));
+        assert_eq!(split("", &[]), FoldOutcome::Tuple(vec![]));
+        assert_eq!(
+            split("a,b,", &[s(",")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b")])
+        );
+        assert_eq!(
+            split(" a b ", &[s(" ")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b")])
+        );
+        assert_eq!(
+            split("abc", &[s("")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b"), s("c")])
+        );
+        assert_eq!(
+            split("a-b", &[s("-")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b")])
+        );
+        // The reference's `STRING_ARRAY_LIFT_LIMIT` is 32 elements.
+        let long = std::iter::repeat_n("a", 33).collect::<Vec<_>>().join(" ");
+        assert_eq!(split(&long, &[]), FoldOutcome::Declined);
+        // Two arguments (limit form) are outside the reference's binary arity.
+        assert_eq!(split("a,b", &[s(","), Scalar::Int(2)]), FoldOutcome::Declined);
+        assert_eq!(
+            fold_outcome(&s("a"), "to_sym", &[]),
+            FoldOutcome::Value(Scalar::Sym("a".into()))
+        );
+    }
+
     #[test]
     fn folds_string_lookups() {
         let s = |v: &str| Scalar::Str(v.into());

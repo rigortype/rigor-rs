@@ -1903,6 +1903,45 @@ fn reopened_core_class_methods_type_on_core_nominal_instances_1273() {
     assert_eq!(rigor_types::describe(&i, ty), "Dynamic[top]");
 }
 
+/// rigor-rs#1321 — the literal/shape folds the reference keeps out of the
+/// reopened-core-class method-return tier: `split`, `sort`, `merge`,
+/// `to_sym`, and `join` produce Tuple / HashShape / Constant carriers, not a
+/// plain Nominal that could reach a project reopening of the core class.
+#[test]
+fn literal_shape_folds_match_reference_1321() {
+    let idx = CoreIndex::new();
+    for (src, want) in [
+        ("x = 'a b'.split", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = ' a  b '.split", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'a,b,'.split(',')", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'a b'.split(' ')", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'abc'.split('')", "Tuple[Constant[\"a\"], Constant[\"b\"], Constant[\"c\"]]"),
+        ("x = 'a'.to_sym", "Constant[:a]"),
+        ("x = [3, 1].sort", "Tuple[Constant[1], Constant[3]]"),
+        (
+            "x = {a: 1}.merge(b: 2)",
+            "{:a => Constant[1], :b => Constant[2]}",
+        ),
+        (
+            "x = {a: 1}.merge({a: 2, b: 3})",
+            "{:a => Constant[2], :b => Constant[3]}",
+        ),
+        ("x = [1, 2].join(',')", "Constant[\"1,2\"]"),
+        ("x = ['a', 'b'].join", "Constant[\"ab\"]"),
+        ("x = 'a b'.split.join", "Constant[\"ab\"]"),
+    ] {
+        let (i, ty) = bound_type(&idx, src.as_bytes(), "x");
+        assert_eq!(rigor_types::describe(&i, ty), want, "{src}");
+    }
+    // Incomparable sort elements decline to the RBS Array answer.
+    let (i, ty) = bound_type(&idx, b"x = [1, 'a'].sort", "x");
+    assert!(
+        matches!(i.get(ty), Type::Nominal { .. }),
+        "mixed sort must decline, got {}",
+        rigor_types::describe(&i, ty)
+    );
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — an empty literal block
 /// (`{ }`, `{ |x| }`) or the bare anonymous `&` pass — is still a BLOCK call.
 /// `expr_type` must branch on `has_block`, not on `block_body.is_empty()`, so
