@@ -363,6 +363,19 @@ impl SourceIndex {
                 .map(|(definer, _)| answer_for(definer));
         }
         match core.instance_declaration("Object", method) {
+            // rigor-rs#1310 — the reference's `try_discovered_method` sits
+            // ahead of `try_user_class_fallback`: a name the project class
+            // defines without a re-typable `def` body (`attr_*`,
+            // `define_method`, a Forwardable delegator, a `Struct` / `Data`
+            // member) answers `Dynamic[top]`, not Object's RBS return.
+            Some(_)
+                if self
+                    .discovered_methods
+                    .get(qual)
+                    .is_some_and(|m| m.contains(method)) =>
+            {
+                Some(RbsInstanceAnswer::Dynamic)
+            }
             None => None,
             Some((_, true)) if !self_receiver => None,
             Some((definer, _)) => {

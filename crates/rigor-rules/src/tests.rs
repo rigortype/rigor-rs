@@ -9110,6 +9110,98 @@ fn object_kernel_overrides_narrow_condition_1258() {
     assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "override control");
 }
 
+/// rigor-rs#1310: a project class with no RBS whose public `Object` / `Kernel`
+/// name is defined by a macro or factory — `attr_*`, `define_method`,
+/// Forwardable's `def_delegator`, or a `Struct` / `Data` member — answers
+/// `Dynamic`, not the `Object` RBS return. Every row below was probed silent
+/// on reference `v0.4.8` (Ruby 4.0.5).
+#[test]
+fn object_rbs_fallback_yields_to_discovered_definers_1310() {
+    let names = [
+        "hash",
+        "display",
+        "inspect",
+        "to_s",
+        "methods",
+        "object_id",
+        "instance_variables",
+        "frozen?",
+        "method",
+        "then",
+        "freeze",
+        "dup",
+        "itself",
+        "tap",
+        "extend",
+        "singleton_class",
+    ];
+    let attr_list = names.iter().map(|n| format!(":{n}")).collect::<Vec<_>>().join(", ");
+    for attr in ["attr_reader", "attr_accessor"] {
+        let mut src = format!("class Foo\n  {attr} {attr_list}\nend\n");
+        for name in names {
+            src.push_str(&format!("Foo.new.{name}.upcase\n"));
+        }
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "{attr} all names: got {diags:?}");
+    }
+    for quote in ['"', '\''] {
+        let mut src = String::from("class Foo\n");
+        for name in names {
+            let literal = if quote == '"' { format!("\"{name}\"") } else { format!(":{name}") };
+            src.push_str(&format!("  define_method({literal}) {{ 1 }}\n"));
+        }
+        src.push_str("end\n");
+        for name in names {
+            src.push_str(&format!("Foo.new.{name}.upcase\n"));
+        }
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "define_method {quote} names: got {diags:?}");
+    }
+    for src in [
+        &b"class Commit\n  attr_reader :hash\n  def initialize(hash)\n    @hash = hash\n  end\nend\nputs Commit.new(\"deadbeef\").hash.upcase\n"[..],
+        &b"class Widget\n  attr_accessor :display\nend\nw = Widget.new\nw.display = \"block\"\nw.display.upcase\n"[..],
+        &b"class Foo\n  attr_accessor :display\nend\n1 + Foo.new.display\nInteger.sqrt(Foo.new.display)\nraise Foo.new.display\n"[..],
+        &b"require \"forwardable\"\nclass Foo\n  extend Forwardable\n  def_delegator :@x, :hash\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:display, :hash)\nend\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+        &b"class Foo < Data.define(:display, :hash)\nend\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+        &b"Foo = Struct.new(:display, :hash)\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+        &b"Foo = Data.define(:display, :hash)\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "expected silent for {:?}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // The Dynamic answer restores the reference's possible-nil diagnostic
+    // for a name whose RBS return the port cannot intern.
+    let method_src = "class Foo\n  attr_accessor :method\nend\nc = nil\nc = 1 if Foo.new.method\nc.succ\n";
+    let ids: Vec<_> = run(method_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "attr_accessor :method");
+
+    // A plain `def hash` keeps the body path and the reference's Integer
+    // answer (the `Object` RBS return is not consulted ahead of it).
+    let plain_def = b"class Foo\n  def hash = @h\nend\nFoo.new.hash.upcase\n";
+    let diags = run(plain_def);
+    assert_eq!(diags.len(), 1, "plain def hash: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+
+    // A class with its own RBS is untouched: its declared `Integer` return
+    // still answers ahead of the `attr_reader` body.
+    let rbs = "class Foo\n  def hash: () -> Integer\nend\n";
+    let src = b"class Foo\n  attr_reader :hash\nend\nFoo.new.hash.upcase\n";
+    let diags = run_with_project_sig("1310-own-rbs", rbs, src);
+    assert_eq!(diags.len(), 1, "own RBS: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+}
+
 /// rigor-rs#1258: tier 4b consults RBS before the project-body absence and
 /// before the overridable degrade, and `.class` on a known receiver is
 /// truthy (while a Dynamic receiver stays unknown like the reference).
