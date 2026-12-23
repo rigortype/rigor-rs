@@ -181,6 +181,11 @@ impl SourceIndex {
                     tables.file_toplevel.extend(names.iter().cloned());
                 }
             }
+            for owner in &facts.meta_member_layouts {
+                if !owner.is_empty() {
+                    h.meta_member_layouts.insert(owner.clone());
+                }
+            }
         }
         // `apply_alias_def_nodes`: an `alias_method :new, :old` whose `old`
         // names a `def` hands the new name `old`'s def node — which the
@@ -623,6 +628,7 @@ impl SourceIndex {
             idx.file_index.insert(ast.file_key().clone(), i);
             idx.toplevel_defs.extend(h.toplevel_defs.iter().cloned());
             idx.toplevel_nil_q |= h.toplevel_nil_q;
+            idx.meta_member_layouts.extend(h.meta_member_layouts.iter().cloned());
             idx.defined_method_names.extend(h.defined_method_names.iter().cloned());
             for (owner, methods) in &h.macro_methods {
                 idx.discovered_methods

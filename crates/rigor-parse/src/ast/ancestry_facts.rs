@@ -314,6 +314,12 @@ pub struct AncestryFacts {
     /// (`Foo = Struct.new(:a)`), and the `Struct::Named` second name of
     /// `Struct.new("Named", :a)` (rigor-rs#1310).
     pub meta_members: Vec<(String, Vec<String>)>,
+    /// Qualified owners with a closed literal `Struct.new` / `Data.define`
+    /// member layout — the reference's `struct_member_layouts` /
+    /// `data_member_layouts` tables, which make their instances member
+    /// carriers rather than plain nominals (rigor-rs#1325). A splatted member
+    /// list is not a closed layout.
+    pub meta_member_layouts: Vec<String>,
     /// Who redefines `nil?` (rigor-rs#1237), for the sides no def-walk table
     /// answers. Instance definers no table records: a Forwardable delegator,
     /// a `Struct`/`Data` member, `send(:define_method, :nil?)`.
@@ -1702,35 +1708,44 @@ impl<'pr> Census<'pr> {
                 None => break,
             }
         }
-        // Upstream v0.4.8 (#2968, `record_meta_members`): a meta-new
-        // constant write whose member list splats (`K = Struct.new(*F)`)
-        // opens the written class's instance side.
-        if written_name.is_some() && meta_members_open_factory(&v, true) {
-            let written = written_prefix.join("::");
-            if !written.is_empty() {
-                self.out.open_names.push((written, OpenNamesMark::Instance));
-            }
-            if let Some(named) = meta_factory_named_struct(&v) {
-                self.out.open_names.push((named, OpenNamesMark::Instance));
-            }
-        }
-        // rigor-rs#1310 — the literal member names of `K = Struct.new(:a)` /
-        // `K = Data.define(:a)` join the discovered-method table under `K`
-        // (and `Struct::Named` for a named Struct), exactly like
-        // `record_meta_new_facts` in the reference.
-        if written_name.is_some() && self.in_def == 0 {
-            if let Some(factory) = resolve_meta_factory_call(&v, true) {
+        if written_name.is_some() {
+            let meta_members_open = meta_members_open_factory(&v, true);
+            // Upstream v0.4.8 (#2968, `record_meta_members`): a meta-new
+            // constant write whose member list splats (`K = Struct.new(*F)`)
+            // opens the written class's instance side.
+            if meta_members_open {
                 let written = written_prefix.join("::");
-                let members = meta_member_names(&factory);
-                if !members.is_empty() {
-                    if !written.is_empty() {
-                        self.out
-                            .meta_members
-                            .push((written.clone(), members.clone()));
-                    }
-                    if let Some(named) = meta_factory_named_struct(&factory) {
-                        if named != written {
-                            self.out.meta_members.push((named, members));
+                if !written.is_empty() {
+                    self.out.open_names.push((written, OpenNamesMark::Instance));
+                }
+                if let Some(named) = meta_factory_named_struct(&v) {
+                    self.out.open_names.push((named, OpenNamesMark::Instance));
+                }
+            }
+            // rigor-rs#1310 — the literal member names of `K = Struct.new(:a)` /
+            // `K = Data.define(:a)` join the discovered-method table under `K`
+            // (and `Struct::Named` for a named Struct), exactly like
+            // `record_meta_new_facts` in the reference.
+            if self.in_def == 0 {
+                if let Some(factory) = resolve_meta_factory_call(&v, true) {
+                    let written = written_prefix.join("::");
+                    let members = meta_member_names(&factory);
+                    if !members.is_empty() {
+                        if !written.is_empty() {
+                            self.out
+                                .meta_members
+                                .push((written.clone(), members.clone()));
+                            if !meta_members_open {
+                                self.out.meta_member_layouts.push(written.clone());
+                            }
+                        }
+                        if let Some(named) = meta_factory_named_struct(&factory) {
+                            if named != written {
+                                if !meta_members_open {
+                                    self.out.meta_member_layouts.push(named.clone());
+                                }
+                                self.out.meta_members.push((named, members));
+                            }
                         }
                     }
                 }
@@ -2005,7 +2020,8 @@ impl<'pr> Census<'pr> {
                 }
                 // Upstream v0.4.8 (#2968): `class Foo < Struct.new(*F)` opens
                 // Foo's instance side (`record_meta_superclass_members`).
-                if meta_members_open_factory(s, false) {
+                let meta_members_open = meta_members_open_factory(s, false);
+                if meta_members_open {
                     self.out
                         .open_names
                         .push((qualified.clone(), OpenNamesMark::Instance));
@@ -2020,8 +2036,14 @@ impl<'pr> Census<'pr> {
                             self.out
                                 .meta_members
                                 .push((qualified.clone(), members.clone()));
+                            if !meta_members_open {
+                                self.out.meta_member_layouts.push(qualified.clone());
+                            }
                             if let Some(named) = meta_factory_named_struct(&factory) {
                                 if named != qualified {
+                                    if !meta_members_open {
+                                        self.out.meta_member_layouts.push(named.clone());
+                                    }
                                     self.out.meta_members.push((named, members));
                                 }
                             }
