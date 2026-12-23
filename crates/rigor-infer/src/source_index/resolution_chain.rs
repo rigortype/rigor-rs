@@ -3154,12 +3154,12 @@ impl SourceIndex {
         false
     }
 
-    /// Whether a lexical candidate the port's override table does not hold is
-    /// still a project entry on the reference's `ResolutionChain`
-    /// (`known_user_class?`): a `def` node, a discovered/macro method key, or
-    /// an include edge under it.
+    /// Whether a lexical candidate is still a project entry on the
+    /// reference's `ResolutionChain` (`known_user_class?`): a known user (a
+    /// superclass, method, visibility or include row), a `def` node, a
+    /// discovered/macro method key, or an include edge under it.
     fn candidate_project_entry(&self, cand: &str) -> bool {
-        self.override_classes.contains_key(cand)
+        self.known_user(cand)
             || self.ancestry.def_owners.contains(cand)
             || self.discovered_methods.contains_key(cand)
             || self.ancestry.include_listed.contains_key(cand)
@@ -3170,12 +3170,15 @@ impl SourceIndex {
     /// candidate's RBS method table, macro-named slot, or open surface
     /// (`open_extend?`: a project module's hook evidence, a concern, or an
     /// extended module closure — a module declared only in project `sig/`
-    /// keeps its `def Q.included` hook evidence here). A candidate that is a
-    /// project entry without an override-table row (a project-`sig/`-only
-    /// module with its own `def`s, a `define_method`) takes the project-entry
-    /// read instead: RBS-known answers only from the discovered instance
-    /// table, and otherwise from its instance surface, macros and open hook.
-    /// Only an external no candidate declares is opaque under `open`.
+    /// keeps its `def Q.included` hook evidence here). A candidate that is
+    /// still a project entry (`candidate_project_entry`: a project-`sig/`-only
+    /// module with its own `def`s or a `define_method`) is read like the
+    /// project-entry branch — RBS-known answers only from the discovered/core
+    /// method tables, otherwise from its instance records, macros and open
+    /// hook — but without `chain_answers?`'s `method_missing` check or a walk
+    /// of the entry's own include edges. Only an external no candidate
+    /// declares is opaque under `open`. Shared by the instance and singleton
+    /// mixin walks.
     fn external_may_answer(&self, core: &CoreIndex, from: &str, raw: &str, method: &str, open: bool) -> bool {
         if external_may_define(core, from, raw, method, true) {
             return true;

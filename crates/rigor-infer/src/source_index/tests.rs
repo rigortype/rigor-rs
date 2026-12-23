@@ -2868,6 +2868,69 @@ fn project_sig_module_hook_evidence_issue_1324() {
 }
 
 #[test]
+fn project_sig_module_hook_evidence_singleton_issue_1324() {
+    // rigor-rs#1324 review: `external_may_answer` is shared with the
+    // singleton (`extend`) side. A module whose only project fact is an
+    // override row (a Concern body, a foreign `def Q.extended`) is still an
+    // external candidate on the reference chain and must keep its open
+    // surface there too.
+    let dir = std::env::temp_dir().join(format!(
+        "rigor-source-sig1324-singleton-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp sig dir");
+    std::fs::write(dir.join("q.rbs"), "module Q\nend\n").expect("write sig");
+    let core = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+
+    let silent: &[(&str, &[u8])] = &[
+        (
+            "Concern module extended onto a core class",
+            b"module Q\n  extend ActiveSupport::Concern\nend\nclass Integer\n  extend Q\nend\n",
+        ),
+        (
+            "def Q.extended with sig Q",
+            b"module Q; end\ndef Q.extended(b); end\nInteger.extend(Q)\n",
+        ),
+    ];
+    for (label, src) in silent {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            idx.core_singleton_mixin_may_answer(&core, "Integer", "zzz"),
+            "singleton surface must open for {label}"
+        );
+    }
+
+    // The no-sig row: a bundled module reopened with a hook but no project
+    // `sig/` entry.
+    let no_sig_core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"module Comparable; end\ndef Comparable.extended(b); end\nInteger.extend(Comparable)\n",
+        &no_sig_core,
+    );
+    assert!(
+        idx.core_singleton_mixin_may_answer(&no_sig_core, "Integer", "zzz"),
+        "singleton surface must open for a bundled module with an extended hook"
+    );
+
+    let controls: &[(&str, &[u8])] = &[
+        ("extend Q no hook", b"module Q; end\nInteger.extend(Q)\n"),
+        (
+            "sig-only def Q.foo on extend",
+            b"def Q.foo(b); end\nInteger.extend(Q)\n",
+        ),
+    ];
+    for (label, src) in controls {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            !idx.core_singleton_mixin_may_answer(&core, "Integer", "zzz"),
+            "singleton control must keep firing: {label}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn singleton_mixin_chain_limit_counts_the_root_entry() {
     // `extends_answer?`'s singleton chain roots at the class object itself:
     // `Comparable`'s singleton entry plus 100 modules truncates.
