@@ -802,6 +802,13 @@ impl CoreIndex {
         self.data.method_overloads(class, method)
     }
 
+    /// Whether the resolved instance method carries the rbs-inline
+    /// `%a{rigor:v1:inferred-signature}` annotation. See
+    /// [`rbs::CoreData::method_has_inferred_signature`].
+    pub fn method_has_inferred_signature(&self, class: &str, method: &str) -> bool {
+        self.data.method_has_inferred_signature(class, method)
+    }
+
     /// Per-overload positional shapes of the CLASS method `class.method`, or
     /// `None` if unknown on the singleton superclass chain.
     pub fn singleton_method_overloads(

@@ -270,6 +270,45 @@ type ArityEnvelope = Option<Arity>;
 /// side.
 type MethodSlot = (Option<&'static str>, ArityEnvelope, bool);
 
+/// Which table a resolved instance method lives in (rigor-rs#1302): the
+/// short-key class map, the qualified registry, or a flattened interface's
+/// signature table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodTable {
+    Short,
+    Qualified,
+    Interface,
+}
+
+/// The direct, alias-resolved target of an instance-method lookup: the table
+/// and entry that actually stores the method definition, the direct method
+/// name (never an alias), and whether at least one `alias` hop was followed.
+#[derive(Clone, Copy)]
+struct ResolvedMethod {
+    table: MethodTable,
+    owner: &'static str,
+    method: &'static str,
+    via_alias: bool,
+}
+
+impl ResolvedMethod {
+    fn as_alias(self) -> Self {
+        Self {
+            via_alias: true,
+            ..self
+        }
+    }
+}
+
+/// Cycle guards for one resolution walk: `aliases` tracks `(table, entry,
+/// alias name)` pairs currently being resolved; `full` tracks `(table, key)`
+/// full-instance-definition walks (so a module self-type cycle terminates).
+#[derive(Default)]
+struct ResolveVisits {
+    aliases: Vec<(MethodTable, &'static str, &'static str)>,
+    full: Vec<(MethodTable, &'static str)>,
+}
+
 /// rigor-rs#658 — the shared [`CoreData::ancestors`] answer: the resolved
 /// chain plus its `complete` flag, `Arc`'d so a memo hit hands back a cheap
 /// clone of the pointer's contents.
@@ -283,10 +322,6 @@ struct MethodMemo {
     /// `lookup_on_chain(ancestors(class), method)` — the shared walk of
     /// [`CoreData::method_return`] and [`CoreData::method_return_nilable`].
     lookup: HashMap<Box<str>, Option<MethodSlot>>,
-    /// [`CoreData::method_tuple_return`]'s FIRST-definer ancestor (the
-    /// first chain member declaring `method`); the tuple descriptor itself
-    /// stays borrowed from that entry's `tuple_returns`.
-    tuple_definer: HashMap<Box<str>, Option<&'static str>>,
     /// [`CoreData::method_return_block_free`]'s answer.
     block_free: HashMap<Box<str>, Option<&'static str>>,
 }
@@ -858,6 +893,10 @@ pub struct OverloadSignature {
     /// declines the method rather than answering the overridden declared
     /// return. rigor-rs#1269.
     pub return_override: bool,
+    /// `true` when the member carries `%a{rigor:v1:inferred-signature}` — a
+    /// fully defaulted rbs-inline skeleton with no authored parameter contract
+    /// (upstream #991). `call.wrong-arity` declines it.
+    pub inferred_signature: bool,
 }
 
 /// Sentinel for a return type that is only knowable at the CALL SITE: a block
@@ -1363,6 +1402,10 @@ pub struct CoreData {
     /// omitted (the reference's `build_interface` raises there), so callers
     /// read `None` and decline.
     interface_method_names: HashMap<&'static str, Vec<&'static str>>,
+    /// Signature tables of the same flattened interfaces (rigor-rs#1302):
+    /// return/arity/overloads/etc., so an alias resolved through a module
+    /// self-type that names an interface carries the original signature.
+    interface_members: HashMap<&'static str, Arc<InterfaceMembers>>,
     /// ADR-0042 Slice 1: the qualified-key registry — `"ERB::Util"` and
     /// `"CGI::Util"` are DISTINCT entries here, unlike `classes` where both
     /// collapse onto the shared short key `"Util"`. PURELY ADDITIVE: no
@@ -1884,6 +1927,7 @@ impl CoreData {
             type_alias_defs,
             type_alias_params,
             interface_method_names,
+            interface_members,
             mut qualified,
             short_to_qualified,
             object_constants,
@@ -1949,6 +1993,7 @@ impl CoreData {
                 type_alias_defs,
                 type_alias_params,
                 interface_method_names,
+                interface_members,
                 qualified,
                 short_to_qualified,
                 object_constants,
@@ -3486,7 +3531,8 @@ impl CoreData {
     ) -> Option<MethodSlot> {
         let Some((&key, _)) = self.classes.get_key_value(class_name) else {
             let (chain, _) = self.ancestors(class_name);
-            return self.lookup_on_chain(&chain, method);
+            let target = self.resolve_method_on_chain(MethodTable::Short, &chain, method)?;
+            return self.resolved_slot(target);
         };
         if let Some(hit) = self
             .method_memo
@@ -3497,8 +3543,9 @@ impl CoreData {
         {
             return *hit;
         }
-        let (chain, _) = self.ancestors(class_name);
-        let out = self.lookup_on_chain(&chain, method);
+        let out = self
+            .resolve_method_on_key(MethodTable::Short, key, method)
+            .and_then(|t| self.resolved_slot(t));
         self.method_memo
             .lock()
             .unwrap()
@@ -3509,39 +3556,6 @@ impl CoreData {
         out
     }
 
-    /// [`Self::method_tuple_return`]'s first-definer ancestor, through the
-    /// per-(class, method) memo. `None` means no ancestor declared `method`
-    /// at all — the tuple answer is then `None` either way.
-    fn tuple_definer(&self, class_name: &str, method: &str) -> Option<&'static str> {
-        let (&key, _) = self.classes.get_key_value(class_name)?;
-        if let Some(hit) = self
-            .method_memo
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|m| m.tuple_definer.get(method))
-        {
-            return *hit;
-        }
-        let (chain, _) = self.ancestors(class_name);
-        let mut out = None;
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if entry.methods.contains_key(method) {
-                    out = Some(anc);
-                    break;
-                }
-            }
-        }
-        self.method_memo
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .tuple_definer
-            .insert(method.into(), out);
-        out
-    }
     /// QUERIED with (the receiver), yielding that class's interned key so the
     /// result round-trips to a Nominal the rules can witness against. A receiver
     /// the index does not model resolves to `None` (⇒ Dynamic), never to the
@@ -3559,23 +3573,22 @@ impl CoreData {
 
     /// The structured TUPLE return of `class_name#method` — the descriptor
     /// [`Self::method_return`] cannot carry (a tuple collapses to `None` there).
-    /// First-definer-wins over the flattened ancestor chain, the same walk
-    /// [`Self::method_return_is_void`] rides; aliases are NOT chased (an
-    /// under-emit, never a wrong answer). `None` ⇒ no tuple return ⇒ every
-    /// caller behaves exactly as before.
+    /// First-definer-wins over the flattened ancestor chain, resolving instance
+    /// `alias`es in each declaring entry's context (rigor-rs#1302). `None` ⇒ no
+    /// tuple return ⇒ every caller behaves exactly as before.
     pub fn method_tuple_return(&self, class_name: &str, method: &str) -> Option<&[RbsReturnShape]> {
         // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
         if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
             return self.qualified_method_tuple_return(class_name, method);
         }
-        // rigor-rs#658 — the definer memo: the FIRST ancestor declaring
-        // `method` (the walk's own answer), then the descriptor borrowed
-        // from THAT entry exactly as the walk returned it.
-        let definer = self.tuple_definer(class_name, method)?;
-        self.classes
-            .get(definer)
-            .and_then(|entry| entry.tuple_returns.get(method))
-            .map(|v| v.as_slice())
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => {
+                let (chain, _) = self.ancestors(class_name);
+                self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+            }
+        }?;
+        self.resolved_tuple(target)
     }
 
     /// The singleton twin of [`Self::method_tuple_return`]
@@ -3654,23 +3667,23 @@ impl CoreData {
 
     /// Whether `class_name#method`'s author-declared RBS return is `void`
     /// (ADR-100, consumed by `static.value-use.void`). Resolved at the FIRST
-    /// ancestor that defines the method — the same first-definer-wins walk
-    /// `method_return` rides — so an override that redeclares a non-void
-    /// return correctly reads non-void. Aliases are not chased (under-emit).
+    /// defining ancestor — the same first-definer-wins walk `method_return`
+    /// rides, with instance aliases resolved in their declaring entry's own
+    /// context (rigor-rs#1302) — so an override that redeclares a non-void
+    /// return correctly reads non-void.
     pub fn method_return_is_void(&self, class_name: &str, method: &str) -> bool {
         // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
         if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
             return self.qualified_method_return_is_void(class_name, method);
         }
-        let (chain, _) = self.ancestors(class_name);
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if entry.methods.contains_key(method) {
-                    return entry.void_methods.contains(method);
-                }
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => {
+                let (chain, _) = self.ancestors(class_name);
+                self.resolve_method_on_chain(MethodTable::Short, &chain, method)
             }
-        }
-        false
+        };
+        target.is_some_and(|t| self.resolved_is_void(t))
     }
 
     /// The singleton twin of [`Self::method_return_is_void`]
@@ -3783,8 +3796,14 @@ impl CoreData {
         if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
             return self.qualified_method_return_with_block(class_name, method);
         }
-        let (chain, _) = self.ancestors(class_name);
-        let ret = self.lookup_block_return_on_chain(&chain, method, 0)?;
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => {
+                let (chain, _) = self.ancestors(class_name);
+                self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+            }
+        }?;
+        let ret = self.resolved_block_return(target)?;
         if ret == SELF_RETURN {
             // `self` block return ⇒ the receiver type itself. Hand back the
             // receiver's interned `&'static` name (matching the stored key) only
@@ -4306,38 +4325,16 @@ impl CoreData {
         chain: &[&'static str],
         method: &str,
         qualified: bool,
-        depth: usize,
+        _depth: usize,
     ) -> Option<(&'static str, &[OverloadSignature], bool)> {
-        for &anc in chain {
-            let entry = if qualified {
-                self.qualified.get(anc)
-            } else {
-                self.classes.get(anc)
-            };
-            let Some(entry) = entry else {
-                continue;
-            };
-            let declares = entry.methods.contains_key(method)
-                || entry.aliases.contains_key(method)
-                || entry.attr_methods.contains(method);
-            if !declares {
-                continue;
-            }
-            // The nearest class declaring the name wins, whether by `def`,
-            // `alias` or `attr_*` — an inherited `def` must not shadow a
-            // nearer alias (`class Foo < Base; alias title heading; end`).
-            // rigor-rs#1269.
-            if let Some(ov) = entry.method_overloads.get(method) {
-                return Some((anc, ov.as_slice(), depth > 0));
-            }
-            if depth < 16 {
-                if let Some(&old) = entry.aliases.get(method) {
-                    return self.instance_overloads_with_definer(chain, old, qualified, depth + 1);
-                }
-            }
-            return None;
-        }
-        None
+        let table = if qualified {
+            MethodTable::Qualified
+        } else {
+            MethodTable::Short
+        };
+        let target = self.resolve_method_on_chain(table, chain, method)?;
+        let overloads = self.resolved_overloads(target)?;
+        Some((target.owner, overloads, target.via_alias))
     }
 
     /// Collection-shape stage 2b: the class an RBS TOP-LEVEL object constant is
@@ -4398,8 +4395,8 @@ impl CoreData {
     /// `methods` table declares `method`, and answers from THAT entry's
     /// `block_free_returns` alone — an override with no divergent block overload
     /// therefore declines instead of inheriting a further ancestor's slot.
-    /// Instance `alias`es are resolved on the same chain, exactly like
-    /// [`Self::lookup_on_chain_depth`].
+    /// Instance `alias`es are resolved in each declaring entry's own context
+    /// (rigor-rs#1302).
     ///
     /// A NAMESPACED receiver absent from the short map declines (`None`): the
     /// qualified registry has no twin for this slot, which is a pure under-emit
@@ -4419,8 +4416,9 @@ impl CoreData {
         {
             return *hit;
         }
-        let (chain, _) = self.ancestors(class_name);
-        let out = self.lookup_block_free_return_on_chain(&chain, method, 0);
+        let out = self
+            .resolve_method_on_key(MethodTable::Short, key, method)
+            .and_then(|t| self.resolved_block_free_return(t));
         self.method_memo
             .lock()
             .unwrap()
@@ -4429,33 +4427,6 @@ impl CoreData {
             .block_free
             .insert(method.into(), out);
         out
-    }
-
-    fn lookup_block_free_return_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&'static str> {
-        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
-        // alias both outrank anything a LATER ancestor defines (Kernel#select
-        // must not shadow Enumerable's alias select find_all on a Range).
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            let Some(entry) = self.classes.get(anc) else {
-                continue;
-            };
-            if entry.methods.contains_key(method) {
-                // First definer: its slot is the only admissible answer.
-                return entry.block_free_returns.get(method).copied();
-            }
-            if let Some(&old) = entry.aliases.get(method) {
-                return self.lookup_block_free_return_on_chain(chain, old, depth + 1);
-            }
-        }
-        None
     }
 
     /// The singleton twin of [`Self::method_return_block_free`] (`Dir.glob`,
@@ -4493,37 +4464,6 @@ impl CoreData {
                 return self.singleton_block_free_inner(class_name, target, depth + 1);
             }
             cur = entry.superclass;
-        }
-        None
-    }
-
-    /// Walk the chain for `method`'s block-overload return, resolving instance
-    /// `alias`es exactly like [`lookup_on_chain_depth`] (so `Hash#select`, an
-    /// `alias select filter`, inherits `filter`'s block return). The first
-    /// ancestor that records a block return for `method` wins.
-    fn lookup_block_return_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&'static str> {
-        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
-        // alias both outrank anything a LATER ancestor defines (Kernel#select
-        // must not shadow Enumerable's alias select find_all on a Range).
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            let Some(entry) = self.classes.get(anc) else {
-                continue;
-            };
-            if entry.methods.contains_key(method) {
-                // First definer: its slot is the only admissible answer.
-                return entry.block_returns.get(method).copied();
-            }
-            if let Some(&old) = entry.aliases.get(method) {
-                return self.lookup_block_return_on_chain(chain, old, depth + 1);
-            }
         }
         None
     }
@@ -4670,8 +4610,20 @@ impl CoreData {
     fn resolve_member_type_ref(&self, definer: &str, name: &str) -> Option<&'static str> {
         let entry = self.qualified.get(definer)?;
         let project = self.qualified_project_sig_classes.contains(definer);
+        self.resolve_type_ref_in_ctxs(&entry.member_ctxs, project, name)
+    }
+
+    /// Resolve a member-level return-type spelling through a set of inner
+    /// lexical contexts, adopting only a unanimous answer. Shared by class /
+    /// module entries and flattened interface members (rigor-rs#1302).
+    fn resolve_type_ref_in_ctxs(
+        &self,
+        ctxs: &[Vec<&'static str>],
+        project: bool,
+        name: &str,
+    ) -> Option<&'static str> {
         let mut agreed: Option<&'static str> = None;
-        for ctx in &entry.member_ctxs {
+        for ctx in ctxs {
             let r = if project {
                 self.resolve_written_ref(name, ctx)?
             } else {
@@ -4683,6 +4635,21 @@ impl CoreData {
             }
         }
         agreed
+    }
+
+    /// The interface twin of [`Self::resolve_member_type_ref`]: a flattened
+    /// interface member resolves its return spelling in the originating
+    /// interface's member contexts (`owners`), not the including interface's.
+    fn resolve_interface_member_type_ref(
+        &self,
+        iface_key: &'static str,
+        method: &'static str,
+        name: &str,
+    ) -> Option<&'static str> {
+        let members = self.interface_members.get(iface_key)?;
+        let owner = members.owners.get(method).copied().unwrap_or(iface_key);
+        let owner_members = self.interface_members.get(owner).unwrap_or(members);
+        self.resolve_type_ref_in_ctxs(&owner_members.member_ctxs, owner_members.project, name)
     }
 
     /// Whether every `Class` name inside a tuple-return shape list resolves —
@@ -5010,6 +4977,18 @@ impl CoreData {
         }
         walk.order.push(key);
         for (w, ctx) in &entry.includes_written {
+            // A valid interface `include _I` is part of the class/module
+            // definition but is not a class/module ancestor link: skip it
+            // without truncating the chain (rigor-rs#1302). An unresolved
+            // `_`-leaf still fails the build like any missing mixin.
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if (leaf.starts_with('_') || self.interface_members.contains_key(leaf))
+                && self
+                    .resolve_interface_key(w, ctx)
+                    .is_some_and(|k| self.interface_members.contains_key(k))
+            {
+                continue;
+            }
             match self.resolve_written_ref(w, ctx) {
                 Some(m) => {
                     if self.qualified.get(m).is_some_and(|e| !e.is_module) {
@@ -5132,28 +5111,11 @@ impl CoreData {
         &self,
         chain: &[&'static str],
         method: &str,
-        depth: usize,
+        _depth: usize,
     ) -> Option<(&'static str, StoredMethodDef)> {
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&def) = entry.methods.get(method) {
-                    return Some((anc, def));
-                }
-            }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.qualified_lookup_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
+        let target = self.resolve_method_on_chain(MethodTable::Qualified, chain, method)?;
+        let slot = self.resolved_slot(target)?;
+        Some((target.owner, slot))
     }
 
     /// The qualified twin of the [`Self::method_return`] /
@@ -5161,96 +5123,79 @@ impl CoreData {
     /// [`SELF_RETURN`] resolves against the QUALIFIED receiver (`-> self` on
     /// `Digest::Base#reset` queried as `Digest::SHA256` yields
     /// `Digest::SHA256`); any other leaf resolves through the DEFINER's member
-    /// contexts.
+    /// contexts (or, for an interface self-type original, the interface's
+    /// member contexts).
     fn qualified_method_return_core(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
-        let chain = self.qualified_ancestors_prefix(qname);
-        let (definer, (ret, _, nilable)) = self.qualified_lookup_on_chain(&chain, method, 0)?;
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let (ret, _, nilable) = self.resolved_slot(target)?;
         let ret = ret?;
         if ret == SELF_RETURN {
             return self.qualified.get_key_value(qname).map(|(&k, _)| (k, nilable));
         }
-        self.resolve_member_type_ref(definer, ret).map(|r| (r, nilable))
+        let resolved = match target.table {
+            MethodTable::Interface => {
+                self.resolve_interface_member_type_ref(target.owner, target.method, ret)
+            }
+            _ => self.resolve_member_type_ref(target.owner, ret),
+        };
+        resolved.map(|r| (r, nilable))
     }
 
     /// The qualified twin of [`Self::method_tuple_return`]: first definer wins
-    /// over the qualified chain; shapes pass through only when every element
-    /// name is self-resolving (see [`Self::tuple_shapes_self_resolving`]).
+    /// over the qualified chain (aliases resolved in their declaring entry's
+    /// context); shapes pass through only when every element name is
+    /// self-resolving (see [`Self::tuple_shapes_self_resolving`]).
     fn qualified_method_tuple_return(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
-        let chain = self.qualified_ancestors_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.methods.contains_key(method) {
-                    let shapes = entry.tuple_returns.get(method).map(|v| v.as_slice())?;
-                    return self.tuple_shapes_self_resolving(anc, shapes).then_some(shapes);
-                }
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let shapes = self.resolved_tuple(target)?;
+        let self_resolving = match target.table {
+            MethodTable::Interface => {
+                self.tuple_shapes_self_resolving_interface(target.owner, target.method, shapes)
             }
-        }
-        None
+            _ => self.tuple_shapes_self_resolving(target.owner, shapes),
+        };
+        self_resolving.then_some(shapes)
     }
 
     /// The qualified twin of [`Self::method_return_is_void`].
     fn qualified_method_return_is_void(&self, qname: &str, method: &str) -> bool {
-        let chain = self.qualified_ancestors_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.methods.contains_key(method) {
-                    return entry.void_methods.contains(method);
-                }
-            }
-        }
-        false
+        let Some((&key, _)) = self.qualified.get_key_value(qname) else {
+            return false;
+        };
+        self.resolve_method_on_key(MethodTable::Qualified, key, method)
+            .is_some_and(|t| self.resolved_is_void(t))
     }
 
-    /// The qualified twin of [`Self::method_return_with_block`], riding
-    /// [`Self::qualified_block_return_on_chain`]; a `self` block return yields
-    /// the QUALIFIED receiver key.
+    /// The qualified twin of [`Self::method_return_with_block`]; a `self` block
+    /// return yields the QUALIFIED receiver key.
     fn qualified_method_return_with_block(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<&'static str> {
-        let chain = self.qualified_ancestors_prefix(qname);
-        let (definer, ret) = self.qualified_block_return_on_chain(&chain, method, 0)?;
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let ret = self.resolved_block_return(target)?;
         if ret == SELF_RETURN {
             self.qualified.get_key_value(qname).map(|(&k, _)| k)
         } else {
-            self.resolve_member_type_ref(definer, ret)
-        }
-    }
-
-    /// The qualified twin of [`Self::lookup_block_return_on_chain`], reporting
-    /// the defining entry alongside the stored block-return name.
-    fn qualified_block_return_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<(&'static str, &'static str)> {
-        // MRO order, matching `lookup_block_return_on_chain`: a direct
-        // definition or alias on an earlier ancestor outranks a later one.
-        if depth >= 16 {
-            return None;
-        }
-        for &anc in chain {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if entry.methods.contains_key(method) {
-                return entry.block_returns.get(method).map(|&ret| (anc, ret));
-            }
-            if let Some(&old) = entry.aliases.get(method) {
-                return self.qualified_block_return_on_chain(chain, old, depth + 1);
+            match target.table {
+                MethodTable::Interface => {
+                    self.resolve_interface_member_type_ref(target.owner, target.method, ret)
+                }
+                _ => self.resolve_member_type_ref(target.owner, ret),
             }
         }
-        None
     }
 
     /// The qualified twin of [`Self::singleton_method_return_inner`]: walk the
@@ -5333,50 +5278,23 @@ impl CoreData {
 
     /// rigor-rs#817: the qualified twin of [`Self::method_overloads`] — the
     /// per-overload shapes of `qname#method`, first definer wins over the
-    /// QUALIFIED instance chain ([`Self::qualified_ancestors`]), resolving
-    /// instance `alias`es. The short-key walk cannot answer for a namespaced
-    /// receiver (`A::X` is keyed `X` there, merged with every same-leaf
-    /// class). `None` unless the chain is COMPLETE: the reference's
-    /// `definition_available?` declines a receiver whose definition cannot
-    /// build (an unresolvable or unbuildable ancestor, a cycle), so a hit on a
-    /// truncated prefix must not answer either.
+    /// QUALIFIED instance definition, resolving instance `alias`es in each
+    /// declaring entry's own context (rigor-rs#1302). The short-key walk cannot
+    /// answer for a namespaced receiver (`A::X` is keyed `X` there, merged with
+    /// every same-leaf class). A receiver whose definition the port knows failed
+    /// to build declines via the full-definition resolver.
     pub fn qualified_method_overloads(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<&[OverloadSignature]> {
-        let (chain, complete) = self.qualified_ancestors(qname);
+        let (_, complete) = self.qualified_ancestors(qname);
         if !complete {
             return None;
         }
-        self.qualified_lookup_overloads_on_chain(&chain, method, 0)
-    }
-
-    /// The qualified twin of [`Self::lookup_overloads_on_chain`].
-    fn qualified_lookup_overloads_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&[OverloadSignature]> {
-        // Walk in Ruby MRO order: an ancestor's direct overloads or alias both
-        // outrank a later ancestor's direct definition (Kernel#select must not
-        // shadow Enumerable's alias select find_all on a Range).
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if let Some(ov) = entry.method_overloads.get(method) {
-                return Some(ov.as_slice());
-            }
-            if let Some(&old) = entry.aliases.get(method) {
-                return self.qualified_lookup_overloads_on_chain(chain, old, depth + 1);
-            }
-        }
-        None
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        self.resolved_overloads(target)
     }
 
     /// rigor-rs#817: the qualified twin of
@@ -6158,17 +6076,15 @@ impl CoreData {
                 .method_tuple_return(class_name, method)
                 .map(<[RbsReturnShape]>::to_vec);
         }
-        let chain = self.qualified_ancestors_prefix(class_name);
-        for anc in chain {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if entry.methods.contains_key(method) {
-                let shapes = entry.tuple_returns.get(method)?;
-                return Some(self.resolve_return_shapes(anc, shapes));
+        let (&key, _) = self.qualified.get_key_value(class_name)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let shapes = self.resolved_tuple(target)?;
+        Some(match target.table {
+            MethodTable::Interface => {
+                self.resolve_interface_return_shapes(target.owner, target.method, shapes)
             }
-        }
-        None
+            _ => self.resolve_return_shapes(target.owner, shapes),
+        })
     }
 
     /// Resolve each `Class` element of a stored tuple shape list through
@@ -6184,6 +6100,58 @@ impl CoreData {
                     .unwrap_or(RbsReturnShape::Unknown),
                 RbsReturnShape::Tuple(inner) => {
                     RbsReturnShape::Tuple(self.resolve_return_shapes(definer, inner))
+                }
+                RbsReturnShape::Unknown => RbsReturnShape::Unknown,
+            })
+            .collect()
+    }
+
+    fn tuple_shapes_self_resolving_interface(
+        &self,
+        iface_key: &'static str,
+        method: &'static str,
+        shapes: &[RbsReturnShape],
+    ) -> bool {
+        shapes.iter().all(|s| match s {
+            RbsReturnShape::Class(name) => {
+                self.resolve_interface_member_type_ref(iface_key, method, name) == Some(name)
+            }
+            RbsReturnShape::Tuple(inner) => {
+                self.tuple_shapes_self_resolving_interface(iface_key, method, inner)
+            }
+            RbsReturnShape::Unknown => true,
+        })
+    }
+
+    fn resolve_interface_return_shapes(
+        &self,
+        iface_key: &'static str,
+        method: &'static str,
+        shapes: &[RbsReturnShape],
+    ) -> Vec<RbsReturnShape> {
+        let Some(members) = self.interface_members.get(iface_key) else {
+            return shapes.iter().map(|_| RbsReturnShape::Unknown).collect();
+        };
+        let owner = members.owners.get(method).copied().unwrap_or(iface_key);
+        let owner_members = self.interface_members.get(owner).unwrap_or(members);
+        self.resolve_shapes_in_ctxs(&owner_members.member_ctxs, owner_members.project, shapes)
+    }
+
+    fn resolve_shapes_in_ctxs(
+        &self,
+        ctxs: &[Vec<&'static str>],
+        project: bool,
+        shapes: &[RbsReturnShape],
+    ) -> Vec<RbsReturnShape> {
+        shapes
+            .iter()
+            .map(|s| match s {
+                RbsReturnShape::Class(name) => self
+                    .resolve_type_ref_in_ctxs(ctxs, project, name)
+                    .map(RbsReturnShape::Class)
+                    .unwrap_or(RbsReturnShape::Unknown),
+                RbsReturnShape::Tuple(inner) => {
+                    RbsReturnShape::Tuple(self.resolve_shapes_in_ctxs(ctxs, project, inner))
                 }
                 RbsReturnShape::Unknown => RbsReturnShape::Unknown,
             })
@@ -6285,16 +6253,26 @@ impl CoreData {
         // surface at all on the reference, inherited members included
         // (`"s".frozen?(1)` on an unbuildable `String` is silent).
         let unbuildable = |e: &ClassEntry| e.instance_unbuildable;
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
         if self.classes.get(class_name).is_some_and(unbuildable)
-            || self.qualified.get(class_name).is_some_and(unbuildable)
+            || self.qualified.get(qkey).is_some_and(unbuildable)
         {
             return None;
+        }
+        if self.qualified.contains_key(qkey) {
+            let (&key, _) = self.qualified.get_key_value(qkey)?;
+            let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+            return self.resolved_slot(target).and_then(|(_, arity, _)| arity);
         }
         let (chain, _) = self.ancestors(class_name);
         if self.chain_has_unbuildable(class_name, &chain) {
             return None;
         }
-        self.lookup_on_chain(&chain, method).and_then(|(_, arity, _)| arity)
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => self.resolve_method_on_chain(MethodTable::Short, &chain, method),
+        }?;
+        self.resolved_slot(target).and_then(|(_, arity, _)| arity)
     }
 
     /// rigor-rs#1105: whether the instance chain of `class_name` passes
@@ -6333,11 +6311,36 @@ impl CoreData {
     /// which for a real method definition cannot happen — every instance def
     /// records at least one). Each entry is one RBS overload in declaration order.
     pub fn method_overloads(&self, class_name: &str, method: &str) -> Option<&[OverloadSignature]> {
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(qkey) {
+            return self.qualified_method_overloads(qkey, method);
+        }
         let (chain, _) = self.ancestors(class_name);
         if self.chain_has_unbuildable(class_name, &chain) {
             return None;
         }
-        self.lookup_overloads_on_chain(&chain, method, 0)
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => self.resolve_method_on_chain(MethodTable::Short, &chain, method),
+        }?;
+        self.resolved_overloads(target)
+    }
+
+    /// Whether the resolved instance method carries the rbs-inline
+    /// `%a{rigor:v1:inferred-signature}` annotation (upstream #991).
+    pub fn method_has_inferred_signature(&self, class_name: &str, method: &str) -> bool {
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        let target = if let Some((&key, _)) = self.qualified.get_key_value(qkey) {
+            self.resolve_method_on_key(MethodTable::Qualified, key, method)
+        } else if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+            self.resolve_method_on_key(MethodTable::Short, key, method)
+        } else {
+            let (chain, _) = self.ancestors(class_name);
+            self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+        };
+        target
+            .and_then(|t| self.resolved_overloads(t))
+            .is_some_and(|overloads| overloads.iter().any(|ov| ov.inferred_signature))
     }
 
     /// The per-overload positional-parameter shapes of the CLASS METHOD
@@ -6456,37 +6459,6 @@ impl CoreData {
         self.interface_method_names
             .get(name.strip_prefix("::").unwrap_or(name))
             .map(|v| v.as_slice())
-    }
-
-    /// Find `method`'s retained per-overload shapes on the flattened ancestor
-    /// `chain`, resolving instance `alias`es exactly like [`Self::lookup_on_chain`]
-    /// (bounded against a pathological alias cycle). The first ancestor that
-    /// records overloads for `method` directly wins.
-    fn lookup_overloads_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&[OverloadSignature]> {
-        // Walk in Ruby MRO order: an ancestor's direct overloads or alias both
-        // outrank a later ancestor's direct definition. Checking all direct
-        // definitions first let Kernel#select shadow Enumerable's alias select
-        // find_all on Range (rigor-rs#1259).
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            let Some(entry) = self.classes.get(anc) else {
-                continue;
-            };
-            if let Some(ov) = entry.method_overloads.get(method) {
-                return Some(ov.as_slice());
-            }
-            if let Some(&old) = entry.aliases.get(method) {
-                return self.lookup_overloads_on_chain(chain, old, depth + 1);
-            }
-        }
-        None
     }
 
     // -- ATM shared-substrate acceptance walk (Slice 2) ------------------------
@@ -7075,47 +7047,718 @@ impl CoreData {
         None
     }
 
+    /// The entry for `key` in the given method table.
+    fn method_table_entry(&self, table: MethodTable, key: &'static str) -> Option<&ClassEntry> {
+        match table {
+            MethodTable::Short => self.classes.get(key),
+            MethodTable::Qualified => self.qualified.get(key),
+            MethodTable::Interface => None,
+        }
+    }
+
+    /// Resolve an interface reference (written name + lexical context) to its
+    /// key in [`Self::interface_members`]. Interfaces are not in the class
+    /// `qualified` registry, so the flattened interface map is the declaration
+    /// set consulted here.
+    fn resolve_interface_key(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        if let Some(abs) = written.strip_prefix("::") {
+            return self
+                .interface_members
+                .get_key_value(abs)
+                .map(|(&k, _)| k);
+        }
+        for scope in ctx.iter().rev() {
+            let cand = format!("{scope}::{written}");
+            if let Some((&k, _)) = self.interface_members.get_key_value(cand.as_str()) {
+                return Some(k);
+            }
+        }
+        self.interface_members
+            .get_key_value(written)
+            .map(|(&k, _)| k)
+    }
+
+    /// The short-key twin of [`Self::resolve_written_ref`]: a written header
+    /// reference resolved to a key in the short `classes` map. A nested
+    /// qualified target falls back to its leaf, matching the short map's
+    /// deliberate leaf merge.
+    fn resolve_short_ref(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        let q = self.resolve_written_ref(written, ctx)?;
+        if let Some((&k, _)) = self.classes.get_key_value(q) {
+            return Some(k);
+        }
+        let leaf = q.rsplit("::").next().unwrap_or(q);
+        self.classes.get_key_value(leaf).map(|(&k, _)| k)
+    }
+
+    /// Direct `include _Interface` targets on `entry`, in declaration order.
+    /// `None` marks a written interface include the interface map does not
+    /// know (the reference's `build_interface`/`build_instance` fails there).
+    fn direct_interface_keys(&self, entry: &ClassEntry) -> Option<Vec<&'static str>> {
+        let mut out: Vec<&'static str> = Vec::new();
+        let mut saw_written = false;
+        for (w, ctx) in &entry.includes_written {
+            saw_written = true;
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                let key = self.resolve_interface_key(w, ctx)?;
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            } else if let Some(key) = self.resolve_interface_key(w, ctx) {
+                if self.interface_members.contains_key(key) && !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+        }
+        if !saw_written {
+            for inc in &entry.includes {
+                let leaf = inc.rsplit("::").next().unwrap_or(inc);
+                if leaf.starts_with('_') || self.interface_members.contains_key(*inc) {
+                    let key = self
+                        .interface_members
+                        .get_key_value(leaf)
+                        .or_else(|| self.interface_members.get_key_value(*inc))
+                        .map(|(&k, _)| k)?;
+                    if !out.contains(&key) {
+                        out.push(key);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The RBS MRO chain for `key` in `table`'s registry, used for ALIAS
+    /// ORIGINAL resolution (`define_instance` order): prepended modules
+    /// (last-declared first), the entry itself, included modules
+    /// (last-declared first), then a class's superclass chain. A module has no
+    /// superclass (`Object` is its implicit self-type only when it declares
+    /// none, consulted separately). Interfaces are skipped here — they are
+    /// consulted ahead of included modules by the caller.
+    fn collect_alias_mro(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        out: &mut Vec<&'static str>,
+        seen: &mut HashSet<&'static str>,
+    ) {
+        let Some(entry) = self.method_table_entry(table, key) else {
+            return;
+        };
+        if !seen.insert(key) {
+            return;
+        }
+        match table {
+            MethodTable::Qualified => {
+                for (w, ctx) in entry.prepends_written.iter().rev() {
+                    if let Some(target) = self.resolve_written_ref(w, ctx) {
+                        if self.qualified.get(target).is_some_and(|e| e.is_module) {
+                            self.collect_alias_mro(table, target, out, seen);
+                        }
+                    }
+                }
+                out.push(key);
+                for (w, ctx) in entry.includes_written.iter().rev() {
+                    if let Some(target) = self.resolve_written_ref(w, ctx) {
+                        if self.qualified.get(target).is_some_and(|e| e.is_module) {
+                            self.collect_alias_mro(table, target, out, seen);
+                        }
+                    }
+                }
+                if !entry.is_module {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => self.resolve_written_ref(w, ctx),
+                        None => self.qualified_default_superclass(key, entry),
+                    };
+                    if let Some(sup) = sup {
+                        if self.qualified.get(sup).is_some_and(|e| !e.is_module) {
+                            self.collect_alias_mro(table, sup, out, seen);
+                        }
+                    }
+                }
+            }
+            MethodTable::Short => {
+                for pre in entry.prepends.iter().rev() {
+                    if self.classes.get(pre).is_some_and(|e| e.is_module) {
+                        self.collect_alias_mro(table, pre, out, seen);
+                    }
+                }
+                out.push(key);
+                for inc in entry.includes.iter().rev() {
+                    if self.classes.get(inc).is_some_and(|e| e.is_module) {
+                        self.collect_alias_mro(table, inc, out, seen);
+                    }
+                }
+                if !entry.is_module {
+                    if let Some(sup) = entry.superclass {
+                        if self.classes.get(sup).is_some_and(|e| !e.is_module) {
+                            self.collect_alias_mro(table, sup, out, seen);
+                        }
+                    }
+                }
+            }
+            MethodTable::Interface => {}
+        }
+    }
+
+    fn alias_mro_chain(&self, table: MethodTable, key: &'static str) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        self.collect_alias_mro(table, key, &mut out, &mut seen);
+        out
+    }
+
+    /// Resolve a direct (non-alias) method target's flat slot.
+    fn resolved_slot(&self, target: ResolvedMethod) -> Option<StoredMethodDef> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .methods
+                .get(target.method)
+                .copied(),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .methods
+                .get(target.method)
+                .copied(),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .methods
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    /// Resolve a direct method target's per-overload shapes.
+    fn resolved_overloads(&self, target: ResolvedMethod) -> Option<&[OverloadSignature]> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    /// Resolve a direct method target's tuple return shapes.
+    fn resolved_tuple(&self, target: ResolvedMethod) -> Option<&[RbsReturnShape]> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    /// Resolve a direct method target's block-overload return.
+    fn resolved_block_return(&self, target: ResolvedMethod) -> Option<&'static str> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .block_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .block_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .block_returns
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    /// Resolve a direct method target's block-free overload return.
+    fn resolved_block_free_return(&self, target: ResolvedMethod) -> Option<&'static str> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    /// Whether a direct method target is declared `-> void`.
+    fn resolved_is_void(&self, target: ResolvedMethod) -> bool {
+        match target.table {
+            MethodTable::Short => self.classes.get(target.owner).is_some_and(|e| {
+                e.void_methods.contains(target.method)
+            }),
+            MethodTable::Qualified => self.qualified.get(target.owner).is_some_and(|e| {
+                e.void_methods.contains(target.method)
+            }),
+            MethodTable::Interface => self.interface_members.get(target.owner).is_some_and(|e| {
+                e.void_methods.contains(target.method)
+            }),
+        }
+    }
+
+    /// Resolve an instance `alias`'s original in RBS's `define_instance`
+    /// order (rigor-rs#1302): the declaring entry's own members and directly
+    /// included interfaces, then the part of the RECEIVER's definition built
+    /// before this entry (its MRO chain after the declaring entry, plus a
+    /// module receiver's self-types), and finally the declaring module's
+    /// self-types.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_alias_in_entry(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        old: &'static str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        if entry.instance_unbuildable {
+            return None;
+        }
+        let alias_name = entry.aliases.get_key_value(method).map(|(&k, _)| k)?;
+        if old == alias_name {
+            // Self-alias (`alias p p`): the own key is not an original; RBS
+            // resolves it against the inherited/self-type surface.
+            return self
+                .resolve_non_own_in_entry(
+                    table,
+                    key,
+                    entry,
+                    old,
+                    receiver_key,
+                    receiver_chain,
+                    visits,
+                )
+                .map(ResolvedMethod::as_alias);
+        }
+        let guard = (table, key, alias_name);
+        if visits.aliases.contains(&guard) {
+            return None;
+        }
+        visits.aliases.push(guard);
+        let out = self
+            .resolve_entry_method_in_context(
+                table,
+                key,
+                entry,
+                old,
+                receiver_key,
+                receiver_chain,
+                visits,
+            )
+            .map(ResolvedMethod::as_alias);
+        visits.aliases.pop();
+        out
+    }
+
+    /// Resolve `method` in `entry`'s own `define_instance` context: own direct
+    /// members/aliases first, then [`Self::resolve_non_own_in_entry`].
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_entry_method_in_context(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        if entry.instance_unbuildable {
+            return None;
+        }
+        if let Some((&name, _)) = entry.methods.get_key_value(method) {
+            return Some(ResolvedMethod {
+                table,
+                owner: key,
+                method: name,
+                via_alias: false,
+            });
+        }
+        if let Some((&alias_name, &old)) = entry.aliases.get_key_value(method) {
+            if old == alias_name {
+                return self
+                    .resolve_non_own_in_entry(
+                        table,
+                        key,
+                        entry,
+                        method,
+                        receiver_key,
+                        receiver_chain,
+                        visits,
+                    )
+                    .map(ResolvedMethod::as_alias);
+            }
+            let guard = (table, key, alias_name);
+            if visits.aliases.contains(&guard) {
+                return None;
+            }
+            visits.aliases.push(guard);
+            let out = self
+                .resolve_entry_method_in_context(
+                    table,
+                    key,
+                    entry,
+                    old,
+                    receiver_key,
+                    receiver_chain,
+                    visits,
+                )
+                .map(ResolvedMethod::as_alias);
+            visits.aliases.pop();
+            return out;
+        }
+        self.resolve_non_own_in_entry(
+            table,
+            key,
+            entry,
+            method,
+            receiver_key,
+            receiver_chain,
+            visits,
+        )
+    }
+
+    /// The non-own half of `entry`'s alias context: direct included
+    /// interfaces, then the receiver's MRO chain after `entry` (the receiver
+    /// definition built before this entry), then a module receiver's
+    /// self-types, then the declaring module's own self-types.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_non_own_in_entry(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        let interfaces = self.direct_interface_keys(entry)?;
+        for iface in interfaces {
+            let members = self.interface_members.get(iface)?;
+            if let Some((&name, _)) = members.methods.get_key_value(method) {
+                return Some(ResolvedMethod {
+                    table: MethodTable::Interface,
+                    owner: iface,
+                    method: name,
+                    via_alias: false,
+                });
+            }
+        }
+        if let Some(pos) = receiver_chain.iter().position(|&k| k == key) {
+            for &anc in &receiver_chain[pos + 1..] {
+                let Some(e) = self.method_table_entry(table, anc) else {
+                    continue;
+                };
+                if e.instance_unbuildable {
+                    return None;
+                }
+                if let Some((&name, _)) = e.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table,
+                        owner: anc,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                    return self.resolve_alias_in_entry(
+                        table,
+                        anc,
+                        e,
+                        method,
+                        old,
+                        receiver_key,
+                        receiver_chain,
+                        visits,
+                    );
+                }
+                if !e.includes_written.is_empty() || !e.includes.is_empty() {
+                    let interfaces = self.direct_interface_keys(e)?;
+                    for iface in interfaces {
+                        let members = self.interface_members.get(iface)?;
+                        if let Some((&name, _)) = members.methods.get_key_value(method) {
+                            return Some(ResolvedMethod {
+                                table: MethodTable::Interface,
+                                owner: iface,
+                                method: name,
+                                via_alias: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rkey) = receiver_key {
+            if let Some(rentry) = self.method_table_entry(table, rkey) {
+                if rentry.is_module {
+                    if let Some(found) =
+                        self.resolve_module_self_type_method(table, rkey, rentry, method, visits)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        if entry.is_module && receiver_key != Some(key) {
+            return self.resolve_module_self_type_method(table, key, entry, method, visits);
+        }
+        None
+    }
+
+    /// A module's self-types contribute their full instance definitions to
+    /// its own definition; RBS's `self_type_methods` hash keeps the later
+    /// declared self-type for a duplicate name. Interfaces resolve through
+    /// their flattened signature tables.
+    fn resolve_module_self_type_method(
+        &self,
+        table: MethodTable,
+        _key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        if entry.self_types_written.is_empty() {
+            let object = match table {
+                MethodTable::Short => self.classes.get_key_value("Object").map(|(&k, _)| k),
+                MethodTable::Qualified => {
+                    self.qualified.get_key_value("Object").map(|(&k, _)| k)
+                }
+                MethodTable::Interface => None,
+            }?;
+            return self.resolve_full_instance_method(table, object, method, visits);
+        }
+        for (w, ctx) in entry.self_types_written.iter().rev() {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            let iface = self.resolve_interface_key(w, ctx);
+            if leaf.starts_with('_') || iface.is_some() {
+                let iface = iface?;
+                let members = self.interface_members.get(iface)?;
+                if let Some((&name, _)) = members.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table: MethodTable::Interface,
+                        owner: iface,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                continue;
+            }
+            let target = match table {
+                MethodTable::Short => self.resolve_short_ref(w, ctx),
+                MethodTable::Qualified => self.resolve_written_ref(w, ctx),
+                MethodTable::Interface => None,
+            };
+            let target = target?;
+            let target_entry = self.method_table_entry(table, target)?;
+            if target_entry.instance_unbuildable || visits.full.contains(&(table, target)) {
+                return None;
+            }
+            if let Some(found) =
+                self.resolve_full_instance_method(table, target, method, visits)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Resolve `method` on `key`'s FULL instance definition (receiver lookup):
+    /// walk the existing ancestor chain (prepends, self, includes,
+    /// superclass), resolving each alias in its declaring entry's context, and
+    /// finally (for a module receiver) its self-types' full definitions.
+    fn resolve_full_instance_method(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        method: &str,
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        let entry = self.method_table_entry(table, key)?;
+        if entry.instance_unbuildable {
+            return None;
+        }
+        let cycle_failed = self
+            .definition_build_facts
+            .failures
+            .get(key)
+            .is_some_and(|f| f.error_class == "RBS::RecursiveAncestorError");
+        if cycle_failed && !self.instance_definition_buildable(key) {
+            return None;
+        }
+        if visits.full.contains(&(table, key)) {
+            return None;
+        }
+        visits.full.push((table, key));
+        // RBS's receiver MRO: prepended modules (last first), the receiver,
+        // included modules (last first), then a class's superclass chain.
+        // `define_instance` builds the receiver definition in this priority
+        // order, so alias originals see exactly the entries after their
+        // declaring entry (rigor-rs#1302).
+        let chain = self.alias_mro_chain(table, key);
+        let out = (|| {
+            for &anc in &chain {
+                let Some(e) = self.method_table_entry(table, anc) else {
+                    continue;
+                };
+                if e.instance_unbuildable && anc != key {
+                    return None;
+                }
+                if let Some((&name, _)) = e.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table,
+                        owner: anc,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                    return self.resolve_alias_in_entry(
+                        table,
+                        anc,
+                        e,
+                        method,
+                        old,
+                        Some(key),
+                        &chain,
+                        visits,
+                    );
+                }
+                if !e.includes_written.is_empty() || !e.includes.is_empty() {
+                    let interfaces = self.direct_interface_keys(e)?;
+                    for iface in interfaces {
+                        let members = self.interface_members.get(iface)?;
+                        if let Some((&name, _)) = members.methods.get_key_value(method) {
+                            return Some(ResolvedMethod {
+                                table: MethodTable::Interface,
+                                owner: iface,
+                                method: name,
+                                via_alias: false,
+                            });
+                        }
+                    }
+                }
+            }
+            if entry.is_module {
+                return self.resolve_module_self_type_method(table, key, entry, method, visits);
+            }
+            None
+        })();
+        visits.full.pop();
+        out
+    }
+
+    fn resolve_method_on_key(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        method: &str,
+    ) -> Option<ResolvedMethod> {
+        let mut visits = ResolveVisits::default();
+        self.resolve_full_instance_method(table, key, method, &mut visits)
+    }
+
+    fn resolve_method_on_chain(
+        &self,
+        table: MethodTable,
+        chain: &[&'static str],
+        method: &str,
+    ) -> Option<ResolvedMethod> {
+        let mut visits = ResolveVisits::default();
+        for &anc in chain {
+            let Some(e) = self.method_table_entry(table, anc) else {
+                continue;
+            };
+            if e.instance_unbuildable {
+                continue;
+            }
+            if let Some((&name, _)) = e.methods.get_key_value(method) {
+                return Some(ResolvedMethod {
+                    table,
+                    owner: anc,
+                    method: name,
+                    via_alias: false,
+                });
+            }
+            if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                return self.resolve_alias_in_entry(
+                    table,
+                    anc,
+                    e,
+                    method,
+                    old,
+                    None,
+                    chain,
+                    &mut visits,
+                );
+            }
+        }
+        None
+    }
+
     /// Find `method`'s `(return, arity)` on the flattened ancestor chain,
-    /// resolving instance `alias`es. The first ancestor that defines `method`
-    /// directly wins; otherwise, if some ancestor aliases `method -> old`, the
-    /// lookup re-runs on the **same chain** for `old` (which may itself be an
-    /// alias or live on a different ancestor — `String#size -> length`, both on
-    /// `String`; an inherited alias resolves to an inherited target too).
+    /// resolving instance `alias`es in each declaring entry's own context.
+    /// The first ancestor that defines `method` directly wins; otherwise an
+    /// ancestor's alias resolves through its own members, interfaces, included
+    /// modules, superclass or self-types (rigor-rs#1302).
     fn lookup_on_chain(
         &self,
         chain: &[&'static str],
         method: &str,
     ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
-        self.lookup_on_chain_depth(chain, method, 0)
-    }
-
-    fn lookup_on_chain_depth(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
-        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
-        // alias both outrank anything a LATER ancestor defines. Checking all
-        // direct definitions before any alias let `Kernel#select` shadow
-        // `Enumerable`'s `alias select find_all` on a `Range` receiver.
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            let Some(entry) = self.classes.get(anc) else {
-                continue;
-            };
-            if let Some(&def) = entry.methods.get(method) {
-                return Some(def);
-            }
-            if let Some(&old) = entry.aliases.get(method) {
-                if let Some(found) = self.lookup_on_chain_depth(chain, old, depth + 1) {
-                    return Some(found);
-                }
-            }
-        }
-        None
+        let target = self.resolve_method_on_chain(MethodTable::Short, chain, method)?;
+        self.resolved_slot(target)
     }
 
     /// Compute the flattened ancestor chain for `class_name`: the class itself,
@@ -7220,6 +7863,15 @@ impl CoreData {
         // Included modules sit between the class and its superclass in Ruby's
         // method resolution order; for *existence* the order doesn't matter.
         for inc in &entry.includes {
+            // A valid interface include is not a class/module ancestor link;
+            // skip it without truncating the chain (rigor-rs#1302).
+            let leaf = inc.rsplit("::").next().unwrap_or(inc);
+            if (leaf.starts_with('_') || self.interface_members.contains_key(*inc))
+                && (self.interface_members.contains_key(*inc)
+                    || self.interface_members.contains_key(leaf))
+            {
+                continue;
+            }
             self.collect(inc, order, seen, complete, false);
         }
         if let Some(sup) = entry.superclass {
@@ -7563,6 +8215,7 @@ impl CoreData {
             type_alias_defs: HashMap::new(),
             type_alias_params: HashMap::new(),
             interface_method_names: HashMap::new(),
+            interface_members: HashMap::new(),
             // ADR-0042 Slice 1: the stub models no qualified registry either —
             // empty keeps the new accessors conservatively inert (never
             // falsely `true`), same as the other ATM-substrate maps above.
@@ -7690,6 +8343,13 @@ impl CoreData {
     }
 }
 
+/// The flattened interface name and signature tables [`Builder::finish`] hands
+/// back.
+type InterfaceTables = (
+    HashMap<&'static str, Vec<&'static str>>,
+    HashMap<&'static str, Arc<InterfaceMembers>>,
+);
+
 /// What [`Builder::finish`] hands back: the per-class map, the genuine-top-level
 /// name set, and the two ATM-substrate global tables (type aliases + interface
 /// method names). A named alias keeps the `finish` signature readable
@@ -7700,6 +8360,7 @@ type BuiltData = (
     HashMap<&'static str, RetainedParamType>,
     HashMap<&'static str, Vec<&'static str>>,
     HashMap<&'static str, Vec<&'static str>>,
+    HashMap<&'static str, Arc<InterfaceMembers>>,
     HashMap<&'static str, ClassEntry>,
     HashMap<&'static str, Vec<&'static str>>,
     HashMap<&'static str, &'static str>,
@@ -7708,24 +8369,103 @@ type BuiltData = (
     HashSet<&'static str>,
 );
 
+/// The signature-bearing half of a flattened interface definition: the same
+/// per-method tables [`ClassEntry`] carries for a class/module instance side,
+/// populated by [`Builder::flatten_interface_methods`] so a module self-type
+/// that names an interface (`module A : _I`) resolves an alias's return type
+/// and arity just like a class self-type does. `owners` maps each flattened
+/// method (aliases included) back to the interface key whose member contexts
+/// resolve its stored return-type spelling.
+#[derive(Clone, Default)]
+struct InterfaceMembers {
+    methods: HashMap<&'static str, StoredMethodDef>,
+    method_overloads: HashMap<&'static str, Vec<OverloadSignature>>,
+    tuple_returns: HashMap<&'static str, Vec<RbsReturnShape>>,
+    block_returns: HashMap<&'static str, &'static str>,
+    block_free_returns: HashMap<&'static str, &'static str>,
+    void_methods: HashSet<&'static str>,
+    bot_methods: HashSet<&'static str>,
+    owners: HashMap<&'static str, &'static str>,
+    /// The interface's inner lexical member contexts (project signatures) /
+    /// the bundled resolver's empty contexts, matching `ClassEntry::member_ctxs`.
+    member_ctxs: Vec<Vec<&'static str>>,
+    project: bool,
+}
+
 /// One ingested `interface` declaration before flattening its included
 /// interfaces: its own declared method names, the `include` members as
 /// `(written name, enclosing context)` pairs, and its instance aliases
 /// (rigor-rs#1252). Flattened over included interfaces and aliases by
-/// [`Self::finish`] into [`CoreData::interface_method_names`].
+/// [`Self::finish`] into [`CoreData::interface_method_names`] and
+/// [`CoreData::interface_members`].
 #[derive(Clone, Default)]
 struct RawInterface {
     own_methods: Vec<&'static str>,
     includes: Vec<(&'static str, Vec<&'static str>)>,
     aliases: Vec<(&'static str, &'static str)>,
+    /// Own method/alias signatures, merged over included interfaces during
+    /// flattening.
+    members: InterfaceMembers,
 }
 
 /// One flattened interface method surface (rigor-rs#1252/#1281): the names in
-/// emission order plus a set for O(1) membership checks.
+/// emission order plus a set for O(1) membership checks, and the signature
+/// tables read by module-self-type alias resolution.
 #[derive(Default)]
 struct InterfaceSurface {
     names: Vec<&'static str>,
     members: HashSet<&'static str>,
+    signatures: Arc<InterfaceMembers>,
+}
+
+/// Merge one named member's signature tables from `src` into `dst`, replacing
+/// every side slot (a method override must not inherit a stale `void`/tuple/
+/// block flag from the member it replaced). `default_owner` names the
+/// interface whose contexts resolve the stored return spelling when `src`
+/// carries no explicit owner.
+fn merge_interface_member(
+    dst: &mut InterfaceMembers,
+    name: &'static str,
+    src: &InterfaceMembers,
+    default_owner: &'static str,
+) {
+    if let Some(&slot) = src.methods.get(name) {
+        dst.methods.insert(name, slot);
+    } else {
+        dst.methods.remove(name);
+    }
+    if let Some(ov) = src.method_overloads.get(name) {
+        dst.method_overloads.insert(name, ov.clone());
+    } else {
+        dst.method_overloads.remove(name);
+    }
+    if let Some(shapes) = src.tuple_returns.get(name) {
+        dst.tuple_returns.insert(name, shapes.clone());
+    } else {
+        dst.tuple_returns.remove(name);
+    }
+    if let Some(&ret) = src.block_returns.get(name) {
+        dst.block_returns.insert(name, ret);
+    } else {
+        dst.block_returns.remove(name);
+    }
+    if let Some(&ret) = src.block_free_returns.get(name) {
+        dst.block_free_returns.insert(name, ret);
+    } else {
+        dst.block_free_returns.remove(name);
+    }
+    if src.void_methods.contains(name) {
+        dst.void_methods.insert(name);
+    } else {
+        dst.void_methods.remove(name);
+    }
+    if src.bot_methods.contains(name) {
+        dst.bot_methods.insert(name);
+    } else {
+        dst.bot_methods.remove(name);
+    }
+    let owner = src.owners.get(name).copied().unwrap_or(default_owner);
+    dst.owners.insert(name, owner);
 }
 
 impl InterfaceSurface {
@@ -8941,7 +9681,7 @@ impl Builder {
                     self.ingest_constant_decl(&c, &[], ctx);
                 }
                 Node::TypeAlias(ta) => self.ingest_type_alias(&ta, code, &[], ctx),
-                Node::Interface(i) => self.ingest_interface(&i, &[], ctx),
+                Node::Interface(i) => self.ingest_interface(&i, &[], code, ctx),
                 Node::ClassAlias(ca) => self.record_class_alias(
                     &ca.new_name(),
                     &ca.old_name(),
@@ -9082,20 +9822,60 @@ impl Builder {
         &mut self,
         i: &InterfaceNode,
         enclosing: &[&'static str],
+        code: &str,
         ctx: Option<&FileSigCtx>,
     ) {
         let Some(name) = type_name_str(&i.name()) else {
             return;
         };
         let qual = qualified_name(enclosing, &i.name());
+        let child_enclosing: Vec<&'static str> =
+            enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
         let mut raw = RawInterface::default();
+        raw.members.member_ctxs.push(child_enclosing.clone());
+        raw.members.project = ctx.is_some();
         for member in i.members().iter() {
             match member {
                 Node::MethodDefinition(md) => {
                     let mname = intern(md.name().as_str());
                     if !raw.own_methods.contains(&mname) {
                         raw.own_methods.push(mname);
+                    }
+                    let (ret, arity, nilable, ret_instance, ret_self, ret_void, ret_bot) =
+                        method_signature(&md, ctx);
+                    let instance_ret = if ret.is_none() && (ret_instance || ret_self) {
+                        Some(SELF_RETURN)
+                    } else {
+                        ret
+                    };
+                    if ret_void && !raw.members.methods.contains_key(mname) {
+                        raw.members.void_methods.insert(mname);
+                    }
+                    if ret_bot && !raw.members.methods.contains_key(mname) {
+                        raw.members.bot_methods.insert(mname);
+                    }
+                    raw.members
+                        .methods
+                        .entry(mname)
+                        .or_insert((instance_ret, arity, nilable));
+                    // The per-overload / tuple / block signatures are only
+                    // consumed for project-signature interfaces (the module
+                    // self-type alias case); skipping them for the bundled
+                    // core/stdlib set keeps the embedded load cheap.
+                    if ctx.is_some() {
+                        if let Some(shapes) = tuple_return(&md, ctx) {
+                            raw.members.tuple_returns.entry(mname).or_insert(shapes);
+                        }
+                        if let Some(br) = block_overload_return(&md, ctx) {
+                            raw.members.block_returns.entry(mname).or_insert(br);
+                        }
+                        if let Some(bfr) = block_free_overload_return(&md, ctx) {
+                            raw.members.block_free_returns.entry(mname).or_insert(bfr);
+                        }
+                        raw.members.method_overloads.entry(mname).or_insert_with(|| {
+                            method_overloads(&md, code, ctx, &child_enclosing, self)
+                        });
                     }
                 }
                 Node::Include(inc) => {
@@ -9356,6 +10136,7 @@ impl Builder {
             implicitly_returns_nil: false,
             return_type: param.clone(),
             return_override: false,
+            inferred_signature: false,
         };
         let tuple_ret = match ty {
             Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
@@ -9985,7 +10766,7 @@ impl Builder {
                 // simple name — consistent with how nested classes/modules are
                 // registered by simple name above.
                 Node::TypeAlias(ta) => self.ingest_type_alias(&ta, code, enclosing, ctx),
-                Node::Interface(i) => self.ingest_interface(&i, enclosing, ctx),
+                Node::Interface(i) => self.ingest_interface(&i, enclosing, code, ctx),
                 // A NESTED class/module alias (`class X = Y` inside a body) is
                 // a known type and a name-resolution alias exactly like the
                 // top-level form — the reference registers it under its
@@ -10426,6 +11207,11 @@ impl Builder {
         };
         let mut names: Vec<&'static str> = Vec::new();
         let mut members: HashSet<&'static str> = HashSet::new();
+        let mut signatures = InterfaceMembers {
+            member_ctxs: raw.members.member_ctxs.clone(),
+            project: raw.members.project,
+            ..Default::default()
+        };
         let mut ok = true;
         // RBS's `interface_ancestors` visits the last `include` first.
         for (w, ctx) in raw.includes.iter().rev() {
@@ -10446,6 +11232,11 @@ impl Builder {
                             names.push(n);
                         }
                     }
+                    for &n in &sub.names {
+                        if sub.signatures.methods.contains_key(n) {
+                            merge_interface_member(&mut signatures, n, &sub.signatures, target);
+                        }
+                    }
                 }
                 None => {
                     ok = false;
@@ -10457,6 +11248,9 @@ impl Builder {
             for &n in &raw.own_methods {
                 if members.insert(n) {
                     names.push(n);
+                }
+                if raw.members.methods.contains_key(n) {
+                    merge_interface_member(&mut signatures, n, &raw.members, key);
                 }
             }
             // RBS's `Methods::Sorter` checks the interface's OWN alias edges
@@ -10490,7 +11284,34 @@ impl Builder {
             while !current.is_empty() {
                 while let Some(idx) = current.pop_first() {
                     resolved += 1;
-                    let (new_name, _) = raw.aliases[idx];
+                    let (new_name, old_name) = raw.aliases[idx];
+                    // RBS's alias definition copies the original method's
+                    // overloads/type defs (and annotations), so the signature
+                    // tables follow the same closure as the name set.
+                    if let Some(&slot) = signatures.methods.get(old_name) {
+                        signatures.methods.insert(new_name, slot);
+                    }
+                    if let Some(ov) = signatures.method_overloads.get(old_name).cloned() {
+                        signatures.method_overloads.insert(new_name, ov);
+                    }
+                    if let Some(shapes) = signatures.tuple_returns.get(old_name).cloned() {
+                        signatures.tuple_returns.insert(new_name, shapes);
+                    }
+                    if let Some(&ret) = signatures.block_returns.get(old_name) {
+                        signatures.block_returns.insert(new_name, ret);
+                    }
+                    if let Some(&ret) = signatures.block_free_returns.get(old_name) {
+                        signatures.block_free_returns.insert(new_name, ret);
+                    }
+                    if signatures.void_methods.contains(old_name) {
+                        signatures.void_methods.insert(new_name);
+                    }
+                    if signatures.bot_methods.contains(old_name) {
+                        signatures.bot_methods.insert(new_name);
+                    }
+                    if let Some(&owner) = signatures.owners.get(old_name) {
+                        signatures.owners.insert(new_name, owner);
+                    }
                     if members.insert(new_name) {
                         names.push(new_name);
                         if let Some(ready) = by_old.remove(new_name) {
@@ -10511,21 +11332,29 @@ impl Builder {
             }
         }
         memo.visiting.remove(key);
-        let out = ok.then(|| Arc::new(InterfaceSurface { names, members }));
+        let out = ok.then(|| {
+            Arc::new(InterfaceSurface {
+                names,
+                members,
+                signatures: Arc::new(signatures),
+            })
+        });
         memo.surfaces.insert(key, out.clone());
         out
     }
 
-    fn flattened_interface_method_names(&self) -> HashMap<&'static str, Vec<&'static str>> {
+    fn flattened_interface_data(&self) -> InterfaceTables {
         let mut memo = InterfaceMemo::default();
-        let mut out = HashMap::new();
+        let mut names_out = HashMap::new();
+        let mut sig_out = HashMap::new();
         let keys: Vec<&'static str> = self.interface_raw.keys().copied().collect();
         for key in keys {
             if let Some(surface) = self.flatten_interface_methods(key, &mut memo) {
-                out.insert(key, surface.names.clone());
+                names_out.insert(key, surface.names.clone());
+                sig_out.insert(key, surface.signatures.clone());
             }
         }
-        out
+        (names_out, sig_out)
     }
 
     /// Finish: apply implicit-`Object` superclass defaulting (every class except
@@ -10561,13 +11390,14 @@ impl Builder {
             .copied()
             .chain(self.class_alias_targets.keys().copied())
             .collect();
-        let interface_method_names = self.flattened_interface_method_names();
+        let (interface_method_names, interface_members) = self.flattened_interface_data();
         (
             self.classes,
             self.toplevel_classes,
             self.type_alias_defs,
             self.type_alias_params,
             interface_method_names,
+            interface_members,
             self.qualified,
             self.short_to_qualified,
             self.object_constants,
@@ -12222,6 +13052,12 @@ fn method_overloads(
             Node::Annotation(a) if is_return_override_directive(a.string().as_str())
         )
     });
+    let inferred_signature = md.annotations().iter().any(|annotation| {
+        matches!(
+            annotation,
+            Node::Annotation(a) if a.string().as_str().trim() == "rigor:v1:inferred-signature"
+        )
+    });
     let mut out: Vec<OverloadSignature> = Vec::new();
     for overload in md.overloads().iter() {
         let Node::MethodDefinitionOverload(ov) = overload else {
@@ -12280,6 +13116,7 @@ fn method_overloads(
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
             return_shape: retained_const_type(&ft.return_type(), ctx, enclosing, b),
             return_override,
+            inferred_signature,
         });
     }
     out

@@ -69,19 +69,56 @@ pub(crate) fn check_wrong_arity(
 
     let recv_ty = typer.type_of(ast, receiver, env, interner);
 
-    // Resolve the receiver's class; `None` => Dynamic/unknown => silent.
-    let class_name = index.class_name_of(interner, recv_ty)?;
-    if !index.knows_class(class_name) {
+    // Resolve the receiver's class; `None` => Dynamic/unknown => silent. Use
+    // the shared concrete-class resolver so project `sig/` classes (which live
+    // in the source index's class-id table, not `CORE_CLASSES`) are arity-checked
+    // too (rigor-rs#1302).
+    let source = typer.source();
+    let class_name = concrete_class_name(interner, index, source, recv_ty)?;
+    let bare = strip_root(&class_name);
+
+    // The reference's `rbs_class_known?` reads the isolated RBS registry; the
+    // short-key map merges every same-leaf declaration (`Status` collides with
+    // `Process::Status`, `Node` with `RubyVM::AbstractSyntaxTree::Node`, …), so
+    // only a qualified-registry hit is a real RBS signature to check.
+    if !index.knows_qualified_class(bare) {
         return None;
     }
+
+    // Reference `wrong_arity_diagnostic` receiver gates:
+    // - `unenumerable_receiver_shape?`: generic metaclasses (`Class`/`Module`)
+    //   and an instance-side mixin module receiver have no enumerable surface;
+    // - `trustworthy_signature` / `unauthoritative_inherited_signature?`: on an
+    //   open receiver only a signature the class itself declares is trusted;
+    // - `inferred_signature?`: a fully defaulted rbs-inline skeleton is not an
+    //   authored parameter contract.
+    if crate::call_receiver::unenumerable_metaclass_receiver(bare) {
+        return None;
+    }
+    if matches!(interner.get(recv_ty), Type::Nominal { .. })
+        && index.is_qualified_module(bare)
+    {
+        return None;
+    }
+    if unbounded_receiver_surface(index, source, &class_name)
+        && index
+            .declaring_ancestor(bare, method)
+            .is_none_or(|owner| strip_root(owner) != bare)
+    {
+        return None;
+    }
+    if index.method_has_inferred_signature(&class_name, method) {
+        return None;
+    }
+
     // Only check arity for a method the class actually defines — otherwise the
     // undefined-method rule owns this call site (no double-emit).
-    if !index.class_has_method(class_name, method) {
+    if !index.qualified_class_has_method(bare, method) {
         return None;
     }
 
     // A known arity envelope is required — never guess on an unmodeled method.
-    let (min, max) = index.method_arity(class_name, method)?;
+    let (min, max) = index.method_arity(&class_name, method)?;
 
     let given = args.len();
     let too_few = given < min;
