@@ -2458,6 +2458,21 @@ impl CoreData {
                 surface.extend(e.attr_methods.iter().copied());
             }
         }
+        // Each ancestor's own `define_instance` contribution, which resolves
+        // that entry's aliases through its own includes/prepends and (for a
+        // module) its self-type (rigor-rs#1293). Without this an alias whose
+        // original lives on a module's self-type never reaches the surface of
+        // an includer.
+        for anc in &chain {
+            match self.qualified_define_instance_surface(anc, memo) {
+                Some(s) => surface.extend(s.iter().copied()),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+        }
         loop {
             let mut grew = false;
             for anc in &chain {
@@ -2475,14 +2490,6 @@ impl CoreData {
             }
         }
         if entry.is_module {
-            match self.qualified_define_instance_surface(qname, memo) {
-                Some(s) => surface.extend(s.iter().copied()),
-                None => {
-                    memo.stack.remove(&stack_key);
-                    memo.build_instance.insert(key, None);
-                    return None;
-                }
-            }
             match self.qualified_module_self_type_surface(qname, memo) {
                 Some(s) => surface.extend(s.iter().copied()),
                 None => {
@@ -2704,6 +2711,18 @@ impl CoreData {
                 surface.extend(e.attr_methods.iter().copied());
             }
         }
+        // The short-key twin of the qualified ancestor `define_instance`
+        // contribution (rigor-rs#1293).
+        for anc in &chain {
+            match self.short_define_instance_surface(anc, memo) {
+                Some(s) => surface.extend(s.iter().copied()),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+        }
         loop {
             let mut grew = false;
             for anc in &chain {
@@ -2721,14 +2740,6 @@ impl CoreData {
             }
         }
         if entry.is_module {
-            match self.short_define_instance_surface(name, memo) {
-                Some(s) => surface.extend(s.iter().copied()),
-                None => {
-                    memo.stack.remove(&stack_key);
-                    memo.build_instance.insert(key, None);
-                    return None;
-                }
-            }
             match self.short_module_self_type_surface(name, memo) {
                 Some(s) => surface.extend(s.iter().copied()),
                 None => {
@@ -2811,6 +2822,21 @@ impl CoreData {
         if self.attr_on_chain(&chain, method) {
             return true;
         }
+        // rigor-rs#1293: an alias declared in a module whose original lives on
+        // that module's self-type (`module A : K; alias ya y; end`) is imported
+        // into an includer's instance surface by RBS's `define_instance`, but
+        // the chain lookup above only resolves alias originals over the
+        // ancestor chain. Consult the memoised build-instance surface as an
+        // additional PRESENT source (the self-type methods themselves are not
+        // imported, only the alias names).
+        if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+            let mut memo = self.extended_surface_memo.lock().unwrap();
+            match self.short_build_instance_surface(key, &mut memo) {
+                Some(surface) if surface.contains(method) => return true,
+                None => return true,
+                _ => {}
+            }
+        }
         // Not found across the chain. Only witness absence if the chain is
         // fully loaded; otherwise assume present (zero false positive).
         !complete
@@ -2843,7 +2869,7 @@ impl CoreData {
     /// which defaults only the short map). Absence is witnessed ONLY when the
     /// whole chain is loaded (conservative-complete, never a false positive).
     pub fn qualified_class_has_method(&self, qname: &str, method: &str) -> bool {
-        let Some(entry) = self.qualified.get(qname) else {
+        let Some((&qkey, entry)) = self.qualified.get_key_value(qname) else {
             return true; // unknown ⇒ silent
         };
         // The reference cannot build this INSTANCE definition ⇒ no known surface
@@ -2924,6 +2950,19 @@ impl CoreData {
         // the self type's methods).
         if self.qualified_self_type_provides(qname, method) {
             return true;
+        }
+        // rigor-rs#1293: the qualified twin of the build-instance surface
+        // consult in `class_has_method` — a module's `define_instance`
+        // contribution resolves its aliases through its self-type, and that
+        // alias name is imported into an includer/prepender even though the
+        // self-type's methods themselves are not.
+        {
+            let mut memo = self.extended_surface_memo.lock().unwrap();
+            match self.qualified_build_instance_surface(qkey, &mut memo) {
+                Some(surface) if surface.contains(method) => return true,
+                None => return true,
+                _ => {}
+            }
         }
         // Absent across the leaf + its resolvable ancestry: witness only when
         // the chain is fully loaded.
