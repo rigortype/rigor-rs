@@ -2695,6 +2695,40 @@ fn correct_arity_is_silent() {
     assert!(run(b"s = \"x\"\ns.gsub(\"a\", \"b\")\n").is_empty());
 }
 
+/// rigor-rs#1321 — a method added to a reopened core class must not fire on
+/// the literal/shape results the reference keeps out of the user-method tier
+/// (`split`/`sort`/`merge`/`to_sym`/`join`). Plain Nominal receivers keep
+/// firing (must-still-fire controls).
+#[test]
+fn reopened_core_methods_stay_silent_on_literal_shapes_1321() {
+    for src in [
+        &b"class Array; def foo = 1; end; 'a b'.split.foo.upcase\n"[..],
+        b"class Array; def foo = 1; end; [3, 1].sort.foo.upcase\n",
+        b"class Hash; def foo = 1; end; {a: 1}.merge(b: 2).foo.upcase\n",
+        b"class Symbol; def foo = 1; end; 'a'.to_sym.foo.upcase\n",
+        b"class String; def foo = 1; end; [1, 2].join(',').foo.upcase\n",
+        b"class String; def blank? = false; end; puts 1 if 'a b'.split.join.blank?\n",
+        b"class Array; def blank? = false; end; puts 1 if 'a b'.split.blank?\n",
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "{:?}: {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let diags = run(b"class String; def foo = 1; end; String.new.foo.upcase\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for 1");
+    let diags = run(b"class String; def foo = 1; end; \"a#{rand}\".foo.upcase\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `upcase' for 1");
+    let diags = run(b"class Array; def blank? = false; end; puts 1 if Array(nil).blank?\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
+}
+
 #[test]
 fn nil_literal_receiver_is_undefined_method() {
     // `x = nil; x.upcase` — receiver types to Constant[Nil]; the reference

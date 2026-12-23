@@ -833,9 +833,15 @@ impl<'i> Typer<'i> {
         // uncertainty, so the RBS `Hash` dispatch below still answers (and a
         // typo'd method still witnesses via `class_name_of(HashShape) == Hash`).
         // Block-free only (block calls never reach `type_call`), so no over-fold.
-        if let Some(folded) =
-            self.fold_hash_shape_projection(recv_ty, method, ast, args, env, interner)
-        {
+        if let Some(folded) = self.fold_hash_shape_projection(
+            recv_ty,
+            method,
+            ast,
+            args,
+            args_static_kwhash_tail,
+            env,
+            interner,
+        ) {
             return folded;
         }
 

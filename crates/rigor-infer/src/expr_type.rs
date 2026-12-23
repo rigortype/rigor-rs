@@ -3163,6 +3163,76 @@ impl<'i> Typer<'i> {
                 let joined: Vec<TypeId> = elems.iter().chain(other.iter()).copied().collect();
                 Some(interner.intern(Type::Tuple(joined)))
             }
+            // `tuple_join` — `t.join(sep = "")` folds to the joined
+            // `Constant<String>` when every element is a constant scalar (or
+            // nested constant Tuple) and the separator is absent or a single
+            // `Constant<String>`. Capped at `TUPLE_JOIN_BYTE_LIMIT` (4096).
+            "join" => {
+                let sep = match args {
+                    [] => String::new(),
+                    [a] => {
+                        let arg_ty = self.type_of(ast, *a, env, interner);
+                        match interner.get(arg_ty) {
+                            Type::Constant(Scalar::Str(s)) => s.clone(),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                let mut out: Vec<u8> = Vec::new();
+                for (i, &elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(sep.as_bytes());
+                    }
+                    if !tuple_join_push(elem, &sep, interner, &mut out) {
+                        return None;
+                    }
+                }
+                if out.len() > TUPLE_JOIN_BYTE_LIMIT {
+                    return None;
+                }
+                Some(interner.intern(Type::Constant(Scalar::string_from_bytes(out))))
+            }
+            // `tuple_sort` — every element must be a constant scalar whose
+            // values share a Ruby-comparable domain; the result keeps the
+            // sorted element types. Incomparable/mixed-class values decline.
+            "sort" if args.is_empty() => {
+                if elems.len() <= 1 {
+                    return Some(recv_ty);
+                }
+                let scalars = tuple_constant_values(&elems, interner)?;
+                let mut order: Vec<usize> = (0..elems.len()).collect();
+                if scalars
+                    .iter()
+                    .all(|s| matches!(s, Scalar::Int(_) | Scalar::BigInt(_)))
+                {
+                    order.sort_by(|&a, &b| {
+                        crate::folding::int_scalar_cmp(&scalars[a], &scalars[b])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                } else if scalars.iter().all(|s| matches!(s, Scalar::Str(_))) {
+                    order.sort_by(|&a, &b| match (&scalars[a], &scalars[b]) {
+                        (Scalar::Str(x), Scalar::Str(y)) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                } else if scalars.iter().all(|s| matches!(s, Scalar::Sym(_))) {
+                    order.sort_by(|&a, &b| match (&scalars[a], &scalars[b]) {
+                        (Scalar::Sym(x), Scalar::Sym(y)) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                } else if scalars.iter().all(|s| matches!(s, Scalar::Float(_))) {
+                    order.sort_by(|&a, &b| match (&scalars[a], &scalars[b]) {
+                        (Scalar::Float(x), Scalar::Float(y)) => {
+                            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                } else {
+                    return None;
+                }
+                let sorted: Vec<TypeId> = order.into_iter().map(|i| elems[i]).collect();
+                Some(interner.intern(Type::Tuple(sorted)))
+            }
             // `tuple_star`'s repetition half: `t * n` on a `Constant`
             // Integer `n` repeats the elements — `n == 0` is `[]`, a
             // negative `n` (an `ArgumentError`) or a result past
@@ -3319,12 +3389,14 @@ impl<'i> Typer<'i> {
     /// four read the `Dynamic[top]` step. The reference declines the exact
     /// `key?` fold for the whole open shape — even a declared key — so the
     /// RBS `bool` union answers there.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fold_hash_shape_projection(
         &self,
         recv_ty: TypeId,
         method: &str,
         ast: &LoweredAst,
         args: &[NodeId],
+        args_static_kwhash_tail: bool,
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
@@ -3364,8 +3436,15 @@ impl<'i> Typer<'i> {
                     return Some(step);
                 }
                 if matches!(interner.get(step), Type::HashShape(_, _)) {
-                    return self
-                        .fold_hash_shape_projection(step, "dig", ast, &args[1..], env, interner);
+                    return self.fold_hash_shape_projection(
+                        step,
+                        "dig",
+                        ast,
+                        &args[1..],
+                        false,
+                        env,
+                        interner,
+                    );
                 }
                 if matches!(interner.get(step), Type::Constant(Scalar::Nil)) {
                     return Some(step);
@@ -3439,6 +3518,43 @@ impl<'i> Typer<'i> {
                 }
                 let out: Vec<ShapeMember> =
                     members.iter().filter(|m| !excluded.contains(&m.key)).cloned().collect();
+                Some(interner.intern(Type::HashShape(out, false)))
+            }
+
+            // `h.merge(other)` — both sides closed HashShape with no optional
+            // keys fold to the merged HashShape, right-hand entries overriding
+            // left-hand entries on key collision (Ruby `Hash#merge` order).
+            "merge" if args.len() == 1 && !open => {
+                if members.iter().any(|m| m.optional) {
+                    return None;
+                }
+                // A bare static-keyed keyword-hash argument (`{a: 1}.merge(b: 2)`)
+                // types as the `HashShape` the reference's `static_hash_shape_for`
+                // builds; the lowered `KeywordHashNode` itself carries
+                // `all_assoc: false`, so reconstruct it here.
+                let arg_ty = match ast.get(args[0]) {
+                    Node::HashLit { elements, .. } if args_static_kwhash_tail => {
+                        let elem_ids = elements.clone();
+                        self.hash_shape_or_hash(ast, &elem_ids, env, interner)
+                    }
+                    _ => self.type_of(ast, args[0], env, interner),
+                };
+                let other = match interner.get(arg_ty) {
+                    Type::HashShape(other, false)
+                        if !other.iter().any(|m| m.optional) =>
+                    {
+                        other.clone()
+                    }
+                    _ => return None,
+                };
+                let mut out = members.clone();
+                for m in other {
+                    if let Some(existing) = out.iter_mut().find(|e| e.key == m.key) {
+                        existing.value = m.value;
+                    } else {
+                        out.push(m);
+                    }
+                }
                 Some(interner.intern(Type::HashShape(out, false)))
             }
 
@@ -4174,6 +4290,61 @@ fn runtime_string_constant(name: &str) -> bool {
             | "Encoding::UNICODE_VERSION"
             | "Gem::VERSION"
     )
+}
+
+/// Reference `ShapeDispatch::TUPLE_JOIN_BYTE_LIMIT`.
+const TUPLE_JOIN_BYTE_LIMIT: usize = 4096;
+
+/// Append one element's Ruby `Array#join` rendering to `out`; `false`
+/// declines on a non-constant or a shape whose rendering this port cannot
+/// prove byte-exact (Float formatting, Range, HashShape, …).
+fn tuple_join_push(ty: TypeId, sep: &str, interner: &Interner, out: &mut Vec<u8>) -> bool {
+    match interner.get(ty) {
+        Type::Constant(s) => match s {
+            Scalar::Str(v) => {
+                out.extend_from_slice(v.as_bytes());
+                true
+            }
+            Scalar::BrokenStr(v) => {
+                out.extend_from_slice(v);
+                true
+            }
+            Scalar::Sym(v) => {
+                out.extend_from_slice(v.as_bytes());
+                true
+            }
+            Scalar::Int(v) => {
+                out.extend_from_slice(v.to_string().as_bytes());
+                true
+            }
+            Scalar::BigInt(v) => {
+                out.extend_from_slice(v.as_bytes());
+                true
+            }
+            Scalar::Bool(true) => {
+                out.extend_from_slice(b"true");
+                true
+            }
+            Scalar::Bool(false) => {
+                out.extend_from_slice(b"false");
+                true
+            }
+            Scalar::Nil => true,
+            Scalar::Float(_) | Scalar::Range(_) => false,
+        },
+        Type::Tuple(elems) => {
+            for (i, &elem) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(sep.as_bytes());
+                }
+                if !tuple_join_push(elem, sep, interner, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn tuple_constant_values(elems: &[TypeId], interner: &Interner) -> Option<Vec<Scalar>> {
