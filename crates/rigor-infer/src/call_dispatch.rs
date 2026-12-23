@@ -1149,15 +1149,6 @@ impl<'i> Typer<'i> {
                     return interner.untyped();
                 }
             }
-            // rigor-rs#202: the reference types the body
-            // (`try_user_method_inference`), so a literal tail answers its
-            // value (`for 1`, not `for Integer`). It then degrades a pinned
-            // return to `Dynamic[top]` when a related class overrides the
-            // method (`degrade_if_overridable`). The tier-4b tables cannot
-            // tell pinned from nominal, so every overridden key declines.
-            if self.source.instance_return_overridden(&src_name, method) {
-                return interner.untyped();
-            }
             // Arguments the def cannot bind leave the body untyped on the
             // reference (`bind_params_from_call_types` answers nil; probed:
             // `def bar = 1` then `Foo.new.bar(1).zzz` is silent there, with
@@ -1181,37 +1172,50 @@ impl<'i> Typer<'i> {
             // rigor-rs#1113: an RBS declaration answers ahead of either body
             // tier below. rigor-rs#1241: answer the RBS return where it is a
             // concrete, non-nilable one; otherwise decline to Dynamic.
-            let has_body_answer = self.source.method_return(&src_name, method).is_some()
-                || self.source.param_bound_return(&src_name, method).is_some();
-            if has_body_answer {
-                if let Some(answer) = self.source.rbs_instance_answer(
-                    self.index,
-                    &src_name,
-                    method,
-                    false,
-                    true,
-                ) {
-                    // `Object#class` is `() -> Class` in RBS, but the
-                    // reference's meta-introspection types `Nominal[Foo].class`
-                    // as `Singleton[Foo]` ahead of RBS dispatch.
-                    if method == "class" && args.is_empty() {
-                        if let Some(class) = self
-                            .source
-                            .class_id(&src_name)
-                            .or_else(|| self.index.class_id(&src_name))
-                        {
-                            return interner.intern(Type::Singleton(class));
-                        }
+            // rigor-rs#1258: consult it even when the project body has no
+            // inferable return (`def yes = compute`), and before the
+            // overridable degrade below — the reference dispatches to RBS
+            // ahead of both.
+            let arg_shape = (args_plain_positional && !args_static_kwhash_tail)
+                .then_some(args.len());
+            if let Some(answer) = self.source.rbs_instance_answer_for(
+                self.index,
+                &src_name,
+                method,
+                false,
+                true,
+                arg_shape,
+                false,
+            ) {
+                // `Object#class` is `() -> Class` in RBS, but the
+                // reference's meta-introspection types `Nominal[Foo].class`
+                // as `Singleton[Foo]` ahead of RBS dispatch.
+                if method == "class" && args.is_empty() {
+                    if let Some(class) = self
+                        .source
+                        .class_id(&src_name)
+                        .or_else(|| self.index.class_id(&src_name))
+                    {
+                        return interner.intern(Type::Singleton(class));
                     }
-                    return match answer {
-                        crate::source_index::RbsInstanceAnswer::Dynamic => {
-                            interner.untyped()
-                        }
-                        crate::source_index::RbsInstanceAnswer::Return(ret) => {
-                            self.intern_rbs_concrete_return(ret, interner)
-                        }
-                    };
                 }
+                return match answer {
+                    crate::source_index::RbsInstanceAnswer::Dynamic => {
+                        interner.untyped()
+                    }
+                    crate::source_index::RbsInstanceAnswer::Return(ret) => {
+                        self.intern_rbs_concrete_return(ret, interner)
+                    }
+                };
+            }
+            // rigor-rs#202: the reference types the body
+            // (`try_user_method_inference`), so a literal tail answers its
+            // value (`for 1`, not `for Integer`). It then degrades a pinned
+            // return to `Dynamic[top]` when a related class overrides the
+            // method (`degrade_if_overridable`). The tier-4b tables cannot
+            // tell pinned from nominal, so every overridden key declines.
+            if self.source.instance_return_overridden(&src_name, method) {
+                return interner.untyped();
             }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
                 // The literal REFINES tier 4b's own answer, so every tier-4b
@@ -1255,6 +1259,27 @@ impl<'i> Typer<'i> {
                     }
                 }
             }
+        }
+
+        // rigor-rs#1258: `x.class` is always a truthy Class object. The
+        // reference's meta-introspection answers `Singleton[receiver]` for a
+        // known receiver (and leaves a `Dynamic` receiver untyped — probed);
+        // when no earlier tier minted a concrete carrier, keep the truthiness
+        // for a known receiver so branch narrowing matches. The marker's base
+        // is `Dynamic[top]`, so dispatch stays silent.
+        let modelled_self = match ast.get(receiver) {
+            Node::SelfExpr { span } => !self.enclosing_prefix(*span).is_empty(),
+            _ => false,
+        };
+        if method == "class"
+            && args.is_empty()
+            && (modelled_self
+                || !matches!(
+                    interner.get(recv_ty),
+                    Type::Dynamic(_) | Type::Top | Type::Bottom
+                ))
+        {
+            return self.intern_rbs_truthiness(true, interner);
         }
 
         // Tier 5: unknown -> Dynamic[top].
