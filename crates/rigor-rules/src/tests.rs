@@ -4361,6 +4361,96 @@ fn run_with_project_sig(label: &str, rbs: &str, src: &[u8]) -> Vec<Diagnostic> {
     diags
 }
 
+/// rigor-rs#1302: an alias imported through a module self-type carries its
+/// return type and arity through project-sig dispatch: the chained typo, the
+/// local-binding typo, and the wrong-arity call all fire as on the reference.
+#[test]
+fn project_sig_self_type_alias_import_signatures() {
+    let rbs = "\
+class K
+  def y: () -> Integer
+end
+module A : K
+  alias ya y
+end
+class CA
+  include A
+end
+module Ns
+  class K
+    def y: () -> Integer
+  end
+  module A : K
+    alias ya y
+  end
+  class CA
+    include A
+  end
+end
+";
+    let src = b"CA.new.ya.zork\nx = CA.new.ya\nx.upcase\nCA.new.ya(1, 2)\nNs::CA.new.ya.zork\nNs::CA.new.ya(1)\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let diags = run_with_project_sig("issue1302", rbs, src);
+    let rows: Vec<(&str, usize, String)> = diags
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                1,
+                "undefined method `zork' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                3,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                4,
+                "wrong number of arguments to `ya' on CA (given 2, expected 0)".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `zork' for Integer".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                6,
+                "wrong number of arguments to `ya' on Ns::CA (given 1, expected 0)".to_string()
+            ),
+        ]
+    );
+    // Shadowing control: the includer's own `y` does not retarget the alias.
+    let shadow_src = b"CA.new.ya.abs\nCA.new.ya.upcase\n";
+    let shadow = run_with_project_sig(
+        "issue1302-shadow",
+        "class K\n  def y: () -> Integer\nend\nmodule A : K\n  alias ya y\nend\nclass CA\n  include A\n  def y: () -> String\nend\n",
+        shadow_src,
+    );
+    assert_eq!(
+        shadow
+            .iter()
+            .map(|d| {
+                (
+                    d.rule_id,
+                    shadow_src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1,
+                    d.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            2,
+            "undefined method `upcase' for Integer"
+        )]
+    );
+}
+
 /// rigor-rs#286: an RBS attr reader types the receiver of the next call.
 #[test]
 fn project_sig_attr_reader_types_chained_receiver() {

@@ -1674,3 +1674,254 @@ module Ns2\n  class K\n    def y: () -> Integer\n  end\n  module A : K\n    alia
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1302: an instance alias imported through a module's self-type must
+/// carry the original's return type, arity and overloads into the includer /
+/// prepender. Covers the issue's class self-type table, alias chains, inherited
+/// self-types, interface self-types, attributes, qualified nested declarations,
+/// own/included-module/included-interface shadowing, implicit-Object self-types
+/// and the must-still-fire controls.
+#[test]
+fn module_self_type_alias_signature_resolves() {
+    let cases: Vec<(&str, &str, &str, Option<(&str, bool)>, Option<(usize, Option<usize>)>)> = vec![
+        (
+            "sig_basic",
+            "class K1\n  def y: () -> Integer\nend\nmodule A1 : K1\n  alias ya y\nend\nclass CA1\n  include A1\nend\n",
+            "CA1",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_prepend",
+            "class K2\n  def y: () -> Integer\nend\nmodule A2 : K2\n  alias ya y\nend\nclass CA2\n  prepend A2\nend\n",
+            "CA2",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_chain",
+            "class K3\n  def y: () -> Integer\nend\nmodule A3 : K3\n  alias z y\n  alias ya z\nend\nclass CA3\n  include A3\nend\n",
+            "CA3",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_inherit",
+            "class Base4\n  def y: () -> Integer\nend\nclass K4 < Base4\nend\nmodule A4 : K4\n  alias ya y\nend\nclass CA4\n  include A4\nend\n",
+            "CA4",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_interface",
+            "interface _I5\n  def y: () -> Integer\nend\nmodule A5 : _I5\n  alias ya y\nend\nclass CA5\n  include A5\nend\n",
+            "CA5",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_interface_include",
+            "interface _J6\n  def y: () -> Integer\nend\ninterface _I6\n  include _J6\nend\nmodule A6 : _I6\n  alias ya y\nend\nclass CA6\n  include A6\nend\n",
+            "CA6",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_original_alias",
+            "class K7\n  def foo: () -> Integer\n  alias y foo\nend\nmodule A7 : K7\n  alias ya y\nend\nclass CA7\n  include A7\nend\n",
+            "CA7",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_own_def_wins",
+            "class K8\n  def y: () -> Integer\nend\nmodule A8 : K8\n  def y: () -> String\n  alias ya y\nend\nclass CA8\n  include A8\nend\n",
+            "CA8",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_included_module_wins",
+            "class K9\n  def y: () -> Integer\nend\nmodule M9\n  def y: () -> String\nend\nmodule A9 : K9\n  include M9\n  alias ya y\nend\nclass CA9\n  include A9\nend\n",
+            "CA9",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_included_interface_wins",
+            "class K10\n  def y: () -> Integer\nend\ninterface _J10\n  def y: () -> String\nend\nmodule A10 : K10\n  include _J10\n  alias ya y\nend\nclass CA10\n  include A10\nend\n",
+            "CA10",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_attr_selftype",
+            "class K11\n  attr_reader y: Integer\nend\nmodule A11 : K11\n  alias ya y\nend\nclass CA11\n  include A11\nend\n",
+            "CA11",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_module_selftype",
+            "module K12\n  def y: () -> Integer\nend\nmodule A12 : K12\n  alias ya y\nend\nclass CA12\n  include A12\nend\n",
+            "CA12",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_include_chain",
+            "class K13\n  def y: () -> Integer\nend\nmodule A13 : K13\n  alias ya y\nend\nmodule B13\n  include A13\nend\nclass CA13\n  include B13\nend\n",
+            "CA13",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_implicit_object",
+            "module A14\n  alias ya to_s\nend\nclass CA14\n  include A14\nend\n",
+            "CA14",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_nilable",
+            "class K15\n  def y: () -> String?\nend\nmodule A15 : K15\n  alias ya y\nend\nclass CA15\n  include A15\nend\n",
+            "CA15",
+            Some(("String", true)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_required_arg",
+            "class K16\n  def y: (String) -> Integer\nend\nmodule A16 : K16\n  alias ya y\nend\nclass CA16\n  include A16\nend\n",
+            "CA16",
+            Some(("Integer", false)),
+            Some((1, Some(1))),
+        ),
+        (
+            "sig_interface_alias",
+            "interface _I21\n  def y: () -> Integer\n  alias z y\nend\nmodule A21 : _I21\n  alias ya z\nend\nclass CA21\n  include A21\nend\n",
+            "CA21",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+    ];
+    let mut src = String::new();
+    for (_, case_src, _, _, _) in &cases {
+        src.push_str(case_src);
+    }
+    // Shadowing controls: an includer's `y` must not retarget the alias, while
+    // a nearer own `ya` overrides it.
+    src.push_str("\
+class K17\n  def y: () -> Integer\nend\nmodule A17 : K17\n  alias ya y\nend\nclass CA17\n  include A17\n  def y: () -> String\nend\n\
+class K18\n  def y: () -> Integer\nend\nmodule A18 : K18\n  alias ya y\nend\nmodule B18\n  include A18\n  def ya: () -> String\nend\nclass CA18\n  include B18\nend\n\
+class K19\n  def y: () -> Integer\nend\nmodule A19 : K19\n  alias ya y\nend\nclass CA19\n  include A19\n  def ya: () -> String\nend\n\
+module Ns20\n  class K20\n    def y: () -> Integer\n  end\n  module A20 : K20\n    alias ya y\n  end\n  class CA20\n    include A20\n  end\nend\n\
+class NegK\n  def y: () -> Integer\nend\nmodule NegA : NegK\n  alias ya nope\nend\nclass NegCA\n  include NegA\nend\n\
+module CycA : CycB\n  alias ya y\nend\nmodule CycB : CycA\n  def y: () -> Integer\nend\nclass CycCA\n  include CycA\nend\n");
+    let (idx, dir) = load("instance_selftype_alias_signature", &src);
+    for (tag, _, class, ret, arity) in &cases {
+        assert_eq!(
+            idx.receiver_method_return(class, "ya"),
+            *ret,
+            "{tag}: qualified receiver return for {class}#ya"
+        );
+        assert_eq!(
+            idx.method_return(class, "ya"),
+            ret.map(|(c, _)| c),
+            "{tag}: short method_return for {class}#ya"
+        );
+        assert_eq!(
+            idx.method_arity(class, "ya"),
+            *arity,
+            "{tag}: arity for {class}#ya"
+        );
+        assert!(
+            idx.method_overloads(class, "ya").is_some(),
+            "{tag}: overloads for {class}#ya"
+        );
+        assert!(
+            idx.qualified_method_overloads(class, "ya").is_some(),
+            "{tag}: qualified overloads for {class}#ya"
+        );
+        // Must-still-fire controls: the self-type's own method does not leak to
+        // an includer/prepender (unless the module itself defines `y`), and a
+        // typo still witnesses absence.
+        if !matches!(
+            *tag,
+            "sig_own_def_wins" | "sig_included_module_wins" | "sig_included_interface_wins"
+        ) {
+            assert!(
+                !idx.class_has_method(class, "y"),
+                "{tag}: {class}.y must not leak from the self-type"
+            );
+        }
+        if *tag != "sig_included_interface_wins" {
+            assert!(
+                !idx.class_has_method(class, "zork"),
+                "{tag}: {class}.zork must witness absence"
+            );
+        }
+        assert_eq!(idx.method_return(class, "zork"), None, "{tag}: typo return");
+        assert_eq!(idx.method_arity(class, "zork"), None, "{tag}: typo arity");
+    }
+    // Shadowing: includer's y does not change the imported alias signature.
+    assert_eq!(idx.receiver_method_return("CA17", "ya"), Some(("Integer", false)));
+    assert_eq!(idx.method_arity("CA17", "ya"), Some((0, Some(0))));
+    // Nearer own `ya` overrides the imported alias.
+    for class in ["CA18", "CA19"] {
+        assert_eq!(
+            idx.receiver_method_return(class, "ya"),
+            Some(("String", false)),
+            "{class}.ya override"
+        );
+        assert_eq!(idx.method_arity(class, "ya"), Some((0, Some(0))));
+    }
+    // Nested namespace: qualified resolver path.
+    assert_eq!(
+        idx.receiver_method_return("Ns20::CA20", "ya"),
+        Some(("Integer", false))
+    );
+    assert_eq!(
+        idx.method_return("Ns20::CA20", "ya"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.qualified_method_overloads("Ns20::CA20", "ya").map(|ov| ov.len()),
+        Some(1)
+    );
+    assert_eq!(idx.method_arity("Ns20::CA20", "ya"), Some((0, Some(0))));
+    assert!(idx.method_overloads("Ns20::CA20", "ya").is_some());
+    // Negative controls: a missing alias original and a self-type cycle both
+    // fail the reference's definition build, so the port must decline the
+    // signature lookups (never invent a return type or arity).
+    for class in ["NegCA", "CycCA"] {
+        assert_eq!(
+            idx.method_return(class, "ya"),
+            None,
+            "{class}: return must decline"
+        );
+        assert_eq!(
+            idx.receiver_method_return(class, "ya"),
+            None,
+            "{class}: qualified return must decline"
+        );
+        assert_eq!(
+            idx.method_arity(class, "ya"),
+            None,
+            "{class}: arity must decline"
+        );
+        assert!(
+            idx.method_overloads(class, "ya").is_none(),
+            "{class}: overloads must decline"
+        );
+        assert!(
+            idx.qualified_method_overloads(class, "ya").is_none(),
+            "{class}: qualified overloads must decline"
+        );
+        assert_eq!(
+            idx.method_return(class, "zork"),
+            None,
+            "{class}: typo must decline"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

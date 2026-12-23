@@ -69,19 +69,33 @@ pub(crate) fn check_wrong_arity(
 
     let recv_ty = typer.type_of(ast, receiver, env, interner);
 
-    // Resolve the receiver's class; `None` => Dynamic/unknown => silent.
-    let class_name = index.class_name_of(interner, recv_ty)?;
-    if !index.knows_class(class_name) {
-        return None;
-    }
-    // Only check arity for a method the class actually defines — otherwise the
-    // undefined-method rule owns this call site (no double-emit).
-    if !index.class_has_method(class_name, method) {
-        return None;
+    // Resolve the receiver's class; `None` => Dynamic/unknown => silent. Use
+    // the shared concrete-class resolver so project `sig/` classes (which live
+    // in the source index's class-id table, not `CORE_CLASSES`) are arity-checked
+    // too (rigor-rs#1302).
+    let source = typer.source();
+    let class_name = concrete_class_name(interner, index, source, recv_ty)?;
+    let qualified = is_qualified(&class_name);
+    if qualified {
+        if !index.knows_qualified_class(&class_name) {
+            return None;
+        }
+        // Only check arity for a method the class actually defines — otherwise
+        // the undefined-method rule owns this call site (no double-emit).
+        if !index.qualified_class_has_method(&class_name, method) {
+            return None;
+        }
+    } else {
+        if !index.knows_class(&class_name) {
+            return None;
+        }
+        if !index.class_has_method(&class_name, method) {
+            return None;
+        }
     }
 
     // A known arity envelope is required — never guess on an unmodeled method.
-    let (min, max) = index.method_arity(class_name, method)?;
+    let (min, max) = index.method_arity(&class_name, method)?;
 
     let given = args.len();
     let too_few = given < min;
