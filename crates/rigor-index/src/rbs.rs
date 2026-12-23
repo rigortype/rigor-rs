@@ -194,6 +194,42 @@ fn blank_unbuildable(entry: &mut ClassEntry, instance: bool, singleton: bool) {
     }
 }
 
+/// Whether a declaration's OWN alias edges contain a cycle of two or more
+/// distinct names. RBS's `DefinitionBuilder::MethodBuilder::Methods::Sorter`
+/// sorts each declaration's own methods and raises
+/// `RBS::RecursiveAliasDefinitionError` for a strongly connected component of
+/// size > 1; inherited names do not break the cycle because the sorter follows
+/// only the declaration's own members. A one-node self-edge (`alias p p`) is a
+/// singleton SCC and is not a failure by itself (it builds when `p` resolves to
+/// an inherited/original method).
+fn alias_cycle_over_own_edges(
+    edges: impl Iterator<Item = (&'static str, &'static str)>,
+) -> bool {
+    let mut aliases: HashMap<&'static str, &'static str> = HashMap::new();
+    for (new_name, old_name) in edges {
+        aliases.entry(new_name).or_insert(old_name);
+    }
+    for &start in aliases.keys() {
+        let mut cur = start;
+        let mut steps = 0usize;
+        let mut seen: HashSet<&'static str> = HashSet::from([start]);
+        while let Some(&next) = aliases.get(cur) {
+            steps += 1;
+            if next == start {
+                if steps >= 2 {
+                    return true;
+                }
+                break;
+            }
+            if !seen.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+    }
+    false
+}
+
 /// The original runtime core-RBS directory (rbs-4.0.3 gem under mise). ADR-0007
 /// replaced this default with the vendored, build-time-[`EMBEDDED_RBS`] set, so
 /// it is no longer on the default load path — kept only as documentation of the
@@ -1046,12 +1082,15 @@ struct ClassEntry {
     prepends_written: Vec<(&'static str, Vec<&'static str>)>,
     /// A `module` declaration's SELF-TYPE constraints as WRITTEN
     /// (`module PPMethods : _PPMethodsRequired`, `module Kernel : BasicObject`),
-    /// paired with the OUTER lexical context — the self-type clause is resolved
-    /// like a `< X` super clause, not like a member. RBS folds these into the
-    /// MODULE'S OWN instance definition (the reference's `PP::PPMethods` has
-    /// exactly its 11 declared methods plus the interface's `text`/`breakable`/
-    /// `group`, and NOT `Object`'s surface), so the lookups consult them for the
-    /// leaf module only and never propagate them to an includer.
+    /// paired with the INNER lexical context — RBS's
+    /// `Environment#resolve_declaration` passes `inner_context` for a module's
+    /// `self_types` (unlike a class's `< X` super clause, which uses the outer
+    /// context), so `module A : K` finds `A::K` before `::K`. RBS folds these
+    /// into the MODULE'S OWN instance definition (the reference's
+    /// `PP::PPMethods` has exactly its 11 declared methods plus the interface's
+    /// `text`/`breakable`/`group`, and NOT `Object`'s surface), so the lookups
+    /// consult them for the leaf module only and never propagate them to an
+    /// includer.
     self_types_written: Vec<(&'static str, Vec<&'static str>)>,
     /// ADR-0042 Slice 5: every INNER lexical context this entry's members were
     /// ingested under — one per reopen spelling, deduped (`class Digest::Class`
@@ -8082,6 +8121,31 @@ impl Builder {
             }
         }
 
+        // Recursive alias cycles over the class/module's OWN alias edges
+        // (`RBS::RecursiveAliasDefinitionError`), detected before resolving
+        // originals because every name in a cycle is itself a known alias key.
+        // RBS's sorter follows only the declaration's own members, so an
+        // inherited original does not break a cycle; a self-alias (`alias p p`)
+        // is a singleton SCC and is not a failure by itself.
+        let mut checked_alias_sides: HashSet<(&'static str, bool)> = HashSet::new();
+        for &(qual, _new, _old, singleton) in &tracking.alias_decls {
+            if !checked_alias_sides.insert((qual, singleton)) {
+                continue;
+            }
+            let Some(entry) = self.qualified.get(qual) else { continue };
+            let cyclic = if singleton {
+                alias_cycle_over_own_edges(
+                    entry.singleton_aliases.iter().map(|(&n, &o)| (n, o)),
+                )
+            } else {
+                alias_cycle_over_own_edges(entry.aliases.iter().map(|(&n, &o)| (n, o)))
+            };
+            if cyclic {
+                out.push((qual, singleton));
+                unsupported.insert(qual);
+            }
+        }
+
         // Unknown alias originals. Share one interface-surface memo across
         // every alias: an interface self-type is flattened once per run, not
         // once per alias (rigor-rs#1281).
@@ -8223,13 +8287,11 @@ impl Builder {
             };
         }
         for (w, ctx) in &entry.self_types_written {
-            // RBS resolves a module's self-type clause in the module's INNER
-            // context (`Environment#resolve_declaration`), so
+            // The stored context is the module's INNER lexical context
+            // (`Environment#resolve_declaration`), so
             // `module Comparable : _WithSpaceshipOperator` finds
-            // `Comparable::_WithSpaceshipOperator`.
-            let mut inner: Vec<&'static str> = ctx.to_vec();
-            inner.push(qual);
-            match self.resolve_type_name_rbs(w, &inner) {
+            // `Comparable::_WithSpaceshipOperator` (issue #1277).
+            match self.resolve_type_name_rbs(w, ctx) {
                 Some(t) if self.qualified.contains_key(t) && t != qual => {
                     if self.instance_alias_original_reachable(t, old, roots, interface_memo) {
                         return true;
@@ -8822,16 +8884,24 @@ impl Builder {
         entry.decl_type_params.push(m.type_params().iter().count());
         entry.type_param_required = Some(required_type_params(m.type_params()));
         entry.type_param_names = type_param_names(m.type_params());
-        // ADR-0042: a module's self-type clause (`module PPMethods :
-        // _PPMethodsRequired`) resolves in the OUTER lexical context, exactly
-        // like a class's `< X` super clause. Issue #168: `use`-mapped /
-        // `::`-anchored forms under a project ctx; the self-type's ARGS are
-        // member-level references for the stub pass.
+        // RBS resolves a module's self-type clause (`module PPMethods :
+        // _PPMethodsRequired`) in the module's INNER lexical context
+        // (`Environment#resolve_declaration` passes `inner_context` for
+        // `self_types`, unlike a class's `< X` super clause, which uses the
+        // outer context), so `module A : K` finds `A::K` before `::K` and
+        // `module Ns::A : K` finds `::Ns::A::K` then `::K` (never `::Ns::K`).
+        // Store the inner context with the clause so every reader resolves it
+        // the same way (issue #1277). Issue #168: `use`-mapped / `::`-anchored
+        // forms under a project ctx; the self-type's ARGS are member-level
+        // references for the stub pass.
+        let qual = qualified_name(enclosing, &tn);
+        let inner_enclosing: Vec<&'static str> =
+            enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         let mut self_arg_names = Vec::new();
         for st in m.self_types().iter() {
             if let Node::ModuleSelf(ms) = st {
                 if let Some(w) = written_ref_ctx(ctx, &ms.name()) {
-                    let pair = (w, enclosing.to_vec());
+                    let pair = (w, inner_enclosing.clone());
                     if !entry.self_types_written.contains(&pair) {
                         entry.self_types_written.push(pair);
                     }
@@ -8841,7 +8911,6 @@ impl Builder {
                 }
             }
         }
-        let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
         if let Some(file) = self.current_definition_file() {
             self.definition_tracking.decl_first_file.entry(qual).or_insert(file);
@@ -8853,7 +8922,7 @@ impl Builder {
                         TypeAppKind::SelfType,
                         qual,
                         w,
-                        enclosing,
+                        &inner_enclosing,
                         type_app_args(ms.args(), code),
                     );
                 }
@@ -8869,9 +8938,8 @@ impl Builder {
                 file,
             );
         }
-        let child_enclosing: Vec<&'static str> =
-            enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         // ADR-0042 Slice 5: see `ingest_class` — the inner member context.
+        let child_enclosing = inner_enclosing;
         entry.member_ctxs.push(child_enclosing.clone());
         Self::record_ref_names(&mut entry, self_arg_names.iter().copied());
         Self::record_instance_ref_names(&mut entry, &self_arg_names);
@@ -10027,6 +10095,16 @@ impl Builder {
                     names.push(n);
                 }
             }
+            // RBS's `Methods::Sorter` checks the interface's OWN alias edges
+            // before resolving originals: a cycle of two or more distinct names
+            // raises `RecursiveAliasDefinitionError` even when an included
+            // interface supplies one of the names. A self-alias is a singleton
+            // SCC and stays buildable when inherited.
+            if alias_cycle_over_own_edges(raw.aliases.iter().copied()) {
+                ok = false;
+            }
+        }
+        if ok {
             // RBS's `MethodBuilder` orders interface aliases by their
             // originals; this worklist reaches the same closure in the same
             // declaration order as the old fixpoint, resolving each alias once

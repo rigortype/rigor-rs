@@ -915,6 +915,136 @@ fn interface_self_type_alias_original_controls_stay_buildable() {
     }
 }
 
+/// rigor-rs#1279: an alias cycle over a class/module declaration's OWN alias
+/// edges fails its definition build on the reference
+/// (`RBS::RecursiveAliasDefinitionError`), even though every name in the cycle
+/// is itself a known alias key. Both witnesses decline for the class; an
+/// extended module's cycle fails only the extender's singleton side, while an
+/// included module's fails both. A buildable control still fires.
+#[test]
+fn alias_cycles_fail_definition_build() {
+    let (idx, dir) = load(
+        "alias_cycle_class",
+        "class CA\n  alias p q\n  alias q p\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"), "instance side must decline");
+    assert!(idx.class_has_singleton_method("CA", "zork"), "singleton side must decline");
+    assert!(idx.definition_build_facts().unclassified.contains("CA"));
+    assert!(!idx.class_has_method("CK", "zork"), "control still fires");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The cycle may span reopened declarations: RBS merges the class's own
+    // members before sorting them.
+    let (idx, dir) = load_files(
+        "alias_cycle_reopen",
+        &[
+            ("a.rbs", "class CA\n  alias p q\nend\nclass CK\nend\n"),
+            ("b.rbs", "class CA\n  alias q p\nend\n"),
+        ],
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An inherited original does not break the cycle: the sorter follows only
+    // the declaration's own alias edges.
+    let (idx, dir) = load(
+        "alias_cycle_inherited_orig",
+        "module M\n  def p: () -> String\nend\nclass CA\n  include M\n  alias p q\n  alias q p\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // `extend A` folds A's instance definition into the extender's singleton
+    // build only; the extender's instance witness still fires.
+    let (idx, dir) = load(
+        "alias_cycle_extend",
+        "module A\n  alias p q\n  alias q p\nend\nclass CA\n  extend A\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("CA", "zork"), "extended cycle must decline singleton");
+    assert!(!idx.class_has_method("CA", "zork"), "instance side still builds");
+    assert!(idx.class_has_singleton_method("A", "zork"));
+    assert!(!idx.class_has_singleton_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // `include A` fails the includer's instance build too.
+    let (idx, dir) = load(
+        "alias_cycle_include",
+        "module A\n  alias p q\n  alias q p\nend\nclass CA\n  include A\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1279: an interface alias cycle is detected over the interface's
+/// own alias edges before resolving originals, so a name supplied by an
+/// included interface does not break it (`RecursiveAliasDefinitionError`).
+/// The surface declines and interface argument acceptance stays conservative.
+#[test]
+fn interface_alias_cycle_with_inherited_name_declines() {
+    let (idx, dir) = load(
+        "iface_alias_cycle_inherited",
+        "interface _A\n  def p: () -> String\nend\ninterface _B\n  include _A\n  alias p q\n  alias q p\nend\nclass T\n  def i: (_B) -> Integer\nend\nclass CK\nend\n",
+    );
+    assert!(idx.interface_methods("_A").is_some(), "included interface builds");
+    assert!(idx.interface_methods("_B").is_none(), "_B alias cycle must decline");
+    assert!(idx.interface_accepts_arg("_B", "NilClass"), "declined interface admits");
+    assert!(!idx.class_has_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1279 controls: acyclic alias chains still build and witness
+/// absence (the issue's must-still-fire row); a self-alias over an inherited
+/// original is a one-node SCC and builds on the reference; a singleton alias
+/// cycle fails only the singleton side.
+#[test]
+fn alias_cycle_controls_stay_buildable() {
+    let (idx, dir) = load(
+        "alias_chain_control",
+        "class CA\n  def y: () -> Integer\n  alias p y\n  alias q p\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"), "alias chain must still fire");
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    assert!(idx.definition_build_facts().failures.is_empty());
+    assert!(idx.definition_build_facts().unclassified.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "self_alias_inherited_control",
+        "module M\n  def p: () -> String\nend\nmodule A\n  include M\n  alias p p\nend\nclass CA\n  include A\nend\nclass B\n  def p: () -> String\nend\nclass CB < B\n  alias p p\nend\n",
+    );
+    for q in ["CA", "CB"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance side must fire");
+        assert!(!idx.class_has_singleton_method(q, "zork"), "{q}: singleton side must fire");
+    }
+    assert!(idx.definition_build_facts().failures.is_empty());
+    assert!(idx.definition_build_facts().unclassified.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "iface_self_alias_inherited_control",
+        "interface _A\n  def p: () -> String\nend\ninterface _B\n  include _A\n  alias p p\nend\nmodule A : _B\n  alias y p\nend\nclass CA\n  extend A\nend\n",
+    );
+    assert!(idx.interface_methods("_B").is_some_and(|m| m.contains(&"p")));
+    assert!(idx.class_has_singleton_method("CA", "y"));
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "singleton_alias_cycle_control",
+        "class CA\n  alias self.p self.q\n  alias self.q self.p\nend\nclass CK\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"), "instance side still builds");
+    assert!(idx.class_has_singleton_method("CA", "zork"), "singleton side must decline");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1267: a class with two independent failing ancestor links reports
 /// the first failing link, not the lexicographically smaller later one. The
 /// reference raises while walking `X`'s includes in declaration order.
@@ -966,6 +1096,72 @@ fn first_failure_stops_at_first_failing_instance_link() {
     assert_eq!(x.error_class, "RBS::NoMixinFoundError");
     assert_eq!(x.member, Some("Missing"));
     assert!(x.files[0].ends_with("/b.rbs"), "{:?}", x.files);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1277: a module's self-type clause resolves in the module's INNER
+/// lexical context (`Environment#resolve_declaration` passes `inner_context`
+/// for `self_types`), so every reader agrees with the alias check: a nested
+/// name builds without a false `definition-build-failed` row, a nested name
+/// shadows an outer one, and the buildable controls still witness `zork`.
+#[test]
+fn module_self_type_resolves_in_inner_lexical_context() {
+    // Buildable shapes: all must build and witness `zork`.
+    let src = "\
+module A1 : K1\n  class K1\n    def y1: () -> Integer\n  end\nend\n\
+class CA1\n  extend A1\nend\n\
+class K2\n  def q2: () -> Integer\nend\n\
+module A2 : K2\n  class K2\n    def y2: () -> Integer\n  end\n  alias ya2 y2\nend\n\
+class CA2\n  extend A2\nend\n\
+module A3 : _I3\n  interface _I3\n    def y3: () -> Integer\n  end\nend\n\
+class CA3\n  extend A3\nend\n\
+module Ns6\n  class K6\n    def q6: () -> Integer\n  end\n  module A6 : K6\n    alias ya6 q6\n  end\nend\n\
+class CA6\n  extend Ns6::A6\nend\n\
+module Ns7\n  class K7\n    def q7: () -> Integer\n  end\nend\n\
+module Ns7::A7 : K7\n  class K7\n    def y7: () -> Integer\n  end\n  alias ya7 y7\nend\n\
+class CA7\n  extend Ns7::A7\nend\n\
+class K8\n  def rootq8: () -> Integer\nend\n\
+module Ns8\n  class K8\n    def nestedq8: () -> Integer\n  end\n  module A8 : ::K8\n    alias ya8 rootq8\n  end\nend\n\
+class CA8\n  extend Ns8::A8\nend\n\
+class K9\n  def q9: () -> Integer\nend\n\
+module A9 : K9\n  alias ya9 q9\nend\n\
+class CA9\n  extend A9\nend\n\
+module A10 : K10\n  class K10\n    def y10: () -> Integer\n  end\nend\n\
+class CA10\n  include A10\nend\n";
+    let (idx, dir) = load("selftype_inner_buildable", src);
+    for class in ["CA1", "CA2", "CA3", "CA6", "CA7", "CA8", "CA9"] {
+        assert!(
+            !idx.class_has_singleton_method(class, "zork"),
+            "{class}: must build and witness absence"
+        );
+    }
+    for (class, method) in [
+        ("CA2", "ya2"),
+        ("CA6", "ya6"),
+        ("CA7", "ya7"),
+        ("CA8", "ya8"),
+        ("CA9", "ya9"),
+    ] {
+        assert!(idx.class_has_singleton_method(class, method), "{class}.{method}");
+    }
+    assert!(!idx.class_has_method("CA10", "zork"));
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.is_empty(), "{facts:?}");
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Must still fire: `module Ns::A : K` does not see `Ns::K`; its context is
+    // `::Ns::A`, then root, so the self-type fails to build and the witness
+    // declines.
+    let (idx, dir) = load(
+        "selftype_inner_no_outer_control",
+        "module Ns\n  class K\n    def q: () -> Integer\n  end\nend\nmodule Ns::A : K\n  alias ya q\nend\nclass CA\n  extend Ns::A\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("CA").expect("CA failure");
+    assert_eq!(failure.error_class, "RBS::NoSelfTypeFoundError");
+    assert_eq!(failure.member, Some("K"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
