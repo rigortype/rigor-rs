@@ -981,6 +981,52 @@ fn alias_cycles_fail_definition_build() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1265 + #1292: a module's singleton-only alias cycle
+/// (`alias self.yy self.zz` / `alias self.zz self.yy`) fails only the
+/// module's singleton build; `include`, `prepend`, `extend` and a nested
+/// `include` link all keep the linking class buildable, so `C.zork` fires.
+#[test]
+fn singleton_alias_cycle_in_module_does_not_leak_through_links() {
+    let cases = [
+        (
+            "include",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nclass C\n  include M\nend\n",
+        ),
+        (
+            "prepend",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nclass C\n  prepend M\nend\n",
+        ),
+        (
+            "extend",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nclass C\n  extend M\nend\n",
+        ),
+        (
+            "nested_include",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nmodule N\n  include M\nend\nclass C\n  include N\nend\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(&format!("singleton_alias_cycle_module_{tag}"), src);
+        assert!(
+            !idx.class_has_singleton_method("C", "zork"),
+            "{tag}: C singleton witness must fire"
+        );
+        assert!(
+            !idx.class_has_method("C", "zork"),
+            "{tag}: C instance witness must fire"
+        );
+        assert!(
+            idx.class_has_singleton_method("M", "zork"),
+            "{tag}: M singleton cycle must decline"
+        );
+        let facts = idx.definition_build_facts();
+        assert!(facts.unclassified.contains("M"), "{tag}: {facts:?}");
+        assert!(!facts.unclassified.contains("C"), "{tag}: {facts:?}");
+        assert!(!facts.failures.contains_key("C"), "{tag}: {facts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// rigor-rs#1279: an interface alias cycle is detected over the interface's
 /// own alias edges before resolving originals, so a name supplied by an
 /// included interface does not break it (`RecursiveAliasDefinitionError`).

@@ -5480,13 +5480,18 @@ impl CoreData {
 
         /// The singleton-side failure the reference reports for `qual`:
         /// `build_singleton0` calls `build_instance(qual)`, so the instance
-        /// failure always rides along. The singleton-only half is the direct
-        /// singleton validation (`extend`, singleton members) on `qual` and
-        /// every class of its singleton superclass chain, plus the
-        /// `instance_ancestors` / `define_instance` walk of each extended
-        /// module on that chain. An extended module's own singleton build is
-        /// NOT recursed, so its singleton-only failure stays off the extender
-        /// and every includer/self-type link.
+        /// failure rides along. When both sides can fail, the reported tuple is
+        /// the smaller of the two sides (`report_definition_build_failure`,
+        /// `definition_build_detail_order`), except that a class's
+        /// instance-ancestor failure always wins because
+        /// `build_singleton_definition` walks `instance_ancestors` first for
+        /// classes. The singleton-only half is the direct singleton validation
+        /// (`extend`, singleton members) on `qual` and every class of its
+        /// singleton superclass chain, plus the `instance_ancestors` /
+        /// `define_instance` walk of each extended module on that chain. An
+        /// extended module's own singleton build is NOT recursed, so its
+        /// singleton-only failure stays off the extender and every
+        /// includer/self-type link.
         fn singleton_status_at(
             data: &CoreData,
             qual: &'static str,
@@ -5500,9 +5505,24 @@ impl CoreData {
                 memo,
                 &mut HashSet::new(),
             );
-            if !matches!(status, BuildStatus::Builds) {
+            let is_module = data.qualified.get(qual).is_some_and(|e| e.is_module);
+            let both_sides = match &status {
+                BuildStatus::Builds => true,
+                BuildStatus::Unsupported => false,
+                BuildStatus::Exact { error_class, .. } => {
+                    *error_class != "RBS::GenericParameterMismatchError"
+                        && (is_module
+                            || matches!(
+                                *error_class,
+                                "RBS::DuplicatedMethodDefinitionError"
+                                    | "RBS::InvalidOverloadMethodError"
+                            ))
+                }
+            };
+            if !both_sides {
                 return status;
             }
+            let instance = std::mem::replace(&mut status, BuildStatus::Builds);
             // Collect the singleton superclass chain (`qual` first, then its
             // superclasses; a module's chain is just itself). The reference's
             // `singleton_ancestors` validates `one_singleton_ancestors` down
@@ -5532,13 +5552,14 @@ impl CoreData {
                 };
             }
             // Direct singleton-side validation on each class of the chain,
-            // nearest-first (the reference raises in `one_singleton_ancestors`
-            // before recursing into the superclass's singleton ancestors).
+            // nearest-first (`one_singleton_ancestors` validates down the chain
+            // before the superclass's singleton ancestors; duplicate-member
+            // ordering against `extend` failures is a known approximation).
             for &key in &chain {
                 let direct = direct_status(data, key, tracking, true);
                 status = better(status, direct);
                 if !matches!(status, BuildStatus::Builds) {
-                    return status;
+                    return better(instance, status);
                 }
             }
             for &key in chain.iter().rev() {
@@ -5557,13 +5578,13 @@ impl CoreData {
                             );
                             status = better(status, inherited);
                             if !matches!(status, BuildStatus::Builds) {
-                                return status;
+                                return better(instance, status);
                             }
                         }
                     }
                 }
             }
-            status
+            better(instance, status)
         }
 
         let mut candidates: HashSet<&'static str> =
@@ -8142,7 +8163,7 @@ impl Builder {
             };
             if cyclic {
                 out.push((qual, singleton));
-                unsupported.insert(qual);
+                unsupported.insert((qual, singleton));
             }
         }
 
