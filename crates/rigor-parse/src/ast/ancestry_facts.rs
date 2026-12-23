@@ -1219,6 +1219,14 @@ struct Frame {
     /// eval keeping a class `self`. A literal-target `refine` here is the
     /// class's own DSL (`class_body_refine?`), not `Module#refine`.
     class_self: bool,
+    /// Whether this frame's instance side is the reference's
+    /// `RefineSelf::CLASS` (`instance == CLASS`), the value
+    /// `method_body(parent, false)` gives a `define_method` block's `here`.
+    /// Unlike [`Frame::class_self`], `class << self` inside a module has
+    /// `class_self == true` but `method_class == false` (the module's
+    /// singleton runs on the module, not a class), and a nested `class <<
+    /// self` there flips it back through the parent's `class_self`.
+    method_class: bool,
     /// Upstream v0.4.6 (#2269 / #2094, `walk_eval_extends_call`): the class
     /// an `instance_eval` / `instance_exec` block's `self` names, where
     /// `owner` stays `None` (its `def`s bind on the singleton). The
@@ -1856,6 +1864,7 @@ impl<'pr> Census<'pr> {
                 singleton: false,
                 uncertain: false,
                 class_self: !module_body,
+                method_class: !module_body,
                 eval_owner: None,
                 self_base: None,
                 opaque: false,
@@ -1995,6 +2004,7 @@ impl<'pr> Census<'pr> {
             singleton: false,
             uncertain: false,
             class_self: !module_body,
+            method_class: !module_body,
             eval_owner: None,
             self_base: if declines { None } else { Some(qualified.clone()) },
             opaque: false,
@@ -3130,6 +3140,25 @@ fn forwardable_delegation(call: &ruby_prism::CallNode<'_>) -> Option<Forwardable
     Some(ForwardableDelegation { side, names, open })
 }
 
+/// `singleton_receiver_constant_name`: the constant a `class << X` operand
+/// names, or `None` when the operand is not constant-shaped. Both read
+/// spellings (`Foo`, `A::Foo`, `::Foo`, `self::Foo`, `expr::Foo`) render
+/// LENIENTLY (a dynamic or `self` base contributes nothing) and both
+/// constant-write spellings (`Foo = expr`, `A::Foo = expr`) resolve to the
+/// same unqualified rendering.
+fn singleton_receiver_constant_name(node: &PrismNode<'_>) -> Option<String> {
+    if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
+        return constant_path::qualified_name(node);
+    }
+    if let Some(write) = node.as_constant_write_node() {
+        return Some(constant_string(write.name().as_slice()));
+    }
+    if let Some(write) = node.as_constant_path_write_node() {
+        return constant_path::qualified_name(&write.target().as_node());
+    }
+    None
+}
+
 /// The bare or rooted `Forwardable` / `SingleForwardable` constant of an
 /// `extend` argument (`Foo::Forwardable` does not count, matching the
 /// reference's `forwardable_module_name`).
@@ -3213,7 +3242,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         } else if is_self {
             self.self_owner()
         } else {
-            constant_path::qualified_name_or_nil(&expr).map(|raw| self.candidates(&raw))
+            singleton_receiver_constant_name(&expr).map(|raw| self.candidates(&raw))
         };
         // `class << self` inside `X.instance_eval { … }` opens `X`'s singleton.
         let eval_owner = if is_self && !nested_self {
@@ -3243,11 +3272,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 }
             }
         }
+        let method_class = is_self && self.frame().class_self;
         self.frames.push(Frame {
             owner,
             singleton: true,
             uncertain: false,
             class_self: true,
+            method_class,
             eval_owner,
             self_base: None,
             opaque: false,
@@ -3402,10 +3433,11 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                         }
                     }
                 }
-            } else if node.receiver().is_none() {
+            } else if node.receiver().is_none() || recv_self {
                 // `instance_eval` / `instance_exec` on a named receiver: a
-                // receiverless `def` binds on the receiver's singleton side
-                // (`defs_singleton` in `eval_body_def_context`).
+                // receiverless `def` and a `def self.x` both bind on the
+                // receiver's singleton side (`def_context` in the
+                // reference files `def self.x` there too).
                 if let Some(owner) = self.instance_eval_singleton_owner() {
                     for o in &owner {
                         if !self.out.def_owners.contains(o) {
@@ -4248,6 +4280,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 singleton: false,
                 uncertain: false,
                 class_self: !module_new_call(&n),
+                method_class: !module_new_call(&n),
                 eval_owner: None,
                 self_base,
                 opaque,
@@ -4260,15 +4293,17 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             // taint), exactly as `self_owner()` answering `None` drops it.
             // The block's other arguments (a `->` lambda) keep the
             // enclosing `self`, as the reference's walk keeps them.
-            // `method_body(parent, false)` keeps a class `self` only where
-            // the parent's instance side is CLASS (not inside `class <<`).
-            let parent = self.frame();
-            let class_self = parent.class_self && !parent.singleton;
+            // `method_body(parent, false)`'s `here` is `parent.instance`:
+            // `CLASS` exactly where the parent's instance side is a class
+            // (`method_class`), which a class's `class << self` keeps but a
+            // module's does not.
+            let class_self = self.frame().method_class;
             Some(Frame {
                 owner: None,
                 singleton: false,
                 uncertain: false,
                 class_self,
+                method_class: false,
                 eval_owner: None,
                 self_base: None,
                 opaque: true,
@@ -4291,6 +4326,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 singleton: true,
                 uncertain: false,
                 class_self: f.class_self,
+                method_class: f.class_self,
                 eval_owner: f.eval_owner.clone(),
                 self_base: None,
                 opaque: true,
@@ -4379,6 +4415,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 singleton: false,
                 uncertain: false,
                 class_self,
+                method_class: class_self,
                 eval_owner,
                 self_base,
                 opaque,
@@ -4748,6 +4785,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
             singleton: false,
             uncertain: false,
             class_self: false,
+            method_class: false,
             eval_owner: None,
             self_base: None,
             opaque: false,
