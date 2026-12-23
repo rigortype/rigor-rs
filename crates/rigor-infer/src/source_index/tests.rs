@@ -2510,6 +2510,128 @@ fn residual_hook_evidence_forms_open_core_mixin_surface() {
 }
 
 #[test]
+fn residual_hook_evidence_forms_issue_1303() {
+    // rigor-rs#1303: hook evidence inside a `class << self` refine DSL, an
+    // `instance_eval` receiver's singleton defs/definers, a `self::`-anchored
+    // `define_singleton_method`, and a `def Q.hook` in a refine DSL of an
+    // anonymous class factory all open the mixin surface, as on the reference.
+    let core = CoreIndex::new();
+    let rows: &[(&str, &[u8])] = &[
+        (
+            "refine in class << self",
+            b"module Q\n  class << self\n    refine(Integer) { def included(b); end }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in class << Q",
+            b"module Q\n  class << Q\n    refine(Integer) { def included(b); end }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in class << self do/end",
+            b"module Q\n  class << self\n    refine(Integer) do\n      def included(b); end\n    end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine define_method in class << self",
+            b"module Q\n  class << self\n    refine(Integer) { define_method(:included) { |b| } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine attr_reader in class << self",
+            b"module Q\n  class << self\n    refine(Integer) { attr_reader :included }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine def prepended in class << self",
+            b"module Q\n  class << self\n    refine(Integer) { def prepended(b); end }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.instance_eval def included",
+            b"module Q; end\nQ.instance_eval { def included(b); end }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "instance_eval def included inside Q",
+            b"module Q\n  instance_eval { def included(b); end }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.instance_eval define_singleton_method",
+            b"module Q; end\nQ.instance_eval { define_singleton_method(:included) { |b| } }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "instance_eval define_singleton_method inside Q",
+            b"module Q\n  instance_eval { define_singleton_method(:included) { |b| } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "self::Q.define_singleton_method inside module N",
+            b"module N\n  module Q; end\n  self::Q.define_singleton_method(:included) { |b| }\nend\nclass Integer\n  include N::Q\nend\n",
+        ),
+        (
+            "def Q.included in refine inside Class.new",
+            b"module Q\n  Class.new { refine(Integer) { def Q.included(b); end } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "def Q.included in refine inside Struct.new",
+            b"module Q\n  Struct.new(:x) { refine(Integer) { def Q.included(b); end } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "def Q.included in refine inside Data.define",
+            b"module Q\n  Data.define(:x) { refine(Integer) { def Q.included(b); end } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+    ];
+    for (label, src) in rows {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance surface must open for {label}"
+        );
+    }
+
+    // Must-still-fire controls: the same shapes without hook evidence, and
+    // the nested singleton level that defines on no nameable owner.
+    let controls: &[(&str, &[u8])] = &[
+        (
+            "receiverless def in refine inside Class.new",
+            b"module Q\n  Class.new { refine(Integer) { def included(b); end } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "def self.included in refine inside Class.new",
+            b"module Q\n  Class.new { refine(Integer) { def self.included(b); end } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "non-hook def in refine inside Class.new",
+            b"module Q\n  Class.new { refine(Integer) { def Q.method_added(b); end } }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "non-hook def in class << self refine",
+            b"module Q\n  class << self\n    refine(Integer) { def method_added(b); end }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "non-hook def in instance_eval",
+            b"module Q; end\nQ.instance_eval { def method_added(b); end }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "self::Q.define_method is not singleton evidence",
+            b"module N\n  module Q; end\n  self::Q.define_method(:included) { |b| }\nend\nclass Integer\n  include N::Q\nend\n",
+        ),
+        (
+            "nested class << self def included",
+            b"module Q\n  class << self\n    class << self\n      def included(b); end\n    end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "nested class << self alias included",
+            b"module Q\n  class << self\n    class << self\n      alias included x\n    end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "nested class << self define_singleton_method",
+            b"module Q\n  class << self\n    class << self\n      define_singleton_method(:included) { |b| }\n    end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+    ];
+    for (label, src) in controls {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            !idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance control must keep firing: {label}"
+        );
+    }
+}
+
+#[test]
 fn singleton_mixin_chain_limit_counts_the_root_entry() {
     // `extends_answer?`'s singleton chain roots at the class object itself:
     // `Comparable`'s singleton entry plus 100 modules truncates.
