@@ -209,7 +209,9 @@ impl SourceIndex {
     /// non-`def` definer (`attr_*`, `define_method`, `alias_method`,
     /// `alias`, a Forwardable delegator) replaced the name's `def` in the
     /// same file, so the def-node slot the reference's override read
-    /// consults sits contested.
+    /// consults sits contested. Keyed by the QUALIFIED owner
+    /// (`qualified_prefix.join("::")`), so a same-last-segment class in
+    /// another namespace does not collide (rigor-rs#1318).
     pub fn def_node_superseded(&self, owner: &str, method: &str) -> bool {
         self.superseded_def_nodes.contains(&(owner.to_string(), method.to_string()))
     }

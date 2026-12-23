@@ -25,8 +25,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ruby_prism::{self, Node as PrismNode, Visit};
 
+use super::constant_path;
 use super::constant_string;
 use super::definitions::{literal_symbol_or_string_name, visibility_call_parts};
+use super::name_trie::NameTrie;
 
 /// The receiver of a block call as the rule needs it to ask whether the
 /// callee resolves on it (the reference's `Dispatch.resolves_on_receiver?`).
@@ -92,9 +94,9 @@ pub struct RebindFacts {
     /// member, or a reinstating `def`).
     pub replacers: Vec<(String, String, bool)>,
     /// Issue #492 (upstream #2013, `supersede_def_nodes`) — the
-    /// instance-side `(owner, name)` pairs whose DEF-NODE slot a non-`def`
-    /// definer superseded after an earlier `def` of the name in the same
-    /// file: `attr_*`, `define_method`, `alias_method`, `alias`, a
+    /// instance-side `(qualified owner, name)` pairs whose DEF-NODE slot a
+    /// non-`def` definer superseded after an earlier `def` of the name in the
+    /// same file: `attr_*`, `define_method`, `alias_method`, `alias`, a
     /// Forwardable delegator. A later `def` of the name clears the mark.
     pub superseded: Vec<(String, String)>,
 }
@@ -292,6 +294,16 @@ struct Frame {
     /// The owner's last constant segment, `None` for an owner the walk
     /// cannot name (`class << obj`), `Some("<toplevel>")` at the top.
     owner: Option<String>,
+    /// The LEXICAL declaration prefix (one element per `class`/`module`
+    /// keyword, matching `Source::ConstantPath.declaration_prefix`), `None`
+    /// at the top level or under an unnameable cref. Compact headers stay
+    /// one element (`["M::N"]`), so `eval_const_prefix`'s nesting walk
+    /// does not invent a `M` rung.
+    qual_owner: Option<Vec<String>>,
+    /// The qualified owner a `def` / non-`def` definer here files its
+    /// supersede bookkeeping under (`supersede_def_nodes`'s
+    /// `qualified_prefix`; an eval block re-anchors it on its receiver).
+    supersede_owner: Option<String>,
     singleton: bool,
     /// A bare `module_function` was seen in this body.
     module_function: bool,
@@ -303,7 +315,9 @@ struct Frame {
     uncertain: bool,
 }
 
-struct Walk {
+struct Walk<'d> {
+    /// The file's declared-constant oracle (`AncestryFacts::declared_names`).
+    declared: &'d NameTrie,
     out: RebindFacts,
     bodies: Vec<((usize, usize), Option<u32>)>,
     heredocs: Vec<(usize, usize, usize)>,
@@ -343,7 +357,7 @@ struct Walk {
     superseded: HashSet<(String, String)>,
 }
 
-impl Walk {
+impl<'d> Walk<'d> {
     fn add_site(&mut self, site: RebindSite) -> u32 {
         self.out.sites.push(site);
         (self.out.sites.len() - 1) as u32
@@ -384,17 +398,78 @@ impl Walk {
         }
     }
 
-    fn declaration(&mut self, n: &PrismNode<'_>, owner: Option<String>, singleton: bool, body: Option<PrismNode<'_>>) {
+    fn declaration(
+        &mut self,
+        n: &PrismNode<'_>,
+        owner: Option<String>,
+        qual_owner: Option<Vec<String>>,
+        singleton: bool,
+        body: Option<PrismNode<'_>>,
+    ) {
         let direct = self.direct.contains(&span_of_node(n));
         if direct && owner.is_some() {
             self.mark_direct_body(body.as_ref());
         }
         let vis_owner = if singleton { None } else { owner.clone() };
-        self.frames.push(Frame { owner, singleton, module_function: false, vis_owner, uncertain: false });
+        let parent_qual = self.frames.last().and_then(|f| f.qual_owner.clone());
+        let lexical_qual = if singleton { parent_qual } else { qual_owner.clone() };
+        let supersede_owner = if singleton {
+            None
+        } else {
+            qual_owner.map(|p| p.join("::")).filter(|s| !s.is_empty())
+        };
+        self.frames.push(Frame {
+            owner,
+            qual_owner: lexical_qual,
+            supersede_owner,
+            singleton,
+            module_function: false,
+            vis_owner,
+            uncertain: false,
+        });
         if let Some(b) = &body {
             self.visit(b);
         }
         self.frames.pop();
+    }
+
+    /// The lexical declaration prefix a `class` / `module` header opens,
+    /// resolved from the enclosing declaration prefix
+    /// (`Source::ConstantPath.declaration_prefix`). Compact headers stay
+    /// one element so the eval-receiver walk matches `eval_const_prefix`.
+    fn qualified_declaration(&self, path: &PrismNode<'_>) -> Option<Vec<String>> {
+        let outer: &[String] = self
+            .frames
+            .last()
+            .and_then(|f| f.qual_owner.as_deref())
+            .unwrap_or(&[]);
+        constant_path::declaration_prefix(outer, path)
+    }
+
+    /// The qualified owner an eval-block receiver names —
+    /// `eval_constant_receiver_prefix` / `eval_const_prefix`. A `::`-rooted
+    /// receiver names the top level; a receiver spelling the lexically
+    /// enclosing class keeps that prefix; otherwise the first
+    /// `<nesting>::<head>` `AncestryFacts::declared_names` answers,
+    /// innermost first, wins — falling back to the name as written. A
+    /// naive walk of every frame's joined `qual_owner` is not a substitute:
+    /// compact headers must not invent a parent-segment rung
+    /// (`ClassMethods.module_eval` after `module ClassMethods`).
+    fn eval_receiver_owner(&self, receiver: &PrismNode<'_>, last: &str) -> Option<String> {
+        let Some(rendered) = constant_path::qualified_name_or_nil(receiver) else {
+            return Some(last.to_string());
+        };
+        let lexical: &[String] = self
+            .frames
+            .last()
+            .and_then(|f| f.qual_owner.as_deref())
+            .unwrap_or(&[]);
+        Some(eval_const_prefix(
+            &rendered,
+            constant_path::rooted(receiver),
+            lexical,
+            self.declared,
+        ))
     }
 
     /// One certain visibility write — the events a replacer's `settled`
@@ -412,7 +487,7 @@ impl Walk {
         if frame.singleton {
             return;
         }
-        let Some(owner) = frame.vis_owner.clone() else { return };
+        let Some(owner) = frame.supersede_owner.clone() else { return };
         for x in superseded_names(n) {
             if self.def_seen.contains(&(owner.clone(), x.clone())) {
                 self.superseded.insert((owner.clone(), x));
@@ -491,7 +566,7 @@ impl Walk {
     }
 }
 
-impl<'pr> Visit<'pr> for Walk {
+impl<'pr, 'd> Visit<'pr> for Walk<'d> {
     fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
         for s in node.statements().body().iter() {
             self.direct.insert(span_of_node(&s));
@@ -503,16 +578,18 @@ impl<'pr> Visit<'pr> for Walk {
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
         let n = node.as_node();
         let owner = last_segment(&node.constant_path());
+        let qual_owner = self.qualified_declaration(&node.constant_path());
         if let Some(s) = node.superclass() {
             self.visit(&s);
         }
-        self.declaration(&n, owner, false, node.body());
+        self.declaration(&n, owner, qual_owner, false, node.body());
     }
 
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
         let n = node.as_node();
         let owner = last_segment(&node.constant_path());
-        self.declaration(&n, owner, false, node.body());
+        let qual_owner = self.qualified_declaration(&node.constant_path());
+        self.declaration(&n, owner, qual_owner, false, node.body());
     }
 
     fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
@@ -528,7 +605,7 @@ impl<'pr> Visit<'pr> for Walk {
         } else {
             None
         };
-        self.declaration(&n, owner, true, node.body());
+        self.declaration(&n, owner, None, true, node.body());
     }
 
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
@@ -554,20 +631,22 @@ impl<'pr> Visit<'pr> for Walk {
         // the certain-write event that settles a replacer's contest. The
         // reference only reads the name itself, not the position.
         if node.receiver().is_none() {
-            if let Some(owner) = self.frames.last().and_then(|f| f.vis_owner.clone()) {
+            if let Some(vis_owner) = self.frames.last().and_then(|f| f.vis_owner.clone()) {
                 let dname = constant_string(node.name().as_slice());
                 let key = span_of_node(&n);
-                if self.direct.contains(&key) {
-                    self.superseded.remove(&(owner.clone(), dname.clone()));
-                } else {
-                    self.superseded.insert((owner.clone(), dname.clone()));
+                if let Some(owner) = self.frames.last().and_then(|f| f.supersede_owner.clone()) {
+                    if self.direct.contains(&key) {
+                        self.superseded.remove(&(owner.clone(), dname.clone()));
+                    } else {
+                        self.superseded.insert((owner.clone(), dname.clone()));
+                    }
+                    self.def_seen.insert((owner, dname.clone()));
                 }
-                self.def_seen.insert((owner.clone(), dname.clone()));
                 let settled_def = self.modifier_arg_defs.contains(&key)
                     || (self.direct.contains(&key)
                         && !self.frames.last().is_some_and(|f| f.uncertain));
                 if settled_def {
-                    self.push_settle(owner, dname);
+                    self.push_settle(vis_owner, dname);
                 }
             }
         }
@@ -576,12 +655,27 @@ impl<'pr> Visit<'pr> for Walk {
         // reference's `VisibilityTable` keeps it through a `def` body (only
         // `body` — a class, module or eval frame — resets it).
         let saved = std::mem::replace(&mut self.scope, n.location().start_offset());
-        let (vis_owner, uncertain) = self
+        let (vis_owner, qual_owner, supersede_owner, uncertain) = self
             .frames
             .last()
-            .map(|f| (f.vis_owner.clone(), f.uncertain))
-            .unwrap_or((None, false));
-        self.frames.push(Frame { owner: None, singleton: false, module_function: false, vis_owner, uncertain });
+            .map(|f| {
+                (
+                    f.vis_owner.clone(),
+                    f.qual_owner.clone(),
+                    f.supersede_owner.clone(),
+                    f.uncertain,
+                )
+            })
+            .unwrap_or((None, None, None, false));
+        self.frames.push(Frame {
+            owner: None,
+            qual_owner,
+            supersede_owner,
+            singleton: false,
+            module_function: false,
+            vis_owner,
+            uncertain,
+        });
         ruby_prism::visit_def_node(self, node);
         self.frames.pop();
         self.scope = saved;
@@ -693,7 +787,9 @@ impl<'pr> Visit<'pr> for Walk {
         {
             node.receiver().and_then(|r| {
                 if r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some() {
-                    last_segment(&r)
+                    let last = last_segment(&r)?;
+                    let qual = self.eval_receiver_owner(&r, &last);
+                    Some((last, qual))
                 } else {
                     None
                 }
@@ -701,8 +797,17 @@ impl<'pr> Visit<'pr> for Walk {
         } else {
             None
         };
-        if let Some(owner) = eval_owner {
-            self.frames.push(Frame { owner: None, singleton: false, module_function: false, vis_owner: Some(owner), uncertain: false });
+        if let Some((owner, qual_owner)) = eval_owner {
+            let lexical_qual = self.frames.last().and_then(|f| f.qual_owner.clone());
+            self.frames.push(Frame {
+                owner: None,
+                qual_owner: lexical_qual,
+                supersede_owner: qual_owner,
+                singleton: false,
+                module_function: false,
+                vis_owner: Some(owner),
+                uncertain: false,
+            });
             ruby_prism::visit_call_node(self, node);
             self.frames.pop();
         } else {
@@ -937,6 +1042,36 @@ fn superseded_names(n: &PrismNode<'_>) -> Vec<String> {
     Vec::new()
 }
 
+/// `eval_constant_receiver_prefix` / the infer crate's `eval_const_prefix`.
+/// Returns the joined qualified owner. `lexical` is the declaration-level
+/// prefix (compact headers as one element), matching
+/// `lexical_nesting_for_prefix`.
+fn eval_const_prefix(
+    rendered: &str,
+    rooted: bool,
+    lexical: &[String],
+    declared: &NameTrie,
+) -> String {
+    let segments: Vec<&str> = rendered.split("::").collect();
+    if rooted || lexical.is_empty() {
+        return rendered.to_string();
+    }
+    if lexical.last().map(String::as_str) == Some(rendered) {
+        return lexical.join("::");
+    }
+    for n in (1..=lexical.len()).rev() {
+        let entry = lexical[..n].join("::");
+        let candidate = format!("{entry}::{}", segments[0]);
+        if declared.contains(&candidate) {
+            if segments.len() == 1 {
+                return candidate;
+            }
+            return format!("{candidate}::{}", segments[1..].join("::"));
+        }
+    }
+    rendered.to_string()
+}
+
 fn last_segment(path: &PrismNode<'_>) -> Option<String> {
     if let Some(c) = path.as_constant_read_node() {
         return Some(constant_string(c.name().as_slice()));
@@ -1032,8 +1167,9 @@ impl<'pr> Visit<'pr> for Escape {
     }
 }
 
-pub(crate) fn collect(root: &PrismNode<'_>) -> RebindFacts {
+pub(crate) fn collect(root: &PrismNode<'_>, declared: &NameTrie) -> RebindFacts {
     let mut w = Walk {
+        declared,
         out: RebindFacts::default(),
         bodies: Vec::new(),
         heredocs: Vec::new(),
@@ -1047,6 +1183,8 @@ pub(crate) fn collect(root: &PrismNode<'_>) -> RebindFacts {
         scope: usize::MAX,
         frames: vec![Frame {
             owner: Some("<toplevel>".to_string()),
+            qual_owner: None,
+            supersede_owner: None,
             singleton: false,
             module_function: false,
             vis_owner: None,

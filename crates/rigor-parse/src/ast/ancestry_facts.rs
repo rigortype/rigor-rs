@@ -183,6 +183,12 @@ pub struct AncestryFacts {
     /// not) — the reference's `known_user_class?` reads a `def` of either
     /// kind as making a name a project class.
     pub def_owners: Vec<String>,
+    /// Owners with a receiverless INSTANCE `def` in their body (recorded or
+    /// not, including a conditional or visibility-wrapped def) — the
+    /// reference's `discovered_def_nodes` key set the extends fold reads
+    /// (`extend_source_defs`), which makes an extender a known project class
+    /// (`known_user_class?` through the folded `discovered_methods`).
+    pub instance_def_owners: Vec<String>,
     /// Upstream v0.4.8 (#2991, `DiscoveryIndex#extend_reshapes_instance?`):
     /// owners defining a hook `extend` runs on the extended module —
     /// `extended` / `extend_object` on its singleton (`SINGLETON_EXTEND_HOOKS`)
@@ -3423,6 +3429,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 for o in &owner {
                     if !self.out.def_owners.contains(o) {
                         self.out.def_owners.push(o.clone());
+                    }
+                }
+                if !singleton_def && node.receiver().is_none() {
+                    for o in &owner {
+                        if !self.out.instance_def_owners.contains(o) {
+                            self.out.instance_def_owners.push(o.clone());
+                        }
                     }
                 }
                 if singleton_def {

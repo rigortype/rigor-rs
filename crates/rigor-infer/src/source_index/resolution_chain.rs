@@ -106,6 +106,10 @@ pub(crate) struct AncestryIndex {
     written: HashMap<String, Vec<(bool, Vec<String>)>>,
     decl_files: HashMap<String, usize>,
     def_owners: HashSet<String>,
+    /// Owners with at least one receiverless instance `def`
+    /// ([`AncestryFacts::instance_def_owners`]) — the extends fold's
+    /// `def_nodes` source.
+    instance_def_owners: HashSet<String>,
     /// Upstream v0.4.2 (#1706): every file's top-level `include` names
     /// ([`AncestryFacts::toplevel_includes`]), project-wide, deduplicated.
     toplevel_includes: Vec<String>,
@@ -207,6 +211,7 @@ impl AncestryIndex {
             .extend(facts.instance_method_missing_owners.iter().cloned());
         self.extend_hook_owners.extend(facts.extend_hook_owners.iter().cloned());
         self.def_owners.extend(facts.def_owners.iter().cloned());
+        self.instance_def_owners.extend(facts.instance_def_owners.iter().cloned());
         self.required_features.extend(facts.required_features.iter().cloned());
         self.required_segments.extend(facts.required_segments.iter().cloned());
         self.macro_names.extend(facts.macro_names.iter().cloned());
@@ -614,6 +619,32 @@ impl SourceIndex {
             .get(name)
             .is_some_and(|m| !m.is_empty())
             || self.ancestry.macro_owners.contains(name)
+            || self.extends_project_instance_def(name)
+    }
+
+    /// The reference's extends fold (`fold_extends_into_singleton_tables`):
+    /// an `extend` of a project module that has an instance `def` copies that
+    /// name onto the extender's singleton `discovered_methods`, so
+    /// `known_user_class?` accepts the extender. An `extend` of an empty
+    /// module (no instance `def`) adds nothing and stays unknown.
+    fn extends_project_instance_def(&self, name: &str) -> bool {
+        let check = |raw: &str| {
+            if mixin_marker(raw) {
+                return false;
+            }
+            let Some(m) = self.resolve_override_ancestor(name, raw) else {
+                return false;
+            };
+            self.ancestry.instance_def_owners.contains(&m)
+        };
+        if let Some(groups) = self.ancestry.singleton_groups.get(name) {
+            if groups.iter().flatten().any(|raw| check(raw)) {
+                return true;
+            }
+        }
+        self.override_classes
+            .get(name)
+            .is_some_and(|e| e.extends.iter().any(|raw| check(raw)))
     }
 
     /// The instance-side chain of the project class `class`, or `None` where
@@ -1280,7 +1311,7 @@ impl SourceIndex {
             return true;
         }
         let seg = owner.rsplit("::").next().unwrap_or(owner);
-        if self.def_node_superseded(seg, method) {
+        if self.def_node_superseded(owner, method) {
             return true;
         }
         reads_visibility && self.visibility_replaced(seg, method)
@@ -2048,7 +2079,7 @@ impl SourceIndex {
         };
         possible
             || self.contested_slot(owner, method)
-            || self.def_node_superseded(owner.rsplit("::").next().unwrap_or(owner), method)
+            || self.def_node_superseded(owner, method)
     }
 
     /// The module whose instance `def` the extends fold copies onto
@@ -2081,7 +2112,7 @@ impl SourceIndex {
                 .possible
                 .contains(&(m.clone(), method.to_string()))
                 || self.contested_slot(&m, method)
-                || self.def_node_superseded(m.rsplit("::").next().unwrap_or(&m), method);
+                || self.def_node_superseded(&m, method);
             return Some((m, edge_listed || source_contested));
         }
         None
@@ -2121,10 +2152,7 @@ impl SourceIndex {
                         .possible
                         .contains(&(name.to_string(), method.to_string()))
                         || self.contested_slot(name, method)
-                        || self.def_node_superseded(
-                            name.rsplit("::").next().unwrap_or(name),
-                            method,
-                        );
+                        || self.def_node_superseded(name, method);
                     return Some((name.to_string(), DefKind::Instance, contested));
                 }
                 None
@@ -2164,23 +2192,29 @@ impl SourceIndex {
     /// instance chain), then the written superclass's singleton chain. `None`
     /// where the port cannot settle an order (a cycle, a failed module chain).
     fn singleton_chain(&self, class: &str) -> Option<std::sync::Arc<SingletonChain>> {
+        self.cached_singleton_chain(class, false)
+    }
+
+    fn cached_singleton_chain(
+        &self,
+        class: &str,
+        hooks_first: bool,
+    ) -> Option<std::sync::Arc<SingletonChain>> {
         let cache = self
             .singleton_chains
             .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = (class.to_string(), hooks_first);
         {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(class) {
+            if let Some(hit) = guard.get(&key) {
                 return hit.clone();
             }
         }
         let built = self
-            .build_singleton_chain(class, &mut Vec::new(), false)
+            .build_singleton_chain(class, &mut Vec::new(), hooks_first)
             .map(std::sync::Arc::new);
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .entry(class.to_string())
-            .or_insert_with(|| built.clone())
-            .clone()
+        guard.entry(key).or_insert_with(|| built.clone()).clone()
     }
 
     fn build_singleton_chain(
@@ -2626,7 +2660,7 @@ impl SourceIndex {
             let copies = self.positioned_singleton_definer(chain, method, true);
             return answer != copies;
         }
-        let Some(alt) = self.build_singleton_chain(class_name, &mut Vec::new(), true) else {
+        let Some(alt) = self.cached_singleton_chain(class_name, true) else {
             return true;
         };
         let other = self.positioned_singleton_definer(&alt, method, false);
