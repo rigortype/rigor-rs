@@ -128,11 +128,19 @@ impl<'src> Builder<'src> {
             let superclass = class
                 .superclass()
                 .and_then(|s| constant_node_name(&s));
-            // The FULL written superclass path (for the override-visibility walk).
-            let superclass_path = class
-                .superclass()
-                .map(|s| constant_path::qualified_name(&s).unwrap_or_default())
-                .filter(|s| !s.is_empty());
+            // The FULL written superclass path (for the override-visibility walk),
+            // carrying the leading `::` marker of a rooted spelling (reference
+            // `recorded_ancestor_name`).
+            let superclass_path = class.superclass().and_then(|s| {
+                let name = constant_path::qualified_name(&s)?;
+                if name.is_empty() {
+                    None
+                } else if constant_path::rooted(&s) {
+                    Some(format!("::{name}"))
+                } else {
+                    Some(name)
+                }
+            });
             let methods = class
                 .body()
                 .as_ref()

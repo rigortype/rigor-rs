@@ -106,6 +106,8 @@ impl SourceIndex {
         // positives. Kept entirely separate from the collapsed `classes` map —
         // no other rule is affected.
         collect_override_classes(ast, ast.root(), &[], &mut h.override_classes);
+        h.header_nestings = crate::const_resolver::HeaderNestings::build(ast);
+        h.def_node_candidates = super::literal_fold::collect_def_node_candidates(ast);
 
         // Upstream's refine census (rigor-rs#446): the file-wide
         // `RefineSelf` context walk — per-module rows, the `*`-charged
@@ -479,6 +481,7 @@ impl SourceIndex {
         for (file, (h, _)) in files.iter().enumerate() {
             let h = h.borrow();
             idx.refinement_wildcard |= h.targets_wildcard;
+            idx.header_nestings.merge_buckets_from(&h.header_nestings);
             for oc in &h.override_classes {
                 idx.ingest_override_class(
                     file,
@@ -950,6 +953,23 @@ impl SourceIndex {
             }
         }
         idx.definers = invert_definers(&defs);
+        // The overridable-method degrade reads the reference's whole
+        // `discovered_def_nodes` / `discovered_singleton_def_nodes` tables,
+        // which hold every `def` node the walk files — including a def under a
+        // conditional or modifier (`def helper = 1 if $x`), which the direct
+        // fold-site walk skips. Add those owners/methods as definer candidates
+        // so a related conditional override still degrades the base's fold.
+        for (h, _) in files {
+            for (owner, method, kind) in &h.borrow().def_node_candidates {
+                let owners = idx
+                    .definers
+                    .entry((method.clone(), *kind))
+                    .or_default();
+                if !owners.contains(owner) {
+                    owners.push(owner.clone());
+                }
+            }
+        }
         for (file, (h, _)) in files.iter().enumerate() {
             for d in &h.borrow().fold_defs {
                 if matches!(d.tail, FoldTail::Decline) {

@@ -8,11 +8,12 @@
 //!   segment-wise path walk at the NAME level — which qualified constant Ruby
 //!   reads — behind a namespace-oracle trait.
 //!
-//! Both are `Kind: neutral`: nothing production consumes them yet. K3
-//! migrates the five hand-rolled constant-path copies onto `rigor_parse`'s
-//! `constant_path` module (also added by this slice); K4/K7 switch the census
-//! writers and the ancestor rung; K9 adds the `WRITTEN_CANDIDATE` stop's
-//! replacement.
+//! The resolver is still `Kind: neutral` (nothing production consumes it
+//! yet); the source index now reads the header-nesting buckets for override
+//! ancestor resolution. K3 migrated the five hand-rolled constant-path copies
+//! onto `rigor_parse`'s `constant_path` module (also added by this slice);
+//! K4/K7 switch the remaining census writers and the ancestor rung; K9 adds
+//! the `WRITTEN_CANDIDATE` stop's replacement.
 
 pub mod nesting;
 pub mod resolver;

@@ -2009,6 +2009,98 @@ fn singleton_fold_withhold_regressions_issue_1318() {
     }
 }
 
+/// rigor-rs#1330 (PR #1327 review): a `self::` eval receiver anchors on the
+/// enclosing self (`eval_receiver_prefix`'s `self_anchored_tail` arm) so its
+/// superseded def-node mark reaches the nested class, and a rooted or compact
+/// ancestor resolves through the recorded declaration-site header nesting
+/// instead of the subclass's own peeled name; a conditional override def is a
+/// discovered definer that still degrades the base fold.
+#[test]
+fn self_eval_receiver_and_rooted_ancestor_issue_1330() {
+    let silent = [
+        (
+            "self::T.class_eval define_method",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  self::T.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+        ),
+        (
+            "self::T.class_eval alias_method",
+            "class Foo\n  class T\n    def helper = nil\n    def other = 1\n    def m\n      helper.foo\n    end\n  end\n  self::T.class_eval do\n    alias_method :helper, :other\n  end\nend\n",
+        ),
+        (
+            "self::T.class_eval alias",
+            "class Foo\n  class T\n    def helper = nil\n    def other = 1\n    def m\n      helper.foo\n    end\n  end\n  self::T.class_eval do\n    alias helper other\n  end\nend\n",
+        ),
+        (
+            "self::N::P.module_exec define_method",
+            "class Foo\n  class N\n    class P\n      def helper = nil\n      def m\n        helper.foo\n      end\n    end\n  end\n  self::N::P.module_exec do\n    define_method(:helper) { 1 }\n  end\nend\n",
+        ),
+        (
+            "nested eval self::T",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  Foo.class_eval do\n    self::T.class_eval do\n      define_method(:helper) { 1 }\n    end\n  end\nend\n",
+        ),
+    ];
+    for (label, src) in silent {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert!(ids.is_empty(), "{label}: {src} -> {ids:?}");
+    }
+    let cases: Vec<(&str, &str, &str)> = vec![
+        // Must-still-fire controls: another receiver / namespace does not
+        // supersede the original class's def.
+        (
+            "self::Other.class_eval control",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  class Other; end\n  self::Other.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+            CALL_UNDEFINED_METHOD,
+        ),
+        (
+            "T.class_eval in another namespace control",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\nend\nclass Other\n  class T\n  end\n  T.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+            CALL_UNDEFINED_METHOD,
+        ),
+        // Rooted / compact ancestor resolution and conditional overrides.
+        (
+            "rooted ancestor conditional override",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < ::Foo\n  def helper = 1 if $x\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "rooted ancestor plain override",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < ::Foo\n  def helper = 1\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "rooted include",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo\n  include ::Foo\n  def helper = 1\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested rooted ancestor",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nmodule P\n  class Foo < ::Foo\n    def helper = 1 if $x\n  end\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "compact unrooted ancestor",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < Foo\n  def helper = 1 if $x\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        // Must-still-fire controls: no override, and an unrelated override,
+        // both keep folding the base's nil condition.
+        (
+            "rooted subclass without override control",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < ::Foo\nend\n",
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "unrelated conditional override control",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass Unrelated\n  def helper = 1 if $x\nend\n",
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+    ];
+    for (label, src, rule) in cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+    }
+}
+
 /// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
 /// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
 /// also listed in the (set-shaped) `includes` table, so a module both included

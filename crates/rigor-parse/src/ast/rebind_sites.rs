@@ -304,6 +304,11 @@ struct Frame {
     /// supersede bookkeeping under (`supersede_def_nodes`'s
     /// `qualified_prefix`; an eval block re-anchors it on its receiver).
     supersede_owner: Option<String>,
+    /// The reference's `unnameable_eval_self?`: `self` here names no
+    /// spellable constant (inside `class <<`, or an eval block whose
+    /// receiver declined). A `self::` eval receiver declines rather than
+    /// filing under the lexical class.
+    self_unnameable: bool,
     singleton: bool,
     /// A bare `module_function` was seen in this body.
     module_function: bool,
@@ -422,6 +427,7 @@ impl<'d> Walk<'d> {
             owner,
             qual_owner: lexical_qual,
             supersede_owner,
+            self_unnameable: singleton,
             singleton,
             module_function: false,
             vis_owner,
@@ -447,23 +453,40 @@ impl<'d> Walk<'d> {
     }
 
     /// The qualified owner an eval-block receiver names —
-    /// `eval_constant_receiver_prefix` / `eval_const_prefix`. A `::`-rooted
-    /// receiver names the top level; a receiver spelling the lexically
-    /// enclosing class keeps that prefix; otherwise the first
-    /// `<nesting>::<head>` `AncestryFacts::declared_names` answers,
-    /// innermost first, wins — falling back to the name as written. A
+    /// `eval_receiver_prefix`. A `self::` receiver anchors on the enclosing
+    /// self (`self_prefix + tail`, collapsing a leading `Object`), and
+    /// declines under an unnameable self. A `::`-rooted receiver names the
+    /// top level; a receiver spelling the lexically enclosing class keeps
+    /// that prefix; otherwise the first `<nesting>::<head>`
+    /// `AncestryFacts::declared_names` answers, innermost first, wins —
+    /// falling back to the name as written. A dynamic base declines. A
     /// naive walk of every frame's joined `qual_owner` is not a substitute:
     /// compact headers must not invent a parent-segment rung
     /// (`ClassMethods.module_eval` after `module ClassMethods`).
-    fn eval_receiver_owner(&self, receiver: &PrismNode<'_>, last: &str) -> Option<String> {
-        let Some(rendered) = constant_path::qualified_name_or_nil(receiver) else {
-            return Some(last.to_string());
-        };
-        let lexical: &[String] = self
-            .frames
-            .last()
-            .and_then(|f| f.qual_owner.as_deref())
-            .unwrap_or(&[]);
+    fn eval_receiver_owner(&self, receiver: &PrismNode<'_>) -> Option<String> {
+        let frame = self.frames.last()?;
+        if constant_path::self_anchored(receiver) {
+            if frame.self_unnameable {
+                return None;
+            }
+            let tail = constant_path::qualified_name(receiver)?;
+            if tail.is_empty() {
+                return None;
+            }
+            let mut prefix: Vec<String> = frame
+                .supersede_owner
+                .as_deref()
+                .map(|s| s.split("::").map(str::to_string).collect())
+                .unwrap_or_default();
+            prefix.extend(tail.split("::").map(str::to_string));
+            if prefix.first().map(String::as_str) == Some("Object") {
+                prefix.remove(0);
+            }
+            let joined = prefix.join("::");
+            return (!joined.is_empty()).then_some(joined);
+        }
+        let rendered = constant_path::qualified_name_or_nil(receiver)?;
+        let lexical: &[String] = frame.qual_owner.as_deref().unwrap_or(&[]);
         Some(eval_const_prefix(
             &rendered,
             constant_path::rooted(receiver),
@@ -655,7 +678,7 @@ impl<'pr, 'd> Visit<'pr> for Walk<'d> {
         // reference's `VisibilityTable` keeps it through a `def` body (only
         // `body` — a class, module or eval frame — resets it).
         let saved = std::mem::replace(&mut self.scope, n.location().start_offset());
-        let (vis_owner, qual_owner, supersede_owner, uncertain) = self
+        let (vis_owner, qual_owner, supersede_owner, self_unnameable, uncertain) = self
             .frames
             .last()
             .map(|f| {
@@ -663,14 +686,16 @@ impl<'pr, 'd> Visit<'pr> for Walk<'d> {
                     f.vis_owner.clone(),
                     f.qual_owner.clone(),
                     f.supersede_owner.clone(),
+                    f.self_unnameable,
                     f.uncertain,
                 )
             })
-            .unwrap_or((None, None, None, false));
+            .unwrap_or((None, None, None, false, false));
         self.frames.push(Frame {
             owner: None,
             qual_owner,
             supersede_owner,
+            self_unnameable,
             singleton: false,
             module_function: false,
             vis_owner,
@@ -788,7 +813,7 @@ impl<'pr, 'd> Visit<'pr> for Walk<'d> {
             node.receiver().and_then(|r| {
                 if r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some() {
                     let last = last_segment(&r)?;
-                    let qual = self.eval_receiver_owner(&r, &last);
+                    let qual = self.eval_receiver_owner(&r);
                     Some((last, qual))
                 } else {
                     None
@@ -799,10 +824,12 @@ impl<'pr, 'd> Visit<'pr> for Walk<'d> {
         };
         if let Some((owner, qual_owner)) = eval_owner {
             let lexical_qual = self.frames.last().and_then(|f| f.qual_owner.clone());
+            let self_unnameable = qual_owner.is_none();
             self.frames.push(Frame {
                 owner: None,
                 qual_owner: lexical_qual,
                 supersede_owner: qual_owner,
+                self_unnameable,
                 singleton: false,
                 module_function: false,
                 vis_owner: Some(owner),
@@ -1185,6 +1212,7 @@ pub(crate) fn collect(root: &PrismNode<'_>, declared: &NameTrie) -> RebindFacts 
             owner: Some("<toplevel>".to_string()),
             qual_owner: None,
             supersede_owner: None,
+            self_unnameable: false,
             singleton: false,
             module_function: false,
             vis_owner: None,
