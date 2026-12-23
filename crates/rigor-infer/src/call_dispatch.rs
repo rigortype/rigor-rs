@@ -40,6 +40,8 @@ impl<'i> Typer<'i> {
         args: &[NodeId],
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
         has_block: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -60,6 +62,8 @@ impl<'i> Typer<'i> {
             args,
             args_plain_positional,
             args_static_kwhash_tail,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
             env,
             interner,
             true,
@@ -144,7 +148,7 @@ impl<'i> Typer<'i> {
     ) -> TypeId {
         // The synthesized `recv[k]`/`recv.attr` read carries only the index /
         // plain exprs — plain positional by construction.
-        self.type_call_declines(ast, receiver, method, args, true, false, env, interner, false, None)
+        self.type_call_declines(ast, receiver, method, args, true, false, false, false, env, interner, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,6 +162,8 @@ impl<'i> Typer<'i> {
         // `Node::Call::args_static_kwhash_tail`: the list is plain
         // positionals then one bare static-keyed keyword hash (rigor-rs#202).
         args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         user_facing: bool,
@@ -203,7 +209,14 @@ impl<'i> Typer<'i> {
                 ) {
                     return ty;
                 }
-                if let Some(scalar) = self.source.const_singleton_literal(name, method) {
+                let arg_count = crate::source_index::positional_arg_count(
+                    args_literal_empty_double_splat_tail,
+                    args_unknown_correspondence,
+                    args.len(),
+                );
+                if let Some(scalar) =
+                    self.source.const_singleton_literal_for_call(name, method, arg_count)
+                {
                     return interner.intern(Type::Constant(scalar));
                 }
             }

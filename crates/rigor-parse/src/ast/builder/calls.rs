@@ -317,6 +317,45 @@ impl<'src> Builder<'src> {
                         })
                     })
             });
+            let arg_nodes: Vec<ruby_prism::Node<'_>> = call
+                .arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default();
+            let literal_empty_double_splat = |arg: &ruby_prism::Node<'_>| -> bool {
+                arg.as_keyword_hash_node().is_some_and(|h| {
+                    let elements: Vec<_> = h.elements().iter().collect();
+                    !elements.is_empty()
+                        && elements.iter().all(|e| {
+                            e.as_assoc_splat_node().is_some_and(|splat| {
+                                splat.value().is_some_and(|v| {
+                                    v.as_hash_node().is_some_and(|hash| {
+                                        hash.elements().is_empty()
+                                    })
+                                })
+                            })
+                        })
+                })
+            };
+            let args_literal_empty_double_splat_tail = arg_nodes
+                .last()
+                .is_some_and(literal_empty_double_splat);
+            let args_unknown_correspondence = arg_nodes.iter().enumerate().any(|(i, arg)| {
+                if arg.as_splat_node().is_some()
+                    || arg.as_forwarding_arguments_node().is_some()
+                {
+                    return true;
+                }
+                if i + 1 == arg_nodes.len() {
+                    if let Some(hash) = arg.as_keyword_hash_node() {
+                        let has_splat = hash
+                            .elements()
+                            .iter()
+                            .any(|e| e.as_assoc_splat_node().is_some());
+                        return has_splat && !literal_empty_double_splat(arg);
+                    }
+                }
+                false
+            });
             // Lower an attached block so calls/reads inside it reach the walk.
             //   * a BlockNode (`{ … }` / `do…end`) — lower its body statements.
             //   * a `&expr` block-pass (BlockArgumentNode) — lower the passed
@@ -440,6 +479,8 @@ impl<'src> Builder<'src> {
                 args_have_definite_positional,
                 args_all_plain,
                 args_static_kwhash_tail,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 span: span_of(&call.location()),
             });
         }

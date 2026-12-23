@@ -449,6 +449,15 @@ pub enum Node {
         /// keyword hash of a keyword-taking def. Read by the toplevel-def
         /// `bot` proof (rigor-rs#979).
         args_static_kwhash_tail: bool,
+        /// `true` iff the trailing argument is a bare keyword hash built only
+        /// of literal empty double splats (`**{}`), which Ruby passes as no
+        /// argument at all (the reference's `literal_empty_double_splat?`).
+        args_literal_empty_double_splat_tail: bool,
+        /// `true` iff the positional correspondence is unknown: a `*splat` or
+        /// forwarded `...` argument, or a trailing keyword hash with a
+        /// non-literal-empty double splat (`**kw`). The reference binds such a
+        /// call without positional correspondence.
+        args_unknown_correspondence: bool,
         /// `true` iff `args_plain_positional` AND the call carries no `&blk`
         /// block-pass — the same plain-positional test over all arguments
         /// (unlike `first_arg_nonplain`, which is first-only) plus Prism's
