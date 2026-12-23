@@ -462,6 +462,12 @@ pub struct Harvest {
     /// qualified owner (`define_method`/`attr_*`/module-attr/`alias_method`)
     /// ⇒ `discovered_methods` after the merge's `subtract_def_methods`.
     macro_methods: HashMap<String, HashSet<String>>,
+    /// rigor-rs#1325 — qualified owners whose `Struct.new` / `Data.define`
+    /// factory declares a closed literal member layout (the reference's
+    /// `struct_member_layouts` / `data_member_layouts` tables). Read by
+    /// `rbs_instance_answer_for` to decline the `Object` fallback on an
+    /// explicit receiver of a member carrier.
+    meta_member_layouts: HashSet<String>,
     /// Pass 1d, subtraction set: instance-kind names carrying a `def` node
     /// (incl. `alias`-of-def names) ⇒ the names the merge removes from the
     /// cross-file `discovered_methods` (`subtract_def_methods`: a cross-file
@@ -809,6 +815,13 @@ pub struct SourceIndex {
     /// port's consumers only ever ask `:instance`) — they live in
     /// [`Self::singleton_methods`] instead.
     discovered_methods: HashMap<String, HashSet<String>>,
+    /// rigor-rs#1325 — qualified owners with a closed literal `Struct.new` /
+    /// `Data.define` member layout (`class Foo < Struct.new(:a)`,
+    /// `Foo = Data.define(:a)`). On the reference those classes' instances are
+    /// member carriers (`StructInstance` / `DataInstance`), which
+    /// `try_user_class_fallback` does not route through `Object`, so an
+    /// explicit receiver of one has no `Object` RBS fallback.
+    meta_member_layouts: HashSet<String>,
     /// The `:singleton`-kind existence table the instance tables deliberately
     /// keep out (the reference's `record_def_method` stamps these names and
     /// `discovered_method?(kind: :singleton)` reads them): `def self.x`, a

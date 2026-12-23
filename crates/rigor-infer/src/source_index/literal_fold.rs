@@ -459,6 +459,18 @@ impl SourceIndex {
             {
                 Some(RbsInstanceAnswer::Dynamic)
             }
+            // rigor-rs#1325 — a closed `Struct.new` / `Data.define` member
+            // layout makes the instance a member carrier on the reference
+            // (`StructInstance` / `DataInstance`), which
+            // `try_user_class_fallback` does not route through `Object`. An
+            // explicit receiver of such a class therefore gets no `Object`
+            // RBS fallback; a `self` receiver keeps it (the reference types a
+            // method body's `self` as the nominal).
+            Some(_)
+                if !self_receiver && self.meta_member_layouts.contains(qual) =>
+            {
+                None
+            }
             None => None,
             Some((_, true)) if !self_receiver => None,
             Some((definer, _)) => {

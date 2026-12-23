@@ -896,6 +896,8 @@ fn file_call_methods(
     // `singleton_methods` — the instance tables file them nowhere, but
     // `call.undefined-method`'s singleton arm reads them (rigor-rs#666).
     let singleton_side = cx.in_singleton;
+    let self_receiver =
+        receiver.is_none_or(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
     let mut file = |name: String, both_kinds: bool| {
         if singleton_side {
             tables
@@ -918,6 +920,25 @@ fn file_call_methods(
         // `record_define_method` — no receiver check upstream: the call is the
         // macro wherever it appears under a named owner.
         if let Some(name) = args.first().and_then(|a| literal_method_name(ast, *a)) {
+            file(name, false);
+        }
+        return;
+    }
+    // rigor-rs#1325 — `send(:define_method, :x)` / `__send__(:define_method, :x)`
+    // (and `public_send`) on the lexical self records `x` on the side a direct
+    // `define_method(:x)` there would (`record_literal_self_definer`). A
+    // constant receiver is not a lexical-self definer (the reference keeps
+    // firing there).
+    if self_receiver
+        && matches!(method, "send" | "__send__" | "public_send")
+        && args.len() > 1
+        && args
+            .first()
+            .and_then(|&a| literal_method_name(ast, a))
+            .as_deref()
+            == Some("define_method")
+    {
+        if let Some(name) = args.get(1).and_then(|&a| literal_method_name(ast, a)) {
             file(name, false);
         }
         return;
@@ -984,8 +1005,6 @@ fn file_call_methods(
     // self — implicit or `self.` — naming the macro directly or as the literal
     // first argument of `send` / `public_send` / `__send__` declares its
     // members exactly as the receiverless macro does.
-    let self_receiver =
-        receiver.is_none_or(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
     let attr = match method {
         "attr_reader" | "attr_writer" | "attr_accessor" if self_receiver => {
             Some((method.to_string(), args))

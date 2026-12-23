@@ -9236,6 +9236,84 @@ fn object_rbs_fallback_yields_to_discovered_definers_1310() {
     assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
 }
 
+/// rigor-rs#1325: a non-member `Object` / `Kernel` name on a closed
+/// `Struct` / `Data` header class (a member carrier) and a name introduced by
+/// `send(:define_method, …)` / `__send__(:define_method, …)` answer Dynamic,
+/// not the `Object` RBS return. Every row below was probed silent on reference
+/// `v0.4.8` (Ruby 4.0.5).
+#[test]
+fn object_rbs_fallback_nonmember_carriers_and_sent_define_method_1325() {
+    for src in [
+        &b"class Foo < Struct.new(:a)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Data.define(:a)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:a)\nend\nFoo.new(1).display.upcase\n"[..],
+        &b"class Foo < Class.new(Struct.new(:a))\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Struct.new(\"Named\", :a)\nend\nFoo.new(1).to_s.squish\nStruct::Named.new(1).to_s.squish\n"[..],
+        &b"class Foo\n  send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  __send__(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  public_send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  self.send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  send(:define_method, \"hash\") { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  send(:define_method, :display) { \"x\" }\nend\nFoo.new.display.upcase\n"[..],
+        &b"class Foo\n  class << self\n    send(:define_method, :hash) { \"x\" }\n  end\nend\nFoo.hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:a)\n  def hash = @h\nend\nFoo.new(1).hash.upcase\n"[..],
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "expected silent for {:?}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // Must-still-fire controls: an open or empty member list keeps the
+    // nominal fallback, a subclass is nominal, a constant-receiver `send` is
+    // not a lexical-self definer, and another name still gets the Object
+    // fallback.
+    for src in [
+        &b"F = [:a]\nclass Foo < Struct.new(*F)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Data.define()\nend\nFoo.new.to_s.squish\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:a)\nend\nclass Bar < Foo\nend\nBar.new(1).to_s.squish\nBar.new(1).hash.upcase\n"[..],
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 2, "control {:?}: {diags:?}", String::from_utf8_lossy(src));
+        assert!(diags.iter().all(|d| d.rule_id == CALL_UNDEFINED_METHOD));
+    }
+    for (src, expected) in [
+        (
+            &b"class Foo\n  attr_writer :hash\nend\nFoo.new.hash.upcase\n"[..],
+            "undefined method `upcase' for Integer",
+        ),
+        (
+            &b"class Foo; end\nFoo.send(:define_method, :hash) { \"x\" }\nFoo.new.hash.upcase\n"[..],
+            "undefined method `upcase' for Integer",
+        ),
+        (
+            &b"class Foo\n  send(:define_method, :hash) { \"x\" }\nend\nFoo.new.to_s.squish\n"[..],
+            "undefined method `squish' for String",
+        ),
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 1, "control {:?}: {diags:?}", String::from_utf8_lossy(src));
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, expected);
+    }
+
+    // A class with its own RBS is untouched: its declared `Integer` return
+    // still answers ahead of both the carrier and discovered declines.
+    let rbs = "class Foo\n  def hash: () -> Integer\nend\n";
+    let src = b"class Foo < Struct.new(:a)\nend\nFoo.new(1).hash.upcase\n";
+    let diags = run_with_project_sig("1325-own-rbs-struct", rbs, src);
+    assert_eq!(diags.len(), 1, "own RBS on struct header: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+    let src = b"class Foo\n  send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n";
+    let diags = run_with_project_sig("1325-own-rbs-send", rbs, src);
+    assert_eq!(diags.len(), 1, "own RBS with send define_method: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+}
+
 /// rigor-rs#1258: tier 4b consults RBS before the project-body absence and
 /// before the overridable degrade, and `.class` on a known receiver is
 /// truthy (while a Dynamic receiver stays unknown like the reference).
