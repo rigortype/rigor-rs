@@ -9283,6 +9283,119 @@ fn rbs_dispatch_precedes_body_and_override_1258() {
     assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "dynamic .class control");
 }
 
+/// rigor-rs#1311: every other reader of the RBS truthiness marker (`nil?`,
+/// `&.`, chained `.to_s`), the call shapes that were dropped (implicit-self
+/// arguments, block calls, overloads chosen by argument type), the definer
+/// shapes (`attr_reader` on implicit self, generic type aliases), and `.class`
+/// on receivers the port leaves untyped must narrow like the reference.
+/// Every row was probed against pin `v0.4.8`; the reference's unported
+/// `def.return-type-mismatch` is ignored.
+#[test]
+fn rbs_truthiness_reads_shapes_and_untyped_class_1311() {
+    let rbs = "type t[T] = T\nclass Foo\n  def tim: () -> Time\n  def opt: () -> Time?\n  def m_arg: (Integer) -> Time\n  def m_str: (Integer) -> String\n  def m_blk: () { () -> void } -> Time\n  def m_nil: () { () -> void } -> nil\n  def m_over: (Integer) -> Time | (String) -> nil\n  attr_reader m_attr: Time\n  attr_reader m_opt: Time?\n  def m_alias: () -> t[String]\n  def m_alias_opt: () -> t[String?]\nend\n";
+    let src = concat!(
+        "class Foo\n",
+        "  def tim = 1\n  def opt = 1\n  def m_arg(x) = 1\n  def m_str(x) = 1\n",
+        "  def m_blk = 1\n  def m_nil = 1\n  def m_over(x) = 1\n",
+        "  attr_reader :m_attr\n  attr_reader :m_opt\n",
+        "  def m_alias = 1\n  def m_alias_opt = 1\n",
+        "  def go\n",
+        "    c = 1\n    c = nil if Foo.new.tim.nil?\n    c.succ\n",
+        "    t = Foo.new.tim\n    d = 1\n    d = nil if t.nil?\n    d.succ\n",
+        "    e = nil\n    e = 1 if Foo.new.tim&.to_s\n    e.succ\n",
+        "    f = nil\n    f = 1 if Foo.new.tim.to_s\n    f.succ\n",
+        "    g = nil\n    g = 1 if m_arg(1)\n    g.succ\n",
+        "    h = nil\n    h = 1 if m_str(1)\n    h.succ\n",
+        "    i = nil\n    i = 1 if m_blk { 2 }\n    i.succ\n",
+        "    j = nil\n    j = 1 if m_over(1)\n    j.succ\n",
+        "    k = nil\n    k = 1 if m_attr\n    k.succ\n",
+        "    l = nil\n    l = 1 if m_alias\n    l.succ\n",
+        "  end\n",
+        "end\n",
+        "c = nil\nc = 1 if Foo.new.m_arg(1)\nc.succ\n",
+        "d = nil\nd = 1 if Foo.new.m_blk { 2 }\nd.succ\n",
+        "e = nil\ne = 1 if Foo.new.m_over(1)\ne.succ\n",
+        "f = nil\nf = 1 if Foo.new.m_alias\nf.succ\n",
+        // A falsey overload selected by argument type keeps the other arm.
+        "g = 1\ng = nil if Foo.new.m_over(\"s\")\ng.succ\n",
+    );
+    let diags = run_with_project_sig("1311-reads-shapes", rbs, src.as_bytes());
+    assert!(
+        !diags.iter().any(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER),
+        "all truthiness reads/shapes must narrow, got {diags:?}"
+    );
+
+    // Must-still-fire controls: nilable returns, nilable attr_reader, nilable
+    // generic alias, safe navigation on nilable, and an untyped overload arg.
+    let controls = [
+        "class Foo\n  def opt = 1\nend\nc = nil\nc = 1 if Foo.new.opt&.to_s\nc.succ\n",
+        "class Foo\n  attr_reader :m_opt\n  def go\n    c = nil\n    c = 1 if m_opt\n    c.succ\n  end\nend\n",
+        "class Foo\n  def m_alias_opt = 1\nend\nc = nil\nc = 1 if Foo.new.m_alias_opt\nc.succ\n",
+        "class Foo\n  def m_over(x) = 1\nend\ndef f(x)\n  c = nil\n  c = 1 if Foo.new.m_over(x)\n  c.succ\nend\n",
+    ];
+    for (i, control) in controls.iter().enumerate() {
+        let ids: Vec<_> = run_with_project_sig("1311-controls", rbs, control.as_bytes())
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(
+            ids,
+            [CALL_POSSIBLE_NIL_RECEIVER],
+            "nilable control {i}: {control}"
+        );
+    }
+    // A falsey block overload still proves the condition falsey.
+    let falsey_block = "class Foo\n  def m_nil = 1\nend\nc = nil\nc = 1 if Foo.new.m_nil { 2 }\nc.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1311-falsey-block", rbs, falsey_block.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "falsey block control");
+}
+
+/// rigor-rs#1311: `.class` on receivers the port leaves untyped (literals,
+/// `__FILE__`, Kernel helpers, anonymous struct instances, ivars typed by the
+/// class-level write census) is a truthy Class object, while a genuinely
+/// Dynamic receiver still keeps the nil arm live.
+#[test]
+fn class_on_untyped_receivers_is_truthy_1311() {
+    let rbs = "class Foo\n  def tim: () -> Time\nend\n";
+    let rows = [
+        "c = nil\nc = 1 if /a/.class\nc.succ\n",
+        "c = nil\nc = 1 if ->{}.class\nc.succ\n",
+        "c = nil\nc = 1 if __FILE__.class\nc.succ\n",
+        "c = nil\nc = 1 if binding.class\nc.succ\n",
+        "c = nil\nc = 1 if method(:p).class\nc.succ\n",
+        "c = nil\nc = 1 if Struct.new(:a).new(1).class\nc.succ\n",
+        "class Foo\nend\nc = nil\nc = 1 if Foo.class\nc.succ\n",
+        "class Foo\n  def initialize\n    @x = \"s\"\n  end\n  def go\n    c = nil\n    c = 1 if @x.class\n    c.succ\n  end\nend\n",
+        "def f\n  @x = \"s\"\n  c = nil\n  c = 1 if @x.class\n  c.succ\nend\n",
+    ];
+    for row in rows {
+        let diags = run_with_project_sig("1311-class", rbs, row.as_bytes());
+        assert!(diags.is_empty(), ".class row: {row} got {diags:?}");
+    }
+    let controls = [
+        "def f(x)\n  c = nil\n  c = 1 if x.class\n  c.succ\nend\n",
+        "def f\n  c = nil\n  c = 1 if @y.class\n  c.succ\nend\n",
+        "def f\n  c = nil\n  c = 1 if yield.class\n  c.succ\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if super.class\n    c.succ\n  end\nend\n",
+        "def f\n  c = nil\n  c = 1 if UnknownConst.class\n  c.succ\nend\n",
+        "class Foo\n  def initialize(x)\n    @x = x\n  end\n  def go\n    c = nil\n    c = 1 if @x.class\n    c.succ\n  end\nend\n",
+    ];
+    for control in controls {
+        let ids: Vec<_> = run_with_project_sig("1311-class-controls", rbs, control.as_bytes())
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(
+            ids,
+            [CALL_POSSIBLE_NIL_RECEIVER],
+            "dynamic .class control: {control}"
+        );
+    }
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested

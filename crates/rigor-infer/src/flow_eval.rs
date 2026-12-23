@@ -10281,13 +10281,17 @@ impl<'i> Typer<'i> {
                     args.len(),
                 );
                 if let Some(q) = self_qual {
-                    if let Some(answer) = self.source.implicit_self_answer_for(
+                    let arg_classes = self.rbs_arg_classes(ast, &args, env, interner);
+                    let arg_refs: Option<Vec<&str>> =
+                        arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    if let Some(answer) = self.source.implicit_self_answer_for_call(
                         self.index,
                         q,
                         self_kind,
                         &method,
                         arg_count,
                         false,
+                        arg_refs.as_deref(),
                     ) {
                         return match answer {
                             crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {

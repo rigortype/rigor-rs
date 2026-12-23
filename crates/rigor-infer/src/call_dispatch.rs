@@ -432,7 +432,7 @@ impl<'i> Typer<'i> {
         );
         if kernel_module_receiver {
             if let Some(ty) =
-                self.type_implicit_self_call(ast, method, args, None, env, interner)
+                self.type_implicit_self_call(ast, method, args, false, None, env, interner)
             {
                 return ty;
             }
@@ -1242,7 +1242,12 @@ impl<'i> Typer<'i> {
             // ahead of both.
             let arg_shape = (args_plain_positional && !args_static_kwhash_tail)
                 .then_some(args.len());
-            if let Some(answer) = self.source.rbs_instance_answer_for(
+            let arg_classes = (args_plain_positional && !args_static_kwhash_tail)
+                .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                .flatten();
+            let arg_refs: Option<Vec<&str>> =
+                arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            if let Some(answer) = self.source.rbs_instance_answer_for_call(
                 self.index,
                 &src_name,
                 method,
@@ -1250,6 +1255,7 @@ impl<'i> Typer<'i> {
                 true,
                 arg_shape,
                 false,
+                arg_refs.as_deref(),
             ) {
                 // `Object#class` is `() -> Class` in RBS, but the
                 // reference's meta-introspection types `Nominal[Foo].class`
@@ -1325,6 +1331,22 @@ impl<'i> Typer<'i> {
             }
         }
 
+        // rigor-rs#1311: a chained `to_s` on an RBS truthiness marker answers
+        // the non-nil String the reference's RBS dispatch resolves for the
+        // underlying class (`Time#to_s`, `nil.to_s`, `false.to_s`), so a
+        // condition on the result narrows like the reference.
+        if method == "to_s"
+            && args.is_empty()
+            && matches!(
+                interner.get(recv_ty),
+                Type::Refined { refinement, .. }
+                    if *refinement == RefinementId::RBS_TRUTHY
+                        || *refinement == RefinementId::RBS_FALSEY
+            )
+        {
+            return self.nominal_or_untyped("String", interner);
+        }
+
         // rigor-rs#1258: `x.class` is always a truthy Class object. The
         // reference's meta-introspection answers `Singleton[receiver]` for a
         // known receiver (and leaves a `Dynamic` receiver untyped — probed);
@@ -1338,6 +1360,7 @@ impl<'i> Typer<'i> {
         if method == "class"
             && args.is_empty()
             && (modelled_self
+                || self.class_receiver_known_non_nil(ast, receiver)
                 || !matches!(
                     interner.get(recv_ty),
                     Type::Dynamic(_) | Type::Top | Type::Bottom
@@ -2726,8 +2749,86 @@ impl<'i> Typer<'i> {
             .map(|is_nil| interner.intern(Type::Constant(Scalar::Bool(is_nil))))
     }
 
+    /// The concrete class names of a plain positional argument list when every
+    /// argument types to a scalar or nominal (rigor-rs#1311). `None` keeps
+    /// the overload selection on arity/block shape alone.
+    pub(crate) fn rbs_arg_classes(
+        &self,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Vec<String>> {
+        let mut out = Vec::with_capacity(args.len());
+        for &arg in args {
+            let ty = self.type_of(ast, arg, env, interner);
+            let name = match interner.get(ty) {
+                Type::Constant(scalar) => folding::scalar_class(scalar).to_string(),
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(str::to_string)?,
+                _ => return None,
+            };
+            out.push(name);
+        }
+        Some(out)
+    }
+
+    /// Whether the receiver of a `.class` call is a construct the reference
+    /// types as a non-nil value while the port leaves it untyped
+    /// (rigor-rs#1311): regexp/proc literals, `__FILE__`, `binding`,
+    /// `method(...)`, an anonymous `Struct`/`Data`/`Class` instance, or an
+    /// ivar whose class-level writes the reach index proves precise.
+    fn class_receiver_known_non_nil(&self, ast: &LoweredAst, receiver: NodeId) -> bool {
+        match ast.get(receiver) {
+            Node::RegexpLit { .. } | Node::Lambda { .. } => true,
+            Node::Other { span, jump: None } => ast.is_source_file(*span),
+            Node::VariableRead { name, span } if crate::def_local_marks::is_ivar(name) => {
+                self.ivar_reach_is_typed(ast, name, *span)
+            }
+            Node::Call { receiver: None, method, args, block_body, .. } if block_body.is_empty() => {
+                match method.as_str() {
+                    "binding" => {
+                        args.is_empty()
+                            && !self.source.project_defines_method_name("binding")
+                    }
+                    "method" => {
+                        args.len() == 1
+                            && !self.source.project_defines_method_name("method")
+                    }
+                    _ => false,
+                }
+            }
+            Node::Call { receiver: Some(inner), method, .. } if method == "new" => {
+                matches!(
+                    ast.get(*inner),
+                    Node::Call { receiver: Some(base), method: inner_method, .. }
+                        if matches!(inner_method.as_str(), "new" | "define")
+                            && matches!(
+                                ast.get(*base),
+                                Node::ConstantRead { name, dynamic_base: false, .. }
+                                    if matches!(name.as_str(), "Struct" | "Data" | "Class")
+                            )
+                )
+            }
+            _ => false,
+        }
+    }
+
     fn nil_question_answer(&self, ty: TypeId, interner: &Interner) -> Option<bool> {
         match interner.get(ty) {
+            Type::Refined { refinement, .. }
+                if *refinement == RefinementId::RBS_TRUTHY =>
+            {
+                Some(false)
+            }
+            Type::Refined { refinement, .. }
+                if *refinement == RefinementId::RBS_FALSEY =>
+            {
+                Some(true)
+            }
             Type::Constant(Scalar::Nil) => Some(true),
             Type::Constant(_) => Some(false),
             Type::Nominal { class, .. } => {

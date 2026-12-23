@@ -973,6 +973,21 @@ impl<'i> Typer<'i> {
     /// whole test: `@a, @b = "s", 1` IS collected by the reference
     /// (`record_multi_write_ivars`, row i5 fires) and the arena's
     /// `MultiTarget::Ignored` carries no name to match.
+    /// Whether the class-level ivar writes for `name` at `use_span` are all
+    /// precise (no `Dynamic` contributor) — the `.class` receiver proof
+    /// (rigor-rs#1311): `@x = "s"` in `initialize` is typed on the reference,
+    /// so `@x.class` is a truthy Class object, while an unknown/untyped write
+    /// stays `Dynamic`.
+    pub(crate) fn ivar_reach_is_typed(
+        &self,
+        ast: &LoweredAst,
+        name: &str,
+        use_span: rigor_parse::Span,
+    ) -> bool {
+        let reach = self.ivar_reach(ast, name, use_span, &mut Vec::new());
+        reach.precise && !reach.untyped
+    }
+
     fn ivar_reach(
         &self,
         ast: &LoweredAst,
