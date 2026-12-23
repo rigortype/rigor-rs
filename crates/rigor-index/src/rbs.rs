@@ -2936,12 +2936,22 @@ impl CoreData {
     /// qualified entry (`qualified["Status"]` = the project's own surface, NOT
     /// the short-key merge of project `Status` + stdlib `Process::Status`). The
     /// LEAF's own methods + instance aliases come from the qualified entry; its
-    /// ANCESTORS (superclass / includes — stored short, but ancestors are
-    /// top-level/global names) resolve through the existing short-key chain
-    /// walk, so `Object`/`Kernel`/`BasicObject` are found. A class with no
-    /// declared superclass defaults to `Object` (mirroring [`Self::finish`],
-    /// which defaults only the short map). Absence is witnessed ONLY when the
-    /// whole chain is loaded (conservative-complete, never a false positive).
+    /// ANCESTORS resolve AS WRITTEN against their recorded lexical context
+    /// through [`Self::qualified_ancestors`] / [`Self::resolve_written_ref`]
+    /// (`collect_qualified`), so `Object`/`Kernel`/`BasicObject` are found and
+    /// a namespaced same-leaf twin never leaks in. Absence is witnessed ONLY
+    /// when the whole chain is loaded (conservative-complete, never a false
+    /// positive).
+    ///
+    /// rigor-rs#1319: there is deliberately NO short-key ancestor fallback.
+    /// The short `classes` map merges every same-leaf declaration, so a
+    /// namespaced `App::Comparable` / `App::Object` / `App::Kernel` /
+    /// `App::BasicObject` / `App::Enumerable` that DEFINES a method (or
+    /// includes a loaded module defining one) leaks it into core receivers
+    /// through the short chain even though the qualified chain resolves the
+    /// core class's own written ancestors. The qualified walk is the faithful
+    /// surface: every declaration populates the written fields, and a link it
+    /// cannot resolve already reads as present (`!qcomplete`).
     pub fn qualified_class_has_method(&self, qname: &str, method: &str) -> bool {
         let Some((&qkey, entry)) = self.qualified.get_key_value(qname) else {
             return true; // unknown ⇒ silent
@@ -2957,56 +2967,16 @@ impl CoreData {
         if entry.methods.contains_key(method) || Self::instance_alias_resolves(entry, method) {
             return true;
         }
-        // Ancestors: walk each include + the superclass through the SHORT-key
-        // chain (ancestors are global names). A class's implicit `Object`
-        // superclass is defaulted here (the qualified map is not Object-defaulted
-        // in `finish`).
-        let mut order: Vec<&'static str> = Vec::new();
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut _short_complete = true;
-        for pre in &entry.prepends {
-            self.collect(pre, &mut order, &mut seen, &mut _short_complete, false);
-        }
-        for inc in &entry.includes {
-            self.collect(inc, &mut order, &mut seen, &mut _short_complete, false);
-        }
-        // A MODULE gets `Object` here too. RBS gives a module declaration an
-        // implicit self-type of `::Object` when it declares none, so a value
-        // that satisfies `is_a?(Digest::Instance)` carries Object's surface —
-        // oracle-verified 2026-08-08: the reference is SILENT on
-        // `Digest::Instance#frozen?` while it FIRES on a typo (probe q5). The
-        // pre-S1 `!entry.is_module` guard made every Object method on a module
-        // guard target read as proven-absent, which S2 would have turned into a
-        // live false positive.
-        let sup = entry.superclass.or({
-            if qname != "BasicObject" {
-                Some("Object")
-            } else {
-                None
-            }
-        });
-        if let Some(s) = sup {
-            self.collect(s, &mut order, &mut seen, &mut _short_complete, false);
-        }
-        if self.lookup_on_chain(&order, method).is_some() || self.attr_on_chain(&order, method) {
-            return true;
-        }
-        // S1 (2026-08-08): the SHORT-key ancestor walk above under-reports
-        // inherited methods for a namespaced entry, because a nested
-        // superclass/include is stored LEAF-only and the leaf may be the wrong
-        // class or a merged composite. Measured "proven absent" while the
-        // reference is SILENT: `Digest::SHA256#hexdigest` / `#digest`
-        // (`Digest::Base → Digest::Class → include Digest::Instance`, whose
-        // leaves `Base`/`Class` are both ambiguous), probes v1/v2/v3/p7b.
-        //
-        // The PR #64 machinery already resolves those references AS WRITTEN
-        // against their recorded lexical context (`collect_qualified` →
-        // `resolve_written_ref`), so consult that chain too. It is an
-        // additional PRESENT source, never a new absence witness: the
-        // short-key result above is left untouched, and a walk that could not
-        // resolve every link (`complete == false`) reads as PRESENT — the safe
-        // direction for an absence witness, and exactly the spec's
-        // "residual ambiguity ⇒ treat the method as present" rule.
+        // S1 (2026-08-08): the as-written ancestor walk. The PR #64 machinery
+        // resolves every superclass/include/self-type reference AS WRITTEN
+        // against its recorded lexical context (`collect_qualified` →
+        // `resolve_written_ref`). Measured "proven absent" while the reference
+        // is SILENT before this existed: `Digest::SHA256#hexdigest` /
+        // `#digest` (`Digest::Base → Digest::Class → include Digest::Instance`,
+        // whose leaves `Base`/`Class` are both ambiguous), probes v1/v2/v3/p7b.
+        // A walk that could not resolve every link (`complete == false`) reads
+        // as PRESENT — the safe direction for an absence witness, and exactly
+        // the spec's "residual ambiguity ⇒ treat the method as present" rule.
         let (qchain, qcomplete) = self.qualified_ancestors(qname);
         if !qcomplete
             || self.qualified_lookup_on_chain(&qchain, method, 0).is_some()
@@ -3040,10 +3010,8 @@ impl CoreData {
         }
         // Absent across the leaf + its resolvable ancestry. The qualified
         // chain's completeness is the reference's build condition and was
-        // checked above (`!qcomplete` returns present). The short-key order is
-        // only a positive fallback and must not gate absence: a namespaced
-        // same-leaf mixin/superclass can truncate it while the qualified class
-        // builds cleanly (rigor-rs#1308).
+        // checked above (`!qcomplete` returns present); the short-key merge is
+        // never consulted (rigor-rs#1308, rigor-rs#1319).
         false
     }
 
