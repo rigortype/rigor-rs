@@ -203,7 +203,9 @@ impl<'i> Typer<'i> {
                 ) {
                     return ty;
                 }
-                if let Some(scalar) = self.source.const_singleton_literal(name, method) {
+                if let Some(scalar) =
+                    self.source.const_singleton_literal_for_call(name, method, args.len())
+                {
                     return interner.intern(Type::Constant(scalar));
                 }
             }

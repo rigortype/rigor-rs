@@ -1454,6 +1454,213 @@ fn singleton_chain_literal_body_folds_across_shapes() {
     }
 }
 
+/// rigor-rs#1304: the singleton-chain literal fold withholds wherever the
+/// reference's `compute_singleton_def_with_owner` withholds, instead of
+/// folding a literal body and emitting a port-only diagnostic.
+#[test]
+fn singleton_literal_fold_withholds_like_compute_singleton_def_with_owner() {
+    let cases: Vec<(&str, String, &[&str])> = vec![
+        (
+            "flags class_eval hook (issue repro)",
+            "module Flags
+  def self.included(base)
+    base.extend ClassMethods
+    base.class_eval do
+      scope :a, -> { 1 }
+    end
+  end
+  module ClassMethods
+    def logger = nil
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    logger.info(\"x\")
+  end
+end
+".to_string(),
+            &[],
+        ),
+        (
+            "flags class_eval hook predicate",
+            "module Flags
+  def self.included(base)
+    base.extend ClassMethods
+    base.class_eval do
+      scope :a, -> { 1 }
+    end
+  end
+  module ClassMethods
+    def audited? = false
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    y = 1 if audited?
+    y.succ
+  end
+end
+".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "private class_methods block",
+            "module Flags
+  def self.included(base)
+    base.extend ClassMethods
+    base.class_eval do
+      scope :a, -> { 1 }
+    end
+  end
+  class_methods do
+    private
+    def width = 0
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    1 / width
+  end
+end
+".to_string(),
+            &[],
+        ),
+        (
+            "private module ClassMethods",
+            "module Flags
+  extend ActiveSupport::Concern
+  module ClassMethods
+    private
+    def width = 0
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    1 / width
+  end
+end
+".to_string(),
+            &[],
+        ),
+        (
+            "unnamed extend",
+            "def helper = true\nmodule N; end\nmodule Util\n  extend self\n  extend(*X)\n  def helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "include unknown ahead of included definer",
+            "module Q\n  def helper = true\nend\nmodule Util\n  extend self\n  include Q\n  include Unknown\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "alias ahead of literal definer",
+            "module N\n  def z; end\n  alias helper z\nend\nmodule Q\n  def helper = true\nend\nmodule Util\n  extend Q\n  extend N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "attr_reader ahead of literal definer",
+            "module N\n  attr_reader :helper\nend\nmodule Q\n  def helper = true\nend\nmodule Util\n  extend self\n  include Q\n  include N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "define_method ahead of literal definer",
+            "module N\n  define_method(:helper) { 1 }\nend\nmodule Q\n  def helper = true\nend\nmodule Util\n  extend self\n  include Q\n  include N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "inherited hook on the chain",
+            "class Base\n  extend self\n  def helper = true\n  def self.inherited(sub); end\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "subclass singleton override",
+            "class Base\n  extend self\n  def helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass Foo < Base\n  def self.helper = false\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "later empty redefinition",
+            "module Util\n  extend self\n  def helper = true\n  def helper; end\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "later conditional redefinition",
+            "module Util\n  extend self\n  def helper = true\n  def helper = false if $x\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "required argument missing",
+            "module Util\n  extend self\n  def helper(x) = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "def in a nested block of class_methods",
+            "module M\n  extend ActiveSupport::Concern\n  class_methods do\n    [1].each do\n      def helper = true\n    end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "def in a nested block of included",
+            "module M\n  extend ActiveSupport::Concern\n  included do\n    [1].each do\n      def self.helper = true\n    end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "early return in hook",
+            "module M\n  def self.included(base)\n    return\n    base.extend CM\n  end\n  module CM\n    def helper = true\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "extend A, B uses A",
+            "module A\n  def helper = true\nend\nmodule B\n  def helper = false\nend\nmodule Util\n  extend A, B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "two concerns use the later one",
+            "module A\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = false\n  end\nend\nclass Foo\n  include A\n  include B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "class_methods nested in a condition is not read",
+            "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  if $x\n    class_methods do\n      def helper = false\n    end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "concern ClassMethods beside class_methods block",
+            "module M\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = true\n  end\n  class_methods do\n    def helper = false\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "concern dependency ClassMethods",
+            "module Dep\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = true\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include Dep\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "concern nested namespace does not reach outer ClassMethods",
+            "def helper = true\nmodule A\n  module ClassMethods\n    def helper = false\n  end\n  module M\n    extend ActiveSupport::Concern\n  end\nend\nclass Foo\n  include A::M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+    ];
+    for (label, src, expected) in cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, expected, "{label}: {src}");
+    }
+}
+
+/// rigor-rs#1304: a project `sig/` singleton return answers ahead of an
+/// `extend self` literal fold, as the reference's RbsDispatch does.
+#[test]
+fn project_sig_singleton_return_outranks_extend_self_literal_fold() {
+    let diags = run_with_project_sig(
+        "1304-extend-self-sig",
+        "module Util\n  def self.helper: () -> bool\nend\n",
+        b"module Util\n  extend self\n  def helper = nil\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n",
+    );
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "{diags:?}");
+}
+
 /// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
 /// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
 /// also listed in the (set-shaped) `includes` table, so a module both included

@@ -181,6 +181,9 @@ pub(crate) struct FoldSite<'a> {
     tail: &'a FoldTail,
     has_explicit_return: bool,
     arity: (usize, usize),
+    /// Index of the declaring file in the merge's `files` slice.
+    file: usize,
+    from_singleton_class: bool,
 }
 
 /// The merged def table Pass 4b folds: `(qualified owner, method, kind) -> every
@@ -394,6 +397,10 @@ pub(crate) struct HarvestedFoldDef {
     /// The site's parameter list, for rigor-rs#202's explicit-receiver
     /// binding test ([`crate::dead::call_binds_param_shape`]).
     params: rigor_parse::ParamShape,
+    /// Whether the site was written inside a `class << ...` body (the
+    /// reference files those as possible/contested rather than a plain
+    /// same-file redefinition).
+    from_singleton_class: bool,
 }
 
 /// One file's slice of the def-attribution tables — the reference's per-file
@@ -603,6 +610,11 @@ pub struct SourceIndex {
     /// (silent). Keyed by NAME (cross-file safe). SEPARATE from `method_returns`
     /// (which widens to Nominal and drops the value pin).
     literal_returns: HashMap<(String, String, DefKind), Scalar>,
+    /// The `(owner, method, kind)` -> accepted positional arity ranges of the
+    /// harvested fold sites. A literal fold adopts a call only where every
+    /// site can bind its arguments (the reference's `bind_params_from_call_types`
+    /// declines a missing required argument).
+    fold_arities: HashMap<(String, String, DefKind), Vec<(usize, usize)>>,
     /// rigor-rs#202: the tier-4b `(class, method)` keys (`method_returns` and
     /// `param_bound_returns`) a RELATED project class or module overrides
     /// (`overridden_in_project`). The reference's `try_user_method_inference`

@@ -948,7 +948,7 @@ impl<'i> Typer<'i> {
                 block_body,
                 span,
                 ..
-            } if args.is_empty() && block_body.is_empty() => {
+            } if block_body.is_empty() => {
                 let (qual, kind) = match self.call_self(ast, *span) {
                     CallSelf::Singleton(q) => (q, DefKind::Singleton),
                     CallSelf::Instance(q) => (q, DefKind::Instance),
@@ -956,10 +956,13 @@ impl<'i> Typer<'i> {
                     // no class table lookup.
                     CallSelf::Unmodelled => (String::new(), DefKind::Instance),
                 };
-                if let Some(answer) = self
-                    .source
-                    .implicit_self_answer(self.index, &qual, kind, method)
-                {
+                if let Some(answer) = self.source.implicit_self_answer_with_arity(
+                    self.index,
+                    &qual,
+                    kind,
+                    method,
+                    args.len(),
+                ) {
                     return match answer {
                         crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
                             Some(!matches!(scalar, Scalar::Nil | Scalar::Bool(false)))
@@ -996,7 +999,7 @@ impl<'i> Typer<'i> {
             } if args.is_empty() && block_body.is_empty() => match ast.get(*recv) {
                 Node::ConstantRead { name, .. } => self
                     .source
-                    .const_singleton_literal(name, method)
+                    .const_singleton_literal_for_call(name, method, args.len())
                     .or_else(|| self.expr_scalar(ast, pred, seen)),
                 // `self.class.m` inside a `def` — `self.class` is the
                 // enclosing class object itself, so `self.class.off?`
@@ -1015,7 +1018,9 @@ impl<'i> Typer<'i> {
                     && matches!(ast.get(*r2), Node::SelfExpr { .. }) =>
                 {
                     match self.call_self(ast, *span) {
-                        CallSelf::Instance(q) => self.source.const_singleton_literal(&q, method),
+                        CallSelf::Instance(q) => self
+                            .source
+                            .const_singleton_literal_for_call(&q, method, 0),
                         CallSelf::Singleton(_) | CallSelf::Unmodelled => None,
                     }
                     .or_else(|| self.expr_scalar(ast, pred, seen))

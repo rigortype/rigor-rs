@@ -231,6 +231,10 @@ pub struct AncestryFacts {
     /// Read only by the set-shaped `call.undefined-method` singleton decline,
     /// so the order readers keep their own taints.
     pub singleton_mixins: Vec<(Vec<String>, Vec<String>)>,
+    /// Singleton-side prepends (`class << self; prepend P`, #2998): the same
+    /// shape as `singleton_mixins`, separated so the chain places them ahead
+    /// of the class object.
+    pub singleton_prepends: Vec<(Vec<String>, Vec<String>)>,
     /// Upstream v0.4.6 (#2094, `ObjectMixins.macro_named?`) — `(owner,
     /// name)` for each literal method name (a Symbol / String argument, or a
     /// `def` handed as one) a receiverless or `self.` class-body call that is
@@ -277,6 +281,15 @@ pub struct AncestryFacts {
     /// read in EVERY body of the module (#2997), drawn by an includer
     /// only through the hook edge above.
     pub concern_blocks: Vec<(String, Vec<String>)>,
+    /// The non-public `class_methods do … end` defs of a module body, as
+    /// `(synthetic owner, method)`: the reference's
+    /// `walk_class_methods_visibilities` files them on `Owner::ClassMethods`,
+    /// so a private/protected def is withheld by `hidden_hook_definer?`.
+    pub concern_block_nonpublic: Vec<(String, String)>,
+    /// Singleton-side `def`s the port's harvest did not record (a conditional
+    /// or block-written `def self.x`), the reference's possible singleton
+    /// slots. A typing read withholds on them.
+    pub possible_singletons: Vec<(String, String)>,
     /// Forwardable delegator calls whose side settles to the owner's
     /// SINGLETON surface: `(qualified owner, literal names)` — the
     /// always-singleton `def_single_*` / `single_delegate` spellings, and
@@ -1318,6 +1331,34 @@ struct HookCtx {
     hook: HookExtendKind,
     /// The spans of the hook body's DIRECT statements.
     direct: std::collections::HashSet<(usize, usize)>,
+    /// Start offsets of `return` / `next` / `break` statements in the hook
+    /// body: an extend after one of them may not run, so the hook is open.
+    exits: Vec<usize>,
+}
+
+/// Collects the start offsets of `return` / `next` / `break` nodes in a hook
+/// body (the reference's early-exit check in `record_hook_extends`).
+fn collect_hook_exits(node: &PrismNode<'_>) -> Vec<usize> {
+    struct Exits {
+        out: Vec<usize>,
+    }
+    impl<'pr> Visit<'pr> for Exits {
+        fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+            self.out.push(node.location().start_offset());
+            ruby_prism::visit_return_node(self, node);
+        }
+        fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+            self.out.push(node.location().start_offset());
+            ruby_prism::visit_next_node(self, node);
+        }
+        fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+            self.out.push(node.location().start_offset());
+            ruby_prism::visit_break_node(self, node);
+        }
+    }
+    let mut e = Exits { out: Vec::new() };
+    e.visit(node);
+    e.out
 }
 
 /// `concern_body?` + the pending `class_methods` blocks of one module
@@ -2047,6 +2088,9 @@ impl<'pr> Census<'pr> {
                             listed.push(UNNAMED.to_string());
                         }
                     }
+                    if singleton && kind == "prepend" {
+                        self.out.singleton_prepends.push((owner.clone(), listed.clone()));
+                    }
                     self.out.singleton_mixins.push((owner, listed));
                 }
                 (names, complete)
@@ -2073,8 +2117,8 @@ impl<'pr> Census<'pr> {
                 }
                 return;
             }
-            if self.is_direct(n) && !singleton {
-                if kind != "extend" {
+            if self.is_direct(n) {
+                if !singleton && kind != "extend" {
                     let key = owner[0].clone();
                     let entry = self.direct_includes.entry(key.clone()).or_default();
                     let (mine, other) = if kind == "prepend" {
@@ -2151,9 +2195,15 @@ impl<'pr> Census<'pr> {
             let set_unknown =
                 args.iter().any(|a| opaque_mixin_argument(a)) || (!complete && !names.is_empty());
             if kind == "extend" {
-                // `receiver_extend_recorded?`: constant arguments name edges;
-                // a `self` or other argument, or a `send`, taints.
-                let mut listed = names.clone();
+                // `receiver_extend_recorded?`: a constant receiver's `send`
+                // spelling stays a taint (the reference records named targets
+                // only on the lexical `self`, #2995), and a `self` argument
+                // taints too.
+                let mut listed = if via_send || args.iter().any(|a| a.as_self_node().is_some()) {
+                    Vec::new()
+                } else {
+                    names.clone()
+                };
                 if via_send || !complete || args.iter().any(|a| a.as_self_node().is_some()) {
                     listed.push(WILDCARD.to_string());
                     if set_unknown {
@@ -2443,9 +2493,11 @@ impl<'pr> Census<'pr> {
                 let consts: Vec<Option<String>> =
                     view_args.iter().map(constant_path::qualified_name_or_nil).collect();
                 if !consts.is_empty() && consts.iter().all(Option::is_some) {
-                    self.out
-                        .singleton_mixins
-                        .push((owner, consts.into_iter().flatten().collect()));
+                    let names: Vec<String> = consts.into_iter().flatten().collect();
+                    if matches!(self.mixin_view(call), Some(("prepend", _, _))) {
+                        self.out.singleton_prepends.push((owner.clone(), names.clone()));
+                    }
+                    self.out.singleton_mixins.push((owner, names));
                     return;
                 }
             }
@@ -2534,14 +2586,79 @@ fn class_methods_def_names(body: &PrismNode<'_>) -> Option<Vec<String>> {
         if node.as_class_node().is_some()
             || node.as_module_node().is_some()
             || node.as_singleton_class_node().is_some()
+            || node.as_block_node().is_some()
+            || node.as_lambda_node().is_some()
         {
-            return; // another scope's defs belong to it.
+            return; // another scope's defs belong to it (or a nested block).
         }
         for child in compact_children(node) {
             walk(&child, out);
         }
     }
     walk(body, &mut out);
+    Some(out)
+}
+
+/// The non-public defs a `class_methods do … end` block body writes, using
+/// the reference's visibility walk (a bare `private`/`protected` toggle, a
+/// `private :x` name, or a `private def x` wrapper). Nested blocks, classes,
+/// modules, singleton classes and defs are `CONCERN_BLOCK_STOPS`.
+fn class_methods_nonpublic_defs(body: &PrismNode<'_>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    fn walk(node: &PrismNode<'_>, vis: &mut &'static str, out: &mut Vec<String>) {
+        if let Some(def) = node.as_def_node() {
+            if def.receiver().is_none() && *vis != "public" {
+                out.push(constant_string(def.name().as_slice()));
+            }
+            return;
+        }
+        if node.as_class_node().is_some()
+            || node.as_module_node().is_some()
+            || node.as_singleton_class_node().is_some()
+            || node.as_block_node().is_some()
+            || node.as_lambda_node().is_some()
+        {
+            return;
+        }
+        if let Some(call) = node.as_call_node() {
+            let name = constant_string(call.name().as_slice());
+            if call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                && matches!(name.as_str(), "private" | "protected" | "public")
+            {
+                let args: Vec<PrismNode<'_>> = call
+                    .arguments()
+                    .map(|a| a.arguments().iter().collect())
+                    .unwrap_or_default();
+                if args.is_empty() {
+                    *vis = match name.as_str() {
+                        "private" => "private",
+                        "protected" => "protected",
+                        _ => "public",
+                    };
+                    return;
+                }
+                if matches!(name.as_str(), "private" | "protected") {
+                    for a in &args {
+                        if let Some(d) = a.as_def_node() {
+                            if d.receiver().is_none() {
+                                out.push(constant_string(d.name().as_slice()));
+                            }
+                        } else if let Some(lit) =
+                            super::definitions::literal_symbol_or_string_name(a)
+                        {
+                            out.push(lit);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for child in compact_children(node) {
+            walk(&child, vis, out);
+        }
+    }
+    let mut vis = "public";
+    walk(body, &mut vis, &mut out);
     Some(out)
 }
 
@@ -2563,6 +2680,9 @@ fn hook_block_def_names(body: &PrismNode<'_>) -> Option<Vec<String>> {
                 out.push(constant_string(def.name().as_slice()));
             }
             return true; // CONCERN_BLOCK_STOPS.
+        }
+        if node.as_block_node().is_some() || node.as_lambda_node().is_some() {
+            return true; // CONCERN_BLOCK_STOPS: a nested block's defs define elsewhere.
         }
         if let Some(sc) = node.as_singleton_class_node() {
             if sc.expression().as_self_node().is_some() {
@@ -3024,6 +3144,15 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             if let Some(b) = node.body() {
                 self.class_bodies.push(node_copy(&b));
             }
+            // A direct `class << self` body's statements are positioned as
+            // the class body's are (the reference's `accumulator.direct_body`
+            // in `walk_extends_singleton_class`): a direct `prepend Q` /
+            // `include M` there is not an unpositioned edge.
+            if let Some(stmts) = node.body().and_then(|b| b.as_statements_node()) {
+                for s in stmts.body().iter() {
+                    self.direct.insert(span_key(&s));
+                }
+            }
         }
         self.frames.push(Frame { owner, singleton: true, uncertain: false, eval_owner, self_base: None, opaque: false });
         // `collect_declared_constant_names` — a `class <<` body's cref is the
@@ -3085,6 +3214,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                         // runs.
                         if ["extended", "extend_object"].contains(&name.as_str()) {
                             self.out.extend_hook_owners.extend(owner.iter().cloned());
+                        }
+                    }
+                    let key = span_key(&node.as_node());
+                    let recorded = self.direct.contains(&key) || self.recorded_arg_defs.contains(&key);
+                    if !recorded && !self.frame().singleton {
+                        for o in &owner {
+                            self.out.possible_singletons.push((o.clone(), name.clone()));
                         }
                     }
                 } else if node.receiver().is_none() {
@@ -3198,10 +3334,12 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 } else {
                     HookExtendKind::Prepended
                 };
+                let exits = node.body().map(|b| collect_hook_exits(&b)).unwrap_or_default();
                 self.hook_frames.push(HookCtx {
                     owner: owner.join("::"),
                     hook: hook_kind,
                     direct,
+                    exits,
                 });
             }
         }
@@ -3467,6 +3605,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                     let placeable = name == "extend"
                         && is_hook_param(recv.as_ref())
                         && f.direct.contains(&span_key(&n))
+                        && !f.exits.iter().any(|&off| off < span_key(&n).0)
                         && !args.is_empty()
                         && consts.len() == args.len();
                     if placeable {
@@ -3496,6 +3635,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // module the includer's chain holds.
         if recv.is_none()
             && self.in_def == 0
+            && direct
             && !self.frame().singleton
             && node.block().is_some()
             && matches!(name.as_str(), "class_methods" | "included" | "prepended")
@@ -3504,14 +3644,21 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             if let Some(owner) = self.owner() {
                 if !owner.is_empty() {
                     let owner = owner.join("::");
-                    let body = concern_block.as_ref().map(|b| b.as_node());
+                    let body = concern_block.as_ref().and_then(|b| b.body());
                     if name == "class_methods" {
-                        if let Some(names) = body.and_then(|b| class_methods_def_names(&b)) {
+                        if let Some(names) = body.as_ref().and_then(class_methods_def_names) {
                             if !names.is_empty() {
-                                self.out.concern_blocks.push((
-                                    format!("{owner}::ClassMethods"),
-                                    names,
-                                ));
+                                let synth = format!("{owner}::ClassMethods");
+                                if let Some(nonpublic) =
+                                    body.as_ref().and_then(class_methods_nonpublic_defs)
+                                {
+                                    for m in nonpublic {
+                                        self.out
+                                            .concern_block_nonpublic
+                                            .push((synth.clone(), m));
+                                    }
+                                }
+                                self.out.concern_blocks.push((synth, names));
                                 if let Some(Some(c)) = self.concern_stack.last_mut() {
                                     c.class_methods = true;
                                 }

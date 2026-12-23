@@ -49,9 +49,10 @@ pub(crate) enum FoldExpr {
     /// The seven scalar literal shapes (`StringLit` / `IntegerLit` / `FloatLit` /
     /// `SymbolLit` / `NilLit` / `TrueLit` / `FalseLit`), already converted.
     Scalar(Scalar),
-    /// A block-free implicit-self call (`read_only?`). Args are deliberately NOT
-    /// captured: the fold is param-INDEPENDENT and never looked at them.
-    SelfCall { method: String },
+    /// A block-free implicit-self call (`read_only?`). The call's positional
+    /// argument COUNT is captured for the binding check; argument values are
+    /// deliberately not: the fold is param-INDEPENDENT.
+    SelfCall { method: String, arg_count: usize },
     /// A block-free, arg-free call on a non-empty `ConstantRead` receiver
     /// (`Gitlab::Database.read_only?`) — an OWN-CLASS singleton project call.
     /// `owner` already has the `::` prefix stripped, exactly as `fold_expr` did.
@@ -118,6 +119,42 @@ impl SourceIndex {
             .cloned()
     }
 
+    /// [`Self::const_singleton_literal`] for a call site with `arg_count`
+    /// positional arguments: declines where the folded `def` cannot bind them
+    /// (a missing required argument types `Dynamic` on the reference).
+    pub fn const_singleton_literal_for_call(
+        &self,
+        receiver_name: &str,
+        method: &str,
+        arg_count: usize,
+    ) -> Option<Scalar> {
+        let owner = receiver_name.strip_prefix("::").unwrap_or(receiver_name);
+        if !self.fold_arity_ok(owner, method, DefKind::Singleton, arg_count) {
+            return None;
+        }
+        self.const_singleton_literal(receiver_name, method)
+    }
+
+    /// Whether every harvested fold site of `(owner, method, kind)` accepts
+    /// `arg_count` positional arguments.
+    pub(crate) fn fold_arity_ok(
+        &self,
+        owner: &str,
+        method: &str,
+        kind: DefKind,
+        arg_count: usize,
+    ) -> bool {
+        let Some(ranges) = self
+            .fold_arities
+            .get(&(owner.to_string(), method.to_string(), kind))
+        else {
+            return true;
+        };
+        ranges
+            .iter()
+            .any(|(lo, hi)| arg_count >= *lo && arg_count <= *hi)
+    }
+
     /// ADR-0038 interprocedural literal-tail fold — the folded scalar literal an
     /// IMPLICIT-SELF call `method` yields inside the enclosing scope `self_qual`
     /// (a qualified class/module name) whose method kind is `self_kind`, or `None`
@@ -179,9 +216,17 @@ impl SourceIndex {
             return None;
         }
         let (owner, kind) = match self_kind {
-            DefKind::Singleton => self.resolve_singleton_slot(self_qual, method)?,
+            DefKind::Singleton => self.resolve_singleton_slot(core, self_qual, method)?,
             DefKind::Instance => (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance),
         };
+        // A folded def that cannot bind the call's arguments does not type
+        // the call on the reference (`bind_params_from_call_types`). An
+        // unknown positional correspondence (`*xs`, `**kw`) binds.
+        if let Some(arg_count) = arg_count {
+            if !self.fold_arity_ok(&owner, method, kind, arg_count) {
+                return None;
+            }
+        }
         let own_def = owner == self_qual;
         let scalar = self.literal_returns.get(&(owner, method.to_string(), kind));
         if kind == DefKind::Instance {
@@ -422,8 +467,13 @@ impl SourceIndex {
     /// `extend`ed module's INSTANCE surface (ScopeIndexer folds `extend M`
     /// into the extender's own singleton), then the SUPERCLASS chain alone —
     /// an `include`d module's `def self.x` is not callable on the includer.
-    fn resolve_singleton_slot(&self, qual: &str, method: &str) -> Option<(String, DefKind)> {
-        self.resolve_singleton_definer(qual, method)
+    fn resolve_singleton_slot(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+    ) -> Option<(String, DefKind)> {
+        self.resolve_singleton_definer(core, qual, method)
     }
 
     // -----------------------------------------------------------------------
@@ -534,6 +584,28 @@ impl SourceIndex {
         closures: &mut AncestorClosures,
     ) -> Option<Scalar> {
         let sites = defs.get(key)?;
+        // Within ONE file a later `def`/reopen wins (Ruby's redefinition, and
+        // the reference's def table's last writer); across files a
+        // disagreement is load order the port declines.
+        let last_file = sites.last()?.file;
+        if sites.iter().all(|s| s.file == last_file)
+            && sites.iter().all(|s| !s.from_singleton_class)
+        {
+            let site = sites.last()?;
+            if site.has_explicit_return {
+                return None;
+            }
+            return self.fold_tail(
+                core,
+                site.tail,
+                &key.0,
+                key.2,
+                defs,
+                memo,
+                visiting,
+                closures,
+            );
+        }
         let mut acc: Option<Scalar> = None;
         for site in sites {
             if site.has_explicit_return {
@@ -583,7 +655,7 @@ impl SourceIndex {
             // An implicit-self project call (`read_only?`). Args were never read —
             // the fold is param-INDEPENDENT; if the body reads a param the
             // recursive fold declines on that param leaf.
-            FoldExpr::SelfCall { method } => {
+            FoldExpr::SelfCall { method, arg_count } => {
                 // A patch on the receiver's walk between `self_qual` and the
                 // resolved owner answers the call ahead of the def, exactly
                 // as it does at [`Self::implicit_self_literal`].
@@ -597,22 +669,30 @@ impl SourceIndex {
                     return None;
                 }
                 let (owner, kind) = match self_kind {
-                    DefKind::Singleton => self.resolve_singleton_slot(self_qual, method)?,
+                    DefKind::Singleton => self.resolve_singleton_slot(core, self_qual, method)?,
                     DefKind::Instance => {
                         (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance)
                     }
                 };
+                if !self.fold_arity_ok(&owner, method, kind, *arg_count) {
+                    return None;
+                }
                 self.resolve_fold_key(core, &(owner, method.clone(), kind), defs, memo, visiting, closures)
             }
             // `Const.method` — an OWN-CLASS singleton project call.
-            FoldExpr::ConstCall { owner, method } => self.resolve_fold_key(
-                core,
-                &(owner.clone(), method.clone(), DefKind::Singleton),
-                defs,
-                memo,
-                visiting,
-                closures,
-            ),
+            FoldExpr::ConstCall { owner, method } => {
+                if !self.fold_arity_ok(owner, method, DefKind::Singleton, 0) {
+                    return None;
+                }
+                self.resolve_fold_key(
+                    core,
+                    &(owner.clone(), method.clone(), DefKind::Singleton),
+                    defs,
+                    memo,
+                    visiting,
+                    closures,
+                )
+            }
             // `!expr`: the oracle folds `!` only through BOOL_UNARY /
             // NIL_UNARY (`constant_folding.rb:174-175`) — `read_write? =
             // !read_only?` still folds because its operand resolves to a
@@ -968,17 +1048,19 @@ pub(crate) fn walk_fold_defs(
                     // cross-file `def format(x) = 42` types `format(1)` to
                     // `42`, shadowing `Kernel#format` — both engines silent
                     // at top level and inside a `def`).
-                    if let Some(&tail) = def_body.last() {
-                        out.push(HarvestedFoldDef {
-                            owner: TOPLEVEL_FOLD_OWNER.to_string(),
-                            method: method.clone(),
-                            kind: DefKind::Instance,
-                            tail: capture_fold_tail(ast, tail, 0),
-                            has_explicit_return: *has_explicit_return,
-                            arity: fold_arity(param_shape),
-                            params: param_shape.clone(),
-                        });
-                    }
+                    let tail = def_body
+                        .last()
+                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    out.push(HarvestedFoldDef {
+                        owner: TOPLEVEL_FOLD_OWNER.to_string(),
+                        method: method.clone(),
+                        kind: DefKind::Instance,
+                        tail,
+                        has_explicit_return: *has_explicit_return,
+                        arity: fold_arity(param_shape),
+                        params: param_shape.clone(),
+                        from_singleton_class: false,
+                    });
                 } else {
                     walk_fold_defs(ast, child, parent_qual, written, out);
                 }
@@ -1072,20 +1154,22 @@ pub(crate) fn walk_fold_defs(
                             },
                         };
                         if let Some((method, kind)) = entry {
-                            if let Some(&tail) = def_body.last() {
-                                out.push(HarvestedFoldDef {
-                                    owner: qualified.clone(),
-                                    method,
-                                    kind,
-                                    // Depth 0: `fold_key_sites` always entered
-                                    // `fold_expr` at 0, so the cap resets per SITE
-                                    // exactly as it did per key.
-                                    tail: capture_fold_tail(ast, tail, 0),
-                                    has_explicit_return: *has_explicit_return,
-                                    arity: fold_arity(param_shape),
-                                    params: param_shape.clone(),
-                                });
-                            }
+                            let tail = def_body
+                                .last()
+                                .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                            out.push(HarvestedFoldDef {
+                                owner: qualified.clone(),
+                                method,
+                                kind,
+                                // Depth 0: `fold_key_sites` always entered
+                                // `fold_expr` at 0, so the cap resets per SITE
+                                // exactly as it did per key.
+                                tail,
+                                has_explicit_return: *has_explicit_return,
+                                arity: fold_arity(param_shape),
+                                params: param_shape.clone(),
+                                from_singleton_class: false,
+                            });
                         }
                     }
                     // The synthetic modules a concern's blocks define on:
@@ -1164,17 +1248,19 @@ fn walk_synthetic_block_fold_defs(
                             ..
                         } = ast.get(child)
                         {
-                            if let Some(&tail) = def_body.last() {
-                                out.push(HarvestedFoldDef {
-                                    owner: owner.to_string(),
-                                    method: method.clone(),
-                                    kind: DefKind::Instance,
-                                    tail: capture_fold_tail(ast, tail, 0),
-                                    has_explicit_return: *has_explicit_return,
-                                    arity: fold_arity(param_shape),
-                                    params: param_shape.clone(),
-                                });
-                            }
+                            let tail = def_body
+                                .last()
+                                .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                            out.push(HarvestedFoldDef {
+                                owner: owner.to_string(),
+                                method: method.clone(),
+                                kind: DefKind::Instance,
+                                tail,
+                                has_explicit_return: *has_explicit_return,
+                                arity: fold_arity(param_shape),
+                                params: param_shape.clone(),
+                                from_singleton_class: false,
+                            });
                         }
                     }
                 }
@@ -1202,20 +1288,34 @@ fn walk_synthetic_block_fold_defs(
                     _ => None,
                 };
                 if let Some(method) = method {
-                    if let Some(&tail) = def_body.last() {
-                        out.push(HarvestedFoldDef {
-                            owner: owner.to_string(),
-                            method,
-                            kind: DefKind::Instance,
-                            tail: capture_fold_tail(ast, tail, 0),
-                            has_explicit_return: *has_explicit_return,
-                            arity: fold_arity(param_shape),
-                            params: param_shape.clone(),
-                        });
-                    }
+                    let tail = def_body
+                        .last()
+                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    out.push(HarvestedFoldDef {
+                        owner: owner.to_string(),
+                        method,
+                        kind: DefKind::Instance,
+                        tail,
+                        has_explicit_return: *has_explicit_return,
+                        arity: fold_arity(param_shape),
+                        params: param_shape.clone(),
+                        from_singleton_class: false,
+                    });
                 }
             }
-            Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+            Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Lambda { .. } => {}
+            Node::Call {
+                receiver,
+                args,
+                ..
+            } => {
+                // `CONCERN_BLOCK_STOPS`: a nested block (a call's block body)
+                // defines elsewhere, so do not descend into it.
+                let mut children: Vec<NodeId> = Vec::new();
+                children.extend(receiver.iter().copied());
+                children.extend(args.iter().copied());
+                walk_synthetic_block_fold_defs(ast, &children, owner, mode, out);
+            }
             _ => {
                 let mut children = Vec::new();
                 super::def_attribution::def_walk_children(node, &mut children);
@@ -2241,17 +2341,19 @@ fn walk_singleton_fold_defs(
                     .or(receiver_def_name.as_ref())
                     .cloned();
                 if let Some(method) = method {
-                    if let Some(&tail) = def_body.last() {
-                        out.push(HarvestedFoldDef {
-                            owner: owner.to_string(),
-                            method,
-                            kind: DefKind::Singleton,
-                            tail: capture_fold_tail(ast, tail, 0),
-                            has_explicit_return: *has_explicit_return,
-                            arity: fold_arity(param_shape),
-                            params: param_shape.clone(),
-                        });
-                    }
+                    let tail = def_body
+                        .last()
+                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    out.push(HarvestedFoldDef {
+                        owner: owner.to_string(),
+                        method,
+                        kind: DefKind::Singleton,
+                        tail,
+                        has_explicit_return: *has_explicit_return,
+                        arity: fold_arity(param_shape),
+                        params: param_shape.clone(),
+                        from_singleton_class: true,
+                    });
                 }
             }
             _ => {}
@@ -2298,8 +2400,8 @@ fn capture_fold_tail(ast: &LoweredAst, node_id: NodeId, depth: usize) -> FoldTai
         Node::NilLit { .. } => FoldExpr::Scalar(Scalar::Nil),
         Node::TrueLit { .. } => FoldExpr::Scalar(Scalar::Bool(true)),
         Node::FalseLit { .. } => FoldExpr::Scalar(Scalar::Bool(false)),
-        Node::Call { receiver: None, method, block_body, .. } if block_body.is_empty() => {
-            FoldExpr::SelfCall { method: method.clone() }
+        Node::Call { receiver: None, method, args, block_body, .. } if block_body.is_empty() => {
+            FoldExpr::SelfCall { method: method.clone(), arg_count: args.len() }
         }
         Node::Call { receiver: Some(r), method, args, block_body, .. }
             if block_body.is_empty() =>

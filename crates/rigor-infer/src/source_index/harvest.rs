@@ -361,6 +361,7 @@ impl SourceIndex {
                     has_explicit_return: d.has_explicit_return,
                     arity: d.arity,
                     params: d.params.clone(),
+                    from_singleton_class: d.from_singleton_class,
                 })
                 .collect();
             h.fold_defs.extend(adoptions);
@@ -898,18 +899,28 @@ impl SourceIndex {
         // Issue #113: the site borrows the mini-tree its harvest owns, so this
         // pass reads no AST at all. `asts` above is Pass 3's alone.
         let mut defs: FoldDefs<'_> = FoldDefs::new();
-        for (h, _) in files {
+        for (file, (h, _)) in files.iter().enumerate() {
             for d in &h.borrow().fold_defs {
                 defs.entry((d.owner.clone(), d.method.clone(), d.kind)).or_default().push(
                     FoldSite {
                         tail: &d.tail,
                         has_explicit_return: d.has_explicit_return,
                         arity: d.arity,
+                        file,
+                        from_singleton_class: d.from_singleton_class,
                     },
                 );
             }
         }
         idx.definers = invert_definers(&defs);
+        for (h, _) in files {
+            for d in &h.borrow().fold_defs {
+                idx.fold_arities
+                    .entry((d.owner.clone(), d.method.clone(), d.kind))
+                    .or_default()
+                    .push(d.arity);
+            }
+        }
         idx.literal_returns = idx.compute_literal_returns(core, &defs);
         idx.overridden_instance_returns = idx.compute_overridden_instance_returns();
         // rigor-rs#462: the `<toplevel>` call-site arity ranges.
