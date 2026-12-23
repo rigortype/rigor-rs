@@ -8153,10 +8153,36 @@ impl Builder {
             }
         }
 
+        // A module self-type naming an interface whose own definition fails
+        // to build (unknown alias original, alias cycle, unresolvable/cyclic
+        // include) fails the module's build on the reference, and through it
+        // every includer and extender.
+        let mut interface_memo = InterfaceMemo::default();
+        for (&qual, entry) in &self.qualified {
+            if !entry.is_module {
+                continue;
+            }
+            for (w, ctx) in &entry.self_types_written {
+                let Some(target) = self.resolve_type_name_rbs(w, ctx) else {
+                    continue;
+                };
+                if !self.interface_raw.contains_key(target) {
+                    continue;
+                }
+                if self
+                    .flatten_interface_methods(target, &mut interface_memo)
+                    .is_none()
+                {
+                    out.push((qual, false));
+                    unsupported.insert(qual);
+                    break;
+                }
+            }
+        }
+
         // Unknown alias originals. Share one interface-surface memo across
         // every alias: an interface self-type is flattened once per run, not
         // once per alias (rigor-rs#1281).
-        let mut interface_memo = InterfaceMemo::default();
         for &(qual, _new, old, singleton) in &tracking.alias_decls {
             let known = if singleton {
                 self.singleton_alias_original_known(qual, old, &mut interface_memo)
@@ -8255,9 +8281,15 @@ impl Builder {
                 continue;
             }
             let Some(e) = self.qualified.get(k) else { return true };
+            // RBS resolves an alias against its own earlier-sorted methods,
+            // then the inherited/self-type surface. A self-alias's own key is
+            // not an original: `alias zz zz` with nothing inherited/declared
+            // raises `UnknownMethodAliasError` (rigor-rs#1297). An ANCESTOR's
+            // self-alias is already validated on its own declaration.
+            let self_edge = e.aliases.get(old).copied() == Some(old);
             if e.methods.contains_key(old)
                 || e.attr_methods.contains(old)
-                || e.aliases.contains_key(old)
+                || (e.aliases.contains_key(old) && !(k == qual && self_edge))
             {
                 return true;
             }
@@ -8381,9 +8413,12 @@ impl Builder {
                 return true;
             }
             let Some(e) = self.qualified.get(k) else { return true };
+            // Singleton twin of the self-alias rule in
+            // [`Self::instance_alias_original_reachable`] (rigor-rs#1297).
+            let self_edge = e.singleton_aliases.get(old).copied() == Some(old);
             if e.singleton_methods.contains_key(old)
                 || e.singleton_attr_methods.contains(old)
-                || e.singleton_aliases.contains_key(old)
+                || (e.singleton_aliases.contains_key(old) && !(k == qual && self_edge))
             {
                 return true;
             }
