@@ -1045,6 +1045,136 @@ fn alias_cycle_controls_stay_buildable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1297: RBS resolves a self-alias (`alias p p`) against the
+/// inherited/self-type surface, never against its own alias key. With no
+/// original anywhere the definition build fails (`UnknownMethodAliasError`),
+/// so both witnesses decline; a self-alias over an inherited original stays
+/// buildable (the controls in `alias_cycle_controls_stay_buildable`).
+#[test]
+fn self_alias_without_original_fails_definition_build() {
+    // Instance-side self-alias: the instance failure blanks both sides.
+    let (idx, dir) = load(
+        "self_alias_no_orig_instance",
+        "class CA\n  alias zz zz\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"), "instance side must decline");
+    assert!(idx.class_has_singleton_method("CA", "zork"), "singleton side must decline");
+    assert!(idx.definition_build_facts().unclassified.contains("CA"));
+    assert!(!idx.class_has_method("CK", "zork"), "control still fires");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Singleton-side self-alias leaves the instance build alive.
+    let (idx, dir) = load(
+        "self_alias_no_orig_singleton",
+        "class CA\n  alias self.zz self.zz\nend\nclass CK\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"), "instance side still witnesses");
+    assert!(idx.class_has_singleton_method("CA", "zork"), "singleton side must decline");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An alias chain whose terminal alias is a self-alias with no original
+    // fails the same way.
+    let (idx, dir) = load(
+        "self_alias_no_orig_chain",
+        "class CA\n  alias a b\n  alias b b\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Module self-alias: standalone blanks both sides, `include` fails both,
+    // `extend` fails only the singleton side.
+    let (idx, dir) = load(
+        "self_alias_no_orig_module",
+        "module M\n  alias zz zz\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("M", "zork"));
+    assert!(idx.class_has_singleton_method("M", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "self_alias_no_orig_module_include",
+        "module M\n  alias zz zz\nend\nclass CA\n  include M\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "self_alias_no_orig_module_extend",
+        "module M\n  alias zz zz\nend\nclass CA\n  extend M\nend\nclass CK\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"), "extend leaves instance buildable");
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_singleton_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1297: an interface self-alias with no original fails the
+/// interface's own build, which fails any module naming it as a self-type and
+/// every includer/extender of that module.
+#[test]
+fn interface_self_alias_without_original_fails_self_typed_module() {
+    let (idx, dir) = load(
+        "self_alias_no_orig_iface_selftype",
+        "interface _I\n  alias zz zz\nend\nmodule A : _I\nend\nclass CA\n  include A\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"), "control still fires");
+    assert!(!idx.class_has_singleton_method("CK", "zork"), "control still fires");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The same propagation for any interface build failure, not only a
+    // self-alias: an unknown alias original inside the self-type interface.
+    let (idx, dir) = load(
+        "bad_alias_iface_selftype",
+        "interface _I\n  alias z q\nend\nmodule A : _I\nend\nclass CA\n  include A\nend\nclass CK\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "zork"));
+    assert!(idx.class_has_singleton_method("CA", "zork"));
+    assert!(!idx.class_has_method("CK", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1297 controls: a self-alias whose original comes from an
+/// inherited singleton method, a module self-type, or an extended module's
+/// self-type still builds and witnesses absence.
+#[test]
+fn self_alias_with_visible_original_controls_stay_buildable() {
+    let (idx, dir) = load(
+        "self_alias_singleton_inherited_control",
+        "class B\n  def self.zz: () -> Integer\nend\nclass CA < B\n  alias self.zz self.zz\nend\n",
+    );
+    assert!(!idx.class_has_method("CA", "zork"));
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    assert!(idx.definition_build_facts().failures.is_empty());
+    assert!(idx.definition_build_facts().unclassified.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "self_alias_module_selftype_control",
+        "class Foo\n  def p: () -> Integer\nend\nmodule M : Foo\n  alias p p\nend\nclass CA\n  include M\n  alias q p\nend\n",
+    );
+    assert!(idx.class_has_method("CA", "q"));
+    assert!(!idx.class_has_method("CA", "zork"));
+    assert!(!idx.class_has_singleton_method("CA", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "self_alias_extend_module_selftype_control",
+        "class Foo\n  def new: () -> Integer\nend\nmodule F4 : Foo\n  alias new new\nend\nmodule E4\n  extend F4\n  alias self.make self.new\nend\n",
+    );
+    assert!(idx.class_has_singleton_method("E4", "make"));
+    assert!(!idx.class_has_singleton_method("E4", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1267: a class with two independent failing ancestor links reports
 /// the first failing link, not the lexicographically smaller later one. The
 /// reference raises while walking `X`'s includes in declaration order.
