@@ -1195,6 +1195,12 @@ struct Frame {
     owner: Option<Vec<String>>,
     singleton: bool,
     uncertain: bool,
+    /// Whether `self` at this point is a class in the reference's
+    /// `RefineSelf` context (`here == RefineSelf::CLASS`): a class body,
+    /// `class << …`, a `Class.new`/`Struct.new`/`Data.define` block, or an
+    /// eval keeping a class `self`. A literal-target `refine` here is the
+    /// class's own DSL (`class_body_refine?`), not `Module#refine`.
+    class_self: bool,
     /// Upstream v0.4.6 (#2269 / #2094, `walk_eval_extends_call`): the class
     /// an `instance_eval` / `instance_exec` block's `self` names, where
     /// `owner` stays `None` (its `def`s bind on the singleton). The
@@ -1473,7 +1479,20 @@ impl<'pr> Census<'pr> {
     /// `record_literal_target_refine` arm: a module body's own `refine`, or a
     /// top-level one, never a class body's DSL (`class_body_refine?`).
     fn refine_targets_here(&self) -> bool {
-        self.concern_stack.last().is_none_or(|ctx| ctx.is_some())
+        !self.frame().class_self
+    }
+
+    /// The owner an `instance_eval` / `instance_exec` block's receiverless
+    /// `def` binds on its singleton side (the reference's `defs_singleton`
+    /// in `eval_body_def_context`): `owner` is `None` for such a frame and
+    /// `eval_owner` holds the receiver's names.
+    fn instance_eval_singleton_owner(&self) -> Option<Vec<String>> {
+        let f = self.frame();
+        if !f.singleton && f.owner.is_none() {
+            f.eval_owner.clone()
+        } else {
+            None
+        }
     }
 
     /// Record `owner`'s hook evidence unless inside a literal-target refine
@@ -1764,7 +1783,15 @@ impl<'pr> Census<'pr> {
         let direct = self.is_direct(n);
         if name.is_empty() {
             // An unnameable declaration owns nothing the port can hold.
-            let f = Frame { owner: None, singleton: false, uncertain: false, eval_owner: None, self_base: None, opaque: false };
+            let f = Frame {
+                owner: None,
+                singleton: false,
+                uncertain: false,
+                class_self: !module_body,
+                eval_owner: None,
+                self_base: None,
+                opaque: false,
+            };
             self.frames.push(f);
             if let Some(b) = &body {
                 self.visit(b);
@@ -1899,6 +1926,7 @@ impl<'pr> Census<'pr> {
             owner: if declines { None } else { Some(vec![qualified.clone()]) },
             singleton: false,
             uncertain: false,
+            class_self: !module_body,
             eval_owner: None,
             self_base: if declines { None } else { Some(qualified.clone()) },
             opaque: false,
@@ -2474,7 +2502,7 @@ impl<'pr> Census<'pr> {
         if NAME_NEUTRAL_MACROS.contains(&name.as_str()) {
             return;
         }
-        let Some(owner) = self.owner() else { return };
+        let Some(owner) = self.self_owner() else { return };
         let Some(arguments) = call.arguments() else { return };
         for a in arguments.arguments().iter() {
             let lit = if let Some(d) = a.as_def_node() {
@@ -3005,13 +3033,24 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // Upstream v0.4.8 (#3010): `class << Const` is followed as the
         // constant's own singleton; `class << obj` names something this
         // walk cannot resolve to a class.
-        let owner = if is_self {
-            self.owner()
+        // `singleton_body_prefix`: `class << self` inside an already
+        // singleton body opens the singleton's own singleton, which nothing
+        // names; elsewhere it follows the enclosing self (including an
+        // `instance_eval` receiver's singleton).
+        let nested_self = is_self && self.frame().singleton;
+        let owner = if nested_self {
+            None
+        } else if is_self {
+            self.self_owner()
         } else {
             constant_path::qualified_name_or_nil(&expr).map(|raw| self.candidates(&raw))
         };
         // `class << self` inside `X.instance_eval { … }` opens `X`'s singleton.
-        let eval_owner = if is_self { self.self_owner() } else { None };
+        let eval_owner = if is_self && !nested_self {
+            self.self_owner()
+        } else {
+            None
+        };
         // `MixinAccumulator#class_body` — registered only where the
         // reference's walks register one: declaration bodies (in
         // [`declaration`]) and a FIRST-LEVEL `class << self`'s — `opens_self =
@@ -3025,7 +3064,15 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 self.class_bodies.push(node_copy(&b));
             }
         }
-        self.frames.push(Frame { owner, singleton: true, uncertain: false, eval_owner, self_base: None, opaque: false });
+        self.frames.push(Frame {
+            owner,
+            singleton: true,
+            uncertain: false,
+            class_self: true,
+            eval_owner,
+            self_base: None,
+            opaque: false,
+        });
         // `collect_declared_constant_names` — a `class <<` body's cref is the
         // unnameable singleton: bare and `self::` declarations inside name
         // nothing while explicit-base paths still re-anchor lexically. The
@@ -3133,11 +3180,34 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 // candidates, as `discovered_singleton_def_nodes[X]` does.
                 if let Some(r) = node.receiver() {
                     if r.as_self_node().is_none() {
-                        if let Some(raw) = constant_path::qualified_name_or_nil(&r) {
+                        if let Some(raw) = constant_path::qualified_name(&r) {
                             if ["extended", "extend_object"].contains(&name.as_str()) {
-                                let owners = self.candidates(&raw);
+                                let owners = if constant_path::rooted(&r) {
+                                    vec![raw]
+                                } else {
+                                    self.candidates(&raw)
+                                };
                                 self.out.extend_hook_owners.extend(owners);
                             }
+                        }
+                    }
+                }
+            } else if node.receiver().is_none() {
+                // `instance_eval` / `instance_exec` on a named receiver: a
+                // receiverless `def` binds on the receiver's singleton side
+                // (`defs_singleton` in `eval_body_def_context`).
+                if let Some(owner) = self.instance_eval_singleton_owner() {
+                    for o in &owner {
+                        if !self.out.def_owners.contains(o) {
+                            self.out.def_owners.push(o.clone());
+                        }
+                    }
+                    if self.refine_depth == 0 {
+                        if ALL_HOOKS.contains(&name.as_str()) {
+                            self.out.dirty_owners.extend(owner.iter().cloned());
+                        }
+                        if ["extended", "extend_object"].contains(&name.as_str()) {
+                            self.out.extend_hook_owners.extend(owner.iter().cloned());
                         }
                     }
                 }
@@ -3145,11 +3215,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             // A `def Const.hook` (`record_foreign_singleton_def`'s envelope
             // and `record_def_method`'s singleton entry) is hook evidence on
             // every candidate the constant can denote, inside the class or
-            // at the top level.
+            // at the top level. `constant_receiver_candidates` renders the
+            // path leniently, so a `self::`-anchored receiver qualifies under
+            // the lexical nesting.
             if ALL_HOOKS.contains(&name.as_str()) {
                 if let Some(r) = node.receiver() {
                     if r.as_self_node().is_none() {
-                        if let Some(raw) = constant_path::qualified_name_or_nil(&r) {
+                        if let Some(raw) = constant_path::qualified_name(&r) {
                             let owners = if constant_path::rooted(&r) {
                                 vec![raw]
                             } else {
@@ -3229,7 +3301,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 .flatten()
                 .any(|n| ALL_HOOKS.contains(&n));
             if hook {
-                if let Some(owner) = self.owner().filter(|o| !o.is_empty()) {
+                if let Some(owner) = self.self_owner().filter(|o| !o.is_empty()) {
                     self.note_hook_owners(&owner);
                 }
             }
@@ -3249,7 +3321,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                         .is_some_and(|lit| ALL_HOOKS.contains(&lit.as_str()))
                 });
             if hook {
-                if let Some(owner) = self.owner().filter(|o| !o.is_empty()) {
+                if let Some(owner) = self.self_owner().filter(|o| !o.is_empty()) {
                     self.note_hook_owners(&owner);
                 }
             }
@@ -3295,6 +3367,9 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             if name == "define_method" && literal_hook(0).is_some() {
                 if let Some(r) = recv.as_ref() {
                     if r.as_self_node().is_none() {
+                        // `record_constant_define_method` resolves through
+                        // `singleton_class_owner`, which is strict about a
+                        // dynamic / `self::` base.
                         if let Some(raw) = constant_path::qualified_name_or_nil(r) {
                             let owners = if constant_path::rooted(r) {
                                 vec![raw]
@@ -3302,19 +3377,23 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                                 self.candidates(&raw)
                             };
                             self.note_hook_owners(&owners);
-                        } else if let Some(owner) = self.owner() {
+                        } else if let Some(owner) = self.self_owner() {
                             self.note_hook_owners(&owner);
                         }
-                    } else if let Some(owner) = self.owner() {
+                    } else if let Some(owner) = self.self_owner() {
                         self.note_hook_owners(&owner);
                     }
-                } else if let Some(owner) = self.owner() {
+                } else if let Some(owner) = self.self_owner() {
                     self.note_hook_owners(&owner);
                 }
             } else if name == "define_singleton_method" && literal_hook(0).is_some() {
                 if let Some(r) = recv.as_ref() {
                     if r.as_self_node().is_none() {
-                        if let Some(raw) = constant_path::qualified_name_or_nil(r) {
+                        // `record_constant_singleton_definer` resolves the
+                        // receiver through `constant_receiver_candidates`,
+                        // whose render is lenient (`self::Q` qualifies under
+                        // the lexical nesting).
+                        if let Some(raw) = constant_path::qualified_name(r) {
                             let owners = if constant_path::rooted(r) {
                                 vec![raw]
                             } else {
@@ -3322,10 +3401,10 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                             };
                             self.note_hook_owners(&owners);
                         }
-                    } else if let Some(owner) = self.owner() {
+                    } else if let Some(owner) = self.self_owner() {
                         self.note_hook_owners(&owner);
                     }
-                } else if let Some(owner) = self.owner() {
+                } else if let Some(owner) = self.self_owner() {
                     self.note_hook_owners(&owner);
                 }
             }
@@ -3909,7 +3988,15 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             let self_base = rvalue_cref.as_ref().and_then(|(_, s)| s.clone());
             let opaque = self_base.is_none();
             let owner = self_base.clone().map(|b| vec![b]);
-            Some(Frame { owner, singleton: false, uncertain: false, eval_owner: None, self_base, opaque })
+            Some(Frame {
+                owner,
+                singleton: false,
+                uncertain: false,
+                class_self: !module_new_call(&n),
+                eval_owner: None,
+                self_base,
+                opaque,
+            })
         } else if name == "define_method" {
             // Upstream `rebound_block_self` (`OPAQUE_SELF_BLOCK_CALLS`): a
             // `define_method` block is a METHOD body — its `self` is the
@@ -3918,7 +4005,19 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             // taint), exactly as `self_owner()` answering `None` drops it.
             // The block's other arguments (a `->` lambda) keep the
             // enclosing `self`, as the reference's walk keeps them.
-            Some(Frame { owner: None, singleton: false, uncertain: false, eval_owner: None, self_base: None, opaque: true })
+            // `method_body(parent, false)` keeps a class `self` only where
+            // the parent's instance side is CLASS (not inside `class <<`).
+            let parent = self.frame();
+            let class_self = parent.class_self && !parent.singleton;
+            Some(Frame {
+                owner: None,
+                singleton: false,
+                uncertain: false,
+                class_self,
+                eval_owner: None,
+                self_base: None,
+                opaque: true,
+            })
         } else if eval
             && self.frame().singleton
             && recv.as_ref().is_none_or(|r| r.as_self_node().is_some())
@@ -3936,6 +4035,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 owner: f.owner.clone(),
                 singleton: true,
                 uncertain: false,
+                class_self: f.class_self,
                 eval_owner: f.eval_owner.clone(),
                 self_base: None,
                 opaque: true,
@@ -4013,7 +4113,21 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 (owner, eval_owner, self_base, opaque)
             };
             let owner = if instance_side { None } else { owner };
-            Some(Frame { owner, singleton: false, uncertain: false, eval_owner, self_base, opaque })
+            // `eval_body`: a bare / `self` eval keeps the enclosing `here`;
+            // a named receiver runs on a name or module, never CLASS.
+            let self_call = recv
+                .as_ref()
+                .is_none_or(|r| r.as_self_node().is_some());
+            let class_self = self_call && self.frame().class_self;
+            Some(Frame {
+                owner,
+                singleton: false,
+                uncertain: false,
+                class_self,
+                eval_owner,
+                self_base,
+                opaque,
+            })
         } else {
             None
         };
@@ -4374,7 +4488,15 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
     let mut c = Census {
         out: AncestryFacts::default(),
         prefix: Vec::new(),
-        frames: vec![Frame { owner: None, singleton: false, uncertain: false, eval_owner: None, self_base: None, opaque: false }],
+        frames: vec![Frame {
+            owner: None,
+            singleton: false,
+            uncertain: false,
+            class_self: false,
+            eval_owner: None,
+            self_base: None,
+            opaque: false,
+        }],
         direct: HashSet::new(),
         recorded_arg_defs: HashSet::new(),
         in_def: 0,
