@@ -152,6 +152,36 @@ impl SourceIndex {
         // defaults, dynamic constant-path parents). The reference's
         // Prism-child walk reaches them; the port mirrors it span-wise.
         file_orphan_defs(ast, &declared, &visited, &mut tables);
+        // rigor-rs#1310 — the instance-side Forwardable delegator names and
+        // the literal `Struct.new` / `Data.define` member names the reference
+        // records in `discovered_methods` alongside `attr_*` / `define_method`.
+        // They join the same call-introduced tables so the merge's
+        // `subtract_def_methods` still lets a plain `def` of the name win.
+        {
+            let facts = ast.ancestry_facts();
+            for (owner, names) in facts
+                .instance_forwardable
+                .iter()
+                .chain(facts.meta_members.iter())
+            {
+                if owner.is_empty() || names.is_empty() {
+                    continue;
+                }
+                tables
+                    .macro_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(names.iter().cloned());
+                tables
+                    .file_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(names.iter().cloned());
+                if owner == "Object" {
+                    tables.file_toplevel.extend(names.iter().cloned());
+                }
+            }
+        }
         // `apply_alias_def_nodes`: an `alias_method :new, :old` whose `old`
         // names a `def` hands the new name `old`'s def node — which the
         // merge's `subtract_def_methods` then strips cross-file. Resolving

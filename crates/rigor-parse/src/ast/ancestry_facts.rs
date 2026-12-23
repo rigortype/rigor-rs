@@ -284,6 +284,18 @@ pub struct AncestryFacts {
     /// `class << self` (rigor-rs#666 review round 2, rigor-rs#813). Open
     /// delegations are not recorded here; they are [`Self::open_names`].
     pub single_forwardable: Vec<(String, Vec<String>)>,
+    /// Forwardable delegator calls whose side settles to the owner's INSTANCE
+    /// surface: `(qualified owner, literal names)` — the always-instance
+    /// `def_instance_*` / `instance_delegate` spellings, and the ambiguous
+    /// spellings under `extend Forwardable`, mixed extends, or no extend
+    /// (rigor-rs#1310). Open delegations ride [`Self::open_names`].
+    pub instance_forwardable: Vec<(String, Vec<String>)>,
+    /// Literal member names a `Struct.new` / `Data.define` factory declares on
+    /// a named class: `(qualified owner, member names)`. Covers the class
+    /// header (`class Foo < Struct.new(:a)`), the constant write
+    /// (`Foo = Struct.new(:a)`), and the `Struct::Named` second name of
+    /// `Struct.new("Named", :a)` (rigor-rs#1310).
+    pub meta_members: Vec<(String, Vec<String>)>,
     /// Who redefines `nil?` (rigor-rs#1237), for the sides no def-walk table
     /// answers. Instance definers no table records: a Forwardable delegator,
     /// a `Struct`/`Data` member, `send(:define_method, :nil?)`.
@@ -1626,6 +1638,28 @@ impl<'pr> Census<'pr> {
                 self.out.open_names.push((named, OpenNamesMark::Instance));
             }
         }
+        // rigor-rs#1310 — the literal member names of `K = Struct.new(:a)` /
+        // `K = Data.define(:a)` join the discovered-method table under `K`
+        // (and `Struct::Named` for a named Struct), exactly like
+        // `record_meta_new_facts` in the reference.
+        if written_name.is_some() && self.in_def == 0 {
+            if let Some(factory) = resolve_meta_factory_call(&v, true) {
+                let written = written_prefix.join("::");
+                let members = meta_member_names(&factory);
+                if !members.is_empty() {
+                    if !written.is_empty() {
+                        self.out
+                            .meta_members
+                            .push((written.clone(), members.clone()));
+                    }
+                    if let Some(named) = meta_factory_named_struct(&factory) {
+                        if named != written {
+                            self.out.meta_members.push((named, members));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(call) = v.as_call_node() {
             if meta_new_call(&call) && call.block().is_some_and(|b| b.as_block_node().is_some()) {
                 self.rvalue_cref = Some((written_prefix, self_owner));
@@ -1898,6 +1932,24 @@ impl<'pr> Census<'pr> {
                     self.out
                         .open_names
                         .push((qualified.clone(), OpenNamesMark::Instance));
+                }
+                // rigor-rs#1310 — `class Foo < Struct.new(:a)` /
+                // `class Foo < Data.define(:a)` declares its literal member
+                // readers on Foo (`record_meta_superclass_members`).
+                if self.in_def == 0 {
+                    if let Some(factory) = resolve_meta_factory_call(s, false) {
+                        let members = meta_member_names(&factory);
+                        if !members.is_empty() {
+                            self.out
+                                .meta_members
+                                .push((qualified.clone(), members.clone()));
+                            if let Some(named) = meta_factory_named_struct(&factory) {
+                                if named != qualified {
+                                    self.out.meta_members.push((named, members));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3774,10 +3826,13 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                                 }
                             }
                         };
-                        if singleton_side && !delegation.names.is_empty() {
-                            self.out
-                                .single_forwardable
-                                .push((owner.join("::"), delegation.names.clone()));
+                        if !delegation.names.is_empty() {
+                            let entry = (owner.join("::"), delegation.names.clone());
+                            if singleton_side {
+                                self.out.single_forwardable.push(entry);
+                            } else {
+                                self.out.instance_forwardable.push(entry);
+                            }
                         }
                         if delegation.names.iter().any(|n| n == "nil?") {
                             let side = if singleton_side {
@@ -4318,6 +4373,90 @@ fn meta_new_call(call: &ruby_prism::CallNode<'_>) -> bool {
         (Some("Data" | "::Data"), "define") => data_member_args(call),
         _ => false,
     }
+}
+
+/// `resolve_meta_factory_call` — unwraps nested single-parent `Class.new(…)`
+/// calls to a root `Struct.new(…)` / `Data.define(…)`, matching the reference's
+/// `record_meta_members` / `record_data_member_layout` guard. A nested wrapper
+/// or factory block is declined because its methods belong to an intermediate
+/// class.
+fn resolve_meta_factory_call<'pr>(
+    node: &PrismNode<'pr>,
+    allow_outer_block: bool,
+) -> Option<PrismNode<'pr>> {
+    let mut current = node_copy(node);
+    let mut wrapped = false;
+    loop {
+        let call = current.as_call_node()?;
+        let name = constant_string(call.name().as_slice());
+        let receiver = call
+            .receiver()
+            .and_then(|r| constant_path::qualified_name_or_nil(&r));
+        let receiver = receiver.as_deref().map(|r| r.trim_start_matches("::"));
+        if matches!(receiver, Some("Class")) && name == "new" {
+            if (wrapped || !allow_outer_block) && call.block().is_some() {
+                return None;
+            }
+            let args = call.arguments()?;
+            let positional: Vec<PrismNode<'_>> = args.arguments().iter().collect();
+            if positional.len() != 1 {
+                return None;
+            }
+            current = node_copy(&positional[0]);
+            wrapped = true;
+            continue;
+        }
+        let is_struct =
+            matches!(receiver, Some("Struct")) && name == "new" && struct_member_args(&call);
+        let is_data =
+            matches!(receiver, Some("Data")) && name == "define" && data_member_args(&call);
+        if !is_struct && !is_data {
+            return None;
+        }
+        if (wrapped || !allow_outer_block) && call.block().is_some() {
+            return None;
+        }
+        return Some(current);
+    }
+}
+
+/// The literal Symbol member names of a resolved `Data.define` / `Struct.new`
+/// call (`meta_member_names`). A splatted argument contributes none; the
+/// instance side is opened separately by [`meta_members_open_factory`].
+fn meta_member_names(factory: &PrismNode<'_>) -> Vec<String> {
+    let Some(call) = factory.as_call_node() else {
+        return Vec::new();
+    };
+    let name = constant_string(call.name().as_slice());
+    let receiver = call
+        .receiver()
+        .and_then(|r| constant_path::qualified_name_or_nil(&r));
+    let receiver = receiver.as_deref().map(|r| r.trim_start_matches("::"));
+    let mut positional: Vec<PrismNode<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    if matches!(receiver, Some("Struct")) && name == "new" {
+        if positional
+            .last()
+            .is_some_and(|a| a.as_keyword_hash_node().is_some())
+        {
+            positional.pop();
+        }
+        if positional
+            .first()
+            .is_some_and(|a| a.as_string_node().is_some())
+        {
+            positional.remove(0);
+        }
+    }
+    positional
+        .iter()
+        .filter_map(|a| {
+            a.as_symbol_node()
+                .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+        })
+        .collect()
 }
 
 /// `record_meta_members`' member-list splat: whether `node` is a
