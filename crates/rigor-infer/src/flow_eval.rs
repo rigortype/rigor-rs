@@ -1137,6 +1137,8 @@ impl<'i> Typer<'i> {
             std::slice::from_ref(&value),
             true,
             false,
+            false,
+            false,
             env,
             interner,
             true,
@@ -10261,9 +10263,23 @@ impl<'i> Typer<'i> {
             };
             return res;
         }
-        if let Node::Call { receiver: None, method, args, block_body, .. } = ast.get(predicate) {
+        if let Node::Call {
+            receiver: None,
+            method,
+            args,
+            block_body,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
+            ..
+        } = ast.get(predicate)
+        {
             if block_body.is_empty() {
                 let (method, args) = (method.clone(), args.clone());
+                let arg_count = crate::source_index::positional_arg_count(
+                    *args_literal_empty_double_splat_tail,
+                    *args_unknown_correspondence,
+                    args.len(),
+                );
                 if let Some(q) = self_qual {
                     let arg_classes = self.rbs_arg_classes(ast, &args, env, interner);
                     let arg_refs: Option<Vec<&str>> =
@@ -10273,7 +10289,7 @@ impl<'i> Typer<'i> {
                         q,
                         self_kind,
                         &method,
-                        Some(args.len()),
+                        arg_count,
                         false,
                         arg_refs.as_deref(),
                     ) {

@@ -1508,13 +1508,29 @@ fn interface_self_type_shared_memo_is_order_independent() {
 /// witness absence (so `call.undefined-method` fires), and `String` still
 /// witnesses absence (so `call.possible-nil-receiver` stays silent on a
 /// nilable `String`). A genuine top-level cycle still declines conservatively.
+///
+/// rigor-rs#1308: the same leaf merge with an UNLOADED mixin or superclass
+/// must not truncate the core chain either, and a namespaced `Integer` method
+/// must not hide the core absence. A class whose own superclass is not loaded
+/// still declines conservatively.
 #[test]
 fn namespaced_core_module_merge_keeps_core_witnesses() {
     let (idx, dir) = load(
         "namespaced_core_merge_cycle",
         "module App1\n  module Helpers\n  end\n  class Object\n    include Helpers\n  end\nend\n\
          module App2\n  module Helpers\n  end\n  module Kernel\n    include Helpers\n  end\nend\n\
-         module App3\n  module Comparable\n    include ::Comparable\n  end\nend\n",
+         module App3\n  module Comparable\n    include ::Comparable\n  end\nend\n\
+         module App4\n  module String\n    include Nope\n  end\nend\n\
+         module App5\n  module Comparable\n    include Nope\n  end\nend\n\
+         module App6\n  module Object\n    include Nope\n  end\nend\n\
+         module App7\n  module Kernel\n    include Nope\n  end\nend\n\
+         module App8\n  class Range\n    include Nope\n  end\nend\n\
+         module App9\n  class Range < Nope\n  end\nend\n\
+         module App10\n  class Array\n    include Nope\n  end\nend\n\
+         module App11\n  class Array < Nope\n  end\nend\n\
+         module App12\n  class Integer\n    def zork: () -> Integer\n  end\nend\n\
+         class OwnSuper < Nope\nend\n\
+         class PlainControl\nend\n",
     );
     for class in [
         "Integer",
@@ -1526,6 +1542,9 @@ fn namespaced_core_module_merge_keeps_core_witnesses() {
         "Range",
         "NilClass",
         "StandardError",
+        "Comparable",
+        "Object",
+        "Kernel",
     ] {
         assert!(
             !idx.class_has_method(class, "zork"),
@@ -1538,6 +1557,17 @@ fn namespaced_core_module_merge_keeps_core_witnesses() {
     }
     assert!(idx.class_has_method("String", "upcase"));
     assert!(idx.qualified_class_has_method("String", "upcase"));
+    // rigor-rs#1308: the namespaced `App12::Integer` method stays on that
+    // isolated entry and must not leak onto core `Integer`.
+    assert!(idx.class_has_method("Integer", "to_s"));
+    assert!(idx.qualified_class_has_method("App12::Integer", "zork"));
+    assert!(!idx.qualified_class_has_method("App12::Integer", "nope_zzz"));
+    // rigor-rs#1308 controls: a class whose own superclass is not loaded still
+    // declines, and a buildable project class still witnesses absence.
+    assert!(idx.class_has_method("OwnSuper", "zork"));
+    assert!(idx.qualified_class_has_method("OwnSuper", "zork"));
+    assert!(!idx.class_has_method("PlainControl", "zork"));
+    assert!(!idx.qualified_class_has_method("PlainControl", "zork"));
     let _ = std::fs::remove_dir_all(&dir);
 
     // Control: a GENUINE top-level cycle (`module Comparable; include

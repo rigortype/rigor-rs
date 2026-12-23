@@ -2828,6 +2828,17 @@ impl CoreData {
         if !self.classes.contains_key(class_name) {
             return false;
         }
+        // rigor-rs#1308: when the isolated qualified registry holds this exact
+        // name, answer over that entry and its written ancestor chain. The
+        // short registry merges every same-leaf declaration, so a namespaced
+        // `App::String` / `App::Comparable` / `App::Range` can truncate the
+        // core class's short chain (making every absent method answer
+        // "present") and a namespaced `App::Integer` can add a method the core
+        // class never had. The reference keeps the two classes apart. The
+        // short path remains only for a short key with no qualified twin.
+        if self.qualified.contains_key(class_name) {
+            return self.qualified_class_has_method(class_name, method);
+        }
         let (chain, complete) = self.ancestors(class_name);
         if self.lookup_on_chain(&chain, method).is_some() {
             return true;
@@ -2845,27 +2856,9 @@ impl CoreData {
         // ancestor chain. Consult the memoised build-instance surface as an
         // additional PRESENT source (the self-type methods themselves are not
         // imported, only the alias names).
-        //
-        // rigor-rs#1301: consult the QUALIFIED surface for a top-level name.
-        // The short registry merges every same-leaf declaration, so a
-        // namespaced `App::Object` / `App::Comparable` module makes the short
-        // `Object` / `Comparable` entry a module with an implicit-`Object`
-        // self-type (or self-include) cycle that exists in neither real
-        // definition, and `None` there is NOT evidence of a build failure the
-        // reference shares. The qualified entry does not merge leaves; a
-        // `None` from it is a genuine cyclic/unresolvable definition the
-        // reference also fails to build, so only that one stays present. The
-        // short surface remains a positive-only fallback for a short key with
-        // no qualified twin.
         {
             let mut memo = self.extended_surface_memo.lock().unwrap();
-            if let Some((&qkey, _)) = self.qualified.get_key_value(class_name) {
-                match self.qualified_build_instance_surface(qkey, &mut memo) {
-                    Some(surface) if surface.contains(method) => return true,
-                    None => return true,
-                    _ => {}
-                }
-            } else if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+            if let Some((&key, _)) = self.classes.get_key_value(class_name) {
                 if let Some(surface) = self.short_build_instance_surface(key, &mut memo) {
                     if surface.contains(method) {
                         return true;
@@ -2925,12 +2918,12 @@ impl CoreData {
         // in `finish`).
         let mut order: Vec<&'static str> = Vec::new();
         let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut complete = true;
+        let mut _short_complete = true;
         for pre in &entry.prepends {
-            self.collect(pre, &mut order, &mut seen, &mut complete, false);
+            self.collect(pre, &mut order, &mut seen, &mut _short_complete, false);
         }
         for inc in &entry.includes {
-            self.collect(inc, &mut order, &mut seen, &mut complete, false);
+            self.collect(inc, &mut order, &mut seen, &mut _short_complete, false);
         }
         // A MODULE gets `Object` here too. RBS gives a module declaration an
         // implicit self-type of `::Object` when it declares none, so a value
@@ -2948,7 +2941,7 @@ impl CoreData {
             }
         });
         if let Some(s) = sup {
-            self.collect(s, &mut order, &mut seen, &mut complete, false);
+            self.collect(s, &mut order, &mut seen, &mut _short_complete, false);
         }
         if self.lookup_on_chain(&order, method).is_some() || self.attr_on_chain(&order, method) {
             return true;
@@ -3000,9 +2993,13 @@ impl CoreData {
                 _ => {}
             }
         }
-        // Absent across the leaf + its resolvable ancestry: witness only when
-        // the chain is fully loaded.
-        !complete
+        // Absent across the leaf + its resolvable ancestry. The qualified
+        // chain's completeness is the reference's build condition and was
+        // checked above (`!qcomplete` returns present). The short-key order is
+        // only a positive fallback and must not gate absence: a namespaced
+        // same-leaf mixin/superclass can truncate it while the qualified class
+        // builds cleanly (rigor-rs#1308).
+        false
     }
 
     /// Whether `qname`'s own SELF-TYPE constraints supply `method`. An
@@ -4510,23 +4507,22 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&'static str> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&ret) = entry.block_returns.get(method) {
-                    return Some(ret);
-                }
-            }
-        }
+        // Walk the chain in Ruby MRO order: an ancestor's direct definition or
+        // alias both outrank anything a LATER ancestor defines (Kernel#select
+        // must not shadow Enumerable's alias select find_all on a Range).
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_block_return_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.classes.get(anc) else {
+                continue;
+            };
+            if entry.methods.contains_key(method) {
+                // First definer: its slot is the only admissible answer.
+                return entry.block_returns.get(method).copied();
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.lookup_block_return_on_chain(chain, old, depth + 1);
             }
         }
         None
@@ -5238,24 +5234,20 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<(&'static str, &'static str)> {
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&ret) = entry.block_returns.get(method) {
-                    return Some((anc, ret));
-                }
-            }
-        }
+        // MRO order, matching `lookup_block_return_on_chain`: a direct
+        // definition or alias on an earlier ancestor outranks a later one.
         if depth >= 16 {
             return None;
         }
         for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.qualified_block_return_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.qualified.get(anc) else {
+                continue;
+            };
+            if entry.methods.contains_key(method) {
+                return entry.block_returns.get(method).map(|&ret| (anc, ret));
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.qualified_block_return_on_chain(chain, old, depth + 1);
             }
         }
         None
@@ -5367,25 +5359,21 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&[OverloadSignature]> {
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(ov) = entry.method_overloads.get(method) {
-                    return Some(ov.as_slice());
-                }
-            }
-        }
+        // Walk in Ruby MRO order: an ancestor's direct overloads or alias both
+        // outrank a later ancestor's direct definition (Kernel#select must not
+        // shadow Enumerable's alias select find_all on a Range).
         if depth >= 16 {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) =
-                        self.qualified_lookup_overloads_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
+            let Some(entry) = self.qualified.get(anc) else {
+                continue;
+            };
+            if let Some(ov) = entry.method_overloads.get(method) {
+                return Some(ov.as_slice());
+            }
+            if let Some(&old) = entry.aliases.get(method) {
+                return self.qualified_lookup_overloads_on_chain(chain, old, depth + 1);
             }
         }
         None

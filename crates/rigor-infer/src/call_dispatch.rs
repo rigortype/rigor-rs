@@ -40,6 +40,8 @@ impl<'i> Typer<'i> {
         args: &[NodeId],
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
         has_block: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -60,6 +62,8 @@ impl<'i> Typer<'i> {
             args,
             args_plain_positional,
             args_static_kwhash_tail,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
             env,
             interner,
             true,
@@ -144,7 +148,7 @@ impl<'i> Typer<'i> {
     ) -> TypeId {
         // The synthesized `recv[k]`/`recv.attr` read carries only the index /
         // plain exprs — plain positional by construction.
-        self.type_call_declines(ast, receiver, method, args, true, false, env, interner, false, None)
+        self.type_call_declines(ast, receiver, method, args, true, false, false, false, env, interner, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,6 +162,8 @@ impl<'i> Typer<'i> {
         // `Node::Call::args_static_kwhash_tail`: the list is plain
         // positionals then one bare static-keyed keyword hash (rigor-rs#202).
         args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         user_facing: bool,
@@ -203,7 +209,14 @@ impl<'i> Typer<'i> {
                 ) {
                     return ty;
                 }
-                if let Some(scalar) = self.source.const_singleton_literal(name, method) {
+                let arg_count = crate::source_index::positional_arg_count(
+                    args_literal_empty_double_splat_tail,
+                    args_unknown_correspondence,
+                    args.len(),
+                );
+                if let Some(scalar) =
+                    self.source.const_singleton_literal_for_call(name, method, arg_count)
+                {
                     return interner.intern(Type::Constant(scalar));
                 }
             }
@@ -626,8 +639,14 @@ impl<'i> Typer<'i> {
                         .iter()
                         .all(|&m| matches!(interner.get(m), Type::Constant(Scalar::Range(_))))
                 {
-                    if let Some(ty) = self.fold_constant_range_union(&members, method, interner) {
-                        return ty;
+                    match self.fold_constant_range_union(&members, method, interner) {
+                        ConstantRangeUnionFold::Folded(ty) => return ty,
+                        ConstantRangeUnionFold::Capped => {
+                            if let Some(ty) = self.range_union_rbs_fallback(method, interner) {
+                                return ty;
+                            }
+                        }
+                        ConstantRangeUnionFold::NotApplicable => {}
                     }
                 }
             }
@@ -881,6 +900,24 @@ impl<'i> Typer<'i> {
                     }
                 }
             }
+            // `Array[E]#first` / `#last` bind the receiver's single type
+            // argument: the no-arg form answers `E` (`Array#first: () -> E`;
+            // its `%a{implicitly-returns-nil}` annotation is an optimistic
+            // side channel, not a nil union), and the 1-arg count form answers
+            // `Array[E]` itself (rigor-rs#1273). Without this, `Array(1..3)`
+            // and every scalar `Array(5)` lost the element's chained
+            // diagnostics once #1270 made `Array(v)` a `Nominal`.
+            if matches!(method, "first" | "last")
+                && args_plain_positional
+                && args.len() <= 1
+                && class_name == "Array"
+            {
+                if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
+                    if type_args.len() == 1 {
+                        return if args.is_empty() { type_args[0] } else { recv_ty };
+                    }
+                }
+            }
             // Reference `MethodDispatcher::ShapeDispatch` (`shape_dispatch.rb`)
             // refinement projections: `Integer#to_s` / `#inspect` (and
             // `Float#to_s`) answer the `decimal-int-string` /
@@ -1046,12 +1083,33 @@ impl<'i> Typer<'i> {
         // precomputed concrete CORE return interns that CORE nominal, so the
         // chained call witnesses against the real RBS (e.g. `user.full_name :
         // String`, then `.lenght` flags against String). The source receiver is
-        // recovered via `class_name_for_id_of` (the core `class_name_of` above
-        // returns `None` for a source-range id, so this never overlaps tier 3).
-        // Any miss — no source receiver, no inferred return, or an unregistered
-        // core name — falls through to Dynamic (silent; zero-FP).
-        if let Some(src_name) = self.source.class_name_for_id_of(interner, recv_ty) {
-            let src_name = src_name.to_string();
+        // recovered from a source-range id, OR from a core-range id whose class
+        // the project reopens with THIS method (`class Enumerator; def foo = 1;
+        // end` — adding Enumerator to CORE_CLASSES moved its instances to the
+        // core id, which the source table alone could not name; rigor-rs#1273).
+        // A core-range id without a project declaration must NOT enter this
+        // tier: on master `rbs_instance_answer_for` runs unconditionally below,
+        // and re-answering core RBS methods here would override tier 3's
+        // deliberate declines (`Float#/` gradual superclass, `Integer#divmod`
+        // non-bare tuple return). A non-Nominal carrier (`Constant`, `Tuple`,
+        // ...) keeps the old source-only path so a literal receiver never picks
+        // up a reopened core class's body (the reference is silent on `"".foo`
+        // there). Any miss falls through to Dynamic (silent; zero-FP).
+        let src_name = match interner.get(recv_ty) {
+            Type::Nominal { class, .. } => {
+                if let Some(name) = self.source.class_name_for_id(*class) {
+                    Some(name.to_string())
+                } else {
+                    self.index.class_name_for_id(*class).and_then(|name| {
+                        self.source
+                            .project_declares_method(self.file_key, name, method)
+                            .then(|| name.to_string())
+                    })
+                }
+            }
+            _ => None,
+        };
+        if let Some(src_name) = src_name {
             // Issue #168: a SYNTHESIZED missing-type stub receiver is
             // `Dynamic[top]` in the reference (`try_synthesized_stub_type`) —
             // never a carrier a source method table may answer for either
@@ -2904,6 +2962,19 @@ fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
     }
 }
 
+/// Outcome of folding a `Constant<Range>` union through the reference's
+/// generic `ConstantFolding` set path.
+enum ConstantRangeUnionFold {
+    /// The deduped results fit the reference's `UNION_FOLD_OUTPUT_LIMIT`.
+    Folded(TypeId),
+    /// The result set exceeded the output cap; the reference declines the
+    /// fold and lets `RbsDispatch` distribute over the union members.
+    Capped,
+    /// The method is not a `RANGE_CATALOG` leaf for this path, a member's
+    /// fold declined, or no member produced a foldable result.
+    NotApplicable,
+}
+
 impl crate::Typer<'_> {
     /// Whether `ty` is a single `Constant<Range>` or a union whose every
     /// member is one (rigor-rs#1259).
@@ -2923,23 +2994,27 @@ impl crate::Typer<'_> {
     /// Fold a union of `Constant<Range>` members through the reference's
     /// generic `ConstantFolding` set path (`try_fold_unary_set`): each member
     /// runs the `RANGE_CATALOG` leaf `fold_range_catalog_unary`, and the
-    /// successful results union (deduping identical results, dropping a member
-    /// whose fold declines). `None` when the method is not a catalog leaf for
-    /// Range or the result is an oversized String (which declines the whole
-    /// fold upstream).
+    /// successful results are deduped by value and capped at the reference's
+    /// `UNION_FOLD_OUTPUT_LIMIT` (8) distinct results. Past the cap the fold
+    /// declines (`Capped`) so the caller can run the `RbsDispatch` fallback —
+    /// never an uncapped union of constants (rigor-rs#1273). Widened results
+    /// (`WidenedResult`) are kept out of the cap and unioned by class name,
+    /// matching `build_constant_type`.
     fn fold_constant_range_union(
         &self,
         members: &[TypeId],
         method: &str,
         interner: &mut Interner,
-    ) -> Option<TypeId> {
+    ) -> ConstantRangeUnionFold {
+        const UNION_FOLD_OUTPUT_LIMIT: usize = 8;
         if !folding::range_catalog_unary_allowed(method) {
-            return None;
+            return ConstantRangeUnionFold::NotApplicable;
         }
-        let mut results: Vec<TypeId> = Vec::new();
+        let mut scalars: Vec<Scalar> = Vec::new();
+        let mut widened: Vec<&'static str> = Vec::new();
         for &member in members {
             let Type::Constant(Scalar::Range(range)) = interner.get(member).clone() else {
-                return None;
+                return ConstantRangeUnionFold::NotApplicable;
             };
             // `None` — this member's fold was skipped (Ruby raised / result not
             // scalar); a `Declined` outcome is the whole-fold oversized-String
@@ -2949,20 +3024,73 @@ impl crate::Typer<'_> {
             };
             match outcome {
                 folding::FoldOutcome::Value(scalar) => {
-                    results.push(interner.intern(Type::Constant(scalar)));
+                    if !scalars.contains(&scalar) {
+                        scalars.push(scalar);
+                    }
                 }
                 folding::FoldOutcome::Widened(class) => {
-                    results.push(self.nominal_or_untyped(class, interner));
+                    if !widened.contains(&class) {
+                        widened.push(class);
+                    }
                 }
                 folding::FoldOutcome::Declined
                 | folding::FoldOutcome::Tuple(_)
-                | folding::FoldOutcome::Unrepresentable => return None,
+                | folding::FoldOutcome::Unrepresentable => {
+                    return ConstantRangeUnionFold::NotApplicable;
+                }
             }
         }
+        if scalars.is_empty() && widened.is_empty() {
+            return ConstantRangeUnionFold::NotApplicable;
+        }
+        let constants = if scalars.is_empty() {
+            None
+        } else if scalars.len() <= UNION_FOLD_OUTPUT_LIMIT {
+            let ids: Vec<TypeId> = scalars
+                .iter()
+                .map(|scalar| interner.intern(Type::Constant(scalar.clone())))
+                .collect();
+            Some(rigor_types::Algebra::union(interner, &ids))
+        } else {
+            return ConstantRangeUnionFold::Capped;
+        };
+        let mut results: Vec<TypeId> = Vec::new();
+        if let Some(constants) = constants {
+            results.push(constants);
+        }
+        for class in widened {
+            results.push(self.nominal_or_untyped(class, interner));
+        }
         if results.is_empty() {
+            return ConstantRangeUnionFold::NotApplicable;
+        }
+        ConstantRangeUnionFold::Folded(self.union_members(results, interner))
+    }
+
+    /// Reference `RbsDispatch` after the range-union fold exceeds
+    /// `UNION_FOLD_OUTPUT_LIMIT`: each `Constant<Range>` member erases to the
+    /// `Range` class with no receiver type arguments, so the method's declared
+    /// return translates with an unbound `E` erased to `Dynamic[top]` (e.g.
+    /// `to_s` -> `String`, `size` -> `Float | Integer | nil`, `begin`/`end` ->
+    /// `Dynamic[top]`). Only the block-free no-arg overload qualifies,
+    /// mirroring `block_free_enumerator_return`.
+    fn range_union_rbs_fallback(
+        &self,
+        method: &str,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let overloads = self.index.method_overloads("Range", method)?;
+        let mut block_free = overloads.iter().filter(|ov| {
+            !ov.block_required
+                && !ov.has_required_keywords
+                && !ov.has_trailing_positionals
+                && ov.required_positionals.is_empty()
+        });
+        let ov = block_free.next()?;
+        if block_free.next().is_some() {
             return None;
         }
-        Some(rigor_types::Algebra::union(interner, &results))
+        self.translate_retained_return(&ov.return_type, "Range", interner)
     }
 
     /// A block-free `Range` call whose unique matching overload returns an

@@ -458,6 +458,8 @@ impl<'i> Typer<'i> {
                 safe_nav,
                 args_plain_positional,
                 args_static_kwhash_tail,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
             } => {
                 let (
@@ -472,6 +474,8 @@ impl<'i> Typer<'i> {
                     safe_nav,
                     args_plain_positional,
                     args_static_kwhash_tail,
+                    args_literal_empty_double_splat_tail,
+                    args_unknown_correspondence,
                 ) = (
                     *r,
                     method.clone(),
@@ -484,6 +488,8 @@ impl<'i> Typer<'i> {
                     *safe_nav,
                     *args_plain_positional,
                     *args_static_kwhash_tail,
+                    *args_literal_empty_double_splat_tail,
+                    *args_unknown_correspondence,
                 );
                 if has_block {
                     // Issue #479: `"a".concat("b") { }` — the reference's
@@ -564,6 +570,8 @@ impl<'i> Typer<'i> {
                                 &args,
                                 args_plain_positional,
                                 args_static_kwhash_tail,
+                                args_literal_empty_double_splat_tail,
+                                args_unknown_correspondence,
                                 has_block,
                                 env,
                                 interner,
@@ -597,6 +605,8 @@ impl<'i> Typer<'i> {
                             &args,
                             args_plain_positional,
                             args_static_kwhash_tail,
+                            args_literal_empty_double_splat_tail,
+                            args_unknown_correspondence,
                             has_block,
                             env,
                             interner,
@@ -610,6 +620,8 @@ impl<'i> Typer<'i> {
                         &args,
                         args_plain_positional,
                         args_static_kwhash_tail,
+                        args_literal_empty_double_splat_tail,
+                        args_unknown_correspondence,
                         has_block,
                         env,
                         interner,
@@ -1006,7 +1018,20 @@ impl<'i> Typer<'i> {
                 // `Integer | nil` and stays silent downstream. `||=` keeps the
                 // write-value read (#178): `narrow_truthy` is sound on it.
                 let current = if matches!(compound, Compound::And) {
-                    self.type_call(ast, r, &read_name, &[], true, false, false, env, interner, None)
+                    self.type_call(
+                        ast,
+                        r,
+                        &read_name,
+                        &[],
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        env,
+                        interner,
+                        None,
+                    )
                 } else {
                     self.type_call_for_write_value(ast, r, &read_name, &[], env, interner)
                 };
@@ -3832,32 +3857,26 @@ impl<'i> Typer<'i> {
             return self.fold_kernel_hash(ast, args, env, interner);
         }
 
-        // `Array(v)` folds on the argument's TYPE (M2-GO slice 2, reference
-        // `try_array`): a Tuple passes through (Array(arr) returns arr), nil
-        // collapses to the empty Tuple, a value-pinned scalar wraps
-        // (`Array(5)` -> [5]), and ANYTHING else still types nominal Array —
-        // the RBS envelope pins `Array(...) -> Array` regardless of the
-        // argument (probed: the reference witnesses `Array(c).presence` on
-        // `Array[Dynamic[top]]`; rigor-rs was silent).
-        //
-        // A `Constant<Range>` is the exception (rigor-rs#1259): the
-        // reference's `try_array` -> `element_type_of` treats any other
-        // Constant as `[v]`, but `Type::Combinator.nominal_of("Array",
-        // type_args: [element])` keeps the range element as `Array[1..3]` —
-        // not a one-element `Tuple[1..3]`, whose size would fold to `1`.
+        // `Array(v)` folds on the argument's TYPE through the reference's
+        // `try_array` -> `element_type_of` (rigor-rs#1259, #1273): every
+        // proven element type answers `Nominal[Array, [element]]`, never a
+        // one-element `Tuple` (whose size would fold to `1` while the
+        // reference's `Array(...)` size stays unknown). `nil` contributes
+        // `bot` (`Array[nil]` renders `Array[bot]`), a Tuple contributes the
+        // union of its elements, an `Array[E]` contributes its `E`, and a
+        // scalar constant contributes itself (`Array(5)` -> `Array[5]`).
+        // Shapes `element_type_of` cannot prove fall back to the bare nominal
+        // Array envelope.
         if method == "Array" {
             let [only] = args else {
                 return None; // 0-arg raises; 2+ has no overload.
             };
             let arg_ty = self.type_of(ast, *only, env, interner);
-            return Some(match interner.get(arg_ty).clone() {
-                Type::Tuple(_) => arg_ty,
-                Type::Constant(Scalar::Nil) => interner.intern(Type::Tuple(vec![])),
-                Type::Constant(Scalar::Range(_)) => self
-                    .nominal_args(interner, "Array", vec![arg_ty])
+            return Some(match self.kernel_array_element_type(arg_ty, interner) {
+                Some(element) => self
+                    .nominal_args(interner, "Array", vec![element])
                     .unwrap_or_else(|| self.nominal_or_untyped("Array", interner)),
-                Type::Constant(_) => interner.intern(Type::Tuple(vec![arg_ty])),
-                _ => self.nominal_or_untyped("Array", interner),
+                None => self.nominal_or_untyped("Array", interner),
             });
         }
 
@@ -3983,6 +4002,47 @@ impl<'i> Typer<'i> {
             Type::Constant(Scalar::Nil) => Some(interner.intern(Type::HashShape(vec![], false))),
             Type::Tuple(elems) if elems.is_empty() => {
                 Some(interner.intern(Type::HashShape(vec![], false)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reference `KernelDispatch#element_type_of` (`kernel_dispatch.rb:383`):
+    /// the element type `Array(v)` contributes. `None` when the tier cannot
+    /// prove the argument shape (the caller keeps the bare `Array` envelope).
+    fn kernel_array_element_type(
+        &self,
+        ty: TypeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match interner.get(ty).clone() {
+            Type::Union(members) => {
+                let contributions = members
+                    .iter()
+                    .map(|&member| self.kernel_array_element_type(member, interner))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(self.union_members(contributions, interner))
+            }
+            Type::Constant(Scalar::Nil) => Some(interner.bottom()),
+            Type::Constant(_) => Some(ty),
+            Type::Nominal { class, args } => {
+                let is_array = self.index.class_name_for_id(class) == Some("Array")
+                    || self.source.class_name_for_id(class) == Some("Array");
+                if !is_array {
+                    return Some(ty);
+                }
+                if args.is_empty() {
+                    Some(interner.untyped())
+                } else {
+                    Some(self.union_members(args, interner))
+                }
+            }
+            Type::Tuple(elems) => {
+                if elems.is_empty() {
+                    Some(interner.bottom())
+                } else {
+                    Some(self.union_members(elems, interner))
+                }
             }
             _ => None,
         }
