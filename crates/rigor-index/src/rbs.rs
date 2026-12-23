@@ -893,6 +893,10 @@ pub struct OverloadSignature {
     /// declines the method rather than answering the overridden declared
     /// return. rigor-rs#1269.
     pub return_override: bool,
+    /// `true` when the member carries `%a{rigor:v1:inferred-signature}` — a
+    /// fully defaulted rbs-inline skeleton with no authored parameter contract
+    /// (upstream #991). `call.wrong-arity` declines it.
+    pub inferred_signature: bool,
 }
 
 /// Sentinel for a return type that is only knowable at the CALL SITE: a block
@@ -6169,13 +6173,14 @@ impl CoreData {
         // surface at all on the reference, inherited members included
         // (`"s".frozen?(1)` on an unbuildable `String` is silent).
         let unbuildable = |e: &ClassEntry| e.instance_unbuildable;
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
         if self.classes.get(class_name).is_some_and(unbuildable)
-            || self.qualified.get(class_name).is_some_and(unbuildable)
+            || self.qualified.get(qkey).is_some_and(unbuildable)
         {
             return None;
         }
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
-            let (&key, _) = self.qualified.get_key_value(class_name)?;
+        if self.qualified.contains_key(qkey) {
+            let (&key, _) = self.qualified.get_key_value(qkey)?;
             let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
             return self.resolved_slot(target).and_then(|(_, arity, _)| arity);
         }
@@ -6226,8 +6231,9 @@ impl CoreData {
     /// which for a real method definition cannot happen — every instance def
     /// records at least one). Each entry is one RBS overload in declaration order.
     pub fn method_overloads(&self, class_name: &str, method: &str) -> Option<&[OverloadSignature]> {
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
-            return self.qualified_method_overloads(class_name, method);
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(qkey) {
+            return self.qualified_method_overloads(qkey, method);
         }
         let (chain, _) = self.ancestors(class_name);
         if self.chain_has_unbuildable(class_name, &chain) {
@@ -6238,6 +6244,23 @@ impl CoreData {
             None => self.resolve_method_on_chain(MethodTable::Short, &chain, method),
         }?;
         self.resolved_overloads(target)
+    }
+
+    /// Whether the resolved instance method carries the rbs-inline
+    /// `%a{rigor:v1:inferred-signature}` annotation (upstream #991).
+    pub fn method_has_inferred_signature(&self, class_name: &str, method: &str) -> bool {
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        let target = if let Some((&key, _)) = self.qualified.get_key_value(qkey) {
+            self.resolve_method_on_key(MethodTable::Qualified, key, method)
+        } else if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+            self.resolve_method_on_key(MethodTable::Short, key, method)
+        } else {
+            let (chain, _) = self.ancestors(class_name);
+            self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+        };
+        target
+            .and_then(|t| self.resolved_overloads(t))
+            .is_some_and(|overloads| overloads.iter().any(|ov| ov.inferred_signature))
     }
 
     /// The per-overload positional-parameter shapes of the CLASS METHOD
@@ -7241,12 +7264,13 @@ impl CoreData {
         }
     }
 
-    /// Resolve an instance `alias`'s original in its DECLARING entry's
-    /// `define_instance` context (rigor-rs#1302). RBS resolves an alias
-    /// against its own entry's members, directly included interfaces, included
-    /// modules, superclass (class) or self-types (module) — never against the
-    /// receiver's chain, so an includer's override cannot retarget an alias
-    /// and a module self-type's original is visible.
+    /// Resolve an instance `alias`'s original in RBS's `define_instance`
+    /// order (rigor-rs#1302): the declaring entry's own members and directly
+    /// included interfaces, then the part of the RECEIVER's definition built
+    /// before this entry (its MRO chain after the declaring entry, plus a
+    /// module receiver's self-types), and finally the declaring module's
+    /// self-types.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_alias_in_entry(
         &self,
         table: MethodTable,
@@ -7254,6 +7278,8 @@ impl CoreData {
         entry: &ClassEntry,
         method: &str,
         old: &'static str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
         if entry.instance_unbuildable {
@@ -7264,7 +7290,15 @@ impl CoreData {
             // Self-alias (`alias p p`): the own key is not an original; RBS
             // resolves it against the inherited/self-type surface.
             return self
-                .resolve_non_own_in_entry(table, key, entry, old, visits)
+                .resolve_non_own_in_entry(
+                    table,
+                    key,
+                    entry,
+                    old,
+                    receiver_key,
+                    receiver_chain,
+                    visits,
+                )
                 .map(ResolvedMethod::as_alias);
         }
         let guard = (table, key, alias_name);
@@ -7273,7 +7307,15 @@ impl CoreData {
         }
         visits.aliases.push(guard);
         let out = self
-            .resolve_entry_method_in_context(table, key, entry, old, visits)
+            .resolve_entry_method_in_context(
+                table,
+                key,
+                entry,
+                old,
+                receiver_key,
+                receiver_chain,
+                visits,
+            )
             .map(ResolvedMethod::as_alias);
         visits.aliases.pop();
         out
@@ -7281,12 +7323,15 @@ impl CoreData {
 
     /// Resolve `method` in `entry`'s own `define_instance` context: own direct
     /// members/aliases first, then [`Self::resolve_non_own_in_entry`].
+    #[allow(clippy::too_many_arguments)]
     fn resolve_entry_method_in_context(
         &self,
         table: MethodTable,
         key: &'static str,
         entry: &ClassEntry,
         method: &str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
         if entry.instance_unbuildable {
@@ -7303,7 +7348,15 @@ impl CoreData {
         if let Some((&alias_name, &old)) = entry.aliases.get_key_value(method) {
             if old == alias_name {
                 return self
-                    .resolve_non_own_in_entry(table, key, entry, method, visits)
+                    .resolve_non_own_in_entry(
+                        table,
+                        key,
+                        entry,
+                        method,
+                        receiver_key,
+                        receiver_chain,
+                        visits,
+                    )
                     .map(ResolvedMethod::as_alias);
             }
             let guard = (table, key, alias_name);
@@ -7312,23 +7365,43 @@ impl CoreData {
             }
             visits.aliases.push(guard);
             let out = self
-                .resolve_entry_method_in_context(table, key, entry, old, visits)
+                .resolve_entry_method_in_context(
+                    table,
+                    key,
+                    entry,
+                    old,
+                    receiver_key,
+                    receiver_chain,
+                    visits,
+                )
                 .map(ResolvedMethod::as_alias);
             visits.aliases.pop();
             return out;
         }
-        self.resolve_non_own_in_entry(table, key, entry, method, visits)
+        self.resolve_non_own_in_entry(
+            table,
+            key,
+            entry,
+            method,
+            receiver_key,
+            receiver_chain,
+            visits,
+        )
     }
 
     /// The non-own half of `entry`'s alias context: direct included
-    /// interfaces, then the included-module / superclass chain after `entry`,
-    /// then (for a module) its self-types' full definitions.
+    /// interfaces, then the receiver's MRO chain after `entry` (the receiver
+    /// definition built before this entry), then a module receiver's
+    /// self-types, then the declaring module's own self-types.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_non_own_in_entry(
         &self,
         table: MethodTable,
         key: &'static str,
         entry: &ClassEntry,
         method: &str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
         let interfaces = self.direct_interface_keys(entry)?;
@@ -7343,28 +7416,62 @@ impl CoreData {
                 });
             }
         }
-        let chain = self.alias_mro_chain(table, key);
-        let pos = chain.iter().position(|&k| k == key)?;
-        for &anc in &chain[pos + 1..] {
-            let Some(e) = self.method_table_entry(table, anc) else {
-                continue;
-            };
-            if e.instance_unbuildable {
-                return None;
-            }
-            if let Some((&name, _)) = e.methods.get_key_value(method) {
-                return Some(ResolvedMethod {
-                    table,
-                    owner: anc,
-                    method: name,
-                    via_alias: false,
-                });
-            }
-            if let Some((_, &old)) = e.aliases.get_key_value(method) {
-                return self.resolve_alias_in_entry(table, anc, e, method, old, visits);
+        if let Some(pos) = receiver_chain.iter().position(|&k| k == key) {
+            for &anc in &receiver_chain[pos + 1..] {
+                let Some(e) = self.method_table_entry(table, anc) else {
+                    continue;
+                };
+                if e.instance_unbuildable {
+                    return None;
+                }
+                if let Some((&name, _)) = e.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table,
+                        owner: anc,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                    return self.resolve_alias_in_entry(
+                        table,
+                        anc,
+                        e,
+                        method,
+                        old,
+                        receiver_key,
+                        receiver_chain,
+                        visits,
+                    );
+                }
+                if !e.includes_written.is_empty() || !e.includes.is_empty() {
+                    let interfaces = self.direct_interface_keys(e)?;
+                    for iface in interfaces {
+                        let members = self.interface_members.get(iface)?;
+                        if let Some((&name, _)) = members.methods.get_key_value(method) {
+                            return Some(ResolvedMethod {
+                                table: MethodTable::Interface,
+                                owner: iface,
+                                method: name,
+                                via_alias: false,
+                            });
+                        }
+                    }
+                }
             }
         }
-        if entry.is_module {
+        if let Some(rkey) = receiver_key {
+            if let Some(rentry) = self.method_table_entry(table, rkey) {
+                if rentry.is_module {
+                    if let Some(found) =
+                        self.resolve_module_self_type_method(table, rkey, rentry, method, visits)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        if entry.is_module && receiver_key != Some(key) {
             return self.resolve_module_self_type_method(table, key, entry, method, visits);
         }
         None
@@ -7454,11 +7561,12 @@ impl CoreData {
             return None;
         }
         visits.full.push((table, key));
-        let chain = match table {
-            MethodTable::Short => self.ancestors(key).0,
-            MethodTable::Qualified => self.qualified_ancestors(key).0,
-            MethodTable::Interface => Vec::new(),
-        };
+        // RBS's receiver MRO: prepended modules (last first), the receiver,
+        // included modules (last first), then a class's superclass chain.
+        // `define_instance` builds the receiver definition in this priority
+        // order, so alias originals see exactly the entries after their
+        // declaring entry (rigor-rs#1302).
+        let chain = self.alias_mro_chain(table, key);
         let out = (|| {
             for &anc in &chain {
                 let Some(e) = self.method_table_entry(table, anc) else {
@@ -7476,7 +7584,16 @@ impl CoreData {
                     });
                 }
                 if let Some((_, &old)) = e.aliases.get_key_value(method) {
-                    return self.resolve_alias_in_entry(table, anc, e, method, old, visits);
+                    return self.resolve_alias_in_entry(
+                        table,
+                        anc,
+                        e,
+                        method,
+                        old,
+                        Some(key),
+                        &chain,
+                        visits,
+                    );
                 }
                 if !e.includes_written.is_empty() || !e.includes.is_empty() {
                     let interfaces = self.direct_interface_keys(e)?;
@@ -7535,7 +7652,16 @@ impl CoreData {
                 });
             }
             if let Some((_, &old)) = e.aliases.get_key_value(method) {
-                return self.resolve_alias_in_entry(table, anc, e, method, old, &mut visits);
+                return self.resolve_alias_in_entry(
+                    table,
+                    anc,
+                    e,
+                    method,
+                    old,
+                    None,
+                    chain,
+                    &mut visits,
+                );
             }
         }
         None
@@ -9930,6 +10056,7 @@ impl Builder {
             implicitly_returns_nil: false,
             return_type: param.clone(),
             return_override: false,
+            inferred_signature: false,
         };
         let tuple_ret = match ty {
             Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
@@ -12845,6 +12972,12 @@ fn method_overloads(
             Node::Annotation(a) if is_return_override_directive(a.string().as_str())
         )
     });
+    let inferred_signature = md.annotations().iter().any(|annotation| {
+        matches!(
+            annotation,
+            Node::Annotation(a) if a.string().as_str().trim() == "rigor:v1:inferred-signature"
+        )
+    });
     let mut out: Vec<OverloadSignature> = Vec::new();
     for overload in md.overloads().iter() {
         let Node::MethodDefinitionOverload(ov) = overload else {
@@ -12903,6 +13036,7 @@ fn method_overloads(
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
             return_shape: retained_const_type(&ft.return_type(), ctx, enclosing, b),
             return_override,
+            inferred_signature,
         });
     }
     out

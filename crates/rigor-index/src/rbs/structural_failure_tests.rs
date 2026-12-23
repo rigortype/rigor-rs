@@ -1962,3 +1962,130 @@ module CycA : CycB\n  alias ya y\nend\nmodule CycB : CycA\n  def y: () -> Intege
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1302 Round 1 review, blocking 2: RBS resolves an alias original
+/// against the receiver's definition built so far (superclass, earlier
+/// includes, a prepend's owner), and only then against the declaring module's
+/// self-types. Every provider here differs in arity or return from the
+/// self-type, so the receiver-chain answer is observable.
+#[test]
+fn alias_original_prefers_receiver_definition_over_self_type() {
+    let src = "\
+class K
+  def y: () -> Integer
+end
+module A : K
+  alias ya y
+end
+class Base
+  def y: (Integer) -> String
+end
+class CS < Base
+  include A
+end
+module M
+  def y: (Integer) -> String
+end
+class CM
+  include M
+  include A
+end
+class CPP
+  prepend A
+  def y: (Integer) -> String
+end
+interface _Y
+  def y: () -> Integer
+end
+module AI : _Y
+  alias yi y
+end
+class CAI < Base
+  include AI
+end
+class BaseObj
+  def to_s: () -> Integer
+end
+module Obj
+  alias s to_s
+end
+class CObj2 < BaseObj
+  include Obj
+end
+class CM2
+  include A
+  include M
+end
+class COwn
+  include A
+  def y: () -> String
+end
+";
+    let (idx, dir) = load("alias_receiver_definition_order", src);
+    for (class, method) in [
+        ("CS", "ya"),
+        ("CM", "ya"),
+        ("CPP", "ya"),
+        ("CAI", "yi"),
+    ] {
+        assert_eq!(
+            idx.method_return(class, method),
+            Some("String"),
+            "{class}#{method}: receiver-chain return"
+        );
+        assert_eq!(
+            idx.receiver_method_return(class, method),
+            Some(("String", false)),
+            "{class}#{method}: qualified receiver-chain return"
+        );
+        assert_eq!(
+            idx.method_arity(class, method),
+            Some((1, Some(1))),
+            "{class}#{method}: receiver-chain arity"
+        );
+    }
+    assert_eq!(idx.method_return("CObj2", "s"), Some("Integer"));
+    assert_eq!(idx.method_arity("CObj2", "s"), Some((0, Some(0))));
+    // Must-still-fire control: M included AFTER A is not in the receiver
+    // definition yet when A's alias is resolved, so the self-type K wins.
+    assert_eq!(idx.method_return("CM2", "ya"), Some("Integer"));
+    assert_eq!(idx.method_arity("CM2", "ya"), Some((0, Some(0))));
+    // The receiver's own method before an include is not after the declaring
+    // entry in MRO, so the self-type still wins.
+    assert_eq!(idx.method_return("COwn", "ya"), Some("Integer"));
+    assert_eq!(idx.method_arity("COwn", "ya"), Some((0, Some(0))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1302 Round 1 review, blocking 1: arity/overloads read the isolated
+/// qualified registry, so a top-level class sharing a leaf with a nested RBS
+/// declaration uses its own signature, and an `inferred-signature` member is
+/// detectable.
+#[test]
+fn qualified_registry_disambiguates_leaf_collisions_and_inferred_signature() {
+    let src = "\
+module Admin
+  class Widget
+    def run: (Integer) -> String
+  end
+end
+class Widget
+  def run: () -> Integer
+end
+class InferredFoo
+  %a{rigor:v1:inferred-signature}
+  def run: (Integer) -> String
+end
+";
+    let (idx, dir) = load("leaf_collision_arity", src);
+    assert_eq!(idx.method_arity("Widget", "run"), Some((0, Some(0))));
+    assert_eq!(
+        idx.method_arity("Admin::Widget", "run"),
+        Some((1, Some(1)))
+    );
+    assert!(idx.method_overloads("Widget", "run").is_some());
+    assert!(idx.method_overloads("Admin::Widget", "run").is_some());
+    assert!(idx.method_has_inferred_signature("InferredFoo", "run"));
+    assert!(!idx.method_has_inferred_signature("Widget", "run"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

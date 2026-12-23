@@ -4869,6 +4869,179 @@ end
     );
 }
 
+/// rigor-rs#1302 Round 1 review, blocking 1: `call.wrong-arity` must keep the
+/// reference's receiver/signature declines while still admitting project-sig
+/// classes. Covers leaf-name collisions, module/Class metaclass receivers,
+/// OpenStruct's open receiver, and `inferred-signature` members.
+#[test]
+fn review_1322_wrong_arity_receiver_gates() {
+    // Source-only classes sharing a leaf with a namespaced stdlib RBS class
+    // (`Process::Status`, `PrettyPrint::Text`, `RubyVM::AbstractSyntaxTree::Node`)
+    // must not borrow that signature from the leaf-merged short table.
+    for (label, src) in [
+        (
+            "status",
+            &b"class Status\n  def to_i(a) = a\nend\nStatus.new.to_i(1)\n"[..],
+        ),
+        (
+            "text",
+            &b"class Text\n  def value(a, b) = a\nend\nText.new.value(1, 2)\n"[..],
+        ),
+        (
+            "node",
+            &b"Node = Struct.new(:next_sibling)\nNode.new(1).parent(1)\n"[..],
+        ),
+        (
+            "names",
+            &b"class Node; def parent(a) = a; end\nNode.new.parent(1)\n\
+               class Document; def parent(a) = a; end\nDocument.new.parent(1)\n\
+               class Element; def parent(a) = a; end\nElement.new.parent(1)\n\
+               class Parser; def parse(a) = a; end\nParser.new.parse(1)\n\
+               class Version; def release(a) = a; end\nVersion.new.release(1)\n\
+               class Location; def path(a) = a; end\nLocation.new.path(1)\n\
+               class Tms; def utime(a) = a; end\nTms.new.utime(1)\n\
+               class Stat; def size(a) = a; end\nStat.new.size(1)\n"[..],
+        ),
+        (
+            "openstruct",
+            &b"require \"ostruct\"\nOpenStruct.new.then(1)\nOpenStruct.new.freeze(1)\n"[..],
+        ),
+    ] {
+        let diags = run(src);
+        assert!(diags.is_empty(), "{label}: expected silent, got {diags:?}");
+    }
+
+    // A top-level project-sig class sharing a leaf with a nested project-sig
+    // class uses its own isolated signature; the nested class still fires.
+    let widget_src = b"Widget.new.run\nAdmin::Widget.new.run\n";
+    let widget = run_with_project_sig(
+        "review1322-widget",
+        "module Admin\n  class Widget\n    def run: (Integer) -> String\n  end\nend\n\
+         class Widget\n  def run: () -> Integer\nend\n",
+        widget_src,
+    );
+    assert_eq!(
+        widget
+            .iter()
+            .map(|d| {
+                (
+                    d.rule_id,
+                    widget_src[..d.start_offset]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count()
+                        + 1,
+                    d.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![(
+            CALL_WRONG_ARITY,
+            2,
+            "wrong number of arguments to `run' on Admin::Widget (given 0, expected 1)"
+        )]
+    );
+
+    // Instance-side module receiver and generic metaclass receiver decline.
+    let meta = run_with_project_sig(
+        "review1322-meta",
+        "module A\n  def ya: () -> Integer\n  def y: () -> Integer\nend\n\
+         class H\n  def a: () -> A\n  def c: () -> Class\nend\n",
+        b"H.new.a.ya(1)\nH.new.a.y(1)\nH.new.c.name(1)\n",
+    );
+    assert!(meta.is_empty(), "metaclass/module receivers: {meta:?}");
+
+    // A member carrying `%a{rigor:v1:inferred-signature}` is a defaulted
+    // rbs-inline skeleton, not an authored parameter contract.
+    let inferred = run_with_project_sig(
+        "review1322-inferred",
+        "class InferredFoo\n  %a{rigor:v1:inferred-signature}\n  def run: (Integer) -> String\nend\n",
+        b"InferredFoo.new.run(1, 2)\nInferredFoo.new.run\n",
+    );
+    assert!(inferred.is_empty(), "inferred-signature: {inferred:?}");
+}
+
+/// rigor-rs#1302 Round 1 review, blocking 2: RBS resolves an alias original
+/// against the receiver definition built so far (superclass, earlier includes,
+/// prepend's owner) before falling back to the declaring module's self-type.
+#[test]
+fn review_1322_alias_resolution_order_matches_reference() {
+    let rbs = "\
+class K
+  def y: () -> Integer
+end
+module A : K
+  alias ya y
+end
+class Base
+  def y: (Integer) -> String
+end
+class CS < Base
+  include A
+end
+module M
+  def y: (Integer) -> String
+end
+class CM
+  include M
+  include A
+end
+class CPP
+  prepend A
+  def y: (Integer) -> String
+end
+interface _Y
+  def y: () -> Integer
+end
+module AI : _Y
+  alias yi y
+end
+class CAI < Base
+  include AI
+end
+class BaseObj
+  def to_s: () -> Integer
+end
+module Obj
+  alias s to_s
+end
+class CObj2 < BaseObj
+  include Obj
+end
+class CM2
+  include A
+  include M
+end
+";
+    let src = b"CS.new.ya(1)\nCS.new.ya(1).upcase\nCM.new.ya(1)\nCPP.new.ya(1)\nCAI.new.yi(1)\nCObj2.new.s.upcase\nCM2.new.ya(1)\n";
+    let diags = run_with_project_sig("review1322-order", rbs, src);
+    let rows: Vec<(&str, usize, String)> = diags
+        .iter()
+        .map(|d| {
+            (
+                d.rule_id,
+                src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1,
+                d.message.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                7,
+                "wrong number of arguments to `ya' on CM2 (given 1, expected 0)".to_string()
+            ),
+        ]
+    );
+}
+
 /// rigor-rs#286: an RBS attr reader types the receiver of the next call.
 #[test]
 fn project_sig_attr_reader_types_chained_receiver() {
