@@ -251,6 +251,7 @@ impl SourceIndex {
         self.rbs_instance_answer_for(core, qual, method, self_receiver, own_def, Some(0), false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn rbs_instance_answer_for(
         &self,
         core: &CoreIndex,

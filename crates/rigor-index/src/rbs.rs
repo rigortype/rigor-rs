@@ -3988,9 +3988,7 @@ impl CoreData {
         let selected = Self::select_overloads_for_shape(overloads, arg_count, has_block);
         let mut truth: Option<bool> = None;
         for ov in selected {
-            let Some(t) = self.shape_truthiness(&ov.return_shape) else {
-                return None;
-            };
+            let t = self.shape_truthiness(&ov.return_shape)?;
             match truth {
                 Some(prev) if prev != t => return None,
                 _ => truth = Some(t),
@@ -4010,11 +4008,11 @@ impl CoreData {
     /// `no_match_fallback` picks the first non-block-required overload (else
     /// the first). A block call or an imprecise call shape returns every
     /// overload so callers require agreement.
-    fn select_overloads_for_shape<'a>(
-        overloads: &'a [OverloadSignature],
+    fn select_overloads_for_shape(
+        overloads: &[OverloadSignature],
         arg_count: Option<usize>,
         has_block: bool,
-    ) -> Vec<&'a OverloadSignature> {
+    ) -> Vec<&OverloadSignature> {
         if has_block || arg_count.is_none() {
             return overloads.iter().collect();
         }
