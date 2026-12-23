@@ -647,6 +647,15 @@ pub enum RbsConcreteReturn {
     Class(&'static str),
     Literal(rigor_types::Scalar),
     Bool,
+    /// A non-nilable return the port cannot intern as a nominal (`Time`,
+    /// `Comparable`, `Method`, `Enumerator[...]`, a tuple/record/proc/singleton
+    /// shape, an alias, or agreeing truthy overloads), but whose truthiness the
+    /// RBS shape proves: always truthy (rigor-rs#1258).
+    Truthy,
+    /// A return whose RBS shape proves every inhabitant falsey (`nil`, or
+    /// agreeing `nil`/`false` overloads) without an internable literal
+    /// (rigor-rs#1258).
+    Falsey,
 }
 
 /// rigor-rs#878 — the retained declared type of an RBS **constant
@@ -709,8 +718,13 @@ pub enum RbsConstantShape {
     /// through the loader with an 8-deep budget); the infer side resolves it
     /// through `resolve_type_alias` / `type_alias_params`.
     Alias(&'static str, Vec<RbsConstantShape>),
-    /// Any other shape (`untyped`, `top`, `bot`, `void`, `self`, `instance`,
-    /// `class`, a variable, an interface) — the decline arm; see the enum doc.
+    /// RBS `self`: the receiver's own type. Context-dependent; truthiness is
+    /// the receiver's (a project instance / class object is truthy).
+    SelfType,
+    /// RBS `instance`: an instance of the receiver's class (also truthy).
+    InstanceType,
+    /// Any other shape (`untyped`, `top`, `bot`, `void`, `class`, a variable,
+    /// an interface) — the decline arm; see the enum doc.
     Unknown,
 }
 
@@ -751,6 +765,8 @@ impl RbsConstantShape {
             RbsConstantShape::Literal(_)
             | RbsConstantShape::Nil
             | RbsConstantShape::Bool
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType
             | RbsConstantShape::Unknown => {}
         }
     }
@@ -3945,6 +3961,24 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for(class_name, method, Some(0), false)
+    }
+
+    /// The call-shape-aware twin of [`Self::concrete_instance_return`]
+    /// (rigor-rs#1258). Keeps the #1241 all-overloads-agree concrete answer,
+    /// then falls back to the selected overloads' truthiness: a return the port
+    /// cannot intern (`Time`, a union, alias, tuple/record/proc/singleton,
+    /// `self`/`instance`, or agreeing truthy overloads) answers
+    /// [`RbsConcreteReturn::Truthy`] / [`RbsConcreteReturn::Falsey`] so branch
+    /// certainty narrows like the reference. `arg_count: None` (an imprecise
+    /// call shape) requires every overload to agree.
+    pub fn concrete_instance_return_for(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<RbsConcreteReturn> {
         let qualified = self.prefers_qualified_return(class_name);
         // A definition the reference cannot build has no RBS surface at all
         // (`instance_definition` is nil), so no signature return answers.
@@ -3957,13 +3991,19 @@ impl CoreData {
         let (chain, _) = self.instance_chain(class_name);
         let (_definer, overloads, via_alias) =
             self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
-        let mut agreed: Option<RbsConcreteReturn> = None;
         for ov in overloads {
             // The reference reads the `return:` override off the member's own
             // annotations; an alias does not carry its target's annotation.
             if ov.return_override && !via_alias {
                 return None;
             }
+        }
+        // The #1241 concrete answer: every overload agrees on an internable
+        // class / literal / bool. Keep its exact shape so chained dispatch is
+        // unchanged.
+        let mut agreed: Option<RbsConcreteReturn> = None;
+        let mut exact = true;
+        for ov in overloads {
             let this = match &ov.return_shape {
                 RbsConstantShape::ClassInstance(name, _) => {
                     // `retained_const_type` already resolved the name lexically
@@ -3971,23 +4011,217 @@ impl CoreData {
                     // the member resolver here would re-resolve a root `String`
                     // against the enclosing namespace (`App::String`, #1253).
                     if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
-                        return None;
+                        None
+                    } else {
+                        Some(RbsConcreteReturn::Class(name))
                     }
-                    RbsConcreteReturn::Class(name)
                 }
                 RbsConstantShape::Literal(scalar) => {
-                    RbsConcreteReturn::Literal(scalar.clone())
+                    Some(RbsConcreteReturn::Literal(scalar.clone()))
                 }
-                RbsConstantShape::Bool => RbsConcreteReturn::Bool,
-                _ => return None,
+                RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
+                RbsConstantShape::Nil => {
+                    Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))
+                }
+                _ => None,
+            };
+            let Some(this) = this else {
+                exact = false;
+                break;
             };
             match &agreed {
-                Some(prev) if *prev != this => return None,
+                Some(prev) if *prev != this => {
+                    exact = false;
+                    break;
+                }
                 Some(_) => {}
                 None => agreed = Some(this),
             }
         }
-        agreed
+        if exact {
+            if let Some(answer) = agreed {
+                return Some(answer);
+            }
+        }
+        // Otherwise carry the selected overloads' truthiness (rigor-rs#1258).
+        let selected = Self::select_overloads_for_shape(overloads, arg_count, has_block);
+        let mut truth: Option<bool> = None;
+        for ov in selected {
+            let t = self.shape_truthiness(&ov.return_shape)?;
+            match truth {
+                Some(prev) if prev != t => return None,
+                _ => truth = Some(t),
+            }
+        }
+        match truth {
+            Some(true) => Some(RbsConcreteReturn::Truthy),
+            Some(false) => Some(RbsConcreteReturn::Falsey),
+            None => None,
+        }
+    }
+
+    /// Mirror the reference `OverloadSelector`'s arity / block-shape filter
+    /// enough to pick which overload(s) answer a condition (rigor-rs#1258):
+    /// a block-less call skips block-required overloads; an arity match picks
+    /// the compatible overloads; with no match the reference's
+    /// `no_match_fallback` picks the first non-block-required overload (else
+    /// the first). A block call or an imprecise call shape returns every
+    /// overload so callers require agreement.
+    fn select_overloads_for_shape(
+        overloads: &[OverloadSignature],
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Vec<&OverloadSignature> {
+        if has_block || arg_count.is_none() {
+            return overloads.iter().collect();
+        }
+        let n = arg_count.unwrap_or(0);
+        let matches: Vec<&OverloadSignature> = overloads
+            .iter()
+            .filter(|ov| {
+                !ov.block_required
+                    && !ov.has_required_keywords
+                    && {
+                        let min = ov.required_positionals.len()
+                            + usize::from(ov.has_trailing_positionals);
+                        n >= min
+                            && (ov.has_rest_positionals
+                                || n <= min + ov.optional_positionals.len())
+                    }
+            })
+            .collect();
+        if !matches.is_empty() {
+            return matches;
+        }
+        overloads
+            .iter()
+            .find(|ov| !ov.block_required)
+            .or_else(|| overloads.first())
+            .into_iter()
+            .collect()
+    }
+
+    /// The truthiness of one retained RBS return shape: `Some(true)` always
+    /// truthy, `Some(false)` always falsey, `None` unknown (rigor-rs#1258).
+    fn shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
+        self.shape_truthiness_depth(shape, 0)
+    }
+
+    fn shape_truthiness_depth(&self, shape: &RbsConstantShape, depth: usize) -> Option<bool> {
+        match shape {
+            RbsConstantShape::ClassInstance(name, _) => Some(!matches!(
+                name.strip_prefix("::").unwrap_or(name),
+                "NilClass" | "FalseClass"
+            )),
+            RbsConstantShape::ClassSingleton(_)
+            | RbsConstantShape::Proc
+            | RbsConstantShape::Tuple(_)
+            | RbsConstantShape::Record(_)
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType => Some(true),
+            RbsConstantShape::Literal(scalar) => Some(!matches!(
+                scalar,
+                rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false)
+            )),
+            RbsConstantShape::Nil => Some(false),
+            RbsConstantShape::Bool => None,
+            RbsConstantShape::Optional(inner) => match self.shape_truthiness_depth(inner, depth) {
+                Some(false) => Some(false),
+                _ => None,
+            },
+            RbsConstantShape::Union(members) => {
+                let mut out: Option<bool> = None;
+                for m in members {
+                    let t = self.shape_truthiness_depth(m, depth)?;
+                    match out {
+                        Some(prev) if prev != t => return None,
+                        _ => out = Some(t),
+                    }
+                }
+                out
+            }
+            // `translate_intersection` reads the first member carrying static
+            // evidence; a shape with no truthiness is the untyped/top member
+            // that adds no evidence.
+            RbsConstantShape::Intersection(members) => members
+                .iter()
+                .find_map(|m| self.shape_truthiness_depth(m, depth)),
+            RbsConstantShape::Alias(name, _) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return None;
+                }
+                self.resolve_type_alias(name)
+                    .and_then(|rhs| self.retained_truthiness_depth(rhs, depth + 1))
+            }
+            RbsConstantShape::Unknown => None,
+        }
+    }
+
+    fn retained_truthiness_depth(
+        &self,
+        t: &RetainedParamType,
+        depth: usize,
+    ) -> Option<bool> {
+        match t {
+            RetainedParamType::ClassInstance(name, _) => Some(!matches!(
+                name.strip_prefix("::").unwrap_or(name),
+                "NilClass" | "FalseClass"
+            )),
+            RetainedParamType::Alias(name, _) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return None;
+                }
+                self.resolve_type_alias(name)
+                    .and_then(|rhs| self.retained_truthiness_depth(rhs, depth + 1))
+            }
+            RetainedParamType::Interface(_, _)
+            | RetainedParamType::Variable(_) => None,
+            RetainedParamType::Union(members) => {
+                let mut out: Option<bool> = None;
+                for m in members {
+                    let t = self.retained_truthiness_depth(m, depth)?;
+                    match out {
+                        Some(prev) if prev != t => return None,
+                        _ => out = Some(t),
+                    }
+                }
+                out
+            }
+            RetainedParamType::Optional(inner) => {
+                match self.retained_truthiness_depth(inner, depth) {
+                    Some(false) => Some(false),
+                    _ => None,
+                }
+            }
+            RetainedParamType::Tuple(_) => Some(true),
+            RetainedParamType::Other(text) => Self::other_written_truthiness(text),
+        }
+    }
+
+    /// Truthiness of a verbatim RBS `Other` leaf (`true`, `false`, `nil`,
+    /// `bool`, `self`, `instance`, a literal, proc, record or singleton).
+    fn other_written_truthiness(text: &str) -> Option<bool> {
+        let s = text.trim();
+        match s {
+            "nil" | "false" => Some(false),
+            "true" | "self" | "instance" => Some(true),
+            "bool" | "untyped" | "top" | "bot" | "void" | "class" => None,
+            _ => {
+                if s.starts_with('^')
+                    || s.starts_with('{')
+                    || s.starts_with("singleton(")
+                    || s.starts_with('"')
+                    || s.starts_with('\'')
+                    || s.starts_with(':')
+                    || s.starts_with('-')
+                    || s.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     fn instance_overloads_with_definer(
@@ -12196,6 +12430,8 @@ fn retained_const_type(
         Node::ProcType(_) => RbsConstantShape::Proc,
         Node::BoolType(_) => RbsConstantShape::Bool,
         Node::NilType(_) => RbsConstantShape::Nil,
+        Node::SelfType(_) => RbsConstantShape::SelfType,
+        Node::InstanceType(_) => RbsConstantShape::InstanceType,
         _ => RbsConstantShape::Unknown,
     }
 }

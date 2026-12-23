@@ -150,6 +150,21 @@ impl SourceIndex {
         self_kind: DefKind,
         method: &str,
     ) -> Option<ImplicitSelfAnswer> {
+        self.implicit_self_answer_for(core, self_qual, self_kind, method, Some(0), false)
+    }
+
+    /// Call-shape-aware twin of [`Self::implicit_self_answer`]
+    /// (rigor-rs#1258): overload selection for the RBS return's truthiness
+    /// reads the call's positional arity and block shape.
+    pub fn implicit_self_answer_for(
+        &self,
+        core: &CoreIndex,
+        self_qual: &str,
+        self_kind: DefKind,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<ImplicitSelfAnswer> {
         // A patch on the receiver's walk BETWEEN `self_qual` and the
         // resolved `owner` answers ahead of the def (the reference walks
         // from the receiver, not the definer); the fold key's own check
@@ -178,14 +193,18 @@ impl SourceIndex {
                     return Some(ImplicitSelfAnswer::Literal(Scalar::Bool(false)));
                 }
                 if self
-                    .rbs_instance_answer(core, self_qual, method, true, own_def)
+                    .rbs_instance_answer_for(
+                        core, self_qual, method, true, own_def, arg_count, has_block,
+                    )
                     .is_some()
                 {
                     return None;
                 }
                 return scalar.cloned().map(ImplicitSelfAnswer::Literal);
             }
-            match self.rbs_instance_answer(core, self_qual, method, true, own_def) {
+            match self.rbs_instance_answer_for(
+                core, self_qual, method, true, own_def, arg_count, has_block,
+            ) {
                 Some(RbsInstanceAnswer::Return(ret)) => {
                     return Some(ImplicitSelfAnswer::Rbs(ret));
                 }
@@ -229,14 +248,30 @@ impl SourceIndex {
         self_receiver: bool,
         own_def: bool,
     ) -> Option<RbsInstanceAnswer> {
+        self.rbs_instance_answer_for(core, qual, method, self_receiver, own_def, Some(0), false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rbs_instance_answer_for(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<RbsInstanceAnswer> {
         // The reference's static refinement answers `__dir__` on any receiver;
         // its type is a nilable refinement, so keep the silent Dynamic decline.
         if method == "__dir__" {
             return Some(RbsInstanceAnswer::Dynamic);
         }
-        let answer_for = |definer: &str| match core.concrete_instance_return(definer, method) {
-            Some(ret) => RbsInstanceAnswer::Return(ret),
-            None => RbsInstanceAnswer::Dynamic,
+        let answer_for = |definer: &str| {
+            match core.concrete_instance_return_for(definer, method, arg_count, has_block) {
+                Some(ret) => RbsInstanceAnswer::Return(ret),
+                None => RbsInstanceAnswer::Dynamic,
+            }
         };
         if rbs_known(core, qual) {
             // A class whose RBS definition does not build has no signature

@@ -1682,6 +1682,16 @@ impl<'i> Typer<'i> {
             Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => {
                 interner.intern(Type::Bottom)
             }
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+            {
+                ty
+            }
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_FALSEY =>
+            {
+                interner.intern(Type::Bottom)
+            }
             Type::Union(members) => {
                 let members = members.clone();
                 self.union_members(
@@ -1721,6 +1731,17 @@ impl<'i> Typer<'i> {
                 } else {
                     interner.intern(Type::Bottom)
                 }
+            }
+            // rigor-rs#1258: RBS truthiness markers narrow to their edge.
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+            {
+                interner.intern(Type::Bottom)
+            }
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_FALSEY =>
+            {
+                ty
             }
             // The optimistic-nil marker is certainty metadata, not a value
             // restriction. Plain narrowing must see its base exactly as the
@@ -1970,6 +1991,16 @@ impl<'i> Typer<'i> {
             | Type::IntegerRange { .. }
             | Type::Singleton(_)
             | Type::DataInstance { .. } => Some(true),
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+            {
+                Some(true)
+            }
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_FALSEY =>
+            {
+                Some(false)
+            }
             _ => None,
         }
     }
@@ -2625,7 +2656,9 @@ impl<'i> Typer<'i> {
             // budget. The three alias-typed vendored constants all expand to
             // an interface (untyped there), so the decline is outcome-
             // identical today; expansion is the follow-up if one ever isn't.
-            S::Alias(_, _) | S::Unknown => None,
+            // `self`/`instance` need the call-site context a constant never
+            // has.
+            S::Alias(_, _) | S::SelfType | S::InstanceType | S::Unknown => None,
         }
     }
 
@@ -2683,18 +2716,29 @@ impl<'i> Typer<'i> {
     }
 
     /// Intern a concrete, non-nilable RBS instance return (rigor-rs#1241).
+    /// rigor-rs#1258: a return whose class the port cannot intern keeps its
+    /// truthiness through a marker refinement so branch certainty still
+    /// narrows like the reference.
     pub(crate) fn intern_rbs_concrete_return(
         &self,
         ret: rigor_index::RbsConcreteReturn,
         interner: &mut Interner,
     ) -> TypeId {
         match ret {
-            rigor_index::RbsConcreteReturn::Class(name) => self
-                .index
-                .class_id(name)
-                .or_else(|| self.source.class_id(name))
-                .map(|class| interner.intern(Type::Nominal { class, args: vec![] }))
-                .unwrap_or_else(|| interner.untyped()),
+            rigor_index::RbsConcreteReturn::Class(name) => {
+                if let Some(class) = self
+                    .index
+                    .class_id(name)
+                    .or_else(|| self.source.class_id(name))
+                {
+                    return interner.intern(Type::Nominal { class, args: vec![] });
+                }
+                let truthy = !matches!(
+                    name.strip_prefix("::").unwrap_or(name),
+                    "NilClass" | "FalseClass"
+                );
+                self.intern_rbs_truthiness(truthy, interner)
+            }
             rigor_index::RbsConcreteReturn::Literal(scalar) => {
                 interner.intern(Type::Constant(scalar))
             }
@@ -2703,7 +2747,22 @@ impl<'i> Typer<'i> {
                 let f = interner.intern(Type::Constant(Scalar::Bool(false)));
                 self.union_members(vec![t, f], interner)
             }
+            rigor_index::RbsConcreteReturn::Truthy => self.intern_rbs_truthiness(true, interner),
+            rigor_index::RbsConcreteReturn::Falsey => self.intern_rbs_truthiness(false, interner),
         }
+    }
+
+    /// A marker carrier for an RBS return whose truthiness is known but whose
+    /// concrete class cannot be interned (rigor-rs#1258): base `Dynamic[top]`
+    /// keeps dispatch silent; narrowing reads the refinement.
+    pub(crate) fn intern_rbs_truthiness(&self, truthy: bool, interner: &mut Interner) -> TypeId {
+        let refinement = if truthy {
+            rigor_types::RefinementId::RBS_TRUTHY
+        } else {
+            rigor_types::RefinementId::RBS_FALSEY
+        };
+        let base = interner.untyped();
+        interner.intern(Type::Refined { base, refinement })
     }
 
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a
@@ -3544,9 +3603,13 @@ impl<'i> Typer<'i> {
                         (String::new(), DefKind::Instance)
                     }
                 };
-                if let Some(answer) =
-                    self.source.implicit_self_answer(self.index, &qual, kind, method)
-                {
+                let plain_args = args.iter().all(|&a| {
+                    !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. })
+                });
+                let arg_count = plain_args.then_some(args.len());
+                if let Some(answer) = self.source.implicit_self_answer_for(
+                    self.index, &qual, kind, method, arg_count, false,
+                ) {
                     return Some(match answer {
                         crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
                             interner.intern(Type::Constant(scalar))

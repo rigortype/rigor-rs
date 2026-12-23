@@ -10261,11 +10261,18 @@ impl<'i> Typer<'i> {
             };
             return res;
         }
-        if let Node::Call { receiver: None, method, block_body, .. } = ast.get(predicate) {
+        if let Node::Call { receiver: None, method, args, block_body, .. } = ast.get(predicate) {
             if block_body.is_empty() {
-                let method = method.clone();
+                let (method, args) = (method.clone(), args.clone());
                 if let Some(q) = self_qual {
-                    if let Some(answer) = self.source.implicit_self_answer(self.index, q, self_kind, &method) {
+                    if let Some(answer) = self.source.implicit_self_answer_for(
+                        self.index,
+                        q,
+                        self_kind,
+                        &method,
+                        Some(args.len()),
+                        false,
+                    ) {
                         return match answer {
                             crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
                                 interner.intern(Type::Constant(scalar))

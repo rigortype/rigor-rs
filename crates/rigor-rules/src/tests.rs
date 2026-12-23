@@ -8553,6 +8553,192 @@ fn rbs_answered_condition_narrows_by_truthy_type() {
     );
 }
 
+/// rigor-rs#1258: a project `sig/` return the port cannot intern (`Time`,
+/// `Comparable`, generic classes, unions, overloads, aliases, procs, records,
+/// singletons, `BasicObject`, tuples, `self`, `instance`) still proves the
+/// condition truthy, so the nil arm does not stay live. `nil` proves it falsey
+/// (`unless`'s then-arm runs; `flow.always-truthy-condition` fires as on the
+/// reference). Every row was probed against the pinned reference: the
+/// reference's `def.return-type-mismatch` is an unported coverage gap, so the
+/// port-side assertion checks the possible-nil row is gone.
+#[test]
+fn non_internable_rbs_returns_narrow_condition_1258() {
+    let sigs = [
+        ("Time", "m_time", "Time"),
+        ("Comparable", "m_comp", "Comparable"),
+        ("Enumerable", "m_enum", "Enumerable[Integer]"),
+        ("Enumerator", "m_enumr", "Enumerator[Integer, void]"),
+        ("union", "m_union", "(Integer | String)"),
+        (
+            "overload",
+            "m_over",
+            "String | (Integer) -> Integer",
+        ),
+        ("alias", "m_alias", "str"),
+        ("proc", "m_proc", "^() -> Integer"),
+        ("record", "m_rec", "{ a: Integer }"),
+        ("singleton", "m_sing", "singleton(Foo)"),
+        ("BasicObject", "m_basic", "BasicObject"),
+        ("tuple", "m_tuple", "[Integer, String]"),
+        ("self", "m_self", "self"),
+        ("instance", "m_inst", "instance"),
+    ];
+    // One project-sig load covers every shape, explicit and implicit.
+    let mut rbs = String::from("type str = String\nclass Foo\n");
+    for (_, method, ret) in sigs {
+        rbs.push_str(&format!("  def {method}: () -> {ret}\n"));
+    }
+    rbs.push_str("end\n");
+    let mut src = String::from("class Foo\n");
+    for (_, method, _) in sigs {
+        src.push_str(&format!("  def {method} = 1\n"));
+    }
+    src.push_str("  def go\n    c = nil\n");
+    for (_, method, _) in sigs {
+        src.push_str(&format!("    c = 1 if {method}\n    c.succ\n"));
+    }
+    src.push_str("  end\nend\n");
+    for (_, method, _) in sigs {
+        src.push_str(&format!(
+            "c = nil\nc = 1 if Foo.new.{method}\nc.succ\n"
+        ));
+    }
+    let diags = run_with_project_sig("1258-shapes", &rbs, src.as_bytes());
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert!(
+        !ids.contains(&CALL_POSSIBLE_NIL_RECEIVER),
+        "all non-internable shapes must narrow, got {diags:?}"
+    );
+
+    // `nil` is falsey: `y = 1 unless m` always runs, and the reference emits
+    // always-truthy (the unported `def.return-type-mismatch` is ignored).
+    let nil_rbs = "class Foo\n  def m: () -> nil\nend\n";
+    let nil_src = "class Foo\n  def m = 1\n  def go\n    y = 1 unless m\n    y.succ\n  end\nend\ny = 1 unless Foo.new.m\ny.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-nil", nil_rbs, nil_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [FLOW_ALWAYS_TRUTHY_CONDITION, FLOW_ALWAYS_TRUTHY_CONDITION],
+        "nil return falsey rows"
+    );
+
+    // Must-still-fire controls: `bool`, nilable `Time?`, `untyped`, and a
+    // body the port cannot type with no RBS declaration all keep both arms.
+    let ctrl_rbs = "class Foo\n  def maybe: () -> bool\n  def opt: () -> Time?\n  def unk: () -> untyped\nend\n";
+    let ctrl_src = "class Foo\n  def maybe = compute\n  def opt = compute\n  def unk = compute\nend\nc = nil\nc = 1 if Foo.new.maybe\nc.succ\nd = nil\nd = 1 if Foo.new.opt\nd.succ\ne = nil\ne = 1 if Foo.new.unk\ne.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-ctrl", ctrl_rbs, ctrl_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            CALL_POSSIBLE_NIL_RECEIVER,
+            CALL_POSSIBLE_NIL_RECEIVER,
+            CALL_POSSIBLE_NIL_RECEIVER
+        ],
+        "bool/opt/untyped controls"
+    );
+    let no_sig = "class Foo\n  def yes = compute\nend\nc = nil\nc = 1 if Foo.new.yes\nc.succ\n";
+    let ids: Vec<_> = run(no_sig.as_bytes()).iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "no-sig untyped body control");
+}
+
+/// rigor-rs#1258: no-`sig/` literal-body overrides of `Object` / `Kernel`
+/// methods still narrow by the RBS declaration's truthiness (the reference
+/// dispatches to RBS ahead of the body). Covers explicit and implicit rows,
+/// plus the private implicit-only Kernel names, with an override control that
+/// must still fire.
+#[test]
+fn object_kernel_overrides_narrow_condition_1258() {
+    let explicit_names = [
+        "dup",
+        "clone",
+        "freeze",
+        "itself",
+        "tap",
+        "yield_self",
+        "extend",
+        "to_enum",
+        "enum_for",
+        "method",
+        "public_method",
+        "singleton_method",
+    ];
+    for name in explicit_names {
+        let src = format!(
+            "class Foo\n  def {name} = 1\nend\nc = nil\nc = 1 if Foo.new.{name}\nc.succ\n"
+        );
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "explicit {name}: got {diags:?}");
+    }
+    for name in explicit_names
+        .iter()
+        .copied()
+        .chain(["caller", "caller_locations", "loop", "rand", "untrace_var"])
+    {
+        let src = format!(
+            "class Foo\n  def {name} = 1\n  def go\n    c = nil\n    c = 1 if {name}\n    c.succ\n  end\nend\n"
+        );
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "implicit {name}: got {diags:?}");
+    }
+    // Control: a related override of a project method still degrades its
+    // literal return, so the nil arm stays live.
+    let ctrl = b"class O\n  def flag = 1\nend\nclass P < O\n  def flag = nil\nend\nc = nil\nc = 1 if O.new.flag\nc.succ\n";
+    let ids: Vec<_> = run(ctrl).iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "override control");
+}
+
+/// rigor-rs#1258: tier 4b consults RBS before the project-body absence and
+/// before the overridable degrade, and `.class` on a known receiver is
+/// truthy (while a Dynamic receiver stays unknown like the reference).
+#[test]
+fn rbs_dispatch_precedes_body_and_override_1258() {
+    // `def yes = compute` has no body answer, but the sig's `true` answers.
+    let rbs = "class Foo\n  def yes: () -> true\nend\n";
+    let yes_src = "class Foo\n  def yes = compute\n  def go\n    c = nil\n    c = 1 if yes\n    c.succ\n  end\nend\nc = nil\nc = 1 if Foo.new.yes\nc.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-yes", rbs, yes_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [FLOW_ALWAYS_TRUTHY_CONDITION, FLOW_ALWAYS_TRUTHY_CONDITION],
+        "yes explicit+implicit"
+    );
+    // Control: a `bool` sig over the same untyped body keeps both arms.
+    let bool_rbs = "class Foo\n  def yes: () -> bool\nend\n";
+    let explicit = "class Foo\n  def yes = compute\nend\nc = nil\nc = 1 if Foo.new.yes\nc.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-yes-bool", bool_rbs, explicit.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "bool control");
+
+    // `instance_return_overridden` used to return Dynamic before RBS.
+    let overridden =
+        "class O\n  def to_s = \"o\"\nend\nclass P < O\n  def to_s = \"p\"\nend\nc = nil\nc = 1 if O.new.to_s\nc.succ\n";
+    let diags = run(overridden.as_bytes());
+    assert!(diags.is_empty(), "overridden to_s: got {diags:?}");
+
+    // `.class` on a known receiver is a truthy Class object; a Dynamic
+    // receiver stays untyped (probed: the reference fires there).
+    for src in [
+        "class Foo\nend\nc = nil\nc = 1 if Foo.new.class\nc.succ\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if \"a\".class\n    c.succ\n  end\nend\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), ".class row: {src} got {diags:?}");
+    }
+    let dyn_class = "def f(x)\n  c = nil\n  c = 1 if x.class\n  c.succ\nend\n";
+    let ids: Vec<_> = run(dyn_class.as_bytes()).iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "dynamic .class control");
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested

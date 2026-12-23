@@ -965,11 +965,16 @@ impl<'i> Typer<'i> {
                             Some(!matches!(scalar, Scalar::Nil | Scalar::Bool(false)))
                         }
                         crate::source_index::ImplicitSelfAnswer::Rbs(ret) => match ret {
-                            rigor_index::RbsConcreteReturn::Class(_) => Some(true),
+                            rigor_index::RbsConcreteReturn::Class(name) => Some(!matches!(
+                                name.strip_prefix("::").unwrap_or(name),
+                                "NilClass" | "FalseClass"
+                            )),
                             rigor_index::RbsConcreteReturn::Literal(s) => {
                                 Some(!matches!(s, Scalar::Nil | Scalar::Bool(false)))
                             }
                             rigor_index::RbsConcreteReturn::Bool => None,
+                            rigor_index::RbsConcreteReturn::Truthy => Some(true),
+                            rigor_index::RbsConcreteReturn::Falsey => Some(false),
                         },
                     };
                 }
