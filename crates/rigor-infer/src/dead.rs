@@ -947,6 +947,8 @@ impl<'i> Typer<'i> {
                 args,
                 block_body,
                 span,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
             } if block_body.is_empty() => {
                 let (qual, kind) = match self.call_self(ast, *span) {
@@ -956,12 +958,18 @@ impl<'i> Typer<'i> {
                     // no class table lookup.
                     CallSelf::Unmodelled => (String::new(), DefKind::Instance),
                 };
-                if let Some(answer) = self.source.implicit_self_answer_with_arity(
+                let arg_count = crate::source_index::positional_arg_count(
+                    *args_literal_empty_double_splat_tail,
+                    *args_unknown_correspondence,
+                    args.len(),
+                );
+                if let Some(answer) = self.source.implicit_self_answer_for(
                     self.index,
                     &qual,
                     kind,
                     method,
-                    args.len(),
+                    arg_count,
+                    false,
                 ) {
                     return match answer {
                         crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
@@ -995,11 +1003,21 @@ impl<'i> Typer<'i> {
                 args,
                 block_body,
                 span,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
             } if args.is_empty() && block_body.is_empty() => match ast.get(*recv) {
                 Node::ConstantRead { name, .. } => self
                     .source
-                    .const_singleton_literal_for_call(name, method, args.len())
+                    .const_singleton_literal_for_call(
+                        name,
+                        method,
+                        crate::source_index::positional_arg_count(
+                            *args_literal_empty_double_splat_tail,
+                            *args_unknown_correspondence,
+                            args.len(),
+                        ),
+                    )
                     .or_else(|| self.expr_scalar(ast, pred, seen)),
                 // `self.class.m` inside a `def` — `self.class` is the
                 // enclosing class object itself, so `self.class.off?`
@@ -1020,7 +1038,7 @@ impl<'i> Typer<'i> {
                     match self.call_self(ast, *span) {
                         CallSelf::Instance(q) => self
                             .source
-                            .const_singleton_literal_for_call(&q, method, 0),
+                            .const_singleton_literal_for_call(&q, method, Some(0)),
                         CallSelf::Singleton(_) | CallSelf::Unmodelled => None,
                     }
                     .or_else(|| self.expr_scalar(ast, pred, seen))

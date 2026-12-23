@@ -290,6 +290,11 @@ pub struct AncestryFacts {
     /// or block-written `def self.x`), the reference's possible singleton
     /// slots. A typing read withholds on them.
     pub possible_singletons: Vec<(String, String)>,
+    /// `(owner, method)` foreign singleton definers: `def Const.x` written
+    /// outside `Const`'s body, `Const.define_singleton_method(:x)`, or a
+    /// `Const.singleton_class.class_eval` def — the reference's
+    /// `ENVELOPE_OBJECT_SINGLETON_KIND`.
+    pub object_singleton_definers: Vec<(String, String)>,
     /// Forwardable delegator calls whose side settles to the owner's
     /// SINGLETON surface: `(qualified owner, literal names)` — the
     /// always-singleton `def_single_*` / `single_delegate` spellings, and
@@ -1336,29 +1341,51 @@ struct HookCtx {
     exits: Vec<usize>,
 }
 
-/// Collects the start offsets of `return` / `next` / `break` nodes in a hook
-/// body (the reference's early-exit check in `record_hook_extends`).
-fn collect_hook_exits(node: &PrismNode<'_>) -> Vec<usize> {
-    struct Exits {
-        out: Vec<usize>,
+/// Whether one direct statement of a hook body exits early (the reference's
+/// `exits_early?`): a `return` always leaves the hook; a `next`/`break` only
+/// when not inside a block; a lambda body is not entered.
+fn hook_statement_exits_early(node: &PrismNode<'_>, in_block: bool) -> bool {
+    struct Finder {
+        in_block: bool,
+        found: bool,
     }
-    impl<'pr> Visit<'pr> for Exits {
-        fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
-            self.out.push(node.location().start_offset());
-            ruby_prism::visit_return_node(self, node);
+    impl<'pr> Visit<'pr> for Finder {
+        fn visit_return_node(&mut self, _node: &ruby_prism::ReturnNode<'pr>) {
+            self.found = true;
         }
-        fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
-            self.out.push(node.location().start_offset());
-            ruby_prism::visit_next_node(self, node);
+        fn visit_next_node(&mut self, _node: &ruby_prism::NextNode<'pr>) {
+            if !self.in_block {
+                self.found = true;
+            }
         }
-        fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
-            self.out.push(node.location().start_offset());
-            ruby_prism::visit_break_node(self, node);
+        fn visit_break_node(&mut self, _node: &ruby_prism::BreakNode<'pr>) {
+            if !self.in_block {
+                self.found = true;
+            }
+        }
+        fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let saved = self.in_block;
+            self.in_block = true;
+            ruby_prism::visit_block_node(self, node);
+            self.in_block = saved;
         }
     }
-    let mut e = Exits { out: Vec::new() };
-    e.visit(node);
-    e.out
+    if node.as_return_node().is_some() {
+        return true;
+    }
+    if node.as_next_node().is_some() || node.as_break_node().is_some() {
+        return !in_block;
+    }
+    if node.as_lambda_node().is_some() {
+        return false;
+    }
+    let mut finder = Finder {
+        in_block,
+        found: false,
+    };
+    finder.visit(node);
+    finder.found
 }
 
 /// `concern_body?` + the pending `class_methods` blocks of one module
@@ -2604,11 +2631,27 @@ fn class_methods_def_names(body: &PrismNode<'_>) -> Option<Vec<String>> {
 /// `private :x` name, or a `private def x` wrapper). Nested blocks, classes,
 /// modules, singleton classes and defs are `CONCERN_BLOCK_STOPS`.
 fn class_methods_nonpublic_defs(body: &PrismNode<'_>) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    fn walk(node: &PrismNode<'_>, vis: &mut &'static str, out: &mut Vec<String>) {
+    let mut vis_map: std::collections::HashMap<String, &'static str> =
+        std::collections::HashMap::new();
+    fn names_of(arg: &PrismNode<'_>, out: &mut Vec<String>) {
+        if let Some(arr) = arg.as_array_node() {
+            for el in arr.elements().iter() {
+                if let Some(lit) = super::definitions::literal_symbol_or_string_name(&el) {
+                    out.push(lit);
+                }
+            }
+        } else if let Some(lit) = super::definitions::literal_symbol_or_string_name(arg) {
+            out.push(lit);
+        }
+    }
+    fn walk(
+        node: &PrismNode<'_>,
+        vis: &mut &'static str,
+        map: &mut std::collections::HashMap<String, &'static str>,
+    ) {
         if let Some(def) = node.as_def_node() {
-            if def.receiver().is_none() && *vis != "public" {
-                out.push(constant_string(def.name().as_slice()));
+            if def.receiver().is_none() {
+                map.insert(constant_string(def.name().as_slice()), *vis);
             }
             return;
         }
@@ -2629,24 +2672,25 @@ fn class_methods_nonpublic_defs(body: &PrismNode<'_>) -> Option<Vec<String>> {
                     .arguments()
                     .map(|a| a.arguments().iter().collect())
                     .unwrap_or_default();
+                let target = match name.as_str() {
+                    "private" => "private",
+                    "protected" => "protected",
+                    _ => "public",
+                };
                 if args.is_empty() {
-                    *vis = match name.as_str() {
-                        "private" => "private",
-                        "protected" => "protected",
-                        _ => "public",
-                    };
+                    *vis = target;
                     return;
                 }
-                if matches!(name.as_str(), "private" | "protected") {
-                    for a in &args {
-                        if let Some(d) = a.as_def_node() {
-                            if d.receiver().is_none() {
-                                out.push(constant_string(d.name().as_slice()));
-                            }
-                        } else if let Some(lit) =
-                            super::definitions::literal_symbol_or_string_name(a)
-                        {
-                            out.push(lit);
+                for a in &args {
+                    if let Some(d) = a.as_def_node() {
+                        if d.receiver().is_none() {
+                            map.insert(constant_string(d.name().as_slice()), target);
+                        }
+                    } else {
+                        let mut names = Vec::new();
+                        names_of(a, &mut names);
+                        for lit in names {
+                            map.insert(lit, target);
                         }
                     }
                 }
@@ -2654,11 +2698,17 @@ fn class_methods_nonpublic_defs(body: &PrismNode<'_>) -> Option<Vec<String>> {
             }
         }
         for child in compact_children(node) {
-            walk(&child, vis, out);
+            walk(&child, vis, map);
         }
     }
     let mut vis = "public";
-    walk(body, &mut vis, &mut out);
+    walk(body, &mut vis, &mut vis_map);
+    let mut out: Vec<String> = vis_map
+        .into_iter()
+        .filter(|(_, v)| *v != "public")
+        .map(|(n, _)| n)
+        .collect();
+    out.sort();
     Some(out)
 }
 
@@ -3180,6 +3230,30 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
         // `included` / `inherited` hooks `extend` runs), at any `def` depth.
         let hook = HOOK_DEFS.contains(&name.as_str());
         if self.in_def == 0 {
+            if let Some(receiver) = node.receiver() {
+                if receiver.as_self_node().is_none() {
+                    if let Some(raw) = constant_path::qualified_name_or_nil(&receiver) {
+                        let lexical_self = self.owner().is_some_and(|owner| {
+                            let written = raw.trim_start_matches("::");
+                            owner.iter().any(|o| {
+                                o == written || o.ends_with(&format!("::{written}"))
+                            })
+                        });
+                        if !lexical_self {
+                            let candidates = if constant_path::rooted(&receiver) {
+                                vec![raw]
+                            } else {
+                                self.candidates(&raw)
+                            };
+                            for c in candidates {
+                                self.out
+                                    .object_singleton_definers
+                                    .push((c, name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(owner) = self.owner() {
                 // `def_side`'s singleton arms; a foreign `def X.nil?` records nothing.
                 let lexical_self_const = node
@@ -3334,7 +3408,18 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                 } else {
                     HookExtendKind::Prepended
                 };
-                let exits = node.body().map(|b| collect_hook_exits(&b)).unwrap_or_default();
+                let mut exits = Vec::new();
+                if let Some(body) = node.body() {
+                    if let Some(stmts) = body.as_statements_node() {
+                        for statement in stmts.body().iter() {
+                            if hook_statement_exits_early(&statement, false) {
+                                exits.push(span_key(&statement).0);
+                            }
+                        }
+                    } else if hook_statement_exits_early(&body, false) {
+                        exits.push(span_key(&body).0);
+                    }
+                }
                 self.hook_frames.push(HookCtx {
                     owner: owner.join("::"),
                     hook: hook_kind,
@@ -3792,6 +3877,29 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
                             Some(ForwardableMacroSide::Instance) => extended.instance = true,
                             Some(ForwardableMacroSide::Singleton) => extended.singleton = true,
                             _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if self.in_def == 0 && self.refine_depth == 0 && name == "define_singleton_method" {
+            if let Some(r) = recv.as_ref() {
+                if r.as_self_node().is_none() {
+                    if let Some(raw) = constant_path::qualified_name_or_nil(r) {
+                        if let Some(lit) = args
+                            .first()
+                            .and_then(super::definitions::literal_symbol_or_string_name)
+                        {
+                            let candidates = if constant_path::rooted(r) {
+                                vec![raw]
+                            } else {
+                                self.candidates(&raw)
+                            };
+                            for c in candidates {
+                                self.out
+                                    .object_singleton_definers
+                                    .push((c, lit.clone()));
+                            }
                         }
                     }
                 }

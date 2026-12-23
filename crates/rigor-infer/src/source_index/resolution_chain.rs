@@ -156,8 +156,13 @@ pub(crate) struct AncestryIndex {
     /// `(owner, method)` singleton defs the harvest did not record (a
     /// conditional or block-written `def self.x`).
     possible_singletons: HashSet<(String, String)>,
+    /// Per `(owner, method)`, the files holding a possible singleton def.
+    possible_singleton_files: HashMap<(String, String), HashSet<usize>>,
     /// `(synthetic owner, method)` non-public `class_methods` block defs.
     concern_block_nonpublic: HashSet<(String, String)>,
+    /// `(owner, method)` foreign singleton definers (`def C.x` outside C's
+    /// body, `C.define_singleton_method(:x)`).
+    object_singleton_definers: HashSet<(String, String)>,
 }
 
 /// The `entry::head` probe `eval_constant_receiver_prefix` makes of the
@@ -174,6 +179,7 @@ fn head_probe(candidate: &str, tail: usize) -> &str {
 impl AncestryIndex {
     pub(crate) fn ingest<'a>(
         &mut self,
+        file: usize,
         facts: &AncestryFacts,
         declared: impl Iterator<Item = &'a str>,
     ) {
@@ -229,10 +235,18 @@ impl AncestryIndex {
                     .push(names.clone());
             }
         }
-        self.possible_singletons
-            .extend(facts.possible_singletons.iter().cloned());
+        for (owner, method) in &facts.possible_singletons {
+            self.possible_singletons
+                .insert((owner.clone(), method.clone()));
+            self.possible_singleton_files
+                .entry((owner.clone(), method.clone()))
+                .or_default()
+                .insert(file);
+        }
         self.concern_block_nonpublic
             .extend(facts.concern_block_nonpublic.iter().cloned());
+        self.object_singleton_definers
+            .extend(facts.object_singleton_definers.iter().cloned());
         for raw in &facts.toplevel_includes {
             if !self.toplevel_includes.contains(raw) {
                 self.toplevel_includes.push(raw.clone());
@@ -1906,7 +1920,7 @@ impl SourceIndex {
         if self.singleton_mixin_split(&chain, method, &found.owner) {
             return None;
         }
-        if self.unseen_definer_split(core, &chain, qual, method, &found.owner) {
+        if self.unseen_definer_split(core, &chain, qual, method, &found) {
             return None;
         }
         // `try_singleton_method_inference`'s `degrade_if_overridable` with
@@ -2015,9 +2029,24 @@ impl SourceIndex {
     }
 
     fn singleton_slot_uncertain(&self, owner: &str, method: &str) -> bool {
-        self.ancestry
-            .possible_singletons
-            .contains(&(owner.to_string(), method.to_string()))
+        let key = (owner.to_string(), method.to_string());
+        let possible = if self.ancestry.possible_singletons.contains(&key) {
+            match self.fold_value_files.get(&(
+                owner.to_string(),
+                method.to_string(),
+                DefKind::Singleton,
+            )) {
+                Some(&site_file) => self
+                    .ancestry
+                    .possible_singleton_files
+                    .get(&key)
+                    .is_some_and(|files| files.iter().any(|&f| f <= site_file)),
+                None => true,
+            }
+        } else {
+            false
+        };
+        possible
             || self.contested_slot(owner, method)
             || self.def_node_superseded(owner.rsplit("::").next().unwrap_or(owner), method)
     }
@@ -2134,15 +2163,31 @@ impl SourceIndex {
     /// extends (direct then hook-extended, each expanded through the module's
     /// instance chain), then the written superclass's singleton chain. `None`
     /// where the port cannot settle an order (a cycle, a failed module chain).
-    fn singleton_chain(&self, class: &str) -> Option<SingletonChain> {
-        let mut stack = Vec::new();
-        self.build_singleton_chain(class, &mut stack)
+    fn singleton_chain(&self, class: &str) -> Option<std::sync::Arc<SingletonChain>> {
+        let cache = self
+            .singleton_chains
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.get(class) {
+                return hit.clone();
+            }
+        }
+        let built = self
+            .build_singleton_chain(class, &mut Vec::new(), false)
+            .map(std::sync::Arc::new);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(class.to_string())
+            .or_insert_with(|| built.clone())
+            .clone()
     }
 
     fn build_singleton_chain(
         &self,
         class: &str,
         stack: &mut Vec<String>,
+        hooks_first: bool,
     ) -> Option<SingletonChain> {
         if stack.iter().any(|s| s == class) || stack.len() > CHAIN_LIMIT {
             return None;
@@ -2243,7 +2288,8 @@ impl SourceIndex {
                 listed: Vec::new(),
                 multi_file: false,
             });
-        } else if hook_named.len() > 1 {
+        }
+        if self.hook_plan_unordered(class) {
             marks.push(SingletonMark {
                 node: class.to_string(),
                 kind: SingletonMarkKind::HookOrderUnordered,
@@ -2252,11 +2298,16 @@ impl SourceIndex {
             });
         }
 
-        let all_extends: Vec<(String, String)> = own
+        let own_extends: Vec<(String, String)> = own
             .iter()
             .map(|raw| (class.to_string(), raw.clone()))
-            .chain(hook_named)
             .collect();
+        let hook_extends: Vec<(String, String)> = hook_named;
+        let all_extends: Vec<(String, String)> = if hooks_first {
+            hook_extends.into_iter().chain(own_extends).collect()
+        } else {
+            own_extends.into_iter().chain(hook_extends).collect()
+        };
         for (from, raw) in all_extends {
             let resolved = self.resolve_override_ancestor(&from, &raw);
             let project = resolved.filter(|p| self.known_user(p));
@@ -2296,7 +2347,7 @@ impl SourceIndex {
                     .resolve_override_ancestor(class, raw_sup)
                     .filter(|p| self.known_user(p));
                 if let Some(sup) = resolved {
-                    let sub = self.build_singleton_chain(&sup, stack)?;
+                    let sub = self.build_singleton_chain(&sup, stack, hooks_first)?;
                     let offset = entries.len();
                     for start in sub.level_starts {
                         level_starts.push(offset + start);
@@ -2425,8 +2476,28 @@ impl SourceIndex {
                 return false;
             }
             match side {
-                SingletonSide::Singleton => self.singleton_defines_name(name, "inherited"),
-                SingletonSide::Instance => self.instance_defines_name(name, "inherited"),
+                SingletonSide::Singleton => {
+                    self.fold_defines_singleton(name, "inherited")
+                        || self.ancestry.possible_singletons.contains(&(
+                            name.clone(),
+                            "inherited".to_string(),
+                        ))
+                }
+                SingletonSide::Instance => {
+                    self.fold_defines_instance(name, "inherited")
+                        || self.override_classes.get(name).is_some_and(|e| {
+                            e.methods.contains("inherited")
+                                || e.method_visibilities.contains_key("inherited")
+                        })
+                        || self
+                            .discovered_methods
+                            .get(name)
+                            .is_some_and(|m| m.contains("inherited"))
+                        || self.ancestry.possible.contains(&(
+                            name.clone(),
+                            "inherited".to_string(),
+                        ))
+                }
             }
         })
     }
@@ -2444,6 +2515,9 @@ impl SourceIndex {
             let SingletonEntry::Project { name, side } = entry else {
                 continue;
             };
+            if copies && *side != SingletonSide::Singleton {
+                continue;
+            }
             match side {
                 SingletonSide::Singleton => {
                     if self.fold_defines_singleton(name, method) {
@@ -2459,7 +2533,7 @@ impl SourceIndex {
                     }
                 }
                 SingletonSide::Instance => {
-                    if self.fold_defines_instance(name, method) {
+                    if !copies && self.fold_defines_instance(name, method) {
                         return Some(name.clone());
                     }
                 }
@@ -2468,55 +2542,95 @@ impl SourceIndex {
         None
     }
 
+    /// Whether the reference's `hook_extensions` plan for `class_name` is
+    /// unordered: one hook names more than one module, an include edge is
+    /// unpositioned, or a multi-file class has two or more hook targets.
+    fn hook_plan_unordered(&self, class_name: &str) -> bool {
+        let listed = self.ancestry.include_listed.get(class_name);
+        let mut total_targets = 0usize;
+        for (from, raw) in self.ordered_instance_mixin_edges(class_name) {
+            if mixin_marker(&raw) {
+                continue;
+            }
+            let Some(m) = self.resolve_override_ancestor(&from, &raw) else {
+                continue;
+            };
+            let (included, prepended) = self.hook_edge_kinds(class_name, &raw);
+            let unpositioned = listed.is_some_and(|l| {
+                l.iter().any(|n| {
+                    n == &raw || n == MIXIN_WILDCARD || n == MIXIN_UNNAMED
+                })
+            });
+            let mut modules = 0usize;
+            let mut has_targets = false;
+            if let Some(targets) = self.ancestry.hook_extends.get(&m) {
+                for (kind, t) in targets {
+                    let applies = match kind {
+                        HookExtendKind::Included => included,
+                        HookExtendKind::Prepended => prepended,
+                        HookExtendKind::ConstGet => true,
+                    };
+                    if !applies {
+                        continue;
+                    }
+                    if *kind == HookExtendKind::ConstGet {
+                        if self.const_get_target(&m, t).is_some() {
+                            has_targets = true;
+                            total_targets += 1;
+                        }
+                        continue;
+                    }
+                    has_targets = true;
+                    total_targets += 1;
+                    if t != "<included>" && t != "<prepended>" {
+                        modules += 1;
+                    }
+                }
+            }
+            if has_targets && (modules > 1 || unpositioned) {
+                return true;
+            }
+        }
+        total_targets >= 2
+            && self
+                .ancestry
+                .decl_files
+                .get(class_name)
+                .copied()
+                .unwrap_or(0)
+                >= 2
+    }
+
     /// `singleton_hook_order_split?`: the class's own `extend`s and its
     /// hook-extended modules have no known order; withhold when the two
     /// orders answer differently.
     fn singleton_hook_order_split(
         &self,
         chain: &SingletonChain,
-        _class_name: &str,
+        class_name: &str,
         method: &str,
     ) -> bool {
-        if !chain
+        let has_own = chain
             .marks
             .iter()
-            .any(|m| matches!(m.kind, SingletonMarkKind::HookOrderOwn | SingletonMarkKind::HookOrderUnordered))
-        {
+            .any(|m| m.kind == SingletonMarkKind::HookOrderOwn);
+        let has_unordered = chain
+            .marks
+            .iter()
+            .any(|m| m.kind == SingletonMarkKind::HookOrderUnordered);
+        if !has_own && !has_unordered {
             return false;
         }
-        for mark in &chain.marks {
-            match mark.kind {
-                SingletonMarkKind::HookOrderOwn => {
-                    let own = self.ordered_singleton_extends(&mark.node);
-                    let hook_names: Vec<String> = self
-                        .singleton_hook_targets(&mark.node)
-                        .into_iter()
-                        .filter(|(_, raw)| !mixin_marker(raw))
-                        .filter_map(|(m, raw)| self.resolve_override_ancestor(&m, &raw))
-                        .collect();
-                    let own_ans = own.iter().find_map(|raw| {
-                        let m = self.resolve_override_ancestor(&mark.node, raw)?;
-                        self.fold_defines_instance(&m, method).then_some(m)
-                    });
-                    let hook_ans = hook_names
-                        .iter()
-                        .find(|m| self.fold_defines_instance(m, method))
-                        .cloned();
-                    if own_ans != hook_ans {
-                        return true;
-                    }
-                }
-                SingletonMarkKind::HookOrderUnordered => {
-                    let normal = self.positioned_singleton_definer(chain, method, false);
-                    let copies = self.positioned_singleton_definer(chain, method, true);
-                    if normal != copies {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
+        let answer = self.positioned_singleton_definer(chain, method, false);
+        if has_unordered {
+            let copies = self.positioned_singleton_definer(chain, method, true);
+            return answer != copies;
         }
-        false
+        let Some(alt) = self.build_singleton_chain(class_name, &mut Vec::new(), true) else {
+            return true;
+        };
+        let other = self.positioned_singleton_definer(&alt, method, false);
+        answer != other
     }
 
     /// `singleton_mixin_split?`'s unnamed-extend half: a class with
@@ -2562,12 +2676,20 @@ impl SourceIndex {
         chain: &SingletonChain,
         class_name: &str,
         method: &str,
-        owner: &str,
+        found: &SingletonFound,
     ) -> bool {
+        let owner = &found.owner;
         if self.hidden_hook_definer(chain, class_name, method, owner) {
             return true;
         }
-        self.hook_block_rival(chain, method, owner)
+        if self.hook_block_rival(chain, method, owner) {
+            return true;
+        }
+        found.key_owner != found.owner
+            && self
+                .ancestry
+                .object_singleton_definers
+                .contains(&(found.owner.clone(), method.to_string()))
     }
 
     fn hidden_hook_definer(
@@ -3190,28 +3312,44 @@ impl SourceIndex {
                 continue;
             };
             let (included, prepended) = self.hook_edge_kinds(class_name, &raw);
-            let mut queue: Vec<(String, bool, bool)> = vec![(m, included, prepended)];
-            while let Some((mixin, included, prepended)) = queue.pop() {
-                if !seen_mixins.insert(mixin.clone()) {
+            self.collect_hook_targets_recursive(
+                &m,
+                included,
+                prepended,
+                &mut out,
+                &mut seen_mixins,
+            );
+        }
+        out
+    }
+
+    fn collect_hook_targets_recursive(
+        &self,
+        mixin: &str,
+        included: bool,
+        prepended: bool,
+        out: &mut Vec<(String, String)>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !seen.insert(mixin.to_string()) {
+            return;
+        }
+        self.collect_hook_targets(mixin, included, prepended, out);
+        if self.is_concern(mixin) {
+            for (_, dep_raw) in self.ordered_instance_mixin_edges(mixin) {
+                if mixin_marker(&dep_raw) {
                     continue;
                 }
-                self.collect_hook_targets(&mixin, included, prepended, &mut out);
-                if self.is_concern(&mixin) {
-                    for (_, dep_raw) in self.ordered_instance_mixin_edges(&mixin) {
-                        if mixin_marker(&dep_raw) {
-                            continue;
-                        }
-                        let Some(dep) = self.resolve_override_ancestor(&mixin, &dep_raw) else {
-                            continue;
-                        };
-                        if self.is_concern(&dep) {
-                            queue.push((dep, included, prepended));
-                        }
-                    }
+                let Some(dep) = self.resolve_override_ancestor(mixin, &dep_raw) else {
+                    continue;
+                };
+                if self.is_concern(&dep) {
+                    self.collect_hook_targets_recursive(
+                        &dep, included, prepended, out, seen,
+                    );
                 }
             }
         }
-        out
     }
 
     fn is_concern(&self, q: &str) -> bool {
@@ -3257,6 +3395,9 @@ impl SourceIndex {
         let Some(targets) = self.ancestry.hook_extends.get(mixin) else {
             return;
         };
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        let mut named: Vec<(String, String)> = Vec::new();
+        let mut const_get: Vec<(String, String)> = Vec::new();
         for (kind, t) in targets {
             let applies = match kind {
                 HookExtendKind::Included => included,
@@ -3273,7 +3414,7 @@ impl SourceIndex {
                     } else {
                         format!("::{found}")
                     };
-                    out.push((mixin.to_string(), raw));
+                    const_get.push((mixin.to_string(), raw));
                 }
                 continue;
             }
@@ -3285,8 +3426,18 @@ impl SourceIndex {
             let resolved = own
                 .filter(|own| self.known_user(own))
                 .unwrap_or_else(|| t.clone());
-            out.push((mixin.to_string(), resolved));
+            let pair = (mixin.to_string(), resolved);
+            if t == "<included>" || t == "<prepended>" {
+                blocks.push(pair);
+            } else {
+                named.push(pair);
+            }
         }
+        // The reference's `hook_targets` puts hook-block modules first, then
+        // named modules, then the concern's `ClassMethods` const_get.
+        out.extend(blocks);
+        out.extend(named);
+        out.extend(const_get);
     }
 
     /// The hooks an instance-side edge of `owner` to `raw` runs: `included`

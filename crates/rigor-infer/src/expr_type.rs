@@ -458,6 +458,8 @@ impl<'i> Typer<'i> {
                 safe_nav,
                 args_plain_positional,
                 args_static_kwhash_tail,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
             } => {
                 let (
@@ -472,6 +474,8 @@ impl<'i> Typer<'i> {
                     safe_nav,
                     args_plain_positional,
                     args_static_kwhash_tail,
+                    args_literal_empty_double_splat_tail,
+                    args_unknown_correspondence,
                 ) = (
                     *r,
                     method.clone(),
@@ -484,6 +488,8 @@ impl<'i> Typer<'i> {
                     *safe_nav,
                     *args_plain_positional,
                     *args_static_kwhash_tail,
+                    *args_literal_empty_double_splat_tail,
+                    *args_unknown_correspondence,
                 );
                 if has_block {
                     // Issue #479: `"a".concat("b") { }` — the reference's
@@ -564,6 +570,8 @@ impl<'i> Typer<'i> {
                                 &args,
                                 args_plain_positional,
                                 args_static_kwhash_tail,
+                                args_literal_empty_double_splat_tail,
+                                args_unknown_correspondence,
                                 has_block,
                                 env,
                                 interner,
@@ -597,6 +605,8 @@ impl<'i> Typer<'i> {
                             &args,
                             args_plain_positional,
                             args_static_kwhash_tail,
+                            args_literal_empty_double_splat_tail,
+                            args_unknown_correspondence,
                             has_block,
                             env,
                             interner,
@@ -610,6 +620,8 @@ impl<'i> Typer<'i> {
                         &args,
                         args_plain_positional,
                         args_static_kwhash_tail,
+                        args_literal_empty_double_splat_tail,
+                        args_unknown_correspondence,
                         has_block,
                         env,
                         interner,
@@ -997,7 +1009,20 @@ impl<'i> Typer<'i> {
                 // `Integer | nil` and stays silent downstream. `||=` keeps the
                 // write-value read (#178): `narrow_truthy` is sound on it.
                 let current = if matches!(compound, Compound::And) {
-                    self.type_call(ast, r, &read_name, &[], true, false, false, env, interner, None)
+                    self.type_call(
+                        ast,
+                        r,
+                        &read_name,
+                        &[],
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        env,
+                        interner,
+                        None,
+                    )
                 } else {
                     self.type_call_for_write_value(ast, r, &read_name, &[], env, interner)
                 };

@@ -1661,6 +1661,217 @@ fn project_sig_singleton_return_outranks_extend_self_literal_fold() {
     assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "{diags:?}");
 }
 
+/// rigor-rs#1304 review round 1: the hook-order split compares the whole
+/// chain in both orders, so an unrelated `extend` never withholds when both
+/// orders answer alike, and only a genuine competing definer does.
+#[test]
+fn singleton_hook_order_split_compares_whole_chain_in_both_orders() {
+    let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
+        (
+            "concern + unrelated extend folds",
+            "module Searchable\n  extend ActiveSupport::Concern\n  class_methods do\n    def searchable? = true\n  end\nend\nclass Post\n  extend Forwardable\n  include Searchable\n  def self.lookup(q)\n    index = \"posts\" if searchable?\n    index.upcase\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "own def + both folds own",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule Z\n  def helper = false\nend\nclass Foo\n  include A\n  extend Z\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "child override folds own",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule Z\n  def helper = false\nend\nclass Base\n  include A\n  extend Z\nend\nclass Foo < Base\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "both really compete withholds",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule Z\n  def helper = false\nend\nclass Foo\n  include A\n  extend Z\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "true positive flow.always-raises survives unrelated extend",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def width = 0\n  end\nend\nclass Foo\n  extend Forwardable\n  include A\n  def self.m\n    1 / width\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_RAISES,
+            None,
+        ),
+    ];
+    for (label, src, rule, msg) in cases {
+        let diags = run(src.as_bytes());
+        let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+        if let Some(msg) = msg {
+            assert!(diags[0].message.contains(msg), "{label}: {:?}", diags[0].message);
+        }
+    }
+}
+
+/// rigor-rs#1304 review round 1: arity is checked against the site that
+/// supplied the folded value; hook target ordering is nearest-first and puts
+/// hook-block/extension targets ahead of ClassMethods; a foreign `def C.x`
+/// behind an extends-fold copy withholds.
+#[test]
+fn singleton_review_round1_regressions() {
+    let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
+        (
+            "arity follows the supplying last site",
+            "class Foo\n  def helper = true\n  def helper(x) = false\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "singleton arity follows the supplying last site",
+            "class Foo\n  def self.helper = true\n  def self.helper(x) = false\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "concern dependencies include D then E -> E nearer",
+            "module D\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule E\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = false\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include D\n  include E\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always falsey"),
+        ),
+        (
+            "concern dependencies include E then D -> D nearer",
+            "module D\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule E\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = false\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include E\n  include D\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "concern dependencies include D, E -> D first",
+            "module D\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule E\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = false\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include D, E\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "included block def ahead of class_methods",
+            "module M\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\n  included do\n    def self.helper = false\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always falsey"),
+        ),
+        (
+            "included extend Q ahead of class_methods",
+            "module Q\n  def helper = false\nend\nmodule M\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\n  included do\n    extend Q\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always falsey"),
+        ),
+        (
+            "two extends from one hook withhold",
+            "module P\n  def helper = true\nend\nmodule Q\n  def helper = false\nend\nmodule M\n  def self.included(base)\n    base.extend P\n    base.extend Q\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "two extends in one hook call withhold",
+            "module P\n  def helper = true\nend\nmodule Q\n  def helper = false\nend\nmodule M\n  def self.included(base)\n    base.extend P, Q\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "foreign def Foo.helper behind extends copy",
+            "module A\n  def helper = true\nend\nclass Foo\n  extend A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\ndef Foo.helper = false\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "foreign def inside another class behind copy",
+            "module A\n  def helper = true\nend\nclass Foo\n  extend A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass Other\n  def Foo.helper = false\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "define_singleton_method behind extends copy",
+            "module A\n  def helper = true\nend\nclass Foo\n  extend A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nFoo.define_singleton_method(:helper) { false }\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "next inside block does not open hook",
+            "module M\n  def self.included(base)\n    [1].each { |x| next if x }\n    base.extend CM\n  end\n  module CM\n    def helper = true\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "return inside lambda does not open hook",
+            "module M\n  def self.included(base)\n    -> { return }.call\n    base.extend CM\n  end\n  module CM\n    def helper = true\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "explicit splat call binds",
+            "module Foo\n  def self.helper(x) = true\n  def self.m(xs)\n    y = 1 if Foo.helper(*xs)\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "explicit double-splat call binds",
+            "module Foo\n  def self.helper(x) = true\n  def self.m(**kw)\n    y = 1 if Foo.helper(**kw)\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "explicit literal empty double-splat binds zero args",
+            "module Foo\n  def self.helper = true\n  def self.m\n    y = 1 if Foo.helper(**{})\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "class_methods private then public",
+            "module M\n  extend ActiveSupport::Concern\n  class_methods do\n    private\n    def helper = true\n    public :helper\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "class << self empty then literal folds literal",
+            "module V\n  class << self\n    def x; end\n    def x = 1\n  end\n  def self.m\n    y = 1 if x\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "class << self literal then empty declines",
+            "module V\n  class << self\n    def x = 1\n    def x; end\n  end\n  def self.m\n    y = 1 if x\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "define_singleton_method inherited is not an inherited def",
+            "class Base\n  extend self\n  def helper = true\n  define_singleton_method(:inherited) { |sub| }\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+    ];
+    for (label, src, rule, msg) in cases {
+        let diags = run(src.as_bytes());
+        let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+        if let Some(msg) = msg {
+            assert!(diags[0].message.contains(msg), "{label}: {:?}", diags[0].message);
+        }
+    }
+}
+
+/// rigor-rs#1304 review round 1: across files a later empty or conditional
+/// singleton `def` does not replace the first file's literal.
+#[test]
+fn singleton_cross_file_empty_or_conditional_second_def_keeps_fold() {
+    let a = lower(&parse(
+        b"module V\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n",
+    ));
+    let b_empty = lower(&parse(b"module V\n  def self.helper; end\nend\n"));
+    let b_cond = lower(&parse(b"module V\n  def self.helper = false if $x\nend\n"));
+    let index = CoreIndex::new();
+    for (label, second) in [("empty", &b_empty), ("conditional", &b_cond)] {
+        let source = rigor_infer::SourceIndex::build_project(&[&a, second], &index);
+        let ids: Vec<_> = analyze_with_source(&a, &mut Interner::new(), &index, &source)
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "{label}");
+    }
+}
+
 /// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
 /// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
 /// also listed in the (set-shaped) `includes` table, so a module both included

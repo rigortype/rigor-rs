@@ -11,7 +11,7 @@ use super::{
     collect_declared_names, collect_literal_constants, collect_meta_new_writes,
     collect_override_classes, def_root_cx, qualify, DefKind,
     file_orphan_defs, infer_method_returns, invert_definers, mutated_constant_names, walk_defs,
-    walk_fold_defs, ConstLit, DefTables, FileDefs, FoldDefs, FoldSite, Harvest, HarvestedClass,
+    walk_fold_defs, ConstLit, DefTables, FileDefs, FoldDefs, FoldSite, FoldTail, Harvest, HarvestedClass,
     HarvestedFoldDef, SourceIndex, WrittenChain,
 };
 
@@ -465,6 +465,7 @@ impl SourceIndex {
             let h = h.borrow();
             let facts = ast.ancestry_facts();
             idx.ancestry.ingest(
+                file,
                 facts,
                 h.override_classes.iter().map(|oc| oc.qualified.as_str()),
             );
@@ -913,12 +914,14 @@ impl SourceIndex {
             }
         }
         idx.definers = invert_definers(&defs);
-        for (h, _) in files {
+        for (file, (h, _)) in files.iter().enumerate() {
             for d in &h.borrow().fold_defs {
-                idx.fold_arities
-                    .entry((d.owner.clone(), d.method.clone(), d.kind))
-                    .or_default()
-                    .push(d.arity);
+                if matches!(d.tail, FoldTail::Decline) {
+                    continue;
+                }
+                let key = (d.owner.clone(), d.method.clone(), d.kind);
+                idx.fold_arities.insert(key.clone(), d.arity);
+                idx.fold_value_files.insert(key, file);
             }
         }
         idx.literal_returns = idx.compute_literal_returns(core, &defs);

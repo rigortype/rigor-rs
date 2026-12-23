@@ -52,7 +52,7 @@ pub(crate) enum FoldExpr {
     /// A block-free implicit-self call (`read_only?`). The call's positional
     /// argument COUNT is captured for the binding check; argument values are
     /// deliberately not: the fold is param-INDEPENDENT.
-    SelfCall { method: String, arg_count: usize },
+    SelfCall { method: String, arg_count: Option<usize> },
     /// A block-free, arg-free call on a non-empty `ConstantRead` receiver
     /// (`Gitlab::Database.read_only?`) — an OWN-CLASS singleton project call.
     /// `owner` already has the `::` prefix stripped, exactly as `fold_expr` did.
@@ -104,6 +104,24 @@ pub(crate) fn rbs_known(core: &CoreIndex, name: &str) -> bool {
         || core.is_qualified_project_sig_class(name)
 }
 
+/// The positional argument count a call site contributes to the fold's
+/// binding check, or `None` when the correspondence is unknown (`*xs`,
+/// `**kw`): the reference binds such a call without positional
+/// correspondence. A literal empty `**{}` tail is no argument at all.
+pub(crate) fn positional_arg_count(
+    literal_empty_double_splat_tail: bool,
+    unknown_correspondence: bool,
+    arg_len: usize,
+) -> Option<usize> {
+    if unknown_correspondence {
+        None
+    } else if literal_empty_double_splat_tail {
+        Some(arg_len.saturating_sub(1))
+    } else {
+        Some(arg_len)
+    }
+}
+
 impl SourceIndex {
     /// ADR-0038 interprocedural literal-tail fold — the folded scalar literal a
     /// `Const.method` SINGLETON call yields, or `None` to decline (Dynamic,
@@ -126,17 +144,19 @@ impl SourceIndex {
         &self,
         receiver_name: &str,
         method: &str,
-        arg_count: usize,
+        arg_count: Option<usize>,
     ) -> Option<Scalar> {
         let owner = receiver_name.strip_prefix("::").unwrap_or(receiver_name);
-        if !self.fold_arity_ok(owner, method, DefKind::Singleton, arg_count) {
-            return None;
+        if let Some(arg_count) = arg_count {
+            if !self.fold_arity_ok(owner, method, DefKind::Singleton, arg_count) {
+                return None;
+            }
         }
         self.const_singleton_literal(receiver_name, method)
     }
 
-    /// Whether every harvested fold site of `(owner, method, kind)` accepts
-    /// `arg_count` positional arguments.
+    /// Whether the site that supplied the folded value of `(owner, method,
+    /// kind)` accepts `arg_count` positional arguments.
     pub(crate) fn fold_arity_ok(
         &self,
         owner: &str,
@@ -144,15 +164,13 @@ impl SourceIndex {
         kind: DefKind,
         arg_count: usize,
     ) -> bool {
-        let Some(ranges) = self
+        let Some((lo, hi)) = self
             .fold_arities
             .get(&(owner.to_string(), method.to_string(), kind))
         else {
             return true;
         };
-        ranges
-            .iter()
-            .any(|(lo, hi)| arg_count >= *lo && arg_count <= *hi)
+        arg_count >= *lo && arg_count <= *hi
     }
 
     /// ADR-0038 interprocedural literal-tail fold — the folded scalar literal an
@@ -588,8 +606,9 @@ impl SourceIndex {
         // the reference's def table's last writer); across files a
         // disagreement is load order the port declines.
         let last_file = sites.last()?.file;
+        let has_decline = sites.iter().any(|s| matches!(s.tail, FoldTail::Decline));
         if sites.iter().all(|s| s.file == last_file)
-            && sites.iter().all(|s| !s.from_singleton_class)
+            && (sites.iter().all(|s| !s.from_singleton_class) || has_decline)
         {
             let site = sites.last()?;
             if site.has_explicit_return {
@@ -606,8 +625,17 @@ impl SourceIndex {
                 closures,
             );
         }
+        // Across files a singleton def's later empty `def` does not replace
+        // the first file's literal (the reference folds it); a later-file
+        // literal disagreement still declines below.
         let mut acc: Option<Scalar> = None;
-        for site in sites {
+        for (index, site) in sites.iter().enumerate() {
+            if key.2 == DefKind::Singleton
+                && index > 0
+                && matches!(site.tail, FoldTail::Decline)
+            {
+                continue;
+            }
             if site.has_explicit_return {
                 return None;
             }
@@ -674,8 +702,10 @@ impl SourceIndex {
                         (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance)
                     }
                 };
-                if !self.fold_arity_ok(&owner, method, kind, *arg_count) {
-                    return None;
+                if let Some(arg_count) = arg_count {
+                    if !self.fold_arity_ok(&owner, method, kind, *arg_count) {
+                        return None;
+                    }
                 }
                 self.resolve_fold_key(core, &(owner, method.clone(), kind), defs, memo, visiting, closures)
             }
@@ -2400,9 +2430,22 @@ fn capture_fold_tail(ast: &LoweredAst, node_id: NodeId, depth: usize) -> FoldTai
         Node::NilLit { .. } => FoldExpr::Scalar(Scalar::Nil),
         Node::TrueLit { .. } => FoldExpr::Scalar(Scalar::Bool(true)),
         Node::FalseLit { .. } => FoldExpr::Scalar(Scalar::Bool(false)),
-        Node::Call { receiver: None, method, args, block_body, .. } if block_body.is_empty() => {
-            FoldExpr::SelfCall { method: method.clone(), arg_count: args.len() }
-        }
+        Node::Call {
+            receiver: None,
+            method,
+            args,
+            block_body,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
+            ..
+        } if block_body.is_empty() => FoldExpr::SelfCall {
+            method: method.clone(),
+            arg_count: positional_arg_count(
+                *args_literal_empty_double_splat_tail,
+                *args_unknown_correspondence,
+                args.len(),
+            ),
+        },
         Node::Call { receiver: Some(r), method, args, block_body, .. }
             if block_body.is_empty() =>
         {
