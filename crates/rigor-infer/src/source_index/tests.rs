@@ -2632,6 +2632,153 @@ fn residual_hook_evidence_forms_issue_1303() {
 }
 
 #[test]
+fn residual_hook_evidence_forms_issue_1315() {
+    // rigor-rs#1315: `RefineSelf`'s method-body `here` (`parent.instance ==
+    // CLASS`) for a `define_method` block inside a class's `class << self`,
+    // `def self.x` filed on an `instance_eval` receiver, and the lenient
+    // `singleton_receiver_constant_name` render for `class << self::Q` /
+    // `class << foo::Q` all open the mixin surface, as on the reference.
+    let core = CoreIndex::new();
+    let rows: &[(&str, &[u8])] = &[
+        (
+            "refine in define_method inside class << self",
+            b"module Q; end\nclass C\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in self.define_method inside class << self",
+            b"module Q; end\nclass C\n  class << self\n    self.define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in define_method inside class_eval in class << self",
+            b"module Q; end\nclass C\n  class << self\n    class_eval { define_method(:y) { refine(Integer) { def Q.included(b); end } } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine define_singleton_method in define_method inside class << self",
+            b"module Q; end\nclass C\n  class << self\n    define_method(:y) { refine(Integer) { Q.define_singleton_method(:included) { |b| } } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in define_method inside Class.new class << self",
+            b"module Q; end\nClass.new do\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in define_method inside Struct.new class << self",
+            b"module Q; end\nStruct.new(:x) do\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in define_method inside Data.define class << self",
+            b"module Q; end\nData.define(:x) do\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "refine in define_method inside nested class << self in module",
+            b"module Q; end\nmodule M\n  class << self\n    class << self\n      define_method(:y) { refine(Integer) { def Q.included(b); end } }\n    end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.instance_eval def self.included",
+            b"module Q; end\nQ.instance_eval { def self.included(b); end }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Q.instance_exec def self.included",
+            b"module Q; end\nQ.instance_exec { def self.included(b); end }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "instance_eval def self.included inside Q",
+            b"module Q\n  instance_eval { def self.included(b); end }\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self::Q def included inside module N",
+            b"module Q; end\nmodule N\n  class << self::Q\n    def included(b); end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self::Q def included resolves declared N::Q",
+            b"module N\n  module Q; end\n  class << self::Q\n    def included(b); end\n  end\nend\nclass Integer\n  include N::Q\nend\n",
+        ),
+        (
+            "class << foo::Q def included inside module N",
+            b"module Q; end\nmodule N\n  foo = 1\n  class << foo::Q\n    def included(b); end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << ::Q def included inside module N",
+            b"module Q; end\nmodule N\n  class << ::Q\n    def included(b); end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self::Q define_singleton_method included",
+            b"module Q; end\nmodule N\n  class << self::Q\n    define_singleton_method(:included) { |b| }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << foo::Q alias included",
+            b"module Q; end\nmodule N\n  foo = 1\n  class << foo::Q\n    alias included x\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+    ];
+    for (label, src) in rows {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance surface must open for {label}"
+        );
+    }
+
+    // The String includer in the regression shape opens String's surface too.
+    let (_s, string_idx) = build_one(
+        b"module Q; end\nclass C\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass String\n  include Q\nend\n",
+        &core,
+    );
+    assert!(string_idx.core_ancestor_may_answer(&core, "String", "zzz"));
+
+    // Must-still-fire controls: module `class << self` is NOT a class's
+    // instance side, non-hook names are not evidence, and unnameable
+    // receivers keep firing.
+    let controls: &[(&str, &[u8])] = &[
+        (
+            "module class << self define_method refine",
+            b"module Q; end\nmodule M\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "Module.new class << self define_method refine",
+            b"module Q; end\nModule.new do\n  class << self\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self define_method non-hook def",
+            b"module Q; end\nclass C\n  class << self\n    define_method(:y) { refine(Integer) { def Q.method_added(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self define_method receiverless hook def",
+            b"module Q; end\nclass C\n  class << self\n    define_method(:y) { refine(Integer) { def included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << other define_method refine",
+            b"module Q; end\nclass C\n  o = Object.new\n  class << o\n    define_method(:y) { refine(Integer) { def Q.included(b); end } }\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "instance_eval def self.method_added",
+            b"module Q; end\nQ.instance_eval { def self.method_added(b); end }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "instance_eval def method_added",
+            b"module Q; end\nQ.instance_eval { def method_added(b); end }\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << self::Q non-hook def",
+            b"module Q; end\nmodule N\n  class << self::Q\n    def method_added(b); end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << foo::Q non-hook def",
+            b"module Q; end\nmodule N\n  foo = 1\n  class << foo::Q\n    def method_added(b); end\n  end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+        (
+            "class << obj def included",
+            b"module Q; end\no = Object.new\nclass << o\n  def included(b); end\nend\nclass Integer\n  include Q\nend\n",
+        ),
+    ];
+    for (label, src) in controls {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            !idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance control must keep firing: {label}"
+        );
+    }
+}
+
+#[test]
 fn singleton_mixin_chain_limit_counts_the_root_entry() {
     // `extends_answer?`'s singleton chain roots at the class object itself:
     // `Comparable`'s singleton entry plus 100 modules truncates.
