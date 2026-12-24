@@ -3524,3 +3524,443 @@ fn failed_nested_twins_do_not_fail_top_level_singleton_base() {
     assert!(!idx.class_has_singleton_method("Integer", "zork"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1375 N3: the implicit `Object` self-type is pre-imported through
+/// RBS's `define_instance` (Object's own members and includes, without
+/// `BasicObject`). A module with no written self-type still builds its own
+/// aliases against `build_instance(Object)`, so `alias a __id__` on the module
+/// itself builds; only a self-type chain whose `build_instance` surface lacks
+/// `BasicObject` fails (`module A : M; alias a instance_exec`), as does
+/// reopening `Object` with an alias that needs `BasicObject` (every implicit
+/// `Object` module fails its own build, while classes including it build).
+#[test]
+fn implicit_object_self_type_alias_failure_follows_define_instance() {
+    let src = "\
+module M
+end
+module AExec : M
+  alias a instance_exec
+  def self.y: () -> String
+end
+module APuts : M
+  alias a puts
+  def self.y: () -> String
+end
+module AToS : M
+  alias a to_s
+  def self.y: () -> String
+end
+module AId : M
+  alias a __id__
+  def self.y: () -> String
+end
+module ImplicitId
+  alias a __id__
+  def self.y: () -> String
+end
+module ImplicitPuts
+  alias a puts
+  def self.y: () -> String
+end
+module ExplicitObject : Object
+  alias a __id__
+  def self.y: () -> String
+end
+";
+    let (idx, dir) = load("implicit_object_self_type", src);
+    for failed in ["AExec", "AId"] {
+        assert!(idx.class_has_method(failed, "zork"), "{failed}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method(failed, "zork"),
+            "{failed}: singleton must decline"
+        );
+        assert_eq!(idx.singleton_method_return(failed, "y"), None, "{failed}");
+    }
+    // Controls: `puts` (Kernel) and `to_s` (Object) are on Object's
+    // define_instance surface; a module's OWN alias resolves through the full
+    // `build_instance(Object)` self-type methods, BasicObject included.
+    for built in ["APuts", "AToS", "ImplicitId", "ImplicitPuts", "ExplicitObject"] {
+        assert!(!idx.class_has_method(built, "zork"), "{built}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(built, "zork"),
+            "{built}: singleton witnesses"
+        );
+        assert_eq!(
+            idx.singleton_method_return(built, "y"),
+            Some("String"),
+            "{built}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // N3 form 2: reopening Object with a BasicObject alias fails the implicit
+    // Object self-type pre-import of every module, but classes that include
+    // or extend such a module keep building.
+    let (idx, dir) = load(
+        "implicit_object_reopened_alias",
+        "class Object\n  alias my_id __id__\nend\n\
+         module A\n  def self.y: () -> String\nend\n\
+         class C\n  include A\n  def self.y: () -> String\n  def i: () -> String\nend\n\
+         class CE\n  extend A\n  def self.y: () -> String\n  def i: () -> String\nend\n\
+         class Plain\n  def self.y: () -> String\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("A", "zork"));
+    assert!(idx.class_has_singleton_method("A", "zork"));
+    for built in ["C", "CE", "Plain"] {
+        assert!(!idx.class_has_method(built, "zork"), "{built}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(built, "zork"),
+            "{built}: singleton witnesses"
+        );
+        assert_eq!(idx.method_return(built, "i"), Some("String"), "{built}");
+        assert_eq!(idx.singleton_method_return(built, "y"), Some("String"), "{built}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1375 N4/N5: a self-type class is pre-imported through
+/// `define_instance` without its superclass. Its own aliases and
+/// overloading-only instance methods therefore must resolve inside its
+/// `define_instance` surface; `Integer`, `Float` and `Enumerator::Lazy` fail
+/// that way (derived from their bundled RBS), while `String`, `Array`,
+/// `Comparable` and `Hash` build. An overload-only method in the self-type
+/// class (`U < BB`) builds `U` and fails only modules self-typed on it.
+#[test]
+fn core_self_type_aliases_and_overloads_fail_only_self_typed_module() {
+    let src = "\
+module AInt : Integer
+  def self.y: () -> String
+end
+module AFloat : Float
+  def self.y: () -> String
+end
+module ALazy : Enumerator::Lazy[Integer, void]
+  def self.y: () -> String
+end
+module AString : String
+  def self.y: () -> String
+end
+module AArray : Array[Integer]
+  def self.y: () -> String
+end
+module AComparable : Comparable
+  def self.y: () -> String
+end
+module AHash : Hash[Symbol, Integer]
+  def self.y: () -> String
+end
+class BB
+  def foo: () -> String
+end
+class U < BB
+  def foo: (Integer) -> String | ...
+end
+module AOver : U
+  def self.y: () -> String
+end
+module BOver : U
+  def self.y: () -> String
+end
+class C
+  include AOver
+  def self.y: () -> String
+  def i: () -> String
+end
+class CE
+  extend AOver
+  def self.y: () -> String
+  def i: () -> String
+end
+";
+    let (idx, dir) = load("core_self_type_preimport", src);
+    for failed in ["AInt", "AFloat", "ALazy", "AOver", "BOver"] {
+        assert!(idx.class_has_method(failed, "zork"), "{failed}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method(failed, "zork"),
+            "{failed}: singleton must decline"
+        );
+        assert_eq!(idx.singleton_method_return(failed, "y"), None, "{failed}");
+    }
+    for built in ["AString", "AArray", "AComparable", "AHash"] {
+        assert!(!idx.class_has_method(built, "zork"), "{built}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(built, "zork"),
+            "{built}: singleton witnesses"
+        );
+        assert_eq!(
+            idx.singleton_method_return(built, "y"),
+            Some("String"),
+            "{built}"
+        );
+    }
+    // U itself builds through its BB superclass; the includer / extender of
+    // the failing self-typed module build too.
+    for built in ["U", "BB", "C", "CE"] {
+        assert!(!idx.class_has_method(built, "zork"), "{built}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(built, "zork"),
+            "{built}: singleton witnesses"
+        );
+    }
+    assert_eq!(idx.method_return("C", "i"), Some("String"));
+    assert_eq!(idx.singleton_method_return("CE", "y"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1375 N6: a self-type or include written through a class/module
+/// alias resolves to the alias TARGET (not its leaf), so failures propagate to
+/// the module, its include/prepend/subclass/two-step-includer and the
+/// `extend`er's singleton side. Two aliases sharing the leaf `U2` resolve by
+/// their own namespaces. Valid aliases keep building.
+#[test]
+fn self_type_alias_names_propagate_through_class_and_module_aliases() {
+    let src = "\
+class U
+  alias a nope
+end
+class U2 = U
+module A : U2
+  def self.y: () -> String
+end
+class C
+  include A
+  def self.y: () -> String
+  def i: () -> String
+end
+class CP
+  prepend A
+  def self.y: () -> String
+  def i: () -> String
+end
+class CS < C
+  def self.y: () -> String
+  def i: () -> String
+end
+class CE
+  extend A
+  def self.y: () -> String
+  def i: () -> String
+end
+module B0 : U
+end
+module B = B0
+class D
+  include B
+  def self.y: () -> String
+  def i: () -> String
+end
+class DP
+  prepend B
+  def self.y: () -> String
+  def i: () -> String
+end
+class DS < D
+  def self.y: () -> String
+  def i: () -> String
+end
+class DE
+  extend B
+  def self.y: () -> String
+  def i: () -> String
+end
+module B2
+  include B
+end
+class DB2
+  include B2
+  def self.y: () -> String
+  def i: () -> String
+end
+class Good
+  def m: () -> String
+end
+class GoodAlias = Good
+module AGood : GoodAlias
+  def self.y: () -> String
+end
+module BGood
+  def m: () -> String
+end
+module BGoodAlias = BGood
+class CGood
+  include BGoodAlias
+  def self.y: () -> String
+  def i: () -> String
+end
+module N1
+  class Good2
+    def m: () -> String
+  end
+  class U2 = Good2
+end
+module N2
+  class U3
+    alias a nope
+  end
+  class U2 = U3
+end
+module AN1 : N1::U2
+  def self.y: () -> String
+end
+module AN2 : N2::U2
+  def self.y: () -> String
+end
+";
+    let (idx, dir) = load("self_type_alias_names", src);
+    for failed in ["A", "B0", "B2", "C", "CP", "CS", "D", "DP", "DS", "DB2", "AN2"] {
+        assert!(idx.class_has_method(failed, "zork"), "{failed}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method(failed, "zork"),
+            "{failed}: singleton must decline"
+        );
+    }
+    // `extend` takes only the singleton side down; the class instance builds.
+    for (class, extendee) in [("CE", "A"), ("DE", "B")] {
+        assert!(!idx.class_has_method(class, "zork"), "{class} (extends {extendee}) instance witnesses");
+        assert!(idx.class_has_singleton_method(class, "zork"), "{class}: singleton must decline");
+        assert_eq!(idx.method_return(class, "i"), Some("String"), "{class}");
+        assert_eq!(idx.singleton_method_return(class, "y"), None, "{class}");
+    }
+    // Valid class/module aliases keep their returns (their absence witness on
+    // the alias receiver is the pre-existing #1374 N8 coverage gap).
+    assert_eq!(idx.method_return("CGood", "i"), Some("String"));
+    assert_eq!(idx.singleton_method_return("CGood", "y"), Some("String"));
+    assert_eq!(idx.singleton_method_return("AGood", "y"), Some("String"));
+    assert_eq!(idx.singleton_method_return("AN1", "y"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1375 N7: an unknown interface among a module's self-types fails
+/// the module (`NoSelfTypeFoundError`), its includers/prependers/subclasses
+/// and the `extend`er's singleton side. A known interface control and an
+/// unrelated class still build; a module whose other self-type's alias fails
+/// in the pre-import also fails, while its includer builds.
+#[test]
+fn unknown_interface_among_self_types_fails_module_and_includers() {
+    let src = "\
+class U
+  alias a puts
+end
+module A : U, _Nope
+  def self.y: () -> String
+end
+class C
+  include A
+  def self.y: () -> String
+  def i: () -> String
+end
+class CE
+  extend A
+  def self.y: () -> String
+  def i: () -> String
+end
+interface _Known
+  def q: () -> String
+end
+module A2 : U, _Known
+  def self.y: () -> String
+end
+class C2
+  include A2
+  def self.y: () -> String
+  def i: () -> String
+end
+module A3 : _Known
+  def self.y: () -> String
+end
+class Ctl
+  def self.y: () -> String
+  def i: () -> String
+end
+";
+    let (idx, dir) = load("unknown_self_type_interface", src);
+    for failed in ["A", "C", "A2"] {
+        assert!(idx.class_has_method(failed, "zork"), "{failed}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method(failed, "zork"),
+            "{failed}: singleton must decline"
+        );
+        assert_eq!(idx.singleton_method_return(failed, "y"), None, "{failed}");
+    }
+    // CE extends A: only the singleton side fails.
+    assert!(!idx.class_has_method("CE", "zork"));
+    assert!(idx.class_has_singleton_method("CE", "zork"));
+    assert_eq!(idx.method_return("CE", "i"), Some("String"));
+    assert_eq!(idx.singleton_method_return("CE", "y"), None);
+    // C2 includes A2: A2's pre-import failure is not inherited by an includer.
+    for built in ["C2", "A3", "Ctl"] {
+        assert!(!idx.class_has_method(built, "zork"), "{built}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(built, "zork"),
+            "{built}: singleton witnesses"
+        );
+        assert_eq!(idx.singleton_method_return(built, "y"), Some("String"), "{built}");
+    }
+    assert_eq!(idx.method_return("C2", "i"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1375 must-still-fire controls from the #1370 body: a resolvable
+/// alias on the self-type class, a self-type-provided original (`Comparable#<`)
+/// and an unrelated class all keep witnessing absence on both sides.
+#[test]
+fn self_type_preimport_controls_still_fire() {
+    let src = "\
+class U
+  def real_method: () -> String
+  alias a real_method
+end
+module A : U
+  def self.y: () -> String
+end
+class CA
+  include A
+  def self.y: () -> String
+  def i: () -> String
+end
+module M5 : Comparable
+  alias a <
+end
+class U5
+  include M5
+end
+module A5 : U5
+  def self.y: () -> String
+end
+class CA5
+  include A5
+  def self.y: () -> String
+  def i: () -> String
+end
+class Ctl
+  def self.y: () -> String
+  def i: () -> String
+end
+";
+    let (idx, dir) = load("self_type_preimport_controls", src);
+    for (q, m) in [
+        ("A", "y"),
+        ("A5", "y"),
+        ("CA", "y"),
+        ("CA", "i"),
+        ("CA5", "y"),
+        ("CA5", "i"),
+        ("Ctl", "y"),
+        ("Ctl", "i"),
+    ] {
+        let present = if m == "y" {
+            idx.singleton_method_return(q, m) == Some("String")
+        } else {
+            idx.method_return(q, m) == Some("String")
+        };
+        assert!(present, "{q}.{m} must resolve");
+    }
+    for q in ["A", "A5", "CA", "CA5", "Ctl"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton witnesses"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
