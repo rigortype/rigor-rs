@@ -106,6 +106,88 @@ fn bool_intersection_return_truthiness_1312() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1343: the evidence and truthiness walks are one translator-shaped
+/// walk. `top` absorbs a union (unlike `untyped`), an intersection picks its
+/// first member that is neither `Top` nor `Dynamic`, and an alias RHS keeps
+/// its intersection members instead of collapsing to verbatim `Other` text.
+#[test]
+fn intersection_evidence_walk_1343() {
+    let dir = std::env::temp_dir().join("rigor_intersection_evidence_1343_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("n.rbs"),
+        "class Nd\nend\n\
+         interface _N\nend\n\
+         interface _Foo\nend\n\
+         type b = top | Integer\n\
+         type nd = Nd & _N\n\
+         type zz = Integer & bool\n\
+         type zz2 = (Integer & _Foo) | String\n\
+         class Foo\n\
+           def m_top_int: () -> ((top | Integer) & String)\n\
+           def m_top_bool: () -> ((top | bool) & Integer)\n\
+           def m_top_nil: () -> ((top | nil) & Integer)\n\
+           def m_alias_b: () -> (b & Integer)\n\
+           def m_alias_nd: () -> (nd & Comparable)\n\
+           def m_alias_zz: () -> (zz & String)\n\
+           def m_top: () -> (top & Integer)\n\
+           def m_untyped: () -> (untyped & Integer)\n\
+           def m_alias_zz2: () -> (zz2 & String)\n\
+           def m_untyped_q: () -> (untyped? & String)\n\
+           def m_iface_q: () -> (_Foo? & String)\n\
+           def m_bot: () -> (bot & Integer)\n\
+           def m_bool_int: () -> (bool & Integer)\n\
+           def m_plain_union_top: () -> (top | Integer)\n\
+           def m_plain_bool: () -> bool\n\
+           def m_plain_opt: () -> Integer?\n\
+         end\n",
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    if !idx.knows_class("Foo") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // stub fallback.
+    }
+    for method in [
+        "m_top_int",
+        "m_top_bool",
+        "m_top_nil",
+        "m_alias_b",
+        "m_alias_nd",
+        "m_alias_zz",
+        "m_top",
+        "m_untyped",
+        "m_alias_zz2",
+    ] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call("Foo", method, Some(0), false, None),
+            Some(RbsConcreteReturn::Truthy),
+            "{method} must read truthy"
+        );
+    }
+    for method in [
+        "m_untyped_q",
+        "m_iface_q",
+        "m_bot",
+        "m_bool_int",
+        "m_plain_union_top",
+        "m_plain_opt",
+    ] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call("Foo", method, Some(0), false, None),
+            None,
+            "{method} must keep unknown truthiness"
+        );
+    }
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Foo", "m_plain_bool", Some(0), false, None),
+        Some(RbsConcreteReturn::Bool),
+        "a plain bool return keeps its exact Bool carrier"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1273 — the qualified overload lookup walks the ancestor chain in
 /// Ruby MRO order, so `Enumerable`'s `alias select find_all` (earlier in the
 /// chain) wins over `Kernel#select` (later, with a required positional).

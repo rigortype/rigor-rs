@@ -2801,7 +2801,13 @@ impl<'i> Typer<'i> {
     /// [`RbsConstantShape`]: rigor_index::RbsConstantShape
     fn rbs_constant_type(&self, name: &str, interner: &mut Interner) -> Option<TypeId> {
         let shape = self.index.constant_type(name)?;
-        self.intern_const_shape(shape, interner)
+        let ty = self.intern_const_shape(shape, interner)?;
+        // `translate_constant_decl` drops a `Bot` translation (`translated
+        // unless translated.is_a?(Type::Bot)`).
+        if matches!(interner.get(ty), Type::Bottom) {
+            return None;
+        }
+        Some(ty)
     }
 
     /// Intern a retained RBS constant type — the rigor-rs half of
@@ -2884,12 +2890,16 @@ impl<'i> Typer<'i> {
                 // `translate_intersection` — the FIRST member carrying static
                 // evidence; every value of `A & B` IS an `A`, so any single
                 // member is a sound superset read. A member that declines
-                // here (untyped) carries no evidence either — skip it.
+                // here (untyped) or is `top` carries no evidence — skip it;
+                // `bot` is evidence (reference `translate_bot`).
                 members.iter().find_map(|m| {
-                    self.intern_const_shape(m, interner)
-                        .filter(|&t| !matches!(interner.get(t), Type::Dynamic(_)))
+                    self.intern_const_shape(m, interner).filter(|&t| {
+                        !matches!(interner.get(t), Type::Dynamic(_) | Type::Top)
+                    })
                 })
             }
+            S::Top => Some(interner.top()),
+            S::Bot => Some(interner.intern(Type::Bottom)),
             // `translate_alias` expands through the loader with an 8-deep
             // budget. The three alias-typed vendored constants all expand to
             // an interface (untyped there), so the decline is outcome-

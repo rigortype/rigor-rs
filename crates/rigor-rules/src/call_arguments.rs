@@ -220,6 +220,7 @@ fn is_faithful_param(t: &RetainedParamType) -> bool {
         RetainedParamType::Optional(inner) => is_faithful_param(inner),
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
+        | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => false,
     }
@@ -263,6 +264,11 @@ fn render_tos(t: &RetainedParamType) -> String {
             .map(render_tos)
             .collect::<Vec<_>>()
             .join(" | "),
+        RetainedParamType::Intersection(members) => members
+            .iter()
+            .map(render_tos)
+            .collect::<Vec<_>>()
+            .join(" & "),
         RetainedParamType::Optional(inner) => match inner.as_ref() {
             // RBS `Optional#to_s`: a union or proc inner parenthesises —
             // `(A | B)?`, `(^() -> T)?`; every other shape is `T?` flat
@@ -341,6 +347,13 @@ fn render_describe(t: &RetainedParamType, index: &CoreIndex, depth: usize) -> St
             describe_union_members(t, index, depth, &mut members);
             union_describe(members)
         }
+        // `translate_intersection` reads the first member that is neither
+        // `Dynamic[top]` nor `top`; none degrades to `Dynamic[top]`.
+        RetainedParamType::Intersection(members) => members
+            .iter()
+            .map(|m| render_describe(m, index, depth))
+            .find(|d| d != "Dynamic[top]" && d != "top")
+            .unwrap_or_else(|| "Dynamic[top]".to_string()),
         RetainedParamType::Tuple(members) => format!(
             "[{}]",
             members
@@ -541,6 +554,7 @@ fn stub_typed_param(index: &CoreIndex, param: &RetainedParamType, depth: usize) 
         }
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
+        | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => false,
     }
@@ -671,6 +685,7 @@ fn translated_param_accepts_depth(
         // are modeled rather than borrowing the multi-overload class walk.
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
+        | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => true,
     }
