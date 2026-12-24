@@ -2546,6 +2546,11 @@ impl CoreData {
         let mut own: HashSet<&'static str> = HashSet::new();
         own.extend(entry.methods.keys().copied());
         own.extend(entry.attr_methods.iter().copied());
+        // rigor-rs#1278 review round 1: once an extender builds, every alias
+        // its extended module (or what it includes) declares is resolved in
+        // the extender's definition, so the alias name is present even when
+        // the module alone could not resolve the original.
+        own.extend(entry.aliases.keys().copied());
         // Alias originals resolve against own members, earlier imports, or
         // the module's self-types. The reference's Sorter orders alias chains;
         // this fixpoint reaches the same closure (a pure cycle stays absent
@@ -2808,6 +2813,10 @@ impl CoreData {
         let mut own: HashSet<&'static str> = HashSet::new();
         own.extend(entry.methods.keys().copied());
         own.extend(entry.attr_methods.iter().copied());
+        // rigor-rs#1278 review round 1: the alias name is present on any
+        // extender whose build resolved it (and is harmless when the
+        // extender itself failed and declines).
+        own.extend(entry.aliases.keys().copied());
         loop {
             let mut grew = false;
             for (&new_name, &old_name) in &entry.aliases {
@@ -3791,6 +3800,9 @@ impl CoreData {
             if !seen.insert(key) {
                 return None; // superclass cycle guard.
             }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
+            }
             if entry.singleton_methods.contains_key(method) {
                 return entry.singleton_tuple_returns.get(method).map(|v| v.as_slice());
             }
@@ -3891,6 +3903,9 @@ impl CoreData {
             if !seen.insert(key) {
                 return false;
             }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return false;
+            }
             if entry.singleton_methods.contains_key(method) {
                 return entry.void_singleton_methods.contains(method);
             }
@@ -3930,6 +3945,9 @@ impl CoreData {
             };
             if !seen.insert(key) {
                 return None; // superclass cycle guard.
+            }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
             }
             if let Some(&(ret, _, is_instance)) = entry.singleton_methods.get(method) {
                 let nilable = entry.nilable_singleton_methods.contains(method);
@@ -4754,6 +4772,9 @@ impl CoreData {
             if !seen.insert(key) {
                 return None; // superclass cycle guard.
             }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
+            }
             if entry.singleton_methods.contains_key(method) {
                 return entry.singleton_block_free_returns.get(method).copied();
             }
@@ -5576,6 +5597,9 @@ impl CoreData {
         let chain = self.qualified_singleton_chain_prefix(qname);
         for &anc in &chain {
             let entry = self.qualified.get(anc)?;
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || anc == self_key) {
+                return None;
+            }
             if let Some(&(ret, _, is_instance)) = entry.singleton_methods.get(method) {
                 let nilable = entry.nilable_singleton_methods.contains(method);
                 let ret = if is_instance {
@@ -5598,9 +5622,15 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
+        let (&self_key, _) = self.qualified.get_key_value(qname)?;
         let chain = self.qualified_singleton_chain_prefix(qname);
         for anc in chain {
             if let Some(entry) = self.qualified.get(anc) {
+                if entry.singleton_unbuildable
+                    && (!entry.singleton_def_nil || anc == self_key)
+                {
+                    return None;
+                }
                 if entry.singleton_methods.contains_key(method) {
                     let shapes = entry.singleton_tuple_returns.get(method).map(|v| v.as_slice())?;
                     return self.tuple_shapes_self_resolving(anc, shapes).then_some(shapes);
@@ -5634,9 +5664,17 @@ impl CoreData {
 
     /// The qualified twin of [`Self::singleton_method_is_void`].
     fn qualified_singleton_is_void(&self, qname: &str, method: &str) -> bool {
+        let Some((&self_key, _)) = self.qualified.get_key_value(qname) else {
+            return false;
+        };
         let chain = self.qualified_singleton_chain_prefix(qname);
         for anc in chain {
             if let Some(entry) = self.qualified.get(anc) {
+                if entry.singleton_unbuildable
+                    && (!entry.singleton_def_nil || anc == self_key)
+                {
+                    return false;
+                }
                 if entry.singleton_methods.contains_key(method) {
                     return entry.void_singleton_methods.contains(method);
                 }
@@ -6670,11 +6708,15 @@ impl CoreData {
                 .singleton_method_tuple_return(class_name, method)
                 .map(<[RbsReturnShape]>::to_vec);
         }
+        let self_key = self.qualified.get_key_value(class_name).map(|(&k, _)| k)?;
         let chain = self.qualified_singleton_chain_prefix(class_name);
         for anc in chain {
             let Some(entry) = self.qualified.get(anc) else {
                 continue;
             };
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || anc == self_key) {
+                return None;
+            }
             if entry.singleton_methods.contains_key(method) {
                 let shapes = entry.singleton_tuple_returns.get(method)?;
                 return Some(self.resolve_return_shapes(anc, shapes));
@@ -7356,6 +7398,9 @@ impl CoreData {
             if !seen.insert(key) {
                 break;
             }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return (None, true, false);
+            }
             chain.push(key);
             for &module in &entry.extends {
                 if !self.classes.contains_key(module) {
@@ -7458,6 +7503,9 @@ impl CoreData {
             let (&key, entry) = self.classes.get_key_value(name)?;
             if !seen.insert(key) {
                 break;
+            }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
             }
             chain.push(key);
             cur = entry.superclass;
@@ -10050,6 +10098,8 @@ impl Builder {
                         rev_super.entry(t).or_default().push(qual);
                     }
                 }
+            } else if !entry.is_module && qual != "BasicObject" {
+                rev_super.entry("Object").or_default().push(qual);
             }
             if entry.is_module {
                 if entry.self_types_written.is_empty() {
@@ -10092,6 +10142,18 @@ impl Builder {
             }
         }
 
+        let all_classes: Vec<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(_, e)| !e.is_module)
+            .map(|(&q, _)| q)
+            .collect();
+        let all_modules: Vec<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(_, e)| e.is_module)
+            .map(|(&q, _)| q)
+            .collect();
         let mut affected_singleton: HashSet<&'static str> = HashSet::new();
         let mut queue: std::collections::VecDeque<&'static str> = sing_aliases
             .keys()
@@ -10104,6 +10166,20 @@ impl Builder {
         while let Some(k) = queue.pop_front() {
             for map in [&rev_super, &rev_extend] {
                 for &x in map.get(k).into_iter().flatten() {
+                    if affected_singleton.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+            if k == "Class" {
+                for &x in &all_classes {
+                    if affected_singleton.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+            if k == "Module" {
+                for &x in all_classes.iter().chain(all_modules.iter()) {
                     if affected_singleton.insert(x) {
                         queue.push_back(x);
                     }
@@ -10262,7 +10338,7 @@ impl Builder {
                         }
                         Some(t) if self.qualified.contains_key(t) => {
                             if t == root {
-                                return false;
+                                return true;
                             }
                             if self.instance_alias_fails_rec(
                                 t,
@@ -10290,6 +10366,7 @@ impl Builder {
                 define_aliases,
                 memo,
                 interface_memo,
+                stack,
                 &mut path,
             )
         })();
@@ -10314,6 +10391,7 @@ impl Builder {
         define_aliases: &HashSet<&'static str>,
         inst_memo: &mut HashMap<&'static str, bool>,
         interface_memo: &mut InterfaceMemo,
+        stack: &mut HashSet<&'static str>,
         path: &mut HashSet<&'static str>,
     ) -> bool {
         if let Some(entry) = self.qualified.get(qual) {
@@ -10327,7 +10405,7 @@ impl Builder {
                                 affected,
                                 define_aliases,
                                 inst_memo,
-                                &mut HashSet::new(),
+                                stack,
                                 interface_memo,
                             ) {
                                 return true;
@@ -10357,7 +10435,7 @@ impl Builder {
                                     affected,
                                     define_aliases,
                                     inst_memo,
-                                    &mut HashSet::new(),
+                                    stack,
                                     interface_memo,
                                 ) {
                                     return true;
@@ -10374,7 +10452,7 @@ impl Builder {
             return false;
         }
         if !path.insert(qual) {
-            return false;
+            return true;
         }
         let Some(entry) = self.qualified.get(qual) else {
             path.remove(qual);
@@ -10429,6 +10507,7 @@ impl Builder {
                         define_aliases,
                         inst_memo,
                         interface_memo,
+                        stack,
                         path,
                     ) {
                         path.remove(qual);
@@ -10480,6 +10559,7 @@ impl Builder {
                         define_aliases,
                         inst_memo,
                         interface_memo,
+                        stack,
                         path,
                     ) {
                         path.remove(qual);
@@ -10911,7 +10991,7 @@ impl Builder {
                         affected_instance,
                         define_aliases,
                         inst_memo,
-                        &mut HashSet::new(),
+                        stack,
                         interface_memo,
                     ) {
                         return true;
@@ -10957,7 +11037,7 @@ impl Builder {
                     affected_instance,
                     define_aliases,
                     inst_memo,
-                    &mut HashSet::new(),
+                    stack,
                     interface_memo,
                 ) {
                     return true;
@@ -10979,6 +11059,7 @@ impl Builder {
                             define_aliases,
                             inst_memo,
                             interface_memo,
+                            stack,
                             &mut path,
                         ) {
                             return true;

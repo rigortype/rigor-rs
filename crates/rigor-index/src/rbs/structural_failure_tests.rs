@@ -2751,3 +2751,132 @@ fn unknown_alias_original_unsupplied_controls_stay_silent() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+
+/// rigor-rs#1278 review round 1, blocking 1: a self-type cycle through the
+/// includer must terminate (no stack overflow), counting the revisit as a
+/// failed build. The unrelated control still witnesses absence.
+#[test]
+fn self_type_cycle_through_includer_terminates() {
+    let cases = [
+        (
+            "include",
+            "class User\n  include Taggable\n  def name: () -> String\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+        (
+            "prepend",
+            "class User\n  prepend Taggable\n  def name: () -> String\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+        (
+            "subclass_selftype",
+            "class User\n  include Taggable\n  def name: () -> String\nend\nclass Sub < User\nend\nmodule Taggable : Sub\n  alias label name\nend\n",
+        ),
+        (
+            "nested_include",
+            "class User\n  include M\n  def name: () -> String\nend\nmodule M\n  include Taggable\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+        (
+            "module_include_self_typed",
+            "module A\n  include B\n  alias label name\n  def name: () -> String\nend\nmodule B : A\nend\n",
+        ),
+        (
+            "extend_selftype",
+            "class User\n  extend Taggable\n  def self.name: () -> String\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(&format!("selftype_cycle_{tag}"), &format!("{src}class CK\nend\n"));
+        assert!(
+            !idx.class_has_method("CK", "zork"),
+            "{tag}: control must still witness absence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1278 review round 1, blocking 2: once an extender is known to
+/// build, every alias declared in its extended modules (and what they
+/// include) is present on the extender, even when the module alone could not
+/// resolve the original.
+#[test]
+fn rescued_extender_alias_names_stay_present() {
+    let cases = [
+        (
+            "build_new",
+            "module ClassMethods\n  alias build new\nend\nclass CA\n  extend ClassMethods\nend\n",
+            "CA",
+            "build",
+        ),
+        (
+            "alloc_allocate",
+            "module ClassMethods\n  alias alloc allocate\nend\nclass CA\n  extend ClassMethods\nend\n",
+            "CA",
+            "alloc",
+        ),
+        (
+            "instance_method",
+            "module G\n  alias im instance_method\nend\nmodule CA\n  extend G\nend\n",
+            "CA",
+            "im",
+        ),
+        (
+            "superclass_singleton",
+            "module G\n  alias lookup find\nend\nclass Base\n  def self.find: (Integer) -> Integer\nend\nclass CA < Base\n  extend G\nend\n",
+            "CA",
+            "lookup",
+        ),
+        (
+            "earlier_extend",
+            "module F\n  def find: (Integer) -> Integer\nend\nmodule G\n  alias lookup find\nend\nclass CA\n  extend F\n  extend G\nend\n",
+            "CA",
+            "lookup",
+        ),
+        (
+            "nested_include",
+            "module F\n  def find: (Integer) -> Integer\nend\nmodule G\n  alias lookup find\nend\nmodule H\n  include F\n  include G\nend\nclass CA\n  extend H\nend\n",
+            "CA",
+            "lookup",
+        ),
+        (
+            "extend_super_singleton",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass P\n  def self.y: () -> Integer\nend\nclass CA < P\n  extend A\nend\n",
+            "CA",
+            "ya",
+        ),
+        (
+            "namespaced",
+            "module N\n  module ClassMethods\n    alias build new\n  end\n  class CA\n    extend ClassMethods\n  end\nend\n",
+            "N::CA",
+            "build",
+        ),
+    ];
+    for (tag, src, class, method) in cases {
+        let (idx, dir) = load(&format!("rescued_extender_present_{tag}"), src);
+        assert!(
+            idx.class_has_singleton_method(class, method),
+            "{tag}: {class}.{method} must be present"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1278 review round 1, blocking 3: a class or module whose own
+/// singleton definition failed on an alias must not type its singleton
+/// returns (the retained tables stay available only for rescued receivers).
+#[test]
+fn failed_singleton_returns_stay_declined() {
+    let (idx, dir) = load(
+        "failed_singleton_returns",
+        "class CA\n  alias ya nope\n  def self.sfoo: () -> String\n  def self.tup: () -> [String, Integer]\nend\nmodule A\n  alias label title\n  def self.setup: () -> String\nend\nclass CK\n  def self.sfoo: () -> String\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("CA", "sfoo"), None);
+    assert_eq!(idx.receiver_singleton_method_return("CA", "sfoo"), None);
+    assert_eq!(idx.singleton_method_tuple_return("CA", "tup"), None);
+    assert_eq!(idx.singleton_method_return("A", "setup"), None);
+    assert_eq!(
+        idx.singleton_method_return("CK", "sfoo"),
+        Some("String"),
+        "control still resolves"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
