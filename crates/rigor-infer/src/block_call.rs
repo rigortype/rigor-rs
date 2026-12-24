@@ -212,7 +212,10 @@ impl<'i> Typer<'i> {
 
     /// The block-overload dispatch shared by the plain and `&.` paths of
     /// [`Self::type_block_call`]: the receiver class's `block_required` RBS
-    /// return plus the rigor-rs#140 exactly-once/break-arm adjustment.
+    /// return plus the rigor-rs#140 exactly-once/break-arm adjustment, then
+    /// the reference's `call_break_arm_types` union for any other block call
+    /// whose literal block carries a block-level `break` (`y = [1].each {
+    /// |x| break "a" }` is `"a" | Array`, so `y.class` is plain `Class`).
     #[allow(clippy::too_many_arguments)]
     fn block_call_result(
         &self,
@@ -231,11 +234,59 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
+        let result = self.block_call_result_inner(
+            ast,
+            receiver,
+            method,
+            block_body,
+            block_span,
+            block_locals,
+            block_params,
+            explicit_arg_list,
+            plain_arg_count,
+            recv_ty,
+            env,
+            interner,
+        );
+        let Some(span) = block_span else { return result };
+        let arms = self.block_level_live_break_arms(
+            ast,
+            span,
+            block_body,
+            block_params,
+            recv_ty,
+            env,
+            interner,
+        );
+        if arms.is_empty() {
+            return result;
+        }
+        arms.into_iter().fold(result, |acc, arm| {
+            rigor_types::Algebra::join(interner, acc, arm)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_call_result_inner(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        block_body: &[NodeId],
+        block_span: Option<rigor_parse::Span>,
+        block_locals: &[String],
+        block_params: &[(String, BlockParamKind)],
+        explicit_arg_list: bool,
+        plain_arg_count: Option<usize>,
+        recv_ty: TypeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
         // rigor-rs#1353: the reference's `meta_class` runs for block calls too
         // (the precise tiers precede block-overload RBS selection), so
         // `1.class { }.zork` witnesses `singleton(Integer)`.
         if method == "class" {
-            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, interner) {
+            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, env, interner) {
                 return ty;
             }
         }

@@ -11363,6 +11363,94 @@ fn singleton_inherited_base_instance_methods_1383() {
     );
 }
 
+/// rigor-rs#1383 (step 2): `x.class` where the reference holds a wider carrier
+/// than the port (conditional/block constant writes, block `break` arms,
+/// literal-container/string folds to Tuple/Constant, `Array.new`/`Regexp.new`
+/// lifts, refined `IntegerRange#abs`) declines `meta_class`, so `.class` falls
+/// through to plain `Class`. Controls keep firing.
+#[test]
+fn meta_class_wider_receiver_declines_1383() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect()
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+    for (label, src) in [
+        ("1383-f3a", "X = 1\nX = 'a' if ARGV.empty?\nX.class.zork\n"),
+        ("1383-f3b", "X = 1\n[1].each { X = 'a' }\nX.class.zork\n"),
+        ("1383-f3c", "X = 1.class\nX = String if ARGV.empty?\nX.zork\n"),
+        ("1383-f3d", "x = 1.class { break 'a' }\nx.zork\n"),
+        ("1383-f3e", "y = [1].each { |x| break 'a' }\ny.class.zork\n"),
+        ("1383-f3f", "[1].uniq.class.zork\n"),
+        ("1383-f3g", "Array.new(3).class.zork\n"),
+        ("1383-f3h", "Regexp.new('a').class.zork\n"),
+        ("1383-f3-map", "[1].map(&:to_s).class.zork\n"),
+        ("1383-f3-dup", "[1].dup.class.zork\n"),
+        ("1383-f3-rev", "[1].reverse.class.zork\n"),
+        ("1383-f3-cmp", "[1].compact.class.zork\n"),
+        ("1383-f3-flat", "[[1]].flatten.class.zork\n"),
+        ("1383-f3-chars", "\"ab\".chars.class.zork\n"),
+        ("1383-f3-keys", "{a: 1}.keys.class.zork\n"),
+        ("1383-f3-toa", "{a: 1}.to_a.class.zork\n"),
+    ] {
+        assert_eq!(rows(label, "", src), vec![], "{label}");
+    }
+    // The #1383 comment row: `a.size.abs` is a refined non-negative-int on the
+    // reference, so `.class` is plain Class.
+    let ir_sig = "class IR\n  def self.a: () -> Array[Integer]\nend\n";
+    assert_eq!(
+        rows(
+            "1383-comment-row",
+            ir_sig,
+            "a = IR.a; a.size.abs.class.zork\n"
+        ),
+        vec![]
+    );
+    // Controls: carriers the reference keeps as Nominal (or a Constant in the
+    // eight metaclasses) still mint their singleton.
+    for (label, src, line, col, recv) in [
+        ("1383-ctrl-join", "[1].join.class.zork\n", 1, 16, "singleton(String)"),
+        ("1383-ctrl-upcase", "\"a\".upcase.class.zork\n", 1, 18, "singleton(String)"),
+        ("1383-ctrl-hashnew", "Hash.new(0).class.zork\n", 1, 19, "singleton(Hash)"),
+        ("1383-ctrl-first", "[1].first.class.zork\n", 1, 17, "singleton(Integer)"),
+        ("1383-ctrl-size", "[1].size.class.zork\n", 1, 16, "singleton(Integer)"),
+        ("1383-ctrl-err", "StandardError.new.class.zork\n", 1, 25, "singleton(StandardError)"),
+    ] {
+        assert_eq!(
+            rows(label, "", src),
+            vec![undef(line, col, "zork", recv)],
+            "{label}"
+        );
+    }
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the

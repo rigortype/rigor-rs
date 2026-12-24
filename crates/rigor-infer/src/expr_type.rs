@@ -3714,6 +3714,7 @@ impl<'i> Typer<'i> {
         ast: &LoweredAst,
         receiver: NodeId,
         recv_ty: TypeId,
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let ty = self.meta_class_type(recv_ty, interner)?;
@@ -3730,7 +3731,103 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
+        if self.meta_class_receiver_wider_than_reference(ast, receiver, recv_ty, env, interner) {
+            return None;
+        }
         Some(ty)
+    }
+
+    /// Whether the port's `Nominal` receiver is a projection of a carrier the
+    /// reference keeps narrower than a `Nominal` — so `meta_class` on the
+    /// reference declines and `.class` falls through to `Object#class` ->
+    /// plain `Class`. Covers the literal-container/string folds the reference
+    /// performs to a `Tuple` / `HashShape` / `Constant` (the port carries a
+    /// bare `Nominal[Array]`/`[Hash]`), `Array.new(constant)` / `Regexp.new`
+    /// constant lifts, and a refined `IntegerRange` method chain. Declining
+    /// keeps the later tiers' `Class` answer instead of minting a stale
+    /// singleton.
+    fn meta_class_receiver_wider_than_reference(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        recv_ty: TypeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> bool {
+        let Type::Nominal { class, .. } = interner.get(recv_ty).clone() else {
+            return false;
+        };
+        let Some(class_name) = self
+            .index
+            .class_name_for_id(class)
+            .or_else(|| self.source.class_name_for_id(class))
+        else {
+            return false;
+        };
+        let Node::Call {
+            receiver: Some(inner),
+            method,
+            args,
+            ..
+        } = ast.get(receiver)
+        else {
+            return false;
+        };
+        if matches!(class_name, "Array" | "Hash" | "Regexp") {
+            if matches!(
+                ast.get(*inner),
+                Node::ArrayLit { .. }
+                    | Node::HashLit { .. }
+                    | Node::StringLit { .. }
+                    | Node::InterpolatedString { .. }
+                    | Node::Range { .. }
+            ) {
+                return true;
+            }
+            if method == "new" {
+                if let Node::ConstantRead { name, dynamic_base: false, .. } = ast.get(*inner) {
+                    match name.as_str() {
+                        "Array" => {
+                            if args.is_empty() {
+                                return true;
+                            }
+                            if let Some(first) = args.first() {
+                                let t = self.type_of(ast, *first, env, interner);
+                                if matches!(interner.get(t), Type::Constant(Scalar::Int(n)) if *n >= 0 && *n <= 16)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        "Regexp" => {
+                            if let Some(first) = args.first() {
+                                let t = self.type_of(ast, *first, env, interner);
+                                if matches!(
+                                    interner.get(t),
+                                    Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_))
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // A refinement / bounded-integer receiver chain the port widened to
+        // its RBS nominal (`a.size.abs`): the reference keeps the refined
+        // carrier, so its `.class` is plain `Class`.
+        if matches!(class_name, "Integer" | "String") {
+            let inner_ty = self.type_of(ast, *inner, env, interner);
+            if matches!(
+                interner.get(inner_ty),
+                Type::IntegerRange { .. } | Type::Refined { .. } | Type::Difference { .. }
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a

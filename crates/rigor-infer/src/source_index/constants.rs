@@ -988,7 +988,26 @@ pub(crate) fn collect_literal_constants(
                 }
             }
         }
-        _ => {}
+        // Every other node kind is transparent to the constant-write walk:
+        // writes under a conditional, a block, a loop, a begin/rescue or a
+        // method body are all recorded by the reference's
+        // `walk_constant_writes` (`walk_constant_write_children` recurses
+        // through every child). Descending only the declaration bodies above
+        // left a conditional or block rebind invisible, so the port kept the
+        // first write's literal (and `X.class` minted a stale singleton)
+        // where the reference unions every write.
+        Node::Definition { is_singleton_class: true, .. } => {
+            // A bare write under `class <<` lands on the singleton's
+            // unnameable constant table; the reference declines it rather
+            // than filing it under the enclosing class. Keep ignoring it.
+        }
+        _ => {
+            let mut children = Vec::new();
+            super::def_attribution::def_walk_children(ast.get(node), &mut children);
+            for child in children {
+                collect_literal_constants(ast, child, prefix, out, seen, mutated);
+            }
+        }
     }
 }
 

@@ -287,7 +287,7 @@ impl<'i> Typer<'i> {
         // value literal answers its singleton class; other carriers decline
         // here and keep the later tiers.
         if method == "class" {
-            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, interner) {
+            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, env, interner) {
                 return ty;
             }
         }
@@ -2855,6 +2855,11 @@ impl<'i> Typer<'i> {
                     } else {
                         self.non_empty_string(interner)?
                     })
+                } else if method == "abs" && args.is_empty() && min.is_some_and(|lo| lo >= 0) {
+                    // A non-negative `IntegerRange#abs` is the range itself
+                    // (ShapeDispatch keeps the bounded carrier rather than
+                    // widening to `Nominal[Integer]`).
+                    Some(recv_ty)
                 } else {
                     None
                 }
