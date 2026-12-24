@@ -3013,6 +3013,21 @@ impl<'i> Typer<'i> {
         interner.intern(Type::Refined { base, refinement })
     }
 
+    /// `Type::Combinator.dynamic(Type::Combinator.nominal_of("Class"))` — the
+    /// reference's `meta_class` answer for an instance of an RBS-known module
+    /// (`method_dispatcher.rb:1354`, rigor-rs#1342). The wrapper keeps the
+    /// `Class` nominal as a dispatch facet without licensing truthiness
+    /// narrowing; an unregistered `Class` degrades to `Dynamic[top]`.
+    pub(crate) fn dynamic_class_nominal(&self, interner: &mut Interner) -> TypeId {
+        match self.index.class_id("Class") {
+            Some(class) => {
+                let nominal = interner.intern(Type::Nominal { class, args: vec![] });
+                interner.intern(Type::Dynamic(nominal))
+            }
+            None => interner.untyped(),
+        }
+    }
+
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a
     /// [`Type::Tuple`] of interned element shapes. See [`Self::intern_rbs_shape`].
     pub(crate) fn intern_rbs_tuple(

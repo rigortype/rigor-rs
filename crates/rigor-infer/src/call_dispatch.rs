@@ -876,7 +876,7 @@ impl<'i> Typer<'i> {
         }
 
         // Tier 3 (-ish): resolve receiver class -> method return class.
-        if let Some(class_name) = self.index.class_name_of(interner, recv_ty) {
+        if let Some(class_name) = self.dispatch_class_name(interner, recv_ty) {
             // `Array[E]#[]` binds the receiver's element type variable on the
             // `(int)` overload. The port's flat return table cannot represent
             // that substitution (and the overload set also carries the Range
@@ -1031,12 +1031,13 @@ impl<'i> Typer<'i> {
                     // bare nominal — `s = "abc"; s[0].frobnicate` still fires
                     // — and `class_name_of` only reaches here for carriers
                     // whose reads the reference also runs RBS dispatch on.
-                    if matches!(interner.get(recv_ty), Type::Nominal { .. })
-                        && matches!(
-                            self.index.method_return_nilable(class_name, method),
-                            Some((ret, true)) if ret == ret_class
-                        )
-                    {
+                    if matches!(
+                        interner.get(recv_ty),
+                        Type::Nominal { .. } | Type::Dynamic(_)
+                    ) && matches!(
+                        self.index.method_return_nilable(class_name, method),
+                        Some((ret, true)) if ret == ret_class
+                    ) {
                         return rigor_types::Algebra::join(interner, nominal, interner.nil());
                     }
                     return nominal;
@@ -1353,19 +1354,36 @@ impl<'i> Typer<'i> {
         // when no earlier tier minted a concrete carrier, keep the truthiness
         // for a known receiver so branch narrowing matches. The marker's base
         // is `Dynamic[top]`, so dispatch stays silent.
-        // The reference's `meta_class` (`method_dispatcher.rb:1354`) answers
-        // `Dynamic[Class]` when `self` is an instance of an RBS-known module
-        // (`environment.rbs_module?`), which does not narrow. A module the RBS
-        // environment does not know answers `Singleton[M]` and stays truthy.
+        //
+        // rigor-rs#1342: the reference's `meta_class`
+        // (`method_dispatcher.rb:1354`) answers `Dynamic[Class]` when the
+        // receiver is an instance of an RBS-known module
+        // (`environment.rbs_module?`), which does not narrow but still
+        // dispatches `Class`'s instance surface (`.nil?`, `.class`, …).
+        // Enclosing instance `self` reaches it through `CallSelf::Instance`
+        // (the port leaves `self` untyped), and a typed nominal through its
+        // receiver class name. A module the RBS environment does not know
+        // answers `Singleton[M]` and stays truthy.
+        let rbs_module_receiver = match ast.get(receiver) {
+            Node::SelfExpr { span } => matches!(
+                self.call_self(ast, *span),
+                crate::dead::CallSelf::Instance(ref qual)
+                    if self.index.is_qualified_module(qual)
+            ),
+            _ => match interner.get(recv_ty) {
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .is_some_and(|name| self.index.is_qualified_module(name)),
+                _ => false,
+            },
+        };
+        if method == "class" && args.is_empty() && rbs_module_receiver {
+            return self.dynamic_class_nominal(interner);
+        }
         let modelled_self = match ast.get(receiver) {
-            Node::SelfExpr { span } => {
-                !self.enclosing_prefix(*span).is_empty()
-                    && !matches!(
-                        self.call_self(ast, *span),
-                        crate::dead::CallSelf::Instance(ref qual)
-                            if self.index.is_qualified_module(qual)
-                    )
-            }
+            Node::SelfExpr { span } => !self.enclosing_prefix(*span).is_empty(),
             _ => false,
         };
         if method == "class"
@@ -2829,6 +2847,20 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// The class name RBS dispatch reads off a receiver, unwrapping a
+    /// `Dynamic` static facet the way the reference's `receiver_descriptor`
+    /// does (`rbs_dispatch.rb:530`: `when Type::Dynamic then
+    /// facet_descriptor(receiver.static_facet)`). `Dynamic[top]` still
+    /// resolves to `None`; `CoreIndex::class_name_of` itself stays
+    /// Dynamic-blind for the rule-side witnesses, as the reference's
+    /// `concrete_class_name` also declines a `Dynamic`.
+    fn dispatch_class_name(&self, interner: &Interner, ty: TypeId) -> Option<&'static str> {
+        match interner.get(ty) {
+            Type::Dynamic(facet) => self.dispatch_class_name(interner, *facet),
+            _ => self.index.class_name_of(interner, ty),
+        }
+    }
+
     fn nil_question_answer(&self, ty: TypeId, interner: &Interner) -> Option<bool> {
         match interner.get(ty) {
             Type::Refined { refinement, .. }
@@ -2880,6 +2912,14 @@ impl<'i> Typer<'i> {
             Type::Refined { base, .. } | Type::Difference { base, .. } => {
                 self.nil_question_answer(*base, interner)
             }
+            // A `Dynamic` facet dispatches `nil?` through its facet class
+            // (`Dynamic[Class]` → `Class` → `false`), matching the reference's
+            // `receiver_descriptor` unwrap. A union facet has no single
+            // descriptor there, so the predicate stays unknown.
+            Type::Dynamic(facet) => match interner.get(*facet) {
+                Type::Union(_) | Type::Top | Type::Bottom => None,
+                _ => self.nil_question_answer(*facet, interner),
+            },
             _ => None,
         }
     }
