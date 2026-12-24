@@ -835,7 +835,7 @@ impl CoreIndex {
         &self,
         class: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         self.data.singleton_method_overloads(class, method)
     }
 
@@ -856,7 +856,7 @@ impl CoreIndex {
         &self,
         qname: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         self.data.qualified_singleton_method_overloads(qname, method)
     }
 

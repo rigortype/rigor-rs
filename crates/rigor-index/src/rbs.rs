@@ -319,6 +319,44 @@ impl ResolvedMethod {
     }
 }
 
+/// One import step in RBS's `build_singleton0` / `define_instance` order
+/// (rigor-rs#1360). The layers of a class's singleton definition are collected
+/// CHRONOLOGICALLY: superclass layers first, then each class's `extend`ed
+/// modules in written order, then the class's own singleton members; within an
+/// extended module, its `include`d modules, interfaces, own instance members,
+/// then `prepend`ed modules. Later layers overwrite earlier ones, so lookup
+/// walks the list in reverse — and an alias resolves its original against its
+/// OWN layer plus the layers BEFORE it, exactly as RBS binds it at import time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingletonLayerKind {
+    /// `def self.x` / `attr_* self.x` / singleton `alias self.y self.x`.
+    SingletonOwn,
+    /// A module's instance definition folded in by `extend` (or `include` /
+    /// `prepend` inside such a module): own instance members and aliases.
+    InstanceOwn,
+    /// A flattened interface's methods (included or self-type interface).
+    Interface,
+}
+
+#[derive(Clone)]
+struct SingletonLayer {
+    entry: &'static str,
+    kind: SingletonLayerKind,
+    /// Module type-parameter bindings from the enclosing `extend`/`include`
+    /// application (`extend M[Integer]` ⇒ `T -> Integer`). Applied to this
+    /// layer's method signatures on lookup.
+    subst: Vec<(&'static str, RetainedParamType)>,
+}
+
+/// The direct, alias-resolved method target on a qualified singleton surface.
+#[derive(Clone)]
+struct SingletonTarget {
+    entry: &'static str,
+    method: &'static str,
+    kind: SingletonLayerKind,
+    subst: Vec<(&'static str, RetainedParamType)>,
+}
+
 /// Cycle guards for one resolution walk: `aliases` tracks `(table, entry,
 /// alias name)` pairs currently being resolved; `full` tracks `(table, key)`
 /// full-instance-definition walks (so a module self-type cycle terminates).
@@ -1361,6 +1399,11 @@ struct ClassEntry {
     /// surface, which resolves them through
     /// [`Self::resolve_written_ref`].
     extends_written: Vec<(&'static str, Vec<&'static str>)>,
+    /// The type arguments written on each `extend`, parallel to
+    /// [`Self::extends_written`] (same index/order). Retained so a generic
+    /// `extend M[Integer]` substitutes M's type parameters in the singleton
+    /// method signatures it contributes (rigor-rs#1360).
+    extends_args: Vec<Vec<RetainedParamType>>,
     /// `true` when the REFERENCE cannot build this class's INSTANCE definition —
     /// `RbsLoader#instance_definition` fail-softs to `nil`, so every instance
     /// call on it degrades to `Dynamic[Top]` and the oracle is silent about it.
@@ -5710,15 +5753,727 @@ impl CoreData {
         }
     }
 
-    /// The singleton (superclass-only) chain of a qualified entry, mirroring
-    /// the walk of [`Self::singleton_method_return_inner`], with the same
-    /// stop-at-first-unresolvable prefix discipline as
-    /// [`Self::qualified_ancestors_prefix`].
-    fn qualified_singleton_chain_prefix(&self, qname: &str) -> Vec<&'static str> {
-        self.qualified_singleton_chain(qname).0
+    /// Collect the chronological singleton-definition layers of `qname` in
+    /// RBS's `build_singleton0` / `define_instance` import order, plus a
+    /// completeness bit. `false` means the reference's build raises somewhere
+    /// (unresolved / non-module / unbuildable `extend`, bad type-argument
+    /// count, a failing included/prepended module, a superclass cycle, an
+    /// unbuildable entry): every lookup must decline rather than answer from a
+    /// partial prefix.
+    fn qualified_singleton_layers(&self, qname: &str) -> (Vec<SingletonLayer>, bool) {
+        let Some((&start, _)) = self.qualified.get_key_value(qname) else {
+            return (Vec::new(), false);
+        };
+        let mut layers = Vec::new();
+        let mut seen = HashSet::new();
+        let mut ok = true;
+        self.push_singleton_class_layers(start, &mut layers, &mut seen, true, &mut ok);
+        (layers, ok)
     }
 
-    /// [`Self::qualified_singleton_chain_prefix`] plus the COMPLETENESS bit
+    fn push_singleton_class_layers(
+        &self,
+        key: &'static str,
+        layers: &mut Vec<SingletonLayer>,
+        seen: &mut HashSet<&'static str>,
+        at_start: bool,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        let Some(entry) = self.qualified.get(key) else {
+            *ok = false;
+            return;
+        };
+        if entry.singleton_unbuildable && (!entry.singleton_def_nil || at_start) {
+            *ok = false;
+            return;
+        }
+        if !seen.insert(key) {
+            *ok = false;
+            return;
+        }
+        if !entry.is_module && key != "BasicObject" {
+            let sup = match &entry.superclass_written {
+                Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
+                    Some(s) => Some(s),
+                    None => {
+                        *ok = false;
+                        return;
+                    }
+                },
+                None => self.qualified_default_superclass(key, entry),
+            };
+            if let Some(s) = sup {
+                if self.qualified.get(s).is_some_and(|e| e.is_module) {
+                    *ok = false;
+                    return;
+                }
+                self.push_singleton_class_layers(s, layers, seen, false, ok);
+                if !*ok {
+                    return;
+                }
+            }
+        }
+        // `extend`ed modules, in written order: each define_instance import
+        // overwrites the previous one, so the LAST `extend` wins.
+        for (idx, (w, ctx)) in entry.extends_written.iter().enumerate() {
+            let Some(m) = self.resolve_written_ref(w, ctx) else {
+                *ok = false;
+                return;
+            };
+            let Some(mentry) = self.qualified.get(m) else {
+                *ok = false;
+                return;
+            };
+            if !mentry.is_module {
+                *ok = false;
+                return;
+            }
+            let args = entry.extends_args.get(idx).cloned().unwrap_or_default();
+            if !self.extend_type_args_valid(mentry, &args)
+                || !self.qualified_define_instance_complete(m)
+            {
+                *ok = false;
+                return;
+            }
+            let subst = Self::module_subst(mentry, &args);
+            let mut stack = HashSet::new();
+            self.push_define_instance_layers(m, &subst, layers, &mut stack, ok);
+            if !*ok {
+                return;
+            }
+        }
+        layers.push(SingletonLayer {
+            entry: key,
+            kind: SingletonLayerKind::SingletonOwn,
+            subst: Vec::new(),
+        });
+    }
+
+    fn extend_type_args_valid(
+        &self,
+        entry: &ClassEntry,
+        args: &[RetainedParamType],
+    ) -> bool {
+        if entry.decl_type_params.is_empty() {
+            return true;
+        }
+        if entry.decl_type_params.len() > 1 {
+            return false;
+        }
+        let max = entry.decl_type_params[0];
+        let min = entry.type_param_required.unwrap_or(max).min(max);
+        args.len() >= min && args.len() <= max
+    }
+
+    fn module_subst(
+        entry: &ClassEntry,
+        args: &[RetainedParamType],
+    ) -> Vec<(&'static str, RetainedParamType)> {
+        entry
+            .type_param_names
+            .iter()
+            .copied()
+            .zip(args.iter().cloned())
+            .collect()
+    }
+
+    fn is_interface_include(&self, written: &str, ctx: &[&'static str]) -> bool {
+        let leaf = written.rsplit("::").next().unwrap_or(written);
+        matches!(
+            self.resolve_interface_key(written, ctx),
+            Some(k) if leaf.starts_with('_') || self.interface_members.contains_key(k)
+        )
+    }
+
+    fn push_define_instance_layers(
+        &self,
+        module_key: &'static str,
+        subst: &[(&'static str, RetainedParamType)],
+        layers: &mut Vec<SingletonLayer>,
+        stack: &mut HashSet<&'static str>,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        let Some(entry) = self.qualified.get(module_key) else {
+            *ok = false;
+            return;
+        };
+        if !entry.is_module {
+            *ok = false;
+            return;
+        }
+        if entry.instance_unbuildable
+            && !entry.instance_def_nil
+            && !entry.instance_alias_only
+        {
+            *ok = false;
+            return;
+        }
+        if !stack.insert(module_key) {
+            *ok = false;
+            return;
+        }
+        // Included modules in written order (later include wins).
+        for (w, ctx) in &entry.includes_written {
+            if self.is_interface_include(w, ctx) {
+                continue;
+            }
+            let Some(m) = self.resolve_written_ref(w, ctx) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            let Some(mentry) = self.qualified.get(m) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            if !mentry.is_module || !self.qualified_define_instance_complete(m) {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            }
+            self.push_define_instance_layers(m, &[], layers, stack, ok);
+            if !*ok {
+                stack.remove(module_key);
+                return;
+            }
+        }
+        // Included interfaces are imported in the same `import_methods` step,
+        // ahead of the module's own members.
+        let Some(ifaces) = self.direct_interface_keys(entry) else {
+            stack.remove(module_key);
+            *ok = false;
+            return;
+        };
+        for iface in ifaces {
+            if !self.interface_members.contains_key(iface) {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            }
+            layers.push(SingletonLayer {
+                entry: iface,
+                kind: SingletonLayerKind::Interface,
+                subst: Vec::new(),
+            });
+        }
+        // The module's own instance members (with its extension type args).
+        layers.push(SingletonLayer {
+            entry: module_key,
+            kind: SingletonLayerKind::InstanceOwn,
+            subst: subst.to_vec(),
+        });
+        // Prepended modules are imported after the own members (later prepend
+        // wins; a prepended module sits ahead of the module in RBS's MRO).
+        for (w, ctx) in &entry.prepends_written {
+            let Some(m) = self.resolve_written_ref(w, ctx) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            let Some(mentry) = self.qualified.get(m) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            if !mentry.is_module || !self.qualified_define_instance_complete(m) {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            }
+            self.push_define_instance_layers(m, &[], layers, stack, ok);
+            if !*ok {
+                stack.remove(module_key);
+                return;
+            }
+        }
+        stack.remove(module_key);
+    }
+
+    fn resolve_singleton_target(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<SingletonTarget> {
+        let (layers, ok) = self.qualified_singleton_layers(qname);
+        if !ok || layers.is_empty() {
+            return None;
+        }
+        let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
+        self.resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
+    }
+
+    fn layer_direct_method_key(
+        &self,
+        layer: &SingletonLayer,
+        method: &str,
+    ) -> Option<&'static str> {
+        match layer.kind {
+            SingletonLayerKind::SingletonOwn => {
+                let entry = self.qualified.get(layer.entry)?;
+                entry
+                    .singleton_methods
+                    .get_key_value(method)
+                    .map(|(&k, _)| k)
+                    .or_else(|| entry.singleton_attr_methods.get(method).copied())
+            }
+            SingletonLayerKind::InstanceOwn => {
+                let entry = self.qualified.get(layer.entry)?;
+                entry
+                    .methods
+                    .get_key_value(method)
+                    .map(|(&k, _)| k)
+                    .or_else(|| entry.attr_methods.get(method).copied())
+            }
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(layer.entry)?
+                .methods
+                .get_key_value(method)
+                .map(|(&k, _)| k),
+        }
+    }
+
+    fn layer_alias_target(
+        &self,
+        layer: &SingletonLayer,
+        method: &str,
+    ) -> Option<(&'static str, &'static str)> {
+        match layer.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(layer.entry)?
+                .singleton_aliases
+                .get_key_value(method)
+                .map(|(&new, &old)| (new, old)),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(layer.entry)?
+                .aliases
+                .get_key_value(method)
+                .map(|(&new, &old)| (new, old)),
+            SingletonLayerKind::Interface => None,
+        }
+    }
+
+    fn resolve_singleton_in_prefix(
+        &self,
+        layers: &[SingletonLayer],
+        prefix_len: usize,
+        method: &str,
+        visits: &mut HashSet<(usize, &'static str)>,
+    ) -> Option<SingletonTarget> {
+        for idx in (0..prefix_len).rev() {
+            let layer = &layers[idx];
+            if let Some(key) = self.layer_direct_method_key(layer, method) {
+                return Some(SingletonTarget {
+                    entry: layer.entry,
+                    method: key,
+                    kind: layer.kind,
+                    subst: layer.subst.clone(),
+                });
+            }
+            if let Some((alias_key, old)) = self.layer_alias_target(layer, method) {
+                return self.resolve_singleton_alias(layers, idx, alias_key, old, visits);
+            }
+        }
+        None
+    }
+
+    fn resolve_singleton_alias(
+        &self,
+        layers: &[SingletonLayer],
+        idx: usize,
+        alias_method: &'static str,
+        old: &'static str,
+        visits: &mut HashSet<(usize, &'static str)>,
+    ) -> Option<SingletonTarget> {
+        if !visits.insert((idx, alias_method)) {
+            return None;
+        }
+        let layer = &layers[idx];
+        let out = (|| {
+            if let Some(key) = self.layer_direct_method_key(layer, old) {
+                return Some(SingletonTarget {
+                    entry: layer.entry,
+                    method: key,
+                    kind: layer.kind,
+                    subst: layer.subst.clone(),
+                });
+            }
+            // A self-alias (`alias p p`) resolves against the inherited /
+            // earlier-layer original, never its own alias key.
+            if old != alias_method {
+                if let Some((next_key, next_old)) = self.layer_alias_target(layer, old) {
+                    return self.resolve_singleton_alias(
+                        layers,
+                        idx,
+                        next_key,
+                        next_old,
+                        visits,
+                    );
+                }
+            }
+            if let Some(target) =
+                self.resolve_singleton_in_prefix(layers, idx, old, visits)
+            {
+                return Some(target);
+            }
+            if layer.kind == SingletonLayerKind::InstanceOwn {
+                return self.resolve_singleton_self_type_target(layer.entry, old);
+            }
+            None
+        })();
+        visits.remove(&(idx, alias_method));
+        out
+    }
+
+    fn resolve_singleton_self_type_target(
+        &self,
+        module_key: &'static str,
+        method: &str,
+    ) -> Option<SingletonTarget> {
+        let entry = self.qualified.get(module_key)?;
+        if !entry.is_module {
+            return None;
+        }
+        let target_from_resolved = |resolved: ResolvedMethod| -> Option<SingletonTarget> {
+            match resolved.table {
+                MethodTable::Qualified => Some(SingletonTarget {
+                    entry: resolved.owner,
+                    method: resolved.method,
+                    kind: SingletonLayerKind::InstanceOwn,
+                    subst: Vec::new(),
+                }),
+                MethodTable::Interface => Some(SingletonTarget {
+                    entry: resolved.owner,
+                    method: resolved.method,
+                    kind: SingletonLayerKind::Interface,
+                    subst: Vec::new(),
+                }),
+                MethodTable::Short => None,
+            }
+        };
+        if entry.self_types_written.is_empty() {
+            let object = self.qualified.get_key_value("Object").map(|(&k, _)| k)?;
+            let resolved =
+                self.resolve_method_on_key(MethodTable::Qualified, object, method)?;
+            return target_from_resolved(resolved);
+        }
+        for (w, ctx) in entry.self_types_written.iter().rev() {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                let iface = self.resolve_interface_key(w, ctx)?;
+                let members = self.interface_members.get(iface)?;
+                if let Some((&name, _)) = members.methods.get_key_value(method) {
+                    return Some(SingletonTarget {
+                        entry: iface,
+                        method: name,
+                        kind: SingletonLayerKind::Interface,
+                        subst: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            if self.resolve_interface_key(w, ctx).is_some_and(|k| {
+                self.interface_members.contains_key(k)
+            }) {
+                let iface = self.resolve_interface_key(w, ctx)?;
+                let members = self.interface_members.get(iface)?;
+                if let Some((&name, _)) = members.methods.get_key_value(method) {
+                    return Some(SingletonTarget {
+                        entry: iface,
+                        method: name,
+                        kind: SingletonLayerKind::Interface,
+                        subst: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let target = self.resolve_written_ref(w, ctx)?;
+            if !self.qualified.contains_key(target) {
+                return None;
+            }
+            if let Some(resolved) =
+                self.resolve_method_on_key(MethodTable::Qualified, target, method)
+            {
+                return target_from_resolved(resolved);
+            }
+        }
+        None
+    }
+
+    fn target_method_slot(&self, target: &SingletonTarget) -> Option<StoredMethodDef> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_methods
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .methods
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .methods
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    fn target_overloads_raw(
+        &self,
+        target: &SingletonTarget,
+    ) -> Option<&[OverloadSignature]> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    fn target_tuple_returns(
+        &self,
+        target: &SingletonTarget,
+    ) -> Option<&[RbsReturnShape]> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    fn target_block_free_raw(&self, target: &SingletonTarget) -> Option<&'static str> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_block_free_returns
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    fn target_is_void(&self, target: &SingletonTarget) -> bool {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)
+                .is_some_and(|e| e.void_singleton_methods.contains(target.method)),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)
+                .is_some_and(|e| e.void_methods.contains(target.method)),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)
+                .is_some_and(|m| m.void_methods.contains(target.method)),
+        }
+    }
+
+    fn retained_flat_return(t: &RetainedParamType) -> Option<(&'static str, bool)> {
+        let inner = match t {
+            RetainedParamType::ClassInstance(name, _) => return Some((*name, false)),
+            RetainedParamType::Optional(inner) => inner.as_ref(),
+            _ => return None,
+        };
+        match inner {
+            RetainedParamType::ClassInstance(name, _) => Some((*name, true)),
+            _ => None,
+        }
+    }
+
+    /// The flat return agreed by every overload after applying `subst`, with
+    /// the all-overloads-agree discipline of [`method_signature`]. `None` when
+    /// any overload disagrees or returns a shape the flat slot cannot name.
+    fn overloads_flat_return(
+        &self,
+        overloads: &[OverloadSignature],
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> Option<(&'static str, bool)> {
+        let mut agreed: Option<Option<(&'static str, bool)>> = None;
+        for ov in overloads {
+            let ty = ov.return_type.substitute_vars(subst);
+            let this = Self::retained_flat_return(&ty);
+            match agreed {
+                None => agreed = Some(this),
+                Some(prev) if prev == this => {}
+                Some(_) => return None,
+            }
+        }
+        agreed.flatten().map(|(name, nilable)| {
+            (name.strip_prefix("::").unwrap_or(name), nilable)
+        })
+    }
+
+    /// The block-free return agreed by the overloads with no block clause,
+    /// when at least one block-bearing overload exists — the substitution-
+    /// aware twin of the stored `block_free_returns` slot.
+    fn overloads_block_free_return(
+        &self,
+        overloads: &[OverloadSignature],
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> Option<&'static str> {
+        let mut has_block = false;
+        let mut agreed: Option<Option<&'static str>> = None;
+        for ov in overloads {
+            if ov.has_block {
+                has_block = true;
+                continue;
+            }
+            let ty = ov.return_type.substitute_vars(subst);
+            let this = match ty {
+                RetainedParamType::ClassInstance(name, _) => Some(name),
+                _ => None,
+            };
+            match agreed {
+                None => agreed = Some(this),
+                Some(prev) if prev == this => {}
+                Some(_) => return None,
+            }
+        }
+        if !has_block {
+            return None;
+        }
+        agreed
+            .flatten()
+            .map(|name| name.strip_prefix("::").unwrap_or(name))
+    }
+
+    fn substitute_overload(
+        ov: &OverloadSignature,
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> OverloadSignature {
+        if subst.is_empty() {
+            return ov.clone();
+        }
+        let mut out = ov.clone();
+        out.required_positionals = out
+            .required_positionals
+            .iter()
+            .map(|p| p.substitute_vars(subst))
+            .collect();
+        out.optional_positionals = out
+            .optional_positionals
+            .iter()
+            .map(|p| p.substitute_vars(subst))
+            .collect();
+        out.return_type = out.return_type.substitute_vars(subst);
+        out.type_param_bounds = out
+            .type_param_bounds
+            .iter()
+            .map(|(name, bound)| (*name, bound.substitute_vars(subst)))
+            .collect();
+        out
+    }
+
+    fn target_flat_return(
+        &self,
+        target: &SingletonTarget,
+        queried_key: &'static str,
+    ) -> Option<(&'static str, bool)> {
+        if let Some((ret, _arity, flag)) = self.target_method_slot(target) {
+            match target.kind {
+                SingletonLayerKind::SingletonOwn => {
+                    let entry = self.qualified.get(target.entry)?;
+                    let nilable = entry.nilable_singleton_methods.contains(target.method);
+                    if flag {
+                        return Some((queried_key, nilable));
+                    }
+                    if let Some(ret) = ret {
+                        if let Some(resolved) =
+                            self.resolve_member_type_ref(target.entry, ret)
+                        {
+                            return Some((resolved, nilable));
+                        }
+                    }
+                }
+                SingletonLayerKind::InstanceOwn => {
+                    if ret == Some(SELF_RETURN) {
+                        return None;
+                    }
+                    if let Some(ret) = ret {
+                        if let Some(resolved) =
+                            self.resolve_member_type_ref(target.entry, ret)
+                        {
+                            return Some((resolved, flag));
+                        }
+                    }
+                }
+                SingletonLayerKind::Interface => {
+                    if ret == Some(SELF_RETURN) {
+                        return None;
+                    }
+                    if let Some(ret) = ret {
+                        if let Some(resolved) = self.resolve_interface_member_type_ref(
+                            target.entry,
+                            target.method,
+                            ret,
+                        ) {
+                            return Some((resolved, flag));
+                        }
+                    }
+                }
+            }
+        }
+        let overloads = self.target_overloads_raw(target)?;
+        self.overloads_flat_return(overloads, &target.subst)
+    }
+
+    /// [`Self::qualified_singleton_chain`] plus the COMPLETENESS bit
     /// [`Self::qualified_ancestors`] carries: `false` when the walk stopped
     /// early — an unresolvable superclass reference, a module sitting where a
     /// superclass points, a hard-unbuildable entry, a def-nil entry at the
@@ -5929,37 +6684,19 @@ impl CoreData {
     }
 
     /// [`Self::qualified_singleton_method_return`] with the definer's nil bit
-    /// (`nilable_singleton_methods`) — `(return, nilable)`.
+    /// (`nilable_singleton_methods`) — `(return, nilable)`. The target is
+    /// resolved over the full chronological singleton layers (own singleton
+    /// members, extended modules, superclass chain), with aliases bound in
+    /// their declaring definition's context (rigor-rs#1360).
     fn qualified_singleton_method_return_nilable(
         &self,
         qname: &str,
         method: &str,
-        depth: usize,
+        _depth: usize,
     ) -> Option<(&'static str, bool)> {
-        if depth >= 16 {
-            return None;
-        }
         let (&self_key, _) = self.qualified.get_key_value(qname)?;
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        for &anc in &chain {
-            let entry = self.qualified.get(anc)?;
-            if entry.singleton_unbuildable && (!entry.singleton_def_nil || anc == self_key) {
-                return None;
-            }
-            if let Some(&(ret, _, is_instance)) = entry.singleton_methods.get(method) {
-                let nilable = entry.nilable_singleton_methods.contains(method);
-                let ret = if is_instance {
-                    Some(self_key)
-                } else {
-                    self.resolve_member_type_ref(anc, ret?)
-                };
-                return ret.map(|r| (r, nilable));
-            }
-            if let Some(&target) = entry.singleton_aliases.get(method) {
-                return self.qualified_singleton_method_return_nilable(qname, target, depth + 1);
-            }
-        }
-        None
+        let target = self.resolve_singleton_target(qname, method)?;
+        self.target_flat_return(&target, self_key)
     }
 
     /// The qualified twin of [`Self::singleton_method_tuple_return`].
@@ -5968,103 +6705,81 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
-        let (&self_key, _) = self.qualified.get_key_value(qname)?;
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.singleton_unbuildable
-                    && (!entry.singleton_def_nil || anc == self_key)
-                {
-                    return None;
-                }
-                if entry.singleton_methods.contains_key(method) {
-                    let shapes = entry.singleton_tuple_returns.get(method).map(|v| v.as_slice())?;
-                    return self.tuple_shapes_self_resolving(anc, shapes).then_some(shapes);
-                }
-            }
-        }
-        None
+        self.qualified.get(qname)?;
+        let target = self.resolve_singleton_target(qname, method)?;
+        let shapes = self.target_tuple_returns(&target)?;
+        let self_resolving = match target.kind {
+            SingletonLayerKind::Interface => self.tuple_shapes_self_resolving_interface(
+                target.entry,
+                target.method,
+                shapes,
+            ),
+            _ => self.tuple_shapes_self_resolving(target.entry, shapes),
+        };
+        self_resolving.then_some(shapes)
     }
 
     /// The qualified twin of [`Self::singleton_method_return_block_free`].
-    /// A singleton alias resolves through its target in the DECLARING entry's
-    /// own context (that entry plus its ancestors, as RBS's `define_instance`
-    /// binds it), bounded against alias cycles; a `self`/`instance` return
-    /// still late-binds to the QUERIED class.
+    /// Aliases and extended modules resolve through the same chronological
+    /// layer walk as the flat return lookup (rigor-rs#1360).
     fn qualified_singleton_method_return_block_free(
         &self,
         qname: &str,
         method: &str,
-        depth: usize,
+        _depth: usize,
     ) -> Option<&'static str> {
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        self.qualified_singleton_block_free_on_chain(qname, &chain, method, depth)
-    }
-
-    fn qualified_singleton_block_free_on_chain(
-        &self,
-        qname: &str,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&'static str> {
-        if depth >= 16 {
+        let (&self_key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_singleton_target(qname, method)?;
+        let resolve_ret = |ret: &'static str| -> Option<&'static str> {
+            match target.kind {
+                SingletonLayerKind::SingletonOwn => {
+                    if ret == SELF_RETURN {
+                        Some(self_key)
+                    } else {
+                        self.resolve_member_type_ref(target.entry, ret)
+                    }
+                }
+                SingletonLayerKind::InstanceOwn => {
+                    if ret == SELF_RETURN {
+                        None
+                    } else {
+                        self.resolve_member_type_ref(target.entry, ret)
+                    }
+                }
+                SingletonLayerKind::Interface => {
+                    if ret == SELF_RETURN {
+                        None
+                    } else {
+                        self.resolve_interface_member_type_ref(
+                            target.entry,
+                            target.method,
+                            ret,
+                        )
+                    }
+                }
+            }
+        };
+        if let Some(ret) = self.target_block_free_raw(&target) {
+            if let Some(resolved) = resolve_ret(ret) {
+                return Some(resolved);
+            }
+        }
+        // The stored slot already encodes the reference's block-free collapse
+        // for non-generic methods; only a substituted (generic) extension can
+        // make a variable block-free return concrete.
+        if target.subst.is_empty() {
             return None;
         }
-        let (&self_key, _) = self.qualified.get_key_value(qname)?;
-        for (idx, &anc) in chain.iter().enumerate() {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if entry.singleton_unbuildable
-                && (!entry.singleton_def_nil || anc == self_key)
-            {
-                return None;
-            }
-            if entry.singleton_methods.contains_key(method) {
-                let ret = entry.singleton_block_free_returns.get(method).copied()?;
-                return if ret == SELF_RETURN {
-                    self.qualified.get_key_value(qname).map(|(&k, _)| k)
-                } else {
-                    self.resolve_member_type_ref(anc, ret)
-                };
-            }
-            if let Some(&target) = entry.singleton_aliases.get(method) {
-                // A self-alias (`alias self.sy self.sy`) resolves against the
-                // inherited original, never its own alias key (rigor-rs#1297).
-                if target == method {
-                    continue;
-                }
-                return self.qualified_singleton_block_free_on_chain(
-                    qname,
-                    &chain[idx..],
-                    target,
-                    depth + 1,
-                );
-            }
-        }
-        None
+        let overloads = self.target_overloads_raw(&target)?;
+        self.overloads_block_free_return(overloads, &target.subst)
     }
 
     /// The qualified twin of [`Self::singleton_method_is_void`].
     fn qualified_singleton_is_void(&self, qname: &str, method: &str) -> bool {
-        let Some((&self_key, _)) = self.qualified.get_key_value(qname) else {
-            return false;
-        };
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.singleton_unbuildable
-                    && (!entry.singleton_def_nil || anc == self_key)
-                {
-                    return false;
-                }
-                if entry.singleton_methods.contains_key(method) {
-                    return entry.void_singleton_methods.contains(method);
-                }
-            }
-        }
-        false
+        self.qualified.contains_key(qname)
+            && self
+                .resolve_singleton_target(qname, method)
+                .is_some_and(|target| self.target_is_void(&target))
     }
 
     /// rigor-rs#817: the qualified twin of [`Self::method_overloads`] — the
@@ -6088,55 +6803,46 @@ impl CoreData {
         self.resolved_overloads(target)
     }
 
-    /// rigor-rs#817: the qualified twin of
-    /// [`Self::singleton_method_overloads`] — the first entry on the QUALIFIED
-    /// singleton (superclass-only) chain whose own table records `method`.
-    /// `None` unless the chain is complete (see
+    /// rigor-rs#817/#1360: the qualified twin of
+    /// [`Self::singleton_method_overloads`] — the per-overload shapes of
+    /// `qname.method` over the full chronological singleton layers (own
+    /// singleton members, extended modules with their type arguments
+    /// substituted, superclass chain), with aliases bound in their declaring
+    /// definition's context. `None` unless the surface is complete (see
     /// [`Self::qualified_method_overloads`]).
     pub fn qualified_singleton_method_overloads(
         &self,
         qname: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         if self.singleton_receiver_failed(qname) {
             return None;
         }
-        let (chain, complete) = self.qualified_singleton_chain(qname);
-        if !complete {
+        let (layers, complete) = self.qualified_singleton_layers(qname);
+        if !complete || layers.is_empty() {
             return None;
         }
-        if let Some(ov) = chain.iter().find_map(|anc| {
-            self.qualified
-                .get(anc)
-                .and_then(|e| e.singleton_method_overloads.get(method))
-                .map(|ov| ov.as_slice())
-        }) {
-            return Some(ov);
+        let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
+        if let Some(target) =
+            self.resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
+        {
+            let raw = self.target_overloads_raw(&target)?;
+            return Some(
+                raw.iter()
+                    .map(|ov| Self::substitute_overload(ov, &target.subst))
+                    .collect(),
+            );
         }
 
         // The qualified twin of [`Self::singleton_method_overloads`]'s base
         // fallback (rigor-rs#812): a namespaced project class object is still
         // a `Class` instance, so `App::Svc.method_defined?` reaches
-        // `Module#method_defined?`. Decline when any own-surface member or an
-        // unresolved/unbuildable `extend` may shadow that base method.
-        if self.qualified_singleton_on_chain(&chain, method, 0) {
-            return None;
-        }
-        let mut surface_complete = complete;
-        for &anc in &chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                for (w, ctx) in &entry.extends_written {
-                    if !self.extend_surface_complete(w, ctx) {
-                        surface_complete = false;
-                    }
-                }
-            }
-        }
-        if !surface_complete {
-            return None;
-        }
+        // `Module#method_defined?`. The layer walk above covered every
+        // own/extended/alias/superclass surface, so a complete miss falls
+        // through to the base surface.
         let is_module = self.qualified.get(qname).is_some_and(|e| e.is_module);
         self.base_singleton_method_overloads(is_module, method)
+            .map(<[OverloadSignature]>::to_vec)
     }
 
     // -- Issue #168: project-signature receiver dispatch --------------------
@@ -7148,21 +7854,15 @@ impl CoreData {
                 .singleton_method_tuple_return(class_name, method)
                 .map(<[RbsReturnShape]>::to_vec);
         }
-        let self_key = self.qualified.get_key_value(class_name).map(|(&k, _)| k)?;
-        let chain = self.qualified_singleton_chain_prefix(class_name);
-        for anc in chain {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if entry.singleton_unbuildable && (!entry.singleton_def_nil || anc == self_key) {
-                return None;
+        self.qualified.get(class_name)?;
+        let target = self.resolve_singleton_target(class_name, method)?;
+        let shapes = self.target_tuple_returns(&target)?;
+        Some(match target.kind {
+            SingletonLayerKind::Interface => {
+                self.resolve_interface_return_shapes(target.entry, target.method, shapes)
             }
-            if entry.singleton_methods.contains_key(method) {
-                let shapes = entry.singleton_tuple_returns.get(method)?;
-                return Some(self.resolve_return_shapes(anc, shapes));
-            }
-        }
-        None
+            _ => self.resolve_return_shapes(target.entry, shapes),
+        })
     }
 
     /// Issue #168: the qualified (and short) class names project `sig/`
@@ -7302,9 +8002,13 @@ impl CoreData {
         &self,
         class_name: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         if self.singleton_receiver_failed(class_name) {
             return None;
+        }
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(qkey) {
+            return self.qualified_singleton_method_overloads(qkey, method);
         }
         // The singleton class inherits down the SUPERCLASS chain (not the
         // include/ancestor chain). Gather it, then take the first ancestor whose
@@ -7327,7 +8031,7 @@ impl CoreData {
                 return None;
             }
             if let Some(ov) = entry.singleton_method_overloads.get(method) {
-                return Some(ov.as_slice());
+                return Some(ov.clone());
             }
             cur = entry.superclass;
         }
@@ -7347,6 +8051,7 @@ impl CoreData {
         }
         let is_module = self.classes.get(class_name).is_some_and(|e| e.is_module);
         self.base_singleton_method_overloads(is_module, method)
+            .map(<[OverloadSignature]>::to_vec)
     }
 
     /// The base-instance overloads a class or module object sees as an object:
@@ -8962,6 +9667,7 @@ impl CoreData {
                     // surface under the fallback); empty keeps it conservative.
                     extends: Vec::new(),
                     extends_written: Vec::new(),
+                    extends_args: Vec::new(),
                     // The stub carries none of the `UNBUILDABLE_DEFINITIONS`
                     // classes, so the flags are inert under the fallback.
                     instance_unbuildable: false,
@@ -12912,6 +13618,12 @@ impl Builder {
                         let pair = (w, enclosing.to_vec());
                         if !entry.extends_written.contains(&pair) {
                             entry.extends_written.push(pair);
+                            let retained_args: Vec<RetainedParamType> = ext
+                                .args()
+                                .iter()
+                                .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
+                                .collect();
+                            entry.extends_args.push(retained_args);
                         }
                         if let Some(q) = qual {
                             let file = self.current_definition_file();
@@ -13342,10 +14054,16 @@ impl Builder {
             }
         }
         // Written extend refs union across reopens the same way the
-        // include/prepend pairs above do.
-        for pair in entry.extends_written {
+        // include/prepend pairs above do; their type arguments ride the
+        // same index.
+        for (pair, args) in entry
+            .extends_written
+            .into_iter()
+            .zip(entry.extends_args.into_iter().chain(std::iter::repeat_with(Vec::new)))
+        {
             if !slot.extends_written.contains(&pair) {
                 slot.extends_written.push(pair);
+                slot.extends_args.push(args);
             }
         }
     }
@@ -16246,6 +16964,9 @@ mod qualified_ancestor_soundness_tests;
 
 #[cfg(test)]
 mod qualified_singleton_witness_tests;
+
+#[cfg(test)]
+mod qualified_singleton_extends_tests;
 
 #[cfg(test)]
 mod qualified_instance_method_tests;

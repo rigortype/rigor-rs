@@ -10879,3 +10879,231 @@ fn namespace_stub_mixin_restores_rows() {
     missing.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
     assert!(missing.is_empty(), "missing mixin control must stay silent, got {missing:?}");
 }
+
+/// rigor-rs#1360: a project-sig singleton chain follows `extend`ed modules
+/// (own alias vs extended method, last extend wins, included module, namespaced
+/// module, generic `extend M[Integer]`, block-free return) with argument-type
+/// lookup, and the must-still-fire controls stay diagnostic.
+#[test]
+fn project_sig_singleton_extends_1360() {
+    let rbs = r#"
+module M
+  def sya: (String) -> String
+end
+class Base
+  def self.sy: (String) -> Integer
+             | (String) { (String) -> void } -> nil
+  alias self.sya self.sy
+end
+class Foo < Base
+  extend M
+end
+class Ctl < Base
+end
+
+module M2
+  def sya: (String) -> String
+end
+class Base2
+  def self.sy: (String) -> Integer
+  alias self.sya self.sy
+end
+class Mid2 < Base2
+  extend M2
+end
+class Foo2 < Mid2
+end
+
+module MA
+  def sy: (String) -> String
+end
+class BaseA
+  def self.sy: (String) -> Integer
+  alias self.sya self.sy
+end
+class FooA < BaseA
+  extend MA
+end
+
+module MB
+  def sy: (String) -> String
+end
+class FooB
+  extend MB
+  alias self.sya self.sy
+end
+
+module MD1
+  def dup: (String) -> Integer
+end
+module MD2
+  def dup: (String) -> String
+end
+class Foo4
+  extend MD1
+  extend MD2
+end
+class Foo4r
+  extend MD2
+  extend MD1
+end
+
+module NE
+  def incm: (String) -> String
+end
+module ME
+  include NE
+end
+class Foo5
+  extend ME
+end
+
+module Ns6
+  module M6
+    def sya: (String) -> String
+  end
+end
+module M6
+  def sya: (String) -> Integer
+end
+class Base6
+  def self.sya: (String) -> Integer
+end
+class Foo6 < Base6
+  extend Ns6::M6
+end
+
+module MBF
+  def bf: (String) -> String
+        | (String) { (String) -> void } -> nil
+end
+class FooBF
+  extend MBF
+end
+
+module GMT[T]
+  def gv: (T) -> T
+  def gs: (T) -> String
+end
+class GFoo
+  extend GMT[Integer]
+end
+
+module MEmpty
+end
+class FooE < Base
+  extend MEmpty
+end
+"#;
+    let src = b"FooA.sy(\"x\").upcase\n\
+FooA.sya(\"x\").upcase\n\
+Foo.sya(\"x\").upcase\n\
+Foo.sya(\"x\").nope\n\
+Ctl.sya(\"x\").upcase\n\
+Foo2.sya(\"x\").nope\n\
+FooB.sy(\"x\").nope\n\
+FooB.sya(\"x\").nope\n\
+Foo.sya(1)\n\
+Foo.sy(\"x\").upcase\n\
+Foo4.dup(\"x\").nope\n\
+Foo4r.dup(\"x\").upcase\n\
+Foo5.incm(\"x\").nope\n\
+Foo6.sya(\"x\").nope\n\
+FooBF.bf(\"x\").nope\n\
+GFoo.gv(1).upcase\n\
+GFoo.gs(\"x\")\n\
+FooE.sya(\"x\").upcase\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut rows: Vec<(&str, usize, String)> = run_with_project_sig("issue1360", rbs, src)
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    rows.sort_by_key(|(_, line, _)| *line);
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                2,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                4,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                7,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                8,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                9,
+                "argument type mismatch at `sya' on Foo: expected String, got 1"
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                10,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                11,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                12,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                13,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                14,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                15,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                16,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                17,
+                "argument type mismatch at `gs' on GFoo: expected Integer, got \"x\""
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                18,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+        ]
+    );
+}
