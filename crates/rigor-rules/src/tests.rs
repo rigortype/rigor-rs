@@ -7773,6 +7773,29 @@ fn refine_block_pass_send_and_parameter_defaults_charge_like_reference() {
     );
 }
 
+/// rigor-rs#1356 Round 1 review — a superclass header is lowered into the
+/// refine-scan-only tree, so a local read there cannot take a later write's
+/// type, and reverting the `call_toplevel` body-span change keeps an
+/// interpolated heredoc at the end of an outermost class/module body from
+/// being reported as a toplevel call.
+#[test]
+fn refine_followup_superclass_header_and_heredoc_body_stay_silent() {
+    for src in [
+        "x = \"a\"\nclass C < Struct.new(x.to_sym)\nend\nx = nil\nx\n",
+        "class A\n  SQL = <<~S\n    #{table_name}\n  S\nend\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(
+            diags.is_empty(),
+            "{src}: {:?}",
+            diags
+                .iter()
+                .map(|d| (&d.rule_id, &d.message))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 /// rigor-rs#1356 — refine-body census scan, operands the walk did not reach,
 /// and an own-method refine with an unreadable target. All are pre-existing
 /// port-only FPs where the reference is silent.

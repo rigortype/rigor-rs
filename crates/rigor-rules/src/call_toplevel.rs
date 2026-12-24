@@ -53,15 +53,6 @@ pub(crate) fn unresolved_toplevel_diagnostics(
     // fires on an unresolved implicit-self call there) — only a `def` nested in a
     // class/module (a method) is non-toplevel, and its calls fall inside the
     // enclosing class/module span.
-    // The BODY span, not the whole declaration: a class/module superclass
-    // expression (`class C < foo(:refine)`) and a `class << expr` operand run
-    // in the ENCLOSING scope (rigor-rs#1356), so an implicit-self call there
-    // stays toplevel.
-    let body_span = |body: &[rigor_parse::NodeId]| -> Option<rigor_parse::Span> {
-        let start = body.iter().map(|&id| ast.get(id).span().0).min()?;
-        let end = body.iter().map(|&id| ast.get(id).span().1).max()?;
-        Some((start, end))
-    };
     let mut scope_spans: Vec<rigor_parse::Span> = ast
         .iter()
         .filter_map(|(_, n)| match n {
@@ -69,12 +60,8 @@ pub(crate) fn unresolved_toplevel_diagnostics(
             // reference stays silent on implicit-self calls inside it (FP audit:
             // net-ssh/algorithms fired here). A method `def` (name-less or not) is
             // NOT a class scope: a toplevel `def` body still fires.
-            Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => body_span(body),
-            Node::Definition {
-                is_singleton_class: true,
-                body,
-                ..
-            } => body_span(body),
+            Node::ClassDef { .. } | Node::ModuleDef { .. } => Some(n.span()),
+            Node::Definition { is_singleton_class: true, .. } => Some(n.span()),
             _ => None,
         })
         .collect();
