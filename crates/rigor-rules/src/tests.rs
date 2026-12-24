@@ -11138,6 +11138,231 @@ fn meta_class_core_values_and_nominal_1353() {
     );
 }
 
+/// rigor-rs#1383 (slice 1): a `Singleton` receiver resolves the inherited
+/// `Class` -> `Module` -> `Object` -> `Kernel` -> `BasicObject` instance
+/// methods (and their `self`/`instance` returns) through the ordinary
+/// instance-method overload tables, with the class object as receiver.
+/// Covers findings 1 and 2 (first five rows), the plain-constant twin, module
+/// object controls, source-definition precedence, and #1363's failed-base
+/// guards.
+#[test]
+fn singleton_inherited_base_instance_methods_1383() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        let mut out: Vec<Row> = run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .filter(|d| d.rule_id != "rbs.coverage.definition-build-failed")
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect();
+        out.sort_by_key(|r| (r.1, r.2, r.0));
+        out
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+    let nilrecv = |line: usize, col: usize, method: &str| -> Row {
+        (
+            CALL_POSSIBLE_NIL_RECEIVER,
+            line,
+            col,
+            format!("possible nil receiver: `{method}' is undefined on NilClass"),
+        )
+    };
+    let class_sig = "class Class\n  def zork: () -> String\nend\n";
+
+    // Finding 1: a never-nil inherited base method on x.class used as a
+    // condition; the nil branch is dead / the possible-nil channel is silent.
+    for (label, src) in [
+        ("1383-f1a", "y = 1.class.inspect ? 1 : nil\ny.succ\n"),
+        ("1383-f1b", "y = StandardError.new.class.inspect ? 1 : nil\ny.succ\n"),
+        ("1383-f1d", "x = 1.class.inspect\ny = x.nil? ? nil : 1\ny.succ\n"),
+    ] {
+        assert_eq!(rows(label, "", src), vec![], "{label}");
+    }
+    assert_eq!(
+        rows("1383-f1c", "", "y = 1.class.inspect ? nil : 1\ny.succ\n"),
+        vec![undef(2, 3, "succ", "nil")]
+    );
+    for (label, src) in [
+        ("1383-f1e", "y = 1.class.zork ? 1 : nil\ny.succ\n"),
+        ("1383-f1f", "c = nil\nc = 1 if 1.class.zork\nc.succ\n"),
+    ] {
+        assert_eq!(rows(label, class_sig, src), vec![], "{label}");
+    }
+
+    // Finding 2, first five rows: inherited base returns feed chained calls.
+    assert_eq!(
+        rows("1383-f2a", class_sig, "1.class.zork.nope\n"),
+        vec![undef(1, 14, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-f2b", "", "1.class.inspect.nope\n"),
+        vec![undef(1, 17, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-f2c", "", "1.class.hash.nope\n"),
+        vec![undef(1, 14, "nope", "Integer")]
+    );
+    assert_eq!(
+        rows("1383-f2d", "", "1.class.superclass.name.nope\n"),
+        vec![undef(1, 25, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-f2e", "", "1.class.class.name.nope\n"),
+        vec![undef(1, 20, "nope", "String")]
+    );
+    // The plain-constant twin (already an FP before #1377).
+    assert_eq!(
+        rows(
+            "1383-const-inspect",
+            "",
+            "y = Integer.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+
+    // `self` returns on a class object stay the class object; block `tap`
+    // keeps it and still honours break arms.
+    for (src, line, col, recv) in [
+        ("1.class.dup.zork", 1, 13, "singleton(Integer)"),
+        ("1.class.itself.zork", 1, 16, "singleton(Integer)"),
+        ("1.class.freeze.zork", 1, 16, "singleton(Integer)"),
+        ("1.class.tap { |x| x }.zork", 1, 23, "singleton(Integer)"),
+    ] {
+        assert_eq!(
+            rows("1383-self-return", "", src),
+            vec![undef(line, col, "zork", recv)],
+            "{src}"
+        );
+    }
+    assert_eq!(
+        rows(
+            "1383-tap-break",
+            "",
+            "y = 1.class.tap { break 'a' }\ny.zork\n"
+        ),
+        vec![undef(2, 3, "zork", "\"a\"")]
+    );
+
+    // A module object is an instance of `Module`, not `Class`: `new` and
+    // `superclass` stay undefined, while Module/Object/Kernel methods resolve.
+    assert_eq!(
+        rows("1383-mod-new", "", "Comparable.new\n"),
+        vec![undef(1, 12, "new", "singleton(Comparable)")]
+    );
+    assert_eq!(
+        rows("1383-mod-superclass", "", "Comparable.superclass\n"),
+        vec![undef(1, 12, "superclass", "singleton(Comparable)")]
+    );
+    assert_eq!(
+        rows("1383-mod-inspect", "", "Comparable.inspect.nope\n"),
+        vec![undef(1, 20, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-mod-hash", "", "Comparable.hash.nope\n"),
+        vec![undef(1, 17, "nope", "Integer")]
+    );
+    assert_eq!(
+        rows("1383-mod-dup", "", "Comparable.dup.zork\n"),
+        vec![undef(1, 16, "zork", "singleton(Comparable)")]
+    );
+
+    // Source definitions on a source-only class win over the base RBS answer;
+    // an RBS-known class keeps the reference's RBS dispatch answer.
+    assert_eq!(
+        rows(
+            "1383-src-only-def",
+            "",
+            "class Foo\n  def self.inspect = nil\nend\ny = Foo.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![
+            (
+                "flow.always-truthy-condition",
+                4,
+                5,
+                "condition is always falsey (the surrounding flow proves it folds to a constant)"
+                    .to_string()
+            ),
+            undef(5, 3, "succ", "nil"),
+        ]
+    );
+    assert_eq!(
+        rows(
+            "1383-src-only-control",
+            "",
+            "class Foo\nend\ny = Foo.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-core-source-def",
+            "",
+            "class Integer\n  def self.inspect = nil\nend\ny = 1.class.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-class-reopen",
+            "",
+            "class Class\n  def inspect = nil\nend\ny = 1.class.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+
+    // Failed `Class` base (#1363): the inherited base surface must decline.
+    let failed_class = "class Class\n  include NoSuchMod\nend\n";
+    assert_eq!(
+        rows(
+            "1383-failed-class",
+            failed_class,
+            "y = 1.class.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![nilrecv(2, 3, "succ")]
+    );
+    assert_eq!(
+        rows(
+            "1383-failed-class-chain",
+            failed_class,
+            "1.class.inspect.nope\n1.class.zork\n"
+        ),
+        vec![]
+    );
+
+    // Must-still-fire controls from #1377 / #1342.
+    assert_eq!(
+        rows("1383-ctrl-zork", "", "1.class.zork\n"),
+        vec![undef(1, 9, "zork", "singleton(Integer)")]
+    );
+    assert_eq!(
+        rows("1383-ctrl-name", "", "1.class.name.nope\n"),
+        vec![undef(1, 14, "nope", "String")]
+    );
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the

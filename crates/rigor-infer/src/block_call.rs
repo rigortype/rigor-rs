@@ -356,6 +356,46 @@ impl<'i> Typer<'i> {
                 }
             }
         }
+        // A class/module object receiver: its block-bearing inherited base
+        // methods (`Kernel#tap` -> `self`, `then`/`yield_self`) resolve through
+        // the base instance overload tables with the class object as `self`.
+        if let Type::Singleton(class_id) = interner.get(recv_ty).clone() {
+            let Some(class_name) = self
+                .source
+                .class_name_for_id(class_id)
+                .or_else(|| self.index.class_name_for_id(class_id))
+                .map(str::to_string)
+            else {
+                return interner.untyped();
+            };
+            let empty: [&str; 0] = [];
+            let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+            let result = self.singleton_base_method_answer(
+                &class_name,
+                class_id,
+                method,
+                plain_arg_count,
+                true,
+                arg_classes,
+                interner,
+            );
+            if let Some(ty) = self.exactly_once_block_call(
+                ast,
+                &class_name,
+                method,
+                block_body,
+                block_span,
+                block_params,
+                explicit_arg_list,
+                result,
+                recv_ty,
+                env,
+                interner,
+            ) {
+                return ty;
+            }
+            return result.unwrap_or_else(|| interner.untyped());
+        }
         // The receiver must resolve to a concrete class the index models (or a
         // project-sig/source class for the RBS truthiness fallback); a Dynamic
         // / unknown receiver ⇒ silent (never guess the block return).

@@ -292,6 +292,46 @@ impl<'i> Typer<'i> {
             }
         }
 
+        // A source-only class/module constant (`class Foo; end; Foo.inspect`)
+        // stays `Dynamic` at the constant read (the zero-FP constant gate), but
+        // the reference types the class object as `Singleton[Foo]` and resolves
+        // its inherited `Class` / `Module` instance methods. Answer those base
+        // methods here; a source singleton definition on `Foo` (or a source
+        // reopen of a base class) still wins and the base fallback declines.
+        if let Node::ConstantRead { name, dynamic_base: false, .. } = ast.get(receiver) {
+            if !name.is_empty()
+                && matches!(interner.get(recv_ty), Type::Dynamic(_) | Type::Top)
+                && !self.index.knows_class(name)
+                && !self.index.knows_qualified_class(name)
+                && self.source.knows_discovered_class(name)
+            {
+                if let Some(class_id) = self.source.class_id(name) {
+                    let arg_count = (args_plain_positional && !args_static_kwhash_tail)
+                        .then_some(args.len());
+                    let arg_classes = if args.is_empty() {
+                        Some(Vec::new())
+                    } else if args_plain_positional && !args_static_kwhash_tail {
+                        self.rbs_arg_classes(ast, args, env, interner)
+                    } else {
+                        None
+                    };
+                    let arg_refs: Option<Vec<&str>> =
+                        arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    if let Some(ty) = self.singleton_base_method_answer(
+                        name,
+                        class_id,
+                        method,
+                        arg_count,
+                        false,
+                        arg_refs.as_deref(),
+                        interner,
+                    ) {
+                        return ty;
+                    }
+                }
+            }
+        }
+
         // Upstream v0.4.3 (#1836, rigor #1752): a class-object call whose
         // name a root refinement in scope defines types `Dynamic` — so a
         // call chained after `Integer.name` stays silent (rigor-rs#467). The
@@ -559,7 +599,13 @@ impl<'i> Typer<'i> {
                     return ty;
                 }
             }
-            if let Some(class_name) = self.source.class_name_for_id(class) {
+            let resolved_class_name = self
+                .source
+                .class_name_for_id(class)
+                .or_else(|| self.index.class_name_for_id(class))
+                .map(str::to_string);
+            if let Some(class_name) = resolved_class_name {
+                let class_name = class_name.as_str();
                 // Issue #168: a PROJECT-sig class object's `def self.m` return —
                 // `Foo::Impl.make` behind `use Foo::*`. The member names a
                 // project signature stores (`::`-anchored / `use`-mapped)
@@ -641,6 +687,35 @@ impl<'i> Typer<'i> {
                     if let Some(class_id) = self.source.class_id(ret) {
                         return interner.intern(Type::Nominal { class: class_id, args: vec![] });
                     }
+                }
+                // Inherited base-instance methods on a class/module object:
+                // `1.class.inspect`, `1.class.hash`, `1.class.superclass`,
+                // `1.class.class`, `1.class.dup`, `Comparable.inspect`, …
+                // The reference's RBS `build_singleton` definition carries
+                // the `Class` (or `Module`) instance chain; this port resolves
+                // it through the ordinary instance-method overload tables with
+                // the class object as the `self`/`instance` context.
+                let arg_count = (args_plain_positional && !args_static_kwhash_tail)
+                    .then_some(args.len());
+                let arg_classes = if args.is_empty() {
+                    Some(Vec::new())
+                } else if args_plain_positional && !args_static_kwhash_tail {
+                    self.rbs_arg_classes(ast, args, env, interner)
+                } else {
+                    None
+                };
+                let arg_refs: Option<Vec<&str>> =
+                    arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                if let Some(ty) = self.singleton_base_method_answer(
+                    class_name,
+                    class,
+                    method,
+                    arg_count,
+                    false,
+                    arg_refs.as_deref(),
+                    interner,
+                ) {
+                    return ty;
                 }
             }
         }
@@ -2515,6 +2590,99 @@ impl<'i> Typer<'i> {
     /// control), or a module the object may extend (an unreadable term
     /// answers `true` — the decline side). Mirrors the rules driver's
     /// `refinement_reaches` / `refined_using_regions` scan.
+    /// Resolve an inherited base-instance method on a class/module object
+    /// (`Class` -> `Module` -> `Object` -> `Kernel` -> `BasicObject`, or
+    /// `Module` -> `Object` -> ... for a module object) through the ordinary
+    /// instance-method overload tables, with `self` bound to the class object
+    /// (`Singleton[class_id]`) and `instance` to `Nominal[class_id]`.
+    ///
+    /// Source definitions in a class the RBS environment does not know
+    /// (`class Foo; def self.inspect = nil; end`, `class << self`, `extend M`,
+    /// or a source reopen of `Class` / `Module` / `Object` / `Kernel`) run
+    /// ahead of the base RBS answer on the reference, so the base fallback
+    /// declines there. For an RBS-known class the reference's RBS dispatch
+    /// still answers the inherited declaration; the caller's source tier does
+    /// not override it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn singleton_base_method_answer(
+        &self,
+        class_name: &str,
+        class_id: rigor_types::ClassId,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if self.index.singleton_receiver_failed(class_name)
+            || self.index.is_synthesized_stub(class_name)
+        {
+            return None;
+        }
+        if self.singleton_base_source_declines(class_name, method) {
+            return None;
+        }
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        let receiver_is_module = self.index.is_module(key)
+            || self.index.is_qualified_module(key)
+            || self.source.project_declares_module(key) == Some(true);
+        let shape = self.index.singleton_base_method_return_shape(
+            class_name,
+            receiver_is_module,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+        )?;
+        match self.intern_method_return_shape_for_receiver(
+            &shape,
+            interner,
+            &[],
+            class_name,
+            class_id,
+            true,
+        ) {
+            Some(ty) => Some(ty),
+            // The base method resolved, but its return is `untyped` / `class`
+            // or a class with no `ClassId` in the port's core id table. Keep
+            // the reference translator's static truthiness (`Method` and
+            // `UnboundMethod` are truthy even though this port cannot mint
+            // their Nominal), so a condition on the result does not invent a
+            // nil arm; otherwise answer `Dynamic[top]` (not a later tier's
+            // guess).
+            None => Some(match self.index.constant_shape_truthiness(&shape) {
+                Some(true) => self.intern_rbs_truthiness(true, interner),
+                Some(false) => self.intern_rbs_truthiness(false, interner),
+                None => interner.untyped(),
+            }),
+        }
+    }
+
+    /// Whether a project SOURCE definition on a class the RBS environment does
+    /// not know (`!knows_class && !knows_qualified_class`) wins over the
+    /// inherited base RBS method on the reference. RBS-known classes keep
+    /// their RBS answer (`Integer.inspect` with a source `def self.inspect`
+    /// still reads `String` on the oracle).
+    fn singleton_base_source_declines(&self, class_name: &str, method: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.index.knows_class(key) || self.index.knows_qualified_class(key) {
+            return false;
+        }
+        if self.source.singleton_def_may_be_declared(key, method)
+            || self.source.singleton_open_names_through_ancestors(key)
+            || self.source.singleton_unknown_mixin(self.index, key)
+        {
+            return true;
+        }
+        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
+        BASES.iter().any(|base| {
+            self.source.project_declares_method(self.file_key(), base, method)
+                || self
+                    .source
+                    .project_declares_method_through_ancestors(self.file_key(), base, method)
+        })
+    }
+
     fn refined_class_object_method(
         &self,
         ast: &LoweredAst,

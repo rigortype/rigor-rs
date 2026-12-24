@@ -7,7 +7,7 @@ use rigor_parse::{
     Compound, ConstWriteHashKey, ConstWriteLiteral, FileKey, LoweredAst, Node, NodeId,
     StatementsKind,
 };
-use rigor_types::{Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
+use rigor_types::{ClassId, Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 use crate::{kernel_fold, ConstLit, DefKind, TypeEnv, Typer};
 
@@ -2844,6 +2844,7 @@ impl<'i> Typer<'i> {
     ) -> Option<TypeId> {
         let ctx = ConstShapeContext {
             class_name: None,
+            class_id: None,
             singleton: false,
         };
         match self.walk_const_shape_at(shape, interner, false, &[], 0, ctx) {
@@ -2868,6 +2869,32 @@ impl<'i> Typer<'i> {
     ) -> Option<TypeId> {
         let ctx = ConstShapeContext {
             class_name: Some(class_name),
+            class_id: None,
+            singleton,
+        };
+        match self.walk_const_shape_at(shape, interner, true, type_vars, 0, ctx) {
+            ShapeWalk::Static(id) => Some(id),
+            ShapeWalk::Top => Some(interner.top()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::intern_method_return_shape`] with an explicit receiver class id
+    /// so a `self`/`instance` return keeps the exact `ClassId` carrier the
+    /// receiver was minted with (source-range vs core-range ids may name the
+    /// same class).
+    pub(crate) fn intern_method_return_shape_for_receiver(
+        &self,
+        shape: &rigor_index::RbsConstantShape,
+        interner: &mut Interner,
+        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+        class_name: &str,
+        class_id: ClassId,
+        singleton: bool,
+    ) -> Option<TypeId> {
+        let ctx = ConstShapeContext {
+            class_name: Some(class_name),
+            class_id: Some(class_id),
             singleton,
         };
         match self.walk_const_shape_at(shape, interner, true, type_vars, 0, ctx) {
@@ -3094,11 +3121,11 @@ impl<'i> Typer<'i> {
                     return ShapeWalk::Dynamic;
                 };
                 let singleton_ctx = matches!(shape, S::SelfType) && ctx.singleton;
-                let Some(class) = self
-                    .index
-                    .class_id(class_name)
-                    .or_else(|| self.source.class_id(class_name))
-                else {
+                let Some(class) = ctx.class_id.or_else(|| {
+                    self.index
+                        .class_id(class_name)
+                        .or_else(|| self.source.class_id(class_name))
+                }) else {
                     return ShapeWalk::Static(self.intern_static_truthiness(
                         true,
                         Some(class_name),
@@ -3288,11 +3315,11 @@ impl<'i> Typer<'i> {
                             return ShapeWalk::Dynamic;
                         };
                         let singleton_ctx = s == "self" && ctx.singleton;
-                        let Some(class) = self
-                            .index
-                            .class_id(class_name)
-                            .or_else(|| self.source.class_id(class_name))
-                        else {
+                        let Some(class) = ctx.class_id.or_else(|| {
+                            self.index
+                                .class_id(class_name)
+                                .or_else(|| self.source.class_id(class_name))
+                        }) else {
                             return ShapeWalk::Static(self.intern_static_truthiness(
                                 true,
                                 Some(class_name),
@@ -5447,5 +5474,6 @@ enum ShapeWalk {
 #[derive(Clone, Copy)]
 struct ConstShapeContext<'a> {
     class_name: Option<&'a str>,
+    class_id: Option<ClassId>,
     singleton: bool,
 }

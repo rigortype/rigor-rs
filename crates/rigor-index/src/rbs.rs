@@ -4077,20 +4077,17 @@ impl CoreData {
         if self.singleton_base_failed(receiver_is_module) {
             return (false, false);
         }
-        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
-        let mut loaded = true;
-        let mut found = false;
-        for base in BASES {
-            if !self.classes.contains_key(base) {
-                loaded = false;
-                continue;
-            }
-            let (chain, _) = self.ancestors(base);
-            if self.lookup_on_chain(&chain, method).is_some() {
-                found = true;
-            }
+        // A class object is an instance of `Class`; a module object of
+        // `Module`. Each base's own instance ancestor chain already carries
+        // the rest (`Class < Module < Object` and `Kernel`/`BasicObject`), so
+        // a module object never reaches `Class#new` / `Class#superclass`.
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        if !self.classes.contains_key(base) {
+            return (false, false);
         }
-        (found, loaded)
+        let (chain, complete) = self.ancestors(base);
+        let found = self.lookup_on_chain(&chain, method).is_some();
+        (found, complete)
     }
 
     /// Walk `class_name` and its superclass chain collecting OWN singleton
@@ -10227,6 +10224,80 @@ impl CoreData {
         self.method_overloads(base, method)
     }
 
+    /// The truthiness of a retained RBS return shape, for a caller that
+    /// resolved a method but could not intern its shape as a carrier
+    /// (`Method` / `UnboundMethod` / `Refinement` have no `ClassId` in the
+    /// port's tiny core id table). `Some(true)`/`Some(false)` are the
+    /// reference translator's static-evidence truthiness; `None` is unknown.
+    pub fn constant_shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
+        self.shape_truthiness(shape, &[])
+    }
+
+    /// The RBS return shape of an inherited base-instance method (`Class` ->
+    /// `Module` -> `Object` -> `Kernel` -> `BasicObject`, or `Module` ->
+    /// `Object` -> ... for a module object) called on the class object
+    /// `class_name`. The receiver's own singleton surface wins first: a
+    /// singleton method, extended module, alias or attribute on the class (or
+    /// its superclass chain) stops the fallback, and an incomplete own surface
+    /// declines. Overloads are selected by the call's arity/block/argument
+    /// classes with the same `select_overloads_for_shape` the instance return
+    /// path uses, and their return shapes are joined. `self`/`instance` stay
+    /// symbolic here; the caller substitutes the receiver's class object
+    /// context (`intern_method_return_shape_for_receiver`).
+    pub fn singleton_base_method_return_shape(
+        &self,
+        class_name: &str,
+        receiver_is_module: bool,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsConstantShape> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        let known = self.qualified.contains_key(key) || self.classes.contains_key(key);
+        if known {
+            if self.qualified.contains_key(key) {
+                let (layers, complete) = self.qualified_singleton_layers(key);
+                if !complete {
+                    return None;
+                }
+                let mut visits = HashSet::new();
+                if self
+                    .resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
+                    .is_some()
+                {
+                    return None;
+                }
+            } else {
+                let (found, complete) = self.singleton_lookup(key, method);
+                if found || !complete {
+                    return None;
+                }
+            }
+        }
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        let overloads = self.method_overloads(base, method)?;
+        let selected = self.select_overloads_for_shape(
+            base,
+            overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+        );
+        if selected.is_empty() {
+            return None;
+        }
+        if selected.iter().any(|ov| ov.return_override) {
+            return None;
+        }
+        Some(RbsConstantShape::union_of(
+            selected.iter().map(|ov| ov.return_shape.clone()),
+        ))
+    }
+
     /// The declared type-parameter names of `class_name` in order
     /// (`Array` ⇒ `["E"]`, `Hash` ⇒ `["K", "V"]`), read from the qualified
     /// registry so nested-twin short-key collisions cannot mix unrelated
@@ -10772,21 +10843,17 @@ impl CoreData {
         if self.singleton_base_failed(receiver_is_module) {
             return (None, false, false);
         }
-        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
-        let mut loaded = true;
-        for base in BASES {
-            if !self.classes.contains_key(base) {
-                loaded = false;
-                continue;
-            }
-            let (chain, _) = self.ancestors(base);
-            if let Some((ret, _, _)) = self.lookup_on_chain(&chain, method) {
-                // Same as the `extend` path: the receiver here is a class
-                // object, so a call-site `instance` return declines.
-                return (drop_call_site_return(ret), true, loaded);
-            }
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        if !self.classes.contains_key(base) {
+            return (None, false, false);
         }
-        (None, false, loaded)
+        let (chain, complete) = self.ancestors(base);
+        if let Some((ret, _, _)) = self.lookup_on_chain(&chain, method) {
+            // Same as the `extend` path: the receiver here is a class
+            // object, so a call-site `instance` return declines.
+            return (drop_call_site_return(ret), true, complete);
+        }
+        (None, false, complete)
     }
 
     /// The first declarer of `method` on `class_name`'s SINGLETON surface,
@@ -10854,26 +10921,23 @@ impl CoreData {
                 }
             }
         }
-        // (3) the class object's own ancestry — the first base whose
-        //     ancestor chain declares `method` (`Kernel#exit` sits inside
-        //     `Class`'s chain already).
-        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
-        for base in BASES {
-            if !self.classes.contains_key(base) {
-                return None;
-            }
-            let (chain, complete) = self.ancestors(base);
-            if !complete {
-                return None;
-            }
-            for anc in chain {
-                if let Some(entry) = self.classes.get(anc) {
-                    if entry.methods.contains_key(method) {
-                        return Some((anc, entry.bot_methods.contains(method)));
-                    }
-                    if entry.aliases.contains_key(method) {
-                        return Some((anc, false));
-                    }
+        // (3) the class object's own ancestry — the base chain a class
+        //     object (Class) or module object (Module) is an instance of.
+        let base = if self.receiver_is_module(class_name) { "Module" } else { "Class" };
+        if !self.classes.contains_key(base) {
+            return None;
+        }
+        let (chain, complete) = self.ancestors(base);
+        if !complete {
+            return None;
+        }
+        for anc in chain {
+            if let Some(entry) = self.classes.get(anc) {
+                if entry.methods.contains_key(method) {
+                    return Some((anc, entry.bot_methods.contains(method)));
+                }
+                if entry.aliases.contains_key(method) {
+                    return Some((anc, false));
                 }
             }
         }
