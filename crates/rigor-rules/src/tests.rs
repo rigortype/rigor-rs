@@ -11563,6 +11563,27 @@ fn singleton_surface_invisible_methods_and_refinements_1383() {
     );
 }
 
+/// rigor-rs#1383 (step 4): a `Singleton` argument feeds the single-overload
+/// argument-type-mismatch channel as a class object (`Class` acceptance), so
+/// `Foo.new.t(1.class)` reports the reference's `got singleton(Integer)`.
+#[test]
+fn singleton_argument_atm_1383() {
+    let rbs = "class Foo\n  def t: (String x) -> String\nend\n";
+    let diags = run_with_project_sig("1383-singleton-atm", rbs, b"Foo.new.t(1.class)\n");
+    assert_eq!(diags.len(), 1, "expected one ATM, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_ARGUMENT_TYPE_MISMATCH);
+    assert_eq!(
+        diags[0].message,
+        "argument type mismatch at parameter `x' of `t' on Foo: expected String, got singleton(Integer)"
+    );
+    assert!(run_with_project_sig(
+        "1383-singleton-atm-ok",
+        "class Foo\n  def t: (Class x) -> String\nend\n",
+        b"Foo.new.t(1.class)\n"
+    )
+    .is_empty());
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the
