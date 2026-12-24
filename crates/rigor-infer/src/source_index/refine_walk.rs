@@ -158,7 +158,7 @@ fn walk(
         Node::ClassDef {
             name,
             body,
-            superclass_path,
+            module_superclass,
             ..
         } => {
             let pushed = !name.is_empty();
@@ -171,12 +171,11 @@ fn walk(
             // modules the walk cannot name, so its methods charge the
             // global wildcard (only the bare/`::`-rooted `Module`
             // superclass counts — `M::Module` does not).
-            let class_ctx =
-                if superclass_path.as_deref() == Some("Module") {
-                    Ctx::ClassyWild
-                } else {
-                    Ctx::Classy
-                };
+            let class_ctx = if *module_superclass {
+                Ctx::ClassyWild
+            } else {
+                Ctx::Classy
+            };
             for &child in body {
                 walk(ast, child, &class_ctx, prefix, scan);
             }
