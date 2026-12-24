@@ -52,6 +52,15 @@ impl RefinementId {
     /// `false` (rigor-rs#1258). Mirror of [`Self::RBS_TRUTHY`].
     pub const RBS_FALSEY: Self = Self(3);
 
+    /// Internal truthiness-only marker for an unrepresentable static RBS type
+    /// whose `nil?` answer is not known (e.g. `BasicObject`). Like
+    /// [`Self::RBS_TRUTHY`] it proves the truthy edge and keeps dispatch
+    /// silent, but it does NOT fold `nil?` or chain `to_s` (rigor-rs#1381).
+    pub const STATIC_TRUTHY: Self = Self(4);
+
+    /// Internal falsey-only twin of [`Self::STATIC_TRUTHY`] (rigor-rs#1381).
+    pub const STATIC_FALSEY: Self = Self(5);
+
     /// The reference's `Refined::CANONICAL_NAMES` — a registered
     /// `(base class name, predicate)` pair prints its kebab-case name
     /// through `describe`; unregistered pairs fall back to the

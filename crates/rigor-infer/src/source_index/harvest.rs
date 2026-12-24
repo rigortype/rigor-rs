@@ -686,6 +686,21 @@ impl SourceIndex {
         // the same constant facts the early census used to install.
         scalars.finish(&mut idx, core);
 
+        // rigor-rs#1381: `extend self` / a bare `module_function` makes the
+        // module extend itself, so every instance `def` it has (any order, any
+        // reopening, whatever a later `public` says) also answers on its
+        // singleton surface — the reference's `fold_extends_into_singleton_tables`
+        // copies the instance def-nodes onto the singleton `discovered_methods`.
+        // This is what `arg_binding_permitted`'s source guard reads.
+        for owner in &idx.self_extends {
+            if let Some(defs) = union_def_names.get(owner) {
+                idx.singleton_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(defs.iter().cloned());
+            }
+        }
+
         // `subtract_def_methods` (`finalize_def_index`): cross-file method
         // suppression is for the project's OWN accessors/aliases — NOT plain
         // `def`s, a cross-file `def` being the ADR-17 monkey-patch case the
