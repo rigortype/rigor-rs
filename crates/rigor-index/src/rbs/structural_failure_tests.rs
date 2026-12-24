@@ -2943,6 +2943,197 @@ fn singleton_alias_to_object_kernel_method_still_builds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1355: a module whose self-type fails on an alias original fails
+/// its own build AND every class that mixes it in, including through prepend,
+/// a subclass, a two-step include, and an `extend` (singleton side only). The
+/// reviewer's early-return guard missed the includer when the failing module
+/// itself declared no alias in its include closure.
+#[test]
+fn self_type_alias_failure_propagates_to_mixins_and_subclasses() {
+    let src = "\
+class Uu
+  alias a nope
+end
+module Au : Uu
+  def self.y: () -> String
+end
+class CAu
+  include Au
+  def self.y: () -> String
+  def i: () -> String
+end
+class CPu
+  prepend Au
+  def self.y: () -> String
+  def i: () -> String
+end
+class CSu < CAu
+  def self.y: () -> String
+  def i: () -> String
+end
+class CEu
+  extend Au
+  def self.y: () -> String
+  def i: () -> String
+end
+module B2u
+  include Au
+end
+class CB2u
+  include B2u
+  def self.y: () -> String
+  def i: () -> String
+end
+
+class Ur
+  def real_method: () -> String
+  alias a real_method
+end
+module Ar : Ur
+  def self.y: () -> String
+end
+class CAr
+  include Ar
+  def self.y: () -> String
+  def i: () -> String
+end
+class Ctl
+  def self.y: () -> String
+  def i: () -> String
+end
+";
+    let (idx, dir) = load("selftype_alias_propagation", src);
+    // The module's own build fails: both sides decline.
+    assert!(idx.class_has_method("Au", "zork"));
+    assert!(idx.class_has_singleton_method("Au", "zork"));
+    // Include / prepend / subclass / two-step include take both sides down.
+    for class in ["CAu", "CPu", "CSu", "CB2u"] {
+        assert!(
+            idx.class_has_method(class, "zork"),
+            "{class}: instance side must decline"
+        );
+        assert!(
+            idx.class_has_singleton_method(class, "zork"),
+            "{class}: singleton side must decline"
+        );
+        assert_eq!(idx.method_return(class, "i"), None, "{class}: instance return must decline");
+        assert_eq!(
+            idx.singleton_method_return(class, "y"),
+            None,
+            "{class}: singleton return must decline"
+        );
+    }
+    // `extend` folds the failed module into the singleton build only.
+    assert!(idx.class_has_singleton_method("CEu", "zork"));
+    assert_eq!(idx.singleton_method_return("CEu", "y"), None);
+    assert!(!idx.class_has_method("CEu", "zork"));
+    assert_eq!(idx.method_return("CEu", "i"), Some("String"));
+    // Controls: a resolvable alias keeps the module and includer buildable,
+    // and an unrelated class still witnesses absence.
+    assert!(!idx.class_has_singleton_method("Ar", "zork"));
+    assert_eq!(idx.singleton_method_return("Ar", "y"), Some("String"));
+    assert!(!idx.class_has_method("CAr", "zork"));
+    assert!(!idx.class_has_singleton_method("CAr", "zork"));
+    assert_eq!(idx.method_return("CAr", "i"), Some("String"));
+    assert_eq!(idx.singleton_method_return("CAr", "y"), Some("String"));
+    assert!(!idx.class_has_method("Ctl", "zork"));
+    assert!(!idx.class_has_singleton_method("Ctl", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1355: `module A : U` where `U` declares (or includes a module
+/// declaring) an alias of an `Object` method fails A's build, because RBS's
+/// `build_instance` pre-imports `U` through `define_instance` without `U`'s
+/// superclass surface. A class that includes `A` still builds through `A`'s
+/// self-type method table, and a self-type that really provides the original
+/// (`Comparable#<`) keeps both buildable.
+#[test]
+fn self_type_object_method_alias_fails_only_self_typed_module() {
+    let src = "\
+class U1
+  alias a puts
+end
+module A1 : U1
+  def self.y: () -> String
+end
+class C1
+  include A1
+  def self.y: () -> String
+  def i: () -> String
+end
+
+module M2 : Comparable
+  alias a puts
+end
+class U2
+  include M2
+end
+module A2 : U2
+  def self.y: () -> String
+end
+class C2
+  include A2
+  def self.y: () -> String
+  def i: () -> String
+end
+
+class U3
+  def real_method: () -> String
+  alias a real_method
+end
+module A3 : U3
+  def self.y: () -> String
+end
+
+module M4 : Comparable
+  alias a <
+end
+class U4
+  include M4
+end
+module A4 : U4
+  def self.y: () -> String
+end
+";
+    let (idx, dir) = load("selftype_object_alias", src);
+    for module in ["A1", "A2"] {
+        assert!(
+            idx.class_has_method(module, "zork"),
+            "{module}: instance side must decline"
+        );
+        assert!(
+            idx.class_has_singleton_method(module, "zork"),
+            "{module}: singleton side must decline"
+        );
+        assert_eq!(idx.singleton_method_return(module, "y"), None, "{module}");
+    }
+    // Includers build: `A`'s self-type method table supplies the alias name.
+    for class in ["C1", "C2"] {
+        assert!(!idx.class_has_method(class, "zork"), "{class}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(class, "zork"),
+            "{class}: singleton witnesses"
+        );
+        assert_eq!(idx.method_return(class, "i"), Some("String"), "{class}");
+        assert_eq!(
+            idx.singleton_method_return(class, "y"),
+            Some("String"),
+            "{class}"
+        );
+    }
+    // Controls: resolvable originals (own method and Comparable#<) build.
+    for module in ["A3", "A4"] {
+        assert!(
+            !idx.class_has_singleton_method(module, "zork"),
+            "{module}: singleton must witness absence"
+        );
+        assert_eq!(idx.singleton_method_return(module, "y"), Some("String"), "{module}");
+    }
+    assert!(!idx.class_has_method("A3", "zork"));
+    assert!(!idx.class_has_method("A4", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1347: a singleton-only unresolved `extend` type argument on a
 /// reopened core class fails the singleton build of its subclasses too — the
 /// superclass singleton link reaches the failed definition — while the
