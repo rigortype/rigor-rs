@@ -932,6 +932,13 @@ impl CoreIndex {
         self.data.singleton_method_overloads(class, method)
     }
 
+    /// Whether RBS gives `class_name`'s class object a non-universal
+    /// `method_missing` — see
+    /// [`rbs::CoreData::singleton_missing_hook_declared`].
+    pub fn singleton_missing_hook_declared(&self, class_name: &str) -> bool {
+        self.data.singleton_missing_hook_declared(class_name)
+    }
+
     /// The truthiness of a retained RBS return shape — see
     /// [`rbs::CoreData::constant_shape_truthiness`].
     pub fn constant_shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {

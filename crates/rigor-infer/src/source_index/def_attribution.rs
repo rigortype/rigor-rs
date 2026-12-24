@@ -899,15 +899,15 @@ fn file_call_methods(
     let self_receiver =
         receiver.is_none_or(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
     let mut file = |name: String, both_kinds: bool| {
-        if singleton_side {
+        if singleton_side || both_kinds {
             tables
                 .singleton_methods
                 .entry(key.clone())
                 .or_default()
                 .insert(name.clone());
-            if !both_kinds {
-                return;
-            }
+        }
+        if singleton_side && !both_kinds {
+            return;
         }
         tables.macro_methods.entry(key.clone()).or_default().insert(name.clone());
         tables.file_methods.entry(key.clone()).or_default().insert(name.clone());

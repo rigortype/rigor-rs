@@ -287,6 +287,31 @@ impl<'i> Typer<'i> {
         // value literal answers its singleton class; other carriers decline
         // here and keep the later tiers.
         if method == "class" {
+            // ADR-121 WD2: an in-effect refinement of `class` wins ahead of
+            // meta-introspection on the reference, so `'a'.class` under
+            // `refine(String) { def class = ... }` answers the refinement's
+            // Dynamic/body type instead of minting `singleton(String)`.
+            let site = ast.get(receiver).span();
+            let recv_class = match interner.get(recv_ty) {
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(str::to_string),
+                Type::Constant(scalar) => Some(folding::scalar_class(scalar).to_string()),
+                Type::Singleton(class) => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(str::to_string),
+                _ => None,
+            };
+            if recv_class
+                .as_deref()
+                .is_some_and(|rc| self.refined_class_object_method(ast, site, rc, method))
+            {
+                return interner.untyped();
+            }
             if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, env, interner) {
                 return ty;
             }
@@ -2683,7 +2708,7 @@ impl<'i> Typer<'i> {
         })
     }
 
-    fn refined_class_object_method(
+    pub(crate) fn refined_class_object_method(
         &self,
         ast: &LoweredAst,
         site: rigor_parse::Span,
@@ -2750,6 +2775,12 @@ impl<'i> Typer<'i> {
                 }
                 match row.target.as_deref() {
                     None => return true,
+                    Some(t)
+                        if t.strip_prefix("::").unwrap_or(t)
+                            == receiver_class.strip_prefix("::").unwrap_or(receiver_class) =>
+                    {
+                        return true
+                    }
                     Some(t)
                         if ["Object", "Module", "Kernel", "BasicObject"].contains(&t) =>
                     {

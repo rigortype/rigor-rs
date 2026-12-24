@@ -286,6 +286,27 @@ impl<'i> Typer<'i> {
         // (the precise tiers precede block-overload RBS selection), so
         // `1.class { }.zork` witnesses `singleton(Integer)`.
         if method == "class" {
+            let site = ast.get(receiver).span();
+            let recv_class = match interner.get(recv_ty) {
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(str::to_string),
+                Type::Constant(scalar) => Some(crate::folding::scalar_class(scalar).to_string()),
+                Type::Singleton(class) => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(str::to_string),
+                _ => None,
+            };
+            if recv_class
+                .as_deref()
+                .is_some_and(|rc| self.refined_class_object_method(ast, site, rc, method))
+            {
+                return interner.untyped();
+            }
             if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, env, interner) {
                 return ty;
             }

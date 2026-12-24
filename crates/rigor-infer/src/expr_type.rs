@@ -3764,6 +3764,12 @@ impl<'i> Typer<'i> {
         else {
             return false;
         };
+        // A `Struct.new` / `Data.define` member carrier on the reference is
+        // a StructInstance / DataInstance, not a Nominal, so its `.class` is
+        // plain `Class` (meta_class declines).
+        if self.source.is_meta_member_layout(class_name) {
+            return true;
+        }
         let Node::Call {
             receiver: Some(inner),
             method,

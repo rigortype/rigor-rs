@@ -10233,6 +10233,55 @@ impl CoreData {
         self.shape_truthiness(shape, &[])
     }
 
+    /// Whether RBS gives the class object `class_name` a `method_missing`
+    /// from a non-universal owner (its own singleton, a superclass's singleton
+    /// or an extended module's instance surface). The reference's
+    /// `RbsReceiverSurface.rbs_missing_hook?` for `:singleton` ignores the
+    /// universal `Object` / `Kernel` / `BasicObject` / `Module` / `Class`
+    /// owners: only a project or gem signature declaring one elsewhere opens
+    /// the singleton surface.
+    pub fn singleton_missing_hook_declared(&self, class_name: &str) -> bool {
+        const UNIVERSAL: [&str; 5] = ["Object", "Kernel", "BasicObject", "Module", "Class"];
+        if self.singleton_receiver_failed(class_name) {
+            return false;
+        }
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(key) {
+            let (layers, complete) = self.qualified_singleton_layers(key);
+            if !complete {
+                return false;
+            }
+            let mut visits = HashSet::new();
+            return self
+                .resolve_singleton_in_prefix(&layers, layers.len(), "method_missing", &mut visits)
+                .is_some_and(|target| !UNIVERSAL.contains(&target.entry));
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut cur = Some(class_name);
+        while let Some(name) = cur {
+            let Some((&k, entry)) = self.classes.get_key_value(name) else {
+                return false;
+            };
+            if !seen.insert(k) {
+                return false;
+            }
+            if entry.singleton_methods.contains_key("method_missing") {
+                return !UNIVERSAL.contains(&k);
+            }
+            for &module in &entry.extends {
+                if let Some(me) = self.classes.get(module) {
+                    if me.methods.contains_key("method_missing")
+                        || me.aliases.contains_key("method_missing")
+                    {
+                        return !UNIVERSAL.contains(&module);
+                    }
+                }
+            }
+            cur = entry.superclass;
+        }
+        false
+    }
+
     /// The RBS return shape of an inherited base-instance method (`Class` ->
     /// `Module` -> `Object` -> `Kernel` -> `BasicObject`, or `Module` ->
     /// `Object` -> ... for a module object) called on the class object

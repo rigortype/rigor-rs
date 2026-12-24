@@ -266,6 +266,14 @@ impl SourceIndex {
         self.classes.contains_key(name)
     }
 
+    /// Whether `name` is a qualified owner whose literal `Struct.new` /
+    /// `Data.define` superclass/assignment gives its instances a member
+    /// carrier (`StructInstance` / `DataInstance`) on the reference.
+    pub(crate) fn is_meta_member_layout(&self, name: &str) -> bool {
+        let key = name.strip_prefix("::").unwrap_or(name);
+        self.meta_member_layouts.contains(key)
+    }
+
     /// Whether `name` is in `discovered_classes` — `collect_class_decls`'s
     /// accumulator: nameable `class`/`module` declarations AND meta-new
     /// constant writes, keyed qualified (rigor-rs#672). This is the

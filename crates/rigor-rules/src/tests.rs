@@ -11451,6 +11451,118 @@ fn meta_class_wider_receiver_declines_1383() {
     }
 }
 
+/// rigor-rs#1383 (step 3): singleton methods the port cannot see
+/// (`Struct.new` / `Data.define` member-layout superclasses, module-attr
+/// macros), an RBS `method_missing` on the singleton side, and refinements of
+/// `class`.
+#[test]
+fn singleton_surface_invisible_methods_and_refinements_1383() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect()
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+    let foo_sig = "class Foo\n  def a: () -> Integer\nend\n";
+
+    // Finding 4: Struct.new / Data.define superclass instances are member
+    // carriers on the reference, so `.class` is plain Class.
+    for (label, src) in [
+        (
+            "1383-f4-struct",
+            "class Foo < Struct.new(:a); end\nFoo.new(1).class.members\n",
+        ),
+        (
+            "1383-f4-data",
+            "class Foo < Data.define(:a); end\nFoo.new(1).class.members\n",
+        ),
+    ] {
+        assert_eq!(rows(label, foo_sig, src), vec![], "{label}");
+    }
+    // `cattr_accessor` defines the name on both sides; `attr_reader` only on
+    // instances, and an unknown macro defines nothing visible to the table.
+    for (label, src) in [
+        (
+            "1383-f4-cattr-instance",
+            "class Foo\n  cattr_accessor :conf\nend\nFoo.new.class.conf\n",
+        ),
+        (
+            "1383-f4-cattr-singleton",
+            "class Foo\n  cattr_accessor :conf\nend\nFoo.conf\n",
+        ),
+    ] {
+        assert_eq!(rows(label, foo_sig, src), vec![], "{label}");
+    }
+    assert_eq!(
+        rows(
+            "1383-f4-attr-control",
+            foo_sig,
+            "class Foo\n  attr_reader :conf\nend\nFoo.conf\n"
+        ),
+        vec![undef(4, 5, "conf", "singleton(Foo)")]
+    );
+    assert_eq!(
+        rows(
+            "1383-f4-macro-control",
+            foo_sig,
+            "class Foo\n  some_dsl :conf\nend\nFoo.conf\n"
+        ),
+        vec![undef(4, 5, "conf", "singleton(Foo)")]
+    );
+
+    // Finding 5: a project `sig/` singleton-side `method_missing` answers any
+    // class-method name; the no-sig control still fires.
+    let mm_sig =
+        "class Integer\n  def self.method_missing: (Symbol, *untyped) -> untyped\nend\n";
+    assert_eq!(
+        rows("1383-f5-mm-sig", mm_sig, "1.class.nope\n"),
+        vec![]
+    );
+    assert_eq!(
+        rows("1383-f5-mm-control", "", "1.class.nope\n"),
+        vec![undef(1, 9, "nope", "singleton(Integer)")]
+    );
+
+    // Finding 5: an in-effect `refine(String) { def class ... }` wins ahead
+    // of meta_class; without `using` the refinement is not in effect.
+    let refine_src = "module Zz\n  refine String do\n    def class = 1\n  end\nend\nusing Zz\n'a'.class.succ\n";
+    assert_eq!(rows("1383-f5-refine", "", refine_src), vec![]);
+    assert_eq!(
+        rows(
+            "1383-f5-refine-control",
+            "",
+            "module Zz\n  refine String do\n    def class = 1\n  end\nend\n'a'.class.succ\n"
+        ),
+        vec![undef(6, 11, "succ", "singleton(String)")]
+    );
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the
