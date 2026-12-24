@@ -74,7 +74,17 @@ pub(crate) fn check_wrong_arity(
     // in the source index's class-id table, not `CORE_CLASSES`) are arity-checked
     // too (rigor-rs#1302).
     let source = typer.source();
-    let class_name = concrete_class_name(interner, index, source, recv_ty)?;
+    let singleton_receiver = matches!(interner.get(recv_ty), Type::Singleton(_));
+    let class_name = match interner.get(recv_ty) {
+        Type::Singleton(class) => {
+            let class = *class;
+            index
+                .class_name_for_id(class)
+                .or_else(|| source.class_name_for_id(class))?
+                .to_string()
+        }
+        _ => concrete_class_name(interner, index, source, recv_ty)?,
+    };
     let bare = strip_root(&class_name);
 
     // The reference's `rbs_class_known?` reads the isolated RBS registry; the
@@ -100,7 +110,13 @@ pub(crate) fn check_wrong_arity(
     {
         return None;
     }
-    if unbounded_receiver_surface(index, source, &class_name)
+    if singleton_receiver {
+        if unbounded_receiver_surface(index, source, &class_name)
+            && !index.singleton_declared_own(&class_name, method)
+        {
+            return None;
+        }
+    } else if unbounded_receiver_surface(index, source, &class_name)
         && index
             .declaring_ancestor(bare, method)
             .is_none_or(|owner| strip_root(owner) != bare)
@@ -113,12 +129,20 @@ pub(crate) fn check_wrong_arity(
 
     // Only check arity for a method the class actually defines — otherwise the
     // undefined-method rule owns this call site (no double-emit).
-    if !index.qualified_class_has_method(bare, method) {
+    if singleton_receiver {
+        if !index.class_has_singleton_method(&class_name, method) {
+            return None;
+        }
+    } else if !index.qualified_class_has_method(bare, method) {
         return None;
     }
 
     // A known arity envelope is required — never guess on an unmodeled method.
-    let (min, max) = index.method_arity(&class_name, method)?;
+    let (min, max) = if singleton_receiver {
+        index.singleton_method_arity(&class_name, method)?
+    } else {
+        index.method_arity(&class_name, method)?
+    };
 
     let given = args.len();
     let too_few = given < min;

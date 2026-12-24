@@ -879,6 +879,16 @@ impl CoreIndex {
         self.data.method_arity(class, method)
     }
 
+    /// The CLASS-method arity envelope over the merged singleton layers
+    /// (rigor-rs#1368). See [`rbs::CoreData::singleton_method_arity`].
+    pub fn singleton_method_arity(
+        &self,
+        class: &str,
+        method: &str,
+    ) -> Option<(usize, Option<usize>)> {
+        self.data.singleton_method_arity(class, method)
+    }
+
     // --- ATM substrate (`call.argument-type-mismatch`, Slice 3) ---------------
     //
     // Thin delegates onto the per-overload argument-compatibility substrate
@@ -887,7 +897,11 @@ impl CoreIndex {
 
     /// Per-overload positional shapes of the instance method `class#method`
     /// (per-overload, per-parameter), or `None` if unknown on the ancestor chain.
-    pub fn method_overloads(&self, class: &str, method: &str) -> Option<&[OverloadSignature]> {
+    pub fn method_overloads(
+        &self,
+        class: &str,
+        method: &str,
+    ) -> Option<Vec<OverloadSignature>> {
         self.data.method_overloads(class, method)
     }
 
@@ -915,7 +929,7 @@ impl CoreIndex {
         &self,
         qname: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         self.data.qualified_method_overloads(qname, method)
     }
 
@@ -927,6 +941,21 @@ impl CoreIndex {
         method: &str,
     ) -> Option<Vec<OverloadSignature>> {
         self.data.qualified_singleton_method_overloads(qname, method)
+    }
+
+    /// Call-shape-aware selection over the merged singleton overloads
+    /// (rigor-rs#1368). See
+    /// [`rbs::CoreData::select_singleton_overloads_for_call`].
+    pub fn select_singleton_overloads_for_call(
+        &self,
+        qname: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<Vec<OverloadSignature>> {
+        self.data
+            .select_singleton_overloads_for_call(qname, method, arg_count, has_block, arg_classes)
     }
 
     /// The declared type-parameter names of `class` in order (`Array` ⇒

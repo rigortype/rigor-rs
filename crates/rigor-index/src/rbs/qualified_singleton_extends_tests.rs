@@ -546,3 +546,297 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1368: an overloading-only `| ...` declaration continues the
+/// methods accumulated so far in the chronological layer walk (RBS's
+/// `MethodBuilder` + `DefinitionBuilder#define_method`), both on the singleton
+/// chain and on the instance include chain. The own overloads come FIRST,
+/// followed by the continued definition's overloads in import order.
+#[test]
+fn overload_continuation_accumulates_layers_1368() {
+    let dir = std::env::temp_dir().join("rigor_overload_continuation_1368_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.rbs"),
+        r#"
+module B3Z
+  def x: (Integer) -> Integer
+end
+module B3M
+  include B3Z
+  def x: (String) -> Integer | ...
+end
+class B3
+  extend B3M
+end
+module B3MPlain
+  include B3Z
+  def x: (String) -> Integer
+end
+class B3Ctl
+  extend B3MPlain
+end
+
+class B2A
+  def self.x: (Integer) -> Integer
+end
+module B2M
+  def x: (String) -> String
+end
+class B2 < B2A
+  extend B2M
+  def self.x: (Symbol) -> Symbol | ...
+end
+module B2MPlain
+  def x: (String) -> String
+end
+class B2Ctl < B2A
+  extend B2MPlain
+  def self.x: (Symbol) -> Symbol
+end
+
+module IZ
+  def x: (Integer) -> Integer
+end
+module IM
+  include IZ
+  def x: (String) -> Integer | ...
+end
+class IC
+  include IM
+end
+
+module SBaseM
+  def y: (String) -> String
+end
+class S
+  extend SBaseM
+  def self.y: (Symbol) -> Symbol | ...
+end
+
+module TZ
+  def z: (Integer) -> Integer
+end
+module TM1
+  include TZ
+  def z: (String) -> Integer | ...
+end
+module TM2
+  include TM1
+  def z: (Symbol) -> Integer | ...
+end
+class T
+  extend TM2
+end
+
+class UBase
+  def self.u: (Integer) -> Integer
+end
+module UM
+  def u: (String) -> Integer | ...
+end
+class U < UBase
+  extend UM
+end
+
+module NM
+  def n: (String) -> Integer | ...
+end
+class N
+  extend NM
+end
+
+module GM[T]
+  def g: (T) -> T
+end
+module GN
+  def g: (String) -> String | ...
+end
+class G
+  extend GM[Integer]
+  extend GN
+end
+
+module HM[T]
+  def h: [T] (T) -> T
+end
+module HN
+  def h: (String) -> String | ...
+end
+class H
+  extend HM[Integer]
+  extend HN
+end
+
+module AM
+  def a: (Integer) -> Integer
+  alias b a
+  private def c: (Integer) -> Integer
+end
+class A
+  extend AM
+  def self.b: (String) -> Integer | ...
+  def self.c: (String) -> Integer | ...
+end
+
+module BM
+  def blk: (Integer) -> Integer
+         | (Integer) { (Integer) -> void } -> nil
+end
+module BN
+  def blk: (String) -> String | ...
+end
+class Bk
+  extend BM
+  extend BN
+end
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.rbs"),
+        r#"
+class S
+  def self.y: (Integer) -> Integer | ...
+end
+"#,
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+
+    let param_name = |ov: &OverloadSignature, idx: usize| -> Option<&'static str> {
+        match &ov.required_positionals[idx] {
+            RetainedParamType::ClassInstance(name, _) => Some(name),
+            _ => None,
+        }
+    };
+    let ret_name = |ov: &OverloadSignature| -> Option<&'static str> {
+        match &ov.return_type {
+            RetainedParamType::ClassInstance(name, _) => Some(name),
+            _ => None,
+        }
+    };
+
+    // N3: extended module includes another module; own String first, then
+    // the included Integer. Return agrees (Integer).
+    let b3 = idx
+        .qualified_singleton_method_overloads("B3", "x")
+        .expect("B3.x overloads");
+    assert_eq!(b3.len(), 2);
+    assert_eq!(param_name(&b3[0], 0), Some("String"));
+    assert_eq!(param_name(&b3[1], 0), Some("Integer"));
+    assert_eq!(idx.singleton_method_return("B3", "x"), Some("Integer"));
+    assert_eq!(idx.singleton_method_arity("B3", "x"), Some((1, Some(1))));
+    // Control without `...`: only the String overload remains.
+    let b3ctl = idx
+        .qualified_singleton_method_overloads("B3Ctl", "x")
+        .expect("B3Ctl.x overloads");
+    assert_eq!(b3ctl.len(), 1);
+    assert_eq!(param_name(&b3ctl[0], 0), Some("String"));
+
+    // N4: own self.x continues the extended module (which overrides the
+    // superclass self.x), own Symbol first then String.
+    let b2 = idx
+        .qualified_singleton_method_overloads("B2", "x")
+        .expect("B2.x overloads");
+    assert_eq!(b2.len(), 2);
+    assert_eq!(param_name(&b2[0], 0), Some("Symbol"));
+    assert_eq!(ret_name(&b2[0]), Some("Symbol"));
+    assert_eq!(param_name(&b2[1], 0), Some("String"));
+    assert_eq!(ret_name(&b2[1]), Some("String"));
+    // Divergent returns: the flat slot declines, but argument selection at a
+    // call site picks one (tested end-to-end in rigor-rules).
+    assert_eq!(idx.singleton_method_return("B2", "x"), None);
+    let b2ctl = idx
+        .qualified_singleton_method_overloads("B2Ctl", "x")
+        .expect("B2Ctl.x overloads");
+    assert_eq!(b2ctl.len(), 1);
+    assert_eq!(param_name(&b2ctl[0], 0), Some("Symbol"));
+
+    // Instance side: `include` with `| ...` continues the included module.
+    let ic = idx.method_overloads("IC", "x").expect("IC#x overloads");
+    assert_eq!(ic.len(), 2);
+    assert_eq!(param_name(&ic[0], 0), Some("String"));
+    assert_eq!(param_name(&ic[1], 0), Some("Integer"));
+
+    // Several `| ...` declarations across files: later overloading first,
+    // then earlier, then the base (Integer | Symbol | String).
+    let s = idx
+        .qualified_singleton_method_overloads("S", "y")
+        .expect("S.y overloads");
+    assert_eq!(s.len(), 3);
+    assert_eq!(param_name(&s[0], 0), Some("Integer"));
+    assert_eq!(param_name(&s[1], 0), Some("Symbol"));
+    assert_eq!(param_name(&s[2], 0), Some("String"));
+
+    // Two overloading layers in an include chain: Symbol | String | Integer.
+    let t = idx
+        .qualified_singleton_method_overloads("T", "z")
+        .expect("T.z overloads");
+    assert_eq!(t.len(), 3);
+    assert_eq!(param_name(&t[0], 0), Some("Symbol"));
+    assert_eq!(param_name(&t[1], 0), Some("String"));
+    assert_eq!(param_name(&t[2], 0), Some("Integer"));
+
+    // Extended module over a superclass's singleton side sees UBase.x.
+    let u = idx
+        .qualified_singleton_method_overloads("U", "u")
+        .expect("U.u overloads");
+    assert_eq!(u.len(), 2);
+    assert_eq!(param_name(&u[0], 0), Some("String"));
+    assert_eq!(param_name(&u[1], 0), Some("Integer"));
+
+    // Nothing to continue: InvalidOverloadMethodError drops the definition;
+    // no overloads/return and absence is not witnessed.
+    assert!(idx.singleton_method_overloads("N", "n").is_none());
+    assert_eq!(idx.singleton_method_return("N", "n"), None);
+    assert!(idx.class_has_singleton_method("N", "nope"));
+    let facts = idx.definition_build_facts();
+    assert!(
+        facts.failures.get("N").is_some_and(|f| {
+            f.error_class == "RBS::InvalidOverloadMethodError"
+                && f.member == Some("::N#n")
+        }),
+        "N's InvalidOverloadMethodError must be attributed to the extender: {:?}",
+        facts.failures.get("N")
+    );
+
+    // Generic extend substitution is applied per layer before merging.
+    let g = idx
+        .qualified_singleton_method_overloads("G", "g")
+        .expect("G.g overloads");
+    assert_eq!(g.len(), 2);
+    assert_eq!(param_name(&g[0], 0), Some("String"));
+    assert_eq!(param_name(&g[1], 0), Some("Integer"));
+    assert_eq!(ret_name(&g[1]), Some("Integer"));
+
+    // A method-level `[T]` still shadows the module's `T` (rigor-rs#1367).
+    let h = idx
+        .qualified_singleton_method_overloads("H", "h")
+        .expect("H.h overloads");
+    assert_eq!(h.len(), 2);
+    assert_eq!(h[1].required_positionals[0], RetainedParamType::Variable("T"));
+
+    // Aliased and private extended methods continue the same way.
+    for name in ["b", "c"] {
+        let a = idx
+            .qualified_singleton_method_overloads("A", name)
+            .unwrap_or_else(|| panic!("A.{name} overloads"));
+        assert_eq!(a.len(), 2, "A.{name}");
+        assert_eq!(param_name(&a[0], 0), Some("String"));
+        assert_eq!(param_name(&a[1], 0), Some("Integer"));
+    }
+
+    // Block-taking overloads stay in the merged list after the own overload.
+    let bk = idx
+        .qualified_singleton_method_overloads("Bk", "blk")
+        .expect("Bk.blk overloads");
+    assert_eq!(bk.len(), 3);
+    assert_eq!(param_name(&bk[0], 0), Some("String"));
+    assert_eq!(param_name(&bk[1], 0), Some("Integer"));
+    assert_eq!(param_name(&bk[2], 0), Some("Integer"));
+    assert!(bk[2].has_block);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

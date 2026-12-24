@@ -213,6 +213,20 @@ fn mark_alias_only(entry: &mut ClassEntry, instance: bool, singleton: bool) {
     }
 }
 
+/// Mark a module whose instance definition fails only on an
+/// overloading-only member with no original in its own definition
+/// (`InvalidOverloadMethodError`, rigor-rs#1368). Unlike [`blank_unbuildable`]
+/// the declaration tables stay intact so an includer/extender that supplies an
+/// original in an earlier layer can still import them; the receiver itself
+/// reads `Dynamic[top]` through the unbuildable flags.
+fn mark_overload_soft(entry: &mut ClassEntry) {
+    entry.instance_unbuildable = true;
+    entry.instance_def_nil = true;
+    entry.overload_soft_instance = true;
+    entry.singleton_unbuildable = true;
+    entry.singleton_def_nil = true;
+}
+
 /// Whether a declaration's OWN alias edges contain a cycle of two or more
 /// distinct names. RBS's `DefinitionBuilder::MethodBuilder::Methods::Sorter`
 /// sorts each declaration's own methods and raises
@@ -355,6 +369,40 @@ struct SingletonTarget {
     method: &'static str,
     kind: SingletonLayerKind,
     subst: Vec<(&'static str, RetainedParamType)>,
+}
+
+/// The effective method definition accumulated across the singleton layer
+/// walk (rigor-rs#1368). `overloads` carries the substituted overload list;
+/// `continued` is true when the final declaration was overloading-ONLY, so
+/// its RBS `defs` are the prepended own overloads plus the previously-imported
+/// definition's defs (rather than the declaring layer's single-layer slot).
+#[derive(Clone)]
+struct SingletonMethodState {
+    target: SingletonTarget,
+    overloads: Vec<OverloadSignature>,
+    continued: bool,
+}
+
+/// Outcome of resolving one singleton method through the chronological
+/// layers. `Invalid` is the reference's `InvalidOverloadMethodError` (an
+/// overloading-only layer with nothing before it to continue).
+enum SingletonStateOutcome {
+    Found(SingletonMethodState),
+    Absent,
+    Invalid,
+}
+
+/// The effective instance method definition accumulated across the instance
+/// layer walk (rigor-rs#1368).
+#[derive(Clone)]
+struct InstanceMethodState {
+    overloads: Vec<OverloadSignature>,
+}
+
+enum InstanceStateOutcome {
+    Found(InstanceMethodState),
+    Absent,
+    Invalid,
 }
 
 /// Cycle guards for one resolution walk: `aliases` tracks `(table, entry,
@@ -1310,6 +1358,18 @@ struct ClassEntry {
     overloading_method_overloads: Vec<(&'static str, Vec<OverloadSignature>)>,
     /// The singleton twin of `overloading_method_overloads`.
     overloading_singleton_overloads: Vec<(&'static str, Vec<OverloadSignature>)>,
+    /// Method names an overloading (`| ...`) declaration wrote on the
+    /// instance / singleton side, and names a non-overloading declaration
+    /// (plain `def`, attribute, alias) wrote. A name in the first set and not
+    /// the second is an overloading-ONLY continuation: RBS's
+    /// `MethodBuilder` stores it in `Methods::Definition#overloads` with no
+    /// `original`, so `define_method` prepends it to whatever definition was
+    /// already imported (`definition.methods`) or raises
+    /// `InvalidOverloadMethodError` when there is none (rigor-rs#1368).
+    overloading_declared_methods: HashSet<&'static str>,
+    overloading_declared_singletons: HashSet<&'static str>,
+    original_declared_methods: HashSet<&'static str>,
+    original_declared_singletons: HashSet<&'static str>,
     /// rigor-rs#482 — an overloading reopen's own flat signature (`def
     /// camelize: () -> Integer | ...`), with its `void` and `bot` bits. Kept
     /// aside like `overloading_method_overloads`: the reopen's overloads are
@@ -1549,9 +1609,30 @@ struct ClassEntry {
     instance_alias_only: bool,
     /// The singleton twin of [`Self::instance_alias_only`].
     singleton_alias_only: bool,
+    /// True when the instance definition's build failure is an
+    /// `InvalidOverloadMethodError` on an overloading-only member (rigor-rs#1368):
+    /// the declaration tables stay available to an includer/extender whose
+    /// earlier layers supply the original, while the module's own receiver
+    /// declines. Context validation in `apply_soft_overload_failures` decides
+    /// which users fail.
+    overload_soft_instance: bool,
 }
 
 impl ClassEntry {
+    /// Whether `name` on the instance side is declared ONLY by overloading
+    /// (`| ...`) members — no plain def, attribute or alias supplies the
+    /// original definition (rigor-rs#1368).
+    fn is_overloading_only_method(&self, name: &str) -> bool {
+        self.overloading_declared_methods.contains(name)
+            && !self.original_declared_methods.contains(name)
+    }
+
+    /// The singleton twin of [`Self::is_overloading_only_method`].
+    fn is_overloading_only_singleton(&self, name: &str) -> bool {
+        self.overloading_declared_singletons.contains(name)
+            && !self.original_declared_singletons.contains(name)
+    }
+
     /// upstream #2438 — the surface test of `memberless_project_class?`
     /// (`RbsLoader#surface_member?`): a declaration holds a surface member
     /// when it declares a `MethodDefinition`, `Attribute`, `Alias` or
@@ -1630,6 +1711,101 @@ pub struct UnresolvedTypeDetail {
 pub struct DefinitionBuildFacts {
     pub failures: HashMap<&'static str, DefinitionBuildFailure>,
     pub unclassified: HashSet<&'static str>,
+}
+
+/// Lower a retained parameter type to the constant-shape carrier used by the
+/// return translator (rigor-rs#1368). Used when an `extend` substitution binds
+/// a module type variable to a concrete retained type.
+fn retained_param_to_const_shape(t: &RetainedParamType) -> RbsConstantShape {
+    use RbsConstantShape as S;
+    match t {
+        RetainedParamType::ClassInstance(name, args) => S::ClassInstance(
+            name,
+            args.iter().map(retained_param_to_const_shape).collect(),
+        ),
+        RetainedParamType::Alias(name, args) => {
+            S::Alias(name, args.iter().map(retained_param_to_const_shape).collect())
+        }
+        RetainedParamType::Interface(_, _) => S::Unknown,
+        RetainedParamType::Variable(name) => S::Variable(name),
+        RetainedParamType::Union(members) => S::Union(
+            members.iter().map(retained_param_to_const_shape).collect(),
+        ),
+        RetainedParamType::Optional(inner) => {
+            S::Optional(Box::new(retained_param_to_const_shape(inner)))
+        }
+        RetainedParamType::Intersection(members) => S::Intersection(
+            members.iter().map(retained_param_to_const_shape).collect(),
+        ),
+        RetainedParamType::Tuple(members) => S::Tuple(
+            members.iter().map(retained_param_to_const_shape).collect(),
+        ),
+        RetainedParamType::Literal(scalar) => S::Literal(scalar.clone()),
+        RetainedParamType::Other(text) => match text.trim() {
+            "nil" => S::Nil,
+            "bool" => S::Bool,
+            "self" => S::SelfType,
+            "instance" => S::InstanceType,
+            "top" | "void" => S::Top,
+            "bot" => S::Bot,
+            "true" => S::Literal(rigor_types::Scalar::Bool(true)),
+            "false" => S::Literal(rigor_types::Scalar::Bool(false)),
+            _ => S::Unknown,
+        },
+    }
+}
+
+/// Substitute module/class type variables through a retained constant shape
+/// (rigor-rs#1368): the `return_shape` twin of
+/// [`RetainedParamType::substitute_vars`], used when an `extend M[Integer]`
+/// overload's return is selected at a call site.
+fn substitute_const_shape(
+    shape: &RbsConstantShape,
+    subst: &[(&'static str, RetainedParamType)],
+) -> RbsConstantShape {
+    use RbsConstantShape as S;
+    match shape {
+        S::Variable(name) => match subst.iter().find(|(n, _)| n == name) {
+            Some((_, bound)) => retained_param_to_const_shape(bound),
+            None => S::Variable(name),
+        },
+        S::ClassInstance(name, args) => S::ClassInstance(
+            name,
+            args.iter().map(|a| substitute_const_shape(a, subst)).collect(),
+        ),
+        S::ClassSingleton(name) => S::ClassSingleton(name),
+        S::Literal(scalar) => S::Literal(scalar.clone()),
+        S::Proc => S::Proc,
+        S::Nil => S::Nil,
+        S::Bool => S::Bool,
+        S::Optional(inner) => {
+            S::Optional(Box::new(substitute_const_shape(inner, subst)))
+        }
+        S::Union(members) => S::Union(
+            members.iter().map(|m| substitute_const_shape(m, subst)).collect(),
+        ),
+        S::Tuple(members) => S::Tuple(
+            members.iter().map(|m| substitute_const_shape(m, subst)).collect(),
+        ),
+        S::Record(fields) => S::Record(
+            fields
+                .iter()
+                .map(|(k, ty, opt)| (*k, substitute_const_shape(ty, subst), *opt))
+                .collect(),
+        ),
+        S::Intersection(members) => S::Intersection(
+            members.iter().map(|m| substitute_const_shape(m, subst)).collect(),
+        ),
+        S::Alias(name, args) => S::Alias(
+            name,
+            args.iter().map(|a| substitute_const_shape(a, subst)).collect(),
+        ),
+        S::SelfType => S::SelfType,
+        S::InstanceType => S::InstanceType,
+        S::Top => S::Top,
+        S::Bot => S::Bot,
+        S::Unknown => S::Unknown,
+    }
 }
 
 /// The loaded core data backing [`crate::CoreIndex`] and the free
@@ -2058,9 +2234,24 @@ impl CoreData {
         // reopen with none fails the class's build on the reference.
         let project_overloads = std::mem::take(&mut builder.project_overloads);
         let unresolved = builder.resolve_inherited_overloads();
+        let mut soft_overloads: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
         for (qual, name, single) in project_overloads {
             if unresolved.contains(&(qual, name, single)) {
-                builder.dup_unbuildable.insert((qual, single));
+                let soft_module = !single
+                    && builder.qualified.get(qual).is_some_and(|e| e.is_module);
+                if soft_module {
+                    // A module's own instance build fails on the overloading-only
+                    // member, but its `define_instance` contribution can still
+                    // build inside an includer/extender whose earlier layer
+                    // supplies the original. Keep the declaration tables and
+                    // validate every user's context after `finish` (rigor-rs#1368).
+                    let methods = soft_overloads.entry(qual).or_default();
+                    if !methods.contains(&name) {
+                        methods.push(name);
+                    }
+                } else {
+                    builder.dup_unbuildable.insert((qual, single));
+                }
                 builder
                     .definition_tracking
                     .invalid_overload_keys
@@ -2334,7 +2525,7 @@ impl CoreData {
         // reference fails to build (`rbs.coverage.definition-build-failed`);
         // decline them like an unbuildable definition, both sides.
         let core_failures = builder.core_health_failures();
-        let definition_tracking = std::mem::take(&mut builder.definition_tracking);
+        let mut definition_tracking = std::mem::take(&mut builder.definition_tracking);
 
         let (
             mut classes,
@@ -2478,6 +2669,9 @@ impl CoreData {
                     .flat_map(|(p, _)| p.open_receivers.iter().copied())
                     .collect(),
             };
+            if !soft_overloads.is_empty() {
+                data.apply_soft_overload_failures(&soft_overloads, &mut definition_tracking);
+            }
             data.definition_build_facts = data.compute_definition_build_facts(&definition_tracking);
             return data;
         }
@@ -4614,9 +4808,9 @@ impl CoreData {
             return None;
         }
         let (chain, _) = self.instance_chain(class_name);
-        let (_definer, overloads, via_alias) =
+        let (_definer, overloads, via_alias, merged) =
             self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
-        for ov in overloads {
+        for ov in &overloads {
             // The reference reads the `return:` override off the member's own
             // annotations; an alias does not carry its target's annotation.
             if ov.return_override && !via_alias {
@@ -4631,7 +4825,7 @@ impl CoreData {
         // aware walk; the long-standing top-level shapes keep the flat match.
         let mut agreed: Option<RbsConcreteReturn> = None;
         let mut exact = true;
-        for ov in overloads {
+        for ov in &overloads {
             let vars = self.shape_type_vars(
                 class_name,
                 receiver_type_args,
@@ -4688,14 +4882,73 @@ impl CoreData {
                 return Some(answer);
             }
         }
-        // Otherwise carry the selected overloads' truthiness (rigor-rs#1258).
+        // Otherwise select the overloads matching this call shape: if they
+        // agree on a concrete return, answer it (rigor-rs#1368 — a merged
+        // overloading continuation selects per argument); else carry their
+        // truthiness (rigor-rs#1258).
         let selected = self.select_overloads_for_shape(
             class_name,
-            overloads,
+            &overloads,
             arg_count,
             has_block,
             arg_classes,
         );
+        if merged {
+            let mut selected_ret: Option<RbsConcreteReturn> = None;
+            let mut selected_exact = true;
+            for ov in &selected {
+                let vars = self.shape_type_vars(
+                    class_name,
+                    receiver_type_args,
+                    Some(ov),
+                    arg_classes,
+                    arg_binding_permitted,
+                );
+                let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
+                    match self.shape_concrete_depth(&ov.return_shape, 0, &vars) {
+                        RbsConcreteShape::Concrete(ret) => Some(ret),
+                        _ => None,
+                    }
+                } else {
+                    match &ov.return_shape {
+                        RbsConstantShape::ClassInstance(name, _) => {
+                            if !self.qualified.contains_key(name)
+                                && !self.classes.contains_key(name)
+                            {
+                                None
+                            } else {
+                                Some(RbsConcreteReturn::Class(name))
+                            }
+                        }
+                        RbsConstantShape::Literal(scalar) => {
+                            Some(RbsConcreteReturn::Literal(scalar.clone()))
+                        }
+                        RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
+                        RbsConstantShape::Nil => Some(RbsConcreteReturn::Literal(
+                            rigor_types::Scalar::Nil,
+                        )),
+                        _ => None,
+                    }
+                };
+                let Some(this) = this else {
+                    selected_exact = false;
+                    break;
+                };
+                match &selected_ret {
+                    Some(prev) if *prev != this => {
+                        selected_exact = false;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => selected_ret = Some(this),
+                }
+            }
+            if selected_exact {
+                if let Some(answer) = selected_ret {
+                    return Some(answer);
+                }
+            }
+        }
         let mut truth: Option<bool> = None;
         for ov in selected {
             let vars = self.shape_type_vars(
@@ -5681,15 +5934,24 @@ impl CoreData {
         method: &str,
         qualified: bool,
         _depth: usize,
-    ) -> Option<(&'static str, &[OverloadSignature], bool)> {
+    ) -> Option<(&'static str, Vec<OverloadSignature>, bool, bool)> {
         let table = if qualified {
             MethodTable::Qualified
         } else {
             MethodTable::Short
         };
         let target = self.resolve_method_on_chain(table, chain, method)?;
-        let overloads = self.resolved_overloads(target)?;
-        Some((target.owner, overloads, target.via_alias))
+        if qualified && self.target_is_overloading_only_method(target) {
+            if let Some(&receiver) = chain.first() {
+                if let InstanceStateOutcome::Found(state) =
+                    self.resolve_instance_state(receiver, method)
+                {
+                    return Some((target.owner, state.overloads, target.via_alias, true));
+                }
+            }
+        }
+        let overloads = self.resolved_overloads(target)?.to_vec();
+        Some((target.owner, overloads, target.via_alias, false))
     }
 
     /// Collection-shape stage 2b: the class an RBS TOP-LEVEL object constant is
@@ -6554,7 +6816,7 @@ impl CoreData {
 
     fn push_define_instance_layers(
         &self,
-        module_key: &'static str,
+        key: &'static str,
         subst: &[(&'static str, RetainedParamType)],
         layers: &mut Vec<SingletonLayer>,
         stack: &mut HashSet<&'static str>,
@@ -6563,14 +6825,10 @@ impl CoreData {
         if !*ok {
             return;
         }
-        let Some(entry) = self.qualified.get(module_key) else {
+        let Some(entry) = self.qualified.get(key) else {
             *ok = false;
             return;
         };
-        if !entry.is_module {
-            *ok = false;
-            return;
-        }
         if entry.instance_unbuildable
             && !entry.instance_def_nil
             && !entry.instance_alias_only
@@ -6578,7 +6836,7 @@ impl CoreData {
             *ok = false;
             return;
         }
-        if !stack.insert(module_key) {
+        if !stack.insert(key) {
             *ok = false;
             return;
         }
@@ -6588,36 +6846,36 @@ impl CoreData {
                 continue;
             }
             let Some(m) = self.resolve_written_ref(w, ctx) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             let Some(mentry) = self.qualified.get(m) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             if !mentry.is_module || !self.qualified_define_instance_complete(m) {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             }
             self.push_define_instance_layers(m, &[], layers, stack, ok);
             if !*ok {
-                stack.remove(module_key);
+                stack.remove(key);
                 return;
             }
         }
         // Included interfaces are imported in the same `import_methods` step,
         // ahead of the module's own members.
         let Some(ifaces) = self.direct_interface_keys(entry) else {
-            stack.remove(module_key);
+            stack.remove(key);
             *ok = false;
             return;
         };
         for iface in ifaces {
             if !self.interface_members.contains_key(iface) {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             }
@@ -6627,50 +6885,307 @@ impl CoreData {
                 subst: Vec::new(),
             });
         }
-        // The module's own instance members (with its extension type args).
+        // The entry's own instance members (with its extension type args).
         layers.push(SingletonLayer {
-            entry: module_key,
+            entry: key,
             kind: SingletonLayerKind::InstanceOwn,
             subst: subst.to_vec(),
         });
         // Prepended modules are imported after the own members (later prepend
-        // wins; a prepended module sits ahead of the module in RBS's MRO).
+        // wins; a prepended module sits ahead of the entry in RBS's MRO).
         for (w, ctx) in &entry.prepends_written {
             let Some(m) = self.resolve_written_ref(w, ctx) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             let Some(mentry) = self.qualified.get(m) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             if !mentry.is_module || !self.qualified_define_instance_complete(m) {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             }
             self.push_define_instance_layers(m, &[], layers, stack, ok);
             if !*ok {
-                stack.remove(module_key);
+                stack.remove(key);
                 return;
             }
         }
-        stack.remove(module_key);
+        stack.remove(key);
     }
 
-    fn resolve_singleton_target(
+    fn qualified_instance_layers(&self, qname: &str) -> (Vec<SingletonLayer>, bool) {
+        let Some((&start, _)) = self.qualified.get_key_value(qname) else {
+            return (Vec::new(), false);
+        };
+        let mut layers = Vec::new();
+        let mut stack = HashSet::new();
+        let mut ok = true;
+        self.push_instance_definition(start, &[], &mut layers, &mut stack, true, &mut ok);
+        (layers, ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_instance_definition(
         &self,
-        qname: &str,
+        key: &'static str,
+        subst: &[(&'static str, RetainedParamType)],
+        layers: &mut Vec<SingletonLayer>,
+        stack: &mut HashSet<&'static str>,
+        at_start: bool,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        let Some(entry) = self.qualified.get(key) else {
+            *ok = false;
+            return;
+        };
+        if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
+            *ok = false;
+            return;
+        }
+        if !stack.insert(key) {
+            *ok = false;
+            return;
+        }
+        if !entry.is_module {
+            let sup = match &entry.superclass_written {
+                Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
+                    Some(s) => Some(s),
+                    None => {
+                        stack.remove(key);
+                        *ok = false;
+                        return;
+                    }
+                },
+                None => self.qualified_default_superclass(key, entry),
+            };
+            if let Some(s) = sup {
+                if self.qualified.get(s).is_some_and(|e| e.is_module) {
+                    stack.remove(key);
+                    *ok = false;
+                    return;
+                }
+                self.push_instance_definition(s, &[], layers, stack, false, ok);
+                if !*ok {
+                    stack.remove(key);
+                    return;
+                }
+            }
+        } else if entry.self_types_written.is_empty() {
+            if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                self.push_instance_definition(object, &[], layers, stack, false, ok);
+                if !*ok {
+                    stack.remove(key);
+                    return;
+                }
+            }
+        } else {
+            for (w, ctx) in &entry.self_types_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                if leaf.starts_with('_')
+                    || self
+                        .resolve_interface_key(w, ctx)
+                        .is_some_and(|k| self.interface_members.contains_key(k))
+                {
+                    let Some(iface) = self.resolve_interface_key(w, ctx) else {
+                        stack.remove(key);
+                        *ok = false;
+                        return;
+                    };
+                    if !self.interface_members.contains_key(iface) {
+                        stack.remove(key);
+                        *ok = false;
+                        return;
+                    }
+                    layers.push(SingletonLayer {
+                        entry: iface,
+                        kind: SingletonLayerKind::Interface,
+                        subst: Vec::new(),
+                    });
+                    continue;
+                }
+                let Some(target) = self.resolve_written_ref(w, ctx) else {
+                    stack.remove(key);
+                    *ok = false;
+                    return;
+                };
+                if !self.qualified.contains_key(target) {
+                    stack.remove(key);
+                    *ok = false;
+                    return;
+                }
+                self.push_instance_definition(target, &[], layers, stack, false, ok);
+                if !*ok {
+                    stack.remove(key);
+                    return;
+                }
+            }
+        }
+        stack.remove(key);
+        self.push_define_instance_layers(key, subst, layers, stack, ok);
+    }
+
+    fn resolve_instance_state_in_prefix(
+        &self,
+        layers: &[SingletonLayer],
+        prefix_len: usize,
         method: &str,
-    ) -> Option<SingletonTarget> {
-        let (layers, ok) = self.qualified_singleton_layers(qname);
+        visits: &mut HashSet<(usize, &'static str)>,
+    ) -> InstanceStateOutcome {
+        for idx in (0..prefix_len).rev() {
+            let layer = &layers[idx];
+            if let Some(key) = self.layer_direct_method_key(layer, method) {
+                let overloads = self.layer_direct_overloads(layer, key).unwrap_or_default();
+                if self.layer_is_overloading_only(layer, key) {
+                    let prev = self.resolve_instance_state_in_prefix(layers, idx, method, visits);
+                    return match prev {
+                        InstanceStateOutcome::Found(prev) => {
+                            let mut merged = overloads;
+                            merged.extend(prev.overloads);
+                            InstanceStateOutcome::Found(InstanceMethodState {
+                                overloads: merged,
+                            })
+                        }
+                        InstanceStateOutcome::Absent
+                        | InstanceStateOutcome::Invalid => InstanceStateOutcome::Invalid,
+                    };
+                }
+                return InstanceStateOutcome::Found(InstanceMethodState { overloads });
+            }
+            if let Some((alias_key, old)) = self.layer_alias_target(layer, method) {
+                return self.resolve_instance_alias_state(layers, idx, alias_key, old, visits);
+            }
+        }
+        InstanceStateOutcome::Absent
+    }
+
+    fn resolve_instance_alias_state(
+        &self,
+        layers: &[SingletonLayer],
+        idx: usize,
+        alias_method: &'static str,
+        old: &'static str,
+        visits: &mut HashSet<(usize, &'static str)>,
+    ) -> InstanceStateOutcome {
+        if !visits.insert((idx, alias_method)) {
+            return InstanceStateOutcome::Invalid;
+        }
+        let layer = &layers[idx];
+        let out = (|| {
+            if self.layer_direct_method_key(layer, old).is_some() {
+                if old == alias_method {
+                    return self.resolve_instance_state_in_prefix(layers, idx, old, visits);
+                }
+                return self.resolve_instance_state_in_prefix(layers, idx + 1, old, visits);
+            }
+            if old != alias_method {
+                if let Some((next_key, next_old)) = self.layer_alias_target(layer, old) {
+                    return self.resolve_instance_alias_state(
+                        layers,
+                        idx,
+                        next_key,
+                        next_old,
+                        visits,
+                    );
+                }
+            }
+            match self.resolve_instance_state_in_prefix(layers, idx, old, visits) {
+                InstanceStateOutcome::Found(state) => InstanceStateOutcome::Found(state),
+                InstanceStateOutcome::Invalid => InstanceStateOutcome::Invalid,
+                InstanceStateOutcome::Absent => {
+                    if layer.kind == SingletonLayerKind::InstanceOwn {
+                        if let Some(entry) = self.qualified.get(layer.entry) {
+                            if let Some(found) = self.resolve_module_self_type_method(
+                                MethodTable::Qualified,
+                                layer.entry,
+                                entry,
+                                old,
+                                &mut ResolveVisits::default(),
+                            ) {
+                                if let Some(raw) = self.resolved_overloads(found) {
+                                    return InstanceStateOutcome::Found(InstanceMethodState {
+                                        overloads: raw.to_vec(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    InstanceStateOutcome::Absent
+                }
+            }
+        })();
+        visits.remove(&(idx, alias_method));
+        out
+    }
+
+    fn resolve_instance_state(&self, qname: &str, method: &str) -> InstanceStateOutcome {
+        let (layers, ok) = self.qualified_instance_layers(qname);
         if !ok || layers.is_empty() {
-            return None;
+            return InstanceStateOutcome::Invalid;
         }
         let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
-        self.resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
+        self.resolve_instance_state_in_prefix(&layers, layers.len(), method, &mut visits)
+    }
+
+    fn target_is_overloading_only_method(&self, target: ResolvedMethod) -> bool {
+        match target.table {
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)
+                .is_some_and(|e| e.is_overloading_only_method(target.method)),
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)
+                .is_some_and(|e| e.is_overloading_only_method(target.method)),
+            MethodTable::Interface => false,
+        }
+    }
+
+    fn resolve_singleton_state(&self, qname: &str, method: &str) -> SingletonStateOutcome {
+        let (layers, ok) = self.qualified_singleton_layers(qname);
+        if !ok || layers.is_empty() {
+            return SingletonStateOutcome::Invalid;
+        }
+        let base_key = if self.qualified.get(qname).is_some_and(|e| e.is_module) {
+            "Module"
+        } else {
+            "Class"
+        };
+        let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
+        self.resolve_singleton_state_in_prefix(
+            &layers,
+            layers.len(),
+            method,
+            base_key,
+            &mut visits,
+        )
+    }
+
+    fn singleton_base_state(
+        &self,
+        base_key: &'static str,
+        method: &str,
+    ) -> Option<SingletonMethodState> {
+        let entry = self.qualified.get_key_value(base_key)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, entry.0, method)?;
+        let overloads = self.qualified_method_overloads(base_key, method)?;
+        Some(SingletonMethodState {
+            target: SingletonTarget {
+                entry: base_key,
+                method: target.method,
+                kind: SingletonLayerKind::InstanceOwn,
+                subst: Vec::new(),
+            },
+            overloads,
+            continued: false,
+        })
     }
 
     fn layer_direct_method_key(
@@ -6726,73 +7241,193 @@ impl CoreData {
         }
     }
 
-    fn resolve_singleton_in_prefix(
+    fn layer_direct_overloads(
+        &self,
+        layer: &SingletonLayer,
+        method: &str,
+    ) -> Option<Vec<OverloadSignature>> {
+        let raw: &[OverloadSignature] = match layer.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(layer.entry)?
+                .singleton_method_overloads
+                .get(method)
+                .map(Vec::as_slice)?,
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(layer.entry)?
+                .method_overloads
+                .get(method)
+                .map(Vec::as_slice)?,
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(layer.entry)?
+                .method_overloads
+                .get(method)
+                .map(Vec::as_slice)?,
+        };
+        Some(
+            raw.iter()
+                .map(|ov| Self::substitute_overload(ov, &layer.subst))
+                .collect(),
+        )
+    }
+
+    fn layer_is_overloading_only(&self, layer: &SingletonLayer, method: &str) -> bool {
+        match layer.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(layer.entry)
+                .is_some_and(|e| e.is_overloading_only_singleton(method)),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(layer.entry)
+                .is_some_and(|e| e.is_overloading_only_method(method)),
+            SingletonLayerKind::Interface => false,
+        }
+    }
+
+    fn state_for_singleton_target(&self, target: SingletonTarget) -> Option<SingletonMethodState> {
+        let raw = self.target_overloads_raw(&target)?;
+        let overloads = raw
+            .iter()
+            .map(|ov| Self::substitute_overload(ov, &target.subst))
+            .collect();
+        Some(SingletonMethodState {
+            target,
+            overloads,
+            continued: false,
+        })
+    }
+
+    fn resolve_singleton_state_in_prefix(
         &self,
         layers: &[SingletonLayer],
         prefix_len: usize,
         method: &str,
+        base_key: &'static str,
         visits: &mut HashSet<(usize, &'static str)>,
-    ) -> Option<SingletonTarget> {
+    ) -> SingletonStateOutcome {
         for idx in (0..prefix_len).rev() {
             let layer = &layers[idx];
             if let Some(key) = self.layer_direct_method_key(layer, method) {
-                return Some(SingletonTarget {
-                    entry: layer.entry,
-                    method: key,
-                    kind: layer.kind,
-                    subst: layer.subst.clone(),
+                let overloads = self.layer_direct_overloads(layer, key).unwrap_or_default();
+                if self.layer_is_overloading_only(layer, key) {
+                    let prev = match self.resolve_singleton_state_in_prefix(
+                        layers,
+                        idx,
+                        method,
+                        base_key,
+                        visits,
+                    ) {
+                        SingletonStateOutcome::Absent => self
+                            .singleton_base_state(base_key, method)
+                            .map_or(SingletonStateOutcome::Absent, SingletonStateOutcome::Found),
+                        other => other,
+                    };
+                    return match prev {
+                        SingletonStateOutcome::Found(prev) => {
+                            let mut merged = overloads;
+                            merged.extend(prev.overloads);
+                            SingletonStateOutcome::Found(SingletonMethodState {
+                                target: prev.target,
+                                overloads: merged,
+                                continued: true,
+                            })
+                        }
+                        SingletonStateOutcome::Absent
+                        | SingletonStateOutcome::Invalid => SingletonStateOutcome::Invalid,
+                    };
+                }
+                return SingletonStateOutcome::Found(SingletonMethodState {
+                    target: SingletonTarget {
+                        entry: layer.entry,
+                        method: key,
+                        kind: layer.kind,
+                        subst: layer.subst.clone(),
+                    },
+                    overloads,
+                    continued: false,
                 });
             }
             if let Some((alias_key, old)) = self.layer_alias_target(layer, method) {
-                return self.resolve_singleton_alias(layers, idx, alias_key, old, visits);
+                return self.resolve_singleton_alias_state(
+                    layers,
+                    idx,
+                    alias_key,
+                    old,
+                    base_key,
+                    visits,
+                );
             }
         }
-        None
+        SingletonStateOutcome::Absent
     }
 
-    fn resolve_singleton_alias(
+    fn resolve_singleton_alias_state(
         &self,
         layers: &[SingletonLayer],
         idx: usize,
         alias_method: &'static str,
         old: &'static str,
+        base_key: &'static str,
         visits: &mut HashSet<(usize, &'static str)>,
-    ) -> Option<SingletonTarget> {
+    ) -> SingletonStateOutcome {
         if !visits.insert((idx, alias_method)) {
-            return None;
+            return SingletonStateOutcome::Invalid;
         }
         let layer = &layers[idx];
         let out = (|| {
-            if let Some(key) = self.layer_direct_method_key(layer, old) {
-                return Some(SingletonTarget {
-                    entry: layer.entry,
-                    method: key,
-                    kind: layer.kind,
-                    subst: layer.subst.clone(),
-                });
+            if self.layer_direct_method_key(layer, old).is_some() {
+                // A self-alias (`alias p p`) resolves against the inherited /
+                // earlier-layer original, never its own alias key.
+                if old == alias_method {
+                    return self.resolve_singleton_state_in_prefix(
+                        layers,
+                        idx,
+                        old,
+                        base_key,
+                        visits,
+                    );
+                }
+                return self.resolve_singleton_state_in_prefix(
+                    layers,
+                    idx + 1,
+                    old,
+                    base_key,
+                    visits,
+                );
             }
-            // A self-alias (`alias p p`) resolves against the inherited /
-            // earlier-layer original, never its own alias key.
             if old != alias_method {
                 if let Some((next_key, next_old)) = self.layer_alias_target(layer, old) {
-                    return self.resolve_singleton_alias(
+                    return self.resolve_singleton_alias_state(
                         layers,
                         idx,
                         next_key,
                         next_old,
+                        base_key,
                         visits,
                     );
                 }
             }
-            if let Some(target) =
-                self.resolve_singleton_in_prefix(layers, idx, old, visits)
-            {
-                return Some(target);
+            match self.resolve_singleton_state_in_prefix(
+                layers, idx, old, base_key, visits,
+            ) {
+                SingletonStateOutcome::Found(state) => SingletonStateOutcome::Found(state),
+                SingletonStateOutcome::Invalid => SingletonStateOutcome::Invalid,
+                SingletonStateOutcome::Absent => {
+                    if layer.kind == SingletonLayerKind::InstanceOwn {
+                        if let Some(target) =
+                            self.resolve_singleton_self_type_target(layer.entry, old)
+                        {
+                            if let Some(state) = self.state_for_singleton_target(target) {
+                                return SingletonStateOutcome::Found(state);
+                            }
+                        }
+                    }
+                    SingletonStateOutcome::Absent
+                }
             }
-            if layer.kind == SingletonLayerKind::InstanceOwn {
-                return self.resolve_singleton_self_type_target(layer.entry, old);
-            }
-            None
         })();
         visits.remove(&(idx, alias_method));
         out
@@ -7000,6 +7635,37 @@ impl CoreData {
         }
     }
 
+    /// The arity envelope agreed across a merged overload list (rigor-rs#1368):
+    /// the union of the reference's per-overload envelopes, ineligible as a
+    /// whole when any overload carries a required keyword or trailing
+    /// positional (the `arity_eligible?` gate).
+    fn overloads_arity(overloads: &[OverloadSignature]) -> ArityEnvelope {
+        if overloads.is_empty() {
+            return None;
+        }
+        let mut min: Option<usize> = None;
+        let mut max: usize = 0;
+        let mut variadic = false;
+        let mut ineligible = false;
+        for ov in overloads {
+            if ov.has_required_keywords || ov.has_trailing_positionals {
+                ineligible = true;
+            }
+            let required = ov.required_positionals.len();
+            min = Some(min.map_or(required, |m| m.min(required)));
+            if ov.has_rest_positionals {
+                variadic = true;
+            } else {
+                max = max.max(required + ov.optional_positionals.len());
+            }
+        }
+        if ineligible {
+            None
+        } else {
+            Some((min.unwrap_or(0), if variadic { None } else { Some(max) }))
+        }
+    }
+
     /// The flat return agreed by every overload after applying `subst`, with
     /// the all-overloads-agree discipline of [`method_signature`]. `None` when
     /// any overload disagrees or returns a shape the flat slot cannot name.
@@ -7027,6 +7693,42 @@ impl CoreData {
     /// The block-free return agreed by the overloads with no block clause,
     /// when at least one block-bearing overload exists — the substitution-
     /// aware twin of the stored `block_free_returns` slot.
+    fn retained_return_shape(t: &RetainedParamType) -> RbsReturnShape {
+        match t {
+            RetainedParamType::ClassInstance(name, _) => RbsReturnShape::Class(name),
+            RetainedParamType::Tuple(elems) => RbsReturnShape::Tuple(
+                elems.iter().map(Self::retained_return_shape).collect(),
+            ),
+            _ => RbsReturnShape::Unknown,
+        }
+    }
+
+    /// The tuple return agreed by every overload (all must return a tuple with
+    /// the same element shapes) — the merged-overload twin of the stored
+    /// `tuple_returns` slot.
+    fn overloads_tuple_return(
+        overloads: &[OverloadSignature],
+    ) -> Option<Vec<RbsReturnShape>> {
+        let mut agreed: Option<Option<Vec<RbsReturnShape>>> = None;
+        for ov in overloads {
+            let this = match &ov.return_type {
+                RetainedParamType::Tuple(elems) => Some(
+                    elems
+                        .iter()
+                        .map(Self::retained_return_shape)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            };
+            match &agreed {
+                None => agreed = Some(this),
+                Some(prev) if *prev == this => {}
+                Some(_) => return None,
+            }
+        }
+        agreed.flatten()
+    }
+
     fn overloads_block_free_return(
         &self,
         overloads: &[OverloadSignature],
@@ -7100,6 +7802,12 @@ impl CoreData {
             .map(|p| p.substitute_vars(&subst))
             .collect();
         out.return_type = out.return_type.substitute_vars(&subst);
+        out.return_shape = substitute_const_shape(&out.return_shape, &subst);
+        if let Some((_, RetainedParamType::ClassInstance(name, _))) =
+            subst.iter().find(|(n, _)| *n == out.return_form.as_str())
+        {
+            out.return_form = (*name).to_string();
+        }
         out.type_param_bounds = out
             .type_param_bounds
             .iter()
@@ -7159,6 +7867,18 @@ impl CoreData {
         }
         let overloads = self.target_overloads_raw(target)?;
         self.overloads_flat_return(overloads, &target.subst)
+    }
+
+    fn singleton_state_flat_return(
+        &self,
+        state: &SingletonMethodState,
+        queried_key: &'static str,
+    ) -> Option<(&'static str, bool)> {
+        if state.continued {
+            self.overloads_flat_return(&state.overloads, &[])
+        } else {
+            self.target_flat_return(&state.target, queried_key)
+        }
     }
 
     /// [`Self::qualified_singleton_chain`] plus the COMPLETENESS bit
@@ -7390,8 +8110,11 @@ impl CoreData {
         _depth: usize,
     ) -> Option<(&'static str, bool)> {
         let (&self_key, _) = self.qualified.get_key_value(qname)?;
-        let target = self.resolve_singleton_target(qname, method)?;
-        self.target_flat_return(&target, self_key)
+        let state = match self.resolve_singleton_state(qname, method) {
+            SingletonStateOutcome::Found(state) => state,
+            _ => return None,
+        };
+        self.singleton_state_flat_return(&state, self_key)
     }
 
     /// The qualified twin of [`Self::singleton_method_tuple_return`].
@@ -7401,7 +8124,11 @@ impl CoreData {
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
         self.qualified.get(qname)?;
-        let target = self.resolve_singleton_target(qname, method)?;
+        let state = match self.resolve_singleton_state(qname, method) {
+            SingletonStateOutcome::Found(state) if !state.continued => state,
+            _ => return None,
+        };
+        let target = state.target;
         let shapes = self.target_tuple_returns(&target)?;
         let self_resolving = match target.kind {
             SingletonLayerKind::Interface => self.tuple_shapes_self_resolving_interface(
@@ -7424,7 +8151,14 @@ impl CoreData {
         _depth: usize,
     ) -> Option<&'static str> {
         let (&self_key, _) = self.qualified.get_key_value(qname)?;
-        let target = self.resolve_singleton_target(qname, method)?;
+        let state = match self.resolve_singleton_state(qname, method) {
+            SingletonStateOutcome::Found(state) => state,
+            _ => return None,
+        };
+        if state.continued {
+            return self.overloads_block_free_return(&state.overloads, &[]);
+        }
+        let target = state.target;
         let resolve_ret = |ret: &'static str| -> Option<&'static str> {
             match target.kind {
                 SingletonLayerKind::SingletonOwn => {
@@ -7471,10 +8205,19 @@ impl CoreData {
 
     /// The qualified twin of [`Self::singleton_method_is_void`].
     fn qualified_singleton_is_void(&self, qname: &str, method: &str) -> bool {
-        self.qualified.contains_key(qname)
-            && self
-                .resolve_singleton_target(qname, method)
-                .is_some_and(|target| self.target_is_void(&target))
+        if !self.qualified.contains_key(qname) {
+            return false;
+        }
+        match self.resolve_singleton_state(qname, method) {
+            SingletonStateOutcome::Found(state) if state.continued => {
+                !state.overloads.is_empty()
+                    && state.overloads.iter().all(|ov| {
+                        matches!(&ov.return_type, RetainedParamType::Other(s) if s.trim() == "void")
+                    })
+            }
+            SingletonStateOutcome::Found(state) => self.target_is_void(&state.target),
+            _ => false,
+        }
     }
 
     /// rigor-rs#817: the qualified twin of [`Self::method_overloads`] — the
@@ -7488,14 +8231,26 @@ impl CoreData {
         &self,
         qname: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         let (_, complete) = self.qualified_ancestors(qname);
         if !complete {
             return None;
         }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
-        self.resolved_overloads(target)
+        if !self.target_is_overloading_only_method(target) {
+            return self.resolved_overloads(target).map(<[OverloadSignature]>::to_vec);
+        }
+        match self.resolve_instance_state(qname, method) {
+            InstanceStateOutcome::Found(state) => {
+                if state.overloads.is_empty() {
+                    None
+                } else {
+                    Some(state.overloads)
+                }
+            }
+            _ => None,
+        }
     }
 
     /// rigor-rs#817/#1360: the qualified twin of
@@ -7513,31 +8268,49 @@ impl CoreData {
         if self.singleton_receiver_failed(qname) {
             return None;
         }
-        let (layers, complete) = self.qualified_singleton_layers(qname);
-        if !complete || layers.is_empty() {
-            return None;
+        match self.resolve_singleton_state(qname, method) {
+            SingletonStateOutcome::Found(state) => {
+                if state.overloads.is_empty() {
+                    None
+                } else {
+                    Some(state.overloads)
+                }
+            }
+            SingletonStateOutcome::Invalid => None,
+            SingletonStateOutcome::Absent => {
+                // The qualified twin of [`Self::singleton_method_overloads`]'s
+                // base fallback (rigor-rs#812): a namespaced project class
+                // object is still a `Class` instance, so
+                // `App::Svc.method_defined?` reaches
+                // `Module#method_defined?`. The layer walk above covered every
+                // own/extended/alias/superclass surface, so a complete miss
+                // falls through to the base surface.
+                let is_module = self.qualified.get(qname).is_some_and(|e| e.is_module);
+                self.base_singleton_method_overloads(is_module, method)
+            }
         }
-        let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
-        if let Some(target) =
-            self.resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
-        {
-            let raw = self.target_overloads_raw(&target)?;
-            return Some(
-                raw.iter()
-                    .map(|ov| Self::substitute_overload(ov, &target.subst))
-                    .collect(),
-            );
-        }
+    }
 
-        // The qualified twin of [`Self::singleton_method_overloads`]'s base
-        // fallback (rigor-rs#812): a namespaced project class object is still
-        // a `Class` instance, so `App::Svc.method_defined?` reaches
-        // `Module#method_defined?`. The layer walk above covered every
-        // own/extended/alias/superclass surface, so a complete miss falls
-        // through to the base surface.
-        let is_module = self.qualified.get(qname).is_some_and(|e| e.is_module);
-        self.base_singleton_method_overloads(is_module, method)
-            .map(<[OverloadSignature]>::to_vec)
+    /// Select the singleton overloads matching one call shape (arity, block,
+    /// argument classes) using the reference `OverloadSelector` order
+    /// (rigor-rs#1368). Used by the project-sig singleton return tier so a
+    /// merged continuation picks the same overload the reference does.
+    pub fn select_singleton_overloads_for_call(
+        &self,
+        qname: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<Vec<OverloadSignature>> {
+        let overloads = if self.qualified.contains_key(qname) {
+            self.qualified_singleton_method_overloads(qname, method)?
+        } else {
+            self.singleton_method_overloads(qname, method)?
+        };
+        let selected =
+            self.select_overloads_for_shape(qname, &overloads, arg_count, has_block, arg_classes);
+        Some(selected.into_iter().cloned().collect())
     }
 
     // -- Issue #168: project-signature receiver dispatch --------------------
@@ -7593,6 +8366,212 @@ impl CoreData {
         self.type_names.contains(cur)
     }
 
+    /// Validate the users of a module whose standalone instance definition
+    /// fails on an overloading-only member (`InvalidOverloadMethodError`,
+    /// rigor-rs#1368). RBS only raises when the module's `define_instance` is
+    /// imported into a context with no earlier original: a class that extends
+    /// a module after another module/superclass supplying the original builds,
+    /// while a class extending it first (or alone) fails on the extender
+    /// (`::N#n`, not `::NM#n`). The same holds for includes and prepends.
+    fn apply_soft_overload_failures(
+        &mut self,
+        soft: &HashMap<&'static str, Vec<&'static str>>,
+        tracking: &mut DefinitionTracking,
+    ) {
+        // Mark the failing modules themselves: their own receiver declines,
+        // but their declaration tables stay available to rescued contexts.
+        for &q in soft.keys() {
+            if let Some(entry) = self.qualified.get_mut(q) {
+                mark_overload_soft(entry);
+            }
+            if !q.contains("::") {
+                if let Some(entry) = self.classes.get_mut(q) {
+                    mark_overload_soft(entry);
+                }
+            }
+        }
+        // Reverse reachability over every link that can import a module's
+        // `define_instance` contribution (instance includes/prepends/self-types/
+        // superclass, and singleton extends).
+        let mut rev: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut add_rev = |target: &'static str, user: &'static str| {
+            rev.entry(target).or_default().push(user);
+        };
+        for (&q, entry) in &self.qualified {
+            for (w, ctx) in entry
+                .includes_written
+                .iter()
+                .chain(&entry.prepends_written)
+                .chain(&entry.extends_written)
+            {
+                if let Some(target) = self.resolve_written_ref(w, ctx) {
+                    add_rev(target, q);
+                }
+            }
+            if let Some((w, ctx)) = &entry.superclass_written {
+                if let Some(target) = self.resolve_written_ref(w, ctx) {
+                    add_rev(target, q);
+                }
+            } else if !entry.is_module && q != "BasicObject" {
+                if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                    add_rev(object, q);
+                }
+            }
+            if entry.is_module {
+                if entry.self_types_written.is_empty() {
+                    if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                        add_rev(object, q);
+                    }
+                } else {
+                    for (w, ctx) in &entry.self_types_written {
+                        let leaf = w.rsplit("::").next().unwrap_or(w);
+                        if leaf.starts_with('_') {
+                            continue;
+                        }
+                        if let Some(target) = self.resolve_written_ref(w, ctx) {
+                            if self.qualified.contains_key(target) {
+                                add_rev(target, q);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut candidates: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> =
+            soft.keys().copied().collect();
+        while let Some(k) = queue.pop_front() {
+            if !candidates.insert(k) {
+                continue;
+            }
+            if let Some(users) = rev.get(k) {
+                for &u in users {
+                    if !candidates.contains(&u) {
+                        queue.push_back(u);
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<&'static str> = candidates.into_iter().collect();
+        keys.sort_unstable();
+        type OverloadSource = (&'static str, &'static str);
+        type ContextFailure = (&'static str, Vec<OverloadSource>, Vec<OverloadSource>);
+        let mut failures: Vec<ContextFailure> = Vec::new();
+        for q in keys {
+            if soft.contains_key(q) {
+                continue;
+            }
+            let mut inst_fail: Vec<(&'static str, &'static str)> = Vec::new();
+            let (ilayers, iok) = self.qualified_instance_layers(q);
+            if iok {
+                for (idx, layer) in ilayers.iter().enumerate() {
+                    if layer.kind != SingletonLayerKind::InstanceOwn {
+                        continue;
+                    }
+                    let Some(methods) = soft.get(layer.entry) else { continue };
+                    for &m in methods {
+                        let mut visits = HashSet::new();
+                        let rescued = matches!(
+                            self.resolve_instance_state_in_prefix(&ilayers, idx, m, &mut visits),
+                            InstanceStateOutcome::Found(_)
+                        );
+                        if !rescued && !inst_fail.iter().any(|(name, _)| *name == m) {
+                            inst_fail.push((m, layer.entry));
+                        }
+                    }
+                }
+            }
+            let mut sing_fail: Vec<(&'static str, &'static str)> = Vec::new();
+            let (slayers, sok) = self.qualified_singleton_layers(q);
+            if sok {
+                for (idx, layer) in slayers.iter().enumerate() {
+                    if layer.kind != SingletonLayerKind::InstanceOwn {
+                        continue;
+                    }
+                    let Some(methods) = soft.get(layer.entry) else { continue };
+                    for &m in methods {
+                        let base_key = if self.qualified.get(q).is_some_and(|e| e.is_module) {
+                            "Module"
+                        } else {
+                            "Class"
+                        };
+                        let mut visits = HashSet::new();
+                        let prefix = self.resolve_singleton_state_in_prefix(
+                            &slayers, idx, m, base_key, &mut visits,
+                        );
+                        let rescued = matches!(prefix, SingletonStateOutcome::Found(_))
+                            || (matches!(prefix, SingletonStateOutcome::Absent)
+                                && self.singleton_base_state(base_key, m).is_some());
+                        if !rescued && !sing_fail.iter().any(|(name, _)| *name == m) {
+                            sing_fail.push((m, layer.entry));
+                        }
+                    }
+                }
+            }
+            if !inst_fail.is_empty() || !sing_fail.is_empty() {
+                failures.push((q, inst_fail, sing_fail));
+            }
+        }
+        for (q, inst_fail, sing_fail) in failures {
+            let is_module = self.qualified.get(q).is_some_and(|e| e.is_module);
+            let copy_files = |tracking: &mut DefinitionTracking,
+                              source: &'static str,
+                              method: &'static str,
+                              single: bool| {
+                if let Some(files) =
+                    tracking.member_files.get(&(source, method, false)).cloned()
+                {
+                    let entry = tracking.member_files.entry((q, method, single)).or_default();
+                    for file in files {
+                        if !entry.contains(&file) {
+                            entry.push(file);
+                        }
+                    }
+                }
+            };
+            for &(m, source) in &inst_fail {
+                copy_files(tracking, source, m, false);
+                tracking.invalid_overload_keys.insert((q, m, false));
+            }
+            for &(m, source) in &sing_fail {
+                copy_files(tracking, source, m, true);
+                tracking.invalid_overload_keys.insert((q, m, true));
+            }
+            if !inst_fail.is_empty() {
+                let mark = |entry: &mut ClassEntry| {
+                    if is_module {
+                        mark_overload_soft(entry);
+                    } else {
+                        blank_unbuildable(entry, true, true);
+                    }
+                };
+                if let Some(entry) = self.qualified.get_mut(q) {
+                    mark(entry);
+                }
+                if !q.contains("::") {
+                    if let Some(entry) = self.classes.get_mut(q) {
+                        mark(entry);
+                    }
+                }
+            }
+            if !sing_fail.is_empty() {
+                let mark = |entry: &mut ClassEntry| {
+                    blank_unbuildable(entry, false, true);
+                };
+                if let Some(entry) = self.qualified.get_mut(q) {
+                    mark(entry);
+                }
+                if !q.contains("::") {
+                    if let Some(entry) = self.classes.get_mut(q) {
+                        mark(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute the exact definition-build failure tuples this slice can
+    /// reconstruct. The classifier is deliberately narrow: a failure shape
     /// Compute the exact definition-build failure tuples this slice can
     /// reconstruct. The classifier is deliberately narrow: a failure shape
     /// whose error class, member spelling or source-file union is not known
@@ -7726,7 +8705,19 @@ impl CoreData {
             }
             for &key in &tracking.invalid_overload_keys {
                 if key.0 == qual {
-                    exacts.push(member_detail(key, "RBS::InvalidOverloadMethodError"));
+                    // `InvalidOverloadMethodError` is constructed with
+                    // `kind: :instance` even from the singleton build, so the
+                    // reference always spells the member with `#` (probed:
+                    // `::Foo#x` for a bad `def self.x: ... | ...`).
+                    let (class, name, _single) = key;
+                    let member = intern(&format!("::{class}#{name}"));
+                    exacts.push(BuildStatus::Exact {
+                        error_class: "RBS::InvalidOverloadMethodError",
+                        member: Some(member),
+                        files: member_files(tracking, key),
+                        unresolved: None,
+                        soft_module: false,
+                    });
                 }
             }
 
@@ -7972,6 +8963,18 @@ impl CoreData {
                     ) {
                         continue;
                     }
+                    // An overloading-only module failure is context-dependent
+                    // (rigor-rs#1368): `apply_soft_overload_failures` already
+                    // added the exact failure for every context that cannot
+                    // supply an original, so the blanket ancestor propagation
+                    // must not fail a rescued includer/extender.
+                    if data
+                        .qualified
+                        .get(target)
+                        .is_some_and(|e| e.overload_soft_instance)
+                    {
+                        continue;
+                    }
                     status = better(status, inherited);
                     // The reference raises on the first failing link and stops
                     // walking: visiting the rest can replace it with a later
@@ -8082,6 +9085,13 @@ impl CoreData {
                                 &inherited,
                                 BuildStatus::Exact { soft_module: true, .. }
                             ) {
+                                continue;
+                            }
+                            if data
+                                .qualified
+                                .get(target)
+                                .is_some_and(|e| e.overload_soft_instance)
+                            {
                                 continue;
                             }
                             status = better(status, inherited);
@@ -8556,7 +9566,14 @@ impl CoreData {
                 .map(<[RbsReturnShape]>::to_vec);
         }
         self.qualified.get(class_name)?;
-        let target = self.resolve_singleton_target(class_name, method)?;
+        let state = match self.resolve_singleton_state(class_name, method) {
+            SingletonStateOutcome::Found(state) => state,
+            _ => return None,
+        };
+        if state.continued {
+            return Self::overloads_tuple_return(&state.overloads);
+        }
+        let target = state.target;
         let shapes = self.target_tuple_returns(&target)?;
         Some(match target.kind {
             SingletonLayerKind::Interface => {
@@ -8625,6 +9642,29 @@ impl CoreData {
         self.resolved_slot(target).and_then(|(_, arity, _)| arity)
     }
 
+    /// The arity envelope of the CLASS method `class_name.method` over the
+    /// merged chronological singleton layers (rigor-rs#1368), including
+    /// continued overloading-only declarations. `None` when unknown or
+    /// ineligible — same conservative contract as [`Self::method_arity`].
+    pub fn singleton_method_arity(&self, class_name: &str, method: &str) -> Option<Arity> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        if !self.qualified.contains_key(qkey) {
+            return None;
+        }
+        match self.resolve_singleton_state(qkey, method) {
+            SingletonStateOutcome::Found(state) if state.continued => {
+                Self::overloads_arity(&state.overloads)
+            }
+            SingletonStateOutcome::Found(state) => {
+                self.target_method_slot(&state.target).and_then(|(_, arity, _)| arity)
+            }
+            _ => None,
+        }
+    }
+
     /// rigor-rs#1105: whether the instance chain of `class_name` passes
     /// through a class whose instance definition the reference cannot build.
     /// The reference fails the descendant's build with it (`Dynamic[top]`), so
@@ -8660,7 +9700,11 @@ impl CoreData {
     /// when the method is unknown on the chain (or carries no retained overloads,
     /// which for a real method definition cannot happen — every instance def
     /// records at least one). Each entry is one RBS overload in declaration order.
-    pub fn method_overloads(&self, class_name: &str, method: &str) -> Option<&[OverloadSignature]> {
+    pub fn method_overloads(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<Vec<OverloadSignature>> {
         let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
         if self.qualified.contains_key(qkey) {
             return self.qualified_method_overloads(qkey, method);
@@ -8673,7 +9717,7 @@ impl CoreData {
             Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
             None => self.resolve_method_on_chain(MethodTable::Short, &chain, method),
         }?;
-        self.resolved_overloads(target)
+        self.resolved_overloads(target).map(<[OverloadSignature]>::to_vec)
     }
 
     /// Whether the resolved instance method carries the rbs-inline
@@ -8752,7 +9796,6 @@ impl CoreData {
         }
         let is_module = self.classes.get(class_name).is_some_and(|e| e.is_module);
         self.base_singleton_method_overloads(is_module, method)
-            .map(<[OverloadSignature]>::to_vec)
     }
 
     /// The base-instance overloads a class or module object sees as an object:
@@ -8765,7 +9808,7 @@ impl CoreData {
         &self,
         receiver_is_module: bool,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         let base = if receiver_is_module { "Module" } else { "Class" };
         self.method_overloads(base, method)
     }
@@ -10310,6 +11353,7 @@ impl CoreData {
                     singleton_def_nil: false,
                     instance_alias_only: false,
                     singleton_alias_only: false,
+                    overload_soft_instance: false,
                     attr_methods: HashSet::new(),
                     singleton_attr_methods: HashSet::new(),
                     ivar_types: HashMap::new(),
@@ -10341,6 +11385,10 @@ impl CoreData {
                     singleton_method_overloads: HashMap::new(),
                     overloading_method_overloads: Vec::new(),
                     overloading_singleton_overloads: Vec::new(),
+                    overloading_declared_methods: HashSet::new(),
+                    overloading_declared_singletons: HashSet::new(),
+                    original_declared_methods: HashSet::new(),
+                    original_declared_singletons: HashSet::new(),
                     singleton_aliases: HashMap::new(),
                     superclass,
                     // The stub carries no written references or member contexts
@@ -13103,6 +14151,30 @@ impl Builder {
         } else {
             seen.insert(qual);
             queue.extend(self.health_links(qual).into_iter().flatten());
+            // A module's own overloading-only member continues its self-type
+            // definition too (`module M : K` / implicit Object), which
+            // `build_instance` imports before `define_instance`.
+            if let Some(e) = self.qualified.get(qual) {
+                if e.is_module {
+                    if e.self_types_written.is_empty() {
+                        if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                            queue.push_back(object);
+                        }
+                    } else {
+                        for (w, ctx) in &e.self_types_written {
+                            let leaf = w.rsplit("::").next().unwrap_or(w);
+                            if leaf.starts_with('_') {
+                                continue;
+                            }
+                            if let Some(target) = self.resolve_type_name_rbs(w, ctx) {
+                                if self.qualified.contains_key(target) {
+                                    queue.push_back(target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         while let Some(k) = queue.pop_front() {
             if !seen.insert(k) {
@@ -13115,6 +14187,29 @@ impl Builder {
                     }
                     if e.attr_methods.contains(name) || e.aliases.contains_key(name) {
                         return Some((None, None, false));
+                    }
+                }
+                // A module's implicit/explicit self-types are imported by
+                // `build_instance` BEFORE `define_instance` imports its
+                // includes and own members, so an overloading-only member can
+                // continue a self-type original (`module M : K`).
+                if e.is_module {
+                    if e.self_types_written.is_empty() {
+                        if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                            queue.push_back(object);
+                        }
+                    } else {
+                        for (w, ctx) in &e.self_types_written {
+                            let leaf = w.rsplit("::").next().unwrap_or(w);
+                            if leaf.starts_with('_') {
+                                continue;
+                            }
+                            if let Some(target) = self.resolve_type_name_rbs(w, ctx) {
+                                if self.qualified.contains_key(target) {
+                                    queue.push_back(target);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -13134,24 +14229,52 @@ impl Builder {
                 _ => (None, None, false),
             });
         }
-        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
-        let mut cur = self.qualified.get(qual).and_then(|e| self.superclass_key(qual, e));
-        let mut seen = HashSet::new();
+        // RBS `build_singleton0` imports the superclass singleton definition
+        // first, then each class's `extend`ed modules (written order, later
+        // wins), then the class's own singleton members. Walk the superclass
+        // chain rootmost -> qual so later entries override earlier ones; the
+        // pending key on `qual` itself is skipped (it is the declaration being
+        // resolved).
+        let mut chain: Vec<&'static str> = Vec::new();
+        let mut seen_chain = HashSet::new();
+        let mut cur = Some(qual);
         while let Some(k) = cur {
-            if !seen.insert(k) {
+            if !seen_chain.insert(k) {
                 break;
             }
             let Some(e) = self.qualified.get(k) else { break };
-            if !e.overload_pending.contains_key(&(name, true)) {
-                if let Some(&v) = e.singleton_methods.get(name) {
-                    return Some(v);
-                }
-                if e.singleton_attr_methods.contains(name) || e.singleton_aliases.contains_key(name) {
-                    return Some((None, None, false));
-                }
+            chain.push(k);
+            if e.is_module {
+                break;
             }
             cur = self.superclass_key(k, e);
         }
+        let mut slot: Option<MethodSlot> = None;
+        for &k in chain.iter().rev() {
+            let Some(e) = self.qualified.get(k) else { continue };
+            for (w, ctx) in &e.extends_written {
+                if let Some(m) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.get(m).is_some_and(|me| me.is_module) {
+                        if let Some(v) = self.inherited_instance_slot(m, name, true) {
+                            slot = Some(v);
+                        }
+                    }
+                }
+            }
+            if !e.overload_pending.contains_key(&(name, true)) {
+                if let Some(&v) = e.singleton_methods.get(name) {
+                    slot = Some(v);
+                } else if e.singleton_attr_methods.contains(name)
+                    || e.singleton_aliases.contains_key(name)
+                {
+                    slot = Some((None, None, false));
+                }
+            }
+        }
+        if slot.is_some() {
+            return slot;
+        }
+        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
         let meta = if is_module { "Module" } else { "Class" };
         self.qualified
             .get_key_value(meta)
@@ -13824,6 +14947,7 @@ impl Builder {
 
         if kind == AttributeKind::Singleton {
             let mut record = |method: &'static str, writer_half: bool| {
+                entry.original_declared_singletons.insert(method);
                 entry.singleton_attr_methods.insert(method);
                 if nilable {
                     entry.nilable_singleton_methods.insert(method);
@@ -13857,6 +14981,7 @@ impl Builder {
         }
 
         let mut record = |method: &'static str, writer_half: bool| {
+            entry.original_declared_methods.insert(method);
             entry.attr_methods.insert(method);
             if ret_void && !entry.methods.contains_key(method) {
                 entry.void_methods.insert(method);
@@ -13989,6 +15114,21 @@ impl Builder {
                         MethodDefinitionVisibility::Unspecified => section_private,
                     };
                     let kind = md.kind();
+                    if md.overloading() {
+                        if kind != MethodDefinitionKind::Singleton {
+                            entry.overloading_declared_methods.insert(mname);
+                        }
+                        if kind != MethodDefinitionKind::Instance {
+                            entry.overloading_declared_singletons.insert(mname);
+                        }
+                    } else {
+                        if kind != MethodDefinitionKind::Singleton {
+                            entry.original_declared_methods.insert(mname);
+                        }
+                        if kind != MethodDefinitionKind::Instance {
+                            entry.original_declared_singletons.insert(mname);
+                        }
+                    }
                     if md.overloading() && self.member_phase == MemberPhase::Project {
                         if let Some(q) = qual {
                             if kind != MethodDefinitionKind::Singleton {
@@ -14495,9 +15635,11 @@ impl Builder {
                     }
                     match a.kind() {
                         AliasKind::Instance => {
+                            entry.original_declared_methods.insert(new_name);
                             entry.aliases.entry(new_name).or_insert(old_name);
                         }
                         AliasKind::Singleton => {
+                            entry.original_declared_singletons.insert(new_name);
                             entry.singleton_aliases.entry(new_name).or_insert(old_name);
                         }
                     }
@@ -14564,9 +15706,13 @@ impl Builder {
     }
 
     /// [`Self::merge`] without the overloading-reopen fold (rigor-rs#482).
-    fn merge_inner(&mut self, name: &'static str, entry: ClassEntry, authoritative: bool) {
+    fn merge_inner(&mut self, name: &'static str, mut entry: ClassEntry, authoritative: bool) {
         let claimed = self.super_claimed.contains(name);
         let slot = self.classes.entry(name).or_default();
+        let entry_overloading_methods = std::mem::take(&mut entry.overloading_declared_methods);
+        let entry_overloading_singletons = std::mem::take(&mut entry.overloading_declared_singletons);
+        let entry_original_methods = std::mem::take(&mut entry.original_declared_methods);
+        let entry_original_singletons = std::mem::take(&mut entry.original_declared_singletons);
         if authoritative {
             // The first top-level declaration's superclass (even implicit `Object`,
             // recorded `None` and defaulted in `finish`) is authoritative and may
@@ -14601,7 +15747,18 @@ impl Builder {
             slot.singleton_tuple_returns.entry(k).or_insert(v);
         }
         for (k, v) in entry.method_overloads {
-            slot.method_overloads.entry(k).or_insert(v);
+            let slot_has_original = slot.original_declared_methods.contains(k);
+            match slot.method_overloads.entry(k) {
+                std::collections::hash_map::Entry::Occupied(mut e)
+                    if entry_original_methods.contains(k) && !slot_has_original =>
+                {
+                    e.get_mut().extend(v);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
         }
         // Overloading reopens (`def m: ... | ...`): PREPEND the reopen's own
         // overloads onto the base definition's list (RBS semantics — the
@@ -14644,7 +15801,18 @@ impl Builder {
         }
         slot.nilable_singleton_methods.extend(entry.nilable_singleton_methods);
         for (k, v) in entry.singleton_method_overloads {
-            slot.singleton_method_overloads.entry(k).or_insert(v);
+            let slot_has_original = slot.original_declared_singletons.contains(k);
+            match slot.singleton_method_overloads.entry(k) {
+                std::collections::hash_map::Entry::Occupied(mut e)
+                    if entry_original_singletons.contains(k) && !slot_has_original =>
+                {
+                    e.get_mut().extend(v);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
         }
         for (k, v) in entry.overloading_singleton_overloads {
             match slot.singleton_method_overloads.entry(k) {
@@ -14709,6 +15877,10 @@ impl Builder {
                 slot.self_types_written.push(pair);
             }
         }
+        slot.overloading_declared_methods.extend(entry_overloading_methods);
+        slot.overloading_declared_singletons.extend(entry_overloading_singletons);
+        slot.original_declared_methods.extend(entry_original_methods);
+        slot.original_declared_singletons.extend(entry_original_singletons);
         // Record the authoritative superclass claim AFTER the `slot` borrow of
         // `self.classes` is done (disjoint field).
         if authoritative {
@@ -14732,8 +15904,12 @@ impl Builder {
 
     /// [`Self::merge_qualified`] without the overloading-reopen fold
     /// (rigor-rs#482).
-    fn merge_qualified_inner(&mut self, qual: &'static str, entry: ClassEntry) {
+    fn merge_qualified_inner(&mut self, qual: &'static str, mut entry: ClassEntry) {
         let slot = self.qualified.entry(qual).or_default();
+        let entry_overloading_methods = std::mem::take(&mut entry.overloading_declared_methods);
+        let entry_overloading_singletons = std::mem::take(&mut entry.overloading_declared_singletons);
+        let entry_original_methods = std::mem::take(&mut entry.original_declared_methods);
+        let entry_original_singletons = std::mem::take(&mut entry.original_declared_singletons);
         if slot.type_param_required.is_none() {
             slot.type_param_required = entry.type_param_required;
         }
@@ -14816,7 +15992,18 @@ impl Builder {
             slot.singleton_tuple_returns.entry(k).or_insert(v);
         }
         for (k, v) in entry.method_overloads {
-            slot.method_overloads.entry(k).or_insert(v);
+            let slot_has_original = slot.original_declared_methods.contains(k);
+            match slot.method_overloads.entry(k) {
+                std::collections::hash_map::Entry::Occupied(mut e)
+                    if entry_original_methods.contains(k) && !slot_has_original =>
+                {
+                    e.get_mut().extend(v);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
         }
         for (k, v) in entry.overloading_method_overloads {
             match slot.method_overloads.entry(k) {
@@ -14852,7 +16039,18 @@ impl Builder {
         }
         slot.nilable_singleton_methods.extend(entry.nilable_singleton_methods);
         for (k, v) in entry.singleton_method_overloads {
-            slot.singleton_method_overloads.entry(k).or_insert(v);
+            let slot_has_original = slot.original_declared_singletons.contains(k);
+            match slot.singleton_method_overloads.entry(k) {
+                std::collections::hash_map::Entry::Occupied(mut e)
+                    if entry_original_singletons.contains(k) && !slot_has_original =>
+                {
+                    e.get_mut().extend(v);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
         }
         for (k, v) in entry.overloading_singleton_overloads {
             match slot.singleton_method_overloads.entry(k) {
@@ -14906,6 +16104,10 @@ impl Builder {
             slot.extends_written.push(pair);
             slot.extends_args.push(args);
         }
+        slot.overloading_declared_methods.extend(entry_overloading_methods);
+        slot.overloading_declared_singletons.extend(entry_overloading_singletons);
+        slot.original_declared_methods.extend(entry_original_methods);
+        slot.original_declared_singletons.extend(entry_original_singletons);
     }
 
     /// Resolve an interface `include` reference over the loaded declarations,
