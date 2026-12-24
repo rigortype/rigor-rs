@@ -194,6 +194,25 @@ fn blank_unbuildable(entry: &mut ClassEntry, instance: bool, singleton: bool) {
     }
 }
 
+/// rigor-rs#1278: mark an alias-only definition failure. Unlike
+/// [`blank_unbuildable`], the declaration tables stay intact so a rescued
+/// includer or extender can import them; `*_def_nil` lets ancestor walks pass
+/// through the entry (while the entry itself, at the walk's start, still
+/// declines), and `*_alias_only` lets receiver-context alias resolution use
+/// it for another receiver.
+fn mark_alias_only(entry: &mut ClassEntry, instance: bool, singleton: bool) {
+    if instance && !entry.instance_unbuildable {
+        entry.instance_unbuildable = true;
+        entry.instance_def_nil = true;
+        entry.instance_alias_only = true;
+    }
+    if singleton && !entry.singleton_unbuildable {
+        entry.singleton_unbuildable = true;
+        entry.singleton_def_nil = true;
+        entry.singleton_alias_only = true;
+    }
+}
+
 /// Whether a declaration's OWN alias edges contain a cycle of two or more
 /// distinct names. RBS's `DefinitionBuilder::MethodBuilder::Methods::Sorter`
 /// sorts each declaration's own methods and raises
@@ -1264,6 +1283,14 @@ struct ClassEntry {
     /// The singleton twin of [`Self::instance_def_nil`] — `String.zork`
     /// fires under a bare `class Hash` while `Kernel.zork` goes silent.
     singleton_def_nil: bool,
+    /// rigor-rs#1278: the instance definition failed ONLY on a project alias
+    /// whose original the declaring module itself could not see, while an
+    /// includer may still supply it. Its declaration tables stay intact so a
+    /// rescued includer can import and resolve them in its own context, but
+    /// the receiver itself still reads `Dynamic[top]`.
+    instance_alias_only: bool,
+    /// The singleton twin of [`Self::instance_alias_only`].
+    singleton_alias_only: bool,
 }
 
 impl ClassEntry {
@@ -1963,6 +1990,14 @@ impl CoreData {
                 );
             }
         }
+        // rigor-rs#1278: alias-original failures are already per definition
+        // (an includer/extender that supplies the original builds), so they
+        // are marked softly after the hard blanking: the receiver declines,
+        // but its declaration tables stay available to rescued includers.
+        let alias_failed_instance =
+            builder.definition_tracking.alias_failed_instance.clone();
+        let alias_failed_singleton =
+            builder.definition_tracking.alias_failed_singleton.clone();
         // Issue #129: the capability-role catalogue goes in AFTER the project's
         // own signatures, per declaration (conformance table only).
         builder.conformance.ingest_capability_roles();
@@ -2068,6 +2103,28 @@ impl CoreData {
                             entry.instance_def_nil = true;
                         }
                     }
+                }
+            }
+        }
+        for &name in &alias_failed_instance {
+            let mark = |entry: &mut ClassEntry| mark_alias_only(entry, true, true);
+            if let Some(entry) = qualified.get_mut(name) {
+                mark(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    mark(entry);
+                }
+            }
+        }
+        for &name in &alias_failed_singleton {
+            let mark = |entry: &mut ClassEntry| mark_alias_only(entry, false, true);
+            if let Some(entry) = qualified.get_mut(name) {
+                mark(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    mark(entry);
                 }
             }
         }
@@ -2993,6 +3050,9 @@ impl CoreData {
         }
         if self.qualified_ancestors(q).1 {
             return true;
+        }
+        if m.instance_alias_only {
+            return self.qualified_declaration_chain_complete(q);
         }
         if m.instance_unbuildable && m.instance_def_nil {
             let mut memo = self.extended_surface_memo.lock().unwrap();
@@ -4960,6 +5020,19 @@ impl CoreData {
         (walk.order, walk.ok)
     }
 
+    /// Whether the DECLARATION chain of `qname` resolves completely, ignoring
+    /// `qname`'s own alias-only build failure. An `extend`ed module whose own
+    /// alias failed still contributes its intact declarations to the extender
+    /// (rigor-rs#1278), so its chain is complete when started below the root.
+    fn qualified_declaration_chain_complete(&self, qname: &str) -> bool {
+        let Some((&start, _)) = self.qualified.get_key_value(qname) else {
+            return false;
+        };
+        let mut walk = QualifiedWalk { ok: true, ..Default::default() };
+        self.collect_qualified(start, &mut walk, false);
+        walk.ok
+    }
+
     /// The class/module self-type targets `RBS::DefinitionBuilder::AncestorBuilder#instance_ancestors`
     /// recurses into for a MODULE entry: its declared non-interface self-types,
     /// or the implicit `Object` self-type when none is written. Interfaces are
@@ -5978,6 +6051,19 @@ impl CoreData {
             memo: &mut HashMap<&'static str, BuildStatus>,
             stack: &mut HashSet<&'static str>,
         ) -> BuildStatus {
+            if tracking.alias_failed_instance.contains(qual) {
+                return BuildStatus::Unsupported;
+            }
+            hard_instance_status_at(data, qual, tracking, memo, stack)
+        }
+
+        fn hard_instance_status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+            stack: &mut HashSet<&'static str>,
+        ) -> BuildStatus {
             if let Some(status) = memo.get(&qual) {
                 return status.clone();
             }
@@ -6047,7 +6133,7 @@ impl CoreData {
                     }
                 }
                 for target in links {
-                    let inherited = instance_status_at(data, target, tracking, memo, stack);
+                    let inherited = hard_instance_status_at(data, target, tracking, memo, stack);
                     // A module's OWN NoTypeFoundError (its method signatures)
                     // does not fail an includer: `define_instance` imports its
                     // methods without validating them.
@@ -6096,7 +6182,19 @@ impl CoreData {
             tracking: &DefinitionTracking,
             memo: &mut HashMap<&'static str, BuildStatus>,
         ) -> BuildStatus {
-            let mut status = instance_status_at(
+            if tracking.alias_failed_singleton.contains(qual) {
+                return BuildStatus::Unsupported;
+            }
+            hard_singleton_status_at(data, qual, tracking, memo)
+        }
+
+        fn hard_singleton_status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+        ) -> BuildStatus {
+            let mut status = hard_instance_status_at(
                 data,
                 qual,
                 tracking,
@@ -6141,7 +6239,7 @@ impl CoreData {
                 for (w, ctx) in &entry.extends_written {
                     if let Some(target) = data.resolve_written_ref(w, ctx) {
                         if data.qualified.get(target).is_some_and(|e| e.is_module) {
-                            let inherited = instance_status_at(
+                            let inherited = hard_instance_status_at(
                                 data,
                                 target,
                                 tracking,
@@ -6181,6 +6279,8 @@ impl CoreData {
         }
         candidates.extend(tracking.structural_unsupported.iter().copied());
         candidates.extend(tracking.unresolved_type_failures.keys().copied());
+        candidates.extend(tracking.alias_failed_instance.iter().copied());
+        candidates.extend(tracking.alias_failed_singleton.iter().copied());
 
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
@@ -7729,7 +7829,10 @@ impl CoreData {
         receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
-        if entry.instance_unbuildable && !entry.instance_def_nil {
+        if entry.instance_unbuildable
+            && !((entry.instance_def_nil && !entry.instance_alias_only)
+                || (entry.instance_alias_only && receiver_key != Some(key)))
+        {
             return None;
         }
         let alias_name = entry.aliases.get_key_value(method).map(|(&k, _)| k)?;
@@ -7781,7 +7884,10 @@ impl CoreData {
         receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
-        if entry.instance_unbuildable && !entry.instance_def_nil {
+        if entry.instance_unbuildable
+            && !((entry.instance_def_nil && !entry.instance_alias_only)
+                || (entry.instance_alias_only && receiver_key != Some(key)))
+        {
             return None;
         }
         if let Some((&name, _)) = entry.methods.get_key_value(method) {
@@ -7868,7 +7974,10 @@ impl CoreData {
                 let Some(e) = self.method_table_entry(table, anc) else {
                     continue;
                 };
-                if e.instance_unbuildable && !e.instance_def_nil {
+                if e.instance_unbuildable
+                    && !((e.instance_def_nil && !e.instance_alias_only)
+                        || (e.instance_alias_only && receiver_key != Some(anc)))
+                {
                     return None;
                 }
                 if let Some((&name, _)) = e.methods.get_key_value(method) {
@@ -8290,6 +8399,8 @@ impl CoreData {
                     instance_member_refs: Vec::new(),
                     instance_def_nil: false,
                     singleton_def_nil: false,
+                    instance_alias_only: false,
+                    singleton_alias_only: false,
                     attr_methods: HashSet::new(),
                     singleton_attr_methods: HashSet::new(),
                     ivar_types: HashMap::new(),
@@ -8853,6 +8964,26 @@ struct InterfaceMemo {
     visiting: HashSet<&'static str>,
 }
 
+/// One surface already folded into the receiver's `definition.methods` while
+/// simulating RBS's `DefinitionBuilder#define_instance` for alias resolution
+/// (rigor-rs#1278).
+#[derive(Clone, Copy)]
+enum AliasProvider {
+    /// The entry's own instance members (`methods` / `attr_methods` /
+    /// `aliases`).
+    Own(&'static str),
+    /// A full `build_instance` method surface (a superclass, `Class` /
+    /// `Module`'s instance surface, or a self-type's `build_instance`).
+    Instance(&'static str),
+    /// A `define_instance` contribution: own members plus included/prepended
+    /// modules, without a superclass or self-types.
+    DefineInstance(&'static str),
+    /// A flattened interface surface.
+    Interface(&'static str),
+    /// A full `build_singleton0` method surface (a singleton superclass).
+    Singleton(&'static str),
+}
+
 /// Accumulates parsed RBS declarations into per-class entries before flattening.
 #[derive(Default)]
 struct Builder {
@@ -9007,6 +9138,12 @@ struct DefinitionTracking {
     /// Issue #1105: classes whose definition build fails in a shape this
     /// slice detects but cannot print (the run-level row declines on them).
     structural_unsupported: HashSet<&'static str>,
+    /// rigor-rs#1278: definitions whose instance / singleton build fails on a
+    /// project alias whose original no surface supplies. Computed per
+    /// definition being built: a module's own failure stays, but an includer
+    /// or extender that supplies the original builds.
+    alias_failed_instance: HashSet<&'static str>,
+    alias_failed_singleton: HashSet<&'static str>,
     /// First project/collection declaration file of each class/module, and the
     /// first one carrying a superclass clause. `RBS::Environment::ClassEntry`
     /// picks `primary_decl` as the first declaration with a superclass (else
@@ -9585,7 +9722,7 @@ impl Builder {
     /// `structural_unsupported`, so the run-level row declines rather than
     /// print a partial class list.
     fn structural_build_failures(&mut self) -> Vec<(&'static str, bool)> {
-        let tracking = std::mem::take(&mut self.definition_tracking);
+        let mut tracking = std::mem::take(&mut self.definition_tracking);
         let mut out: Vec<(&'static str, bool)> = Vec::new();
         let mut unsupported: HashSet<&'static str> = HashSet::new();
 
@@ -9735,21 +9872,15 @@ impl Builder {
             }
         }
 
-        // Unknown alias originals. Share one interface-surface memo across
-        // every alias: an interface self-type is flattened once per run, not
-        // once per alias (rigor-rs#1281).
-        for &(qual, _new, old, singleton) in &tracking.alias_decls {
-            let known = if singleton {
-                self.singleton_alias_original_known(qual, old, &mut interface_memo)
-            } else {
-                self.instance_alias_original_known(qual, old, &mut interface_memo)
-            };
-            if !known {
-                out.push((qual, singleton));
-                unsupported.insert(qual);
-            }
-        }
+        // Unknown alias originals (rigor-rs#1278). Checked per DEFINITION
+        // being built, not once per module: the declaring module's own
+        // failure stays, but an includer or extender retries the original
+        // against the receiver surface it has already accumulated.
+        let (alias_failed_instance, alias_failed_singleton) =
+            self.alias_original_failures(&tracking, &mut interface_memo);
 
+        tracking.alias_failed_instance = alias_failed_instance;
+        tracking.alias_failed_singleton = alias_failed_singleton;
         self.definition_tracking = tracking;
         self.definition_tracking.structural_unsupported.extend(unsupported);
         out
@@ -9875,99 +10006,533 @@ impl Builder {
         false
     }
 
-    /// rigor-rs#1105: whether `old` is a method the instance definition of
-    /// `qual` can alias — its own members, any ancestor's, or (for a module)
-    /// its self-types' (`Object` when it declares none). An interface self-type
-    /// contributes its flattened method surface (rigor-rs#1252); a self-type
-    /// the port cannot resolve answers `true` (decline).
-    fn instance_alias_original_known(
+    /// rigor-rs#1278: the instance/singleton definitions whose build fails on
+    /// a project alias whose original no surface supplies. The reference
+    /// resolves an alias against the receiver's `definition.methods` first,
+    /// then the declaring module's self-types — so a module's own failure
+    /// stays, but an includer or extender that already holds the original
+    /// builds. Each definition is simulated in `define_instance` /
+    /// `build_singleton0` order (superclass, module self-types, earlier
+    /// mixins, own members, prepends; `Class` / `Module` for `extend`).
+    fn alias_original_failures(
         &self,
-        qual: &'static str,
-        old: &'static str,
+        tracking: &DefinitionTracking,
         interface_memo: &mut InterfaceMemo,
-    ) -> bool {
-        self.instance_alias_original_reachable(qual, old, &mut HashSet::new(), interface_memo)
+    ) -> (HashSet<&'static str>, HashSet<&'static str>) {
+        if tracking.alias_decls.is_empty() {
+            return (HashSet::new(), HashSet::new());
+        }
+        let mut inst_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
+            HashMap::new();
+        let mut sing_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
+            HashMap::new();
+        for &(qual, new, old, singleton) in &tracking.alias_decls {
+            let target = if singleton { &mut sing_aliases } else { &mut inst_aliases };
+            target.entry(qual).or_default().push((new, old));
+        }
+
+        // Reverse links: who can see an affected definition while building?
+        let mut rev_include: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut rev_super: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut rev_selftype: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut rev_extend: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        for (&qual, entry) in &self.qualified {
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.get(t).is_some_and(|e| e.is_module) {
+                        rev_include.entry(t).or_default().push(qual);
+                    }
+                }
+            }
+            if let Some((w, ctx)) = &entry.superclass_written {
+                if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.contains_key(t) {
+                        rev_super.entry(t).or_default().push(qual);
+                    }
+                }
+            }
+            if entry.is_module {
+                if entry.self_types_written.is_empty() {
+                    rev_selftype.entry("Object").or_default().push(qual);
+                }
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    if leaf.starts_with('_') {
+                        continue;
+                    }
+                    if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                        if self.qualified.contains_key(t) {
+                            rev_selftype.entry(t).or_default().push(qual);
+                        }
+                    }
+                }
+            }
+            for (w, ctx) in &entry.extends_written {
+                if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.get(t).is_some_and(|e| e.is_module) {
+                        rev_extend.entry(t).or_default().push(qual);
+                    }
+                }
+            }
+        }
+
+        let mut affected_instance: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> =
+            inst_aliases.keys().copied().collect();
+        for &q in &queue {
+            affected_instance.insert(q);
+        }
+        while let Some(k) = queue.pop_front() {
+            for map in [&rev_include, &rev_super, &rev_selftype] {
+                for &x in map.get(k).into_iter().flatten() {
+                    if affected_instance.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+        }
+
+        let mut affected_singleton: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> = sing_aliases
+            .keys()
+            .copied()
+            .chain(affected_instance.iter().copied())
+            .collect();
+        for &q in &queue {
+            affected_singleton.insert(q);
+        }
+        while let Some(k) = queue.pop_front() {
+            for map in [&rev_super, &rev_extend] {
+                for &x in map.get(k).into_iter().flatten() {
+                    if affected_singleton.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+        }
+
+        // Modules whose `define_instance` surface contains a project alias:
+        // every other mixin contributes one opaque provider and is not walked.
+        let mut define_alias_set: HashSet<&'static str> =
+            inst_aliases.keys().copied().collect();
+        let mut define_queue: std::collections::VecDeque<&'static str> =
+            define_alias_set.iter().copied().collect();
+        while let Some(k) = define_queue.pop_front() {
+            for &x in rev_include.get(k).into_iter().flatten() {
+                if define_alias_set.insert(x) {
+                    define_queue.push_back(x);
+                }
+            }
+        }
+
+        let mut inst_memo: HashMap<&'static str, bool> = HashMap::new();
+        let mut sing_memo: HashMap<&'static str, bool> = HashMap::new();
+        let mut inst_failed: HashSet<&'static str> = HashSet::new();
+        for &q in &affected_instance {
+            if self.instance_alias_fails(
+                q,
+                &inst_aliases,
+                &affected_instance,
+                &define_alias_set,
+                &mut inst_memo,
+                interface_memo,
+            ) {
+                inst_failed.insert(q);
+            }
+        }
+        let mut sing_failed: HashSet<&'static str> = HashSet::new();
+        for &q in &affected_singleton {
+            if self.singleton_alias_fails(
+                q,
+                &inst_aliases,
+                &sing_aliases,
+                &affected_instance,
+                &affected_singleton,
+                &define_alias_set,
+                &mut inst_memo,
+                &mut sing_memo,
+                interface_memo,
+            ) {
+                sing_failed.insert(q);
+            }
+        }
+        // `build_singleton0` builds the instance definition first, so an
+        // instance alias failure takes the singleton side with it.
+        sing_failed.extend(inst_failed.iter().copied());
+        (inst_failed, sing_failed)
     }
 
-    fn instance_alias_original_reachable(
+    fn instance_alias_fails(
+        &self,
+        root: &'static str,
+        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        memo: &mut HashMap<&'static str, bool>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        let mut stack = HashSet::new();
+        self.instance_alias_fails_rec(
+            root,
+            aliases,
+            affected,
+            define_aliases,
+            memo,
+            &mut stack,
+            interface_memo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instance_alias_fails_rec(
+        &self,
+        root: &'static str,
+        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        memo: &mut HashMap<&'static str, bool>,
+        stack: &mut HashSet<&'static str>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        if !affected.contains(root) {
+            return false;
+        }
+        if let Some(&failed) = memo.get(root) {
+            return failed;
+        }
+        if !stack.insert(root) {
+            return true;
+        }
+        let result = (|| {
+            let Some(entry) = self.qualified.get(root) else { return true };
+            let mut ctx: Vec<AliasProvider> = Vec::new();
+            if !entry.is_module {
+                if root != "BasicObject" {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => match self.resolve_type_name_rbs(w, ctx) {
+                            Some(s) => s,
+                            None => return false,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return false,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return false;
+                    }
+                    if self.instance_alias_fails_rec(
+                        sup,
+                        aliases,
+                        affected,
+                        define_aliases,
+                        memo,
+                        stack,
+                        interface_memo,
+                    ) {
+                        return true;
+                    }
+                    ctx.push(AliasProvider::Instance(sup));
+                }
+            } else if entry.self_types_written.is_empty() {
+                match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => {
+                        if self.instance_alias_fails_rec(
+                            object,
+                            aliases,
+                            affected,
+                            define_aliases,
+                            memo,
+                            stack,
+                            interface_memo,
+                        ) {
+                            return true;
+                        }
+                    }
+                    None => return false,
+                }
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_type_name_rbs(w, ctx) {
+                        Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                            if self.flatten_interface_methods(t, interface_memo).is_none() {
+                                return false;
+                            }
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            if t == root {
+                                return false;
+                            }
+                            if self.instance_alias_fails_rec(
+                                t,
+                                aliases,
+                                affected,
+                                define_aliases,
+                                memo,
+                                stack,
+                                interface_memo,
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            let mut path = HashSet::new();
+            self.define_instance_alias_fails(
+                root,
+                &mut ctx,
+                true,
+                aliases,
+                affected,
+                define_aliases,
+                memo,
+                interface_memo,
+                &mut path,
+            )
+        })();
+        stack.remove(root);
+        memo.insert(root, result);
+        result
+    }
+
+    /// Simulate one `define_instance` contribution (rigor-rs#1278): process
+    /// included modules in declaration order, check this module's own aliases
+    /// against its own members + the accumulated receiver surface + its
+    /// self-type fallback, then prepended modules. Returns `true` when an
+    /// alias original is unresolved.
+    #[allow(clippy::too_many_arguments)]
+    fn define_instance_alias_fails(
+        &self,
+        qual: &'static str,
+        ctx: &mut Vec<AliasProvider>,
+        is_root: bool,
+        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        inst_memo: &mut HashMap<&'static str, bool>,
+        interface_memo: &mut InterfaceMemo,
+        path: &mut HashSet<&'static str>,
+    ) -> bool {
+        if let Some(entry) = self.qualified.get(qual) {
+            if entry.is_module {
+                if entry.self_types_written.is_empty() {
+                    match self.qualified.get_key_value("Object") {
+                        Some((&object, _)) => {
+                            if self.instance_alias_fails_rec(
+                                object,
+                                aliases,
+                                affected,
+                                define_aliases,
+                                inst_memo,
+                                &mut HashSet::new(),
+                                interface_memo,
+                            ) {
+                                return true;
+                            }
+                        }
+                        None => return false,
+                    }
+                } else {
+                    for (w, ctx_names) in &entry.self_types_written {
+                        let leaf = w.rsplit("::").next().unwrap_or(w);
+                        match self.resolve_type_name_rbs(w, ctx_names) {
+                            Some(t)
+                                if leaf.starts_with('_')
+                                    || self.interface_raw.contains_key(t) =>
+                            {
+                                if self
+                                    .flatten_interface_methods(t, interface_memo)
+                                    .is_none()
+                                {
+                                    return false;
+                                }
+                            }
+                            Some(t) if self.qualified.contains_key(t) => {
+                                if self.instance_alias_fails_rec(
+                                    t,
+                                    aliases,
+                                    affected,
+                                    define_aliases,
+                                    inst_memo,
+                                    &mut HashSet::new(),
+                                    interface_memo,
+                                ) {
+                                    return true;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+        if !define_aliases.contains(qual) {
+            ctx.push(AliasProvider::DefineInstance(qual));
+            return false;
+        }
+        if !path.insert(qual) {
+            return false;
+        }
+        let Some(entry) = self.qualified.get(qual) else {
+            path.remove(qual);
+            return false;
+        };
+        // A module's self-types join its own `definition.methods` before
+        // `define_instance` runs; an included/extended module's do not (they
+        // are only that module's own alias fallback).
+        if is_root && entry.is_module {
+            if entry.self_types_written.is_empty() {
+                match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => {
+                        ctx.push(AliasProvider::DefineInstance(object));
+                    }
+                    None => {
+                        path.remove(qual);
+                        return false;
+                    }
+                }
+            } else {
+                for (w, ctx_names) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_type_name_rbs(w, ctx_names) {
+                        Some(t)
+                            if leaf.starts_with('_')
+                                || self.interface_raw.contains_key(t) =>
+                        {
+                            ctx.push(AliasProvider::Interface(t));
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            ctx.push(AliasProvider::DefineInstance(t));
+                        }
+                        _ => {
+                            path.remove(qual);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        let mut own_interfaces: Vec<&'static str> = Vec::new();
+        for (w, ctx_names) in &entry.includes_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            match self.resolve_type_name_rbs(w, ctx_names) {
+                Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                    if self.define_instance_alias_fails(
+                        t,
+                        ctx,
+                        false,
+                        aliases,
+                        affected,
+                        define_aliases,
+                        inst_memo,
+                        interface_memo,
+                        path,
+                    ) {
+                        path.remove(qual);
+                        return true;
+                    }
+                }
+                Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                    own_interfaces.push(t);
+                }
+                _ => {
+                    path.remove(qual);
+                    return false;
+                }
+            }
+        }
+        if let Some(list) = aliases.get(qual) {
+            for &(new_name, old) in list {
+                let own = self.own_instance_member_contains(qual, old, Some(new_name));
+                let via_interface = !own
+                    && own_interfaces
+                        .iter()
+                        .any(|&t| self.interface_surface_contains(t, old, interface_memo));
+                let via_self = !own
+                    && !via_interface
+                    && self.module_self_type_fallback_contains(qual, old, interface_memo);
+                let via_ctx = !own
+                    && !via_interface
+                    && !via_self
+                    && self.alias_ctx_contains(ctx, old, interface_memo);
+                if !own && !via_interface && !via_ctx && !via_self {
+                    path.remove(qual);
+                    return true;
+                }
+            }
+        }
+        ctx.push(AliasProvider::Own(qual));
+        for t in own_interfaces {
+            ctx.push(AliasProvider::Interface(t));
+        }
+        for (w, ctx_names) in &entry.prepends_written {
+            match self.resolve_type_name_rbs(w, ctx_names) {
+                Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                    if self.define_instance_alias_fails(
+                        t,
+                        ctx,
+                        false,
+                        aliases,
+                        affected,
+                        define_aliases,
+                        inst_memo,
+                        interface_memo,
+                        path,
+                    ) {
+                        path.remove(qual);
+                        return true;
+                    }
+                }
+                _ => {
+                    path.remove(qual);
+                    return false;
+                }
+            }
+        }
+        path.remove(qual);
+        false
+    }
+
+    fn module_self_type_fallback_contains(
         &self,
         qual: &'static str,
         old: &'static str,
-        roots: &mut HashSet<&'static str>,
         interface_memo: &mut InterfaceMemo,
     ) -> bool {
-        // A self-type cycle supplies nothing new on revisit.
-        if !roots.insert(qual) {
-            return false;
-        }
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut queue: std::collections::VecDeque<&'static str> =
-            std::collections::VecDeque::from([qual]);
-        while let Some(k) = queue.pop_front() {
-            if !seen.insert(k) {
-                continue;
-            }
-            let Some(e) = self.qualified.get(k) else { return true };
-            // RBS resolves an alias against its own earlier-sorted methods,
-            // then the inherited/self-type surface. A self-alias's own key is
-            // not an original: `alias zz zz` with nothing inherited/declared
-            // raises `UnknownMethodAliasError` (rigor-rs#1297). An ANCESTOR's
-            // self-alias is already validated on its own declaration.
-            let self_edge = e.aliases.get(old).copied() == Some(old);
-            if e.methods.contains_key(old)
-                || e.attr_methods.contains(old)
-                || (e.aliases.contains_key(old) && !(k == qual && self_edge))
-            {
-                return true;
-            }
-            // The class's OWN prepends are defined after its members, so an
-            // alias cannot see them; an ancestor's prepends precede it.
-            let own_prepends: Vec<Option<&'static str>> = if k == qual {
-                e.prepends_written
-                    .iter()
-                    .map(|(w, ctx)| self.resolve_type_name_rbs(w, ctx))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            for link in self.health_links(k) {
-                if link.is_some() && own_prepends.contains(&link) {
-                    continue;
-                }
-                match link {
-                    Some(t) => queue.push_back(t),
-                    None => return true,
-                }
-            }
-        }
         let Some(entry) = self.qualified.get(qual) else { return true };
         if !entry.is_module {
             return false;
         }
         if entry.self_types_written.is_empty() {
             return match self.qualified.get_key_value("Object") {
-                Some((&object, _)) => {
-                    self.instance_alias_original_reachable(object, old, roots, interface_memo)
-                }
+                Some((&object, _)) => self.build_instance_methods_contains(
+                    object,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
                 None => true,
             };
         }
         for (w, ctx) in &entry.self_types_written {
-            // The stored context is the module's INNER lexical context
-            // (`Environment#resolve_declaration`), so
-            // `module Comparable : _WithSpaceshipOperator` finds
-            // `Comparable::_WithSpaceshipOperator` (issue #1277).
+            let leaf = w.rsplit("::").next().unwrap_or(w);
             match self.resolve_type_name_rbs(w, ctx) {
-                Some(t) if self.qualified.contains_key(t) && t != qual => {
-                    if self.instance_alias_original_reachable(t, old, roots, interface_memo) {
+                Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                    if self.interface_surface_contains(t, old, interface_memo) {
                         return true;
                     }
                 }
-                Some(t) if self.interface_raw.contains_key(t) => {
-                    match self.flatten_interface_methods(t, interface_memo) {
-                        Some(surface) if surface.contains(old) => return true,
-                        Some(_) => {}
-                        None => return false,
+                Some(t) if self.qualified.contains_key(t) => {
+                    if self.build_instance_methods_contains(
+                        t,
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    ) {
+                        return true;
                     }
                 }
                 _ => return true,
@@ -9976,101 +10541,476 @@ impl Builder {
         false
     }
 
-    /// rigor-rs#1139: the instance surface an `extend`ed module contributes to
-    /// the extender's singleton definition. RBS's `build_singleton0` folds an
-    /// extended module through `define_instance`, which imports the module's
-    /// own members plus its included/prepended modules' surfaces — NOT the
-    /// module's self-type methods. A module's self-types are added to its own
-    /// instance definition by `build_instance` and only resolve aliases
-    /// declared inside the module itself, so `module F : FooN` does not make
-    /// `FooN#new` visible to `extend F`'s `alias self.make self.new`.
-    /// Unresolvable links answer `true` (decline), like the instance twin.
-    fn extended_module_instance_alias_original_known(
+    fn interface_surface_contains(
         &self,
-        qual: &'static str,
+        key: &'static str,
         old: &'static str,
+        interface_memo: &mut InterfaceMemo,
     ) -> bool {
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut queue: std::collections::VecDeque<&'static str> =
-            std::collections::VecDeque::from([qual]);
-        while let Some(k) = queue.pop_front() {
-            if !seen.insert(k) {
-                continue;
-            }
-            let Some(e) = self.qualified.get(k) else { return true };
-            if e.methods.contains_key(old)
-                || e.attr_methods.contains(old)
-                || e.aliases.contains_key(old)
-            {
-                return true;
-            }
-            // `define_instance` walks only included/prepended modules (a
-            // module has no superclass link here) and never its self-types.
-            for (w, ctx) in e.includes_written.iter().chain(&e.prepends_written) {
-                match self.resolve_type_name_rbs(w, ctx) {
-                    Some(t) => queue.push_back(t),
-                    None => return true,
+        match self.flatten_interface_methods(key, interface_memo) {
+            Some(surface) => surface.contains(old),
+            None => true,
+        }
+    }
+
+    fn alias_ctx_contains(
+        &self,
+        ctx: &[AliasProvider],
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        for &provider in ctx.iter().rev() {
+            let found = match provider {
+                AliasProvider::Own(qual) => self.own_instance_member_contains(qual, old, None),
+                AliasProvider::Instance(qual) => self.build_instance_methods_contains(
+                    qual,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
+                AliasProvider::DefineInstance(qual) => self.define_instance_surface_contains(
+                    qual,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
+                AliasProvider::Interface(key) => {
+                    self.interface_surface_contains(key, old, interface_memo)
                 }
+                AliasProvider::Singleton(qual) => self.singleton_definition_surface_contains(
+                    qual,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
+            };
+            if found {
+                return true;
             }
         }
         false
     }
 
-    /// The singleton twin of [`Self::instance_alias_original_known`]: the
-    /// class's own and inherited singleton members, every extended module's
-    /// instance surface, and finally `Class` / `Module`'s instance surface.
-    fn singleton_alias_original_known(
+    fn own_instance_member_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        alias_new: Option<&'static str>,
+    ) -> bool {
+        let Some(entry) = self.qualified.get(qual) else { return true };
+        if entry.methods.contains_key(old) || entry.attr_methods.contains(old) {
+            return true;
+        }
+        if entry.aliases.contains_key(old) {
+            if let Some(new_name) = alias_new {
+                if old == new_name && entry.aliases.get(old).copied() == Some(old) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn own_singleton_member_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        alias_new: Option<&'static str>,
+    ) -> bool {
+        let Some(entry) = self.qualified.get(qual) else { return true };
+        if entry.singleton_methods.contains_key(old) || entry.singleton_attr_methods.contains(old) {
+            return true;
+        }
+        if entry.singleton_aliases.contains_key(old) {
+            if let Some(new_name) = alias_new {
+                if old == new_name
+                    && entry.singleton_aliases.get(old).copied() == Some(old)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Whether `old` is in a full `build_instance` method surface: own
+    /// members, the superclass chain (for a class), module self-type
+    /// contributions (interface methods or a `define_instance` surface),
+    /// includes and prepends.
+    fn build_instance_methods_contains(
         &self,
         qual: &'static str,
         old: &'static str,
         interface_memo: &mut InterfaceMemo,
+        seen: &mut HashSet<&'static str>,
     ) -> bool {
-        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
-        // A class object always has `new` (`Class#new`); a module object does
-        // not (rigor-rs#290), so `alias self.make self.new` on a module walks
-        // the surface like any other original and fails the singleton build
-        // (`UnknownMethodAliasError`) as on the reference.
-        if old == "new" && !is_module {
-            return true;
+        if !seen.insert(qual) {
+            return false;
         }
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut cur = Some(qual);
-        while let Some(k) = cur {
-            if !seen.insert(k) {
+        let result = (|| {
+            let Some(entry) = self.qualified.get(qual) else { return true };
+            if self.own_instance_member_contains(qual, old, None) {
                 return true;
             }
-            let Some(e) = self.qualified.get(k) else { return true };
-            // Singleton twin of the self-alias rule in
-            // [`Self::instance_alias_original_reachable`] (rigor-rs#1297).
-            let self_edge = e.singleton_aliases.get(old).copied() == Some(old);
-            if e.singleton_methods.contains_key(old)
-                || e.singleton_attr_methods.contains(old)
-                || (e.singleton_aliases.contains_key(old) && !(k == qual && self_edge))
-            {
-                return true;
+            if !entry.is_module {
+                if qual != "BasicObject" {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => match self.resolve_type_name_rbs(w, ctx) {
+                            Some(s) => s,
+                            None => return true,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return true,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return true;
+                    }
+                    if self.build_instance_methods_contains(sup, old, interface_memo, seen) {
+                        return true;
+                    }
+                }
+            } else if entry.self_types_written.is_empty() {
+                match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => {
+                        if self.build_instance_methods_contains(
+                            object,
+                            old,
+                            interface_memo,
+                            seen,
+                        ) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_type_name_rbs(w, ctx) {
+                        Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                            if self.interface_surface_contains(t, old, interface_memo) {
+                                return true;
+                            }
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            if self.define_instance_surface_contains(
+                                t,
+                                old,
+                                interface_memo,
+                                seen,
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
             }
-            for (w, ctx) in &e.extends_written {
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
                 match self.resolve_type_name_rbs(w, ctx) {
-                    Some(m) if self.qualified.contains_key(m) => {
-                        if self.extended_module_instance_alias_original_known(m, old) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_surface_contains(t, old, interface_memo, seen) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.interface_surface_contains(t, old, interface_memo) {
                             return true;
                         }
                     }
                     _ => return true,
                 }
             }
-            if let Some((w, ctx)) = &e.superclass_written {
-                if !e.is_module && self.resolve_type_name_rbs(w, ctx).is_none() {
-                    return true;
+            false
+        })();
+        seen.remove(qual);
+        result
+    }
+
+    /// Whether `old` is in one `define_instance` contribution: own members
+    /// plus included/prepended modules recursively — no superclass and no
+    /// self-types.
+    fn define_instance_surface_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+        seen: &mut HashSet<&'static str>,
+    ) -> bool {
+        if !seen.insert(qual) {
+            return false;
+        }
+        let result = (|| {
+            let Some(entry) = self.qualified.get(qual) else { return true };
+            if self.own_instance_member_contains(qual, old, None) {
+                return true;
+            }
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                match self.resolve_type_name_rbs(w, ctx) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_surface_contains(t, old, interface_memo, seen) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.interface_surface_contains(t, old, interface_memo) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
                 }
             }
-            cur = self.superclass_key(k, e);
+            false
+        })();
+        seen.remove(qual);
+        result
+    }
+
+    /// Whether `old` is in a full `build_singleton0` surface: own singleton
+    /// members, the singleton superclass chain (ending at `Class` / `Module`
+    /// instance methods), and extended modules / interfaces.
+    fn singleton_definition_surface_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+        seen: &mut HashSet<&'static str>,
+    ) -> bool {
+        if !seen.insert(qual) {
+            return false;
         }
-        let meta = if is_module { "Module" } else { "Class" };
-        match self.qualified.get_key_value(meta) {
-            Some((&m, _)) => self.instance_alias_original_known(m, old, interface_memo),
-            None => true,
+        let result = (|| {
+            let Some(entry) = self.qualified.get(qual) else { return true };
+            if self.own_singleton_member_contains(qual, old, None) {
+                return true;
+            }
+            if !entry.is_module {
+                if qual == "BasicObject" {
+                    if self.build_instance_methods_contains("Class", old, interface_memo, seen) {
+                        return true;
+                    }
+                } else {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => match self.resolve_type_name_rbs(w, ctx) {
+                            Some(s) => s,
+                            None => return true,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return true,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return true;
+                    }
+                    if self.singleton_definition_surface_contains(sup, old, interface_memo, seen) {
+                        return true;
+                    }
+                }
+            } else if self.build_instance_methods_contains("Module", old, interface_memo, seen) {
+                return true;
+            }
+            for (w, ctx) in &entry.extends_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                match self.resolve_type_name_rbs(w, ctx) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_surface_contains(t, old, interface_memo, seen) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.interface_surface_contains(t, old, interface_memo) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            false
+        })();
+        seen.remove(qual);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn singleton_alias_fails(
+        &self,
+        root: &'static str,
+        inst_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        sing_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected_instance: &HashSet<&'static str>,
+        affected_singleton: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        inst_memo: &mut HashMap<&'static str, bool>,
+        sing_memo: &mut HashMap<&'static str, bool>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        let mut stack = HashSet::new();
+        self.singleton_alias_fails_rec(
+            root,
+            inst_aliases,
+            sing_aliases,
+            affected_instance,
+            affected_singleton,
+            define_aliases,
+            inst_memo,
+            sing_memo,
+            &mut stack,
+            interface_memo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn singleton_alias_fails_rec(
+        &self,
+        root: &'static str,
+        inst_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        sing_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected_instance: &HashSet<&'static str>,
+        affected_singleton: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        inst_memo: &mut HashMap<&'static str, bool>,
+        sing_memo: &mut HashMap<&'static str, bool>,
+        stack: &mut HashSet<&'static str>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        if !affected_singleton.contains(root) {
+            return false;
         }
+        if let Some(&failed) = sing_memo.get(root) {
+            return failed;
+        }
+        if !stack.insert(root) {
+            return true;
+        }
+        let result = (|| {
+            if self.instance_alias_fails_rec(
+                root,
+                inst_aliases,
+                affected_instance,
+                define_aliases,
+                inst_memo,
+                &mut HashSet::new(),
+                interface_memo,
+            ) {
+                return true;
+            }
+            let Some(entry) = self.qualified.get(root) else { return false };
+            let mut ctx: Vec<AliasProvider> = Vec::new();
+            if !entry.is_module {
+                if root == "BasicObject" {
+                    if self.instance_alias_fails_rec(
+                        "Class",
+                        inst_aliases,
+                        affected_instance,
+                        define_aliases,
+                        inst_memo,
+                        &mut HashSet::new(),
+                        interface_memo,
+                    ) {
+                        return true;
+                    }
+                    ctx.push(AliasProvider::Instance("Class"));
+                } else {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx_names)) => match self.resolve_type_name_rbs(w, ctx_names) {
+                            Some(s) => s,
+                            None => return false,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return false,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return false;
+                    }
+                    if self.singleton_alias_fails_rec(
+                        sup,
+                        inst_aliases,
+                        sing_aliases,
+                        affected_instance,
+                        affected_singleton,
+                        define_aliases,
+                        inst_memo,
+                        sing_memo,
+                        stack,
+                        interface_memo,
+                    ) {
+                        return true;
+                    }
+                    ctx.push(AliasProvider::Singleton(sup));
+                }
+            } else {
+                if !self.qualified.contains_key("Module") {
+                    return false;
+                }
+                if self.instance_alias_fails_rec(
+                    "Module",
+                    inst_aliases,
+                    affected_instance,
+                    define_aliases,
+                    inst_memo,
+                    &mut HashSet::new(),
+                    interface_memo,
+                ) {
+                    return true;
+                }
+                ctx.push(AliasProvider::Instance("Module"));
+            }
+            let mut extended_interfaces: Vec<&'static str> = Vec::new();
+            let mut path = HashSet::new();
+            for (w, ctx_names) in &entry.extends_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                match self.resolve_type_name_rbs(w, ctx_names) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_alias_fails(
+                            t,
+                            &mut ctx,
+                            false,
+                            inst_aliases,
+                            affected_instance,
+                            define_aliases,
+                            inst_memo,
+                            interface_memo,
+                            &mut path,
+                        ) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.flatten_interface_methods(t, interface_memo).is_none() {
+                            return false;
+                        }
+                        extended_interfaces.push(t);
+                    }
+                    _ => return false,
+                }
+            }
+            for t in extended_interfaces {
+                ctx.push(AliasProvider::Interface(t));
+            }
+            if let Some(list) = sing_aliases.get(root) {
+                for &(new_name, old) in list {
+                    let own = self.own_singleton_member_contains(root, old, Some(new_name));
+                    let via_ctx =
+                        !own && self.alias_ctx_contains(&ctx, old, interface_memo);
+                    if !own && !via_ctx {
+                        return true;
+                    }
+                }
+            }
+            false
+        })();
+        stack.remove(root);
+        sing_memo.insert(root, result);
+        result
     }
 
     /// The nearest instance-side original of `name` among `qual`'s
