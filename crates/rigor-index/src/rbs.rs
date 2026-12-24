@@ -8512,11 +8512,9 @@ impl CoreData {
         }
         let mut keys: Vec<&'static str> = candidates.into_iter().collect();
         keys.sort_unstable();
-        let mut failures: Vec<(
-            &'static str,
-            Vec<(&'static str, &'static str)>,
-            Vec<(&'static str, &'static str)>,
-        )> = Vec::new();
+        type OverloadSource = (&'static str, &'static str);
+        type ContextFailure = (&'static str, Vec<OverloadSource>, Vec<OverloadSource>);
+        let mut failures: Vec<ContextFailure> = Vec::new();
         for q in keys {
             if soft.contains_key(q) {
                 continue;
