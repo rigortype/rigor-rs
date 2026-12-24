@@ -34,7 +34,8 @@ mod rbs;
 
 pub use rbs::{
     ClassOrdering, DefinitionBuildFacts, DefinitionBuildFailure, OverloadSignature,
-    RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
+    RbsConcreteReturn, RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
+    UnresolvedTypeDetail,
 };
 /// The build-time-embedded vendored RBS `(path, contents)` table — sig-gen
 /// reads the declared type parameters of a reopened generic class from it.
@@ -61,7 +62,7 @@ pub use rbs::{ruby_glob_root, GlobRootCache};
 // the carrier for nominal round-tripping in the current slice (ADR-0004). It is
 // the surface the inference engine mints `Nominal { class }` ids against, so it
 // only lists the concrete value classes a return type can resolve TO.
-const CORE_CLASSES: [&str; 22] = [
+const CORE_CLASSES: [&str; 24] = [
     "String",
     "Integer",
     "Float",
@@ -95,6 +96,14 @@ const CORE_CLASSES: [&str; 22] = [
     // `RegexpFolding.fold_last_match`). Appended so every earlier ClassId
     // keeps its number.
     "MatchData",
+    // The block-free `Enumerator[...]` return carrier the reference mints for
+    // `Range#select` / `#map` / `#each` (rigor-rs#1259). Appended so every
+    // earlier ClassId keeps its number.
+    "Enumerator",
+    // The `Class` nominal `meta_class` mints for `self.class` in an RBS-known
+    // module (`Dynamic[Class]`, rigor-rs#1342). Appended so every earlier
+    // ClassId keeps its number.
+    "Class",
 ];
 
 /// A real, RBS-backed core index. For each loaded class it holds the resolved
@@ -388,6 +397,21 @@ impl CoreIndex {
     /// extension absent from core `Time`'s singleton surface).
     pub fn class_has_singleton_method(&self, class_name: &str, method: &str) -> bool {
         self.data.class_has_singleton_method(class_name, method)
+    }
+
+    /// rigor-rs#1320 / #1347: whether the receiver's own instance definition
+    /// failed to build on the reference. See
+    /// [`rbs::CoreData::instance_receiver_failed`].
+    pub fn instance_receiver_failed(&self, class_name: &str) -> bool {
+        self.data.instance_receiver_failed(class_name)
+    }
+
+    /// rigor-rs#1347: whether the receiver's own singleton definition failed
+    /// to build on the reference (its own failure or the Class/Module base
+    /// instance definition it builds on). See
+    /// [`rbs::CoreData::singleton_receiver_failed`].
+    pub fn singleton_receiver_failed(&self, class_name: &str) -> bool {
+        self.data.singleton_receiver_failed(class_name)
     }
 
     /// Whether `class_name`'s OWN RBS entry declares `method` as a singleton
@@ -720,6 +744,76 @@ impl CoreIndex {
         self.data.instance_declaration(class_name, method)
     }
 
+    /// See [`rbs::CoreData::core_nil_answer`].
+    pub fn core_nil_answer(&self, class_name: &str, singleton: bool) -> Option<bool> {
+        self.data.core_nil_answer(class_name, singleton)
+    }
+
+    /// See [`rbs::CoreData::concrete_instance_return`].
+    pub fn concrete_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<RbsConcreteReturn> {
+        self.data.concrete_instance_return(class_name, method)
+    }
+
+    /// See [`rbs::CoreData::concrete_instance_return_for`].
+    pub fn concrete_instance_return_for(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<RbsConcreteReturn> {
+        self.data
+            .concrete_instance_return_for(class_name, method, arg_count, has_block)
+    }
+
+    /// See [`rbs::CoreData::concrete_instance_return_for_call`].
+    pub fn concrete_instance_return_for_call(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsConcreteReturn> {
+        self.data.concrete_instance_return_for_call(
+            class_name,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+        )
+    }
+
+    /// See [`rbs::CoreData::concrete_instance_return_for_call_with_receiver_args`].
+    pub fn concrete_instance_return_for_call_with_receiver_args(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+    ) -> Option<RbsConcreteReturn> {
+        self.data
+            .concrete_instance_return_for_call_with_receiver_args(
+                class_name,
+                method,
+                arg_count,
+                has_block,
+                arg_classes,
+                receiver_type_args,
+            )
+    }
+
+    /// See [`rbs::CoreData::instance_definition_buildable`].
+    pub fn instance_definition_buildable(&self, class_name: &str) -> bool {
+        self.data.instance_definition_buildable(class_name)
+    }
+
     /// The RETURN class of a core method together with whether the RBS return is
     /// nilable (`Optional`, `String?`) — `(class, nilable)`, or `None` when the
     /// return is not a resolvable concrete class. Used ONLY by
@@ -749,13 +843,20 @@ impl CoreIndex {
         self.data.method_overloads(class, method)
     }
 
+    /// Whether the resolved instance method carries the rbs-inline
+    /// `%a{rigor:v1:inferred-signature}` annotation. See
+    /// [`rbs::CoreData::method_has_inferred_signature`].
+    pub fn method_has_inferred_signature(&self, class: &str, method: &str) -> bool {
+        self.data.method_has_inferred_signature(class, method)
+    }
+
     /// Per-overload positional shapes of the CLASS method `class.method`, or
     /// `None` if unknown on the singleton superclass chain.
     pub fn singleton_method_overloads(
         &self,
         class: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         self.data.singleton_method_overloads(class, method)
     }
 
@@ -776,7 +877,7 @@ impl CoreIndex {
         &self,
         qname: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
         self.data.qualified_singleton_method_overloads(qname, method)
     }
 
@@ -960,6 +1061,7 @@ fn scalar_class(scalar: &Scalar) -> &'static str {
         Scalar::Bool(false) => "FalseClass",
         Scalar::Nil => "NilClass",
         Scalar::Float(_) => "Float",
+        Scalar::Range(_) => "Range",
     }
 }
 

@@ -190,10 +190,13 @@ impl<'src> Builder<'src> {
             // would record it forever.
             let recovered =
                 collect_defined_operand_children(&defined.value(), self.recovery_marks().joined);
-            if recovered.is_empty() {
-                return self.push(Node::Other { span, jump: None });
-            }
-            let body: Vec<NodeId> = self.lower_recovered(recovered);
+            let mut body: Vec<NodeId> = self.lower_recovered(recovered);
+            // The reference's census walk does not prune `DefinedNode`
+            // (rigor-rs#1356), so the refine walk needs the operand's calls
+            // and literals even though the check-rule walk must stay silent
+            // there (upstream #318).
+            let scan = self.lower_refine_only_node(&defined.value());
+            body.push(scan);
             return self.push(Node::Statements { body, span, kind: StatementsKind::Inert });
         }
 

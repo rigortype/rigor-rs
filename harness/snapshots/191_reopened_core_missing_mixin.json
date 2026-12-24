@@ -1,0 +1,12 @@
+{
+  "fixture": "harness/corpus/191_reopened_core_missing_mixin.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 21,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    }
+  ]
+}

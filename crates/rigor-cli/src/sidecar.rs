@@ -303,6 +303,8 @@ fn scalar_to_json(s: &Scalar) -> serde_json::Value {
         Scalar::Sym(s) => json!({ "t": "sym", "v": s }),
         Scalar::Bool(b) => json!({ "t": "bool", "v": b }),
         Scalar::Nil => json!({ "t": "nil" }),
+        // A Range is folded natively and never routed to the sidecar.
+        Scalar::Range(_) => json!(null),
     }
 }
 

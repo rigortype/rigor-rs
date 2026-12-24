@@ -345,8 +345,20 @@ pub enum Node {
         args: Vec<NodeId>,
         /// Statements of an attached block (`foo { ... }` / `do…end`), lowered
         /// so calls inside the block reach the rule walk. Empty for a call with
-        /// no block. Not a *value* of the call — purely a reachability handle.
+        /// no block, and also for an EMPTY literal block (`m { }`) or a bare
+        /// anonymous block pass (`m(&)`), which still carry a block — use
+        /// `has_block` for block presence, not this emptiness test. Not a
+        /// *value* of the call — purely a reachability handle.
         block_body: Vec<NodeId>,
+        /// `true` iff the call carries a block of ANY spelling: a literal
+        /// `BlockNode` (`{ … }` / `do … end`, even an empty or comment-only
+        /// body) or a `&` block-pass (`BlockArgumentNode`, including the bare
+        /// anonymous `&` that lowers to nothing). `false` for a block-free
+        /// call. Prism's `CallNode#block.is_some()`: the reference branches on
+        /// `node.block` (not on whether the lowered body has statements), so
+        /// this is the port's block-presence fact for `expr_type.rs`'s
+        /// block-call split and `match_rebinding`'s `block_of`.
+        has_block: bool,
         /// Span of the attached LITERAL block (`{ … }` / `do … end`) — Prism's
         /// `BlockNode` location, parameters and delimiters included. `None` for
         /// a call with no block AND for a `&expr` block-pass (a
@@ -437,6 +449,15 @@ pub enum Node {
         /// keyword hash of a keyword-taking def. Read by the toplevel-def
         /// `bot` proof (rigor-rs#979).
         args_static_kwhash_tail: bool,
+        /// `true` iff the trailing argument is a bare keyword hash built only
+        /// of literal empty double splats (`**{}`), which Ruby passes as no
+        /// argument at all (the reference's `literal_empty_double_splat?`).
+        args_literal_empty_double_splat_tail: bool,
+        /// `true` iff the positional correspondence is unknown: a `*splat` or
+        /// forwarded `...` argument, or a trailing keyword hash with a
+        /// non-literal-empty double splat (`**kw`). The reference binds such a
+        /// call without positional correspondence.
+        args_unknown_correspondence: bool,
         /// `true` iff `args_plain_positional` AND the call carries no `&blk`
         /// block-pass — the same plain-positional test over all arguments
         /// (unlike `first_arg_nonplain`, which is first-only) plus Prism's
@@ -479,6 +500,12 @@ pub enum Node {
         /// `STOP_ITERATION_FREE_NODES` (rigor-rs#1011). `false` with no
         /// literal block and for a `&expr` pass.
         block_param_clause: bool,
+        /// Lowered parameter DEFAULT-VALUE expressions of the attached literal
+        /// block (`{ |a = expr| }`), in parameter order. Kept outside
+        /// `block_body` because defaults run in the block's scope, not as body
+        /// statements; the refine walk reaches them as the reference's
+        /// `BlockNode#parameters` children (rigor-rs#1346).
+        block_param_defaults: Vec<NodeId>,
         /// Span of the whole call expression.
         span: Span,
     },
@@ -563,6 +590,11 @@ pub enum Node {
         /// local. Over-collection is safe there (a name wrongly counted as a
         /// parameter only declines more); a missed name is not.
         param_names: Vec<String>,
+        /// Lowered parameter DEFAULT-VALUE expressions (optional positionals
+        /// and optional keywords), in parameter order. They stay outside `body`
+        /// (a default is not a body statement) but are linked here so context
+        /// walks such as `refine_walk` reach them (rigor-rs#1346).
+        param_defaults: Vec<NodeId>,
         /// Precise span of the method-NAME token (Prism `name_loc`), or `None`
         /// for a name-less `class << self` body. The
         /// `def.override-visibility-reduced` rule anchors its diagnostic here
@@ -606,6 +638,17 @@ pub enum Node {
         /// override-visibility ancestor walk to resolve against lexical nesting
         /// WITHOUT the last-component name-collision merge.
         superclass_path: Option<String>,
+        /// Lowered superclass EXPRESSION (`class C < foo(:refine)`), when a
+        /// superclass clause is written. Kept outside `body` (the header is
+        /// not a body statement) so the refine walk reaches literals in it
+        /// (rigor-rs#1356). `None` when there is no superclass clause.
+        superclass_expr: Option<NodeId>,
+        /// `RefineSelf.class_body(module_subclass)`: the superclass header is a
+        /// plain `Module` constant — a bare `ConstantReadNode` or a `::`-rooted
+        /// `ConstantPathNode` with no parent (`M::Module`, `self::Module` and
+        /// dynamic bases do not count), matching the reference's
+        /// `declaration_context` test.
+        module_superclass: bool,
         methods: Vec<String>,
         /// Per direct instance method: `(name, lowered body node ids,
         /// has_explicit_return)`. Parallel to `methods` (same inclusion rule —
@@ -803,6 +846,9 @@ pub enum Node {
     /// ([`Node::Call::block_locals`], rigor-rs#166).
     Lambda {
         body: Vec<NodeId>,
+        /// Lowered parameter DEFAULT-VALUE expressions of the lambda
+        /// (`->(a = expr) {}`), in parameter order (rigor-rs#1346).
+        param_defaults: Vec<NodeId>,
         locals: Vec<String>,
         span: Span,
     },
@@ -838,6 +884,9 @@ pub enum Node {
         elements: Vec<NodeId>,
         all_assoc: bool,
         dup_keys: Vec<HashKey>,
+        /// The lowered key nodes of every `AssocNode` (a hash key is data, not
+        /// a `:refine` method-name literal — rigor-rs#1346).
+        assoc_keys: Vec<NodeId>,
         span: Span,
     },
     /// A range (`a..b` / `a...b`). Both bounds (when present) lowered and
@@ -964,6 +1013,17 @@ pub enum Node {
     // synthetic-node variants (plugin/macro-generated definitions with no
     // source text) per ADR-0012 / ADR-0013. No plugins yet, so no synthetic
     // variant is materialized in this slice.
+    /// A refine-scan-only node lowered from a `defined?` operand
+    /// (rigor-rs#1356). The reference's census walk (`census_scan`) does not
+    /// prune `DefinedNode`, so a `:refine` literal or `send(:refine, …)` /
+    /// block-pass `refine` under `defined?` still charges its targets-wildcard;
+    /// the check-rule walk (upstream #318) and every other pass must stay
+    /// silent there. Carrying the operand in a variant no other pass matches
+    /// keeps the two walks apart. Only `source_index::refine_walk` reads it.
+    RefineOnly {
+        kind: RefineOnlyKind,
+        span: Span,
+    },
     /// An UNMODELED construct, with an optional control-flow-jump
     /// discriminator.
     ///
@@ -1026,6 +1086,84 @@ pub enum Node {
         new_name: NodeId,
         old_name: NodeId,
         span: Span,
+    },
+}
+
+/// What a refine-scan-only node (`Node::RefineOnly`) represents — a small
+/// syntax tree the reference's census walk descends inside a `defined?`
+/// operand (rigor-rs#1356). No rule or inference pass matches it; only
+/// `source_index::refine_walk` does.
+#[derive(Clone, Debug)]
+pub enum RefineOnlyKind {
+    /// A `SymbolNode` literal (refine-walk checks `value == "refine"`).
+    Symbol { value: String },
+    /// A `StringNode` literal.
+    StringLit { value: String },
+    /// An interpolated string's parts.
+    InterpolatedString { parts: Vec<NodeId> },
+    /// A constant read/path.
+    Constant {
+        name: String,
+        rooted: bool,
+        dynamic_base: bool,
+        self_anchored: bool,
+    },
+    /// `self`.
+    SelfExpr,
+    /// Any leaf the refine scan does not model (still a placeholder so call
+    /// arity and argument positions survive).
+    Other,
+    /// Any wrapper node: its refine-relevant descendants in source order.
+    Children { body: Vec<NodeId> },
+    /// A hash literal / keyword hash; `assoc_keys` marks hash-key symbols
+    /// inert like `Node::HashLit`.
+    Hash {
+        elements: Vec<NodeId>,
+        assoc_keys: Vec<NodeId>,
+    },
+    /// A call node.
+    Call {
+        receiver: Option<NodeId>,
+        method: String,
+        args: Vec<NodeId>,
+        block_body: Vec<NodeId>,
+        block_param_defaults: Vec<NodeId>,
+        has_block: bool,
+        block_span: Option<Span>,
+    },
+    /// A context boundary (`def` / `class` / `module` / `class <<` /
+    /// lambda).
+    Scope {
+        scope: RefineOnlyScope,
+        operand: Option<NodeId>,
+        body: Vec<NodeId>,
+        param_defaults: Vec<NodeId>,
+    },
+}
+
+/// The context boundary a [`RefineOnlyKind::Scope`] node carries.
+#[derive(Clone, Debug)]
+pub enum RefineOnlyScope {
+    Def {
+        name: String,
+        receiver: RefineOnlyDefReceiver,
+    },
+    Class { module_superclass: bool },
+    Module { name: String },
+    SingletonClass { of_self: bool },
+    Lambda,
+}
+
+/// The receiver shape of a `def` inside a refine-scan-only tree.
+#[derive(Clone, Debug)]
+pub enum RefineOnlyDefReceiver {
+    Instance,
+    SelfReceiver,
+    /// A receiver-bearing `def recv.x`: the method name and, when the receiver
+    /// is a constant path, its rendered path.
+    Other {
+        receiver_def_name: Option<String>,
+        def_receiver_path: Option<String>,
     },
 }
 
@@ -1167,6 +1305,7 @@ impl Node {
             | Node::ConstantWrite { span, .. }
             | Node::SelfExpr { span }
             | Node::Return { span, .. }
+            | Node::RefineOnly { span, .. }
             | Node::Other { span, .. }
             | Node::UnmodeledWrite { span, .. }
             | Node::Alias { span, .. } => *span,

@@ -1,10 +1,9 @@
 //! ADR-109 stage 1 (rigor-rs#130): calls whose one argument is a Range
 //! LITERAL, read through the literal's endpoints.
 //!
-//! The port types a range literal `Dynamic[top]` (the reference's
-//! `Constant[1..6]` has no carrier here), so a call over one never selected
-//! the overload that answers the element type. These are the reference's
-//! precise folds that read such a literal, answered at their CLASS:
+//! A static range literal types `Constant<Range>` (the reference's
+//! `Constant[1..6]`), and these are the reference's precise folds that read
+//! such a literal's endpoints, answered at their CLASS:
 //!
 //! * `RandomFolding.interval_for_args` (`random_folding.rb`) — `rand(1..6)`
 //!   and `Random.rand(1.0..2.0)` land in the range, a bounded carrier of the

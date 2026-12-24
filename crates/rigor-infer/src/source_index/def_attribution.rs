@@ -180,6 +180,9 @@ pub(crate) fn def_root_cx() -> DefCx {
 ///   (`discovered_method?`'s kind-precise half, rigor-rs#666).
 #[derive(Default)]
 pub(crate) struct DefTables {
+    /// A receiver-less `def nil?` filed under `<toplevel>`: the one a bare
+    /// `nil?` inside a class binds (rigor-rs#1237).
+    pub(crate) toplevel_nil_q: bool,
     pub(crate) toplevel: HashSet<String>,
     pub(crate) macro_methods: HashMap<String, HashSet<String>>,
     pub(crate) def_names: HashMap<String, HashSet<String>>,
@@ -585,6 +588,7 @@ fn file_def(
     // `def_nodes["<toplevel>"]` merges PROJECT-WIDE: a `def helper` in one
     // file resolves `helper` in a sibling (`top_level_def_for`).
     if owner.is_empty() {
+        tables.toplevel_nil_q |= name == Some("nil?");
         for nm in [name, receiver_def_name].into_iter().flatten() {
             tables.toplevel.insert(nm.to_string());
         }
@@ -602,6 +606,7 @@ fn file_def(
     // (`record_anonymous_body_def_as_toplevel` — a `Module.new { def m }`
     // method still resolves a bare call, upstream #319).
     if owner.len() == 1 && owner[0] == ANONYMOUS_META_OWNER {
+        tables.toplevel_nil_q |= name == Some("nil?");
         for nm in [name, receiver_def_name].into_iter().flatten() {
             tables.toplevel.insert(nm.to_string());
         }
@@ -891,6 +896,8 @@ fn file_call_methods(
     // `singleton_methods` — the instance tables file them nowhere, but
     // `call.undefined-method`'s singleton arm reads them (rigor-rs#666).
     let singleton_side = cx.in_singleton;
+    let self_receiver =
+        receiver.is_none_or(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
     let mut file = |name: String, both_kinds: bool| {
         if singleton_side {
             tables
@@ -913,6 +920,25 @@ fn file_call_methods(
         // `record_define_method` — no receiver check upstream: the call is the
         // macro wherever it appears under a named owner.
         if let Some(name) = args.first().and_then(|a| literal_method_name(ast, *a)) {
+            file(name, false);
+        }
+        return;
+    }
+    // rigor-rs#1325 — `send(:define_method, :x)` / `__send__(:define_method, :x)`
+    // (and `public_send`) on the lexical self records `x` on the side a direct
+    // `define_method(:x)` there would (`record_literal_self_definer`). A
+    // constant receiver is not a lexical-self definer (the reference keeps
+    // firing there).
+    if self_receiver
+        && matches!(method, "send" | "__send__" | "public_send")
+        && args.len() > 1
+        && args
+            .first()
+            .and_then(|&a| literal_method_name(ast, a))
+            .as_deref()
+            == Some("define_method")
+    {
+        if let Some(name) = args.get(1).and_then(|&a| literal_method_name(ast, a)) {
             file(name, false);
         }
         return;
@@ -979,8 +1005,6 @@ fn file_call_methods(
     // self — implicit or `self.` — naming the macro directly or as the literal
     // first argument of `send` / `public_send` / `__send__` declares its
     // members exactly as the receiverless macro does.
-    let self_receiver =
-        receiver.is_none_or(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
     let attr = match method {
         "attr_reader" | "attr_writer" | "attr_accessor" if self_receiver => {
             Some((method.to_string(), args))

@@ -24,7 +24,8 @@
 // the Ruby sidecar (ADR-0008). Argument-count / argument-type validation and
 // the full purity catalogue belong to the dispatcher, not this leaf.
 
-use rigor_types::Scalar;
+use rigor_types::display::range_to_s;
+use rigor_types::{RangeScalar, Scalar};
 
 /// The reference's three fold results (`constant_folding.rb`): a folded
 /// `Constant`, a `WidenedResult` — the result's CLASS when
@@ -145,6 +146,14 @@ pub fn fold_outcome(receiver: &Scalar, method: &str, args: &[Scalar]) -> FoldOut
     {
         return FoldOutcome::Unrepresentable;
     }
+    // `Constant<String>#split` lifts the Array result to a
+    // `Tuple[Constant<String>…]` (reference `ConstantFolding`
+    // `STRING_ARRAY_UNARY_METHODS` / `STRING_ARRAY_BINARY_METHODS` +
+    // `lift_array_result`, capped at `STRING_ARRAY_LIFT_LIMIT`). Kept out of
+    // `fold_str` because its answer is a Tuple, not a scalar.
+    if let (Scalar::Str(a), "split") = (receiver, method) {
+        return fold_str_split(a, args);
+    }
     match receiver {
         Scalar::Int(a) => fold_int(*a, method, args),
         // A Bignum folds the members whose answer needs only the decimal
@@ -159,6 +168,7 @@ pub fn fold_outcome(receiver: &Scalar, method: &str, args: &[Scalar]) -> FoldOut
         Scalar::Str(a) => FoldOutcome::of(fold_str(a, method, args)),
         // A broken-UTF-8 String folds only on its bytes (rigor-rs#280).
         Scalar::BrokenStr(a) => fold_broken_str(a, method, args),
+        Scalar::Range(r) => fold_range(r, method, args),
     }
 }
 
@@ -199,7 +209,17 @@ pub fn is_foldable(class: &str, method: &str) -> bool {
             "upcase" | "downcase" | "reverse" | "length" | "size" | "+" | "*"
                 | "==" | "empty?" | "[]" | "slice" | "byteslice" | "index"
                 | "getbyte" | "rindex" | "byteindex" | "byterindex" | "+@"
-                | "-@" | "to_s" | "to_str" | "between?"
+                | "-@" | "to_s" | "to_str" | "to_sym" | "intern" | "split"
+                | "between?"
+        ),
+        // Range catalog leaf methods plus the endpoint/tuple projections the
+        // range-specific fold answers (`constant_folding.rb`).
+        "Range" => matches!(
+            method,
+            "begin" | "end" | "exclude_end?" | "size" | "count" | "length"
+                | "to_a" | "entries" | "first" | "last" | "min" | "max"
+                | "take" | "minmax" | "sum" | "to_s" | "cover?" | "==="
+                | "include?" | "member?"
         ),
         _ => false,
     }
@@ -217,6 +237,7 @@ pub fn scalar_class(s: &Scalar) -> &'static str {
         Scalar::Bool(true) => "TrueClass",
         Scalar::Bool(false) => "FalseClass",
         Scalar::Nil => "NilClass",
+        Scalar::Range(_) => "Range",
     }
 }
 
@@ -1504,7 +1525,7 @@ fn chunks_pow(d: &str, e: u64) -> String {
 
 /// Ordering of two integer scalars at any width — `i64` pairs compare
 /// directly, `BigInt`s through their decimal spellings.
-fn int_scalar_cmp(a: &Scalar, b: &Scalar) -> Option<std::cmp::Ordering> {
+pub(crate) fn int_scalar_cmp(a: &Scalar, b: &Scalar) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Scalar::Int(x), Scalar::Int(y)) => Some(x.cmp(y)),
         (Scalar::Int(x), Scalar::BigInt(d)) => Some(decimal_cmp(&x.to_string(), d)),
@@ -2999,6 +3020,534 @@ fn float_cmp(a: f64, args: &[Scalar]) -> Option<Scalar> {
     }
 }
 
+// --- Range ------------------------------------------------------------------
+
+/// The reference's `RANGE_TO_A_LIMIT`: `to_a` / head-tail projections over an
+/// integer range decline past this many elements.
+const RANGE_TO_A_LIMIT: i128 = 16;
+
+/// Whether a scalar is a Ruby `Integer` endpoint (the port's `Int` or
+/// `BigInt`; the reference's `range.begin.is_a?(Integer)`).
+fn is_int_endpoint(s: &Scalar) -> bool {
+    matches!(s, Scalar::Int(_) | Scalar::BigInt(_))
+}
+
+/// A canonical integer scalar from sign + little-endian base-1e9 chunks,
+/// WITHOUT the `INTEGER_FOLD_BIT_LIMIT` gate: the reference's range
+/// projections return `Constant[range.size]` / `Constant[range.begin]` /
+/// `Constant[range.max]` directly, so a BigInt endpoint or size stays exact.
+fn int_scalar_from_chunks(negative: bool, mag: &[u64]) -> Scalar {
+    if chunks_is_zero(mag) {
+        return Scalar::Int(0);
+    }
+    let spelling = chunks_to_decimal(negative, mag);
+    match spelling.parse::<i64>() {
+        Ok(v) => Scalar::Int(v),
+        Err(_) => Scalar::BigInt(spelling),
+    }
+}
+
+/// `a + b` on two integer scalars at arbitrary width (range endpoint
+/// arithmetic: `range.max`, `last(n)` starts, `sum`'s pair sum).
+fn int_scalar_add(a: &Scalar, b: &Scalar) -> Option<Scalar> {
+    let (a_neg, a_mag) = int_operand_chunks(a)?;
+    let (b_neg, b_mag) = int_operand_chunks(b)?;
+    let (neg, mag) = signed_chunk_sum(a_neg, &a_mag, b_neg, &b_mag);
+    Some(int_scalar_from_chunks(neg, &mag))
+}
+
+/// `a + delta` on an integer scalar at arbitrary width.
+fn int_scalar_add_small(a: &Scalar, delta: i64) -> Option<Scalar> {
+    if delta == 0 {
+        return Some(a.clone());
+    }
+    let (a_neg, a_mag) = int_operand_chunks(a)?;
+    let d_neg = delta < 0;
+    let d_mag = decimal_chunks(&delta.unsigned_abs().to_string());
+    let (neg, mag) = signed_chunk_sum(a_neg, &a_mag, d_neg, &d_mag);
+    Some(int_scalar_from_chunks(neg, &mag))
+}
+
+/// Ruby `Range#size` for an integer-bounded range (both endpoints `Integer`),
+/// clamped at 0 for a reversed / empty range. Exact at arbitrary width.
+fn range_int_size(r: &RangeScalar) -> Option<Scalar> {
+    let (Some(begin), Some(end)) = (r.begin(), r.end()) else {
+        return None;
+    };
+    if !is_int_endpoint(begin) || !is_int_endpoint(end) {
+        return None;
+    }
+    let (b_neg, b_mag) = int_operand_chunks(begin)?;
+    let (e_neg, e_mag) = int_operand_chunks(end)?;
+    // diff = end - begin
+    let (neg, mag) = signed_chunk_sum(e_neg, &e_mag, !b_neg, &b_mag);
+    if chunks_is_zero(&mag) {
+        return Some(if r.exclude_end() {
+            Scalar::Int(0)
+        } else {
+            Scalar::Int(1)
+        });
+    }
+    if neg {
+        // end - begin < 0 (and inclusive adds at most 1, still <= 0).
+        return Some(Scalar::Int(0));
+    }
+    let mag = if r.exclude_end() {
+        mag
+    } else {
+        let (_, one) = int_operand_chunks(&Scalar::Int(1))?;
+        chunks_add(&mag, &one)
+    };
+    Some(int_scalar_from_chunks(false, &mag))
+}
+
+/// Ruby `Range#size` for every endpoint shape a `RangeScalar` can carry,
+/// matching the reference's generic `RANGE_CATALOG` `size` leaf (which runs
+/// the real Ruby method) plus its range-specific integer path:
+/// - Integer..Integer → exact arbitrary-precision count (`range_int_size`).
+/// - Integer..Float → `floor(end - begin) + 1` inclusive / `ceil(end - begin)`
+///   exclusive in `f64` (Ruby's own arithmetic), clamped at 0; `Infinity` for
+///   an infinite upper bound.
+/// - Integer..nil → `Float::INFINITY`; String..(String|nil) → `nil`.
+/// - A Float or missing begin raises `TypeError` in Ruby → decline.
+fn range_size_scalar(r: &RangeScalar) -> Option<Scalar> {
+    let (begin, end) = (r.begin(), r.end());
+    if let (Some(begin), Some(end)) = (begin, end) {
+        if is_int_endpoint(begin) && is_int_endpoint(end) {
+            return range_int_size(r);
+        }
+    }
+    match (begin, end) {
+        (Some(begin), None) if is_int_endpoint(begin) => Some(Scalar::Float(f64::INFINITY)),
+        (Some(Scalar::Str(_) | Scalar::BrokenStr(_)), None) => Some(Scalar::Nil),
+        (Some(begin), Some(Scalar::Float(end))) if is_int_endpoint(begin) => {
+            if end.is_infinite() {
+                return Some(if end.is_sign_positive() {
+                    Scalar::Float(f64::INFINITY)
+                } else {
+                    Scalar::Int(0)
+                });
+            }
+            let begin_f = scalar_to_f64(begin)?;
+            if !begin_f.is_finite() {
+                return None;
+            }
+            let span = end - begin_f;
+            let value = if r.exclude_end() {
+                span.ceil()
+            } else {
+                span.floor() + 1.0
+            };
+            if value <= 0.0 {
+                return Some(Scalar::Int(0));
+            }
+            if !value.is_finite() {
+                return None;
+            }
+            // Ruby converts the f64 count to an Integer (so `(0..2**64.0).size`
+            // is the exact integer 18446744073709551616, not 2**64 + 1).
+            let spelling = format!("{value:.0}");
+            Some(match spelling.parse::<i64>() {
+                Ok(v) => Scalar::Int(v),
+                Err(_) => Scalar::BigInt(spelling),
+            })
+        }
+        (Some(begin), Some(end))
+            if matches!(begin, Scalar::Str(_) | Scalar::BrokenStr(_))
+                && matches!(end, Scalar::Str(_) | Scalar::BrokenStr(_)) =>
+        {
+            Some(Scalar::Nil)
+        }
+        _ => None,
+    }
+}
+
+/// The reference's `fold_result` gate applied to a catalog-leaf Range result
+/// (`size`, `to_s`): a BigInt past `INTEGER_FOLD_BIT_LIMIT` widens to
+/// `Integer`; an oversized String declines the whole fold.
+fn range_catalog_result(scalar: Scalar) -> FoldOutcome {
+    match scalar {
+        Scalar::BigInt(d) if decimal_oversized(&d) => FoldOutcome::Widened("Integer"),
+        Scalar::Str(s) if s.len() > crate::kernel_fold::STRING_FOLD_BYTE_LIMIT => {
+            FoldOutcome::Declined
+        }
+        other => FoldOutcome::Value(other),
+    }
+}
+
+/// Whether the reference's `RANGE_CATALOG` classifies `method` as foldable
+/// (`leaf` / `trivial` / `leaf_when_numeric`) for a `Constant<Range>` union
+/// member. Only these methods reach the generic `invoke_unary` set path; the
+/// range-specific `try_fold_range_constant_unary` arm (count/first/...) needs
+/// a single receiver and is deliberately excluded here.
+pub fn range_catalog_unary_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "begin" | "end" | "exclude_end?" | "size" | "to_s" | "to_a" | "entries" | "to_set"
+    )
+}
+
+/// The reference's `RANGE_CATALOG` leaf methods on a `Constant<Range>` member
+/// (the generic `invoke_unary` path a UNION receiver takes). `None` means this
+/// member's fold is skipped (Ruby raised or the result is not a scalar the
+/// carrier holds); a non-`None` `FoldOutcome::Declined` means the whole fold
+/// declines (an oversized String result). Only called after
+/// [`range_catalog_unary_allowed`].
+pub fn fold_range_catalog_unary(r: &RangeScalar, method: &str) -> Option<FoldOutcome> {
+    let value = match method {
+        "begin" => r.begin().cloned().unwrap_or(Scalar::Nil),
+        "end" => r.end().cloned().unwrap_or(Scalar::Nil),
+        "exclude_end?" => Scalar::Bool(r.exclude_end()),
+        "to_s" => {
+            let broken = [r.begin(), r.end()]
+                .into_iter()
+                .flatten()
+                .any(|s| matches!(s, Scalar::BrokenStr(_)));
+            if broken {
+                return None;
+            }
+            Scalar::Str(range_to_s(r))
+        }
+        "size" => range_size_scalar(r)?,
+        // `to_a` / `entries` / `to_set` return non-scalar carriers the fold
+        // result gate rejects (`foldable_constant_value?`), so every member
+        // skips them and the union declines.
+        _ => return None,
+    };
+    Some(range_catalog_result(value))
+}
+
+/// Compare an integer and a finite non-NaN float without the lossy `i64 -> f64`
+/// cast for magnitudes at or past `2^53`.
+fn cmp_int_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() { Ordering::Less } else { Ordering::Greater });
+    }
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if f >= TWO_63 {
+        return Some(Ordering::Less);
+    }
+    if f < -TWO_63 {
+        return Some(Ordering::Greater);
+    }
+    let whole = f.trunc() as i64;
+    Some(i.cmp(&whole).then_with(|| {
+        if f > f.trunc() {
+            Ordering::Less
+        } else if f < f.trunc() {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }))
+}
+
+/// Compare two range endpoint / argument scalars for `cover?`-style membership.
+/// `None` declines (BigInt, NaN, mixed kinds) so the fold never invents a bool.
+fn range_cmp(a: &Scalar, b: &Scalar) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Scalar::Int(x), Scalar::Int(y)) => Some(x.cmp(y)),
+        (Scalar::Int(x), Scalar::Float(y)) => cmp_int_float(*x, *y),
+        (Scalar::Float(x), Scalar::Int(y)) => cmp_int_float(*y, *x).map(Ordering::reverse),
+        (Scalar::Float(x), Scalar::Float(y)) => x.partial_cmp(y),
+        (Scalar::Str(x), Scalar::Str(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+        _ => None,
+    }
+}
+
+/// `Range#cover?` / `Range#===` (and the numeric `include?` / `member?`
+/// shortcut) over pinned scalars.
+fn fold_range_membership(r: &RangeScalar, arg: &Scalar, method: &str) -> FoldOutcome {
+    let include_family = matches!(method, "include?" | "member?");
+    let numeric_range = matches!(
+        r.begin().or(r.end()),
+        Some(Scalar::Int(_) | Scalar::Float(_) | Scalar::BigInt(_))
+    );
+    let string_range = matches!(r.begin().or(r.end()), Some(Scalar::Str(_) | Scalar::BrokenStr(_)));
+    if !numeric_range && !string_range {
+        return FoldOutcome::Declined;
+    }
+    if numeric_range {
+        if include_family && !matches!(arg, Scalar::Int(_) | Scalar::Float(_)) {
+            // Ruby's numeric Range#include? answers false for a non-numeric
+            // argument through cover?; keep only the pinned numeric case.
+            return match arg {
+                Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil => {
+                    FoldOutcome::Value(Scalar::Bool(false))
+                }
+                _ => FoldOutcome::Declined,
+            };
+        }
+        let is_numeric_arg = matches!(arg, Scalar::Int(_) | Scalar::Float(_));
+        if !is_numeric_arg {
+            return match arg {
+                Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_) | Scalar::Bool(_) | Scalar::Nil => {
+                    FoldOutcome::Value(Scalar::Bool(false))
+                }
+                _ => FoldOutcome::Declined,
+            };
+        }
+        let above_begin = match r.begin() {
+            Some(begin) => match range_cmp(arg, begin) {
+                Some(std::cmp::Ordering::Less) => return FoldOutcome::Value(Scalar::Bool(false)),
+                Some(_) => true,
+                None => return FoldOutcome::Declined,
+            },
+            None => true,
+        };
+        let below_end = match r.end() {
+            Some(end) => match range_cmp(arg, end) {
+                Some(std::cmp::Ordering::Less) => true,
+                Some(std::cmp::Ordering::Equal) => !r.exclude_end(),
+                Some(std::cmp::Ordering::Greater) => false,
+                None => return FoldOutcome::Declined,
+            },
+            None => true,
+        };
+        return FoldOutcome::Value(Scalar::Bool(above_begin && below_end));
+    }
+    // A String range: `cover?` / `===` compare; `include?` enumerates strings
+    // (reference caps enumeration) and stays declined.
+    if include_family {
+        return FoldOutcome::Declined;
+    }
+    if !matches!(arg, Scalar::Str(_)) {
+        return FoldOutcome::Declined;
+    }
+    let above_begin = match r.begin() {
+        Some(begin @ Scalar::Str(_)) => match range_cmp(arg, begin) {
+            Some(std::cmp::Ordering::Less) => return FoldOutcome::Value(Scalar::Bool(false)),
+            Some(_) => true,
+            None => return FoldOutcome::Declined,
+        },
+        _ => return FoldOutcome::Declined,
+    };
+    let below_end = match r.end() {
+        Some(end @ Scalar::Str(_)) => match range_cmp(arg, end) {
+            Some(std::cmp::Ordering::Less) => true,
+            Some(std::cmp::Ordering::Equal) => !r.exclude_end(),
+            Some(std::cmp::Ordering::Greater) => false,
+            None => return FoldOutcome::Declined,
+        },
+        None => true,
+        _ => return FoldOutcome::Declined,
+    };
+    FoldOutcome::Value(Scalar::Bool(above_begin && below_end))
+}
+
+/// Whether an integer range's size scalar is zero (empty / reversed).
+fn range_size_is_zero(size: &Scalar) -> bool {
+    matches!(size, Scalar::Int(0))
+}
+
+/// A non-negative size scalar as an `i64` when it is at most `limit`.
+fn range_size_at_most(size: &Scalar, limit: i64) -> Option<i64> {
+    match size {
+        Scalar::Int(n) if *n >= 0 && *n <= limit => Some(*n),
+        _ => None,
+    }
+}
+
+/// The `n` elements of an integer range for `first(n)` / `last(n)` / `take(n)`
+/// / `min(n)` / `max(n)`, capped at [`RANGE_TO_A_LIMIT`]. Endpoints may be
+/// arbitrary-width Ruby Integers (`Int` / `BigInt`).
+fn fold_range_take(r: &RangeScalar, method: &str, count: i64) -> FoldOutcome {
+    let (Some(begin), Some(end)) = (r.begin(), r.end()) else {
+        return FoldOutcome::Declined;
+    };
+    if !is_int_endpoint(begin) || !is_int_endpoint(end) || count < 0 {
+        return FoldOutcome::Declined;
+    }
+    let Some(size) = range_int_size(r) else {
+        return FoldOutcome::Declined;
+    };
+    let take = match int_scalar_cmp(&size, &Scalar::Int(count)) {
+        Some(std::cmp::Ordering::Less) => match range_size_at_most(&size, count) {
+            Some(n) => n,
+            None => return FoldOutcome::Declined,
+        },
+        _ => count,
+    };
+    if i128::from(take) > RANGE_TO_A_LIMIT {
+        return FoldOutcome::Declined;
+    }
+    let last_included = if r.exclude_end() {
+        match int_scalar_add_small(end, -1) {
+            Some(v) => v,
+            None => return FoldOutcome::Declined,
+        }
+    } else {
+        end.clone()
+    };
+    let values: Option<Vec<Scalar>> = match method {
+        "first" | "take" | "min" => (0..take)
+            .map(|offset| int_scalar_add_small(begin, offset))
+            .collect(),
+        "last" => {
+            let offset = match int_scalar_add_small(&size, -take) {
+                Some(v) => v,
+                None => return FoldOutcome::Declined,
+            };
+            let start = match int_scalar_add(begin, &offset) {
+                Some(v) => v,
+                None => return FoldOutcome::Declined,
+            };
+            (0..take)
+                .map(|offset| int_scalar_add_small(&start, offset))
+                .collect()
+        }
+        "max" => {
+            // `range.last(count).reverse` — descending from the last element.
+            (0..take)
+                .map(|offset| int_scalar_add_small(&last_included, -offset))
+                .collect()
+        }
+        _ => return FoldOutcome::Declined,
+    };
+    match values {
+        Some(values) => FoldOutcome::Tuple(values),
+        None => FoldOutcome::Declined,
+    }
+}
+
+/// The reference's `try_fold_range_constant_unary` arm: only a single
+/// `Constant<Range>` with BOTH endpoints Ruby Integers (`Int` / `BigInt`).
+fn fold_range_int_unary(r: &RangeScalar, method: &str) -> Option<FoldOutcome> {
+    let (Some(begin), Some(end)) = (r.begin(), r.end()) else {
+        return None;
+    };
+    if !is_int_endpoint(begin) || !is_int_endpoint(end) {
+        return None;
+    }
+    match method {
+        "first" => Some(FoldOutcome::Value(begin.clone())),
+        "last" => Some(FoldOutcome::Value(end.clone())),
+        "min" => {
+            let size = range_int_size(r)?;
+            Some(FoldOutcome::Value(if range_size_is_zero(&size) {
+                Scalar::Nil
+            } else {
+                begin.clone()
+            }))
+        }
+        "max" => {
+            let size = range_int_size(r)?;
+            if range_size_is_zero(&size) {
+                return Some(FoldOutcome::Value(Scalar::Nil));
+            }
+            let max = if r.exclude_end() {
+                int_scalar_add_small(end, -1)?
+            } else {
+                end.clone()
+            };
+            Some(FoldOutcome::Value(max))
+        }
+        "count" | "size" | "length" => Some(FoldOutcome::Value(range_int_size(r)?)),
+        "to_a" | "entries" => {
+            let size = range_int_size(r)?;
+            let Some(n) = range_size_at_most(&size, RANGE_TO_A_LIMIT as i64) else {
+                return Some(FoldOutcome::Declined);
+            };
+            let values: Option<Vec<Scalar>> = (0..n)
+                .map(|offset| int_scalar_add_small(begin, offset))
+                .collect();
+            Some(match values {
+                Some(values) => FoldOutcome::Tuple(values),
+                None => FoldOutcome::Declined,
+            })
+        }
+        "minmax" => {
+            let size = range_int_size(r)?;
+            if range_size_is_zero(&size) {
+                return Some(FoldOutcome::Tuple(vec![Scalar::Nil, Scalar::Nil]));
+            }
+            let max = if r.exclude_end() {
+                int_scalar_add_small(end, -1)?
+            } else {
+                end.clone()
+            };
+            Some(FoldOutcome::Tuple(vec![begin.clone(), max]))
+        }
+        "sum" => {
+            let size = range_int_size(r)?;
+            if range_size_is_zero(&size) {
+                return Some(FoldOutcome::Value(Scalar::Int(0)));
+            }
+            let last = if r.exclude_end() {
+                int_scalar_add_small(end, -1)?
+            } else {
+                end.clone()
+            };
+            let pair = int_scalar_add(begin, &last)?;
+            let (p_neg, p_mag) = int_operand_chunks(&pair)?;
+            let (s_neg, s_mag) = int_operand_chunks(&size)?;
+            let product = chunks_mul(&p_mag, &s_mag);
+            let product = chunks_div_small(&product, 2);
+            let negative = p_neg != s_neg && !chunks_is_zero(&product);
+            Some(big_scalar(chunks_to_decimal(negative, &product)))
+        }
+        _ => None,
+    }
+}
+
+/// The reference's `Constant<Range>` folds (`constant_folding.rb` range
+/// projections + the `range.yml` catalog leaf methods). Every branch declines
+/// on anything Ruby would raise or the reference does not fold.
+fn fold_range(r: &RangeScalar, method: &str, args: &[Scalar]) -> FoldOutcome {
+    let both_int = matches!(
+        (r.begin(), r.end()),
+        (Some(begin), Some(end)) if is_int_endpoint(begin) && is_int_endpoint(end)
+    );
+    if both_int {
+        match (method, args) {
+            (
+                "to_a" | "entries" | "first" | "last" | "min" | "max" | "count" | "size" | "length"
+                | "minmax" | "sum",
+                [],
+            ) => {
+                if let Some(outcome) = fold_range_int_unary(r, method) {
+                    return outcome;
+                }
+            }
+            ("first" | "last" | "min" | "max" | "take", [Scalar::Int(count)]) => {
+                return fold_range_take(r, method, *count);
+            }
+            _ => {}
+        }
+    }
+    match (method, args) {
+        ("begin", []) => {
+            FoldOutcome::Value(r.begin().cloned().unwrap_or(Scalar::Nil))
+        }
+        ("end", []) => FoldOutcome::Value(r.end().cloned().unwrap_or(Scalar::Nil)),
+        ("exclude_end?", []) => FoldOutcome::Value(Scalar::Bool(r.exclude_end())),
+        ("to_s", []) => {
+            let broken = [r.begin(), r.end()]
+                .into_iter()
+                .flatten()
+                .any(|s| matches!(s, Scalar::BrokenStr(_)));
+            if broken {
+                FoldOutcome::Declined
+            } else {
+                FoldOutcome::Value(Scalar::Str(range_to_s(r)))
+            }
+        }
+        ("cover?" | "===" | "include?" | "member?", [arg]) => {
+            fold_range_membership(r, arg, method)
+        }
+        ("size", []) => match range_size_scalar(r) {
+            Some(value) => range_catalog_result(value),
+            None => FoldOutcome::Declined,
+        },
+        _ => FoldOutcome::Declined,
+    }
+}
+
 // --- Bool -------------------------------------------------------------------
 
 fn fold_bool(a: bool, method: &str, args: &[Scalar]) -> Option<Scalar> {
@@ -3065,6 +3614,9 @@ fn fold_str(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
         ("+@" | "-@" | "to_s" | "to_str", []) => {
             return Some(Scalar::Str(a.to_string()))
         }
+        // `String#to_sym` / `#intern` (reference `STRING_UNARY`): pure read of
+        // the literal's text, pinned as a Symbol.
+        ("to_sym" | "intern", []) => return Some(Scalar::Sym(a.to_string())),
         ("empty?", []) => return Some(Scalar::Bool(a.is_empty())),
         ("upcase", []) if a.is_ascii() => return Some(Scalar::Str(a.to_ascii_uppercase())),
         ("downcase", []) if a.is_ascii() => return Some(Scalar::Str(a.to_ascii_lowercase())),
@@ -3097,6 +3649,65 @@ fn fold_str(a: &str, method: &str, args: &[Scalar]) -> Option<Scalar> {
         ) => fold_str_lookup(a, method, args),
         _ => None,
     }
+}
+
+/// `Constant<String>#split` — the reference's `lift_array_result` lifts the
+/// Ruby Array to a `Tuple[Constant<String>…]`, capped at
+/// `STRING_ARRAY_LIFT_LIMIT` (32). Only the no-arg and single-String-argument
+/// forms fold (the reference's unary/binary arities).
+fn fold_str_split(a: &str, args: &[Scalar]) -> FoldOutcome {
+    const STRING_ARRAY_LIFT_LIMIT: usize = 32;
+    let parts: Vec<&str> = match args {
+        [] => split_ascii_whitespace(a),
+        [Scalar::Str(sep)] => {
+            if sep == " " {
+                split_ascii_whitespace(a)
+            } else if sep.is_empty() {
+                a.char_indices().map(|(i, c)| &a[i..i + c.len_utf8()]).collect()
+            } else {
+                let mut out: Vec<&str> = Vec::new();
+                let mut start = 0;
+                while let Some(pos) = a[start..].find(sep.as_str()) {
+                    let end = start + pos;
+                    out.push(&a[start..end]);
+                    start = end + sep.len();
+                }
+                if start <= a.len() {
+                    out.push(&a[start..]);
+                }
+                // Ruby's default limit 0 strips trailing empty fields.
+                while out.last().is_some_and(|part| part.is_empty()) {
+                    out.pop();
+                }
+                out
+            }
+        }
+        _ => return FoldOutcome::Declined,
+    };
+    if parts.len() > STRING_ARRAY_LIFT_LIMIT {
+        return FoldOutcome::Declined;
+    }
+    FoldOutcome::Tuple(parts.into_iter().map(|p| Scalar::Str(p.to_string())).collect())
+}
+
+/// Ruby's default `String#split` / `split(" ")`: skip leading whitespace,
+/// split on runs of ASCII whitespace, drop trailing empties.
+fn split_ascii_whitespace(a: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, b) in a.bytes().enumerate() {
+        if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            if let Some(s) = start.take() {
+                out.push(&a[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push(&a[s..]);
+    }
+    out
 }
 
 /// String folds on a broken-UTF-8 literal ([`Scalar::BrokenStr`],
@@ -3946,6 +4557,44 @@ mod tests {
 
     /// Issue #121 step 1 — every expectation is the pinned reference's measured
     /// fold (and plain Ruby's answer).
+    /// rigor-rs#1321: `String#split` lifts to a `Tuple[Constant<String>…]`
+    /// (no-arg whitespace, single-space awk split, empty separator, literal
+    /// separator with trailing-empty removal), `String#to_sym` pins the
+    /// symbol, and the 32-element lift cap declines.
+    #[test]
+    fn folds_string_split_and_to_sym_1321() {
+        let s = |v: &str| Scalar::Str(v.into());
+        let split = |src: &str, args: &[Scalar]| fold_outcome(&s(src), "split", args);
+        assert_eq!(split("a b", &[]), FoldOutcome::Tuple(vec![s("a"), s("b")]));
+        assert_eq!(split(" a  b ", &[]), FoldOutcome::Tuple(vec![s("a"), s("b")]));
+        assert_eq!(split("", &[]), FoldOutcome::Tuple(vec![]));
+        assert_eq!(
+            split("a,b,", &[s(",")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b")])
+        );
+        assert_eq!(
+            split(" a b ", &[s(" ")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b")])
+        );
+        assert_eq!(
+            split("abc", &[s("")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b"), s("c")])
+        );
+        assert_eq!(
+            split("a-b", &[s("-")]),
+            FoldOutcome::Tuple(vec![s("a"), s("b")])
+        );
+        // The reference's `STRING_ARRAY_LIFT_LIMIT` is 32 elements.
+        let long = std::iter::repeat_n("a", 33).collect::<Vec<_>>().join(" ");
+        assert_eq!(split(&long, &[]), FoldOutcome::Declined);
+        // Two arguments (limit form) are outside the reference's binary arity.
+        assert_eq!(split("a,b", &[s(","), Scalar::Int(2)]), FoldOutcome::Declined);
+        assert_eq!(
+            fold_outcome(&s("a"), "to_sym", &[]),
+            FoldOutcome::Value(Scalar::Sym("a".into()))
+        );
+    }
+
     #[test]
     fn folds_string_lookups() {
         let s = |v: &str| Scalar::Str(v.into());
@@ -4401,6 +5050,126 @@ mod tests {
         assert_eq!(scalar_class(&Scalar::Str("x".into())), "String");
         assert_eq!(scalar_class(&Scalar::Bool(true)), "TrueClass");
         assert_eq!(scalar_class(&Scalar::Nil), "NilClass");
+        assert_eq!(
+            scalar_class(&Scalar::Range(
+                RangeScalar::new(Some(Scalar::Int(1)), Some(Scalar::Int(2)), false).unwrap()
+            )),
+            "Range"
+        );
+    }
+
+    #[test]
+    fn folds_static_range_endpoint_and_projection_methods() {
+        let range = |b: Option<Scalar>, e: Option<Scalar>, exclude: bool| {
+            Scalar::Range(RangeScalar::new(b, e, exclude).unwrap())
+        };
+        let r = range(Some(Scalar::Int(1)), Some(Scalar::Int(3)), false);
+        let i = Scalar::Int;
+        assert_eq!(fold(&r, "begin", &[]), Some(i(1)));
+        assert_eq!(fold(&r, "end", &[]), Some(i(3)));
+        assert_eq!(fold(&r, "exclude_end?", &[]), Some(Scalar::Bool(false)));
+        assert_eq!(fold(&r, "size", &[]), Some(i(3)));
+        assert_eq!(fold(&r, "count", &[]), Some(i(3)));
+        assert_eq!(fold(&r, "length", &[]), Some(i(3)));
+        assert_eq!(fold(&r, "to_s", &[]), Some(Scalar::Str("1..3".into())));
+        assert_eq!(
+            fold_outcome(&r, "to_a", &[]),
+            FoldOutcome::Tuple(vec![i(1), i(2), i(3)])
+        );
+        assert_eq!(fold(&r, "first", &[]), Some(i(1)));
+        assert_eq!(fold(&r, "last", &[]), Some(i(3)));
+        assert_eq!(fold(&r, "min", &[]), Some(i(1)));
+        assert_eq!(fold(&r, "max", &[]), Some(i(3)));
+        assert_eq!(fold(&r, "sum", &[]), Some(i(6)));
+        assert_eq!(
+            fold_outcome(&r, "minmax", &[]),
+            FoldOutcome::Tuple(vec![i(1), i(3)])
+        );
+        assert_eq!(
+            fold_outcome(&r, "first", &[i(2)]),
+            FoldOutcome::Tuple(vec![i(1), i(2)])
+        );
+        assert_eq!(
+            fold_outcome(&r, "last", &[i(2)]),
+            FoldOutcome::Tuple(vec![i(2), i(3)])
+        );
+        assert_eq!(
+            fold_outcome(&r, "max", &[i(2)]),
+            FoldOutcome::Tuple(vec![i(3), i(2)])
+        );
+        assert_eq!(fold(&r, "cover?", &[i(2)]), Some(Scalar::Bool(true)));
+        assert_eq!(fold(&r, "cover?", &[i(4)]), Some(Scalar::Bool(false)));
+        assert_eq!(fold(&r, "include?", &[i(3)]), Some(Scalar::Bool(true)));
+        assert_eq!(fold(&r, "===", &[i(0)]), Some(Scalar::Bool(false)));
+
+        let exclusive = range(Some(Scalar::Int(1)), Some(Scalar::Int(3)), true);
+        assert_eq!(fold(&exclusive, "max", &[]), Some(i(2)));
+        assert_eq!(fold(&exclusive, "last", &[]), Some(i(3)));
+        assert_eq!(
+            fold_outcome(&exclusive, "to_a", &[]),
+            FoldOutcome::Tuple(vec![i(1), i(2)])
+        );
+        assert_eq!(fold(&exclusive, "cover?", &[i(3)]), Some(Scalar::Bool(false)));
+
+        let string_range = range(
+            Some(Scalar::Str("a".into())),
+            Some(Scalar::Str("c".into())),
+            false,
+        );
+        assert_eq!(fold(&string_range, "to_s", &[]), Some(Scalar::Str("a..c".into())));
+        assert_eq!(fold(&string_range, "cover?", &[Scalar::Str("b".into())]), Some(Scalar::Bool(true)));
+        assert_eq!(fold(&string_range, "include?", &[Scalar::Str("b".into())]), None);
+
+        let endless = range(Some(Scalar::Int(1)), None, false);
+        assert_eq!(fold(&endless, "end", &[]), Some(Scalar::Nil));
+        assert_eq!(fold(&endless, "size", &[]), Some(Scalar::Float(f64::INFINITY)));
+        assert_eq!(fold(&endless, "last", &[]), None);
+
+        // Empty / reversed ranges and caps.
+        let reversed = range(Some(Scalar::Int(5)), Some(Scalar::Int(1)), false);
+        assert_eq!(fold(&reversed, "min", &[]), Some(Scalar::Nil));
+        assert_eq!(
+            fold_outcome(&reversed, "to_a", &[]),
+            FoldOutcome::Tuple(vec![])
+        );
+        assert_eq!(
+            fold(
+                &range(Some(Scalar::Int(1)), Some(Scalar::Int(100)), false),
+                "to_a",
+                &[]
+            ),
+            None
+        );
+        // rigor-rs#1259 — numeric endpoint shapes beyond i64 ints.
+        let float_end = range(Some(Scalar::Int(1)), Some(Scalar::Float(2.5)), false);
+        assert_eq!(fold(&float_end, "size", &[]), Some(i(2)));
+        assert_eq!(fold(&float_end, "count", &[]), None);
+        let infinite_end = range(
+            Some(Scalar::Int(1)),
+            Some(Scalar::Float(f64::INFINITY)),
+            false,
+        );
+        assert_eq!(
+            fold(&infinite_end, "size", &[]),
+            Some(Scalar::Float(f64::INFINITY))
+        );
+        let big_end = range(
+            Some(Scalar::Int(0)),
+            Some(Scalar::BigInt("18446744073709551616".into())),
+            false,
+        );
+        assert_eq!(
+            fold(&big_end, "size", &[]),
+            Some(Scalar::BigInt("18446744073709551617".into()))
+        );
+        assert_eq!(
+            fold(&big_end, "count", &[]),
+            Some(Scalar::BigInt("18446744073709551617".into()))
+        );
+        let float_begin = range(Some(Scalar::Float(1.0)), Some(Scalar::Float(2.0)), false);
+        assert_eq!(fold(&float_begin, "size", &[]), None);
+        // An unbuildable range never constructs a `RangeScalar`.
+        assert!(RangeScalar::new(Some(Scalar::Int(1)), Some(Scalar::Str("a".into())), false).is_none());
     }
 }
 

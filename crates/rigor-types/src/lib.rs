@@ -29,7 +29,7 @@ pub use display::{
 pub use interner::Interner;
 pub use relations::{consistent, subtype};
 pub use ty::{
-    ClassId, HktUri, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId,
+    ClassId, HktUri, RangeScalar, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId,
 };
 
 #[cfg(test)]

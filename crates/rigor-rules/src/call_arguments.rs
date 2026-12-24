@@ -69,19 +69,56 @@ pub(crate) fn check_wrong_arity(
 
     let recv_ty = typer.type_of(ast, receiver, env, interner);
 
-    // Resolve the receiver's class; `None` => Dynamic/unknown => silent.
-    let class_name = index.class_name_of(interner, recv_ty)?;
-    if !index.knows_class(class_name) {
+    // Resolve the receiver's class; `None` => Dynamic/unknown => silent. Use
+    // the shared concrete-class resolver so project `sig/` classes (which live
+    // in the source index's class-id table, not `CORE_CLASSES`) are arity-checked
+    // too (rigor-rs#1302).
+    let source = typer.source();
+    let class_name = concrete_class_name(interner, index, source, recv_ty)?;
+    let bare = strip_root(&class_name);
+
+    // The reference's `rbs_class_known?` reads the isolated RBS registry; the
+    // short-key map merges every same-leaf declaration (`Status` collides with
+    // `Process::Status`, `Node` with `RubyVM::AbstractSyntaxTree::Node`, …), so
+    // only a qualified-registry hit is a real RBS signature to check.
+    if !index.knows_qualified_class(bare) {
         return None;
     }
+
+    // Reference `wrong_arity_diagnostic` receiver gates:
+    // - `unenumerable_receiver_shape?`: generic metaclasses (`Class`/`Module`)
+    //   and an instance-side mixin module receiver have no enumerable surface;
+    // - `trustworthy_signature` / `unauthoritative_inherited_signature?`: on an
+    //   open receiver only a signature the class itself declares is trusted;
+    // - `inferred_signature?`: a fully defaulted rbs-inline skeleton is not an
+    //   authored parameter contract.
+    if crate::call_receiver::unenumerable_metaclass_receiver(bare) {
+        return None;
+    }
+    if matches!(interner.get(recv_ty), Type::Nominal { .. })
+        && index.is_qualified_module(bare)
+    {
+        return None;
+    }
+    if unbounded_receiver_surface(index, source, &class_name)
+        && index
+            .declaring_ancestor(bare, method)
+            .is_none_or(|owner| strip_root(owner) != bare)
+    {
+        return None;
+    }
+    if index.method_has_inferred_signature(&class_name, method) {
+        return None;
+    }
+
     // Only check arity for a method the class actually defines — otherwise the
     // undefined-method rule owns this call site (no double-emit).
-    if !index.class_has_method(class_name, method) {
+    if !index.qualified_class_has_method(bare, method) {
         return None;
     }
 
     // A known arity envelope is required — never guess on an unmodeled method.
-    let (min, max) = index.method_arity(class_name, method)?;
+    let (min, max) = index.method_arity(&class_name, method)?;
 
     let given = args.len();
     let too_few = given < min;
@@ -183,6 +220,7 @@ fn is_faithful_param(t: &RetainedParamType) -> bool {
         RetainedParamType::Optional(inner) => is_faithful_param(inner),
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
+        | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => false,
     }
@@ -195,6 +233,16 @@ fn is_faithful_param(t: &RetainedParamType) -> bool {
 /// leaves keep the verbatim written form, which coincides with `to_s` for the
 /// base types and literals that dominate it.
 fn render_tos(t: &RetainedParamType) -> String {
+    render_tos_level(t, 0)
+}
+
+/// `RBS::Types::*#to_s(level)` precedence: `Union#to_s(level)` parenthesises
+/// itself above level 0 (and renders intersection members at level ≥ 1),
+/// `Intersection#to_s(level)` renders members at level 2 and parenthesises
+/// itself above level 0, and `Optional#to_s` renders its inner type at level
+/// one. This is what makes `Array[(Nd | String) & Mx]` print its union member
+/// with parentheses (rigor-rs#1351).
+fn render_tos_level(t: &RetainedParamType, level: usize) -> String {
     match t {
         RetainedParamType::ClassInstance(name, args)
         | RetainedParamType::Alias(name, args) => {
@@ -221,18 +269,42 @@ fn render_tos(t: &RetainedParamType) -> String {
             }
         }
         RetainedParamType::Variable(name) => name.to_string(),
-        RetainedParamType::Union(members) => members
-            .iter()
-            .map(render_tos)
-            .collect::<Vec<_>>()
-            .join(" | "),
+        RetainedParamType::Union(members) => {
+            let strs: Vec<String> = members
+                .iter()
+                .map(|m| match m {
+                    RetainedParamType::Intersection(_) => {
+                        render_tos_level(m, level.max(1))
+                    }
+                    _ => render_tos_level(m, 0),
+                })
+                .collect();
+            let joined = strs.join(" | ");
+            if level > 0 {
+                format!("({joined})")
+            } else {
+                joined
+            }
+        }
+        RetainedParamType::Intersection(members) => {
+            let strs: Vec<String> = members
+                .iter()
+                .map(|m| render_tos_level(m, 2))
+                .collect();
+            let joined = strs.join(" & ");
+            if level > 0 {
+                format!("({joined})")
+            } else {
+                joined
+            }
+        }
         RetainedParamType::Optional(inner) => match inner.as_ref() {
-            // RBS `Optional#to_s`: a union or proc inner parenthesises —
-            // `(A | B)?`, `(^() -> T)?`; every other shape is `T?` flat
-            // (`:sym?`, `::Set[::String]?`, `untyped?`).
-            RetainedParamType::Union(_) => format!("({})?", render_tos(inner)),
+            // RBS `Optional#to_s`: a union or intersection inner parenthesises
+            // through `to_s(1)` — `(A | B)?`, `(A & B)?`; a proc inner
+            // parenthesises; every other shape is `T?` flat (`:sym?`,
+            // `::Set[::String]?`, `untyped?`).
             RetainedParamType::Other(s) if s.starts_with('^') => format!("({s})?"),
-            _ => format!("{}?", render_tos(inner)),
+            _ => format!("{}?", render_tos_level(inner, 1)),
         },
         // rbs `Tuple#to_s` keeps spaces inside the brackets: `[ A, B ]`.
         RetainedParamType::Tuple(members) if members.is_empty() => "[]".to_string(),
@@ -304,6 +376,13 @@ fn render_describe(t: &RetainedParamType, index: &CoreIndex, depth: usize) -> St
             describe_union_members(t, index, depth, &mut members);
             union_describe(members)
         }
+        // `translate_intersection` reads the first member that is neither
+        // `Dynamic[top]` nor `top`; none degrades to `Dynamic[top]`.
+        RetainedParamType::Intersection(members) => members
+            .iter()
+            .map(|m| render_describe(m, index, depth))
+            .find(|d| d != "Dynamic[top]" && d != "top")
+            .unwrap_or_else(|| "Dynamic[top]".to_string()),
         RetainedParamType::Tuple(members) => format!(
             "[{}]",
             members
@@ -504,6 +583,7 @@ fn stub_typed_param(index: &CoreIndex, param: &RetainedParamType, depth: usize) 
         }
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
+        | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => false,
     }
@@ -634,6 +714,7 @@ fn translated_param_accepts_depth(
         // are modeled rather than borrowing the multi-overload class walk.
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
+        | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
         | RetainedParamType::Other(_) => true,
     }
@@ -875,7 +956,7 @@ pub(crate) fn check_argument_type_mismatch(
             } else {
                 index.singleton_method_overloads(name, method)?
             };
-            (name.to_string(), ov.to_vec())
+            (name.to_string(), ov)
         } else {
             let name = concrete_class_name(interner, index, source, recv_ty)?;
             let qualified = is_qualified(&name);

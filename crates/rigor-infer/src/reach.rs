@@ -345,6 +345,16 @@ impl<'i> Typer<'i> {
                 if folding::sidecar_blows_up(method, &arg_scalars) {
                     return None;
                 }
+                // rigor-rs#1347: `nil?` on a non-nil scalar whose class failed
+                // to build reads `Dynamic[top]` on the reference; only the
+                // `NIL_UNARY` constant fold on a nil literal survives.
+                if method == "nil?"
+                    && arg_scalars.is_empty()
+                    && !matches!(recv_scalar, Scalar::Nil)
+                    && self.index.instance_receiver_failed(folding::scalar_class(&recv_scalar))
+                {
+                    return None;
+                }
                 folding::fold(&recv_scalar, method, &arg_scalars)
             }
             _ => None,
@@ -973,6 +983,21 @@ impl<'i> Typer<'i> {
     /// whole test: `@a, @b = "s", 1` IS collected by the reference
     /// (`record_multi_write_ivars`, row i5 fires) and the arena's
     /// `MultiTarget::Ignored` carries no name to match.
+    /// Whether the class-level ivar writes for `name` at `use_span` are all
+    /// precise (no `Dynamic` contributor) — the `.class` receiver proof
+    /// (rigor-rs#1311): `@x = "s"` in `initialize` is typed on the reference,
+    /// so `@x.class` is a truthy Class object, while an unknown/untyped write
+    /// stays `Dynamic`.
+    pub(crate) fn ivar_reach_is_typed(
+        &self,
+        ast: &LoweredAst,
+        name: &str,
+        use_span: rigor_parse::Span,
+    ) -> bool {
+        let reach = self.ivar_reach(ast, name, use_span, &mut Vec::new());
+        reach.precise && !reach.untyped
+    }
+
     fn ivar_reach(
         &self,
         ast: &LoweredAst,

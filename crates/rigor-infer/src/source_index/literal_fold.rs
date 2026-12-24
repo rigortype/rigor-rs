@@ -1,7 +1,7 @@
 //! ADR-0038 interprocedural literal-tail fold: the Pass-4a tail capture (issue #113), the Pass-4b
 //! fold with its overridable degrade (#94), and its lookups.
 
-use rigor_index::CoreIndex;
+use rigor_index::{CoreIndex, RbsConcreteReturn, RbsConstantShape};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -49,9 +49,10 @@ pub(crate) enum FoldExpr {
     /// The seven scalar literal shapes (`StringLit` / `IntegerLit` / `FloatLit` /
     /// `SymbolLit` / `NilLit` / `TrueLit` / `FalseLit`), already converted.
     Scalar(Scalar),
-    /// A block-free implicit-self call (`read_only?`). Args are deliberately NOT
-    /// captured: the fold is param-INDEPENDENT and never looked at them.
-    SelfCall { method: String },
+    /// A block-free implicit-self call (`read_only?`). The call's positional
+    /// argument COUNT is captured for the binding check; argument values are
+    /// deliberately not: the fold is param-INDEPENDENT.
+    SelfCall { method: String, arg_count: Option<usize> },
     /// A block-free, arg-free call on a non-empty `ConstantRead` receiver
     /// (`Gitlab::Database.read_only?`) — an OWN-CLASS singleton project call.
     /// `owner` already has the `::` prefix stripped, exactly as `fold_expr` did.
@@ -79,11 +80,46 @@ pub(crate) enum FoldExpr {
 /// class name alone would serve stale answers across keystrokes).
 pub(crate) type AncestorClosures = HashMap<String, HashSet<String>>;
 
+/// What an RBS surface answers for an instance call that shadows a project
+/// body (rigor-rs#1113 / #1241). `Dynamic` keeps the silent decline; `Return`
+/// carries the concrete, non-nilable RBS return the reference types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RbsInstanceAnswer {
+    Dynamic,
+    Return(RbsConcreteReturn),
+}
+
+/// The answer an implicit-self call resolves to: either the project body's
+/// literal fold, or the RBS return that answers ahead of it (rigor-rs#1241).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImplicitSelfAnswer {
+    Literal(Scalar),
+    Rbs(RbsConcreteReturn),
+}
+
 /// Whether `name` is declared by the loaded RBS (core, gems or project `sig/`).
 pub(crate) fn rbs_known(core: &CoreIndex, name: &str) -> bool {
     core.knows_toplevel_class(name)
         || core.knows_qualified_class(name)
         || core.is_qualified_project_sig_class(name)
+}
+
+/// The positional argument count a call site contributes to the fold's
+/// binding check, or `None` when the correspondence is unknown (`*xs`,
+/// `**kw`): the reference binds such a call without positional
+/// correspondence. A literal empty `**{}` tail is no argument at all.
+pub(crate) fn positional_arg_count(
+    literal_empty_double_splat_tail: bool,
+    unknown_correspondence: bool,
+    arg_len: usize,
+) -> Option<usize> {
+    if unknown_correspondence {
+        None
+    } else if literal_empty_double_splat_tail {
+        Some(arg_len.saturating_sub(1))
+    } else {
+        Some(arg_len)
+    }
 }
 
 impl SourceIndex {
@@ -99,6 +135,42 @@ impl SourceIndex {
         self.literal_returns
             .get(&(owner.to_string(), method.to_string(), DefKind::Singleton))
             .cloned()
+    }
+
+    /// [`Self::const_singleton_literal`] for a call site with `arg_count`
+    /// positional arguments: declines where the folded `def` cannot bind them
+    /// (a missing required argument types `Dynamic` on the reference).
+    pub fn const_singleton_literal_for_call(
+        &self,
+        receiver_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+    ) -> Option<Scalar> {
+        let owner = receiver_name.strip_prefix("::").unwrap_or(receiver_name);
+        if let Some(arg_count) = arg_count {
+            if !self.fold_arity_ok(owner, method, DefKind::Singleton, arg_count) {
+                return None;
+            }
+        }
+        self.const_singleton_literal(receiver_name, method)
+    }
+
+    /// Whether the site that supplied the folded value of `(owner, method,
+    /// kind)` accepts `arg_count` positional arguments.
+    pub(crate) fn fold_arity_ok(
+        &self,
+        owner: &str,
+        method: &str,
+        kind: DefKind,
+        arg_count: usize,
+    ) -> bool {
+        let Some((lo, hi)) = self
+            .fold_arities
+            .get(&(owner.to_string(), method.to_string(), kind))
+        else {
+            return true;
+        };
+        arg_count >= *lo && arg_count <= *hi
     }
 
     /// ADR-0038 interprocedural literal-tail fold — the folded scalar literal an
@@ -117,6 +189,55 @@ impl SourceIndex {
         self_kind: DefKind,
         method: &str,
     ) -> Option<Scalar> {
+        match self.implicit_self_answer(core, self_qual, self_kind, method)? {
+            ImplicitSelfAnswer::Literal(scalar) => Some(scalar),
+            ImplicitSelfAnswer::Rbs(_) => None,
+        }
+    }
+
+    /// The implicit-self call's answer: the project body's literal fold, or
+    /// the RBS return where an RBS declaration answers ahead of it
+    /// (rigor-rs#1113 / #1241).
+    pub fn implicit_self_answer(
+        &self,
+        core: &CoreIndex,
+        self_qual: &str,
+        self_kind: DefKind,
+        method: &str,
+    ) -> Option<ImplicitSelfAnswer> {
+        self.implicit_self_answer_for(core, self_qual, self_kind, method, Some(0), false)
+    }
+
+    /// Call-shape-aware twin of [`Self::implicit_self_answer`]
+    /// (rigor-rs#1258): overload selection for the RBS return's truthiness
+    /// reads the call's positional arity and block shape.
+    pub fn implicit_self_answer_for(
+        &self,
+        core: &CoreIndex,
+        self_qual: &str,
+        self_kind: DefKind,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<ImplicitSelfAnswer> {
+        self.implicit_self_answer_for_call(
+            core, self_qual, self_kind, method, arg_count, has_block, None,
+        )
+    }
+
+    /// Argument-type-aware twin of [`Self::implicit_self_answer_for`]
+    /// (rigor-rs#1311).
+    #[allow(clippy::too_many_arguments)]
+    pub fn implicit_self_answer_for_call(
+        &self,
+        core: &CoreIndex,
+        self_qual: &str,
+        self_kind: DefKind,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<ImplicitSelfAnswer> {
         // A patch on the receiver's walk BETWEEN `self_qual` and the
         // resolved `owner` answers ahead of the def (the reference walks
         // from the receiver, not the definer); the fold key's own check
@@ -130,20 +251,89 @@ impl SourceIndex {
         ) {
             return None;
         }
-        let (owner, kind) = match self_kind {
-            DefKind::Singleton => self.resolve_singleton_slot(self_qual, method)?,
-            DefKind::Instance => (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance),
+        let resolved = match self_kind {
+            DefKind::Singleton => self
+                .resolve_singleton_slot(core, self_qual, method)
+                .map(|(owner, kind)| {
+                    let own = owner == self_qual;
+                    (owner, kind, own)
+                }),
+            DefKind::Instance => self
+                .resolve_instance_owner(core, self_qual, method)
+                .map(|owner| {
+                    let own = owner == self_qual;
+                    (owner, DefKind::Instance, own)
+                }),
         };
-        let own_def = owner == self_qual;
-        let scalar = self.literal_returns.get(&(owner, method.to_string(), kind))?;
-        // `Kernel#nil?: () -> false`: a body that agrees keeps its fold.
-        if kind == DefKind::Instance
-            && !(method == "nil?" && *scalar == Scalar::Bool(false))
-            && self.rbs_answers_instance(core, self_qual, method, true, own_def)
-        {
-            return None;
+        // An RBS-declared member with no fold-harvested `def` body (a source
+        // `attr_reader`, or a sig-only method) still answers through the RBS
+        // surface on the receiver's own class (rigor-rs#1311).
+        let (owner, kind, own_def) = match resolved {
+            Some(v) => v,
+            None if !self_qual.is_empty() && rbs_known(core, self_qual) => {
+                let own = match self_kind {
+                    DefKind::Instance => self.project_declares_method(None, self_qual, method),
+                    DefKind::Singleton => self
+                        .singleton_methods
+                        .get(self_qual)
+                        .is_some_and(|m| m.contains(method)),
+                };
+                (self_qual.to_string(), self_kind, own)
+            }
+            None => return None,
+        };
+        // A folded def that cannot bind the call's arguments does not type
+        // the call on the reference (`bind_params_from_call_types`). An
+        // unknown positional correspondence (`*xs`, `**kw`) binds.
+        if let Some(arg_count) = arg_count {
+            if !self.fold_arity_ok(&owner, method, kind, arg_count) {
+                return None;
+            }
         }
-        Some(scalar.clone())
+        let scalar = self.literal_returns.get(&(owner, method.to_string(), kind));
+        if kind == DefKind::Instance {
+            if method == "nil?" {
+                // rigor-rs#1237 owns `nil?`: a body that agrees keeps its fold,
+                // and any RBS answer declines the fold rather than exposing an
+                // RBS return to the nil? dispatch.
+                if scalar == Some(&Scalar::Bool(false)) {
+                    return Some(ImplicitSelfAnswer::Literal(Scalar::Bool(false)));
+                }
+                if self
+                    .rbs_instance_answer_for_call(
+                        core,
+                        self_qual,
+                        method,
+                        true,
+                        own_def,
+                        arg_count,
+                        has_block,
+                        arg_classes,
+                    )
+                    .is_some()
+                {
+                    return None;
+                }
+                return scalar.cloned().map(ImplicitSelfAnswer::Literal);
+            }
+            match self.rbs_instance_answer_for_call(
+                core,
+                self_qual,
+                method,
+                true,
+                own_def,
+                arg_count,
+                has_block,
+                arg_classes,
+            ) {
+                Some(RbsInstanceAnswer::Return(ret)) => {
+                    return Some(ImplicitSelfAnswer::Rbs(ret));
+                }
+                Some(RbsInstanceAnswer::Dynamic) => return None,
+                None => {}
+            }
+        }
+        scalar.cloned().map(ImplicitSelfAnswer::Literal)
     }
 
     /// rigor-rs#1113: whether an RBS declaration answers the instance call
@@ -156,6 +346,9 @@ impl SourceIndex {
     /// * otherwise only the `Object` fallback answers: public methods, or any
     ///   for a `self` receiver, unless a written RBS ancestor declares the name.
     ///   A `def` shadows every other inherited declaration.
+    ///
+    /// rigor-rs#1241: when the answering declaration resolves a concrete,
+    /// non-nilable RBS return, that return is answered instead of `Dynamic`.
     pub fn rbs_answers_instance(
         &self,
         core: &CoreIndex,
@@ -164,22 +357,160 @@ impl SourceIndex {
         self_receiver: bool,
         own_def: bool,
     ) -> bool {
-        // The reference's static refinement answers `__dir__` on any receiver.
+        self.rbs_instance_answer(core, qual, method, self_receiver, own_def)
+            .is_some()
+    }
+
+    pub fn rbs_instance_answer(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+    ) -> Option<RbsInstanceAnswer> {
+        self.rbs_instance_answer_for(core, qual, method, self_receiver, own_def, Some(0), false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rbs_instance_answer_for(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<RbsInstanceAnswer> {
+        self.rbs_instance_answer_for_call(
+            core, qual, method, self_receiver, own_def, arg_count, has_block, None,
+        )
+    }
+
+    /// Argument-type-aware twin of [`Self::rbs_instance_answer_for`]
+    /// (rigor-rs#1311).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rbs_instance_answer_for_call(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsInstanceAnswer> {
+        self.rbs_instance_answer_for_call_with_receiver_args(
+            core,
+            qual,
+            method,
+            self_receiver,
+            own_def,
+            arg_count,
+            has_block,
+            arg_classes,
+            &[],
+        )
+    }
+
+    /// Receiver-type-argument-aware twin of
+    /// [`Self::rbs_instance_answer_for_call`] (rigor-rs#1351): a `Box[top]`
+    /// receiver binds the generic class's type parameters before the RBS
+    /// return is translated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rbs_instance_answer_for_call_with_receiver_args(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+    ) -> Option<RbsInstanceAnswer> {
+        // The reference's static refinement answers `__dir__` on any receiver;
+        // its type is a nilable refinement, so keep the silent Dynamic decline.
         if method == "__dir__" {
-            return true;
+            return Some(RbsInstanceAnswer::Dynamic);
         }
+        let answer_for = |definer: &str| {
+            match core.concrete_instance_return_for_call_with_receiver_args(
+                definer,
+                method,
+                arg_count,
+                has_block,
+                arg_classes,
+                receiver_type_args,
+            ) {
+                Some(ret) => RbsInstanceAnswer::Return(ret),
+                None => RbsInstanceAnswer::Dynamic,
+            }
+        };
         if rbs_known(core, qual) {
+            // A class whose RBS definition does not build has no signature
+            // surface on the reference (`instance_definition` is nil), so the
+            // project body answers instead of an RBS declaration. A module
+            // still reaches the reference's `user_class_fallback_receiver`
+            // (`Nominal[Object]`) for Object/Kernel names. rigor-rs#1269.
+            if !core.instance_definition_buildable(qual) {
+                if core.is_module(qual) || core.is_qualified_module(qual) {
+                    return core
+                        .instance_declaration("Object", method)
+                        .map(|(definer, _)| answer_for(definer));
+                }
+                return None;
+            }
             if let Some((definer, _)) = core.instance_declaration(qual, method) {
                 let project_sig = core.is_project_sig_class(definer)
                     || core.is_qualified_project_sig_class(definer);
-                return definer == qual || !(own_def && project_sig);
+                if definer == qual || !(own_def && project_sig) {
+                    return Some(answer_for(definer));
+                }
+                return None;
             }
-            return core.instance_declaration("Object", method).is_some();
+            return core
+                .instance_declaration("Object", method)
+                .map(|(definer, _)| answer_for(definer));
         }
         match core.instance_declaration("Object", method) {
-            None => false,
-            Some((_, true)) if !self_receiver => false,
-            Some(_) => !self.external_ancestor_declares(core, qual, method),
+            // rigor-rs#1310 — the reference's `try_discovered_method` sits
+            // ahead of `try_user_class_fallback`: a name the project class
+            // defines without a re-typable `def` body (`attr_*`,
+            // `define_method`, a Forwardable delegator, a `Struct` / `Data`
+            // member) answers `Dynamic[top]`, not Object's RBS return.
+            Some(_)
+                if self
+                    .discovered_methods
+                    .get(qual)
+                    .is_some_and(|m| m.contains(method)) =>
+            {
+                Some(RbsInstanceAnswer::Dynamic)
+            }
+            // rigor-rs#1325 — a closed `Struct.new` / `Data.define` member
+            // layout makes the instance a member carrier on the reference
+            // (`StructInstance` / `DataInstance`), which
+            // `try_user_class_fallback` does not route through `Object`. An
+            // explicit receiver of such a class therefore gets no `Object`
+            // RBS fallback; a `self` receiver keeps it (the reference types a
+            // method body's `self` as the nominal).
+            Some(_)
+                if !self_receiver && self.meta_member_layouts.contains(qual) =>
+            {
+                None
+            }
+            None => None,
+            Some((_, true)) if !self_receiver => None,
+            Some((definer, _)) => {
+                if self.external_ancestor_declares(core, qual, method) {
+                    None
+                } else {
+                    Some(answer_for(definer))
+                }
+            }
         }
     }
 
@@ -293,28 +624,13 @@ impl SourceIndex {
     /// `extend`ed module's INSTANCE surface (ScopeIndexer folds `extend M`
     /// into the extender's own singleton), then the SUPERCLASS chain alone —
     /// an `include`d module's `def self.x` is not callable on the includer.
-    fn resolve_singleton_slot(&self, qual: &str, method: &str) -> Option<(String, DefKind)> {
-        let mut current = qual.to_string();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut visited = 0usize;
-        loop {
-            if !seen.insert(current.clone()) {
-                return None;
-            }
-            visited += 1;
-            if visited > OVERRIDE_ANCESTOR_WALK_LIMIT {
-                return None;
-            }
-            if self.owner_defines(&current, method, DefKind::Singleton) {
-                return Some((current, DefKind::Singleton));
-            }
-            for ext in self.extended_names(&current) {
-                if self.owner_defines(&ext, method, DefKind::Instance) {
-                    return Some((ext, DefKind::Instance));
-                }
-            }
-            current = self.project_superclass(&current)?;
-        }
+    fn resolve_singleton_slot(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+    ) -> Option<(String, DefKind)> {
+        self.resolve_singleton_definer(core, qual, method)
     }
 
     // -----------------------------------------------------------------------
@@ -425,8 +741,40 @@ impl SourceIndex {
         closures: &mut AncestorClosures,
     ) -> Option<Scalar> {
         let sites = defs.get(key)?;
+        // Within ONE file a later `def`/reopen wins (Ruby's redefinition, and
+        // the reference's def table's last writer); across files a
+        // disagreement is load order the port declines.
+        let last_file = sites.last()?.file;
+        let has_decline = sites.iter().any(|s| matches!(s.tail, FoldTail::Decline));
+        if sites.iter().all(|s| s.file == last_file)
+            && (sites.iter().all(|s| !s.from_singleton_class) || has_decline)
+        {
+            let site = sites.last()?;
+            if site.has_explicit_return {
+                return None;
+            }
+            return self.fold_tail(
+                core,
+                site.tail,
+                &key.0,
+                key.2,
+                defs,
+                memo,
+                visiting,
+                closures,
+            );
+        }
+        // Across files a singleton def's later empty `def` does not replace
+        // the first file's literal (the reference folds it); a later-file
+        // literal disagreement still declines below.
         let mut acc: Option<Scalar> = None;
-        for site in sites {
+        for (index, site) in sites.iter().enumerate() {
+            if key.2 == DefKind::Singleton
+                && index > 0
+                && matches!(site.tail, FoldTail::Decline)
+            {
+                continue;
+            }
             if site.has_explicit_return {
                 return None;
             }
@@ -474,7 +822,7 @@ impl SourceIndex {
             // An implicit-self project call (`read_only?`). Args were never read —
             // the fold is param-INDEPENDENT; if the body reads a param the
             // recursive fold declines on that param leaf.
-            FoldExpr::SelfCall { method } => {
+            FoldExpr::SelfCall { method, arg_count } => {
                 // A patch on the receiver's walk between `self_qual` and the
                 // resolved owner answers the call ahead of the def, exactly
                 // as it does at [`Self::implicit_self_literal`].
@@ -488,22 +836,32 @@ impl SourceIndex {
                     return None;
                 }
                 let (owner, kind) = match self_kind {
-                    DefKind::Singleton => self.resolve_singleton_slot(self_qual, method)?,
+                    DefKind::Singleton => self.resolve_singleton_slot(core, self_qual, method)?,
                     DefKind::Instance => {
                         (self.resolve_instance_owner(core, self_qual, method)?, DefKind::Instance)
                     }
                 };
+                if let Some(arg_count) = arg_count {
+                    if !self.fold_arity_ok(&owner, method, kind, *arg_count) {
+                        return None;
+                    }
+                }
                 self.resolve_fold_key(core, &(owner, method.clone(), kind), defs, memo, visiting, closures)
             }
             // `Const.method` — an OWN-CLASS singleton project call.
-            FoldExpr::ConstCall { owner, method } => self.resolve_fold_key(
-                core,
-                &(owner.clone(), method.clone(), DefKind::Singleton),
-                defs,
-                memo,
-                visiting,
-                closures,
-            ),
+            FoldExpr::ConstCall { owner, method } => {
+                if !self.fold_arity_ok(owner, method, DefKind::Singleton, 0) {
+                    return None;
+                }
+                self.resolve_fold_key(
+                    core,
+                    &(owner.clone(), method.clone(), DefKind::Singleton),
+                    defs,
+                    memo,
+                    visiting,
+                    closures,
+                )
+            }
             // `!expr`: the oracle folds `!` only through BOOL_UNARY /
             // NIL_UNARY (`constant_folding.rb:174-175`) — `read_write? =
             // !read_only?` still folds because its operand resolves to a
@@ -528,6 +886,16 @@ impl SourceIndex {
                         core,
                         a, self_qual, self_kind, defs, memo, visiting, closures,
                     )?);
+                }
+                // rigor-rs#1347: a failed receiver class reads `Dynamic[top]`
+                // for `nil?` (except the `NIL_UNARY` constant fold on a nil
+                // literal), so the interprocedural tail fold must decline.
+                if method == "nil?"
+                    && arg_scalars.is_empty()
+                    && !matches!(recv, Scalar::Nil)
+                    && core.instance_receiver_failed(crate::folding::scalar_class(&recv))
+                {
+                    return None;
                 }
                 crate::folding::fold(&recv, method, &arg_scalars)
             }
@@ -810,6 +1178,167 @@ fn qualify_str(parent_qual: &str, name: &str) -> String {
     }
 }
 
+/// The reference's `discovered_def_nodes` / `discovered_singleton_def_nodes`
+/// as `(owner, method, kind)` candidates for the overridable-method degrade
+/// (`redefiners_of`): every `def` node the definition walk files, including
+/// one under a conditional or modifier (`def helper = 1 if $x`) that
+/// [`walk_fold_defs`] does not capture as a direct fold site. Refine bodies
+/// in a module/top-level context file nowhere in the reference's class
+/// tables, and foreign receiver defs (`def Const.x`) are opaque envelopes
+/// rather than def-node slots.
+pub(crate) fn collect_def_node_candidates(
+    ast: &LoweredAst,
+) -> Vec<(String, String, DefKind)> {
+    struct Ctx {
+        owner: String,
+        in_singleton: bool,
+        refine_applies: bool,
+    }
+    fn walk(
+        ast: &LoweredAst,
+        id: NodeId,
+        ctx: &Ctx,
+        out: &mut Vec<(String, String, DefKind)>,
+    ) {
+        match ast.get(id) {
+            Node::Program { body, .. } | Node::Statements { body, .. } => {
+                for &child in body {
+                    walk(ast, child, ctx, out);
+                }
+            }
+            Node::ClassDef { name, rooted, body, .. }
+            | Node::ModuleDef { name, rooted, body, .. } => {
+                if name.is_empty() {
+                    return;
+                }
+                let parent = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                    ""
+                } else {
+                    ctx.owner.as_str()
+                };
+                let owner = qualify_str(parent, name);
+                let is_module = matches!(ast.get(id), Node::ModuleDef { .. });
+                let child = Ctx {
+                    owner,
+                    in_singleton: false,
+                    refine_applies: is_module,
+                };
+                for &stmt in body {
+                    walk(ast, stmt, &child, out);
+                }
+            }
+            Node::Definition {
+                is_singleton_class: true,
+                singleton_operand,
+                body,
+                ..
+            } => {
+                let owner = match singleton_operand.map(|op| ast.get(op)) {
+                    Some(Node::SelfExpr { .. }) => ctx.owner.clone(),
+                    Some(Node::ConstantRead { name, .. }) if !name.is_empty() => {
+                        name.strip_prefix("::").unwrap_or(name).to_string()
+                    }
+                    _ => return,
+                };
+                let child = Ctx {
+                    owner,
+                    in_singleton: true,
+                    refine_applies: ctx.refine_applies,
+                };
+                for &stmt in body {
+                    walk(ast, stmt, &child, out);
+                }
+            }
+            Node::Definition {
+                name,
+                singleton_name,
+                receiver_def_name,
+                ..
+            } => {
+                let owner = if ctx.owner.is_empty() {
+                    TOPLEVEL_FOLD_OWNER.to_string()
+                } else {
+                    ctx.owner.clone()
+                };
+                match (name, singleton_name, receiver_def_name) {
+                    (Some(m), _, None) => {
+                        let kind =
+                            if ctx.in_singleton { DefKind::Singleton } else { DefKind::Instance };
+                        out.push((owner, m.clone(), kind));
+                    }
+                    (None, Some(m), None) if !ctx.in_singleton => {
+                        out.push((owner, m.clone(), DefKind::Singleton));
+                    }
+                    _ => {}
+                }
+            }
+            Node::Call {
+                receiver,
+                method,
+                args,
+                block_body,
+                ..
+            } => {
+                if !block_body.is_empty()
+                    && (INSTANCE_EVALS.contains(&method.as_str())
+                        || CLASS_EVALS.contains(&method.as_str()))
+                {
+                    return;
+                }
+                let meta_new = receiver.is_some_and(|r| {
+                    matches!(
+                        ast.get(r),
+                        Node::ConstantRead { name, .. }
+                            if matches!(
+                                (name.as_str(), method.as_str()),
+                                ("Class", "new")
+                                    | ("Module", "new")
+                                    | ("Struct", "new")
+                                    | ("Data", "define")
+                            )
+                    )
+                });
+                if meta_new && !block_body.is_empty() {
+                    return;
+                }
+                if method == "refine"
+                    && receiver.is_none()
+                    && ctx.refine_applies
+                    && !block_body.is_empty()
+                    && args.first().is_some_and(|&a| {
+                        matches!(
+                            ast.get(a),
+                            Node::ConstantRead { dynamic_base: false, .. }
+                        )
+                    })
+                {
+                    return;
+                }
+                let mut children = Vec::new();
+                super::def_attribution::def_walk_children(ast.get(id), &mut children);
+                for child in children {
+                    walk(ast, child, ctx, out);
+                }
+            }
+            node => {
+                let mut children = Vec::new();
+                super::def_attribution::def_walk_children(node, &mut children);
+                for child in children {
+                    walk(ast, child, ctx, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let root = Ctx {
+        owner: String::new(),
+        in_singleton: false,
+        refine_applies: true,
+    };
+    walk(ast, ast.root(), &root, &mut out);
+    out
+}
+
 pub(crate) fn walk_fold_defs(
     ast: &LoweredAst,
     node: NodeId,
@@ -859,17 +1388,19 @@ pub(crate) fn walk_fold_defs(
                     // cross-file `def format(x) = 42` types `format(1)` to
                     // `42`, shadowing `Kernel#format` — both engines silent
                     // at top level and inside a `def`).
-                    if let Some(&tail) = def_body.last() {
-                        out.push(HarvestedFoldDef {
-                            owner: TOPLEVEL_FOLD_OWNER.to_string(),
-                            method: method.clone(),
-                            kind: DefKind::Instance,
-                            tail: capture_fold_tail(ast, tail, 0),
-                            has_explicit_return: *has_explicit_return,
-                            arity: fold_arity(param_shape),
-                            params: param_shape.clone(),
-                        });
-                    }
+                    let tail = def_body
+                        .last()
+                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    out.push(HarvestedFoldDef {
+                        owner: TOPLEVEL_FOLD_OWNER.to_string(),
+                        method: method.clone(),
+                        kind: DefKind::Instance,
+                        tail,
+                        has_explicit_return: *has_explicit_return,
+                        arity: fold_arity(param_shape),
+                        params: param_shape.clone(),
+                        from_singleton_class: false,
+                    });
                 } else {
                     walk_fold_defs(ast, child, parent_qual, written, out);
                 }
@@ -909,6 +1440,7 @@ pub(crate) fn walk_fold_defs(
                 written.clone()
             };
             let child_written = child_written.push(name.clone());
+            let is_module = matches!(ast.get(node), Node::ModuleDef { .. });
             for &child in body {
                 match ast.get(child) {
                     // `class << <operand>` — its `def`s file on the
@@ -962,21 +1494,46 @@ pub(crate) fn walk_fold_defs(
                             },
                         };
                         if let Some((method, kind)) = entry {
-                            if let Some(&tail) = def_body.last() {
-                                out.push(HarvestedFoldDef {
-                                    owner: qualified.clone(),
-                                    method,
-                                    kind,
-                                    // Depth 0: `fold_key_sites` always entered
-                                    // `fold_expr` at 0, so the cap resets per SITE
-                                    // exactly as it did per key.
-                                    tail: capture_fold_tail(ast, tail, 0),
-                                    has_explicit_return: *has_explicit_return,
-                                    arity: fold_arity(param_shape),
-                                    params: param_shape.clone(),
-                                });
-                            }
+                            let tail = def_body
+                                .last()
+                                .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                            out.push(HarvestedFoldDef {
+                                owner: qualified.clone(),
+                                method,
+                                kind,
+                                // Depth 0: `fold_key_sites` always entered
+                                // `fold_expr` at 0, so the cap resets per SITE
+                                // exactly as it did per key.
+                                tail,
+                                has_explicit_return: *has_explicit_return,
+                                arity: fold_arity(param_shape),
+                                params: param_shape.clone(),
+                                from_singleton_class: false,
+                            });
                         }
+                    }
+                    // The synthetic modules a concern's blocks define on:
+                    // `class_methods do; def x = …` ⇒ `Owner::ClassMethods`,
+                    // `included do; def self.x = …` ⇒ `Owner::<included>`
+                    // (#2986/#3005). The reference's literal fold reads the
+                    // def nodes filed on those synthetic owners.
+                    Node::Call { receiver: None, method, block_body, .. }
+                        if is_module
+                            && !block_body.is_empty()
+                            && matches!(
+                                method.as_str(),
+                                "class_methods" | "included" | "prepended"
+                            ) =>
+                    {
+                        let (owner, mode) = if method == "class_methods" {
+                            (format!("{qualified}::ClassMethods"), SyntheticBlockDefs::ClassMethods)
+                        } else {
+                            (
+                                format!("{qualified}::<{method}>"),
+                                SyntheticBlockDefs::IncludedBlock,
+                            )
+                        };
+                        walk_synthetic_block_fold_defs(ast, block_body, &owner, mode, out);
                     }
                     _ => {}
                 }
@@ -986,6 +1543,125 @@ pub(crate) fn walk_fold_defs(
             }
         }
         _ => {}
+    }
+}
+
+/// Which synthetic concern-block owner a fold-def walk is collecting for.
+#[derive(Clone, Copy)]
+enum SyntheticBlockDefs {
+    /// `class_methods do … end` ⇒ `Owner::ClassMethods`, receiverless defs.
+    ClassMethods,
+    /// `included do … end` / `prepended do … end` ⇒ `Owner::<hook>`,
+    /// `def self.x` (and receiverless defs in `class << self`).
+    IncludedBlock,
+}
+
+/// Walks a concern block body like the reference's
+/// `record_class_methods_block` / `record_hook_block_singleton_defs`,
+/// capturing the defs it files on the synthetic owner (`Owner::ClassMethods`,
+/// `Owner::<included>`). Stops at a nested def, class, module or
+/// `class << self` body the way `CONCERN_BLOCK_STOPS` does.
+fn walk_synthetic_block_fold_defs(
+    ast: &LoweredAst,
+    ids: &[NodeId],
+    owner: &str,
+    mode: SyntheticBlockDefs,
+    out: &mut Vec<HarvestedFoldDef>,
+) {
+    for &id in ids {
+        let node = ast.get(id);
+        match node {
+            Node::Definition {
+                is_singleton_class: true,
+                body: sclass_body,
+                ..
+            } => {
+                if matches!(mode, SyntheticBlockDefs::IncludedBlock) {
+                    for &child in sclass_body {
+                        if let Node::Definition {
+                            name: Some(method),
+                            singleton_name: None,
+                            receiver_def_name: None,
+                            body: def_body,
+                            has_explicit_return,
+                            param_shape,
+                            ..
+                        } = ast.get(child)
+                        {
+                            let tail = def_body
+                                .last()
+                                .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                            out.push(HarvestedFoldDef {
+                                owner: owner.to_string(),
+                                method: method.clone(),
+                                kind: DefKind::Instance,
+                                tail,
+                                has_explicit_return: *has_explicit_return,
+                                arity: fold_arity(param_shape),
+                                params: param_shape.clone(),
+                                from_singleton_class: false,
+                            });
+                        }
+                    }
+                }
+            }
+            Node::Definition {
+                name,
+                singleton_name,
+                receiver_def_name,
+                body: def_body,
+                has_explicit_return,
+                param_shape,
+                ..
+            } => {
+                let method = match mode {
+                    SyntheticBlockDefs::ClassMethods
+                        if receiver_def_name.is_none() && singleton_name.is_none() =>
+                    {
+                        name.clone()
+                    }
+                    SyntheticBlockDefs::IncludedBlock
+                        if receiver_def_name.is_none() && name.is_none() =>
+                    {
+                        singleton_name.clone()
+                    }
+                    _ => None,
+                };
+                if let Some(method) = method {
+                    let tail = def_body
+                        .last()
+                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    out.push(HarvestedFoldDef {
+                        owner: owner.to_string(),
+                        method,
+                        kind: DefKind::Instance,
+                        tail,
+                        has_explicit_return: *has_explicit_return,
+                        arity: fold_arity(param_shape),
+                        params: param_shape.clone(),
+                        from_singleton_class: false,
+                    });
+                }
+            }
+            Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Lambda { .. } => {}
+            Node::Call {
+                receiver,
+                args,
+                ..
+            } => {
+                // `CONCERN_BLOCK_STOPS`: a nested block (a call's block body)
+                // defines elsewhere, so do not descend into it.
+                let mut children: Vec<NodeId> = Vec::new();
+                children.extend(receiver.iter().copied());
+                children.extend(args.iter().copied());
+                walk_synthetic_block_fold_defs(ast, &children, owner, mode, out);
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::def_attribution::def_walk_children(node, &mut children);
+                walk_synthetic_block_fold_defs(ast, &children, owner, mode, out);
+            }
+        }
     }
 }
 
@@ -2005,17 +2681,19 @@ fn walk_singleton_fold_defs(
                     .or(receiver_def_name.as_ref())
                     .cloned();
                 if let Some(method) = method {
-                    if let Some(&tail) = def_body.last() {
-                        out.push(HarvestedFoldDef {
-                            owner: owner.to_string(),
-                            method,
-                            kind: DefKind::Singleton,
-                            tail: capture_fold_tail(ast, tail, 0),
-                            has_explicit_return: *has_explicit_return,
-                            arity: fold_arity(param_shape),
-                            params: param_shape.clone(),
-                        });
-                    }
+                    let tail = def_body
+                        .last()
+                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    out.push(HarvestedFoldDef {
+                        owner: owner.to_string(),
+                        method,
+                        kind: DefKind::Singleton,
+                        tail,
+                        has_explicit_return: *has_explicit_return,
+                        arity: fold_arity(param_shape),
+                        params: param_shape.clone(),
+                        from_singleton_class: true,
+                    });
                 }
             }
             _ => {}
@@ -2062,9 +2740,22 @@ fn capture_fold_tail(ast: &LoweredAst, node_id: NodeId, depth: usize) -> FoldTai
         Node::NilLit { .. } => FoldExpr::Scalar(Scalar::Nil),
         Node::TrueLit { .. } => FoldExpr::Scalar(Scalar::Bool(true)),
         Node::FalseLit { .. } => FoldExpr::Scalar(Scalar::Bool(false)),
-        Node::Call { receiver: None, method, block_body, .. } if block_body.is_empty() => {
-            FoldExpr::SelfCall { method: method.clone() }
-        }
+        Node::Call {
+            receiver: None,
+            method,
+            args,
+            block_body,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
+            ..
+        } if block_body.is_empty() => FoldExpr::SelfCall {
+            method: method.clone(),
+            arg_count: positional_arg_count(
+                *args_literal_empty_double_splat_tail,
+                *args_unknown_correspondence,
+                args.len(),
+            ),
+        },
         Node::Call { receiver: Some(r), method, args, block_body, .. }
             if block_body.is_empty() =>
         {

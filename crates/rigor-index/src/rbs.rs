@@ -37,6 +37,7 @@ use host_resolvable::{host_class, host_resolvable_class};
 
 // `%a{rigor:v1:conforms-to _Interface}` (issue #129, ADR-0044).
 mod conformance;
+mod ospath;
 pub use conformance::{
     parse_conforms_to, ConformanceFinding, ConformanceKind, RBS_EXTENDED_UNRESOLVED,
     UNSATISFIED_CONFORMANCE,
@@ -193,6 +194,61 @@ fn blank_unbuildable(entry: &mut ClassEntry, instance: bool, singleton: bool) {
     }
 }
 
+/// rigor-rs#1278: mark an alias-only definition failure. Unlike
+/// [`blank_unbuildable`], the declaration tables stay intact so a rescued
+/// includer or extender can import them; `*_def_nil` lets ancestor walks pass
+/// through the entry (while the entry itself, at the walk's start, still
+/// declines), and `*_alias_only` lets receiver-context alias resolution use
+/// it for another receiver.
+fn mark_alias_only(entry: &mut ClassEntry, instance: bool, singleton: bool) {
+    if instance && !entry.instance_unbuildable {
+        entry.instance_unbuildable = true;
+        entry.instance_def_nil = true;
+        entry.instance_alias_only = true;
+    }
+    if singleton && !entry.singleton_unbuildable {
+        entry.singleton_unbuildable = true;
+        entry.singleton_def_nil = true;
+        entry.singleton_alias_only = true;
+    }
+}
+
+/// Whether a declaration's OWN alias edges contain a cycle of two or more
+/// distinct names. RBS's `DefinitionBuilder::MethodBuilder::Methods::Sorter`
+/// sorts each declaration's own methods and raises
+/// `RBS::RecursiveAliasDefinitionError` for a strongly connected component of
+/// size > 1; inherited names do not break the cycle because the sorter follows
+/// only the declaration's own members. A one-node self-edge (`alias p p`) is a
+/// singleton SCC and is not a failure by itself (it builds when `p` resolves to
+/// an inherited/original method).
+fn alias_cycle_over_own_edges(
+    edges: impl Iterator<Item = (&'static str, &'static str)>,
+) -> bool {
+    let mut aliases: HashMap<&'static str, &'static str> = HashMap::new();
+    for (new_name, old_name) in edges {
+        aliases.entry(new_name).or_insert(old_name);
+    }
+    for &start in aliases.keys() {
+        let mut cur = start;
+        let mut steps = 0usize;
+        let mut seen: HashSet<&'static str> = HashSet::from([start]);
+        while let Some(&next) = aliases.get(cur) {
+            steps += 1;
+            if next == start {
+                if steps >= 2 {
+                    return true;
+                }
+                break;
+            }
+            if !seen.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+    }
+    false
+}
+
 /// The original runtime core-RBS directory (rbs-4.0.3 gem under mise). ADR-0007
 /// replaced this default with the vendored, build-time-[`EMBEDDED_RBS`] set, so
 /// it is no longer on the default load path — kept only as documentation of the
@@ -233,6 +289,83 @@ type ArityEnvelope = Option<Arity>;
 /// side.
 type MethodSlot = (Option<&'static str>, ArityEnvelope, bool);
 
+/// Which table a resolved instance method lives in (rigor-rs#1302): the
+/// short-key class map, the qualified registry, or a flattened interface's
+/// signature table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodTable {
+    Short,
+    Qualified,
+    Interface,
+}
+
+/// The direct, alias-resolved target of an instance-method lookup: the table
+/// and entry that actually stores the method definition, the direct method
+/// name (never an alias), and whether at least one `alias` hop was followed.
+#[derive(Clone, Copy)]
+struct ResolvedMethod {
+    table: MethodTable,
+    owner: &'static str,
+    method: &'static str,
+    via_alias: bool,
+}
+
+impl ResolvedMethod {
+    fn as_alias(self) -> Self {
+        Self {
+            via_alias: true,
+            ..self
+        }
+    }
+}
+
+/// One import step in RBS's `build_singleton0` / `define_instance` order
+/// (rigor-rs#1360). The layers of a class's singleton definition are collected
+/// CHRONOLOGICALLY: superclass layers first, then each class's `extend`ed
+/// modules in written order, then the class's own singleton members; within an
+/// extended module, its `include`d modules, interfaces, own instance members,
+/// then `prepend`ed modules. Later layers overwrite earlier ones, so lookup
+/// walks the list in reverse — and an alias resolves its original against its
+/// OWN layer plus the layers BEFORE it, exactly as RBS binds it at import time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingletonLayerKind {
+    /// `def self.x` / `attr_* self.x` / singleton `alias self.y self.x`.
+    SingletonOwn,
+    /// A module's instance definition folded in by `extend` (or `include` /
+    /// `prepend` inside such a module): own instance members and aliases.
+    InstanceOwn,
+    /// A flattened interface's methods (included or self-type interface).
+    Interface,
+}
+
+#[derive(Clone)]
+struct SingletonLayer {
+    entry: &'static str,
+    kind: SingletonLayerKind,
+    /// Module type-parameter bindings from the enclosing `extend`/`include`
+    /// application (`extend M[Integer]` ⇒ `T -> Integer`). Applied to this
+    /// layer's method signatures on lookup.
+    subst: Vec<(&'static str, RetainedParamType)>,
+}
+
+/// The direct, alias-resolved method target on a qualified singleton surface.
+#[derive(Clone)]
+struct SingletonTarget {
+    entry: &'static str,
+    method: &'static str,
+    kind: SingletonLayerKind,
+    subst: Vec<(&'static str, RetainedParamType)>,
+}
+
+/// Cycle guards for one resolution walk: `aliases` tracks `(table, entry,
+/// alias name)` pairs currently being resolved; `full` tracks `(table, key)`
+/// full-instance-definition walks (so a module self-type cycle terminates).
+#[derive(Default)]
+struct ResolveVisits {
+    aliases: Vec<(MethodTable, &'static str, &'static str)>,
+    full: Vec<(MethodTable, &'static str)>,
+}
+
 /// rigor-rs#658 — the shared [`CoreData::ancestors`] answer: the resolved
 /// chain plus its `complete` flag, `Arc`'d so a memo hit hands back a cheap
 /// clone of the pointer's contents.
@@ -246,10 +379,6 @@ struct MethodMemo {
     /// `lookup_on_chain(ancestors(class), method)` — the shared walk of
     /// [`CoreData::method_return`] and [`CoreData::method_return_nilable`].
     lookup: HashMap<Box<str>, Option<MethodSlot>>,
-    /// [`CoreData::method_tuple_return`]'s FIRST-definer ancestor (the
-    /// first chain member declaring `method`); the tuple descriptor itself
-    /// stays borrowed from that entry's `tuple_returns`.
-    tuple_definer: HashMap<Box<str>, Option<&'static str>>,
     /// [`CoreData::method_return_block_free`]'s answer.
     block_free: HashMap<Box<str>, Option<&'static str>>,
 }
@@ -490,12 +619,17 @@ pub enum RetainedParamType {
     Union(Vec<RetainedParamType>),
     /// An optional `T?` — the inner type retained one level deep.
     Optional(Box<RetainedParamType>),
+    /// An intersection `A & B & ...` — each member retained one level deep
+    /// (rigor-rs#1343: the reference's `translate_intersection` reads its
+    /// first static-evidence member, so an alias RHS must keep the members
+    /// apart instead of collapsing the whole shape to verbatim `Other` text).
+    Intersection(Vec<RetainedParamType>),
     /// A fixed tuple `[A, B]` — element-wise so a generic argument such as
     /// `Hash[[K, V], Integer]` renders faithfully; semantically conservative
     /// like `Other` (the acceptance walks admit it).
     Tuple(Vec<RetainedParamType>),
     /// Any other type shape (base types `bool`/`nil`/`untyped`/`void`/`self`,
-    /// literals, records, procs, singletons, intersections, …). The `String`
+    /// literals, records, procs, singletons, …). The `String`
     /// is the verbatim written form sliced from the RBS source.
     Other(String),
 }
@@ -527,13 +661,18 @@ impl RetainedParamType {
                     _ => RetainedParamType::Interface(name, args),
                 }
             }
-            RetainedParamType::Union(members) | RetainedParamType::Tuple(members) => {
+            RetainedParamType::Union(members)
+            | RetainedParamType::Intersection(members)
+            | RetainedParamType::Tuple(members) => {
                 let members = members
                     .iter()
                     .map(|m| m.substitute_vars(subst))
                     .collect();
                 match self {
                     RetainedParamType::Union(_) => RetainedParamType::Union(members),
+                    RetainedParamType::Intersection(_) => {
+                        RetainedParamType::Intersection(members)
+                    }
                     _ => RetainedParamType::Tuple(members),
                 }
             }
@@ -600,6 +739,27 @@ impl RbsReturnShape {
     }
 }
 
+/// A concrete, non-nilable RBS instance return that rigor-rs#1241 answers
+/// where the project body must not. `Class` is a resolved class name (type
+/// arguments dropped, like the flat return slot); `Literal` is an RBS literal
+/// type (`true` / `false` / an integer / a string / a symbol); `Bool` is the
+/// `bool` base type (`true | false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RbsConcreteReturn {
+    Class(&'static str),
+    Literal(rigor_types::Scalar),
+    Bool,
+    /// A non-nilable return the port cannot intern as a nominal (`Time`,
+    /// `Comparable`, `Method`, `Enumerator[...]`, a tuple/record/proc/singleton
+    /// shape, an alias, or agreeing truthy overloads), but whose truthiness the
+    /// RBS shape proves: always truthy (rigor-rs#1258).
+    Truthy,
+    /// A return whose RBS shape proves every inhabitant falsey (`nil`, or
+    /// agreeing `nil`/`false` overloads) without an internable literal
+    /// (rigor-rs#1258).
+    Falsey,
+}
+
 /// rigor-rs#878 — the retained declared type of an RBS **constant
 /// declaration** (`Float::NAN: Float`, `ARGV: Array[String]`,
 /// `ENV: RBS::Unnamed::ENVClass`) — the rigor-rs analogue of the RBS
@@ -654,15 +814,173 @@ pub enum RbsConstantShape {
     /// `(key, type, optional)` triples in declaration order.
     Record(Vec<(&'static str, RbsConstantShape, bool)>),
     /// `A & B` ⇒ the translator's "first member carrying static evidence"
-    /// arm — the first member that is not [`Unknown`](Self::Unknown).
+    /// arm — the first member that is not `Top` or `Untyped`/`Dynamic`.
     Intersection(Vec<RbsConstantShape>),
     /// A `type` alias reference, retained UNEXPANDED (the reference expands
     /// through the loader with an 8-deep budget); the infer side resolves it
     /// through `resolve_type_alias` / `type_alias_params`.
     Alias(&'static str, Vec<RbsConstantShape>),
-    /// Any other shape (`untyped`, `top`, `bot`, `void`, `self`, `instance`,
-    /// `class`, a variable, an interface) — the decline arm; see the enum doc.
+    /// An RBS type variable (`T` in a generic class/method return). The
+    /// reference substitutes the receiver's type arguments (class variables)
+    /// or the call's argument types (method variables) before translating;
+    /// unbound, it degrades to `Dynamic[top]`.
+    Variable(&'static str),
+    /// RBS `self`: the receiver's own type. Context-dependent; truthiness is
+    /// the receiver's (a project instance / class object is truthy).
+    SelfType,
+    /// RBS `instance`: an instance of the receiver's class (also truthy).
+    InstanceType,
+    /// RBS `top` / `void` — `Type::Top`. Distinct from [`Unknown`](Self::Unknown)
+    /// (`untyped` ⇒ `Dynamic[top]`) because `Combinator.union` absorbs every
+    /// member into `Top`, while a union with `untyped` stays a `Union` and
+    /// carries static evidence with unknown truthiness (rigor-rs#1343).
+    Top,
+    /// RBS `bot` — `Type::Bot`. Carries static evidence (an intersection stops
+    /// here) with unknown truthiness, and is dropped from a union.
+    Bot,
+    /// Any other shape (`untyped`, `class`, a variable, an interface) — the
+    /// `Dynamic[top]` decline arm; see the enum doc.
     Unknown,
+}
+
+/// The reference translator's static-evidence outcome for one RBS shape,
+/// collapsed to what truthiness reads (`RbsTypeTranslator.translate_in`):
+/// whether the translated type is a static carrier, and if so whether its
+/// Ruby truthiness is known. `Top` stays distinct from `Untyped` (`Dynamic`)
+/// because `Combinator.union` absorbs everything into `Top`, while a union
+/// with `Dynamic` remains a `Union` and therefore carries static evidence
+/// with unknown truthiness (rigor-rs#1343).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RbsEvidence {
+    /// Translates to `Top` (`top`/`void`): no static evidence; a union
+    /// containing it collapses to `Top`.
+    Top,
+    /// Translates to `Dynamic[top]` (`untyped`, `class`, an unbound variable,
+    /// an interface): no static evidence; a union with a static member stays a
+    /// `Union` and is evidence with unknown truthiness.
+    Untyped,
+    /// Translates to `Bot`: static evidence (an intersection stops here) with
+    /// unknown truthiness; a union drops it.
+    Bot,
+    /// Translates to a static carrier; `Some(b)` is known truthiness, `None`
+    /// unknown (`bool`, a mixed union, ...).
+    Static(Option<bool>),
+}
+
+/// The reference translator's answer for one RBS shape when read for an
+/// exact [`RbsConcreteReturn`] carrier. `Concrete` is a shape the port can
+/// intern losslessly; `Bot`/`Top`/`Dynamic` mirror the translator's
+/// intersection skip rules; `Unsupported` is a static carrier this descriptor
+/// cannot name (`Union` of distinct types, tuple, proc, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RbsConcreteShape {
+    Concrete(RbsConcreteReturn),
+    Bot,
+    Top,
+    Dynamic,
+    Unsupported,
+}
+
+impl RbsConcreteShape {
+    /// `Combinator.union`: `Top` absorbs, `Bot` drops, and the union is a
+    /// concrete carrier only when every surviving member is the same one.
+    fn union_of(members: impl IntoIterator<Item = RbsConcreteShape>) -> RbsConcreteShape {
+        let members: Vec<RbsConcreteShape> = members.into_iter().collect();
+        if members.iter().any(|m| matches!(m, RbsConcreteShape::Top)) {
+            return RbsConcreteShape::Top;
+        }
+        let members: Vec<RbsConcreteShape> = members
+            .into_iter()
+            .filter(|m| !matches!(m, RbsConcreteShape::Bot))
+            .collect();
+        if members.is_empty() {
+            return RbsConcreteShape::Bot;
+        }
+        let mut agreed: Option<RbsConcreteReturn> = None;
+        for member in members {
+            match member {
+                RbsConcreteShape::Concrete(ret) => match &agreed {
+                    Some(prev) if *prev != ret => return RbsConcreteShape::Unsupported,
+                    Some(_) => {}
+                    None => agreed = Some(ret),
+                },
+                RbsConcreteShape::Bot | RbsConcreteShape::Top => unreachable!(),
+                RbsConcreteShape::Dynamic | RbsConcreteShape::Unsupported => {
+                    return RbsConcreteShape::Unsupported;
+                }
+            }
+        }
+        agreed
+            .map(RbsConcreteShape::Concrete)
+            .unwrap_or(RbsConcreteShape::Bot)
+    }
+
+    /// `translate_intersection`: the first member that is neither `Top` nor
+    /// `Dynamic` (`Bot` qualifies; an unsupported static carrier stops it).
+    fn intersection_of(
+        members: impl IntoIterator<Item = RbsConcreteShape>,
+    ) -> RbsConcreteShape {
+        members
+            .into_iter()
+            .find(|m| !matches!(m, RbsConcreteShape::Top | RbsConcreteShape::Dynamic))
+            .unwrap_or(RbsConcreteShape::Dynamic)
+    }
+}
+
+impl RbsEvidence {
+    /// `RbsTypeTranslator.translate_union` / `Combinator.union`: `Top`
+    /// absorbs, `Bot` is dropped, a lone `Untyped` collapses to `Dynamic[top]`,
+    /// and any remaining multi-member union is static evidence whose
+    /// truthiness is known only when every member agrees.
+    fn union_of(members: impl IntoIterator<Item = RbsEvidence>) -> RbsEvidence {
+        let members: Vec<RbsEvidence> = members.into_iter().collect();
+        if members.iter().any(|m| matches!(m, RbsEvidence::Top)) {
+            return RbsEvidence::Top;
+        }
+        let members: Vec<RbsEvidence> = members
+            .into_iter()
+            .filter(|m| !matches!(m, RbsEvidence::Bot))
+            .collect();
+        if members.is_empty() {
+            return RbsEvidence::Bot;
+        }
+        if members
+            .iter()
+            .all(|m| matches!(m, RbsEvidence::Untyped))
+        {
+            return RbsEvidence::Untyped;
+        }
+        let mut truth: Option<bool> = None;
+        let mut unknown = false;
+        for member in members {
+            match member {
+                RbsEvidence::Untyped | RbsEvidence::Static(None) => unknown = true,
+                RbsEvidence::Static(Some(b)) => match truth {
+                    Some(prev) if prev != b => unknown = true,
+                    _ => truth = Some(b),
+                },
+                RbsEvidence::Top | RbsEvidence::Bot => unreachable!(),
+            }
+        }
+        RbsEvidence::Static(if unknown { None } else { truth })
+    }
+
+    /// `RbsTypeTranslator.translate_intersection`: the first member that is
+    /// neither `Top` nor `Dynamic[top]` (`Bot` qualifies); no informative
+    /// member degrades to `Dynamic[top]`.
+    fn intersection_of(members: impl IntoIterator<Item = RbsEvidence>) -> RbsEvidence {
+        members
+            .into_iter()
+            .find(|m| !matches!(m, RbsEvidence::Top | RbsEvidence::Untyped))
+            .unwrap_or(RbsEvidence::Untyped)
+    }
+
+    fn truthiness(self) -> Option<bool> {
+        match self {
+            RbsEvidence::Static(truth) => truth,
+            RbsEvidence::Top | RbsEvidence::Untyped | RbsEvidence::Bot => None,
+        }
+    }
 }
 
 impl RbsConstantShape {
@@ -699,9 +1017,14 @@ impl RbsConstantShape {
                     a.collect_class_names(out);
                 }
             }
-            RbsConstantShape::Literal(_)
+            RbsConstantShape::Variable(_)
+            | RbsConstantShape::Literal(_)
             | RbsConstantShape::Nil
             | RbsConstantShape::Bool
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType
+            | RbsConstantShape::Top
+            | RbsConstantShape::Bot
             | RbsConstantShape::Unknown => {}
         }
     }
@@ -745,6 +1068,11 @@ pub struct OverloadSignature {
     /// `OverloadSelector.overload_requires_block?`. A block-less call site never
     /// engages such an overload.
     pub block_required: bool,
+    /// `true` iff the overload declares ANY block clause (`{ … }` or `?{ … }`)
+    /// — the reference's `OverloadSelector.overload_has_block?`. A block-bearing
+    /// call engages only block-declaring overloads first, falling back to
+    /// block-ignorable ones when none matches.
+    pub has_block: bool,
     /// The method type's BOUNDED type parameters — `[I < _ToInt, T] (I index)`
     /// records `("I", _ToInt)` here and leaves the positional params' `I` as a
     /// raw [`RetainedParamType::Variable`]. The reference substitutes the bound
@@ -786,6 +1114,17 @@ pub struct OverloadSignature {
     /// must mint a union or a parameterized class rather than only compare
     /// erased heads.
     pub return_shape: RbsConstantShape,
+    /// `true` when the method carries a member-level
+    /// `%a{rigor:v1:return: …}` annotation. The reference's RBS::Extended
+    /// layer replaces the declared return with that override, which the port
+    /// does not translate here, so [`CoreData::concrete_instance_return`]
+    /// declines the method rather than answering the overridden declared
+    /// return. rigor-rs#1269.
+    pub return_override: bool,
+    /// `true` when the member carries `%a{rigor:v1:inferred-signature}` — a
+    /// fully defaulted rbs-inline skeleton with no authored parameter contract
+    /// (upstream #991). `call.wrong-arity` declines it.
+    pub inferred_signature: bool,
 }
 
 /// Sentinel for a return type that is only knowable at the CALL SITE: a block
@@ -1026,12 +1365,15 @@ struct ClassEntry {
     prepends_written: Vec<(&'static str, Vec<&'static str>)>,
     /// A `module` declaration's SELF-TYPE constraints as WRITTEN
     /// (`module PPMethods : _PPMethodsRequired`, `module Kernel : BasicObject`),
-    /// paired with the OUTER lexical context — the self-type clause is resolved
-    /// like a `< X` super clause, not like a member. RBS folds these into the
-    /// MODULE'S OWN instance definition (the reference's `PP::PPMethods` has
-    /// exactly its 11 declared methods plus the interface's `text`/`breakable`/
-    /// `group`, and NOT `Object`'s surface), so the lookups consult them for the
-    /// leaf module only and never propagate them to an includer.
+    /// paired with the INNER lexical context — RBS's
+    /// `Environment#resolve_declaration` passes `inner_context` for a module's
+    /// `self_types` (unlike a class's `< X` super clause, which uses the outer
+    /// context), so `module A : K` finds `A::K` before `::K`. RBS folds these
+    /// into the MODULE'S OWN instance definition (the reference's
+    /// `PP::PPMethods` has exactly its 11 declared methods plus the interface's
+    /// `text`/`breakable`/`group`, and NOT `Object`'s surface), so the lookups
+    /// consult them for the leaf module only and never propagate them to an
+    /// includer.
     self_types_written: Vec<(&'static str, Vec<&'static str>)>,
     /// ADR-0042 Slice 5: every INNER lexical context this entry's members were
     /// ingested under — one per reopen spelling, deduped (`class Digest::Class`
@@ -1123,6 +1465,11 @@ struct ClassEntry {
     /// surface, which resolves them through
     /// [`Self::resolve_written_ref`].
     extends_written: Vec<(&'static str, Vec<&'static str>)>,
+    /// The type arguments written on each `extend`, parallel to
+    /// [`Self::extends_written`] (same index/order). Retained so a generic
+    /// `extend M[Integer]` substitutes M's type parameters in the singleton
+    /// method signatures it contributes (rigor-rs#1360).
+    extends_args: Vec<Vec<RetainedParamType>>,
     /// `true` when the REFERENCE cannot build this class's INSTANCE definition —
     /// `RbsLoader#instance_definition` fail-softs to `nil`, so every instance
     /// call on it degrades to `Dynamic[Top]` and the oracle is silent about it.
@@ -1150,6 +1497,14 @@ struct ClassEntry {
     /// The singleton twin of [`Self::instance_def_nil`] — `String.zork`
     /// fires under a bare `class Hash` while `Kernel.zork` goes silent.
     singleton_def_nil: bool,
+    /// rigor-rs#1278: the instance definition failed ONLY on a project alias
+    /// whose original the declaring module itself could not see, while an
+    /// includer may still supply it. Its declaration tables stay intact so a
+    /// rescued includer can import and resolve them in its own context, but
+    /// the receiver itself still reads `Dynamic[top]`.
+    instance_alias_only: bool,
+    /// The singleton twin of [`Self::instance_alias_only`].
+    singleton_alias_only: bool,
 }
 
 impl ClassEntry {
@@ -1207,6 +1562,19 @@ pub struct DefinitionBuildFailure {
     pub member: Option<&'static str>,
     /// Absolute signature files contributing to the exception's locations.
     pub files: Vec<&'static str>,
+    /// Issue #997: the `RBS::NoTypeFoundError` detail — `[token, location,
+    /// refinement_hint]` — for the advice sentence that replaces the
+    /// duplicate-declaration wording. `None` for every other failure kind.
+    pub unresolved: Option<UnresolvedTypeDetail>,
+}
+
+/// The unresolved-name detail a `NoTypeFoundError` failure carries into the
+/// run-level row's advice sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedTypeDetail {
+    pub token: String,
+    pub location: Option<String>,
+    pub refinement_hint: Option<String>,
 }
 
 /// The definition-build facts a run can report exactly. `failures` contains
@@ -1280,11 +1648,18 @@ pub struct CoreData {
     /// translated-describe label expands the alias. Read via
     /// [`Self::type_alias_params`].
     type_alias_params: HashMap<&'static str, Vec<&'static str>>,
-    /// ATM substrate (Slice 1): `interface` name → its declared method names, in
-    /// declaration order (`interface _ToStr; def to_str: ...; end` ⇒
-    /// `"_ToStr" → ["to_str"]`). Read only via [`Self::interface_methods`]; no
-    /// rule wires it yet.
+    /// ATM substrate (Slice 1): `interface` name → its method names, flattened
+    /// over its included interfaces (`interface _ToStr; def to_str: ...; end` ⇒
+    /// `"_ToStr" → ["to_str"]`; `interface _B; include _A; ...` carries `_A`'s
+    /// methods too). Read via [`Self::interface_methods`] and the self-type /
+    /// extended-module surface walks. A cyclic or unresolvable include graph is
+    /// omitted (the reference's `build_interface` raises there), so callers
+    /// read `None` and decline.
     interface_method_names: HashMap<&'static str, Vec<&'static str>>,
+    /// Signature tables of the same flattened interfaces (rigor-rs#1302):
+    /// return/arity/overloads/etc., so an alias resolved through a module
+    /// self-type that names an interface carries the original signature.
+    interface_members: HashMap<&'static str, Arc<InterfaceMembers>>,
     /// ADR-0042 Slice 1: the qualified-key registry — `"ERB::Util"` and
     /// `"CGI::Util"` are DISTINCT entries here, unlike `classes` where both
     /// collapse onto the shared short key `"Util"`. PURELY ADDITIVE: no
@@ -1387,6 +1762,28 @@ enum SurfaceKind {
     DefineInstance,
     BuildInstance,
     SelfType,
+}
+
+/// Mutable state of one `qualified_ancestors` walk.
+#[derive(Default)]
+struct QualifiedWalk {
+    order: Vec<&'static str>,
+    seen: HashSet<&'static str>,
+    on_stack: HashSet<&'static str>,
+    checked: HashSet<&'static str>,
+    ok: bool,
+}
+
+/// Selector-local acceptance of one overload parameter against a concrete
+/// argument class (rigor-rs#1352). `Yes` is a proven accept, `No` a proven
+/// reject, and `Maybe` a shape the port cannot decide (literals, tuples,
+/// intersections, variables, engaged rest/trailing params). A `Maybe` keeps
+/// the overload in the candidate set but prevents it from being picked alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorAcceptance {
+    Yes,
+    Maybe,
+    No,
 }
 
 impl CoreData {
@@ -1626,6 +2023,27 @@ impl CoreData {
                     .insert((qual, name, single));
             }
         }
+        // Issue #168: stub the project-declared references the reference's
+        // `stub_missing_referenced_types` fixes up — BEFORE the structural
+        // build-failure checks and `finish`, so the synthesized names join the
+        // same maps a written decl would (and the project-sig snapshots above
+        // already exclude them). rigor-rs#1347: the mixin check in
+        // `structural_build_failures` must see these stubs, matching the
+        // reference where `include CoreExt` builds when only `module
+        // CoreExt::Sym` is declared.
+        let project_sig_classes: HashSet<&'static str> = builder
+            .classes
+            .keys()
+            .copied()
+            .filter(|k| !pre_sig.contains(k))
+            .collect();
+        let qualified_project_sig_classes: HashSet<&'static str> = builder
+            .qualified
+            .keys()
+            .copied()
+            .filter(|k| !pre_sig_qualified.contains(k))
+            .collect();
+        synthesize_missing_referenced_types(&mut builder, &qualified_project_sig_classes);
         // rigor-rs#1105: superclass mismatch, duplicated variables, invalid
         // type applications and unknown alias originals fail the class's
         // definition build on the reference too.
@@ -1757,33 +2175,117 @@ impl CoreData {
             for key in keys {
                 builder.health_failed(key, &instance_failed, &mut memo, &mut stack);
             }
-            dup_unbuildable.extend(
-                memo.into_iter().filter(|&(_, failed)| failed).map(|(q, _)| (q, true)),
-            );
+            let instance_failed_all: HashSet<&'static str> = memo
+                .iter()
+                .filter(|&(_, failed)| *failed)
+                .map(|(&q, _)| q)
+                .collect();
+            dup_unbuildable.extend(instance_failed_all.iter().map(|&q| (q, true)));
+            // rigor-rs#1336: a HARD instance failure also fails every class
+            // whose superclass / include / prepend / self-type link reaches it
+            // (RBS `build_instance` raises on the failed ancestor), while a
+            // `_def_nil` ancestor keeps its descendants buildable. Those
+            // descendants must blank their own signature tables too: a core
+            // reopen's subclass otherwise still answers its own methods' returns.
+            let hard_instance_failed: HashSet<&'static str> = if instance_failed.is_empty() {
+                HashSet::new()
+            } else {
+                let nil_def_instances: HashSet<&'static str> = nil_marks
+                    .iter()
+                    .filter(|&&(_, single)| !single)
+                    .map(|&(q, _)| q)
+                    .collect();
+                let mut hard: HashSet<&'static str> = instance_failed
+                    .iter()
+                    .filter(|q| !nil_def_instances.contains(**q))
+                    .copied()
+                    .collect();
+                if !hard.is_empty() {
+                    loop {
+                        let mut grew = false;
+                        for &q in builder.qualified.keys() {
+                            if hard.contains(q) || nil_def_instances.contains(q) {
+                                continue;
+                            }
+                            let failed = builder.health_failure_links(q).into_iter().any(|l| {
+                                l.is_some_and(|target| hard.contains(target))
+                            });
+                            if failed {
+                                hard.insert(q);
+                                grew = true;
+                            }
+                        }
+                        if !grew {
+                            break;
+                        }
+                    }
+                }
+                hard
+            };
+            for &q in &hard_instance_failed {
+                dup_unbuildable.insert((q, false));
+                dup_unbuildable.insert((q, true));
+            }
+            // rigor-rs#1336: singleton-side failures also travel down the
+            // superclass chain and across `extend` edges from an
+            // instance-failed module (`extend M` folds M's instance
+            // definition into the extender's singleton).
+            if !dup_unbuildable.is_empty() || !hard_instance_failed.is_empty() {
+                builder.propagate_singleton_build_failures(
+                    &mut dup_unbuildable,
+                    &hard_instance_failed,
+                );
+            }
         }
+        // rigor-rs#1278: alias-original failures are already per definition
+        // (an includer/extender that supplies the original builds), so they
+        // are marked softly after the hard blanking: the receiver declines,
+        // but its declaration tables stay available to rescued includers.
+        let alias_failed_instance =
+            builder.definition_tracking.alias_failed_instance.clone();
+        let alias_failed_singleton =
+            builder.definition_tracking.alias_failed_singleton.clone();
         // Issue #129: the capability-role catalogue goes in AFTER the project's
         // own signatures, per declaration (conformance table only).
         builder.conformance.ingest_capability_roles();
         let conformance = std::mem::take(&mut builder.conformance).finish();
-        let project_sig_classes: HashSet<&'static str> = builder
-            .classes
-            .keys()
-            .copied()
-            .filter(|k| !pre_sig.contains(k))
-            .collect();
-        let qualified_project_sig_classes: HashSet<&'static str> = builder
-            .qualified
-            .keys()
-            .copied()
-            .filter(|k| !pre_sig_qualified.contains(k))
-            .collect();
         let stats_unattributed_classes = std::mem::take(&mut builder.stats_unattributed_classes);
 
-        // Issue #168: stub the project-declared references the reference's
-        // `stub_missing_referenced_types` fixes up — BEFORE `finish`, so the
-        // synthesized names join the same maps a written decl would (and the
-        // project-sig snapshots above already exclude them).
-        synthesize_missing_referenced_types(&mut builder, &qualified_project_sig_classes);
+        // rigor-rs#1320: a project reopen of a pre-existing class that names a
+        // type nothing provides fails its definition build (`NoTypeFoundError`)
+        // on the reference — the stub pass only stubs project-primary classes.
+        let unresolved_failures =
+            builder.unresolved_project_type_failures(&qualified_project_sig_classes);
+        if !unresolved_failures.instance_classes.is_empty() {
+            let direct: HashSet<&'static str> =
+                unresolved_failures.instance_classes.iter().copied().collect();
+            let mut memo: HashMap<&'static str, bool> = HashMap::new();
+            let mut stack: HashSet<&'static str> = HashSet::new();
+            let keys: Vec<&'static str> = builder.qualified.keys().copied().collect();
+            for key in keys {
+                builder.health_failed(key, &direct, &mut memo, &mut stack);
+            }
+            for (q, failed) in memo {
+                if failed {
+                    dup_unbuildable.insert((q, false));
+                    dup_unbuildable.insert((q, true));
+                }
+            }
+        }
+        // rigor-rs#1347: a singleton-only unresolved `extend` type argument
+        // (`extend GG[Unkn]`) also fails the singleton build of every class
+        // that inherits the failed singleton down the superclass chain, so
+        // `Sub.u` reads `Dynamic[top]` on the reference too.
+        if !unresolved_failures.singleton_only.is_empty() {
+            for &name in &unresolved_failures.singleton_only {
+                dup_unbuildable.insert((name, true));
+            }
+            let no_instance_failures: HashSet<&'static str> = HashSet::new();
+            builder.propagate_singleton_build_failures(
+                &mut dup_unbuildable,
+                &no_instance_failures,
+            );
+        }
         // Upstream v0.4.7 (#2517): a supplied core can leave classes the
         // reference fails to build (`rbs.coverage.definition-build-failed`);
         // decline them like an unbuildable definition, both sides.
@@ -1796,6 +2298,7 @@ impl CoreData {
             type_alias_defs,
             type_alias_params,
             interface_method_names,
+            interface_members,
             mut qualified,
             short_to_qualified,
             object_constants,
@@ -1847,6 +2350,59 @@ impl CoreData {
                 }
             }
         }
+        for &name in &alias_failed_instance {
+            let mark = |entry: &mut ClassEntry| mark_alias_only(entry, true, true);
+            if let Some(entry) = qualified.get_mut(name) {
+                mark(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    mark(entry);
+                }
+            }
+        }
+        for &name in &alias_failed_singleton {
+            let mark = |entry: &mut ClassEntry| mark_alias_only(entry, false, true);
+            if let Some(entry) = qualified.get_mut(name) {
+                mark(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    mark(entry);
+                }
+            }
+        }
+        // rigor-rs#1320: a module's own instance definition fails on the
+        // reference, but its `define_instance` contribution to includers and
+        // extenders still builds — keep its tables and mark it soft
+        // (`instance_def_nil`) so ancestor walks continue through it; its
+        // singleton build fails with the instance build.
+        for name in unresolved_failures.instance_modules {
+            let apply = |entry: &mut ClassEntry| {
+                entry.instance_unbuildable = true;
+                entry.instance_def_nil = true;
+                blank_unbuildable(entry, false, true);
+            };
+            if let Some(entry) = qualified.get_mut(name) {
+                apply(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    apply(entry);
+                }
+            }
+        }
+        // An unresolved `extend` type argument fails only the singleton build.
+        for name in unresolved_failures.singleton_only {
+            if let Some(entry) = qualified.get_mut(name) {
+                blank_unbuildable(entry, false, true);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    blank_unbuildable(entry, false, true);
+                }
+            }
+        }
         if !classes.is_empty() {
             let mut data = Self {
                 source,
@@ -1861,6 +2417,7 @@ impl CoreData {
                 type_alias_defs,
                 type_alias_params,
                 interface_method_names,
+                interface_members,
                 qualified,
                 short_to_qualified,
                 object_constants,
@@ -2061,6 +2618,9 @@ impl CoreData {
     /// class methods judged absent, 36 `singleton(Gem::Specification)` FPs on
     /// dependabot-core when Slice 2 skipped the walk).
     fn qualified_class_has_singleton_method(&self, qname: &str, method: &str) -> bool {
+        if self.singleton_receiver_failed(qname) {
+            return true;
+        }
         let Some(entry) = self.qualified.get(qname) else {
             return true; // unknown ⇒ silent
         };
@@ -2090,7 +2650,8 @@ impl CoreData {
             }
         }
         // The base-object surface (shared with the short-key path).
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method);
+        let (bases_found, bases_loaded) =
+            self.singleton_bases_lookup(method, self.receiver_is_module(qname));
         if bases_found {
             return true;
         }
@@ -2144,8 +2705,12 @@ impl CoreData {
         for &anc in chain {
             if let Some(entry) = self.qualified.get(anc) {
                 if let Some(&old) = entry.singleton_aliases.get(method) {
+                    let receiver_is_module = chain
+                        .first()
+                        .and_then(|k| self.qualified.get(k))
+                        .is_some_and(|e| e.is_module);
                     if self.qualified_singleton_on_chain(chain, old, depth + 1)
-                        || self.singleton_bases_lookup(old).0
+                        || self.singleton_bases_lookup(old, receiver_is_module).0
                     {
                         return true;
                     }
@@ -2202,13 +2767,15 @@ impl CoreData {
         let mut imported: HashSet<&'static str> = HashSet::new();
         let mut uncertain = false;
         // `define_instance` walks included modules before importing the
-        // module's own members. An included interface contributes its declared
-        // method names (the port keeps those keyed by leaf).
+        // module's own members. An included interface contributes its flattened
+        // method names (the port keeps those keyed by leaf; `None` = unknown or
+        // unbuildable include graph, so the module's surface is uncertain).
         for (w, ctx) in &entry.includes_written {
             let leaf = w.rsplit("::").next().unwrap_or(w);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2231,6 +2798,11 @@ impl CoreData {
         let mut own: HashSet<&'static str> = HashSet::new();
         own.extend(entry.methods.keys().copied());
         own.extend(entry.attr_methods.iter().copied());
+        // rigor-rs#1278 review round 1: once an extender builds, every alias
+        // its extended module (or what it includes) declares is resolved in
+        // the extender's definition, so the alias name is present even when
+        // the module alone could not resolve the original.
+        own.extend(entry.aliases.keys().copied());
         // Alias originals resolve against own members, earlier imports, or
         // the module's self-types. The reference's Sorter orders alias chains;
         // this fixpoint reaches the same closure (a pure cycle stays absent
@@ -2258,8 +2830,9 @@ impl CoreData {
         for (w, ctx) in &entry.prepends_written {
             let leaf = w.rsplit("::").next().unwrap_or(w);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2383,6 +2956,21 @@ impl CoreData {
                 surface.extend(e.attr_methods.iter().copied());
             }
         }
+        // Each ancestor's own `define_instance` contribution, which resolves
+        // that entry's aliases through its own includes/prepends and (for a
+        // module) its self-type (rigor-rs#1293). Without this an alias whose
+        // original lives on a module's self-type never reaches the surface of
+        // an includer.
+        for anc in &chain {
+            match self.qualified_define_instance_surface(anc, memo) {
+                Some(s) => surface.extend(s.iter().copied()),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+        }
         loop {
             let mut grew = false;
             for anc in &chain {
@@ -2400,14 +2988,6 @@ impl CoreData {
             }
         }
         if entry.is_module {
-            match self.qualified_define_instance_surface(qname, memo) {
-                Some(s) => surface.extend(s.iter().copied()),
-                None => {
-                    memo.stack.remove(&stack_key);
-                    memo.build_instance.insert(key, None);
-                    return None;
-                }
-            }
             match self.qualified_module_self_type_surface(qname, memo) {
                 Some(s) => surface.extend(s.iter().copied()),
                 None => {
@@ -2462,8 +3042,9 @@ impl CoreData {
         for &inc in &entry.includes {
             let leaf = inc.rsplit("::").next().unwrap_or(inc);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2484,6 +3065,10 @@ impl CoreData {
         let mut own: HashSet<&'static str> = HashSet::new();
         own.extend(entry.methods.keys().copied());
         own.extend(entry.attr_methods.iter().copied());
+        // rigor-rs#1278 review round 1: the alias name is present on any
+        // extender whose build resolved it (and is harmless when the
+        // extender itself failed and declines).
+        own.extend(entry.aliases.keys().copied());
         loop {
             let mut grew = false;
             for (&new_name, &old_name) in &entry.aliases {
@@ -2506,8 +3091,9 @@ impl CoreData {
         for &pre in &entry.prepends {
             let leaf = pre.rsplit("::").next().unwrap_or(pre);
             if leaf.starts_with('_') {
-                if let Some(names) = self.interface_method_names.get(leaf) {
-                    imported.extend(names.iter().copied());
+                match self.interface_method_names.get(leaf) {
+                    Some(names) => imported.extend(names.iter().copied()),
+                    None => uncertain = true,
                 }
                 continue;
             }
@@ -2627,6 +3213,18 @@ impl CoreData {
                 surface.extend(e.attr_methods.iter().copied());
             }
         }
+        // The short-key twin of the qualified ancestor `define_instance`
+        // contribution (rigor-rs#1293).
+        for anc in &chain {
+            match self.short_define_instance_surface(anc, memo) {
+                Some(s) => surface.extend(s.iter().copied()),
+                None => {
+                    memo.stack.remove(&stack_key);
+                    memo.build_instance.insert(key, None);
+                    return None;
+                }
+            }
+        }
         loop {
             let mut grew = false;
             for anc in &chain {
@@ -2644,14 +3242,6 @@ impl CoreData {
             }
         }
         if entry.is_module {
-            match self.short_define_instance_surface(name, memo) {
-                Some(s) => surface.extend(s.iter().copied()),
-                None => {
-                    memo.stack.remove(&stack_key);
-                    memo.build_instance.insert(key, None);
-                    return None;
-                }
-            }
             match self.short_module_self_type_surface(name, memo) {
                 Some(s) => surface.extend(s.iter().copied()),
                 None => {
@@ -2705,13 +3295,31 @@ impl CoreData {
         let Some(q) = self.resolve_written_ref(written, ctx) else {
             return false;
         };
+        self.qualified_define_instance_complete(q)
+    }
+
+    /// Whether the `define_instance` surface of module `q` is fully known:
+    /// its ancestor walk completes, or — rigor-rs#1320 — it is a module whose
+    /// own instance build failed on an unresolved member type (soft
+    /// `def_nil`) while its `define_instance` contribution still builds.
+    fn qualified_define_instance_complete(&self, q: &'static str) -> bool {
         let Some(m) = self.qualified.get(q) else {
             return false;
         };
         if !m.is_module {
             return false;
         }
-        self.qualified_ancestors(q).1
+        if self.qualified_ancestors(q).1 {
+            return true;
+        }
+        if m.instance_alias_only {
+            return self.qualified_declaration_chain_complete(q);
+        }
+        if m.instance_unbuildable && m.instance_def_nil {
+            let mut memo = self.extended_surface_memo.lock().unwrap();
+            return self.qualified_define_instance_surface(q, &mut memo).is_some();
+        }
+        false
     }
 
     /// Walk the full flattened ancestor chain; a method is present if ANY
@@ -2724,6 +3332,17 @@ impl CoreData {
         if !self.classes.contains_key(class_name) {
             return false;
         }
+        // rigor-rs#1308: when the isolated qualified registry holds this exact
+        // name, answer over that entry and its written ancestor chain. The
+        // short registry merges every same-leaf declaration, so a namespaced
+        // `App::String` / `App::Comparable` / `App::Range` can truncate the
+        // core class's short chain (making every absent method answer
+        // "present") and a namespaced `App::Integer` can add a method the core
+        // class never had. The reference keeps the two classes apart. The
+        // short path remains only for a short key with no qualified twin.
+        if self.qualified.contains_key(class_name) {
+            return self.qualified_class_has_method(class_name, method);
+        }
         let (chain, complete) = self.ancestors(class_name);
         if self.lookup_on_chain(&chain, method).is_some() {
             return true;
@@ -2733,6 +3352,23 @@ impl CoreData {
         // `ClassEntry::attr_methods`.
         if self.attr_on_chain(&chain, method) {
             return true;
+        }
+        // rigor-rs#1293: an alias declared in a module whose original lives on
+        // that module's self-type (`module A : K; alias ya y; end`) is imported
+        // into an includer's instance surface by RBS's `define_instance`, but
+        // the chain lookup above only resolves alias originals over the
+        // ancestor chain. Consult the memoised build-instance surface as an
+        // additional PRESENT source (the self-type methods themselves are not
+        // imported, only the alias names).
+        {
+            let mut memo = self.extended_surface_memo.lock().unwrap();
+            if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+                if let Some(surface) = self.short_build_instance_surface(key, &mut memo) {
+                    if surface.contains(method) {
+                        return true;
+                    }
+                }
+            }
         }
         // Not found across the chain. Only witness absence if the chain is
         // fully loaded; otherwise assume present (zero false positive).
@@ -2759,14 +3395,24 @@ impl CoreData {
     /// qualified entry (`qualified["Status"]` = the project's own surface, NOT
     /// the short-key merge of project `Status` + stdlib `Process::Status`). The
     /// LEAF's own methods + instance aliases come from the qualified entry; its
-    /// ANCESTORS (superclass / includes — stored short, but ancestors are
-    /// top-level/global names) resolve through the existing short-key chain
-    /// walk, so `Object`/`Kernel`/`BasicObject` are found. A class with no
-    /// declared superclass defaults to `Object` (mirroring [`Self::finish`],
-    /// which defaults only the short map). Absence is witnessed ONLY when the
-    /// whole chain is loaded (conservative-complete, never a false positive).
+    /// ANCESTORS resolve AS WRITTEN against their recorded lexical context
+    /// through [`Self::qualified_ancestors`] / [`Self::resolve_written_ref`]
+    /// (`collect_qualified`), so `Object`/`Kernel`/`BasicObject` are found and
+    /// a namespaced same-leaf twin never leaks in. Absence is witnessed ONLY
+    /// when the whole chain is loaded (conservative-complete, never a false
+    /// positive).
+    ///
+    /// rigor-rs#1319: there is deliberately NO short-key ancestor fallback.
+    /// The short `classes` map merges every same-leaf declaration, so a
+    /// namespaced `App::Comparable` / `App::Object` / `App::Kernel` /
+    /// `App::BasicObject` / `App::Enumerable` that DEFINES a method (or
+    /// includes a loaded module defining one) leaks it into core receivers
+    /// through the short chain even though the qualified chain resolves the
+    /// core class's own written ancestors. The qualified walk is the faithful
+    /// surface: every declaration populates the written fields, and a link it
+    /// cannot resolve already reads as present (`!qcomplete`).
     pub fn qualified_class_has_method(&self, qname: &str, method: &str) -> bool {
-        let Some(entry) = self.qualified.get(qname) else {
+        let Some((&qkey, entry)) = self.qualified.get_key_value(qname) else {
             return true; // unknown ⇒ silent
         };
         // The reference cannot build this INSTANCE definition ⇒ no known surface
@@ -2780,56 +3426,16 @@ impl CoreData {
         if entry.methods.contains_key(method) || Self::instance_alias_resolves(entry, method) {
             return true;
         }
-        // Ancestors: walk each include + the superclass through the SHORT-key
-        // chain (ancestors are global names). A class's implicit `Object`
-        // superclass is defaulted here (the qualified map is not Object-defaulted
-        // in `finish`).
-        let mut order: Vec<&'static str> = Vec::new();
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut complete = true;
-        for pre in &entry.prepends {
-            self.collect(pre, &mut order, &mut seen, &mut complete, false);
-        }
-        for inc in &entry.includes {
-            self.collect(inc, &mut order, &mut seen, &mut complete, false);
-        }
-        // A MODULE gets `Object` here too. RBS gives a module declaration an
-        // implicit self-type of `::Object` when it declares none, so a value
-        // that satisfies `is_a?(Digest::Instance)` carries Object's surface —
-        // oracle-verified 2026-08-08: the reference is SILENT on
-        // `Digest::Instance#frozen?` while it FIRES on a typo (probe q5). The
-        // pre-S1 `!entry.is_module` guard made every Object method on a module
-        // guard target read as proven-absent, which S2 would have turned into a
-        // live false positive.
-        let sup = entry.superclass.or({
-            if qname != "BasicObject" {
-                Some("Object")
-            } else {
-                None
-            }
-        });
-        if let Some(s) = sup {
-            self.collect(s, &mut order, &mut seen, &mut complete, false);
-        }
-        if self.lookup_on_chain(&order, method).is_some() || self.attr_on_chain(&order, method) {
-            return true;
-        }
-        // S1 (2026-08-08): the SHORT-key ancestor walk above under-reports
-        // inherited methods for a namespaced entry, because a nested
-        // superclass/include is stored LEAF-only and the leaf may be the wrong
-        // class or a merged composite. Measured "proven absent" while the
-        // reference is SILENT: `Digest::SHA256#hexdigest` / `#digest`
-        // (`Digest::Base → Digest::Class → include Digest::Instance`, whose
-        // leaves `Base`/`Class` are both ambiguous), probes v1/v2/v3/p7b.
-        //
-        // The PR #64 machinery already resolves those references AS WRITTEN
-        // against their recorded lexical context (`collect_qualified` →
-        // `resolve_written_ref`), so consult that chain too. It is an
-        // additional PRESENT source, never a new absence witness: the
-        // short-key result above is left untouched, and a walk that could not
-        // resolve every link (`complete == false`) reads as PRESENT — the safe
-        // direction for an absence witness, and exactly the spec's
-        // "residual ambiguity ⇒ treat the method as present" rule.
+        // S1 (2026-08-08): the as-written ancestor walk. The PR #64 machinery
+        // resolves every superclass/include/self-type reference AS WRITTEN
+        // against its recorded lexical context (`collect_qualified` →
+        // `resolve_written_ref`). Measured "proven absent" while the reference
+        // is SILENT before this existed: `Digest::SHA256#hexdigest` /
+        // `#digest` (`Digest::Base → Digest::Class → include Digest::Instance`,
+        // whose leaves `Base`/`Class` are both ambiguous), probes v1/v2/v3/p7b.
+        // A walk that could not resolve every link (`complete == false`) reads
+        // as PRESENT — the safe direction for an absence witness, and exactly
+        // the spec's "residual ambiguity ⇒ treat the method as present" rule.
         let (qchain, qcomplete) = self.qualified_ancestors(qname);
         if !qcomplete
             || self.qualified_lookup_on_chain(&qchain, method, 0).is_some()
@@ -2848,9 +3454,24 @@ impl CoreData {
         if self.qualified_self_type_provides(qname, method) {
             return true;
         }
-        // Absent across the leaf + its resolvable ancestry: witness only when
-        // the chain is fully loaded.
-        !complete
+        // rigor-rs#1293: the qualified twin of the build-instance surface
+        // consult in `class_has_method` — a module's `define_instance`
+        // contribution resolves its aliases through its self-type, and that
+        // alias name is imported into an includer/prepender even though the
+        // self-type's methods themselves are not.
+        {
+            let mut memo = self.extended_surface_memo.lock().unwrap();
+            match self.qualified_build_instance_surface(qkey, &mut memo) {
+                Some(surface) if surface.contains(method) => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+        // Absent across the leaf + its resolvable ancestry. The qualified
+        // chain's completeness is the reference's build condition and was
+        // checked above (`!qcomplete` returns present); the short-key merge is
+        // never consulted (rigor-rs#1308, rigor-rs#1319).
+        false
     }
 
     /// Whether `qname`'s own SELF-TYPE constraints supply `method`. An
@@ -3120,6 +3741,12 @@ impl CoreData {
     /// are loaded, and none of (a)/(b) defines `method`. If the class is unknown,
     /// its chain is incomplete, or any base class is missing ⇒ `true`.
     pub fn class_has_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        // rigor-rs#1347: a failed singleton definition (its own, or the
+        // Class/Module base instance definition it builds on) has no known
+        // surface, so absence is inconclusive.
+        if self.singleton_receiver_failed(class_name) {
+            return true;
+        }
         // A project-introduced class/module whose INSTANCE definition cannot
         // build (a class mixed in, a module superclass, an undeclared module
         // self-type on the chain …) reads `Dynamic[top]` on the reference for
@@ -3155,7 +3782,8 @@ impl CoreData {
         // (b) Instance methods of the class object's own ancestry (it is a
         //     `Class`) — `new`, `name`, etc. from Class/Module/Object/Kernel/
         //     BasicObject. Their presence is also a completeness precondition.
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method);
+        let (bases_found, bases_loaded) =
+            self.singleton_bases_lookup(method, self.receiver_is_module(class_name));
         if bases_found {
             return true;
         }
@@ -3174,7 +3802,10 @@ impl CoreData {
     /// precondition). Shared by [`Self::class_has_singleton_method`] and the
     /// singleton-alias resolution, so an alias whose TARGET is a base method
     /// (`alias self.compile self.new`, where `new` is `Class#new`) resolves.
-    fn singleton_bases_lookup(&self, method: &str) -> (bool, bool) {
+    fn singleton_bases_lookup(&self, method: &str, receiver_is_module: bool) -> (bool, bool) {
+        if self.singleton_base_failed(receiver_is_module) {
+            return (false, false);
+        }
         const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
         let mut loaded = true;
         let mut found = false;
@@ -3226,12 +3857,22 @@ impl CoreData {
             for &module in &entry.extends {
                 // `extend M` folds M's INSTANCE methods into this class object,
                 // so an M whose instance definition does not build truncates the
-                // singleton surface just as an unloaded M does.
+                // singleton surface just as an unloaded M does. `singleton_ancestors`
+                // recurses `instance_ancestors(M)`, so an unbuildable self-type
+                // (cycle / missing target) truncates it too.
                 if self
                     .classes
                     .get(module)
                     .is_none_or(|m| m.instance_unbuildable && !m.instance_def_nil)
                 {
+                    complete = false;
+                }
+                let q = if self.qualified.contains_key(module) {
+                    Some(module)
+                } else {
+                    self.resolve_short_unambiguous(module)
+                };
+                if q.is_some_and(|q| !self.qualified_define_instance_complete(q)) {
                     complete = false;
                 }
             }
@@ -3286,8 +3927,12 @@ impl CoreData {
                     // The alias target may live on the singleton chain OR on the
                     // base-class surface (`alias self.compile self.new`, where
                     // `new` is `Class#new`), so check both.
+                    let receiver_is_module = chain
+                        .first()
+                        .and_then(|k| self.classes.get(k))
+                        .is_some_and(|e| e.is_module);
                     if self.singleton_on_chain(chain, old, depth + 1)
-                        || self.singleton_bases_lookup(old).0
+                        || self.singleton_bases_lookup(old, receiver_is_module).0
                     {
                         return true;
                     }
@@ -3301,11 +3946,17 @@ impl CoreData {
     /// ancestor wins), resolving through `alias` definitions. `None` if the
     /// return is not a known concrete class (or the method is unknown).
     pub fn method_return(&self, class_name: &str, method: &str) -> Option<&'static str> {
-        // ADR-0042 Slice 5: a namespaced receiver (absent from the short map,
-        // present in the qualified registry) routes to qualified resolution; a
-        // top-level name never takes this branch (its qualified key IS its
-        // short key), so short-key behavior is byte-identical.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
+        // rigor-rs#1333: route through the qualified registry whenever this
+        // exact name has a qualified entry, mirroring `class_has_method`
+        // (rigor-rs#1308/#1319). The short `classes` map merges every
+        // same-leaf declaration, so a namespaced core twin (`App::Kernel`,
+        // `App::Object`, `App::String`, `App::Comparable`) would otherwise
+        // leak its return into core receivers. The short path remains only
+        // for a short key with no qualified twin.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_core(class_name, method).map(|(r, _)| r);
         }
         let ret = self
@@ -3319,7 +3970,9 @@ impl CoreData {
     /// and [`Self::method_return_nilable`] (rigor-rs#658: a receiver chain's
     /// `type_call` asked the same `("Array", "push")` query per level). A
     /// class the short map does not hold computes the plain walk (its chain
-    /// declines at once) — the qualified branch sits ABOVE every caller.
+    /// declines at once) — the qualified branch sits ABOVE every caller and
+    /// fires whenever `class_name` has a qualified entry (rigor-rs#1333), so
+    /// this short walk serves only a short key with no qualified twin.
     fn chain_method_lookup(
         &self,
         class_name: &str,
@@ -3327,7 +3980,8 @@ impl CoreData {
     ) -> Option<MethodSlot> {
         let Some((&key, _)) = self.classes.get_key_value(class_name) else {
             let (chain, _) = self.ancestors(class_name);
-            return self.lookup_on_chain(&chain, method);
+            let target = self.resolve_method_on_chain(MethodTable::Short, &chain, method)?;
+            return self.resolved_slot(target);
         };
         if let Some(hit) = self
             .method_memo
@@ -3338,8 +3992,9 @@ impl CoreData {
         {
             return *hit;
         }
-        let (chain, _) = self.ancestors(class_name);
-        let out = self.lookup_on_chain(&chain, method);
+        let out = self
+            .resolve_method_on_key(MethodTable::Short, key, method)
+            .and_then(|t| self.resolved_slot(t));
         self.method_memo
             .lock()
             .unwrap()
@@ -3350,39 +4005,6 @@ impl CoreData {
         out
     }
 
-    /// [`Self::method_tuple_return`]'s first-definer ancestor, through the
-    /// per-(class, method) memo. `None` means no ancestor declared `method`
-    /// at all — the tuple answer is then `None` either way.
-    fn tuple_definer(&self, class_name: &str, method: &str) -> Option<&'static str> {
-        let (&key, _) = self.classes.get_key_value(class_name)?;
-        if let Some(hit) = self
-            .method_memo
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|m| m.tuple_definer.get(method))
-        {
-            return *hit;
-        }
-        let (chain, _) = self.ancestors(class_name);
-        let mut out = None;
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if entry.methods.contains_key(method) {
-                    out = Some(anc);
-                    break;
-                }
-            }
-        }
-        self.method_memo
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .tuple_definer
-            .insert(method.into(), out);
-        out
-    }
     /// QUERIED with (the receiver), yielding that class's interned key so the
     /// result round-trips to a Nominal the rules can witness against. A receiver
     /// the index does not model resolves to `None` (⇒ Dynamic), never to the
@@ -3400,23 +4022,26 @@ impl CoreData {
 
     /// The structured TUPLE return of `class_name#method` — the descriptor
     /// [`Self::method_return`] cannot carry (a tuple collapses to `None` there).
-    /// First-definer-wins over the flattened ancestor chain, the same walk
-    /// [`Self::method_return_is_void`] rides; aliases are NOT chased (an
-    /// under-emit, never a wrong answer). `None` ⇒ no tuple return ⇒ every
-    /// caller behaves exactly as before.
+    /// First-definer-wins over the flattened ancestor chain, resolving instance
+    /// `alias`es in each declaring entry's context (rigor-rs#1302). `None` ⇒ no
+    /// tuple return ⇒ every caller behaves exactly as before.
     pub fn method_tuple_return(&self, class_name: &str, method: &str) -> Option<&[RbsReturnShape]> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a tuple shape.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_tuple_return(class_name, method);
         }
-        // rigor-rs#658 — the definer memo: the FIRST ancestor declaring
-        // `method` (the walk's own answer), then the descriptor borrowed
-        // from THAT entry exactly as the walk returned it.
-        let definer = self.tuple_definer(class_name, method)?;
-        self.classes
-            .get(definer)
-            .and_then(|entry| entry.tuple_returns.get(method))
-            .map(|v| v.as_slice())
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => {
+                let (chain, _) = self.ancestors(class_name);
+                self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+            }
+        }?;
+        self.resolved_tuple(target)
     }
 
     /// The singleton twin of [`Self::method_tuple_return`]
@@ -3428,8 +4053,13 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a singleton
+        // tuple shape.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_tuple_return(class_name, method);
         }
         let mut seen: HashSet<&str> = HashSet::new();
@@ -3438,6 +4068,9 @@ impl CoreData {
             let (&key, entry) = self.classes.get_key_value(name)?;
             if !seen.insert(key) {
                 return None; // superclass cycle guard.
+            }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
             }
             if entry.singleton_methods.contains_key(method) {
                 return entry.singleton_tuple_returns.get(method).map(|v| v.as_slice());
@@ -3486,8 +4119,13 @@ impl CoreData {
     /// untyped — `name`/`to_s` are handled by the caller (C3a Part B) and
     /// anything else declines (FP-safe under-emit).
     pub fn singleton_method_return(&self, class_name: &str, method: &str) -> Option<&'static str> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a singleton
+        // return.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_method_return(class_name, method, 0);
         }
         self.singleton_method_return_inner(class_name, method, 0)
@@ -3495,31 +4133,40 @@ impl CoreData {
 
     /// Whether `class_name#method`'s author-declared RBS return is `void`
     /// (ADR-100, consumed by `static.value-use.void`). Resolved at the FIRST
-    /// ancestor that defines the method — the same first-definer-wins walk
-    /// `method_return` rides — so an override that redeclares a non-void
-    /// return correctly reads non-void. Aliases are not chased (under-emit).
+    /// defining ancestor — the same first-definer-wins walk `method_return`
+    /// rides, with instance aliases resolved in their declaring entry's own
+    /// context (rigor-rs#1302) — so an override that redeclares a non-void
+    /// return correctly reads non-void.
     pub fn method_return_is_void(&self, class_name: &str, method: &str) -> bool {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.instance_receiver_failed(class_name) {
+            return false;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a void mark.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_is_void(class_name, method);
         }
-        let (chain, _) = self.ancestors(class_name);
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if entry.methods.contains_key(method) {
-                    return entry.void_methods.contains(method);
-                }
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => {
+                let (chain, _) = self.ancestors(class_name);
+                self.resolve_method_on_chain(MethodTable::Short, &chain, method)
             }
-        }
-        false
+        };
+        target.is_some_and(|t| self.resolved_is_void(t))
     }
 
     /// The singleton twin of [`Self::method_return_is_void`]
     /// (`def self.x: () -> void`), walked over the own superclass chain like
     /// [`Self::singleton_method_return`].
     pub fn singleton_method_is_void(&self, class_name: &str, method: &str) -> bool {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.singleton_receiver_failed(class_name) {
+            return false;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a singleton
+        // void mark.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_is_void(class_name, method);
         }
         let mut seen: HashSet<&str> = HashSet::new();
@@ -3529,6 +4176,9 @@ impl CoreData {
                 return false;
             };
             if !seen.insert(key) {
+                return false;
+            }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
                 return false;
             }
             if entry.singleton_methods.contains_key(method) {
@@ -3571,6 +4221,9 @@ impl CoreData {
             if !seen.insert(key) {
                 return None; // superclass cycle guard.
             }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
+            }
             if let Some(&(ret, _, is_instance)) = entry.singleton_methods.get(method) {
                 let nilable = entry.nilable_singleton_methods.contains(method);
                 return if is_instance { Some(self_key) } else { ret }.map(|r| (r, nilable));
@@ -3598,8 +4251,13 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a nilable
+        // return.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_core(class_name, method);
         }
         self.chain_method_lookup(class_name, method)
@@ -3620,12 +4278,22 @@ impl CoreData {
     /// isn't precisely modeled (no block overload, or a generic/union/void/
     /// unknown return) ⇒ the caller declines to `Dynamic` (zero-FP).
     pub fn method_return_with_block(&self, class_name: &str, method: &str) -> Option<&'static str> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a block return.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_with_block(class_name, method);
         }
-        let (chain, _) = self.ancestors(class_name);
-        let ret = self.lookup_block_return_on_chain(&chain, method, 0)?;
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => {
+                let (chain, _) = self.ancestors(class_name);
+                self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+            }
+        }?;
+        let ret = self.resolved_block_return(target)?;
         if ret == SELF_RETURN {
             // `self` block return ⇒ the receiver type itself. Hand back the
             // receiver's interned `&'static` name (matching the stored key) only
@@ -3743,6 +4411,1039 @@ impl CoreData {
         })
     }
 
+    /// `nil?` on an RBS-known class (rigor-rs#1237): `Some(answer)` when the
+    /// resolved declaration is core `Kernel#nil?` (`false`) or `NilClass#nil?`
+    /// (`true`). `None` for any other owner, a `BasicObject` descendant with
+    /// no `nil?` at all, or an incomplete chain.
+    pub fn core_nil_answer(&self, name: &str, singleton: bool) -> Option<bool> {
+        let core = |owner: &str| match owner {
+            "Kernel" => Some(false),
+            "NilClass" => Some(true),
+            _ => None,
+        };
+        if singleton {
+            return match self.singleton_ancestor_owners(name) {
+                Some(owners) => owners
+                    .into_iter()
+                    .find(|&(owner, own_singleton)| {
+                        if own_singleton {
+                            self.singleton_declared_own(owner, "nil?")
+                        } else {
+                            self.instance_declared_own(owner, "nil?")
+                        }
+                    })
+                    .and_then(|(owner, _)| core(owner)),
+                None => (!self.classes.contains_key(name)
+                    && !self.singleton_declared_own(name, "nil?"))
+                .then_some(false),
+            };
+        }
+        if self.classes.contains_key(name) {
+            if !self.ancestors(name).1 {
+                return None;
+            }
+            return match self.declaring_ancestor(name, "nil?") {
+                Some(owner) => core(owner),
+                None => self.is_module(name).then_some(false),
+            };
+        }
+        let (chain, complete) = self.qualified_ancestors(name);
+        if !complete {
+            return None;
+        }
+        match chain.into_iter().find(|anc| self.instance_declared_own(anc, "nil?")) {
+            Some(owner) => core(owner),
+            None => self.is_qualified_module(name).then_some(false),
+        }
+    }
+
+    /// The concrete non-nilable RBS instance return for `class_name#method`,
+    /// over the same qualified-preferred chain and alias resolution as
+    /// [`Self::instance_declaration`]. Every overload must agree on the return
+    /// shape; any other shape (`void`, `self`, `instance`, `untyped`, optional,
+    /// union, tuple, alias, …) declines. rigor-rs#1241.
+    pub fn concrete_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for(class_name, method, Some(0), false)
+    }
+
+    /// The call-shape-aware twin of [`Self::concrete_instance_return`]
+    /// (rigor-rs#1258). Keeps the #1241 all-overloads-agree concrete answer,
+    /// then falls back to the selected overloads' truthiness: a return the port
+    /// cannot intern (`Time`, a union, alias, tuple/record/proc/singleton,
+    /// `self`/`instance`, or agreeing truthy overloads) answers
+    /// [`RbsConcreteReturn::Truthy`] / [`RbsConcreteReturn::Falsey`] so branch
+    /// certainty narrows like the reference. `arg_count: None` (an imprecise
+    /// call shape) requires every overload to agree.
+    pub fn concrete_instance_return_for(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+    ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for_call(class_name, method, arg_count, has_block, None)
+    }
+
+    /// Argument-type-aware twin of [`Self::concrete_instance_return_for`]
+    /// (rigor-rs#1311): `arg_classes` carries the concrete argument classes
+    /// when every positional argument is known, so an overload selected by
+    /// argument type (`(Integer) -> Time | (String) -> nil`) answers its own
+    /// return truthiness instead of requiring every same-arity overload to
+    /// agree. `None` keeps the arity-only agreement discipline.
+    pub fn concrete_instance_return_for_call(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for_call_with_receiver_args(
+            class_name,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+            &[],
+        )
+    }
+
+    /// Receiver-type-argument-aware twin of
+    /// [`Self::concrete_instance_return_for_call`]: `Box[top]` supplies
+    /// `T = top` to the generic class's method return before its truthiness
+    /// and exact-carrier translation (rigor-rs#1351). An empty slice is the
+    /// no-type-argument receiver the older callers use.
+    pub fn concrete_instance_return_for_call_with_receiver_args(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+    ) -> Option<RbsConcreteReturn> {
+        let qualified = self.prefers_qualified_return(class_name);
+        // A definition the reference cannot build has no RBS surface at all
+        // (`instance_definition` is nil), so no signature return answers.
+        // rigor-rs#1269: an incomplete port ancestor walk is not by itself a
+        // build failure (interfaces and class/module aliases resolve on the
+        // reference); only a known build failure declines here.
+        if !self.instance_definition_buildable(class_name) {
+            return None;
+        }
+        let (chain, _) = self.instance_chain(class_name);
+        let (_definer, overloads, via_alias) =
+            self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
+        for ov in overloads {
+            // The reference reads the `return:` override off the member's own
+            // annotations; an alias does not carry its target's annotation.
+            if ov.return_override && !via_alias {
+                return None;
+            }
+        }
+        // The #1241 concrete answer: every overload agrees on an internable
+        // class / literal / bool. Keep its exact shape so chained dispatch is
+        // unchanged. A return carrying a type variable (generic class/method
+        // return, rigor-rs#1351) or a union that reaches an alias (F1's
+        // `(ali & String) | bot`) is translated through the alias/type-var
+        // aware walk; the long-standing top-level shapes keep the flat match.
+        let mut agreed: Option<RbsConcreteReturn> = None;
+        let mut exact = true;
+        for ov in overloads {
+            let vars = self.shape_type_vars(
+                class_name,
+                receiver_type_args,
+                Some(ov),
+                arg_classes,
+            );
+            let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
+                match self.shape_concrete_depth(&ov.return_shape, 0, &vars) {
+                    RbsConcreteShape::Concrete(ret) => Some(ret),
+                    _ => None,
+                }
+            } else {
+                match &ov.return_shape {
+                    RbsConstantShape::ClassInstance(name, _) => {
+                        // `retained_const_type` already resolved the name
+                        // lexically (an absolute `::Name` keeps its root
+                        // spelling). Re-running the member resolver here would
+                        // re-resolve a root `String` against the enclosing
+                        // namespace (`App::String`, #1253).
+                        if !self.qualified.contains_key(name)
+                            && !self.classes.contains_key(name)
+                        {
+                            None
+                        } else {
+                            Some(RbsConcreteReturn::Class(name))
+                        }
+                    }
+                    RbsConstantShape::Literal(scalar) => {
+                        Some(RbsConcreteReturn::Literal(scalar.clone()))
+                    }
+                    RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
+                    RbsConstantShape::Nil => Some(RbsConcreteReturn::Literal(
+                        rigor_types::Scalar::Nil,
+                    )),
+                    _ => None,
+                }
+            };
+            let Some(this) = this else {
+                exact = false;
+                break;
+            };
+            match &agreed {
+                Some(prev) if *prev != this => {
+                    exact = false;
+                    break;
+                }
+                Some(_) => {}
+                None => agreed = Some(this),
+            }
+        }
+        if exact {
+            if let Some(answer) = agreed {
+                return Some(answer);
+            }
+        }
+        // Otherwise carry the selected overloads' truthiness (rigor-rs#1258).
+        let selected = self.select_overloads_for_shape(
+            class_name,
+            overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+        );
+        let mut truth: Option<bool> = None;
+        for ov in selected {
+            let vars = self.shape_type_vars(
+                class_name,
+                receiver_type_args,
+                Some(ov),
+                arg_classes,
+            );
+            let t = self.shape_truthiness(&ov.return_shape, &vars)?;
+            match truth {
+                Some(prev) if prev != t => return None,
+                _ => truth = Some(t),
+            }
+        }
+        match truth {
+            Some(true) => Some(RbsConcreteReturn::Truthy),
+            Some(false) => Some(RbsConcreteReturn::Falsey),
+            None => None,
+        }
+    }
+
+    /// Whether an overload return shape needs the alias/type-variable-aware
+    /// exact walk: a return mentioning a type variable (generic class/method
+    /// return, rigor-rs#1351) or a top-level union that reaches an alias
+    /// (`(ali & String) | bot`). Other shapes keep the legacy flat exact match
+    /// and truthiness fallback.
+    fn shape_needs_exact_translation(shape: &RbsConstantShape) -> bool {
+        fn has_variable(shape: &RbsConstantShape) -> bool {
+            match shape {
+                RbsConstantShape::Variable(_) => true,
+                RbsConstantShape::ClassInstance(_, args)
+                | RbsConstantShape::Alias(_, args)
+                | RbsConstantShape::Union(args)
+                | RbsConstantShape::Intersection(args)
+                | RbsConstantShape::Tuple(args) => args.iter().any(has_variable),
+                RbsConstantShape::Optional(inner) => has_variable(inner),
+                RbsConstantShape::Record(fields) => {
+                    fields.iter().any(|(_, ty, _)| has_variable(ty))
+                }
+                RbsConstantShape::ClassSingleton(_)
+                | RbsConstantShape::Literal(_)
+                | RbsConstantShape::Proc
+                | RbsConstantShape::Nil
+                | RbsConstantShape::Bool
+                | RbsConstantShape::SelfType
+                | RbsConstantShape::InstanceType
+                | RbsConstantShape::Top
+                | RbsConstantShape::Bot
+                | RbsConstantShape::Unknown => false,
+            }
+        }
+        fn has_alias(shape: &RbsConstantShape) -> bool {
+            match shape {
+                RbsConstantShape::Alias(_, _) => true,
+                RbsConstantShape::ClassInstance(_, args)
+                | RbsConstantShape::Union(args)
+                | RbsConstantShape::Intersection(args)
+                | RbsConstantShape::Tuple(args) => args.iter().any(has_alias),
+                RbsConstantShape::Optional(inner) => has_alias(inner),
+                RbsConstantShape::Record(fields) => {
+                    fields.iter().any(|(_, ty, _)| has_alias(ty))
+                }
+                RbsConstantShape::Variable(_)
+                | RbsConstantShape::ClassSingleton(_)
+                | RbsConstantShape::Literal(_)
+                | RbsConstantShape::Proc
+                | RbsConstantShape::Nil
+                | RbsConstantShape::Bool
+                | RbsConstantShape::SelfType
+                | RbsConstantShape::InstanceType
+                | RbsConstantShape::Top
+                | RbsConstantShape::Bot
+                | RbsConstantShape::Unknown => false,
+            }
+        }
+        has_variable(shape)
+            || matches!(shape, RbsConstantShape::Union(_)) && has_alias(shape)
+    }
+
+    /// The type-variable bindings in scope for one overload: the receiver
+    /// class's declared type parameters zipped with its type arguments, plus
+    /// any method type parameter bound directly from a positional argument's
+    /// class (`[X] (X) -> ...` called with `nil`).
+    fn shape_type_vars(
+        &self,
+        class_name: &str,
+        receiver_type_args: &[RbsConstantShape],
+        overload: Option<&OverloadSignature>,
+        arg_classes: Option<&[&str]>,
+    ) -> Vec<(&'static str, RbsConstantShape)> {
+        let mut vars: Vec<(&'static str, RbsConstantShape)> = Vec::new();
+        // The port only threads receiver/method type arguments for project
+        // `sig/` classes (rigor-rs#1351); core generic methods keep the
+        // pre-existing unbound-variable truthiness so unrelated redefinition
+        // and dispatch behavior does not drift.
+        if !self.is_project_sig_class(class_name)
+            && !self.is_qualified_project_sig_class(class_name)
+        {
+            return vars;
+        }
+        if let Some(params) = self.class_type_param_names(class_name) {
+            for (name, arg) in params.iter().zip(receiver_type_args) {
+                vars.push((*name, arg.clone()));
+            }
+        }
+        if let (Some(ov), Some(classes)) = (overload, arg_classes) {
+            let params = ov
+                .required_positionals
+                .iter()
+                .chain(ov.optional_positionals.iter());
+            for (param, class) in params.zip(classes) {
+                if let RetainedParamType::Variable(name) = param {
+                    if !vars.iter().any(|(n, _)| *n == *name) {
+                        vars.push((*name, Self::arg_class_shape(class)));
+                    }
+                }
+            }
+        }
+        vars
+    }
+
+    /// The RBS type variable substitution for a positional argument class
+    /// (`nil`'s `NilClass` is falsey, `false`'s `FalseClass` falsey, every
+    /// other concrete class is a truthy nominal).
+    fn arg_class_shape(class: &str) -> RbsConstantShape {
+        match class {
+            "NilClass" => RbsConstantShape::Nil,
+            "FalseClass" => {
+                RbsConstantShape::Literal(rigor_types::Scalar::Bool(false))
+            }
+            "TrueClass" => RbsConstantShape::Literal(rigor_types::Scalar::Bool(true)),
+            _ => RbsConstantShape::ClassInstance(intern(class), Vec::new()),
+        }
+    }
+
+    /// Mirror the reference `OverloadSelector`'s arity / block-shape / argument
+    /// class filter enough to pick which overload(s) answer a condition
+    /// (rigor-rs#1258, #1311, #1352): the reference reorders by receiver
+    /// affinity, then its strict pass picks the FIRST overload whose engaged
+    /// positional params are strictly typed and accept the precise arguments;
+    /// with no strict match the gradual pass picks the first match (for precise
+    /// arguments) or every match (an imprecise argument joins them). A block
+    /// call engages block-declaring overloads first, falling back to
+    /// block-ignorable ones; with no match the reference's `no_match_fallback`
+    /// picks the first non-block-required overload (else the first).
+    ///
+    /// rigor-rs#1352 review: a single overload is returned ONLY when the pick
+    /// is proven. Passes 0 (`find_proven_overload`) and 1.5 (alias strict arms)
+    /// are not ported, and rest/trailing param types are not retained, so an
+    /// unproven pick (undecidable param shape, engaged rest/trailing param,
+    /// declared-order vs affinity-order disagreement, or multiple gradual
+    /// matches with no strict match) returns every match and lets the caller
+    /// require agreement as master did.
+    fn select_overloads_for_shape<'a>(
+        &self,
+        class_name: &str,
+        overloads: &'a [OverloadSignature],
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+    ) -> Vec<&'a OverloadSignature> {
+        if arg_count.is_none() {
+            return overloads.iter().collect();
+        }
+        let n = arg_count.unwrap_or(0);
+        let ordered = self.receiver_affinity_order(overloads, class_name);
+        let precise = arg_classes.is_some() || n == 0;
+        let empty: [&str; 0] = [];
+        let concrete_classes: Option<&[&str]> = if n == 0 && arg_classes.is_none() {
+            Some(&empty)
+        } else {
+            arg_classes.filter(|classes| classes.len() == n)
+        };
+        let matches_for = |order: &[&'a OverloadSignature],
+                           allow: &dyn Fn(&OverloadSignature) -> bool|
+         -> Vec<&'a OverloadSignature> {
+            order
+                .iter()
+                .copied()
+                .filter(|ov| {
+                    allow(ov)
+                        && !ov.has_required_keywords
+                        && {
+                            let min = ov.required_positionals.len()
+                                + usize::from(ov.has_trailing_positionals);
+                            n >= min
+                                && (ov.has_rest_positionals
+                                    || n <= min + ov.optional_positionals.len())
+                        }
+                        && concrete_classes.is_none_or(|classes| {
+                            self.overload_acceptance(ov, classes)
+                                != SelectorAcceptance::No
+                        })
+                })
+                .collect()
+        };
+        let matches = if has_block {
+            // A block-bearing call engages block-declaring overloads first
+            // (required OR optional); only when none matches does it retry
+            // treating the block as ignorable.
+            let block_matches = matches_for(&ordered, &|ov| ov.has_block);
+            if block_matches.is_empty() {
+                matches_for(&ordered, &|ov| !ov.block_required)
+            } else {
+                block_matches
+            }
+        } else {
+            matches_for(&ordered, &|ov| !ov.block_required)
+        };
+        if matches.is_empty() {
+            return ordered
+                .iter()
+                .copied()
+                .find(|ov| !ov.block_required)
+                .or_else(|| ordered.first().copied())
+                .into_iter()
+                .collect();
+        }
+        // Zero arguments carry no imprecision, and `arg_classes` names every
+        // precise positional argument; both let the reference's strict pass
+        // pick one overload. Without concrete argument classes the call is
+        // imprecise, so every match stays live and callers require agreement.
+        if !precise {
+            return matches;
+        }
+        let Some(classes) = concrete_classes else {
+            return matches;
+        };
+        let affinity_strict = matches
+            .iter()
+            .copied()
+            .find(|ov| self.overload_params_strict(ov, n));
+        let declared_strict = overloads.iter().find(|ov| {
+            matches.iter().any(|m| std::ptr::eq(*m, *ov))
+                && self.overload_params_strict(ov, n)
+        });
+        let (Some(pick), Some(declared)) = (affinity_strict, declared_strict) else {
+            // No strict match: multiple gradual matches are not proven without
+            // pass 1.5; one match is already the only candidate.
+            return matches;
+        };
+        if !std::ptr::eq(pick, declared)
+            || self.overload_acceptance(pick, classes) != SelectorAcceptance::Yes
+        {
+            return matches;
+        }
+        vec![pick]
+    }
+
+    /// The reference `OverloadSelector`'s `strictly_typed_params?` over the
+    /// engaged positional params: every param is strict (no alias, interface,
+    /// intersection, or `untyped` `Bases::Any`; optional/union recurse). Rest
+    /// and trailing param types are not retained; an engaged one makes the
+    /// overload's acceptance `Maybe`, which blocks a proven pick.
+    fn overload_params_strict(&self, ov: &OverloadSignature, arg_count: usize) -> bool {
+        if arg_count < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = arg_count - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        ov.required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .all(Self::param_is_strict)
+    }
+
+    fn param_is_strict(param: &RetainedParamType) -> bool {
+        match param {
+            RetainedParamType::Alias(_, _)
+            | RetainedParamType::Interface(_, _)
+            | RetainedParamType::Intersection(_) => false,
+            RetainedParamType::Optional(inner) => Self::param_is_strict(inner),
+            RetainedParamType::Union(members) => members.iter().all(Self::param_is_strict),
+            RetainedParamType::Other(written) => written.trim() != "untyped",
+            RetainedParamType::ClassInstance(_, _)
+            | RetainedParamType::Variable(_)
+            | RetainedParamType::Tuple(_) => true,
+        }
+    }
+
+    /// The reference `ReceiverAffinity.reorder`: stable partition pulling
+    /// forward every overload whose positional params all name the receiver's
+    /// class or a proper RBS ancestor of it.
+    fn receiver_affinity_order<'a>(
+        &self,
+        overloads: &'a [OverloadSignature],
+        self_class: &str,
+    ) -> Vec<&'a OverloadSignature> {
+        let mut affinity: Vec<&OverloadSignature> = Vec::new();
+        let mut other: Vec<&OverloadSignature> = Vec::new();
+        for ov in overloads {
+            if self.overload_has_receiver_affinity(ov, self_class) {
+                affinity.push(ov);
+            } else {
+                other.push(ov);
+            }
+        }
+        affinity.extend(other);
+        affinity
+    }
+
+    fn overload_has_receiver_affinity(&self, ov: &OverloadSignature, self_class: &str) -> bool {
+        if ov.has_trailing_positionals
+            || (ov.required_positionals.is_empty() && ov.optional_positionals.is_empty())
+        {
+            return false;
+        }
+        ov.required_positionals
+            .iter()
+            .chain(&ov.optional_positionals)
+            .all(|p| self.param_class_in_ancestry(p, self_class))
+    }
+
+    fn param_class_in_ancestry(&self, param: &RetainedParamType, self_class: &str) -> bool {
+        match param {
+            RetainedParamType::ClassInstance(name, _) => {
+                let name = name.strip_prefix("::").unwrap_or(name);
+                name == self_class
+                    || matches!(
+                        self.param_arg_ordering(self_class, name),
+                        ClassOrdering::Subclass
+                    )
+            }
+            RetainedParamType::Optional(inner) => {
+                self.param_class_in_ancestry(inner, self_class)
+            }
+            RetainedParamType::Union(members) => members
+                .iter()
+                .all(|m| self.param_class_in_ancestry(m, self_class)),
+            _ => false,
+        }
+    }
+
+    /// Selector-local acceptance of `ov` against every concrete argument class.
+    /// Returns `No` on any proven reject, `Maybe` when an engaged param shape
+    /// (or engaged rest/trailing param) cannot be decided, else `Yes`.
+    fn overload_acceptance(
+        &self,
+        ov: &OverloadSignature,
+        arg_classes: &[&str],
+    ) -> SelectorAcceptance {
+        if arg_classes.len() < ov.required_positionals.len() {
+            return SelectorAcceptance::No;
+        }
+        let needed = arg_classes.len() - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        let mut outcome = SelectorAcceptance::Yes;
+        for (param, arg) in ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .zip(arg_classes.iter())
+        {
+            match self.param_selector_acceptance(param, arg) {
+                SelectorAcceptance::No => return SelectorAcceptance::No,
+                SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                SelectorAcceptance::Yes => {}
+            }
+        }
+        let rest_engaged =
+            ov.has_rest_positionals && needed > ov.optional_positionals.len();
+        if (rest_engaged || ov.has_trailing_positionals)
+            && outcome == SelectorAcceptance::Yes
+        {
+            outcome = SelectorAcceptance::Maybe;
+        }
+        outcome
+    }
+
+    /// One parameter's selector-local acceptance (rigor-rs#1352). This is NOT
+    /// [`Self::param_accepts_arg_class`] (which must stay accept-by-default for
+    /// its other consumers): shapes the reference can refute (`nil`, literals,
+    /// `bool`, `T?`, tuples) are rejected or kept undecidable so they never
+    /// prove a wrong overload pick.
+    fn param_selector_acceptance(
+        &self,
+        param: &RetainedParamType,
+        arg_class: &str,
+    ) -> SelectorAcceptance {
+        let arg = arg_class.strip_prefix("::").unwrap_or(arg_class);
+        match param {
+            RetainedParamType::ClassInstance(name, _) => {
+                match self.param_accepts_ordering(arg_class, name) {
+                    ClassOrdering::Equal | ClassOrdering::Subclass => SelectorAcceptance::Yes,
+                    ClassOrdering::Disjoint | ClassOrdering::Superclass => {
+                        if host_resolvable_class(arg_class) {
+                            SelectorAcceptance::No
+                        } else {
+                            SelectorAcceptance::Maybe
+                        }
+                    }
+                    ClassOrdering::Unknown => SelectorAcceptance::Maybe,
+                }
+            }
+            RetainedParamType::Alias(_, _) | RetainedParamType::Interface(_, _) => {
+                if self.param_accepts_arg_class(param, arg_class) {
+                    SelectorAcceptance::Yes
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Union(members) => {
+                let mut maybe = false;
+                for member in members {
+                    match self.param_selector_acceptance(member, arg_class) {
+                        SelectorAcceptance::Yes => return SelectorAcceptance::Yes,
+                        SelectorAcceptance::Maybe => maybe = true,
+                        SelectorAcceptance::No => {}
+                    }
+                }
+                if maybe {
+                    SelectorAcceptance::Maybe
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Optional(inner) => {
+                if arg == "NilClass" {
+                    SelectorAcceptance::Yes
+                } else {
+                    self.param_selector_acceptance(inner, arg_class)
+                }
+            }
+            RetainedParamType::Tuple(_) => {
+                if arg == "Array" {
+                    SelectorAcceptance::Maybe
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Intersection(_) | RetainedParamType::Variable(_) => {
+                SelectorAcceptance::Maybe
+            }
+            RetainedParamType::Other(written) => match written.trim() {
+                "untyped" => SelectorAcceptance::Yes,
+                "nil" => {
+                    if arg == "NilClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                "true" => {
+                    if arg == "TrueClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                "false" => {
+                    if arg == "FalseClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                "bool" => {
+                    if matches!(arg, "TrueClass" | "FalseClass") {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                _ => SelectorAcceptance::Maybe,
+            },
+        }
+    }
+
+    /// The truthiness of one retained RBS return shape: `Some(true)` always
+    /// truthy, `Some(false)` always falsey, `None` unknown (rigor-rs#1258).
+    fn shape_truthiness(
+        &self,
+        shape: &RbsConstantShape,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> Option<bool> {
+        self.shape_evidence_depth(shape, 0, type_vars).truthiness()
+    }
+
+    /// One unified walk over an RBS return shape, mirroring the reference
+    /// translator's static-evidence outcome (`RbsTypeTranslator.translate_in`).
+    /// This replaces the paired evidence/truthiness walks of #1312: the two
+    /// must agree on which member an intersection picks, and only `Top` (not
+    /// `Dynamic`/`untyped`) absorbs a union (rigor-rs#1343). Type variables
+    /// resolve through `type_vars` before the walk (rigor-rs#1351).
+    fn shape_evidence_depth(
+        &self,
+        shape: &RbsConstantShape,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsEvidence {
+        match shape {
+            RbsConstantShape::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
+                name.strip_prefix("::").unwrap_or(name),
+                "NilClass" | "FalseClass"
+            ))),
+            RbsConstantShape::ClassSingleton(_)
+            | RbsConstantShape::Proc
+            | RbsConstantShape::Tuple(_)
+            | RbsConstantShape::Record(_)
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType => RbsEvidence::Static(Some(true)),
+            RbsConstantShape::Literal(scalar) => RbsEvidence::Static(Some(!matches!(
+                scalar,
+                rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false)
+            ))),
+            RbsConstantShape::Nil => RbsEvidence::Static(Some(false)),
+            // `translate_bool` folds `bool` to `true | false`: static evidence
+            // whose truthiness is unknown.
+            RbsConstantShape::Bool => RbsEvidence::Static(None),
+            // `translate_optional` is `union(inner, Constant[nil])`.
+            RbsConstantShape::Optional(inner) => RbsEvidence::union_of([
+                self.shape_evidence_depth(inner, depth, type_vars),
+                RbsEvidence::Static(Some(false)),
+            ]),
+            RbsConstantShape::Union(members) => RbsEvidence::union_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_evidence_depth(m, depth, type_vars)),
+            ),
+            RbsConstantShape::Intersection(members) => RbsEvidence::intersection_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_evidence_depth(m, depth, type_vars)),
+            ),
+            RbsConstantShape::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsEvidence::Untyped;
+                }
+                let args: Vec<RetainedParamType> =
+                    args.iter().map(shape_to_retained).collect();
+                match self.expand_retained_alias(name, &args) {
+                    Some(rhs) => {
+                        self.retained_evidence_depth(&rhs, depth + 1, type_vars)
+                    }
+                    None => RbsEvidence::Untyped,
+                }
+            }
+            RbsConstantShape::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_evidence_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsEvidence::Untyped),
+            RbsConstantShape::Top => RbsEvidence::Top,
+            RbsConstantShape::Bot => RbsEvidence::Bot,
+            RbsConstantShape::Unknown => RbsEvidence::Untyped,
+        }
+    }
+
+    /// The retained-`RetainedParamType` twin of [`Self::shape_evidence_depth`]
+    /// (alias RHS, method-parameter aliases).
+    fn retained_evidence_depth(
+        &self,
+        t: &RetainedParamType,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsEvidence {
+        match t {
+            RetainedParamType::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
+                name.strip_prefix("::").unwrap_or(name),
+                "NilClass" | "FalseClass"
+            ))),
+            RetainedParamType::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsEvidence::Untyped;
+                }
+                match self.expand_retained_alias(name, args) {
+                    Some(rhs) => {
+                        self.retained_evidence_depth(&rhs, depth + 1, type_vars)
+                    }
+                    None => RbsEvidence::Untyped,
+                }
+            }
+            RetainedParamType::Interface(_, _) => RbsEvidence::Untyped,
+            RetainedParamType::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_evidence_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsEvidence::Untyped),
+            RetainedParamType::Union(members) => RbsEvidence::union_of(
+                members
+                    .iter()
+                    .map(|m| self.retained_evidence_depth(m, depth, type_vars)),
+            ),
+            RetainedParamType::Optional(inner) => RbsEvidence::union_of([
+                self.retained_evidence_depth(inner, depth, type_vars),
+                RbsEvidence::Static(Some(false)),
+            ]),
+            RetainedParamType::Intersection(members) => RbsEvidence::intersection_of(
+                members
+                    .iter()
+                    .map(|m| self.retained_evidence_depth(m, depth, type_vars)),
+            ),
+            RetainedParamType::Tuple(_) => RbsEvidence::Static(Some(true)),
+            RetainedParamType::Other(text) => Self::other_written_evidence(text),
+        }
+    }
+
+    /// The exact-carrier twin of [`Self::shape_evidence_depth`], mirroring
+    /// `RbsTypeTranslator.translate_in` for the shapes [`RbsConcreteReturn`]
+    /// can name. Aliases expand, intersections pick their first non-`Top`
+    /// non-`Dynamic` member, and unions drop `Bot`/absorb `Top`.
+    fn shape_concrete_depth(
+        &self,
+        shape: &RbsConstantShape,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsConcreteShape {
+        match shape {
+            RbsConstantShape::ClassInstance(name, _) => {
+                // `retained_const_type` already resolved the name lexically
+                // (an absolute `::Name` keeps its root spelling). Re-running
+                // the member resolver here would re-resolve a root `String`
+                // against the enclosing namespace (`App::String`, #1253).
+                if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
+                    RbsConcreteShape::Unsupported
+                } else {
+                    RbsConcreteShape::Concrete(RbsConcreteReturn::Class(name))
+                }
+            }
+            RbsConstantShape::Literal(scalar) => {
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(scalar.clone()))
+            }
+            RbsConstantShape::Bool => {
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Bool)
+            }
+            RbsConstantShape::Nil => RbsConcreteShape::Concrete(
+                RbsConcreteReturn::Literal(rigor_types::Scalar::Nil),
+            ),
+            RbsConstantShape::ClassSingleton(_)
+            | RbsConstantShape::Proc
+            | RbsConstantShape::Tuple(_)
+            | RbsConstantShape::Record(_)
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType => RbsConcreteShape::Unsupported,
+            RbsConstantShape::Optional(inner) => RbsConcreteShape::union_of([
+                self.shape_concrete_depth(inner, depth, type_vars),
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                    rigor_types::Scalar::Nil,
+                )),
+            ]),
+            RbsConstantShape::Union(members) => RbsConcreteShape::union_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_concrete_depth(m, depth, type_vars)),
+            ),
+            RbsConstantShape::Intersection(members) => RbsConcreteShape::intersection_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_concrete_depth(m, depth, type_vars)),
+            ),
+            RbsConstantShape::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsConcreteShape::Dynamic;
+                }
+                let args: Vec<RetainedParamType> =
+                    args.iter().map(shape_to_retained).collect();
+                match self.expand_retained_alias(name, &args) {
+                    Some(rhs) => {
+                        self.retained_concrete_depth(&rhs, depth + 1, type_vars)
+                    }
+                    None => RbsConcreteShape::Dynamic,
+                }
+            }
+            RbsConstantShape::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_concrete_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsConcreteShape::Dynamic),
+            RbsConstantShape::Top => RbsConcreteShape::Top,
+            RbsConstantShape::Bot => RbsConcreteShape::Bot,
+            RbsConstantShape::Unknown => RbsConcreteShape::Dynamic,
+        }
+    }
+
+    fn retained_concrete_depth(
+        &self,
+        t: &RetainedParamType,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsConcreteShape {
+        match t {
+            RetainedParamType::ClassInstance(name, _) => {
+                if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
+                    RbsConcreteShape::Unsupported
+                } else {
+                    RbsConcreteShape::Concrete(RbsConcreteReturn::Class(name))
+                }
+            }
+            RetainedParamType::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsConcreteShape::Dynamic;
+                }
+                match self.expand_retained_alias(name, args) {
+                    Some(rhs) => {
+                        self.retained_concrete_depth(&rhs, depth + 1, type_vars)
+                    }
+                    None => RbsConcreteShape::Dynamic,
+                }
+            }
+            RetainedParamType::Interface(_, _) => RbsConcreteShape::Dynamic,
+            RetainedParamType::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_concrete_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsConcreteShape::Dynamic),
+            RetainedParamType::Union(members) => RbsConcreteShape::union_of(
+                members
+                    .iter()
+                    .map(|m| self.retained_concrete_depth(m, depth, type_vars)),
+            ),
+            RetainedParamType::Optional(inner) => RbsConcreteShape::union_of([
+                self.retained_concrete_depth(inner, depth, type_vars),
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                    rigor_types::Scalar::Nil,
+                )),
+            ]),
+            RetainedParamType::Intersection(members) => {
+                RbsConcreteShape::intersection_of(
+                    members
+                        .iter()
+                        .map(|m| self.retained_concrete_depth(m, depth, type_vars)),
+                )
+            }
+            RetainedParamType::Tuple(_) => RbsConcreteShape::Unsupported,
+            RetainedParamType::Other(text) => Self::other_written_concrete(text),
+        }
+    }
+
+    fn other_written_concrete(text: &str) -> RbsConcreteShape {
+        let s = text.trim();
+        match s {
+            "nil" => RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                rigor_types::Scalar::Nil,
+            )),
+            "false" => RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                rigor_types::Scalar::Bool(false),
+            )),
+            "true" => RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                rigor_types::Scalar::Bool(true),
+            )),
+            "bool" => RbsConcreteShape::Concrete(RbsConcreteReturn::Bool),
+            "top" | "void" => RbsConcreteShape::Top,
+            "bot" => RbsConcreteShape::Bot,
+            "untyped" | "class" => RbsConcreteShape::Dynamic,
+            _ if s.starts_with('_') => RbsConcreteShape::Dynamic,
+            _ => RbsConcreteShape::Unsupported,
+        }
+    }
+
+    /// Resolve `name`'s alias RHS with `args` substituted for its declared type
+    /// parameters (`type t[T] = T; t[String]` ⇒ `String`).
+    fn expand_retained_alias(
+        &self,
+        name: &str,
+        args: &[RetainedParamType],
+    ) -> Option<RetainedParamType> {
+        let rhs = self.resolve_type_alias(name)?.clone();
+        let params = self.type_alias_params(name);
+        Some(match params {
+            Some(params) if !params.is_empty() && params.len() == args.len() => {
+                let subst: Vec<(&'static str, RetainedParamType)> = params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (*p, a.clone()))
+                    .collect();
+                rhs.substitute_vars(&subst)
+            }
+            _ => rhs,
+        })
+    }
+
+    /// Static-evidence outcome of a verbatim RBS `Other` leaf (`top`, `bot`,
+    /// `untyped`, `true`, `false`, `nil`, `bool`, `self`, `instance`, a
+    /// literal, proc, record, singleton or interface name).
+    fn other_written_evidence(text: &str) -> RbsEvidence {
+        let s = text.trim();
+        match s {
+            "top" | "void" => RbsEvidence::Top,
+            "untyped" | "class" => RbsEvidence::Untyped,
+            "bot" => RbsEvidence::Bot,
+            "nil" | "false" => RbsEvidence::Static(Some(false)),
+            "true" | "self" | "instance" => RbsEvidence::Static(Some(true)),
+            "bool" => RbsEvidence::Static(None),
+            _ if s.starts_with('_') => RbsEvidence::Untyped,
+            _ => {
+                if s.starts_with('^')
+                    || s.starts_with('{')
+                    || s.starts_with("singleton(")
+                    || s.starts_with('"')
+                    || s.starts_with('\'')
+                    || s.starts_with(':')
+                    || s.starts_with('-')
+                    || s.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    RbsEvidence::Static(Some(true))
+                } else {
+                    RbsEvidence::Static(None)
+                }
+            }
+        }
+    }
+
+    fn instance_overloads_with_definer(
+        &self,
+        chain: &[&'static str],
+        method: &str,
+        qualified: bool,
+        _depth: usize,
+    ) -> Option<(&'static str, &[OverloadSignature], bool)> {
+        let table = if qualified {
+            MethodTable::Qualified
+        } else {
+            MethodTable::Short
+        };
+        let target = self.resolve_method_on_chain(table, chain, method)?;
+        let overloads = self.resolved_overloads(target)?;
+        Some((target.owner, overloads, target.via_alias))
+    }
+
     /// Collection-shape stage 2b: the class an RBS TOP-LEVEL object constant is
     /// declared to hold (`"ENV"` ⇒ `"RBS::Unnamed::ENVClass"`), or `None`.
     /// See [`Self::object_constants`] for the recording discipline.
@@ -3801,17 +5502,23 @@ impl CoreData {
     /// `methods` table declares `method`, and answers from THAT entry's
     /// `block_free_returns` alone — an override with no divergent block overload
     /// therefore declines instead of inheriting a further ancestor's slot.
-    /// Instance `alias`es are resolved on the same chain, exactly like
-    /// [`Self::lookup_on_chain_depth`].
+    /// Instance `alias`es are resolved in each declaring entry's own context
+    /// (rigor-rs#1302).
     ///
-    /// A NAMESPACED receiver absent from the short map declines (`None`): the
-    /// qualified registry has no twin for this slot, which is a pure under-emit
-    /// (the caller stays Dynamic ⇒ silent), never a wrong answer.
+    /// rigor-rs#1333: route through the qualified registry whenever a
+    /// qualified entry exists, so a namespaced core twin cannot leak its
+    /// block-free return into a core receiver.
     pub fn method_return_block_free(
         &self,
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
+        if self.qualified.contains_key(class_name) {
+            return self.qualified_method_return_block_free(class_name, method);
+        }
         let (&key, _) = self.classes.get_key_value(class_name)?;
         if let Some(hit) = self
             .method_memo
@@ -3822,8 +5529,9 @@ impl CoreData {
         {
             return *hit;
         }
-        let (chain, _) = self.ancestors(class_name);
-        let out = self.lookup_block_free_return_on_chain(&chain, method, 0);
+        let out = self
+            .resolve_method_on_key(MethodTable::Short, key, method)
+            .and_then(|t| self.resolved_block_free_return(t));
         self.method_memo
             .lock()
             .unwrap()
@@ -3834,46 +5542,22 @@ impl CoreData {
         out
     }
 
-    fn lookup_block_free_return_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&'static str> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if entry.methods.contains_key(method) {
-                    // First definer: its slot is the only admissible answer.
-                    return entry.block_free_returns.get(method).copied();
-                }
-            }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) =
-                        self.lookup_block_free_return_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
-    }
-
     /// The singleton twin of [`Self::method_return_block_free`] (`Dir.glob`,
     /// `Dir.[]`), walked over the own superclass chain like
     /// [`Self::singleton_method_return`]. Singleton aliases resolve through
-    /// their target on the QUERIED class. A namespaced receiver declines.
+    /// their target on the QUERIED class. rigor-rs#1333: route through the
+    /// qualified registry whenever a qualified entry exists.
     pub fn singleton_method_return_block_free(
         &self,
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        if self.qualified.contains_key(class_name) {
+            return self.qualified_singleton_method_return_block_free(class_name, method, 0);
+        }
         self.singleton_block_free_inner(class_name, method, 0)
     }
 
@@ -3893,6 +5577,9 @@ impl CoreData {
             if !seen.insert(key) {
                 return None; // superclass cycle guard.
             }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
+            }
             if entry.singleton_methods.contains_key(method) {
                 return entry.singleton_block_free_returns.get(method).copied();
             }
@@ -3900,38 +5587,6 @@ impl CoreData {
                 return self.singleton_block_free_inner(class_name, target, depth + 1);
             }
             cur = entry.superclass;
-        }
-        None
-    }
-
-    /// Walk the chain for `method`'s block-overload return, resolving instance
-    /// `alias`es exactly like [`lookup_on_chain_depth`] (so `Hash#select`, an
-    /// `alias select filter`, inherits `filter`'s block return). The first
-    /// ancestor that records a block return for `method` wins.
-    fn lookup_block_return_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&'static str> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&ret) = entry.block_returns.get(method) {
-                    return Some(ret);
-                }
-            }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_block_return_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
-            }
         }
         None
     }
@@ -3944,12 +5599,15 @@ impl CoreData {
     // namespaced receiver (`Digest::SHA256`) missed to `None` ⇒ Dynamic and the
     // chained call went unwitnessed. Each public member of the family
     // (`method_return`, `method_tuple_return`, `method_return_nilable`,
-    // `method_return_with_block`, `method_return_is_void`,
-    // `singleton_method_return`, `singleton_method_tuple_return`,
-    // `singleton_method_is_void`) now routes a name that is ABSENT from the
-    // short map but PRESENT in the qualified registry to the twins below; a
-    // top-level name never takes the new branch, so short-key behavior is
-    // byte-identical.
+    // `method_return_with_block`, `method_return_block_free`,
+    // `method_return_is_void`, `singleton_method_return`,
+    // `singleton_method_tuple_return`, `singleton_method_return_block_free`,
+    // `singleton_method_is_void`) routes a name PRESENT in the qualified
+    // registry to the twins below (rigor-rs#1333). A top-level core name now
+    // takes the qualified branch too: the short map merges every same-leaf
+    // declaration, so a namespaced twin (`App::Kernel`, `App::Object`, …) must
+    // not leak into core receivers. The short path remains only for a short
+    // key with no qualified twin.
     //
     // Name resolution is the FP boundary of this slice and is two-tiered:
     //
@@ -4078,8 +5736,20 @@ impl CoreData {
     fn resolve_member_type_ref(&self, definer: &str, name: &str) -> Option<&'static str> {
         let entry = self.qualified.get(definer)?;
         let project = self.qualified_project_sig_classes.contains(definer);
+        self.resolve_type_ref_in_ctxs(&entry.member_ctxs, project, name)
+    }
+
+    /// Resolve a member-level return-type spelling through a set of inner
+    /// lexical contexts, adopting only a unanimous answer. Shared by class /
+    /// module entries and flattened interface members (rigor-rs#1302).
+    fn resolve_type_ref_in_ctxs(
+        &self,
+        ctxs: &[Vec<&'static str>],
+        project: bool,
+        name: &str,
+    ) -> Option<&'static str> {
         let mut agreed: Option<&'static str> = None;
-        for ctx in &entry.member_ctxs {
+        for ctx in ctxs {
             let r = if project {
                 self.resolve_written_ref(name, ctx)?
             } else {
@@ -4091,6 +5761,21 @@ impl CoreData {
             }
         }
         agreed
+    }
+
+    /// The interface twin of [`Self::resolve_member_type_ref`]: a flattened
+    /// interface member resolves its return spelling in the originating
+    /// interface's member contexts (`owners`), not the including interface's.
+    fn resolve_interface_member_type_ref(
+        &self,
+        iface_key: &'static str,
+        method: &'static str,
+        name: &str,
+    ) -> Option<&'static str> {
+        let members = self.interface_members.get(iface_key)?;
+        let owner = members.owners.get(method).copied().unwrap_or(iface_key);
+        let owner_members = self.interface_members.get(owner).unwrap_or(members);
+        self.resolve_type_ref_in_ctxs(&owner_members.member_ctxs, owner_members.project, name)
     }
 
     /// Whether every `Class` name inside a tuple-return shape list resolves —
@@ -4153,15 +5838,182 @@ impl CoreData {
     }
 
     fn qualified_ancestors(&self, qname: &str) -> (Vec<&'static str>, bool) {
-        let mut order: Vec<&'static str> = Vec::new();
         let Some((&start, _)) = self.qualified.get_key_value(qname) else {
-            return (order, false);
+            return (Vec::new(), false);
         };
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut on_stack: HashSet<&'static str> = HashSet::new();
+        let mut walk = QualifiedWalk { ok: true, ..Default::default() };
+        self.collect_qualified(start, &mut walk, true);
+        (walk.order, walk.ok)
+    }
+
+    /// Whether the DECLARATION chain of `qname` resolves completely, ignoring
+    /// `qname`'s own alias-only build failure. An `extend`ed module whose own
+    /// alias failed still contributes its intact declarations to the extender
+    /// (rigor-rs#1278), so its chain is complete when started below the root.
+    fn qualified_declaration_chain_complete(&self, qname: &str) -> bool {
+        let Some((&start, _)) = self.qualified.get_key_value(qname) else {
+            return false;
+        };
+        let mut walk = QualifiedWalk { ok: true, ..Default::default() };
+        self.collect_qualified(start, &mut walk, false);
+        walk.ok
+    }
+
+    /// The class/module self-type targets `RBS::DefinitionBuilder::AncestorBuilder#instance_ancestors`
+    /// recurses into for a MODULE entry: its declared non-interface self-types,
+    /// or the implicit `Object` self-type when none is written. Interfaces are
+    /// skipped (`mod.name.class?` is false there). A project-introduced module
+    /// whose written self-type is not buildable (`NoSelfTypeFoundError` and
+    /// kin) or does not resolve answers `None`, which every caller treats as an
+    /// incomplete/failed build.
+    fn qualified_self_type_links(
+        &self,
+        key: &'static str,
+        entry: &ClassEntry,
+    ) -> Option<Vec<&'static str>> {
+        if !entry.is_module {
+            return Some(Vec::new());
+        }
+        let project = self.qualified_project_sig_classes.contains(key);
+        if project
+            && entry
+                .self_types_written
+                .iter()
+                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
+        {
+            return None;
+        }
+        if entry.self_types_written.is_empty() {
+            let mut links = Vec::new();
+            if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                links.push(object);
+            }
+            return Some(links);
+        }
+        let mut links = Vec::new();
+        for (w, ctx) in &entry.self_types_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                continue;
+            }
+            match self.resolve_written_ref(w, ctx) {
+                Some(target) if self.qualified.contains_key(target) => {
+                    if !links.contains(&target) {
+                        links.push(target);
+                    }
+                }
+                _ if project => return None,
+                _ => {}
+            }
+        }
+        Some(links)
+    }
+
+    /// Whether the reference's `instance_ancestors(key)` completes without
+    /// raising, used for a module's self-type target. Mirrors the reference's
+    /// recursion order (superclass, self-types, includes, prepends), sharing
+    /// `on_stack` with the enclosing `collect_qualified` walk so a back edge to
+    /// the including class/module is the reference's `RecursiveAncestorError`.
+    /// `main_seen` is the enclosing walk's completed set (the reference's
+    /// `instance_ancestors_cache`); `checked` memoises this side walk's own
+    /// successful targets without adding them to the method-resolution order.
+    fn qualified_instance_ancestors_ok(
+        &self,
+        key: &'static str,
+        at_start: bool,
+        on_stack: &mut HashSet<&'static str>,
+        checked: &mut HashSet<&'static str>,
+        main_seen: &HashSet<&'static str>,
+    ) -> bool {
+        if on_stack.contains(key) {
+            return false;
+        }
+        if main_seen.contains(key) || checked.contains(key) {
+            return true;
+        }
+        let Some(entry) = self.qualified.get(key) else {
+            return false;
+        };
+        if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
+            return false;
+        }
+        on_stack.insert(key);
         let mut ok = true;
-        self.collect_qualified(start, &mut order, &mut seen, &mut on_stack, &mut ok, true);
-        (order, ok)
+        if !entry.is_module && key != "BasicObject" {
+            match &entry.superclass_written {
+                Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
+                    Some(s) if self.qualified.get(s).is_some_and(|e| !e.is_module) => {
+                        ok = self.qualified_instance_ancestors_ok(
+                            s, false, on_stack, checked, main_seen,
+                        );
+                    }
+                    _ => ok = false,
+                },
+                None => {
+                    if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                        ok = self.qualified_instance_ancestors_ok(
+                            object, false, on_stack, checked, main_seen,
+                        );
+                    }
+                }
+            }
+        }
+        if ok && entry.is_module {
+            match self.qualified_self_type_links(key, entry) {
+                Some(links) => {
+                    for target in links {
+                        if !self.qualified_instance_ancestors_ok(
+                            target, true, on_stack, checked, main_seen,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                None => ok = false,
+            }
+        }
+        if ok {
+            for (w, ctx) in &entry.includes_written {
+                match self.resolve_written_ref(w, ctx) {
+                    Some(m) if self.qualified.get(m).is_some_and(|e| e.is_module) => {
+                        if !self.qualified_instance_ancestors_ok(
+                            m, false, on_stack, checked, main_seen,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            for (w, ctx) in &entry.prepends_written {
+                match self.resolve_written_ref(w, ctx) {
+                    Some(m) if self.qualified.get(m).is_some_and(|e| e.is_module) => {
+                        if !self.qualified_instance_ancestors_ok(
+                            m, false, on_stack, checked, main_seen,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        on_stack.remove(key);
+        if ok {
+            checked.insert(key);
+        }
+        ok
     }
 
     /// `on_stack` holds the entries whose walk is still open: revisiting one
@@ -4169,25 +6021,25 @@ impl CoreData {
     /// `class B < A`, `M1 ⇄ M2`) — which the reference's ancestor builder
     /// rejects with `RBS::RecursiveAncestorError` (upstream v0.4.7 #2573:
     /// the class reads `Dynamic[top]`), so the chain is incomplete. A plain
-    /// revisit (`seen`, not on the stack) is a diamond and stays legal.
+    /// revisit (`seen`, not on the stack) is a diamond and stays legal. A
+    /// module's class-like self-type is recursed the same way (including the
+    /// implicit `Object` self-type), so a self-type cycle or an unbuildable
+    /// self-type target also makes the chain incomplete.
     fn collect_qualified(
         &self,
         key: &'static str,
-        order: &mut Vec<&'static str>,
-        seen: &mut HashSet<&'static str>,
-        on_stack: &mut HashSet<&'static str>,
-        ok: &mut bool,
+        walk: &mut QualifiedWalk,
         at_start: bool,
     ) {
-        if !*ok {
+        if !walk.ok {
             return;
         }
-        if on_stack.contains(key) {
-            *ok = false;
+        if walk.on_stack.contains(key) {
+            walk.ok = false;
             return;
         }
         let Some(entry) = self.qualified.get(key) else {
-            *ok = false;
+            walk.ok = false;
             return;
         };
         // An unbuildable instance definition has no known surface (its tables
@@ -4201,75 +6053,95 @@ impl CoreData {
         // still inconclusive — `qualified_ancestors("Hash")` must not stand
         // behind `h.zzz`.
         if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
-            *ok = false;
+            walk.ok = false;
             return;
         }
-        // A project module whose self-type clause cannot build collapses the
-        // definition on the reference (`RBS::NoSelfTypeFoundError` and kin),
-        // so its surface — and every includer's — is inconclusive rather than
-        // proven-empty. Restricted to project-introduced entries: the bundled
-        // surface uses self-type shapes this slice does not fully elaborate.
-        if self.qualified_project_sig_classes.contains(key)
-            && entry
-                .self_types_written
-                .iter()
-                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
-        {
-            *ok = false;
+        if !walk.seen.insert(key) {
             return;
         }
-        if !seen.insert(key) {
-            return;
+        walk.on_stack.insert(key);
+        if entry.is_module {
+            let mut self_ok = true;
+            match self.qualified_self_type_links(key, entry) {
+                Some(links) => {
+                    for target in links {
+                        if !self.qualified_instance_ancestors_ok(
+                            target,
+                            true,
+                            &mut walk.on_stack,
+                            &mut walk.checked,
+                            &walk.seen,
+                        ) {
+                            self_ok = false;
+                            break;
+                        }
+                    }
+                }
+                None => self_ok = false,
+            }
+            if !self_ok {
+                walk.on_stack.remove(key);
+                walk.ok = false;
+                return;
+            }
         }
-        on_stack.insert(key);
-        self.collect_qualified_edges(key, entry, order, seen, on_stack, ok);
-        on_stack.remove(key);
+        self.collect_qualified_edges(key, entry, walk);
+        walk.on_stack.remove(key);
     }
 
     fn collect_qualified_edges(
         &self,
         key: &'static str,
         entry: &ClassEntry,
-        order: &mut Vec<&'static str>,
-        seen: &mut HashSet<&'static str>,
-        on_stack: &mut HashSet<&'static str>,
-        ok: &mut bool,
+        walk: &mut QualifiedWalk,
     ) {
         // See `collect`: a PREPENDED module precedes the prepending class.
         for (w, ctx) in &entry.prepends_written {
             match self.resolve_written_ref(w, ctx) {
                 Some(m) => {
                     if self.qualified.get(m).is_some_and(|e| !e.is_module) {
-                        *ok = false;
+                        walk.ok = false;
                         return;
                     }
-                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                    self.collect_qualified(m, walk, false);
                 }
                 None => {
-                    *ok = false;
+                    walk.ok = false;
                     return;
                 }
             }
-            if !*ok {
+            if !walk.ok {
                 return;
             }
         }
-        order.push(key);
+        walk.order.push(key);
         for (w, ctx) in &entry.includes_written {
+            // A valid interface `include _I` is part of the class/module
+            // definition but is not a class/module ancestor link: skip it
+            // without truncating the chain (rigor-rs#1302). An unresolved
+            // `_`-leaf still fails the build like any missing mixin.
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if (leaf.starts_with('_') || self.interface_members.contains_key(leaf))
+                && self
+                    .resolve_interface_key(w, ctx)
+                    .is_some_and(|k| self.interface_members.contains_key(k))
+            {
+                continue;
+            }
             match self.resolve_written_ref(w, ctx) {
                 Some(m) => {
                     if self.qualified.get(m).is_some_and(|e| !e.is_module) {
-                        *ok = false;
+                        walk.ok = false;
                         return;
                     }
-                    self.collect_qualified(m, order, seen, on_stack, ok, false);
+                    self.collect_qualified(m, walk, false);
                 }
                 None => {
-                    *ok = false;
+                    walk.ok = false;
                     return;
                 }
             }
-            if !*ok {
+            if !walk.ok {
                 return;
             }
         }
@@ -4277,7 +6149,7 @@ impl CoreData {
             Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
                 Some(s) => Some(s),
                 None => {
-                    *ok = false;
+                    walk.ok = false;
                     return;
                 }
             },
@@ -4290,22 +6162,734 @@ impl CoreData {
             // made this reachable: a synthesized `module` namespace stub can
             // sit where a project `< X` points.
             if self.qualified.get(s).is_some_and(|e| e.is_module) {
-                *ok = false;
+                walk.ok = false;
                 return;
             }
-            self.collect_qualified(s, order, seen, on_stack, ok, false);
+            self.collect_qualified(s, walk, false);
         }
     }
 
-    /// The singleton (superclass-only) chain of a qualified entry, mirroring
-    /// the walk of [`Self::singleton_method_return_inner`], with the same
-    /// stop-at-first-unresolvable prefix discipline as
-    /// [`Self::qualified_ancestors_prefix`].
-    fn qualified_singleton_chain_prefix(&self, qname: &str) -> Vec<&'static str> {
-        self.qualified_singleton_chain(qname).0
+    /// Collect the chronological singleton-definition layers of `qname` in
+    /// RBS's `build_singleton0` / `define_instance` import order, plus a
+    /// completeness bit. `false` means the reference's build raises somewhere
+    /// (unresolved / non-module / unbuildable `extend`, bad type-argument
+    /// count, a failing included/prepended module, a superclass cycle, an
+    /// unbuildable entry): every lookup must decline rather than answer from a
+    /// partial prefix.
+    fn qualified_singleton_layers(&self, qname: &str) -> (Vec<SingletonLayer>, bool) {
+        let Some((&start, _)) = self.qualified.get_key_value(qname) else {
+            return (Vec::new(), false);
+        };
+        let mut layers = Vec::new();
+        let mut seen = HashSet::new();
+        let mut ok = true;
+        self.push_singleton_class_layers(start, &mut layers, &mut seen, true, &mut ok);
+        (layers, ok)
     }
 
-    /// [`Self::qualified_singleton_chain_prefix`] plus the COMPLETENESS bit
+    fn push_singleton_class_layers(
+        &self,
+        key: &'static str,
+        layers: &mut Vec<SingletonLayer>,
+        seen: &mut HashSet<&'static str>,
+        at_start: bool,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        let Some(entry) = self.qualified.get(key) else {
+            *ok = false;
+            return;
+        };
+        if entry.singleton_unbuildable && (!entry.singleton_def_nil || at_start) {
+            *ok = false;
+            return;
+        }
+        if !seen.insert(key) {
+            *ok = false;
+            return;
+        }
+        if !entry.is_module && key != "BasicObject" {
+            let sup = match &entry.superclass_written {
+                Some((w, ctx)) => match self.resolve_written_ref(w, ctx) {
+                    Some(s) => Some(s),
+                    None => {
+                        *ok = false;
+                        return;
+                    }
+                },
+                None => self.qualified_default_superclass(key, entry),
+            };
+            if let Some(s) = sup {
+                if self.qualified.get(s).is_some_and(|e| e.is_module) {
+                    *ok = false;
+                    return;
+                }
+                self.push_singleton_class_layers(s, layers, seen, false, ok);
+                if !*ok {
+                    return;
+                }
+            }
+        }
+        // `extend`ed modules, in written order: each define_instance import
+        // overwrites the previous one, so the LAST `extend` wins.
+        for (idx, (w, ctx)) in entry.extends_written.iter().enumerate() {
+            let Some(m) = self.resolve_written_ref(w, ctx) else {
+                *ok = false;
+                return;
+            };
+            let Some(mentry) = self.qualified.get(m) else {
+                *ok = false;
+                return;
+            };
+            if !mentry.is_module {
+                *ok = false;
+                return;
+            }
+            let args = entry.extends_args.get(idx).cloned().unwrap_or_default();
+            if !self.extend_type_args_valid(mentry, &args)
+                || !self.qualified_define_instance_complete(m)
+            {
+                *ok = false;
+                return;
+            }
+            let subst = Self::module_subst(mentry, &args);
+            let mut stack = HashSet::new();
+            self.push_define_instance_layers(m, &subst, layers, &mut stack, ok);
+            if !*ok {
+                return;
+            }
+        }
+        layers.push(SingletonLayer {
+            entry: key,
+            kind: SingletonLayerKind::SingletonOwn,
+            subst: Vec::new(),
+        });
+    }
+
+    fn extend_type_args_valid(
+        &self,
+        entry: &ClassEntry,
+        args: &[RetainedParamType],
+    ) -> bool {
+        if entry.decl_type_params.is_empty() {
+            return true;
+        }
+        if entry.decl_type_params.len() > 1 {
+            return false;
+        }
+        let max = entry.decl_type_params[0];
+        let min = entry.type_param_required.unwrap_or(max).min(max);
+        args.len() >= min && args.len() <= max
+    }
+
+    fn module_subst(
+        entry: &ClassEntry,
+        args: &[RetainedParamType],
+    ) -> Vec<(&'static str, RetainedParamType)> {
+        entry
+            .type_param_names
+            .iter()
+            .copied()
+            .zip(args.iter().cloned())
+            .collect()
+    }
+
+    fn is_interface_include(&self, written: &str, ctx: &[&'static str]) -> bool {
+        let leaf = written.rsplit("::").next().unwrap_or(written);
+        matches!(
+            self.resolve_interface_key(written, ctx),
+            Some(k) if leaf.starts_with('_') || self.interface_members.contains_key(k)
+        )
+    }
+
+    fn push_define_instance_layers(
+        &self,
+        module_key: &'static str,
+        subst: &[(&'static str, RetainedParamType)],
+        layers: &mut Vec<SingletonLayer>,
+        stack: &mut HashSet<&'static str>,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        let Some(entry) = self.qualified.get(module_key) else {
+            *ok = false;
+            return;
+        };
+        if !entry.is_module {
+            *ok = false;
+            return;
+        }
+        if entry.instance_unbuildable
+            && !entry.instance_def_nil
+            && !entry.instance_alias_only
+        {
+            *ok = false;
+            return;
+        }
+        if !stack.insert(module_key) {
+            *ok = false;
+            return;
+        }
+        // Included modules in written order (later include wins).
+        for (w, ctx) in &entry.includes_written {
+            if self.is_interface_include(w, ctx) {
+                continue;
+            }
+            let Some(m) = self.resolve_written_ref(w, ctx) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            let Some(mentry) = self.qualified.get(m) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            if !mentry.is_module || !self.qualified_define_instance_complete(m) {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            }
+            self.push_define_instance_layers(m, &[], layers, stack, ok);
+            if !*ok {
+                stack.remove(module_key);
+                return;
+            }
+        }
+        // Included interfaces are imported in the same `import_methods` step,
+        // ahead of the module's own members.
+        let Some(ifaces) = self.direct_interface_keys(entry) else {
+            stack.remove(module_key);
+            *ok = false;
+            return;
+        };
+        for iface in ifaces {
+            if !self.interface_members.contains_key(iface) {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            }
+            layers.push(SingletonLayer {
+                entry: iface,
+                kind: SingletonLayerKind::Interface,
+                subst: Vec::new(),
+            });
+        }
+        // The module's own instance members (with its extension type args).
+        layers.push(SingletonLayer {
+            entry: module_key,
+            kind: SingletonLayerKind::InstanceOwn,
+            subst: subst.to_vec(),
+        });
+        // Prepended modules are imported after the own members (later prepend
+        // wins; a prepended module sits ahead of the module in RBS's MRO).
+        for (w, ctx) in &entry.prepends_written {
+            let Some(m) = self.resolve_written_ref(w, ctx) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            let Some(mentry) = self.qualified.get(m) else {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            };
+            if !mentry.is_module || !self.qualified_define_instance_complete(m) {
+                stack.remove(module_key);
+                *ok = false;
+                return;
+            }
+            self.push_define_instance_layers(m, &[], layers, stack, ok);
+            if !*ok {
+                stack.remove(module_key);
+                return;
+            }
+        }
+        stack.remove(module_key);
+    }
+
+    fn resolve_singleton_target(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<SingletonTarget> {
+        let (layers, ok) = self.qualified_singleton_layers(qname);
+        if !ok || layers.is_empty() {
+            return None;
+        }
+        let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
+        self.resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
+    }
+
+    fn layer_direct_method_key(
+        &self,
+        layer: &SingletonLayer,
+        method: &str,
+    ) -> Option<&'static str> {
+        match layer.kind {
+            SingletonLayerKind::SingletonOwn => {
+                let entry = self.qualified.get(layer.entry)?;
+                entry
+                    .singleton_methods
+                    .get_key_value(method)
+                    .map(|(&k, _)| k)
+                    .or_else(|| entry.singleton_attr_methods.get(method).copied())
+            }
+            SingletonLayerKind::InstanceOwn => {
+                let entry = self.qualified.get(layer.entry)?;
+                entry
+                    .methods
+                    .get_key_value(method)
+                    .map(|(&k, _)| k)
+                    .or_else(|| entry.attr_methods.get(method).copied())
+            }
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(layer.entry)?
+                .methods
+                .get_key_value(method)
+                .map(|(&k, _)| k),
+        }
+    }
+
+    fn layer_alias_target(
+        &self,
+        layer: &SingletonLayer,
+        method: &str,
+    ) -> Option<(&'static str, &'static str)> {
+        match layer.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(layer.entry)?
+                .singleton_aliases
+                .get_key_value(method)
+                .map(|(&new, &old)| (new, old)),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(layer.entry)?
+                .aliases
+                .get_key_value(method)
+                .map(|(&new, &old)| (new, old)),
+            SingletonLayerKind::Interface => None,
+        }
+    }
+
+    fn resolve_singleton_in_prefix(
+        &self,
+        layers: &[SingletonLayer],
+        prefix_len: usize,
+        method: &str,
+        visits: &mut HashSet<(usize, &'static str)>,
+    ) -> Option<SingletonTarget> {
+        for idx in (0..prefix_len).rev() {
+            let layer = &layers[idx];
+            if let Some(key) = self.layer_direct_method_key(layer, method) {
+                return Some(SingletonTarget {
+                    entry: layer.entry,
+                    method: key,
+                    kind: layer.kind,
+                    subst: layer.subst.clone(),
+                });
+            }
+            if let Some((alias_key, old)) = self.layer_alias_target(layer, method) {
+                return self.resolve_singleton_alias(layers, idx, alias_key, old, visits);
+            }
+        }
+        None
+    }
+
+    fn resolve_singleton_alias(
+        &self,
+        layers: &[SingletonLayer],
+        idx: usize,
+        alias_method: &'static str,
+        old: &'static str,
+        visits: &mut HashSet<(usize, &'static str)>,
+    ) -> Option<SingletonTarget> {
+        if !visits.insert((idx, alias_method)) {
+            return None;
+        }
+        let layer = &layers[idx];
+        let out = (|| {
+            if let Some(key) = self.layer_direct_method_key(layer, old) {
+                return Some(SingletonTarget {
+                    entry: layer.entry,
+                    method: key,
+                    kind: layer.kind,
+                    subst: layer.subst.clone(),
+                });
+            }
+            // A self-alias (`alias p p`) resolves against the inherited /
+            // earlier-layer original, never its own alias key.
+            if old != alias_method {
+                if let Some((next_key, next_old)) = self.layer_alias_target(layer, old) {
+                    return self.resolve_singleton_alias(
+                        layers,
+                        idx,
+                        next_key,
+                        next_old,
+                        visits,
+                    );
+                }
+            }
+            if let Some(target) =
+                self.resolve_singleton_in_prefix(layers, idx, old, visits)
+            {
+                return Some(target);
+            }
+            if layer.kind == SingletonLayerKind::InstanceOwn {
+                return self.resolve_singleton_self_type_target(layer.entry, old);
+            }
+            None
+        })();
+        visits.remove(&(idx, alias_method));
+        out
+    }
+
+    fn resolve_singleton_self_type_target(
+        &self,
+        module_key: &'static str,
+        method: &str,
+    ) -> Option<SingletonTarget> {
+        let entry = self.qualified.get(module_key)?;
+        if !entry.is_module {
+            return None;
+        }
+        let target_from_resolved = |resolved: ResolvedMethod| -> Option<SingletonTarget> {
+            match resolved.table {
+                MethodTable::Qualified => Some(SingletonTarget {
+                    entry: resolved.owner,
+                    method: resolved.method,
+                    kind: SingletonLayerKind::InstanceOwn,
+                    subst: Vec::new(),
+                }),
+                MethodTable::Interface => Some(SingletonTarget {
+                    entry: resolved.owner,
+                    method: resolved.method,
+                    kind: SingletonLayerKind::Interface,
+                    subst: Vec::new(),
+                }),
+                MethodTable::Short => None,
+            }
+        };
+        if entry.self_types_written.is_empty() {
+            let object = self.qualified.get_key_value("Object").map(|(&k, _)| k)?;
+            let resolved =
+                self.resolve_method_on_key(MethodTable::Qualified, object, method)?;
+            return target_from_resolved(resolved);
+        }
+        for (w, ctx) in entry.self_types_written.iter().rev() {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                let iface = self.resolve_interface_key(w, ctx)?;
+                let members = self.interface_members.get(iface)?;
+                if let Some((&name, _)) = members.methods.get_key_value(method) {
+                    return Some(SingletonTarget {
+                        entry: iface,
+                        method: name,
+                        kind: SingletonLayerKind::Interface,
+                        subst: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            if self.resolve_interface_key(w, ctx).is_some_and(|k| {
+                self.interface_members.contains_key(k)
+            }) {
+                let iface = self.resolve_interface_key(w, ctx)?;
+                let members = self.interface_members.get(iface)?;
+                if let Some((&name, _)) = members.methods.get_key_value(method) {
+                    return Some(SingletonTarget {
+                        entry: iface,
+                        method: name,
+                        kind: SingletonLayerKind::Interface,
+                        subst: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let target = self.resolve_written_ref(w, ctx)?;
+            if !self.qualified.contains_key(target) {
+                return None;
+            }
+            if let Some(resolved) =
+                self.resolve_method_on_key(MethodTable::Qualified, target, method)
+            {
+                return target_from_resolved(resolved);
+            }
+        }
+        None
+    }
+
+    fn target_method_slot(&self, target: &SingletonTarget) -> Option<StoredMethodDef> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_methods
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .methods
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .methods
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    fn target_overloads_raw(
+        &self,
+        target: &SingletonTarget,
+    ) -> Option<&[OverloadSignature]> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    fn target_tuple_returns(
+        &self,
+        target: &SingletonTarget,
+    ) -> Option<&[RbsReturnShape]> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    fn target_block_free_raw(&self, target: &SingletonTarget) -> Option<&'static str> {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)?
+                .singleton_block_free_returns
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    fn target_is_void(&self, target: &SingletonTarget) -> bool {
+        match target.kind {
+            SingletonLayerKind::SingletonOwn => self
+                .qualified
+                .get(target.entry)
+                .is_some_and(|e| e.void_singleton_methods.contains(target.method)),
+            SingletonLayerKind::InstanceOwn => self
+                .qualified
+                .get(target.entry)
+                .is_some_and(|e| e.void_methods.contains(target.method)),
+            SingletonLayerKind::Interface => self
+                .interface_members
+                .get(target.entry)
+                .is_some_and(|m| m.void_methods.contains(target.method)),
+        }
+    }
+
+    fn retained_flat_return(t: &RetainedParamType) -> Option<(&'static str, bool)> {
+        let inner = match t {
+            RetainedParamType::ClassInstance(name, _) => return Some((*name, false)),
+            RetainedParamType::Optional(inner) => inner.as_ref(),
+            _ => return None,
+        };
+        match inner {
+            RetainedParamType::ClassInstance(name, _) => Some((*name, true)),
+            _ => None,
+        }
+    }
+
+    /// The flat return agreed by every overload after applying `subst`, with
+    /// the all-overloads-agree discipline of [`method_signature`]. `None` when
+    /// any overload disagrees or returns a shape the flat slot cannot name.
+    fn overloads_flat_return(
+        &self,
+        overloads: &[OverloadSignature],
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> Option<(&'static str, bool)> {
+        let mut agreed: Option<Option<(&'static str, bool)>> = None;
+        for ov in overloads {
+            let ty = ov.return_type.substitute_vars(subst);
+            let this = Self::retained_flat_return(&ty);
+            match agreed {
+                None => agreed = Some(this),
+                Some(prev) if prev == this => {}
+                Some(_) => return None,
+            }
+        }
+        agreed.flatten().map(|(name, nilable)| {
+            (name.strip_prefix("::").unwrap_or(name), nilable)
+        })
+    }
+
+    /// The block-free return agreed by the overloads with no block clause,
+    /// when at least one block-bearing overload exists — the substitution-
+    /// aware twin of the stored `block_free_returns` slot.
+    fn overloads_block_free_return(
+        &self,
+        overloads: &[OverloadSignature],
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> Option<&'static str> {
+        let mut has_block = false;
+        let mut agreed: Option<Option<&'static str>> = None;
+        for ov in overloads {
+            if ov.has_block {
+                has_block = true;
+                continue;
+            }
+            let ty = ov.return_type.substitute_vars(subst);
+            let this = match ty {
+                RetainedParamType::ClassInstance(name, _) => Some(name),
+                _ => None,
+            };
+            match agreed {
+                None => agreed = Some(this),
+                Some(prev) if prev == this => {}
+                Some(_) => return None,
+            }
+        }
+        if !has_block {
+            return None;
+        }
+        agreed
+            .flatten()
+            .map(|name| name.strip_prefix("::").unwrap_or(name))
+    }
+
+    fn substitute_overload(
+        ov: &OverloadSignature,
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> OverloadSignature {
+        if subst.is_empty() {
+            return ov.clone();
+        }
+        let mut out = ov.clone();
+        out.required_positionals = out
+            .required_positionals
+            .iter()
+            .map(|p| p.substitute_vars(subst))
+            .collect();
+        out.optional_positionals = out
+            .optional_positionals
+            .iter()
+            .map(|p| p.substitute_vars(subst))
+            .collect();
+        out.return_type = out.return_type.substitute_vars(subst);
+        out.type_param_bounds = out
+            .type_param_bounds
+            .iter()
+            .map(|(name, bound)| (*name, bound.substitute_vars(subst)))
+            .collect();
+        out
+    }
+
+    fn target_flat_return(
+        &self,
+        target: &SingletonTarget,
+        queried_key: &'static str,
+    ) -> Option<(&'static str, bool)> {
+        if let Some((ret, _arity, flag)) = self.target_method_slot(target) {
+            match target.kind {
+                SingletonLayerKind::SingletonOwn => {
+                    let entry = self.qualified.get(target.entry)?;
+                    let nilable = entry.nilable_singleton_methods.contains(target.method);
+                    if flag {
+                        return Some((queried_key, nilable));
+                    }
+                    if let Some(ret) = ret {
+                        if let Some(resolved) =
+                            self.resolve_member_type_ref(target.entry, ret)
+                        {
+                            return Some((resolved, nilable));
+                        }
+                    }
+                }
+                SingletonLayerKind::InstanceOwn => {
+                    if ret == Some(SELF_RETURN) {
+                        return None;
+                    }
+                    if let Some(ret) = ret {
+                        if let Some(resolved) =
+                            self.resolve_member_type_ref(target.entry, ret)
+                        {
+                            return Some((resolved, flag));
+                        }
+                    }
+                }
+                SingletonLayerKind::Interface => {
+                    if ret == Some(SELF_RETURN) {
+                        return None;
+                    }
+                    if let Some(ret) = ret {
+                        if let Some(resolved) = self.resolve_interface_member_type_ref(
+                            target.entry,
+                            target.method,
+                            ret,
+                        ) {
+                            return Some((resolved, flag));
+                        }
+                    }
+                }
+            }
+        }
+        let overloads = self.target_overloads_raw(target)?;
+        self.overloads_flat_return(overloads, &target.subst)
+    }
+
+    /// [`Self::qualified_singleton_chain`] plus the COMPLETENESS bit
     /// [`Self::qualified_ancestors`] carries: `false` when the walk stopped
     /// early — an unresolvable superclass reference, a module sitting where a
     /// superclass points, a hard-unbuildable entry, a def-nil entry at the
@@ -4378,28 +6962,11 @@ impl CoreData {
         &self,
         chain: &[&'static str],
         method: &str,
-        depth: usize,
+        _depth: usize,
     ) -> Option<(&'static str, StoredMethodDef)> {
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&def) = entry.methods.get(method) {
-                    return Some((anc, def));
-                }
-            }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.qualified_lookup_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
+        let target = self.resolve_method_on_chain(MethodTable::Qualified, chain, method)?;
+        let slot = self.resolved_slot(target)?;
+        Some((target.owner, slot))
     }
 
     /// The qualified twin of the [`Self::method_return`] /
@@ -4407,100 +6974,113 @@ impl CoreData {
     /// [`SELF_RETURN`] resolves against the QUALIFIED receiver (`-> self` on
     /// `Digest::Base#reset` queried as `Digest::SHA256` yields
     /// `Digest::SHA256`); any other leaf resolves through the DEFINER's member
-    /// contexts.
+    /// contexts (or, for an interface self-type original, the interface's
+    /// member contexts).
     fn qualified_method_return_core(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
-        let chain = self.qualified_ancestors_prefix(qname);
-        let (definer, (ret, _, nilable)) = self.qualified_lookup_on_chain(&chain, method, 0)?;
+        if self.instance_receiver_failed(qname) {
+            return None;
+        }
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let (ret, _, nilable) = self.resolved_slot(target)?;
         let ret = ret?;
         if ret == SELF_RETURN {
             return self.qualified.get_key_value(qname).map(|(&k, _)| (k, nilable));
         }
-        self.resolve_member_type_ref(definer, ret).map(|r| (r, nilable))
+        let resolved = match target.table {
+            MethodTable::Interface => {
+                self.resolve_interface_member_type_ref(target.owner, target.method, ret)
+            }
+            _ => self.resolve_member_type_ref(target.owner, ret),
+        };
+        resolved.map(|r| (r, nilable))
     }
 
     /// The qualified twin of [`Self::method_tuple_return`]: first definer wins
-    /// over the qualified chain; shapes pass through only when every element
-    /// name is self-resolving (see [`Self::tuple_shapes_self_resolving`]).
+    /// over the qualified chain (aliases resolved in their declaring entry's
+    /// context); shapes pass through only when every element name is
+    /// self-resolving (see [`Self::tuple_shapes_self_resolving`]).
     fn qualified_method_tuple_return(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
-        let chain = self.qualified_ancestors_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.methods.contains_key(method) {
-                    let shapes = entry.tuple_returns.get(method).map(|v| v.as_slice())?;
-                    return self.tuple_shapes_self_resolving(anc, shapes).then_some(shapes);
-                }
-            }
+        if self.instance_receiver_failed(qname) {
+            return None;
         }
-        None
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let shapes = self.resolved_tuple(target)?;
+        let self_resolving = match target.table {
+            MethodTable::Interface => {
+                self.tuple_shapes_self_resolving_interface(target.owner, target.method, shapes)
+            }
+            _ => self.tuple_shapes_self_resolving(target.owner, shapes),
+        };
+        self_resolving.then_some(shapes)
     }
 
     /// The qualified twin of [`Self::method_return_is_void`].
     fn qualified_method_return_is_void(&self, qname: &str, method: &str) -> bool {
-        let chain = self.qualified_ancestors_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.methods.contains_key(method) {
-                    return entry.void_methods.contains(method);
-                }
-            }
+        if self.instance_receiver_failed(qname) {
+            return false;
         }
-        false
+        let Some((&key, _)) = self.qualified.get_key_value(qname) else {
+            return false;
+        };
+        self.resolve_method_on_key(MethodTable::Qualified, key, method)
+            .is_some_and(|t| self.resolved_is_void(t))
     }
 
-    /// The qualified twin of [`Self::method_return_with_block`], riding
-    /// [`Self::qualified_block_return_on_chain`]; a `self` block return yields
-    /// the QUALIFIED receiver key.
+    /// The qualified twin of [`Self::method_return_with_block`]; a `self` block
+    /// return yields the QUALIFIED receiver key.
     fn qualified_method_return_with_block(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<&'static str> {
-        let chain = self.qualified_ancestors_prefix(qname);
-        let (definer, ret) = self.qualified_block_return_on_chain(&chain, method, 0)?;
+        if self.instance_receiver_failed(qname) {
+            return None;
+        }
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let ret = self.resolved_block_return(target)?;
         if ret == SELF_RETURN {
             self.qualified.get_key_value(qname).map(|(&k, _)| k)
         } else {
-            self.resolve_member_type_ref(definer, ret)
+            match target.table {
+                MethodTable::Interface => {
+                    self.resolve_interface_member_type_ref(target.owner, target.method, ret)
+                }
+                _ => self.resolve_member_type_ref(target.owner, ret),
+            }
         }
     }
 
-    /// The qualified twin of [`Self::lookup_block_return_on_chain`], reporting
-    /// the defining entry alongside the stored block-return name.
-    fn qualified_block_return_on_chain(
+    /// The qualified twin of [`Self::method_return_block_free`]; a `self`
+    /// return yields the QUALIFIED receiver key.
+    fn qualified_method_return_block_free(
         &self,
-        chain: &[&'static str],
+        qname: &str,
         method: &str,
-        depth: usize,
-    ) -> Option<(&'static str, &'static str)> {
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&ret) = entry.block_returns.get(method) {
-                    return Some((anc, ret));
+    ) -> Option<&'static str> {
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let ret = self.resolved_block_free_return(target)?;
+        if ret == SELF_RETURN {
+            self.qualified.get_key_value(qname).map(|(&k, _)| k)
+        } else {
+            match target.table {
+                MethodTable::Interface => {
+                    self.resolve_interface_member_type_ref(target.owner, target.method, ret)
                 }
+                _ => self.resolve_member_type_ref(target.owner, ret),
             }
         }
-        if depth >= 16 {
-            return None;
-        }
-        for &anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.qualified_block_return_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// The qualified twin of [`Self::singleton_method_return_inner`]: walk the
@@ -4520,34 +7100,19 @@ impl CoreData {
     }
 
     /// [`Self::qualified_singleton_method_return`] with the definer's nil bit
-    /// (`nilable_singleton_methods`) — `(return, nilable)`.
+    /// (`nilable_singleton_methods`) — `(return, nilable)`. The target is
+    /// resolved over the full chronological singleton layers (own singleton
+    /// members, extended modules, superclass chain), with aliases bound in
+    /// their declaring definition's context (rigor-rs#1360).
     fn qualified_singleton_method_return_nilable(
         &self,
         qname: &str,
         method: &str,
-        depth: usize,
+        _depth: usize,
     ) -> Option<(&'static str, bool)> {
-        if depth >= 16 {
-            return None;
-        }
         let (&self_key, _) = self.qualified.get_key_value(qname)?;
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        for &anc in &chain {
-            let entry = self.qualified.get(anc)?;
-            if let Some(&(ret, _, is_instance)) = entry.singleton_methods.get(method) {
-                let nilable = entry.nilable_singleton_methods.contains(method);
-                let ret = if is_instance {
-                    Some(self_key)
-                } else {
-                    self.resolve_member_type_ref(anc, ret?)
-                };
-                return ret.map(|r| (r, nilable));
-            }
-            if let Some(&target) = entry.singleton_aliases.get(method) {
-                return self.qualified_singleton_method_return_nilable(qname, target, depth + 1);
-            }
-        }
-        None
+        let target = self.resolve_singleton_target(qname, method)?;
+        self.target_flat_return(&target, self_key)
     }
 
     /// The qualified twin of [`Self::singleton_method_tuple_return`].
@@ -4556,129 +7121,144 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.singleton_methods.contains_key(method) {
-                    let shapes = entry.singleton_tuple_returns.get(method).map(|v| v.as_slice())?;
-                    return self.tuple_shapes_self_resolving(anc, shapes).then_some(shapes);
+        self.qualified.get(qname)?;
+        let target = self.resolve_singleton_target(qname, method)?;
+        let shapes = self.target_tuple_returns(&target)?;
+        let self_resolving = match target.kind {
+            SingletonLayerKind::Interface => self.tuple_shapes_self_resolving_interface(
+                target.entry,
+                target.method,
+                shapes,
+            ),
+            _ => self.tuple_shapes_self_resolving(target.entry, shapes),
+        };
+        self_resolving.then_some(shapes)
+    }
+
+    /// The qualified twin of [`Self::singleton_method_return_block_free`].
+    /// Aliases and extended modules resolve through the same chronological
+    /// layer walk as the flat return lookup (rigor-rs#1360).
+    fn qualified_singleton_method_return_block_free(
+        &self,
+        qname: &str,
+        method: &str,
+        _depth: usize,
+    ) -> Option<&'static str> {
+        let (&self_key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_singleton_target(qname, method)?;
+        let resolve_ret = |ret: &'static str| -> Option<&'static str> {
+            match target.kind {
+                SingletonLayerKind::SingletonOwn => {
+                    if ret == SELF_RETURN {
+                        Some(self_key)
+                    } else {
+                        self.resolve_member_type_ref(target.entry, ret)
+                    }
+                }
+                SingletonLayerKind::InstanceOwn => {
+                    if ret == SELF_RETURN {
+                        None
+                    } else {
+                        self.resolve_member_type_ref(target.entry, ret)
+                    }
+                }
+                SingletonLayerKind::Interface => {
+                    if ret == SELF_RETURN {
+                        None
+                    } else {
+                        self.resolve_interface_member_type_ref(
+                            target.entry,
+                            target.method,
+                            ret,
+                        )
+                    }
                 }
             }
+        };
+        if let Some(ret) = self.target_block_free_raw(&target) {
+            if let Some(resolved) = resolve_ret(ret) {
+                return Some(resolved);
+            }
         }
-        None
+        // The stored slot already encodes the reference's block-free collapse
+        // for non-generic methods; only a substituted (generic) extension can
+        // make a variable block-free return concrete.
+        if target.subst.is_empty() {
+            return None;
+        }
+        let overloads = self.target_overloads_raw(&target)?;
+        self.overloads_block_free_return(overloads, &target.subst)
     }
 
     /// The qualified twin of [`Self::singleton_method_is_void`].
     fn qualified_singleton_is_void(&self, qname: &str, method: &str) -> bool {
-        let chain = self.qualified_singleton_chain_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.singleton_methods.contains_key(method) {
-                    return entry.void_singleton_methods.contains(method);
-                }
-            }
-        }
-        false
+        self.qualified.contains_key(qname)
+            && self
+                .resolve_singleton_target(qname, method)
+                .is_some_and(|target| self.target_is_void(&target))
     }
 
     /// rigor-rs#817: the qualified twin of [`Self::method_overloads`] — the
     /// per-overload shapes of `qname#method`, first definer wins over the
-    /// QUALIFIED instance chain ([`Self::qualified_ancestors`]), resolving
-    /// instance `alias`es. The short-key walk cannot answer for a namespaced
-    /// receiver (`A::X` is keyed `X` there, merged with every same-leaf
-    /// class). `None` unless the chain is COMPLETE: the reference's
-    /// `definition_available?` declines a receiver whose definition cannot
-    /// build (an unresolvable or unbuildable ancestor, a cycle), so a hit on a
-    /// truncated prefix must not answer either.
+    /// QUALIFIED instance definition, resolving instance `alias`es in each
+    /// declaring entry's own context (rigor-rs#1302). The short-key walk cannot
+    /// answer for a namespaced receiver (`A::X` is keyed `X` there, merged with
+    /// every same-leaf class). A receiver whose definition the port knows failed
+    /// to build declines via the full-definition resolver.
     pub fn qualified_method_overloads(
         &self,
         qname: &str,
         method: &str,
     ) -> Option<&[OverloadSignature]> {
-        let (chain, complete) = self.qualified_ancestors(qname);
+        let (_, complete) = self.qualified_ancestors(qname);
         if !complete {
             return None;
         }
-        self.qualified_lookup_overloads_on_chain(&chain, method, 0)
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        self.resolved_overloads(target)
     }
 
-    /// The qualified twin of [`Self::lookup_overloads_on_chain`].
-    fn qualified_lookup_overloads_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&[OverloadSignature]> {
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(ov) = entry.method_overloads.get(method) {
-                    return Some(ov.as_slice());
-                }
-            }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) =
-                        self.qualified_lookup_overloads_on_chain(chain, old, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// rigor-rs#817: the qualified twin of
-    /// [`Self::singleton_method_overloads`] — the first entry on the QUALIFIED
-    /// singleton (superclass-only) chain whose own table records `method`.
-    /// `None` unless the chain is complete (see
+    /// rigor-rs#817/#1360: the qualified twin of
+    /// [`Self::singleton_method_overloads`] — the per-overload shapes of
+    /// `qname.method` over the full chronological singleton layers (own
+    /// singleton members, extended modules with their type arguments
+    /// substituted, superclass chain), with aliases bound in their declaring
+    /// definition's context. `None` unless the surface is complete (see
     /// [`Self::qualified_method_overloads`]).
     pub fn qualified_singleton_method_overloads(
         &self,
         qname: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
-        let (chain, complete) = self.qualified_singleton_chain(qname);
-        if !complete {
+    ) -> Option<Vec<OverloadSignature>> {
+        if self.singleton_receiver_failed(qname) {
             return None;
         }
-        if let Some(ov) = chain.iter().find_map(|anc| {
-            self.qualified
-                .get(anc)
-                .and_then(|e| e.singleton_method_overloads.get(method))
-                .map(|ov| ov.as_slice())
-        }) {
-            return Some(ov);
+        let (layers, complete) = self.qualified_singleton_layers(qname);
+        if !complete || layers.is_empty() {
+            return None;
+        }
+        let mut visits: HashSet<(usize, &'static str)> = HashSet::new();
+        if let Some(target) =
+            self.resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
+        {
+            let raw = self.target_overloads_raw(&target)?;
+            return Some(
+                raw.iter()
+                    .map(|ov| Self::substitute_overload(ov, &target.subst))
+                    .collect(),
+            );
         }
 
         // The qualified twin of [`Self::singleton_method_overloads`]'s base
         // fallback (rigor-rs#812): a namespaced project class object is still
         // a `Class` instance, so `App::Svc.method_defined?` reaches
-        // `Module#method_defined?`. Decline when any own-surface member or an
-        // unresolved/unbuildable `extend` may shadow that base method.
-        if self.qualified_singleton_on_chain(&chain, method, 0) {
-            return None;
-        }
-        let mut surface_complete = complete;
-        for &anc in &chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                for (w, ctx) in &entry.extends_written {
-                    if !self.extend_surface_complete(w, ctx) {
-                        surface_complete = false;
-                    }
-                }
-            }
-        }
-        if !surface_complete {
-            return None;
-        }
+        // `Module#method_defined?`. The layer walk above covered every
+        // own/extended/alias/superclass surface, so a complete miss falls
+        // through to the base surface.
         let is_module = self.qualified.get(qname).is_some_and(|e| e.is_module);
         self.base_singleton_method_overloads(is_module, method)
+            .map(<[OverloadSignature]>::to_vec)
     }
 
     // -- Issue #168: project-signature receiver dispatch --------------------
@@ -4749,6 +7329,8 @@ impl CoreData {
                 error_class: &'static str,
                 member: Option<&'static str>,
                 files: Vec<&'static str>,
+                unresolved: Option<UnresolvedTypeDetail>,
+                soft_module: bool,
             },
             Unsupported,
             Builds,
@@ -4776,13 +7358,13 @@ impl CoreData {
                 }
                 (BuildStatus::Builds, other) | (other, BuildStatus::Builds) => other,
                 (
-                    BuildStatus::Exact { error_class: ae, member: am, files: af },
-                    BuildStatus::Exact { error_class: be, member: bm, files: bf },
+                    BuildStatus::Exact { error_class: ae, member: am, files: af, unresolved: au, soft_module: asoft },
+                    BuildStatus::Exact { error_class: be, member: bm, files: bf, unresolved: bu, soft_module: bsoft },
                 ) => {
                     if canonical_key(ae, am, &af) <= canonical_key(be, bm, &bf) {
-                        BuildStatus::Exact { error_class: ae, member: am, files: af }
+                        BuildStatus::Exact { error_class: ae, member: am, files: af, unresolved: au, soft_module: asoft }
                     } else {
-                        BuildStatus::Exact { error_class: be, member: bm, files: bf }
+                        BuildStatus::Exact { error_class: be, member: bm, files: bf, unresolved: bu, soft_module: bsoft }
                     }
                 }
             }
@@ -4806,6 +7388,25 @@ impl CoreData {
             let mut exacts: Vec<BuildStatus> = Vec::new();
             let mut unsupported = false;
 
+            // rigor-rs#1320: an unresolved project member reference on a
+            // pre-existing class fails its build with `NoTypeFoundError`.
+            if let Some(fail) = tracking.unresolved_type_failures.get(qual) {
+                exacts.push(BuildStatus::Exact {
+                    error_class: "RBS::NoTypeFoundError",
+                    member: Some(fail.member),
+                    files: vec![fail.file],
+                    unresolved: Some(UnresolvedTypeDetail {
+                        token: fail.token.to_string(),
+                        location: Some(fail.location.to_string()),
+                        refinement_hint: None,
+                    }),
+                    soft_module: data
+                        .qualified
+                        .get(qual)
+                        .is_some_and(|e| e.is_module),
+                });
+            }
+
             // `class G[T]` reopened as `class G` fails both sides with no
             // exception locations, so the reference prints no file clause.
             if entry.decl_type_params.len() > 1 {
@@ -4813,6 +7414,8 @@ impl CoreData {
                     error_class: "RBS::GenericParameterMismatchError",
                     member: Some(intern(&format!("::{qual}"))),
                     files: Vec::new(),
+                    unresolved: None,
+                    soft_module: false,
                 });
             }
 
@@ -4829,6 +7432,8 @@ impl CoreData {
                     error_class,
                     member: Some(member),
                     files: member_files(tracking, key),
+                    unresolved: None,
+                    soft_module: false,
                 }
             };
             for &key in &tracking.duplicate_keys {
@@ -4867,6 +7472,8 @@ impl CoreData {
                         error_class: "RBS::SuperclassMismatchError",
                         member: Some(intern(&format!("::{qual}"))),
                         files,
+                        unresolved: None,
+                        soft_module: false,
                     });
                 } else if let Some(clause) = clauses.first() {
                     match data.resolve_written_ref(clause.written, &clause.ctx) {
@@ -4880,6 +7487,8 @@ impl CoreData {
                                     error_class: "RBS::NoSuperclassFoundError",
                                     member: Some(clause.written),
                                     files: vec![clause.file],
+                                    unresolved: None,
+                                    soft_module: false,
                                 });
                             }
                         }
@@ -4888,6 +7497,8 @@ impl CoreData {
                                 error_class: "RBS::InheritModuleError",
                                 member: None,
                                 files: vec![clause.file],
+                                unresolved: None,
+                                soft_module: false,
                             });
                         }
                         Some(_) => {}
@@ -4908,6 +7519,8 @@ impl CoreData {
                                 error_class: "RBS::NoSelfTypeFoundError",
                                 member: Some(clause.written),
                                 files: vec![clause.file],
+                                unresolved: None,
+                                soft_module: false,
                             });
                         }
                     }
@@ -4929,6 +7542,8 @@ impl CoreData {
                                         error_class: "RBS::NoMixinFoundError",
                                         member: Some(clause.written),
                                         files: vec![clause.file],
+                                        unresolved: None,
+                                        soft_module: false,
                                     });
                                 }
                             }
@@ -4939,6 +7554,8 @@ impl CoreData {
                                     error_class: "RBS::MixinClassError",
                                     member: Some(intern(&format!("::{qual}"))),
                                     files: vec![clause.file],
+                                    unresolved: None,
+                                    soft_module: false,
                                 });
                             }
                             Some(_) => {}
@@ -4959,7 +7576,38 @@ impl CoreData {
             exacts.into_iter().fold(BuildStatus::Builds, better)
         }
 
-        fn status_at(
+        fn primary_decl_file(
+            data: &CoreData,
+            tracking: &DefinitionTracking,
+            qual: &'static str,
+        ) -> Option<&'static str> {
+            if !data.qualified_project_sig_classes.contains(qual) {
+                return None;
+            }
+            tracking
+                .decl_super_file
+                .get(qual)
+                .or_else(|| tracking.decl_first_file.get(qual))
+                .copied()
+        }
+
+        fn instance_status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+            stack: &mut HashSet<&'static str>,
+        ) -> BuildStatus {
+            let hard = hard_instance_status_at(data, qual, tracking, memo, stack);
+            if matches!(hard, BuildStatus::Builds)
+                && tracking.alias_failed_instance.contains(qual)
+            {
+                return BuildStatus::Unsupported;
+            }
+            hard
+        }
+
+        fn hard_instance_status_at(
             data: &CoreData,
             qual: &'static str,
             tracking: &DefinitionTracking,
@@ -4970,44 +7618,201 @@ impl CoreData {
                 return status.clone();
             }
             if !stack.insert(qual) {
-                // RecursiveAncestorError is a real reference failure, but its
-                // exact member/location tuple is outside this slice.
-                return BuildStatus::Unsupported;
+                // `RBS::RecursiveAncestorError` carries no member; its location
+                // is the repeated class's `primary_decl` (the first declaration
+                // with a superclass, else the first declaration). Only a
+                // project-introduced class's primary declaration file is
+                // reconstructed exactly; anything else declines the row.
+                return match primary_decl_file(data, tracking, qual) {
+                    Some(file) => BuildStatus::Exact {
+                        error_class: "RBS::RecursiveAncestorError",
+                        member: None,
+                        files: vec![file],
+                        unresolved: None,
+                        soft_module: false,
+                    },
+                    None => BuildStatus::Unsupported,
+                };
             }
             let mut status = direct_status(data, qual, tracking);
             if matches!(status, BuildStatus::Builds) {
                 // A definition build fails with the first failing ancestor's
                 // exception. Propagate the tuple unchanged; importantly, its
-                // files remain the ancestor declaration's files.
+                // files remain the ancestor declaration's files. The reference
+                // recurses superclass, module self-types (including the
+                // implicit `Object`), includes, prepends.
                 let mut links: Vec<&'static str> = Vec::new();
                 if let Some(entry) = data.qualified.get(qual) {
                     if let Some((w, ctx)) = &entry.superclass_written {
                         if let Some(target) = data.resolve_written_ref(w, ctx) {
                             links.push(target);
                         }
+                    } else if !entry.is_module && qual != "BasicObject" {
+                        if let Some((&object, _)) = data.qualified.get_key_value("Object") {
+                            links.push(object);
+                        }
                     }
-                    for (w, ctx) in entry
-                        .includes_written
-                        .iter()
-                        .chain(&entry.prepends_written)
-                        .chain(&entry.extends_written)
-                    {
+                    if entry.is_module {
+                        if entry.self_types_written.is_empty() {
+                            if let Some((&object, _)) = data.qualified.get_key_value("Object") {
+                                links.push(object);
+                            }
+                        } else {
+                            for (w, ctx) in &entry.self_types_written {
+                                let leaf = w.rsplit("::").next().unwrap_or(w);
+                                if leaf.starts_with('_') {
+                                    continue;
+                                }
+                                if let Some(target) = data.resolve_written_ref(w, ctx) {
+                                    if data.qualified.contains_key(target) {
+                                        links.push(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (w, ctx) in &entry.includes_written {
+                        if let Some(target) = data.resolve_written_ref(w, ctx) {
+                            links.push(target);
+                        }
+                    }
+                    for (w, ctx) in &entry.prepends_written {
                         if let Some(target) = data.resolve_written_ref(w, ctx) {
                             links.push(target);
                         }
                     }
                 }
                 for target in links {
-                    if target == qual {
-                        status = better(status, BuildStatus::Unsupported);
+                    let inherited = hard_instance_status_at(data, target, tracking, memo, stack);
+                    // A module's OWN NoTypeFoundError (its method signatures)
+                    // does not fail an includer: `define_instance` imports its
+                    // methods without validating them.
+                    if matches!(
+                        &inherited,
+                        BuildStatus::Exact { soft_module: true, .. }
+                    ) {
                         continue;
                     }
-                    let inherited = status_at(data, target, tracking, memo, stack);
                     status = better(status, inherited);
+                    // The reference raises on the first failing link and stops
+                    // walking: visiting the rest can replace it with a later
+                    // failure (and re-walk a root-dependent cycle
+                    // exponentially above stacked diamonds).
+                    if !matches!(status, BuildStatus::Builds) {
+                        break;
+                    }
                 }
             }
             stack.remove(&qual);
-            memo.insert(qual, status.clone());
+            // A cycle's location is relative to the traversal entry, so its
+            // exact tuple must not be shared across roots (the reference's
+            // failed builds are never cached either).
+            let root_dependent = matches!(
+                &status,
+                BuildStatus::Exact { error_class, .. }
+                    if *error_class == "RBS::RecursiveAncestorError"
+            );
+            if !root_dependent {
+                memo.insert(qual, status.clone());
+            }
+            status
+        }
+
+        /// The singleton-side failure the reference reports for `qual`:
+        /// `build_singleton0` calls `build_instance(qual)`, so the instance
+        /// failure always rides along, and `singleton_ancestors` recurses
+        /// `instance_ancestors` for each extended module on the singleton
+        /// superclass chain. That recursion uses a fresh build stack (only
+        /// `Singleton(owner)` is on it, which `instance_ancestors` ignores), so
+        /// an extended module's implicit `Object` self-type is not a cycle
+        /// with the owner's instance chain.
+        fn singleton_status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+        ) -> BuildStatus {
+            let hard = hard_singleton_status_at(data, qual, tracking, memo);
+            if matches!(hard, BuildStatus::Builds)
+                && tracking.alias_failed_singleton.contains(qual)
+            {
+                return BuildStatus::Unsupported;
+            }
+            hard
+        }
+
+        fn hard_singleton_status_at(
+            data: &CoreData,
+            qual: &'static str,
+            tracking: &DefinitionTracking,
+            memo: &mut HashMap<&'static str, BuildStatus>,
+        ) -> BuildStatus {
+            let mut status = hard_instance_status_at(
+                data,
+                qual,
+                tracking,
+                memo,
+                &mut HashSet::new(),
+            );
+            if !matches!(status, BuildStatus::Builds) {
+                return status;
+            }
+            // The reference's `singleton_ancestors` recurses the singleton
+            // superclass chain first, then walks each class's `extend`s from
+            // the rootmost ancestor down to `qual`, raising on the first
+            // failing `extend`. Collect that chain and visit it in the same
+            // order; `better` across links would instead pick the
+            // lexicographically smallest tuple.
+            let mut chain: Vec<&'static str> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = Some(qual);
+            while let Some(key) = cur {
+                if !seen.insert(key) {
+                    break;
+                }
+                let Some(entry) = data.qualified.get(key) else {
+                    break;
+                };
+                chain.push(key);
+                if entry.is_module {
+                    break;
+                }
+                cur = match &entry.superclass_written {
+                    Some((w, ctx)) => data.resolve_written_ref(w, ctx),
+                    None if key != "BasicObject" => {
+                        data.qualified.get_key_value("Object").map(|(&k, _)| k)
+                    }
+                    None => None,
+                };
+            }
+            for key in chain.into_iter().rev() {
+                let Some(entry) = data.qualified.get(key) else {
+                    continue;
+                };
+                for (w, ctx) in &entry.extends_written {
+                    if let Some(target) = data.resolve_written_ref(w, ctx) {
+                        if data.qualified.get(target).is_some_and(|e| e.is_module) {
+                            let inherited = hard_instance_status_at(
+                                data,
+                                target,
+                                tracking,
+                                memo,
+                                &mut HashSet::new(),
+                            );
+                            if matches!(
+                                &inherited,
+                                BuildStatus::Exact { soft_module: true, .. }
+                            ) {
+                                continue;
+                            }
+                            status = better(status, inherited);
+                            if !matches!(status, BuildStatus::Builds) {
+                                return status;
+                            }
+                        }
+                    }
+                }
+            }
             status
         }
 
@@ -5026,18 +7831,20 @@ impl CoreData {
             candidates.insert(key.0);
         }
         candidates.extend(tracking.structural_unsupported.iter().copied());
+        candidates.extend(tracking.unresolved_type_failures.keys().copied());
+        candidates.extend(tracking.alias_failed_instance.iter().copied());
+        candidates.extend(tracking.alias_failed_singleton.iter().copied());
 
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
         for qual in candidates {
-            let mut stack = HashSet::new();
-            match status_at(self, qual, tracking, &mut memo, &mut stack) {
-                BuildStatus::Exact { error_class, member, mut files } => {
+            match singleton_status_at(self, qual, tracking, &mut memo) {
+                BuildStatus::Exact { error_class, member, mut files, unresolved, soft_module: _ } => {
                     files.sort_unstable();
                     files.dedup();
                     facts.failures.insert(
                         qual,
-                        DefinitionBuildFailure { class: qual, error_class, member, files },
+                        DefinitionBuildFailure { class: qual, error_class, member, files, unresolved },
                     );
                 }
                 BuildStatus::Unsupported => {
@@ -5194,12 +8001,98 @@ impl CoreData {
     /// Whether `class_name` takes the QUALIFIED return path — the issue-#168
     /// member names a project signature stores (`::`-anchored or
     /// context-relative) only resolve through the member-context resolver.
-    /// Project-sig names always do; a qualified-only name (absent from
-    /// `classes`) does (the ADR-0042 Slice-5 routing); every other name keeps
-    /// the legacy short path — byte-identical bundled behaviour.
+    /// Project-sig names always do; any name with a qualified entry does
+    /// (rigor-rs#1333, mirroring `class_has_method`), because the short
+    /// `classes` map merges every same-leaf declaration and a namespaced core
+    /// twin must not leak into a core receiver. The short path remains only
+    /// for a short key with no qualified twin.
     fn prefers_qualified_return(&self, class_name: &str) -> bool {
         self.qualified_project_sig_classes.contains(class_name)
-            || (!self.classes.contains_key(class_name) && self.qualified.contains_key(class_name))
+            || self.qualified.contains_key(class_name)
+    }
+
+    /// The instance ancestor chain for `class_name` together with the
+    /// COMPLETENESS bit: `false` when the reference cannot build the instance
+    /// definition (an unresolvable superclass/include/prepend, a module
+    /// self-type failure, a cycle, or an unbuildable entry).
+    fn instance_chain(&self, class_name: &str) -> (Vec<&'static str>, bool) {
+        if self.prefers_qualified_return(class_name) {
+            self.qualified_ancestors(class_name)
+        } else {
+            self.ancestors(class_name)
+        }
+    }
+
+    /// Whether the reference can build `class_name`'s instance RBS definition
+    /// — the precondition for its signature answering ahead of the project
+    /// body. rigor-rs#1269: an incomplete port walk is not enough by itself
+    /// (interfaces and class/module aliases are not resolved by the port's
+    /// chain walk but build on the reference); require either a complete walk
+    /// or no established build failure.
+    pub fn instance_definition_buildable(&self, class_name: &str) -> bool {
+        self.instance_chain(class_name).1 || !self.instance_build_known_failed(class_name)
+    }
+
+    /// Whether the port has established that the reference cannot build
+    /// `class_name`'s instance definition. Deliberately excludes
+    /// `definition_build_facts.unclassified`: a plain `include _I` lands there
+    /// even though the reference builds the class. rigor-rs#1269.
+    fn instance_build_known_failed(&self, class_name: &str) -> bool {
+        self.definition_build_facts
+            .failures
+            .contains_key(class_name)
+            || self
+                .qualified
+                .get(class_name)
+                .is_some_and(|e| e.instance_unbuildable)
+    }
+
+    /// rigor-rs#1320: whether the receiver's OWN instance definition failed to
+    /// build on the reference (a hard-unbuildable entry, or a module kept soft
+    /// so its `define_instance` contribution still serves includers). Every
+    /// return/arity/overload lookup on that receiver must decline.
+    pub fn instance_receiver_failed(&self, class_name: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.classes.get(key).is_some_and(|e| e.instance_unbuildable)
+            || self.qualified.get(key).is_some_and(|e| e.instance_unbuildable)
+    }
+
+    /// Whether `class_name` is a module declaration (short or qualified).
+    fn receiver_is_module(&self, class_name: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.classes
+            .get(key)
+            .map(|e| e.is_module)
+            .or_else(|| self.qualified.get(key).map(|e| e.is_module))
+            .unwrap_or(false)
+    }
+
+    /// Whether the class object's singleton build depends on an unbuildable
+    /// base instance definition. A class object is an instance of `Class`
+    /// (a module object of `Module`); when that base definition failed to
+    /// build, RBS `build_singleton` raises and every class-level call reads
+    /// `Dynamic[top]` (rigor-rs#1347).
+    fn singleton_base_failed(&self, receiver_is_module: bool) -> bool {
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        self.instance_receiver_failed(base) || !self.ancestors(base).1
+    }
+
+    /// rigor-rs#1347: whether the receiver's OWN singleton definition failed
+    /// to build on the reference — its own singleton failure, or a failed
+    /// `Class` / `Module` base instance definition (the class object's
+    /// singleton build inherits it). Every singleton return/overload/void
+    /// lookup and the absence witness must decline on such a receiver.
+    pub fn singleton_receiver_failed(&self, class_name: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.classes.get(key).is_some_and(|e| e.singleton_unbuildable)
+            || self
+                .qualified
+                .get(key)
+                .is_some_and(|e| e.singleton_unbuildable)
+        {
+            return true;
+        }
+        self.singleton_base_failed(self.receiver_is_module(class_name))
     }
 
     /// The `(return class, nilable)` of `class_name#method` for a receiver the
@@ -5213,6 +8106,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         if self.prefers_qualified_return(class_name) {
             self.qualified_method_return_core(class_name, method)
         } else {
@@ -5232,22 +8128,23 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<Vec<RbsReturnShape>> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         if !self.prefers_qualified_return(class_name) {
             return self
                 .method_tuple_return(class_name, method)
                 .map(<[RbsReturnShape]>::to_vec);
         }
-        let chain = self.qualified_ancestors_prefix(class_name);
-        for anc in chain {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if entry.methods.contains_key(method) {
-                let shapes = entry.tuple_returns.get(method)?;
-                return Some(self.resolve_return_shapes(anc, shapes));
+        let (&key, _) = self.qualified.get_key_value(class_name)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let shapes = self.resolved_tuple(target)?;
+        Some(match target.table {
+            MethodTable::Interface => {
+                self.resolve_interface_return_shapes(target.owner, target.method, shapes)
             }
-        }
-        None
+            _ => self.resolve_return_shapes(target.owner, shapes),
+        })
     }
 
     /// Resolve each `Class` element of a stored tuple shape list through
@@ -5269,6 +8166,58 @@ impl CoreData {
             .collect()
     }
 
+    fn tuple_shapes_self_resolving_interface(
+        &self,
+        iface_key: &'static str,
+        method: &'static str,
+        shapes: &[RbsReturnShape],
+    ) -> bool {
+        shapes.iter().all(|s| match s {
+            RbsReturnShape::Class(name) => {
+                self.resolve_interface_member_type_ref(iface_key, method, name) == Some(name)
+            }
+            RbsReturnShape::Tuple(inner) => {
+                self.tuple_shapes_self_resolving_interface(iface_key, method, inner)
+            }
+            RbsReturnShape::Unknown => true,
+        })
+    }
+
+    fn resolve_interface_return_shapes(
+        &self,
+        iface_key: &'static str,
+        method: &'static str,
+        shapes: &[RbsReturnShape],
+    ) -> Vec<RbsReturnShape> {
+        let Some(members) = self.interface_members.get(iface_key) else {
+            return shapes.iter().map(|_| RbsReturnShape::Unknown).collect();
+        };
+        let owner = members.owners.get(method).copied().unwrap_or(iface_key);
+        let owner_members = self.interface_members.get(owner).unwrap_or(members);
+        self.resolve_shapes_in_ctxs(&owner_members.member_ctxs, owner_members.project, shapes)
+    }
+
+    fn resolve_shapes_in_ctxs(
+        &self,
+        ctxs: &[Vec<&'static str>],
+        project: bool,
+        shapes: &[RbsReturnShape],
+    ) -> Vec<RbsReturnShape> {
+        shapes
+            .iter()
+            .map(|s| match s {
+                RbsReturnShape::Class(name) => self
+                    .resolve_type_ref_in_ctxs(ctxs, project, name)
+                    .map(RbsReturnShape::Class)
+                    .unwrap_or(RbsReturnShape::Unknown),
+                RbsReturnShape::Tuple(inner) => {
+                    RbsReturnShape::Tuple(self.resolve_shapes_in_ctxs(ctxs, project, inner))
+                }
+                RbsReturnShape::Unknown => RbsReturnShape::Unknown,
+            })
+            .collect()
+    }
+
     /// The singleton (class-method) twin of [`Self::receiver_method_return`]:
     /// `def self.m` on a project-signature class resolves through the same
     /// qualified-preferred path.
@@ -5277,6 +8226,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         if self.prefers_qualified_return(class_name) {
             self.qualified_singleton_method_return(class_name, method, 0)
         } else {
@@ -5292,11 +8244,12 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         // The routing of `receiver_singleton_method_return` →
         // `singleton_method_return` (ADR-0042 Slice 5), flattened.
-        if self.prefers_qualified_return(class_name)
-            || (!self.classes.contains_key(class_name) && self.qualified.contains_key(class_name))
-        {
+        if self.prefers_qualified_return(class_name) {
             self.qualified_singleton_method_return_nilable(class_name, method, 0)
         } else {
             self.singleton_method_return_nilable_inner(class_name, method, 0)
@@ -5309,22 +8262,23 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<Vec<RbsReturnShape>> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         if !self.prefers_qualified_return(class_name) {
             return self
                 .singleton_method_tuple_return(class_name, method)
                 .map(<[RbsReturnShape]>::to_vec);
         }
-        let chain = self.qualified_singleton_chain_prefix(class_name);
-        for anc in chain {
-            let Some(entry) = self.qualified.get(anc) else {
-                continue;
-            };
-            if entry.singleton_methods.contains_key(method) {
-                let shapes = entry.singleton_tuple_returns.get(method)?;
-                return Some(self.resolve_return_shapes(anc, shapes));
+        self.qualified.get(class_name)?;
+        let target = self.resolve_singleton_target(class_name, method)?;
+        let shapes = self.target_tuple_returns(&target)?;
+        Some(match target.kind {
+            SingletonLayerKind::Interface => {
+                self.resolve_interface_return_shapes(target.entry, target.method, shapes)
             }
-        }
-        None
+            _ => self.resolve_return_shapes(target.entry, shapes),
+        })
     }
 
     /// Issue #168: the qualified (and short) class names project `sig/`
@@ -5364,16 +8318,26 @@ impl CoreData {
         // surface at all on the reference, inherited members included
         // (`"s".frozen?(1)` on an unbuildable `String` is silent).
         let unbuildable = |e: &ClassEntry| e.instance_unbuildable;
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
         if self.classes.get(class_name).is_some_and(unbuildable)
-            || self.qualified.get(class_name).is_some_and(unbuildable)
+            || self.qualified.get(qkey).is_some_and(unbuildable)
         {
             return None;
+        }
+        if self.qualified.contains_key(qkey) {
+            let (&key, _) = self.qualified.get_key_value(qkey)?;
+            let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+            return self.resolved_slot(target).and_then(|(_, arity, _)| arity);
         }
         let (chain, _) = self.ancestors(class_name);
         if self.chain_has_unbuildable(class_name, &chain) {
             return None;
         }
-        self.lookup_on_chain(&chain, method).and_then(|(_, arity, _)| arity)
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => self.resolve_method_on_chain(MethodTable::Short, &chain, method),
+        }?;
+        self.resolved_slot(target).and_then(|(_, arity, _)| arity)
     }
 
     /// rigor-rs#1105: whether the instance chain of `class_name` passes
@@ -5412,11 +8376,36 @@ impl CoreData {
     /// which for a real method definition cannot happen — every instance def
     /// records at least one). Each entry is one RBS overload in declaration order.
     pub fn method_overloads(&self, class_name: &str, method: &str) -> Option<&[OverloadSignature]> {
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(qkey) {
+            return self.qualified_method_overloads(qkey, method);
+        }
         let (chain, _) = self.ancestors(class_name);
         if self.chain_has_unbuildable(class_name, &chain) {
             return None;
         }
-        self.lookup_overloads_on_chain(&chain, method, 0)
+        let target = match self.classes.get_key_value(class_name) {
+            Some((&key, _)) => self.resolve_method_on_key(MethodTable::Short, key, method),
+            None => self.resolve_method_on_chain(MethodTable::Short, &chain, method),
+        }?;
+        self.resolved_overloads(target)
+    }
+
+    /// Whether the resolved instance method carries the rbs-inline
+    /// `%a{rigor:v1:inferred-signature}` annotation (upstream #991).
+    pub fn method_has_inferred_signature(&self, class_name: &str, method: &str) -> bool {
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        let target = if let Some((&key, _)) = self.qualified.get_key_value(qkey) {
+            self.resolve_method_on_key(MethodTable::Qualified, key, method)
+        } else if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+            self.resolve_method_on_key(MethodTable::Short, key, method)
+        } else {
+            let (chain, _) = self.ancestors(class_name);
+            self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+        };
+        target
+            .and_then(|t| self.resolved_overloads(t))
+            .is_some_and(|overloads| overloads.iter().any(|ov| ov.inferred_signature))
     }
 
     /// The per-overload positional-parameter shapes of the CLASS METHOD
@@ -5429,7 +8418,14 @@ impl CoreData {
         &self,
         class_name: &str,
         method: &str,
-    ) -> Option<&[OverloadSignature]> {
+    ) -> Option<Vec<OverloadSignature>> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(qkey) {
+            return self.qualified_singleton_method_overloads(qkey, method);
+        }
         // The singleton class inherits down the SUPERCLASS chain (not the
         // include/ancestor chain). Gather it, then take the first ancestor whose
         // own singleton-overload table records `method`.
@@ -5451,7 +8447,7 @@ impl CoreData {
                 return None;
             }
             if let Some(ov) = entry.singleton_method_overloads.get(method) {
-                return Some(ov.as_slice());
+                return Some(ov.clone());
             }
             cur = entry.superclass;
         }
@@ -5471,6 +8467,7 @@ impl CoreData {
         }
         let is_module = self.classes.get(class_name).is_some_and(|e| e.is_module);
         self.base_singleton_method_overloads(is_module, method)
+            .map(<[OverloadSignature]>::to_vec)
     }
 
     /// The base-instance overloads a class or module object sees as an object:
@@ -5527,44 +8524,14 @@ impl CoreData {
             .map(|v| v.as_slice())
     }
 
-    /// The declared method names of an `interface`, in declaration order, or
-    /// `None` if the interface is unknown.
+    /// The method names required by an `interface`, flattened over its included
+    /// interfaces, or `None` if the interface is unknown or its include graph
+    /// cannot be built (a cycle or missing include, where the reference's
+    /// `build_interface` raises).
     pub fn interface_methods(&self, name: &str) -> Option<&[&'static str]> {
         self.interface_method_names
             .get(name.strip_prefix("::").unwrap_or(name))
             .map(|v| v.as_slice())
-    }
-
-    /// Find `method`'s retained per-overload shapes on the flattened ancestor
-    /// `chain`, resolving instance `alias`es exactly like [`Self::lookup_on_chain`]
-    /// (bounded against a pathological alias cycle). The first ancestor that
-    /// records overloads for `method` directly wins.
-    fn lookup_overloads_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<&[OverloadSignature]> {
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(ov) = entry.method_overloads.get(method) {
-                    return Some(ov.as_slice());
-                }
-            }
-        }
-        if depth >= 16 {
-            return None;
-        }
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_overloads_on_chain(chain, old, depth + 1) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
     }
 
     // -- ATM shared-substrate acceptance walk (Slice 2) ------------------------
@@ -5631,6 +8598,7 @@ impl CoreData {
                 members.iter().any(|m| self.param_admits_nil_depth(m, depth))
             }
             RetainedParamType::Optional(_)
+            | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
             | RetainedParamType::Other(_) => true,
@@ -5737,6 +8705,7 @@ impl CoreData {
                 .iter()
                 .any(|m| self.param_accepts_arg_class_depth(m, arg_class, depth)),
             RetainedParamType::Optional(_)
+            | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
             | RetainedParamType::Other(_) => true,
@@ -5960,7 +8929,8 @@ impl CoreData {
         }
         // (b) the class object's own ancestry (it is a `Class`): the instance
         //     surface of the five base classes.
-        let (ret_b, found_b, bases_loaded) = self.singleton_bases_return(method);
+        let (ret_b, found_b, bases_loaded) =
+            self.singleton_bases_return(method, self.receiver_is_module(class));
         if found_b {
             return Some(ret_b);
         }
@@ -5994,6 +8964,9 @@ impl CoreData {
             };
             if !seen.insert(key) {
                 break;
+            }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return (None, true, false);
             }
             chain.push(key);
             for &module in &entry.extends {
@@ -6050,7 +9023,14 @@ impl CoreData {
     /// The INSTANCE-method return of `method` on the class object's own ancestry
     /// (the five base classes), plus whether all five are loaded — the
     /// return-resolving twin of [`Self::singleton_bases_lookup`].
-    fn singleton_bases_return(&self, method: &str) -> (Option<&'static str>, bool, bool) {
+    fn singleton_bases_return(
+        &self,
+        method: &str,
+        receiver_is_module: bool,
+    ) -> (Option<&'static str>, bool, bool) {
+        if self.singleton_base_failed(receiver_is_module) {
+            return (None, false, false);
+        }
         const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
         let mut loaded = true;
         for base in BASES {
@@ -6090,6 +9070,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         let mut chain: Vec<&'static str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut cur = Some(class_name);
@@ -6097,6 +9080,9 @@ impl CoreData {
             let (&key, entry) = self.classes.get_key_value(name)?;
             if !seen.insert(key) {
                 break;
+            }
+            if entry.singleton_unbuildable && (!entry.singleton_def_nil || key == class_name) {
+                return None;
             }
             chain.push(key);
             cur = entry.superclass;
@@ -6153,49 +9139,729 @@ impl CoreData {
         None
     }
 
-    /// Find `method`'s `(return, arity)` on the flattened ancestor chain,
-    /// resolving instance `alias`es. The first ancestor that defines `method`
-    /// directly wins; otherwise, if some ancestor aliases `method -> old`, the
-    /// lookup re-runs on the **same chain** for `old` (which may itself be an
-    /// alias or live on a different ancestor — `String#size -> length`, both on
-    /// `String`; an inherited alias resolves to an inherited target too).
-    fn lookup_on_chain(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-    ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
-        self.lookup_on_chain_depth(chain, method, 0)
+    /// The entry for `key` in the given method table.
+    fn method_table_entry(&self, table: MethodTable, key: &'static str) -> Option<&ClassEntry> {
+        match table {
+            MethodTable::Short => self.classes.get(key),
+            MethodTable::Qualified => self.qualified.get(key),
+            MethodTable::Interface => None,
+        }
     }
 
-    fn lookup_on_chain_depth(
-        &self,
-        chain: &[&'static str],
-        method: &str,
-        depth: usize,
-    ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
-        // A direct definition anywhere on the chain wins.
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&def) = entry.methods.get(method) {
-                    return Some(def);
+    /// Resolve an interface reference (written name + lexical context) to its
+    /// key in [`Self::interface_members`]. Interfaces are not in the class
+    /// `qualified` registry, so the flattened interface map is the declaration
+    /// set consulted here.
+    fn resolve_interface_key(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        if let Some(abs) = written.strip_prefix("::") {
+            return self
+                .interface_members
+                .get_key_value(abs)
+                .map(|(&k, _)| k);
+        }
+        for scope in ctx.iter().rev() {
+            let cand = format!("{scope}::{written}");
+            if let Some((&k, _)) = self.interface_members.get_key_value(cand.as_str()) {
+                return Some(k);
+            }
+        }
+        self.interface_members
+            .get_key_value(written)
+            .map(|(&k, _)| k)
+    }
+
+    /// The short-key twin of [`Self::resolve_written_ref`]: a written header
+    /// reference resolved to a key in the short `classes` map. A nested
+    /// qualified target falls back to its leaf, matching the short map's
+    /// deliberate leaf merge.
+    fn resolve_short_ref(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        let q = self.resolve_written_ref(written, ctx)?;
+        if let Some((&k, _)) = self.classes.get_key_value(q) {
+            return Some(k);
+        }
+        let leaf = q.rsplit("::").next().unwrap_or(q);
+        self.classes.get_key_value(leaf).map(|(&k, _)| k)
+    }
+
+    /// Direct `include _Interface` targets on `entry`, in declaration order.
+    /// `None` marks a written interface include the interface map does not
+    /// know (the reference's `build_interface`/`build_instance` fails there).
+    fn direct_interface_keys(&self, entry: &ClassEntry) -> Option<Vec<&'static str>> {
+        let mut out: Vec<&'static str> = Vec::new();
+        let mut saw_written = false;
+        for (w, ctx) in &entry.includes_written {
+            saw_written = true;
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if leaf.starts_with('_') {
+                let key = self.resolve_interface_key(w, ctx)?;
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            } else if let Some(key) = self.resolve_interface_key(w, ctx) {
+                if self.interface_members.contains_key(key) && !out.contains(&key) {
+                    out.push(key);
                 }
             }
         }
-        // Else: follow the first alias for `method` found on the chain. Bound
-        // the recursion to defend against a pathological alias cycle in RBS.
-        if depth >= 16 {
+        if !saw_written {
+            for inc in &entry.includes {
+                let leaf = inc.rsplit("::").next().unwrap_or(inc);
+                if leaf.starts_with('_') || self.interface_members.contains_key(*inc) {
+                    let key = self
+                        .interface_members
+                        .get_key_value(leaf)
+                        .or_else(|| self.interface_members.get_key_value(*inc))
+                        .map(|(&k, _)| k)?;
+                    if !out.contains(&key) {
+                        out.push(key);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The RBS MRO chain for `key` in `table`'s registry, used for ALIAS
+    /// ORIGINAL resolution (`define_instance` order): prepended modules
+    /// (last-declared first), the entry itself, included modules
+    /// (last-declared first), then a class's superclass chain. A module has no
+    /// superclass (`Object` is its implicit self-type only when it declares
+    /// none, consulted separately). Interfaces are skipped here — they are
+    /// consulted ahead of included modules by the caller.
+    fn collect_alias_mro(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        out: &mut Vec<&'static str>,
+        seen: &mut HashSet<&'static str>,
+    ) {
+        let Some(entry) = self.method_table_entry(table, key) else {
+            return;
+        };
+        if !seen.insert(key) {
+            return;
+        }
+        match table {
+            MethodTable::Qualified => {
+                for (w, ctx) in entry.prepends_written.iter().rev() {
+                    if let Some(target) = self.resolve_written_ref(w, ctx) {
+                        if self.qualified.get(target).is_some_and(|e| e.is_module) {
+                            self.collect_alias_mro(table, target, out, seen);
+                        }
+                    }
+                }
+                out.push(key);
+                for (w, ctx) in entry.includes_written.iter().rev() {
+                    if let Some(target) = self.resolve_written_ref(w, ctx) {
+                        if self.qualified.get(target).is_some_and(|e| e.is_module) {
+                            self.collect_alias_mro(table, target, out, seen);
+                        }
+                    }
+                }
+                if !entry.is_module {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => self.resolve_written_ref(w, ctx),
+                        None => self.qualified_default_superclass(key, entry),
+                    };
+                    if let Some(sup) = sup {
+                        if self.qualified.get(sup).is_some_and(|e| !e.is_module) {
+                            self.collect_alias_mro(table, sup, out, seen);
+                        }
+                    }
+                }
+            }
+            MethodTable::Short => {
+                for pre in entry.prepends.iter().rev() {
+                    if self.classes.get(pre).is_some_and(|e| e.is_module) {
+                        self.collect_alias_mro(table, pre, out, seen);
+                    }
+                }
+                out.push(key);
+                for inc in entry.includes.iter().rev() {
+                    if self.classes.get(inc).is_some_and(|e| e.is_module) {
+                        self.collect_alias_mro(table, inc, out, seen);
+                    }
+                }
+                if !entry.is_module {
+                    if let Some(sup) = entry.superclass {
+                        if self.classes.get(sup).is_some_and(|e| !e.is_module) {
+                            self.collect_alias_mro(table, sup, out, seen);
+                        }
+                    }
+                }
+            }
+            MethodTable::Interface => {}
+        }
+    }
+
+    fn alias_mro_chain(&self, table: MethodTable, key: &'static str) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        self.collect_alias_mro(table, key, &mut out, &mut seen);
+        out
+    }
+
+    /// Resolve a direct (non-alias) method target's flat slot.
+    fn resolved_slot(&self, target: ResolvedMethod) -> Option<StoredMethodDef> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .methods
+                .get(target.method)
+                .copied(),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .methods
+                .get(target.method)
+                .copied(),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .methods
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    /// Resolve a direct method target's per-overload shapes.
+    fn resolved_overloads(&self, target: ResolvedMethod) -> Option<&[OverloadSignature]> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .method_overloads
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    /// Resolve a direct method target's tuple return shapes.
+    fn resolved_tuple(&self, target: ResolvedMethod) -> Option<&[RbsReturnShape]> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .tuple_returns
+                .get(target.method)
+                .map(Vec::as_slice),
+        }
+    }
+
+    /// Resolve a direct method target's block-overload return.
+    fn resolved_block_return(&self, target: ResolvedMethod) -> Option<&'static str> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .block_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .block_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .block_returns
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    /// Resolve a direct method target's block-free overload return.
+    fn resolved_block_free_return(&self, target: ResolvedMethod) -> Option<&'static str> {
+        match target.table {
+            MethodTable::Short => self
+                .classes
+                .get(target.owner)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Qualified => self
+                .qualified
+                .get(target.owner)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+            MethodTable::Interface => self
+                .interface_members
+                .get(target.owner)?
+                .block_free_returns
+                .get(target.method)
+                .copied(),
+        }
+    }
+
+    /// Whether a direct method target is declared `-> void`.
+    fn resolved_is_void(&self, target: ResolvedMethod) -> bool {
+        match target.table {
+            MethodTable::Short => self.classes.get(target.owner).is_some_and(|e| {
+                e.void_methods.contains(target.method)
+            }),
+            MethodTable::Qualified => self.qualified.get(target.owner).is_some_and(|e| {
+                e.void_methods.contains(target.method)
+            }),
+            MethodTable::Interface => self.interface_members.get(target.owner).is_some_and(|e| {
+                e.void_methods.contains(target.method)
+            }),
+        }
+    }
+
+    /// Resolve an instance `alias`'s original in RBS's `define_instance`
+    /// order (rigor-rs#1302): the declaring entry's own members and directly
+    /// included interfaces, then the part of the RECEIVER's definition built
+    /// before this entry (its MRO chain after the declaring entry, plus a
+    /// module receiver's self-types), and finally the declaring module's
+    /// self-types.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_alias_in_entry(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        old: &'static str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        if entry.instance_unbuildable
+            && !((entry.instance_def_nil && !entry.instance_alias_only)
+                || (entry.instance_alias_only && receiver_key != Some(key)))
+        {
             return None;
         }
-        for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
-                if let Some(&old) = entry.aliases.get(method) {
-                    if let Some(found) = self.lookup_on_chain_depth(chain, old, depth + 1) {
+        let alias_name = entry.aliases.get_key_value(method).map(|(&k, _)| k)?;
+        if old == alias_name {
+            // Self-alias (`alias p p`): the own key is not an original; RBS
+            // resolves it against the inherited/self-type surface.
+            return self
+                .resolve_non_own_in_entry(
+                    table,
+                    key,
+                    entry,
+                    old,
+                    receiver_key,
+                    receiver_chain,
+                    visits,
+                )
+                .map(ResolvedMethod::as_alias);
+        }
+        let guard = (table, key, alias_name);
+        if visits.aliases.contains(&guard) {
+            return None;
+        }
+        visits.aliases.push(guard);
+        let out = self
+            .resolve_entry_method_in_context(
+                table,
+                key,
+                entry,
+                old,
+                receiver_key,
+                receiver_chain,
+                visits,
+            )
+            .map(ResolvedMethod::as_alias);
+        visits.aliases.pop();
+        out
+    }
+
+    /// Resolve `method` in `entry`'s own `define_instance` context: own direct
+    /// members/aliases first, then [`Self::resolve_non_own_in_entry`].
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_entry_method_in_context(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        if entry.instance_unbuildable
+            && !((entry.instance_def_nil && !entry.instance_alias_only)
+                || (entry.instance_alias_only && receiver_key != Some(key)))
+        {
+            return None;
+        }
+        if let Some((&name, _)) = entry.methods.get_key_value(method) {
+            return Some(ResolvedMethod {
+                table,
+                owner: key,
+                method: name,
+                via_alias: false,
+            });
+        }
+        if let Some((&alias_name, &old)) = entry.aliases.get_key_value(method) {
+            if old == alias_name {
+                return self
+                    .resolve_non_own_in_entry(
+                        table,
+                        key,
+                        entry,
+                        method,
+                        receiver_key,
+                        receiver_chain,
+                        visits,
+                    )
+                    .map(ResolvedMethod::as_alias);
+            }
+            let guard = (table, key, alias_name);
+            if visits.aliases.contains(&guard) {
+                return None;
+            }
+            visits.aliases.push(guard);
+            let out = self
+                .resolve_entry_method_in_context(
+                    table,
+                    key,
+                    entry,
+                    old,
+                    receiver_key,
+                    receiver_chain,
+                    visits,
+                )
+                .map(ResolvedMethod::as_alias);
+            visits.aliases.pop();
+            return out;
+        }
+        self.resolve_non_own_in_entry(
+            table,
+            key,
+            entry,
+            method,
+            receiver_key,
+            receiver_chain,
+            visits,
+        )
+    }
+
+    /// The non-own half of `entry`'s alias context: direct included
+    /// interfaces, then the receiver's MRO chain after `entry` (the receiver
+    /// definition built before this entry), then a module receiver's
+    /// self-types, then the declaring module's own self-types.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_non_own_in_entry(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        receiver_key: Option<&'static str>,
+        receiver_chain: &[&'static str],
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        let interfaces = self.direct_interface_keys(entry)?;
+        for iface in interfaces {
+            let members = self.interface_members.get(iface)?;
+            if let Some((&name, _)) = members.methods.get_key_value(method) {
+                return Some(ResolvedMethod {
+                    table: MethodTable::Interface,
+                    owner: iface,
+                    method: name,
+                    via_alias: false,
+                });
+            }
+        }
+        if let Some(pos) = receiver_chain.iter().position(|&k| k == key) {
+            for &anc in &receiver_chain[pos + 1..] {
+                let Some(e) = self.method_table_entry(table, anc) else {
+                    continue;
+                };
+                if e.instance_unbuildable
+                    && !((e.instance_def_nil && !e.instance_alias_only)
+                        || (e.instance_alias_only && receiver_key != Some(anc)))
+                {
+                    return None;
+                }
+                if let Some((&name, _)) = e.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table,
+                        owner: anc,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                    return self.resolve_alias_in_entry(
+                        table,
+                        anc,
+                        e,
+                        method,
+                        old,
+                        receiver_key,
+                        receiver_chain,
+                        visits,
+                    );
+                }
+                if !e.includes_written.is_empty() || !e.includes.is_empty() {
+                    let interfaces = self.direct_interface_keys(e)?;
+                    for iface in interfaces {
+                        let members = self.interface_members.get(iface)?;
+                        if let Some((&name, _)) = members.methods.get_key_value(method) {
+                            return Some(ResolvedMethod {
+                                table: MethodTable::Interface,
+                                owner: iface,
+                                method: name,
+                                via_alias: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rkey) = receiver_key {
+            if let Some(rentry) = self.method_table_entry(table, rkey) {
+                if rentry.is_module {
+                    if let Some(found) =
+                        self.resolve_module_self_type_method(table, rkey, rentry, method, visits)
+                    {
                         return Some(found);
                     }
                 }
             }
         }
+        if entry.is_module && receiver_key != Some(key) {
+            return self.resolve_module_self_type_method(table, key, entry, method, visits);
+        }
         None
+    }
+
+    /// A module's self-types contribute their full instance definitions to
+    /// its own definition; RBS's `self_type_methods` hash keeps the later
+    /// declared self-type for a duplicate name. Interfaces resolve through
+    /// their flattened signature tables.
+    fn resolve_module_self_type_method(
+        &self,
+        table: MethodTable,
+        _key: &'static str,
+        entry: &ClassEntry,
+        method: &str,
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        if entry.self_types_written.is_empty() {
+            let object = match table {
+                MethodTable::Short => self.classes.get_key_value("Object").map(|(&k, _)| k),
+                MethodTable::Qualified => {
+                    self.qualified.get_key_value("Object").map(|(&k, _)| k)
+                }
+                MethodTable::Interface => None,
+            }?;
+            return self.resolve_full_instance_method(table, object, method, visits);
+        }
+        for (w, ctx) in entry.self_types_written.iter().rev() {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            let iface = self.resolve_interface_key(w, ctx);
+            if leaf.starts_with('_') || iface.is_some() {
+                let iface = iface?;
+                let members = self.interface_members.get(iface)?;
+                if let Some((&name, _)) = members.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table: MethodTable::Interface,
+                        owner: iface,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                continue;
+            }
+            let target = match table {
+                MethodTable::Short => self.resolve_short_ref(w, ctx),
+                MethodTable::Qualified => self.resolve_written_ref(w, ctx),
+                MethodTable::Interface => None,
+            };
+            let target = target?;
+            let target_entry = self.method_table_entry(table, target)?;
+            if (target_entry.instance_unbuildable && !target_entry.instance_def_nil)
+                || visits.full.contains(&(table, target))
+            {
+                return None;
+            }
+            if let Some(found) =
+                self.resolve_full_instance_method(table, target, method, visits)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Resolve `method` on `key`'s FULL instance definition (receiver lookup):
+    /// walk the existing ancestor chain (prepends, self, includes,
+    /// superclass), resolving each alias in its declaring entry's context, and
+    /// finally (for a module receiver) its self-types' full definitions.
+    fn resolve_full_instance_method(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        method: &str,
+        visits: &mut ResolveVisits,
+    ) -> Option<ResolvedMethod> {
+        let entry = self.method_table_entry(table, key)?;
+        if entry.instance_unbuildable {
+            return None;
+        }
+        let cycle_failed = self
+            .definition_build_facts
+            .failures
+            .get(key)
+            .is_some_and(|f| f.error_class == "RBS::RecursiveAncestorError");
+        if cycle_failed && !self.instance_definition_buildable(key) {
+            return None;
+        }
+        if visits.full.contains(&(table, key)) {
+            return None;
+        }
+        visits.full.push((table, key));
+        // RBS's receiver MRO: prepended modules (last first), the receiver,
+        // included modules (last first), then a class's superclass chain.
+        // `define_instance` builds the receiver definition in this priority
+        // order, so alias originals see exactly the entries after their
+        // declaring entry (rigor-rs#1302).
+        let chain = self.alias_mro_chain(table, key);
+        let out = (|| {
+            for &anc in &chain {
+                let Some(e) = self.method_table_entry(table, anc) else {
+                    continue;
+                };
+                if e.instance_unbuildable && !e.instance_def_nil && anc != key {
+                    return None;
+                }
+                if let Some((&name, _)) = e.methods.get_key_value(method) {
+                    return Some(ResolvedMethod {
+                        table,
+                        owner: anc,
+                        method: name,
+                        via_alias: false,
+                    });
+                }
+                if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                    return self.resolve_alias_in_entry(
+                        table,
+                        anc,
+                        e,
+                        method,
+                        old,
+                        Some(key),
+                        &chain,
+                        visits,
+                    );
+                }
+                if !e.includes_written.is_empty() || !e.includes.is_empty() {
+                    let interfaces = self.direct_interface_keys(e)?;
+                    for iface in interfaces {
+                        let members = self.interface_members.get(iface)?;
+                        if let Some((&name, _)) = members.methods.get_key_value(method) {
+                            return Some(ResolvedMethod {
+                                table: MethodTable::Interface,
+                                owner: iface,
+                                method: name,
+                                via_alias: false,
+                            });
+                        }
+                    }
+                }
+            }
+            if entry.is_module {
+                return self.resolve_module_self_type_method(table, key, entry, method, visits);
+            }
+            None
+        })();
+        visits.full.pop();
+        out
+    }
+
+    fn resolve_method_on_key(
+        &self,
+        table: MethodTable,
+        key: &'static str,
+        method: &str,
+    ) -> Option<ResolvedMethod> {
+        let mut visits = ResolveVisits::default();
+        self.resolve_full_instance_method(table, key, method, &mut visits)
+    }
+
+    fn resolve_method_on_chain(
+        &self,
+        table: MethodTable,
+        chain: &[&'static str],
+        method: &str,
+    ) -> Option<ResolvedMethod> {
+        let mut visits = ResolveVisits::default();
+        for &anc in chain {
+            let Some(e) = self.method_table_entry(table, anc) else {
+                continue;
+            };
+            if e.instance_unbuildable && !e.instance_def_nil {
+                continue;
+            }
+            if let Some((&name, _)) = e.methods.get_key_value(method) {
+                return Some(ResolvedMethod {
+                    table,
+                    owner: anc,
+                    method: name,
+                    via_alias: false,
+                });
+            }
+            if let Some((_, &old)) = e.aliases.get_key_value(method) {
+                return self.resolve_alias_in_entry(
+                    table,
+                    anc,
+                    e,
+                    method,
+                    old,
+                    None,
+                    chain,
+                    &mut visits,
+                );
+            }
+        }
+        None
+    }
+
+    /// Find `method`'s `(return, arity)` on the flattened ancestor chain,
+    /// resolving instance `alias`es in each declaring entry's own context.
+    /// The first ancestor that defines `method` directly wins; otherwise an
+    /// ancestor's alias resolves through its own members, interfaces, included
+    /// modules, superclass or self-types (rigor-rs#1302).
+    fn lookup_on_chain(
+        &self,
+        chain: &[&'static str],
+        method: &str,
+    ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
+        let target = self.resolve_method_on_chain(MethodTable::Short, chain, method)?;
+        self.resolved_slot(target)
     }
 
     /// Compute the flattened ancestor chain for `class_name`: the class itself,
@@ -6260,6 +9926,35 @@ impl CoreData {
         if entry.instance_unbuildable && (!entry.instance_def_nil || at_start) {
             *complete = false;
         }
+        // A project module whose self-type clause fails to build, or whose
+        // class-like self-type target has an unbuildable instance chain,
+        // collapses its own definition and every includer's on the reference
+        // (`NoSelfTypeFoundError` / `RecursiveAncestorError`). The short walk
+        // covers the core-id dispatch path (`String.new.foo`); the qualified
+        // path does the same in `collect_qualified`.
+        if entry.is_module && self.qualified_project_sig_classes.contains(key) {
+            if entry
+                .self_types_written
+                .iter()
+                .any(|(w, ctx)| !self.self_type_buildable(w, ctx))
+            {
+                *complete = false;
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    if leaf.starts_with('_') {
+                        continue;
+                    }
+                    if let Some(target) = self.resolve_written_ref(w, ctx) {
+                        if !self.qualified_ancestors(target).1 {
+                            *complete = false;
+                        }
+                    } else {
+                        *complete = false;
+                    }
+                }
+            }
+        }
         // PREPENDED modules sit AHEAD of the class in Ruby's MRO, so they are
         // pushed before it — a `prepend`ed definition wins first-definer-wins
         // over the class's own. (`seen` already holds `key`, so a module that
@@ -6271,6 +9966,15 @@ impl CoreData {
         // Included modules sit between the class and its superclass in Ruby's
         // method resolution order; for *existence* the order doesn't matter.
         for inc in &entry.includes {
+            // A valid interface include is not a class/module ancestor link;
+            // skip it without truncating the chain (rigor-rs#1302).
+            let leaf = inc.rsplit("::").next().unwrap_or(inc);
+            if (leaf.starts_with('_') || self.interface_members.contains_key(*inc))
+                && (self.interface_members.contains_key(*inc)
+                    || self.interface_members.contains_key(leaf))
+            {
+                continue;
+            }
             self.collect(inc, order, seen, complete, false);
         }
         if let Some(sup) = entry.superclass {
@@ -6320,6 +10024,8 @@ impl CoreData {
                     instance_member_refs: Vec::new(),
                     instance_def_nil: false,
                     singleton_def_nil: false,
+                    instance_alias_only: false,
+                    singleton_alias_only: false,
                     attr_methods: HashSet::new(),
                     singleton_attr_methods: HashSet::new(),
                     ivar_types: HashMap::new(),
@@ -6377,6 +10083,7 @@ impl CoreData {
                     // surface under the fallback); empty keeps it conservative.
                     extends: Vec::new(),
                     extends_written: Vec::new(),
+                    extends_args: Vec::new(),
                     // The stub carries none of the `UNBUILDABLE_DEFINITIONS`
                     // classes, so the flags are inert under the fallback.
                     instance_unbuildable: false,
@@ -6614,6 +10321,7 @@ impl CoreData {
             type_alias_defs: HashMap::new(),
             type_alias_params: HashMap::new(),
             interface_method_names: HashMap::new(),
+            interface_members: HashMap::new(),
             // ADR-0042 Slice 1: the stub models no qualified registry either —
             // empty keeps the new accessors conservatively inert (never
             // falsely `true`), same as the other ATM-substrate maps above.
@@ -6741,6 +10449,13 @@ impl CoreData {
     }
 }
 
+/// The flattened interface name and signature tables [`Builder::finish`] hands
+/// back.
+type InterfaceTables = (
+    HashMap<&'static str, Vec<&'static str>>,
+    HashMap<&'static str, Arc<InterfaceMembers>>,
+);
+
 /// What [`Builder::finish`] hands back: the per-class map, the genuine-top-level
 /// name set, and the two ATM-substrate global tables (type aliases + interface
 /// method names). A named alias keeps the `finish` signature readable
@@ -6751,6 +10466,7 @@ type BuiltData = (
     HashMap<&'static str, RetainedParamType>,
     HashMap<&'static str, Vec<&'static str>>,
     HashMap<&'static str, Vec<&'static str>>,
+    HashMap<&'static str, Arc<InterfaceMembers>>,
     HashMap<&'static str, ClassEntry>,
     HashMap<&'static str, Vec<&'static str>>,
     HashMap<&'static str, &'static str>,
@@ -6758,6 +10474,141 @@ type BuiltData = (
     HashSet<&'static str>,
     HashSet<&'static str>,
 );
+
+/// The signature-bearing half of a flattened interface definition: the same
+/// per-method tables [`ClassEntry`] carries for a class/module instance side,
+/// populated by [`Builder::flatten_interface_methods`] so a module self-type
+/// that names an interface (`module A : _I`) resolves an alias's return type
+/// and arity just like a class self-type does. `owners` maps each flattened
+/// method (aliases included) back to the interface key whose member contexts
+/// resolve its stored return-type spelling.
+#[derive(Clone, Default)]
+struct InterfaceMembers {
+    methods: HashMap<&'static str, StoredMethodDef>,
+    method_overloads: HashMap<&'static str, Vec<OverloadSignature>>,
+    tuple_returns: HashMap<&'static str, Vec<RbsReturnShape>>,
+    block_returns: HashMap<&'static str, &'static str>,
+    block_free_returns: HashMap<&'static str, &'static str>,
+    void_methods: HashSet<&'static str>,
+    bot_methods: HashSet<&'static str>,
+    owners: HashMap<&'static str, &'static str>,
+    /// The interface's inner lexical member contexts (project signatures) /
+    /// the bundled resolver's empty contexts, matching `ClassEntry::member_ctxs`.
+    member_ctxs: Vec<Vec<&'static str>>,
+    project: bool,
+}
+
+/// One ingested `interface` declaration before flattening its included
+/// interfaces: its own declared method names, the `include` members as
+/// `(written name, enclosing context)` pairs, and its instance aliases
+/// (rigor-rs#1252). Flattened over included interfaces and aliases by
+/// [`Self::finish`] into [`CoreData::interface_method_names`] and
+/// [`CoreData::interface_members`].
+#[derive(Clone, Default)]
+struct RawInterface {
+    own_methods: Vec<&'static str>,
+    includes: Vec<(&'static str, Vec<&'static str>)>,
+    aliases: Vec<(&'static str, &'static str)>,
+    /// Own method/alias signatures, merged over included interfaces during
+    /// flattening.
+    members: InterfaceMembers,
+}
+
+/// One flattened interface method surface (rigor-rs#1252/#1281): the names in
+/// emission order plus a set for O(1) membership checks, and the signature
+/// tables read by module-self-type alias resolution.
+#[derive(Default)]
+struct InterfaceSurface {
+    names: Vec<&'static str>,
+    members: HashSet<&'static str>,
+    signatures: Arc<InterfaceMembers>,
+}
+
+/// Merge one named member's signature tables from `src` into `dst`, replacing
+/// every side slot (a method override must not inherit a stale `void`/tuple/
+/// block flag from the member it replaced). `default_owner` names the
+/// interface whose contexts resolve the stored return spelling when `src`
+/// carries no explicit owner.
+fn merge_interface_member(
+    dst: &mut InterfaceMembers,
+    name: &'static str,
+    src: &InterfaceMembers,
+    default_owner: &'static str,
+) {
+    if let Some(&slot) = src.methods.get(name) {
+        dst.methods.insert(name, slot);
+    } else {
+        dst.methods.remove(name);
+    }
+    if let Some(ov) = src.method_overloads.get(name) {
+        dst.method_overloads.insert(name, ov.clone());
+    } else {
+        dst.method_overloads.remove(name);
+    }
+    if let Some(shapes) = src.tuple_returns.get(name) {
+        dst.tuple_returns.insert(name, shapes.clone());
+    } else {
+        dst.tuple_returns.remove(name);
+    }
+    if let Some(&ret) = src.block_returns.get(name) {
+        dst.block_returns.insert(name, ret);
+    } else {
+        dst.block_returns.remove(name);
+    }
+    if let Some(&ret) = src.block_free_returns.get(name) {
+        dst.block_free_returns.insert(name, ret);
+    } else {
+        dst.block_free_returns.remove(name);
+    }
+    if src.void_methods.contains(name) {
+        dst.void_methods.insert(name);
+    } else {
+        dst.void_methods.remove(name);
+    }
+    if src.bot_methods.contains(name) {
+        dst.bot_methods.insert(name);
+    } else {
+        dst.bot_methods.remove(name);
+    }
+    let owner = src.owners.get(name).copied().unwrap_or(default_owner);
+    dst.owners.insert(name, owner);
+}
+
+impl InterfaceSurface {
+    fn contains(&self, name: &str) -> bool {
+        self.members.contains(name)
+    }
+}
+
+/// rigor-rs#1281: memo shared across a batch of interface self-type checks.
+/// `surfaces` stores the completed surface (`None` for a cyclic include graph,
+/// a missing include, or an unresolved alias, which never depends on the query
+/// that computed it). `visiting` is empty between top-level flatten calls.
+#[derive(Default)]
+struct InterfaceMemo {
+    surfaces: HashMap<&'static str, Option<Arc<InterfaceSurface>>>,
+    visiting: HashSet<&'static str>,
+}
+
+/// One surface already folded into the receiver's `definition.methods` while
+/// simulating RBS's `DefinitionBuilder#define_instance` for alias resolution
+/// (rigor-rs#1278).
+#[derive(Clone, Copy)]
+enum AliasProvider {
+    /// The entry's own instance members (`methods` / `attr_methods` /
+    /// `aliases`).
+    Own(&'static str),
+    /// A full `build_instance` method surface (a superclass, `Class` /
+    /// `Module`'s instance surface, or a self-type's `build_instance`).
+    Instance(&'static str),
+    /// A `define_instance` contribution: own members plus included/prepended
+    /// modules, without a superclass or self-types.
+    DefineInstance(&'static str),
+    /// A flattened interface surface.
+    Interface(&'static str),
+    /// A full `build_singleton0` method surface (a singleton superclass).
+    Singleton(&'static str),
+}
 
 /// Accumulates parsed RBS declarations into per-class entries before flattening.
 #[derive(Default)]
@@ -6793,10 +10644,11 @@ struct Builder {
     /// (`type range[T] = ...` ⇒ `"range" → ["T"]`), parallel to
     /// `type_alias_defs` — the substitution names for a generic alias use site.
     type_alias_params: HashMap<&'static str, Vec<&'static str>>,
-    /// ATM substrate (Slice 1): global `interface` method-name sets, folded from
-    /// every top-level AND nested `interface _X ... end` declaration. First
-    /// write wins.
-    interface_method_names: HashMap<&'static str, Vec<&'static str>>,
+    /// ATM substrate (Slice 1): raw `interface` declarations, folded from every
+    /// top-level AND nested `interface _X ... end` declaration (qualified and
+    /// leaf keys, first write wins). Flattened over included interfaces by
+    /// [`Self::finish`] into [`CoreData::interface_method_names`].
+    interface_raw: HashMap<&'static str, RawInterface>,
     /// ADR-0042 Slice 1: the NEW qualified-key registry, keyed by
     /// [`qualified_name`] instead of the short leaf. Populated ALONGSIDE
     /// `classes` (every class/module ingest writes to BOTH); PURELY ADDITIVE —
@@ -6912,6 +10764,67 @@ struct DefinitionTracking {
     /// Issue #1105: classes whose definition build fails in a shape this
     /// slice detects but cannot print (the run-level row declines on them).
     structural_unsupported: HashSet<&'static str>,
+    /// rigor-rs#1278: definitions whose instance / singleton build fails on a
+    /// project alias whose original no surface supplies. Computed per
+    /// definition being built: a module's own failure stays, but an includer
+    /// or extender that supplies the original builds.
+    alias_failed_instance: HashSet<&'static str>,
+    alias_failed_singleton: HashSet<&'static str>,
+    /// First project/collection declaration file of each class/module, and the
+    /// first one carrying a superclass clause. `RBS::Environment::ClassEntry`
+    /// picks `primary_decl` as the first declaration with a superclass (else
+    /// the first declaration); `RecursiveAncestorError`'s location is that
+    /// declaration's file.
+    decl_first_file: HashMap<&'static str, &'static str>,
+    decl_super_file: HashMap<&'static str, &'static str>,
+    /// rigor-rs#1320: member-level type references project declarations wrote,
+    /// kept apart from the bundled entries' refs so the unresolved-name build
+    /// failure can be attributed to the project reopen that introduced it.
+    member_type_refs: HashMap<&'static str, Vec<TrackedTypeRef>>,
+    /// rigor-rs#1320: the first unresolved project member reference per
+    /// pre-existing class/module — a `NoTypeFoundError` that fails its build.
+    unresolved_type_failures: HashMap<&'static str, UnresolvedTypeFailure>,
+}
+
+/// rigor-rs#1320: one project-phase member-level type reference with the
+/// source position the reference's `NoTypeFoundError` location names.
+#[derive(Clone, Debug)]
+struct TrackedTypeRef {
+    written: &'static str,
+    ctx: Vec<&'static str>,
+    file: &'static str,
+    /// The file's interned RBS source (one shared copy per file), kept so the
+    /// `RBS::Location#to_s` position is rendered only for the reference that
+    /// ends up failing the build.
+    code: &'static str,
+    start: i32,
+    end: i32,
+    /// `true` for an instance-side reference (method/attribute signature,
+    /// superclass/self-type/include/prepend argument); `false` for an
+    /// `extend` argument, which only the singleton build validates.
+    instance_side: bool,
+    /// Traversal priority: variance-validated member types first, then the
+    /// argument-presence checks, then the singleton-only `extend` args.
+    priority: u8,
+}
+
+/// rigor-rs#1320: the classes/modules split the unresolved-reference pass
+/// reports for the post-`finish` neutralisation.
+#[derive(Default)]
+struct UnresolvedProjectFailures {
+    instance_classes: Vec<&'static str>,
+    instance_modules: Vec<&'static str>,
+    singleton_only: Vec<&'static str>,
+}
+
+/// rigor-rs#1320: one class/module whose own definition build fails with
+/// `RBS::NoTypeFoundError` on an unresolved project member reference.
+#[derive(Clone, Debug)]
+struct UnresolvedTypeFailure {
+    member: &'static str,
+    token: &'static str,
+    location: &'static str,
+    file: &'static str,
 }
 
 /// Issue #1105: where a project-phase type application sits. RBS checks the
@@ -7061,6 +10974,43 @@ impl Builder {
             argc,
             args,
         });
+    }
+
+    /// rigor-rs#1320: record the project-phase member-level type references of
+    /// one declaration, with the source position the reference's
+    /// `NoTypeFoundError` location names.
+    fn track_project_type_refs(
+        &mut self,
+        qual: Option<&'static str>,
+        refs: &[TypeNodeRef],
+        ctx: &[&'static str],
+        code: &'static str,
+        instance_side: bool,
+        priority: u8,
+    ) {
+        if self.member_phase != MemberPhase::Project {
+            return;
+        }
+        let Some(qual) = qual else { return };
+        let Some(file) = self.current_definition_file() else {
+            return;
+        };
+        if refs.is_empty() {
+            return;
+        }
+        let entries = self.definition_tracking.member_type_refs.entry(qual).or_default();
+        for r in refs {
+            entries.push(TrackedTypeRef {
+                written: r.name,
+                ctx: ctx.to_vec(),
+                file,
+                code,
+                start: r.start,
+                end: r.end,
+                instance_side,
+                priority,
+            });
+        }
     }
 
     /// Record the project/collection file carrying one member key.
@@ -7398,7 +11348,7 @@ impl Builder {
     /// `structural_unsupported`, so the run-level row declines rather than
     /// print a partial class list.
     fn structural_build_failures(&mut self) -> Vec<(&'static str, bool)> {
-        let tracking = std::mem::take(&mut self.definition_tracking);
+        let mut tracking = std::mem::take(&mut self.definition_tracking);
         let mut out: Vec<(&'static str, bool)> = Vec::new();
         let mut unsupported: HashSet<&'static str> = HashSet::new();
 
@@ -7422,6 +11372,45 @@ impl Builder {
                 if names.len() <= 1 {
                     unsupported.insert(qual);
                 }
+            }
+        }
+
+        // rigor-rs#1336: an unresolved or wrong-kind mixin clause fails the
+        // definition build on the reference (`NoMixinFoundError` /
+        // `MixinClassError`). `compute_definition_build_facts` already
+        // reconstructs the run-level row from the same clauses, but for a
+        // reopened core class the entry itself must also be marked
+        // unbuildable, so its signature tables cannot answer returns, arity,
+        // overloads or void (`"x".shout` reads `Dynamic[top]` there).
+        // Include / prepend failures take the instance side (and through
+        // `health_failed` the singleton side too); an `extend` failure is
+        // singleton-only, leaving the instance surface buildable.
+        let resolve_header = |written: &str, ctx: &[&'static str]| {
+            resolve_lexical_name(written, ctx, self)
+        };
+        let interface_target = |target: &str| {
+            let leaf = target.rsplit("::").next().unwrap_or(target);
+            leaf.starts_with('_')
+                && !self.qualified.contains_key(target)
+                && self.known_type_names.contains(target)
+        };
+        let mixin_fails = |clause: &TrackedTypeClause| {
+            match resolve_header(clause.written, &clause.ctx) {
+                Some(target) => match self.qualified.get(target) {
+                    Some(entry) => !entry.is_module,
+                    None => !interface_target(target),
+                },
+                None => true,
+            }
+        };
+        for (qual, clauses) in &tracking.mixin_clauses {
+            if clauses.iter().any(mixin_fails) {
+                out.push((qual, false));
+            }
+        }
+        for (qual, clauses) in &tracking.extend_clauses {
+            if clauses.iter().any(mixin_fails) {
+                out.push((qual, true));
             }
         }
 
@@ -7457,21 +11446,141 @@ impl Builder {
             }
         }
 
-        // Unknown alias originals.
-        for &(qual, _new, old, singleton) in &tracking.alias_decls {
-            let known = if singleton {
-                self.singleton_alias_original_known(qual, old)
+        // Recursive alias cycles over the class/module's OWN alias edges
+        // (`RBS::RecursiveAliasDefinitionError`), detected before resolving
+        // originals because every name in a cycle is itself a known alias key.
+        // RBS's sorter follows only the declaration's own members, so an
+        // inherited original does not break a cycle; a self-alias (`alias p p`)
+        // is a singleton SCC and is not a failure by itself.
+        let mut checked_alias_sides: HashSet<(&'static str, bool)> = HashSet::new();
+        for &(qual, _new, _old, singleton) in &tracking.alias_decls {
+            if !checked_alias_sides.insert((qual, singleton)) {
+                continue;
+            }
+            let Some(entry) = self.qualified.get(qual) else { continue };
+            let cyclic = if singleton {
+                alias_cycle_over_own_edges(
+                    entry.singleton_aliases.iter().map(|(&n, &o)| (n, o)),
+                )
             } else {
-                self.instance_alias_original_known(qual, old)
+                alias_cycle_over_own_edges(entry.aliases.iter().map(|(&n, &o)| (n, o)))
             };
-            if !known {
+            if cyclic {
                 out.push((qual, singleton));
                 unsupported.insert(qual);
             }
         }
 
+        // A module self-type naming an interface whose own definition fails
+        // to build (unknown alias original, alias cycle, unresolvable/cyclic
+        // include) fails the module's build on the reference, and through it
+        // every includer and extender.
+        let mut interface_memo = InterfaceMemo::default();
+        for (&qual, entry) in &self.qualified {
+            if !entry.is_module {
+                continue;
+            }
+            for (w, ctx) in &entry.self_types_written {
+                let Some(target) = self.resolve_type_name_rbs(w, ctx) else {
+                    continue;
+                };
+                if !self.interface_raw.contains_key(target) {
+                    continue;
+                }
+                if self
+                    .flatten_interface_methods(target, &mut interface_memo)
+                    .is_none()
+                {
+                    out.push((qual, false));
+                    unsupported.insert(qual);
+                    break;
+                }
+            }
+        }
+
+        // Unknown alias originals (rigor-rs#1278). Checked per DEFINITION
+        // being built, not once per module: the declaring module's own
+        // failure stays, but an includer or extender retries the original
+        // against the receiver surface it has already accumulated.
+        let (alias_failed_instance, alias_failed_singleton) =
+            self.alias_original_failures(&tracking, &mut interface_memo);
+
+        tracking.alias_failed_instance = alias_failed_instance;
+        tracking.alias_failed_singleton = alias_failed_singleton;
         self.definition_tracking = tracking;
         self.definition_tracking.structural_unsupported.extend(unsupported);
+        out
+    }
+
+    /// rigor-rs#1320: find the pre-existing classes/modules whose project
+    /// reopen references a type no loaded declaration provides. The reference's
+    /// `stub_missing_referenced_types` only stubs references on classes whose
+    /// PRIMARY declaration is a project file; a reopened core/stdlib/plugin
+    /// class therefore reaches `DefinitionBuilder#build_instance` with the
+    /// unresolved name and raises `RBS::NoTypeFoundError` (the class reads
+    /// `Dynamic[top]`). Returns the split for neutralisation and records the
+    /// exact failure tuple for the run-level row.
+    fn unresolved_project_type_failures(
+        &mut self,
+        project_classes: &HashSet<&'static str>,
+    ) -> UnresolvedProjectFailures {
+        let refs_by_qual = std::mem::take(&mut self.definition_tracking.member_type_refs);
+        let mut out = UnresolvedProjectFailures::default();
+        let mut quals: Vec<&'static str> = refs_by_qual.keys().copied().collect();
+        quals.sort_unstable();
+        for qual in quals {
+            if project_classes.contains(qual) {
+                continue;
+            }
+            let Some(refs) = refs_by_qual.get(qual) else { continue };
+            let mut best_instance: Option<(u8, usize, &TrackedTypeRef)> = None;
+            let mut best_singleton: Option<(u8, usize, &TrackedTypeRef)> = None;
+            for (idx, r) in refs.iter().enumerate() {
+                if self.resolve_type_name_rbs(r.written, &r.ctx).is_some() {
+                    continue;
+                }
+                let slot = if r.instance_side { &mut best_instance } else { &mut best_singleton };
+                let key = (r.priority, idx);
+                if slot.is_none_or(|(p, i, _)| key < (p, i)) {
+                    *slot = Some((r.priority, idx, r));
+                }
+            }
+            let Some((_, _, r)) = best_instance.or(best_singleton) else {
+                continue;
+            };
+            let instance = best_instance.is_some();
+            // Variance-validated member types (methods/attributes and
+            // instance-side ancestor args) raise with the written name; the
+            // singleton-only `extend` presence check raises with the
+            // `absolute!`d spelling.
+            let member = if r.priority != 2 || r.written.starts_with("::") {
+                r.written
+            } else {
+                intern(&format!("::{}", r.written))
+            };
+            let token = member.strip_prefix("::").unwrap_or(member);
+            if instance {
+                self.definition_tracking.unresolved_type_failures.insert(
+                    qual,
+                    UnresolvedTypeFailure {
+                        member,
+                        token,
+                        location: intern(&rbs_location_string(
+                            r.file, r.code, r.start, r.end,
+                        )),
+                        file: r.file,
+                    },
+                );
+                let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
+                if is_module {
+                    out.instance_modules.push(qual);
+                } else {
+                    out.instance_classes.push(qual);
+                }
+            } else {
+                out.singleton_only.push(qual);
+            }
+        }
         out
     }
 
@@ -7523,153 +11632,1077 @@ impl Builder {
         false
     }
 
-    /// rigor-rs#1105: whether `old` is a method the instance definition of
-    /// `qual` can alias — its own members, any ancestor's, or (for a module)
-    /// its self-types' (`Object` when it declares none). An unresolvable or
-    /// non-class link (an interface mixin) answers `true`: the port cannot
-    /// see that surface, and reporting a failure there would only decline.
-    fn instance_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut queue: std::collections::VecDeque<&'static str> =
-            std::collections::VecDeque::from([qual]);
-        while let Some(k) = queue.pop_front() {
-            if !seen.insert(k) {
-                continue;
-            }
-            let Some(e) = self.qualified.get(k) else { return true };
-            if e.methods.contains_key(old)
-                || e.attr_methods.contains(old)
-                || e.aliases.contains_key(old)
-            {
-                return true;
-            }
-            // The class's OWN prepends are defined after its members, so an
-            // alias cannot see them; an ancestor's prepends precede it.
-            let own_prepends: Vec<Option<&'static str>> = if k == qual {
-                e.prepends_written
-                    .iter()
-                    .map(|(w, ctx)| self.resolve_type_name_rbs(w, ctx))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            for link in self.health_links(k) {
-                if link.is_some() && own_prepends.contains(&link) {
-                    continue;
+    /// rigor-rs#1278: the instance/singleton definitions whose build fails on
+    /// a project alias whose original no surface supplies. The reference
+    /// resolves an alias against the receiver's `definition.methods` first,
+    /// then the declaring module's self-types — so a module's own failure
+    /// stays, but an includer or extender that already holds the original
+    /// builds. Each definition is simulated in `define_instance` /
+    /// `build_singleton0` order (superclass, module self-types, earlier
+    /// mixins, own members, prepends; `Class` / `Module` for `extend`).
+    fn alias_original_failures(
+        &self,
+        tracking: &DefinitionTracking,
+        interface_memo: &mut InterfaceMemo,
+    ) -> (HashSet<&'static str>, HashSet<&'static str>) {
+        if tracking.alias_decls.is_empty() {
+            return (HashSet::new(), HashSet::new());
+        }
+        let mut inst_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
+            HashMap::new();
+        let mut sing_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
+            HashMap::new();
+        for &(qual, new, old, singleton) in &tracking.alias_decls {
+            let target = if singleton { &mut sing_aliases } else { &mut inst_aliases };
+            target.entry(qual).or_default().push((new, old));
+        }
+
+        // Reverse links: who can see an affected definition while building?
+        let mut rev_include: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut rev_super: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut rev_selftype: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        let mut rev_extend: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        for (&qual, entry) in &self.qualified {
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.get(t).is_some_and(|e| e.is_module) {
+                        rev_include.entry(t).or_default().push(qual);
+                    }
                 }
-                match link {
-                    Some(t) => queue.push_back(t),
-                    None => return true,
+            }
+            if let Some((w, ctx)) = &entry.superclass_written {
+                if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.contains_key(t) {
+                        rev_super.entry(t).or_default().push(qual);
+                    }
+                }
+            } else if !entry.is_module && qual != "BasicObject" {
+                rev_super.entry("Object").or_default().push(qual);
+            }
+            if entry.is_module {
+                if entry.self_types_written.is_empty() {
+                    rev_selftype.entry("Object").or_default().push(qual);
+                }
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    if leaf.starts_with('_') {
+                        continue;
+                    }
+                    if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                        if self.qualified.contains_key(t) {
+                            rev_selftype.entry(t).or_default().push(qual);
+                        }
+                    }
+                }
+            }
+            for (w, ctx) in &entry.extends_written {
+                if let Some(t) = self.resolve_type_name_rbs(w, ctx) {
+                    if self.qualified.get(t).is_some_and(|e| e.is_module) {
+                        rev_extend.entry(t).or_default().push(qual);
+                    }
                 }
             }
         }
+
+        let mut affected_instance: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> =
+            inst_aliases.keys().copied().collect();
+        for &q in &queue {
+            affected_instance.insert(q);
+        }
+        while let Some(k) = queue.pop_front() {
+            for map in [&rev_include, &rev_super, &rev_selftype] {
+                for &x in map.get(k).into_iter().flatten() {
+                    if affected_instance.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+        }
+
+        let all_classes: Vec<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(_, e)| !e.is_module)
+            .map(|(&q, _)| q)
+            .collect();
+        let all_modules: Vec<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(_, e)| e.is_module)
+            .map(|(&q, _)| q)
+            .collect();
+        let mut affected_singleton: HashSet<&'static str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&'static str> = sing_aliases
+            .keys()
+            .copied()
+            .chain(affected_instance.iter().copied())
+            .collect();
+        for &q in &queue {
+            affected_singleton.insert(q);
+        }
+        while let Some(k) = queue.pop_front() {
+            for map in [&rev_super, &rev_extend] {
+                for &x in map.get(k).into_iter().flatten() {
+                    if affected_singleton.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+            if k == "Class" {
+                for &x in &all_classes {
+                    if affected_singleton.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+            if k == "Module" {
+                for &x in all_classes.iter().chain(all_modules.iter()) {
+                    if affected_singleton.insert(x) {
+                        queue.push_back(x);
+                    }
+                }
+            }
+        }
+
+        // Modules whose `define_instance` surface contains a project alias:
+        // every other mixin contributes one opaque provider and is not walked.
+        let mut define_alias_set: HashSet<&'static str> =
+            inst_aliases.keys().copied().collect();
+        let mut define_queue: std::collections::VecDeque<&'static str> =
+            define_alias_set.iter().copied().collect();
+        while let Some(k) = define_queue.pop_front() {
+            for &x in rev_include.get(k).into_iter().flatten() {
+                if define_alias_set.insert(x) {
+                    define_queue.push_back(x);
+                }
+            }
+        }
+
+        let mut inst_memo: HashMap<&'static str, bool> = HashMap::new();
+        let mut sing_memo: HashMap<&'static str, bool> = HashMap::new();
+        let mut inst_failed: HashSet<&'static str> = HashSet::new();
+        for &q in &affected_instance {
+            if self.instance_alias_fails(
+                q,
+                &inst_aliases,
+                &affected_instance,
+                &define_alias_set,
+                &mut inst_memo,
+                interface_memo,
+            ) {
+                inst_failed.insert(q);
+            }
+        }
+        let mut sing_failed: HashSet<&'static str> = HashSet::new();
+        for &q in &affected_singleton {
+            if self.singleton_alias_fails(
+                q,
+                &inst_aliases,
+                &sing_aliases,
+                &affected_instance,
+                &affected_singleton,
+                &define_alias_set,
+                &mut inst_memo,
+                &mut sing_memo,
+                interface_memo,
+            ) {
+                sing_failed.insert(q);
+            }
+        }
+        // `build_singleton0` builds the instance definition first, so an
+        // instance alias failure takes the singleton side with it.
+        sing_failed.extend(inst_failed.iter().copied());
+        (inst_failed, sing_failed)
+    }
+
+    fn instance_alias_fails(
+        &self,
+        root: &'static str,
+        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        memo: &mut HashMap<&'static str, bool>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        let mut stack = HashSet::new();
+        self.instance_alias_fails_rec(
+            root,
+            aliases,
+            affected,
+            define_aliases,
+            memo,
+            &mut stack,
+            interface_memo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instance_alias_fails_rec(
+        &self,
+        root: &'static str,
+        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        memo: &mut HashMap<&'static str, bool>,
+        stack: &mut HashSet<&'static str>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        if !affected.contains(root) {
+            return false;
+        }
+        if let Some(&failed) = memo.get(root) {
+            return failed;
+        }
+        if !stack.insert(root) {
+            return true;
+        }
+        let result = (|| {
+            let Some(entry) = self.qualified.get(root) else { return true };
+            let mut ctx: Vec<AliasProvider> = Vec::new();
+            if !entry.is_module {
+                if root != "BasicObject" {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => match self.resolve_type_name_rbs(w, ctx) {
+                            Some(s) => s,
+                            None => return false,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return false,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return false;
+                    }
+                    if self.instance_alias_fails_rec(
+                        sup,
+                        aliases,
+                        affected,
+                        define_aliases,
+                        memo,
+                        stack,
+                        interface_memo,
+                    ) {
+                        return true;
+                    }
+                    ctx.push(AliasProvider::Instance(sup));
+                }
+            } else if entry.self_types_written.is_empty() {
+                match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => {
+                        if self.instance_alias_fails_rec(
+                            object,
+                            aliases,
+                            affected,
+                            define_aliases,
+                            memo,
+                            stack,
+                            interface_memo,
+                        ) {
+                            return true;
+                        }
+                    }
+                    None => return false,
+                }
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_type_name_rbs(w, ctx) {
+                        Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                            if self.flatten_interface_methods(t, interface_memo).is_none() {
+                                return false;
+                            }
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            if t == root {
+                                return true;
+                            }
+                            if self.instance_alias_fails_rec(
+                                t,
+                                aliases,
+                                affected,
+                                define_aliases,
+                                memo,
+                                stack,
+                                interface_memo,
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            let mut path = HashSet::new();
+            self.define_instance_alias_fails(
+                root,
+                &mut ctx,
+                true,
+                aliases,
+                affected,
+                define_aliases,
+                memo,
+                interface_memo,
+                stack,
+                &mut path,
+            )
+        })();
+        stack.remove(root);
+        memo.insert(root, result);
+        result
+    }
+
+    /// Simulate one `define_instance` contribution (rigor-rs#1278): process
+    /// included modules in declaration order, check this module's own aliases
+    /// against its own members + the accumulated receiver surface + its
+    /// self-type fallback, then prepended modules. Returns `true` when an
+    /// alias original is unresolved.
+    #[allow(clippy::too_many_arguments)]
+    fn define_instance_alias_fails(
+        &self,
+        qual: &'static str,
+        ctx: &mut Vec<AliasProvider>,
+        is_root: bool,
+        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        inst_memo: &mut HashMap<&'static str, bool>,
+        interface_memo: &mut InterfaceMemo,
+        stack: &mut HashSet<&'static str>,
+        path: &mut HashSet<&'static str>,
+    ) -> bool {
+        if let Some(entry) = self.qualified.get(qual) {
+            if entry.is_module {
+                if entry.self_types_written.is_empty() {
+                    match self.qualified.get_key_value("Object") {
+                        Some((&object, _)) => {
+                            if self.instance_alias_fails_rec(
+                                object,
+                                aliases,
+                                affected,
+                                define_aliases,
+                                inst_memo,
+                                stack,
+                                interface_memo,
+                            ) {
+                                return true;
+                            }
+                        }
+                        None => return false,
+                    }
+                } else {
+                    for (w, ctx_names) in &entry.self_types_written {
+                        let leaf = w.rsplit("::").next().unwrap_or(w);
+                        match self.resolve_type_name_rbs(w, ctx_names) {
+                            Some(t)
+                                if leaf.starts_with('_')
+                                    || self.interface_raw.contains_key(t) =>
+                            {
+                                if self
+                                    .flatten_interface_methods(t, interface_memo)
+                                    .is_none()
+                                {
+                                    return false;
+                                }
+                            }
+                            Some(t) if self.qualified.contains_key(t) => {
+                                if self.instance_alias_fails_rec(
+                                    t,
+                                    aliases,
+                                    affected,
+                                    define_aliases,
+                                    inst_memo,
+                                    stack,
+                                    interface_memo,
+                                ) {
+                                    return true;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+        if !define_aliases.contains(qual) && !affected.contains(qual) {
+            ctx.push(AliasProvider::DefineInstance(qual));
+            return false;
+        }
+        if !path.insert(qual) {
+            return true;
+        }
+        let Some(entry) = self.qualified.get(qual) else {
+            path.remove(qual);
+            return false;
+        };
+        // A module's self-types join its own `definition.methods` before
+        // `define_instance` runs; an included/extended module's do not (they
+        // are only that module's own alias fallback).
+        if is_root && entry.is_module {
+            if entry.self_types_written.is_empty() {
+                match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => {
+                        ctx.push(AliasProvider::DefineInstance(object));
+                    }
+                    None => {
+                        path.remove(qual);
+                        return false;
+                    }
+                }
+            } else {
+                for (w, ctx_names) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_type_name_rbs(w, ctx_names) {
+                        Some(t)
+                            if leaf.starts_with('_')
+                                || self.interface_raw.contains_key(t) =>
+                        {
+                            ctx.push(AliasProvider::Interface(t));
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            // RBS's `build_instance` pre-imports each
+                            // class/module self-type through `define_instance`
+                            // into THIS definition before running the module's
+                            // own `define_instance`. Simulate that contribution
+                            // in the current receiver context: the self-type's
+                            // own superclass is not merged, so an alias it (or
+                            // an included module) declares cannot resolve
+                            // through `Object` here even though the self-type
+                            // builds on its own.
+                            if self.define_instance_alias_fails(
+                                t,
+                                ctx,
+                                false,
+                                aliases,
+                                affected,
+                                define_aliases,
+                                inst_memo,
+                                interface_memo,
+                                stack,
+                                path,
+                            ) {
+                                path.remove(qual);
+                                return true;
+                            }
+                        }
+                        _ => {
+                            path.remove(qual);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        let mut own_interfaces: Vec<&'static str> = Vec::new();
+        for (w, ctx_names) in &entry.includes_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            match self.resolve_type_name_rbs(w, ctx_names) {
+                Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                    if self.define_instance_alias_fails(
+                        t,
+                        ctx,
+                        false,
+                        aliases,
+                        affected,
+                        define_aliases,
+                        inst_memo,
+                        interface_memo,
+                        stack,
+                        path,
+                    ) {
+                        path.remove(qual);
+                        return true;
+                    }
+                }
+                Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                    own_interfaces.push(t);
+                }
+                _ => {
+                    path.remove(qual);
+                    return false;
+                }
+            }
+        }
+        if let Some(list) = aliases.get(qual) {
+            for &(new_name, old) in list {
+                let own = self.own_instance_member_contains(qual, old, Some(new_name));
+                let via_interface = !own
+                    && own_interfaces
+                        .iter()
+                        .any(|&t| self.interface_surface_contains(t, old, interface_memo));
+                let via_self = !own
+                    && !via_interface
+                    && self.module_self_type_fallback_contains(qual, old, interface_memo);
+                let via_ctx = !own
+                    && !via_interface
+                    && !via_self
+                    && self.alias_ctx_contains(ctx, old, interface_memo);
+                if !own && !via_interface && !via_ctx && !via_self {
+                    path.remove(qual);
+                    return true;
+                }
+            }
+        }
+        ctx.push(AliasProvider::Own(qual));
+        for t in own_interfaces {
+            ctx.push(AliasProvider::Interface(t));
+        }
+        for (w, ctx_names) in &entry.prepends_written {
+            match self.resolve_type_name_rbs(w, ctx_names) {
+                Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                    if self.define_instance_alias_fails(
+                        t,
+                        ctx,
+                        false,
+                        aliases,
+                        affected,
+                        define_aliases,
+                        inst_memo,
+                        interface_memo,
+                        stack,
+                        path,
+                    ) {
+                        path.remove(qual);
+                        return true;
+                    }
+                }
+                _ => {
+                    path.remove(qual);
+                    return false;
+                }
+            }
+        }
+        path.remove(qual);
+        false
+    }
+
+    fn module_self_type_fallback_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
         let Some(entry) = self.qualified.get(qual) else { return true };
         if !entry.is_module {
             return false;
         }
         if entry.self_types_written.is_empty() {
             return match self.qualified.get_key_value("Object") {
-                Some((&object, _)) => self.instance_alias_original_known(object, old),
+                Some((&object, _)) => self.build_instance_methods_contains(
+                    object,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
                 None => true,
             };
         }
-        entry.self_types_written.iter().any(|(w, ctx)| {
+        for (w, ctx) in &entry.self_types_written {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
             match self.resolve_type_name_rbs(w, ctx) {
-                Some(t) if self.qualified.contains_key(t) && t != qual => {
-                    self.instance_alias_original_known(t, old)
+                Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                    if self.interface_surface_contains(t, old, interface_memo) {
+                        return true;
+                    }
                 }
-                _ => true,
-            }
-        })
-    }
-
-    /// rigor-rs#1139: the instance surface an `extend`ed module contributes to
-    /// the extender's singleton definition. RBS's `build_singleton0` folds an
-    /// extended module through `define_instance`, which imports the module's
-    /// own members plus its included/prepended modules' surfaces — NOT the
-    /// module's self-type methods. A module's self-types are added to its own
-    /// instance definition by `build_instance` and only resolve aliases
-    /// declared inside the module itself, so `module F : FooN` does not make
-    /// `FooN#new` visible to `extend F`'s `alias self.make self.new`.
-    /// Unresolvable links answer `true` (decline), like the instance twin.
-    fn extended_module_instance_alias_original_known(
-        &self,
-        qual: &'static str,
-        old: &'static str,
-    ) -> bool {
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut queue: std::collections::VecDeque<&'static str> =
-            std::collections::VecDeque::from([qual]);
-        while let Some(k) = queue.pop_front() {
-            if !seen.insert(k) {
-                continue;
-            }
-            let Some(e) = self.qualified.get(k) else { return true };
-            if e.methods.contains_key(old)
-                || e.attr_methods.contains(old)
-                || e.aliases.contains_key(old)
-            {
-                return true;
-            }
-            // `define_instance` walks only included/prepended modules (a
-            // module has no superclass link here) and never its self-types.
-            for (w, ctx) in e.includes_written.iter().chain(&e.prepends_written) {
-                match self.resolve_type_name_rbs(w, ctx) {
-                    Some(t) => queue.push_back(t),
-                    None => return true,
+                Some(t) if self.qualified.contains_key(t) => {
+                    if self.build_instance_methods_contains(
+                        t,
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    ) {
+                        return true;
+                    }
                 }
+                _ => return true,
             }
         }
         false
     }
 
-    /// The singleton twin of [`Self::instance_alias_original_known`]: the
-    /// class's own and inherited singleton members, every extended module's
-    /// instance surface, and finally `Class` / `Module`'s instance surface.
-    fn singleton_alias_original_known(&self, qual: &'static str, old: &'static str) -> bool {
-        let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
-        // A class object always has `new` (`Class#new`); a module object does
-        // not (rigor-rs#290), so `alias self.make self.new` on a module walks
-        // the surface like any other original and fails the singleton build
-        // (`UnknownMethodAliasError`) as on the reference.
-        if old == "new" && !is_module {
+    fn interface_surface_contains(
+        &self,
+        key: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        match self.flatten_interface_methods(key, interface_memo) {
+            Some(surface) => surface.contains(old),
+            None => true,
+        }
+    }
+
+    fn alias_ctx_contains(
+        &self,
+        ctx: &[AliasProvider],
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        for &provider in ctx.iter().rev() {
+            let found = match provider {
+                AliasProvider::Own(qual) => self.own_instance_member_contains(qual, old, None),
+                AliasProvider::Instance(qual) => self.build_instance_methods_contains(
+                    qual,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
+                AliasProvider::DefineInstance(qual) => self.define_instance_surface_contains(
+                    qual,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
+                AliasProvider::Interface(key) => {
+                    self.interface_surface_contains(key, old, interface_memo)
+                }
+                AliasProvider::Singleton(qual) => self.singleton_definition_surface_contains(
+                    qual,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ),
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn own_instance_member_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        alias_new: Option<&'static str>,
+    ) -> bool {
+        let Some(entry) = self.qualified.get(qual) else { return true };
+        if entry.methods.contains_key(old) || entry.attr_methods.contains(old) {
             return true;
         }
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut cur = Some(qual);
-        while let Some(k) = cur {
-            if !seen.insert(k) {
+        if entry.aliases.contains_key(old) {
+            if let Some(new_name) = alias_new {
+                if old == new_name && entry.aliases.get(old).copied() == Some(old) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn own_singleton_member_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        alias_new: Option<&'static str>,
+    ) -> bool {
+        let Some(entry) = self.qualified.get(qual) else { return true };
+        if entry.singleton_methods.contains_key(old) || entry.singleton_attr_methods.contains(old) {
+            return true;
+        }
+        if entry.singleton_aliases.contains_key(old) {
+            if let Some(new_name) = alias_new {
+                if old == new_name
+                    && entry.singleton_aliases.get(old).copied() == Some(old)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Whether `old` is in a full `build_instance` method surface: own
+    /// members, the superclass chain (for a class), module self-type
+    /// contributions (interface methods or a `define_instance` surface),
+    /// includes and prepends.
+    fn build_instance_methods_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+        seen: &mut HashSet<&'static str>,
+    ) -> bool {
+        if !seen.insert(qual) {
+            return false;
+        }
+        let result = (|| {
+            let Some(entry) = self.qualified.get(qual) else { return true };
+            if self.own_instance_member_contains(qual, old, None) {
                 return true;
             }
-            let Some(e) = self.qualified.get(k) else { return true };
-            if e.singleton_methods.contains_key(old)
-                || e.singleton_attr_methods.contains(old)
-                || e.singleton_aliases.contains_key(old)
-            {
-                return true;
+            if !entry.is_module {
+                if qual != "BasicObject" {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => match self.resolve_type_name_rbs(w, ctx) {
+                            Some(s) => s,
+                            None => return true,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return true,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return true;
+                    }
+                    if self.build_instance_methods_contains(sup, old, interface_memo, seen) {
+                        return true;
+                    }
+                }
+            } else if entry.self_types_written.is_empty() {
+                match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => {
+                        if self.build_instance_methods_contains(
+                            object,
+                            old,
+                            interface_memo,
+                            seen,
+                        ) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_type_name_rbs(w, ctx) {
+                        Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                            if self.interface_surface_contains(t, old, interface_memo) {
+                                return true;
+                            }
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            if self.define_instance_surface_contains(
+                                t,
+                                old,
+                                interface_memo,
+                                seen,
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
             }
-            for (w, ctx) in &e.extends_written {
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
                 match self.resolve_type_name_rbs(w, ctx) {
-                    Some(m) if self.qualified.contains_key(m) => {
-                        if self.extended_module_instance_alias_original_known(m, old) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_surface_contains(t, old, interface_memo, seen) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.interface_surface_contains(t, old, interface_memo) {
                             return true;
                         }
                     }
                     _ => return true,
                 }
             }
-            if let Some((w, ctx)) = &e.superclass_written {
-                if !e.is_module && self.resolve_type_name_rbs(w, ctx).is_none() {
-                    return true;
+            false
+        })();
+        seen.remove(qual);
+        result
+    }
+
+    /// Whether `old` is in one `define_instance` contribution: own members
+    /// plus included/prepended modules recursively — no superclass and no
+    /// self-types.
+    fn define_instance_surface_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+        seen: &mut HashSet<&'static str>,
+    ) -> bool {
+        if !seen.insert(qual) {
+            return false;
+        }
+        let result = (|| {
+            let Some(entry) = self.qualified.get(qual) else { return true };
+            if self.own_instance_member_contains(qual, old, None) {
+                return true;
+            }
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                match self.resolve_type_name_rbs(w, ctx) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_surface_contains(t, old, interface_memo, seen) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.interface_surface_contains(t, old, interface_memo) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
                 }
             }
-            cur = self.superclass_key(k, e);
+            false
+        })();
+        seen.remove(qual);
+        result
+    }
+
+    /// Whether `old` is in a full `build_singleton0` surface: own singleton
+    /// members, the singleton superclass chain (ending at `Class` / `Module`
+    /// instance methods), and extended modules / interfaces.
+    fn singleton_definition_surface_contains(
+        &self,
+        qual: &'static str,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+        seen: &mut HashSet<&'static str>,
+    ) -> bool {
+        if !seen.insert(qual) {
+            return false;
         }
-        let meta = if is_module { "Module" } else { "Class" };
-        match self.qualified.get_key_value(meta) {
-            Some((&m, _)) => self.instance_alias_original_known(m, old),
-            None => true,
+        let result = (|| {
+            let Some(entry) = self.qualified.get(qual) else { return true };
+            if self.own_singleton_member_contains(qual, old, None) {
+                return true;
+            }
+            if !entry.is_module {
+                if qual == "BasicObject" {
+                    if self.build_instance_methods_contains(
+                        "Class",
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    ) {
+                        return true;
+                    }
+                } else {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx)) => match self.resolve_type_name_rbs(w, ctx) {
+                            Some(s) => s,
+                            None => return true,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return true,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return true;
+                    }
+                    if self.singleton_definition_surface_contains(sup, old, interface_memo, seen) {
+                        return true;
+                    }
+                }
+            } else if self.build_instance_methods_contains(
+                "Module",
+                old,
+                interface_memo,
+                &mut HashSet::new(),
+            ) {
+                return true;
+            }
+            for (w, ctx) in &entry.extends_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                match self.resolve_type_name_rbs(w, ctx) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_surface_contains(t, old, interface_memo, seen) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.interface_surface_contains(t, old, interface_memo) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            false
+        })();
+        seen.remove(qual);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn singleton_alias_fails(
+        &self,
+        root: &'static str,
+        inst_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        sing_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected_instance: &HashSet<&'static str>,
+        affected_singleton: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        inst_memo: &mut HashMap<&'static str, bool>,
+        sing_memo: &mut HashMap<&'static str, bool>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        let mut stack = HashSet::new();
+        self.singleton_alias_fails_rec(
+            root,
+            inst_aliases,
+            sing_aliases,
+            affected_instance,
+            affected_singleton,
+            define_aliases,
+            inst_memo,
+            sing_memo,
+            &mut stack,
+            interface_memo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn singleton_alias_fails_rec(
+        &self,
+        root: &'static str,
+        inst_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        sing_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
+        affected_instance: &HashSet<&'static str>,
+        affected_singleton: &HashSet<&'static str>,
+        define_aliases: &HashSet<&'static str>,
+        inst_memo: &mut HashMap<&'static str, bool>,
+        sing_memo: &mut HashMap<&'static str, bool>,
+        stack: &mut HashSet<&'static str>,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        if !affected_singleton.contains(root) {
+            return false;
         }
+        if let Some(&failed) = sing_memo.get(root) {
+            return failed;
+        }
+        if !stack.insert(root) {
+            return true;
+        }
+        let result = (|| {
+            if self.instance_alias_fails_rec(
+                root,
+                inst_aliases,
+                affected_instance,
+                define_aliases,
+                inst_memo,
+                &mut HashSet::new(),
+                interface_memo,
+            ) {
+                return true;
+            }
+            let Some(entry) = self.qualified.get(root) else { return false };
+            let mut ctx: Vec<AliasProvider> = Vec::new();
+            if !entry.is_module {
+                if root == "BasicObject" {
+                    if self.instance_alias_fails_rec(
+                        "Class",
+                        inst_aliases,
+                        affected_instance,
+                        define_aliases,
+                        inst_memo,
+                        stack,
+                        interface_memo,
+                    ) {
+                        return true;
+                    }
+                    ctx.push(AliasProvider::Instance("Class"));
+                } else {
+                    let sup = match &entry.superclass_written {
+                        Some((w, ctx_names)) => match self.resolve_type_name_rbs(w, ctx_names) {
+                            Some(s) => s,
+                            None => return false,
+                        },
+                        None => match self.qualified.get_key_value("Object") {
+                            Some((&object, _)) => object,
+                            None => return false,
+                        },
+                    };
+                    if self.qualified.get(sup).is_none_or(|e| e.is_module) {
+                        return false;
+                    }
+                    if self.singleton_alias_fails_rec(
+                        sup,
+                        inst_aliases,
+                        sing_aliases,
+                        affected_instance,
+                        affected_singleton,
+                        define_aliases,
+                        inst_memo,
+                        sing_memo,
+                        stack,
+                        interface_memo,
+                    ) {
+                        return true;
+                    }
+                    ctx.push(AliasProvider::Singleton(sup));
+                }
+            } else {
+                if !self.qualified.contains_key("Module") {
+                    return false;
+                }
+                if self.instance_alias_fails_rec(
+                    "Module",
+                    inst_aliases,
+                    affected_instance,
+                    define_aliases,
+                    inst_memo,
+                    stack,
+                    interface_memo,
+                ) {
+                    return true;
+                }
+                ctx.push(AliasProvider::Instance("Module"));
+            }
+            let mut extended_interfaces: Vec<&'static str> = Vec::new();
+            let mut path = HashSet::new();
+            for (w, ctx_names) in &entry.extends_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                match self.resolve_type_name_rbs(w, ctx_names) {
+                    Some(t) if self.qualified.get(t).is_some_and(|e| e.is_module) => {
+                        if self.define_instance_alias_fails(
+                            t,
+                            &mut ctx,
+                            false,
+                            inst_aliases,
+                            affected_instance,
+                            define_aliases,
+                            inst_memo,
+                            interface_memo,
+                            stack,
+                            &mut path,
+                        ) {
+                            return true;
+                        }
+                    }
+                    Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                        if self.flatten_interface_methods(t, interface_memo).is_none() {
+                            return false;
+                        }
+                        extended_interfaces.push(t);
+                    }
+                    _ => return false,
+                }
+            }
+            for t in extended_interfaces {
+                ctx.push(AliasProvider::Interface(t));
+            }
+            if let Some(list) = sing_aliases.get(root) {
+                for &(new_name, old) in list {
+                    let own = self.own_singleton_member_contains(root, old, Some(new_name));
+                    let via_ctx =
+                        !own && self.alias_ctx_contains(&ctx, old, interface_memo);
+                    if !own && !via_ctx {
+                        return true;
+                    }
+                }
+            }
+            false
+        })();
+        stack.remove(root);
+        sing_memo.insert(root, result);
+        result
     }
 
     /// The nearest instance-side original of `name` among `qual`'s
@@ -7766,6 +12799,34 @@ impl Builder {
         links
     }
 
+    /// The links `health_failed` closes over: the instance ancestor links
+    /// (`superclass` / `include` / `prepend`) plus a module's class-like
+    /// self-types — or its implicit `Object` self-type when none is written —
+    /// which `RBS::DefinitionBuilder::AncestorBuilder#instance_ancestors`
+    /// recurses into (`mod.name.class?`; interfaces are skipped). A missing
+    /// self-type answers `None`, which reads as a failed build.
+    fn health_failure_links(&self, key: &'static str) -> Vec<Option<&'static str>> {
+        let mut links = self.health_links(key);
+        let Some(entry) = self.qualified.get(key) else {
+            return links;
+        };
+        if !entry.is_module {
+            return links;
+        }
+        if entry.self_types_written.is_empty() {
+            links.push(self.qualified.get_key_value("Object").map(|(&k, _)| k));
+        } else {
+            for (w, ctx) in &entry.self_types_written {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                if leaf.starts_with('_') {
+                    continue;
+                }
+                links.push(self.resolve_type_name_rbs(w, ctx));
+            }
+        }
+        links
+    }
+
     fn health_failed(
         &self,
         key: &'static str,
@@ -7780,7 +12841,7 @@ impl Builder {
             return true;
         }
         let failed = direct.contains(key) || {
-            self.health_links(key).into_iter().any(|l| match l {
+            self.health_failure_links(key).into_iter().any(|l| match l {
                 Some(t) if self.qualified.contains_key(t) => {
                     self.health_failed(t, direct, memo, stack)
                 }
@@ -7792,12 +12853,74 @@ impl Builder {
         failed
     }
 
+    /// rigor-rs#1336: close SINGLETON-side build failures over the links that
+    /// inherit them. A direct singleton failure (`extend` of a missing or
+    /// non-module target, an unknown singleton alias, a duplicated
+    /// `self.@ivar`) is inherited down the class superclass chain, and a
+    /// class/module whose `extend M` resolves to a module whose INSTANCE
+    /// definition fails also fails its own singleton build. Instance-side
+    /// failures already reach this set through `health_failed` (an instance
+    /// failure takes the singleton side with it).
+    fn propagate_singleton_build_failures(
+        &self,
+        dup_unbuildable: &mut HashSet<(&'static str, bool)>,
+        instance_failed: &HashSet<&'static str>,
+    ) {
+        let mut singleton_failed: HashSet<&'static str> = dup_unbuildable
+            .iter()
+            .filter(|&&(_, single)| single)
+            .map(|&(q, _)| q)
+            .collect();
+        singleton_failed.extend(instance_failed.iter().copied());
+        for (&qual, entry) in &self.qualified {
+            for (w, ctx) in &entry.extends_written {
+                let Some(target) = resolve_lexical_name(w, ctx, self) else {
+                    continue;
+                };
+                if self.qualified.get(target).is_some_and(|e| e.is_module)
+                    && instance_failed.contains(target)
+                {
+                    singleton_failed.insert(qual);
+                }
+            }
+        }
+        loop {
+            let mut grew = false;
+            for (&qual, entry) in &self.qualified {
+                if entry.is_module || singleton_failed.contains(qual) {
+                    continue;
+                }
+                let superclass = match &entry.superclass_written {
+                    Some((w, ctx)) => resolve_lexical_name(w, ctx, self),
+                    None if qual != "BasicObject" => {
+                        self.qualified.get_key_value("Object").map(|(&k, _)| k)
+                    }
+                    None => None,
+                };
+                if let Some(sup) = superclass {
+                    if self.qualified.get(sup).is_some_and(|e| !e.is_module)
+                        && singleton_failed.contains(sup)
+                    {
+                        singleton_failed.insert(qual);
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for qual in singleton_failed {
+            dup_unbuildable.insert((qual, true));
+        }
+    }
+
     /// Parse one RBS source and fold its top-level class/module declarations in.
     /// Fold one ALREADY-PARSED signature's top-level declarations in. `ctx` is
     /// the per-file resolution context a PROJECT signature ingests under
     /// (issue #168 — `use` imports and `# resolve-type-names: false`); `None`
     /// is the bundled/plugin path, byte-identical to the previous behaviour.
-    fn ingest_sig(&mut self, code: &str, sig: &SignatureNode<'_>, ctx: Option<&FileSigCtx>) {
+    fn ingest_sig(&mut self, code: &'static str, sig: &SignatureNode<'_>, ctx: Option<&FileSigCtx>) {
         self.conformance.walk(code, sig.directives(), sig.declarations());
         for decl in sig.declarations().iter() {
             // `false` = top-level (file-level) declaration: only these may enter
@@ -7817,7 +12940,7 @@ impl Builder {
                     self.ingest_constant_decl(&c, &[], ctx);
                 }
                 Node::TypeAlias(ta) => self.ingest_type_alias(&ta, code, &[], ctx),
-                Node::Interface(i) => self.ingest_interface(&i, &[]),
+                Node::Interface(i) => self.ingest_interface(&i, &[], code, ctx),
                 Node::ClassAlias(ca) => self.record_class_alias(
                     &ca.new_name(),
                     &ca.old_name(),
@@ -7950,32 +13073,96 @@ impl Builder {
         }
     }
 
-    /// Fold one `interface _X ... end` into the global map (ATM substrate),
-    /// recording its declared instance-method names in declaration order. First
-    /// write wins on reopen.
-    fn ingest_interface(&mut self, i: &InterfaceNode, enclosing: &[&'static str]) {
+    /// Fold one `interface _X ... end` into the global raw map (ATM
+    /// substrate), recording its declared instance-method names in declaration
+    /// order, its `include` members, and its instance aliases (rigor-rs#1252).
+    /// First write wins on reopen.
+    fn ingest_interface(
+        &mut self,
+        i: &InterfaceNode,
+        enclosing: &[&'static str],
+        code: &'static str,
+        ctx: Option<&FileSigCtx>,
+    ) {
         let Some(name) = type_name_str(&i.name()) else {
             return;
         };
         let qual = qualified_name(enclosing, &i.name());
+        let child_enclosing: Vec<&'static str> =
+            enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
-        let mut names: Vec<&'static str> = Vec::new();
+        let mut raw = RawInterface::default();
+        raw.members.member_ctxs.push(child_enclosing.clone());
+        raw.members.project = ctx.is_some();
         for member in i.members().iter() {
-            if let Node::MethodDefinition(md) = member {
-                let mname = intern(md.name().as_str());
-                if !names.contains(&mname) {
-                    names.push(mname);
+            match member {
+                Node::MethodDefinition(md) => {
+                    let mname = intern(md.name().as_str());
+                    if !raw.own_methods.contains(&mname) {
+                        raw.own_methods.push(mname);
+                    }
+                    let (ret, arity, nilable, ret_instance, ret_self, ret_void, ret_bot) =
+                        method_signature(&md, ctx);
+                    let instance_ret = if ret.is_none() && (ret_instance || ret_self) {
+                        Some(SELF_RETURN)
+                    } else {
+                        ret
+                    };
+                    if ret_void && !raw.members.methods.contains_key(mname) {
+                        raw.members.void_methods.insert(mname);
+                    }
+                    if ret_bot && !raw.members.methods.contains_key(mname) {
+                        raw.members.bot_methods.insert(mname);
+                    }
+                    raw.members
+                        .methods
+                        .entry(mname)
+                        .or_insert((instance_ret, arity, nilable));
+                    // The per-overload / tuple / block signatures are only
+                    // consumed for project-signature interfaces (the module
+                    // self-type alias case); skipping them for the bundled
+                    // core/stdlib set keeps the embedded load cheap.
+                    if ctx.is_some() {
+                        if let Some(shapes) = tuple_return(&md, ctx) {
+                            raw.members.tuple_returns.entry(mname).or_insert(shapes);
+                        }
+                        if let Some(br) = block_overload_return(&md, ctx) {
+                            raw.members.block_returns.entry(mname).or_insert(br);
+                        }
+                        if let Some(bfr) = block_free_overload_return(&md, ctx) {
+                            raw.members.block_free_returns.entry(mname).or_insert(bfr);
+                        }
+                        raw.members.method_overloads.entry(mname).or_insert_with(|| {
+                            method_overloads(&md, code, ctx, &child_enclosing, self)
+                        });
+                    }
                 }
+                Node::Include(inc) => {
+                    if let Some(w) = written_ref_ctx(ctx, &inc.name()) {
+                        let pair = (w, enclosing.to_vec());
+                        if !raw.includes.contains(&pair) {
+                            raw.includes.push(pair);
+                        }
+                    }
+                }
+                Node::Alias(a) => {
+                    if a.kind() == AliasKind::Instance {
+                        let new_name = intern(a.new_name().as_str());
+                        let old_name = intern(a.old_name().as_str());
+                        if !raw.aliases.contains(&(new_name, old_name)) {
+                            raw.aliases.push((new_name, old_name));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         // rigor-rs#811: qualified + leaf keys (see [`Self::ingest_type_alias`])
         // — a retained `Hash::_Pair` hits the qualified key, an unresolved
         // `_Pair` keeps finding the leaf entry.
-        self.interface_method_names
-            .entry(qual)
-            .or_insert_with(|| names.clone());
+        self.interface_raw.entry(qual).or_insert_with(|| raw.clone());
         if qual != name {
-            self.interface_method_names.entry(name).or_insert(names);
+            self.interface_raw.entry(name).or_insert(raw);
         }
     }
 
@@ -7984,7 +13171,7 @@ impl Builder {
         c: &ClassNode,
         nested: bool,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let tn = c.name();
@@ -8020,11 +13207,20 @@ impl Builder {
         // Issue #168: the superclass's type ARGUMENTS are member-level
         // references (`class D < Goo[Missing]`); the super NAME itself fails
         // the definition build instead of reaching the stub pass.
+        let project = self.member_phase == MemberPhase::Project;
         let mut super_arg_names = Vec::new();
+        let mut super_arg_refs = Vec::new();
         if let Some(sc) = c.super_class() {
             for arg in sc.args().iter() {
-                collect_type_node_names(&arg, ctx, &mut super_arg_names);
+                if project {
+                    collect_type_node_refs(&arg, ctx, &mut super_arg_refs);
+                } else {
+                    collect_type_node_names(&arg, ctx, &mut super_arg_names);
+                }
             }
+        }
+        if project {
+            super_arg_names.extend(super_arg_refs.iter().map(|r| r.name));
         }
         let mut entry = ClassEntry {
             superclass,
@@ -8038,6 +13234,12 @@ impl Builder {
         // context a NESTED decl within its members will qualify against.
         let qual = qualified_name(enclosing, &tn);
         self.known_type_names.insert(qual);
+        if let Some(file) = self.current_definition_file() {
+            self.definition_tracking.decl_first_file.entry(qual).or_insert(file);
+            if c.super_class().is_some() {
+                self.definition_tracking.decl_super_file.entry(qual).or_insert(file);
+            }
+        }
         if let Some((written, ctx)) = &entry.superclass_written {
             if let Some(sc) = c.super_class() {
                 self.track_type_app(
@@ -8065,6 +13267,7 @@ impl Builder {
         entry.member_ctxs.push(child_enclosing.clone());
         Self::record_ref_names(&mut entry, super_arg_names.iter().copied());
         Self::record_instance_ref_names(&mut entry, &super_arg_names);
+        self.track_project_type_refs(Some(qual), &super_arg_refs, &child_enclosing, code, true, 1);
         self.collect_members(c.members().iter(), &mut entry, &child_enclosing, code, ctx);
         self.merge_qualified(qual, entry.clone());
         self.short_to_qualified_push(name, qual);
@@ -8076,7 +13279,7 @@ impl Builder {
         m: &ModuleNode,
         nested: bool,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let tn = m.name();
@@ -8094,27 +13297,46 @@ impl Builder {
         entry.decl_type_params.push(m.type_params().iter().count());
         entry.type_param_required = Some(required_type_params(m.type_params()));
         entry.type_param_names = type_param_names(m.type_params());
-        // ADR-0042: a module's self-type clause (`module PPMethods :
-        // _PPMethodsRequired`) resolves in the OUTER lexical context, exactly
-        // like a class's `< X` super clause. Issue #168: `use`-mapped /
-        // `::`-anchored forms under a project ctx; the self-type's ARGS are
-        // member-level references for the stub pass.
+        // RBS resolves a module's self-type clause (`module PPMethods :
+        // _PPMethodsRequired`) in the module's INNER lexical context
+        // (`Environment#resolve_declaration` passes `inner_context` for
+        // `self_types`, unlike a class's `< X` super clause, which uses the
+        // outer context), so `module A : K` finds `A::K` before `::K` and
+        // `module Ns::A : K` finds `::Ns::A::K` then `::K` (never `::Ns::K`).
+        // Store the inner context with the clause so every reader resolves it
+        // the same way (issue #1277). Issue #168: `use`-mapped / `::`-anchored
+        // forms under a project ctx; the self-type's ARGS are member-level
+        // references for the stub pass.
+        let qual = qualified_name(enclosing, &tn);
+        let inner_enclosing: Vec<&'static str> =
+            enclosing.iter().copied().chain(std::iter::once(qual)).collect();
+        let project = self.member_phase == MemberPhase::Project;
         let mut self_arg_names = Vec::new();
+        let mut self_arg_refs = Vec::new();
         for st in m.self_types().iter() {
             if let Node::ModuleSelf(ms) = st {
                 if let Some(w) = written_ref_ctx(ctx, &ms.name()) {
-                    let pair = (w, enclosing.to_vec());
+                    let pair = (w, inner_enclosing.clone());
                     if !entry.self_types_written.contains(&pair) {
                         entry.self_types_written.push(pair);
                     }
                 }
                 for arg in ms.args().iter() {
-                    collect_type_node_names(&arg, ctx, &mut self_arg_names);
+                    if project {
+                        collect_type_node_refs(&arg, ctx, &mut self_arg_refs);
+                    } else {
+                        collect_type_node_names(&arg, ctx, &mut self_arg_names);
+                    }
                 }
             }
         }
-        let qual = qualified_name(enclosing, &tn);
+        if project {
+            self_arg_names.extend(self_arg_refs.iter().map(|r| r.name));
+        }
         self.known_type_names.insert(qual);
+        if let Some(file) = self.current_definition_file() {
+            self.definition_tracking.decl_first_file.entry(qual).or_insert(file);
+        }
         for st in m.self_types().iter() {
             if let Node::ModuleSelf(ms) = st {
                 if let Some(w) = written_ref_ctx(ctx, &ms.name()) {
@@ -8122,7 +13344,7 @@ impl Builder {
                         TypeAppKind::SelfType,
                         qual,
                         w,
-                        enclosing,
+                        &inner_enclosing,
                         type_app_args(ms.args(), code),
                     );
                 }
@@ -8138,12 +13360,12 @@ impl Builder {
                 file,
             );
         }
-        let child_enclosing: Vec<&'static str> =
-            enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         // ADR-0042 Slice 5: see `ingest_class` — the inner member context.
+        let child_enclosing = inner_enclosing;
         entry.member_ctxs.push(child_enclosing.clone());
         Self::record_ref_names(&mut entry, self_arg_names.iter().copied());
         Self::record_instance_ref_names(&mut entry, &self_arg_names);
+        self.track_project_type_refs(Some(qual), &self_arg_refs, &child_enclosing, code, true, 1);
         self.collect_members(m.members().iter(), &mut entry, &child_enclosing, code, ctx);
         self.merge_qualified(qual, entry.clone());
         self.short_to_qualified_push(name, qual);
@@ -8187,11 +13409,14 @@ impl Builder {
             has_rest_keywords: false,
             has_trailing_positionals: false,
             block_required: false,
+            has_block: false,
             type_param_bounds: Vec::new(),
             return_form: return_form.clone(),
             return_shape: retained_return_shape.clone(),
             implicitly_returns_nil: false,
             return_type: param.clone(),
+            return_override: false,
+            inferred_signature: false,
         };
         let tuple_ret = match ty {
             Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
@@ -8330,7 +13555,7 @@ impl Builder {
         members: impl Iterator<Item = Node<'a>>,
         entry: &mut ClassEntry,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         // A bare `private` / `public` member is a SECTION modifier: it applies to
@@ -8383,13 +13608,28 @@ impl Builder {
                     // (`validate_type_params` never reaches them), `def self?.x`
                     // contributes because its instance side exists.
                     if !matches!(kind, MethodDefinitionKind::Singleton) && mname != "initialize" {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
+                        let mut refs = Vec::new();
                         for ov in md.overloads().iter() {
                             if let Node::MethodDefinitionOverload(ovn) = ov {
                                 if let Node::MethodType(mt) = ovn.method_type() {
-                                    collect_method_type_names(&mt, ctx, &mut names);
+                                    if project {
+                                        collect_method_type_refs(&mt, ctx, &mut refs);
+                                    } else {
+                                        collect_method_type_names(&mt, ctx, &mut names);
+                                    }
                                 }
                             }
+                        }
+                        if project {
+                            names.extend(refs.iter().map(|r| r.name));
+                        }
+                        // A `| ...`-overloading member's own types are never
+                        // resolved (`validate_type_params` skips it); only a
+                        // plain member can fail the build on an unresolved ref.
+                        if !md.overloading() {
+                            self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         }
                         Self::record_ref_names(entry, names.clone());
                         // rigor-rs#493 item 12: an `...`-overloading member's
@@ -8542,8 +13782,16 @@ impl Builder {
                     // member-level reference (`kind == :singleton` stands it
                     // down, exactly like `def self.x`).
                     if a.kind() != AttributeKind::Singleton {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
-                        collect_type_node_names(&a.type_(), ctx, &mut names);
+                        let mut refs = Vec::new();
+                        if project {
+                            collect_type_node_refs(&a.type_(), ctx, &mut refs);
+                            names.extend(refs.iter().map(|r| r.name));
+                        } else {
+                            collect_type_node_names(&a.type_(), ctx, &mut names);
+                        }
+                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         Self::record_ref_names(entry, names.clone());
                         Self::record_instance_ref_names(entry, &names);
                     }
@@ -8572,8 +13820,16 @@ impl Builder {
                         Self::record_attr_ivar(entry, a.name().as_str(), a.ivar_name(), &a.type_(), code, ctx, enclosing, self);
                     }
                     if a.kind() != AttributeKind::Singleton {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
-                        collect_type_node_names(&a.type_(), ctx, &mut names);
+                        let mut refs = Vec::new();
+                        if project {
+                            collect_type_node_refs(&a.type_(), ctx, &mut refs);
+                            names.extend(refs.iter().map(|r| r.name));
+                        } else {
+                            collect_type_node_names(&a.type_(), ctx, &mut names);
+                        }
+                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         Self::record_ref_names(entry, names.clone());
                         Self::record_instance_ref_names(entry, &names);
                     }
@@ -8602,8 +13858,16 @@ impl Builder {
                         Self::record_attr_ivar(entry, a.name().as_str(), a.ivar_name(), &a.type_(), code, ctx, enclosing, self);
                     }
                     if a.kind() != AttributeKind::Singleton {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
-                        collect_type_node_names(&a.type_(), ctx, &mut names);
+                        let mut refs = Vec::new();
+                        if project {
+                            collect_type_node_refs(&a.type_(), ctx, &mut refs);
+                            names.extend(refs.iter().map(|r| r.name));
+                        } else {
+                            collect_type_node_names(&a.type_(), ctx, &mut names);
+                        }
+                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         Self::record_ref_names(entry, names.clone());
                         Self::record_instance_ref_names(entry, &names);
                     }
@@ -8650,10 +13914,20 @@ impl Builder {
                     // are also instance-def build inputs — `include G[Hash]`
                     // under a bare `class Hash` fails the includer on the
                     // reference (rigor-rs#493).
+                    let project = self.member_phase == MemberPhase::Project;
                     let mut names = Vec::new();
+                    let mut refs = Vec::new();
                     for arg in inc.args().iter() {
-                        collect_type_node_names(&arg, ctx, &mut names);
+                        if project {
+                            collect_type_node_refs(&arg, ctx, &mut refs);
+                        } else {
+                            collect_type_node_names(&arg, ctx, &mut names);
+                        }
                     }
+                    if project {
+                        names.extend(refs.iter().map(|r| r.name));
+                    }
+                    self.track_project_type_refs(qual, &refs, enclosing, code, true, 1);
                     Self::record_instance_ref_names(entry, &names);
                     Self::record_ref_names(entry, names);
                     if let Some(modname) = type_name_str(&inc.name()) {
@@ -8697,10 +13971,20 @@ impl Builder {
                     // method EXISTENCE that is the same contribution as an
                     // `include`; the walks keep the ordering distinction so a
                     // first-definer-wins return lookup stays faithful.
+                    let project = self.member_phase == MemberPhase::Project;
                     let mut names = Vec::new();
+                    let mut refs = Vec::new();
                     for arg in pre.args().iter() {
-                        collect_type_node_names(&arg, ctx, &mut names);
+                        if project {
+                            collect_type_node_refs(&arg, ctx, &mut refs);
+                        } else {
+                            collect_type_node_names(&arg, ctx, &mut names);
+                        }
                     }
+                    if project {
+                        names.extend(refs.iter().map(|r| r.name));
+                    }
+                    self.track_project_type_refs(qual, &refs, enclosing, code, true, 1);
                     Self::record_instance_ref_names(entry, &names);
                     Self::record_ref_names(entry, names);
                     if let Some(modname) = type_name_str(&pre.name()) {
@@ -8740,10 +14024,20 @@ impl Builder {
                     // Random::Formatter` ⇒ `SecureRandom.hex`). Record the
                     // module name; the singleton lookup resolves it conservatively
                     // (an unknown extended module ⇒ surface incomplete ⇒ silent).
+                    let project = self.member_phase == MemberPhase::Project;
                     let mut names = Vec::new();
+                    let mut refs = Vec::new();
                     for arg in ext.args().iter() {
-                        collect_type_node_names(&arg, ctx, &mut names);
+                        if project {
+                            collect_type_node_refs(&arg, ctx, &mut refs);
+                        } else {
+                            collect_type_node_names(&arg, ctx, &mut names);
+                        }
                     }
+                    if project {
+                        names.extend(refs.iter().map(|r| r.name));
+                    }
+                    self.track_project_type_refs(qual, &refs, enclosing, code, false, 2);
                     Self::record_ref_names(entry, names);
                     if let Some(modname) = type_name_str(&ext.name()) {
                         if !entry.extends.contains(&modname) {
@@ -8763,6 +14057,12 @@ impl Builder {
                         let pair = (w, enclosing.to_vec());
                         if !entry.extends_written.contains(&pair) {
                             entry.extends_written.push(pair);
+                            let retained_args: Vec<RetainedParamType> = ext
+                                .args()
+                                .iter()
+                                .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
+                                .collect();
+                            entry.extends_args.push(retained_args);
                         }
                         if let Some(q) = qual {
                             let file = self.current_definition_file();
@@ -8821,7 +14121,7 @@ impl Builder {
                 // simple name — consistent with how nested classes/modules are
                 // registered by simple name above.
                 Node::TypeAlias(ta) => self.ingest_type_alias(&ta, code, enclosing, ctx),
-                Node::Interface(i) => self.ingest_interface(&i, enclosing),
+                Node::Interface(i) => self.ingest_interface(&i, enclosing, code, ctx),
                 // A NESTED class/module alias (`class X = Y` inside a body) is
                 // a known type and a name-resolution alias exactly like the
                 // top-level form — the reference registers it under its
@@ -9193,12 +14493,229 @@ impl Builder {
             }
         }
         // Written extend refs union across reopens the same way the
-        // include/prepend pairs above do.
-        for pair in entry.extends_written {
+        // include/prepend pairs above do; their type arguments ride the
+        // same index.
+        for (pair, args) in entry
+            .extends_written
+            .into_iter()
+            .zip(entry.extends_args.into_iter().chain(std::iter::repeat_with(Vec::new)))
+        {
             if !slot.extends_written.contains(&pair) {
                 slot.extends_written.push(pair);
+                slot.extends_args.push(args);
             }
         }
+    }
+
+    /// Resolve an interface `include` reference over the loaded declarations,
+    /// mirroring the RBS `TypeNameResolver` lookup
+    /// ([`CoreData::resolve_type_name_rbs`]'s rule).
+    fn resolve_interface_ref(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        if let Some(abs) = written.strip_prefix("::") {
+            if let Some(&k) = self.known_type_names.get(abs) {
+                return Some(k);
+            }
+            return self.class_alias_targets.get_key_value(abs).map(|(&k, _)| k);
+        }
+        for scope in ctx.iter().rev() {
+            let cand = format!("{scope}::{written}");
+            if let Some(&k) = self.known_type_names.get(cand.as_str()) {
+                return Some(k);
+            }
+            if let Some((&k, _)) = self.class_alias_targets.get_key_value(cand.as_str()) {
+                return Some(k);
+            }
+        }
+        if let Some(&k) = self.known_type_names.get(written) {
+            return Some(k);
+        }
+        self.class_alias_targets
+            .get_key_value(written)
+            .map(|(&k, _)| k)
+    }
+
+    /// Flatten one interface's declared methods and aliases over its included
+    /// interfaces. `None` marks a cyclic or unresolvable include graph or an
+    /// alias whose original no surface member declares (the reference's
+    /// `build_interface` raises there, so callers must decline).
+    ///
+    /// rigor-rs#1281: the surface is built with a set for membership and an
+    /// alias worklist (one step per alias, no fixpoint passes), and the result
+    /// is cached in `memo` so callers can share one flattening across many
+    /// queries.
+    fn flatten_interface_methods(
+        &self,
+        key: &'static str,
+        memo: &mut InterfaceMemo,
+    ) -> Option<Arc<InterfaceSurface>> {
+        if let Some(cached) = memo.surfaces.get(key) {
+            return cached.clone();
+        }
+        if !memo.visiting.insert(key) {
+            return None;
+        }
+        let Some(raw) = self.interface_raw.get(key) else {
+            memo.visiting.remove(key);
+            // A synthesized interface stub has a leaf key only and is an empty
+            // interface; a class/module cannot satisfy an interface include.
+            let out = if self.qualified.contains_key(key) {
+                None
+            } else {
+                Some(Arc::new(InterfaceSurface::default()))
+            };
+            memo.surfaces.insert(key, out.clone());
+            return out;
+        };
+        let mut names: Vec<&'static str> = Vec::new();
+        let mut members: HashSet<&'static str> = HashSet::new();
+        let mut signatures = InterfaceMembers {
+            member_ctxs: raw.members.member_ctxs.clone(),
+            project: raw.members.project,
+            ..Default::default()
+        };
+        let mut ok = true;
+        // RBS's `interface_ancestors` visits the last `include` first.
+        for (w, ctx) in raw.includes.iter().rev() {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            if !leaf.starts_with('_') {
+                // A module/class/alias name included into an interface is
+                // silently ignored upstream.
+                continue;
+            }
+            let Some(target) = self.resolve_interface_ref(w, ctx) else {
+                ok = false;
+                break;
+            };
+            match self.flatten_interface_methods(target, memo) {
+                Some(sub) => {
+                    for &n in &sub.names {
+                        if members.insert(n) {
+                            names.push(n);
+                        }
+                    }
+                    for &n in &sub.names {
+                        if sub.signatures.methods.contains_key(n) {
+                            merge_interface_member(&mut signatures, n, &sub.signatures, target);
+                        }
+                    }
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for &n in &raw.own_methods {
+                if members.insert(n) {
+                    names.push(n);
+                }
+                if raw.members.methods.contains_key(n) {
+                    merge_interface_member(&mut signatures, n, &raw.members, key);
+                }
+            }
+            // RBS's `Methods::Sorter` checks the interface's OWN alias edges
+            // before resolving originals: a cycle of two or more distinct names
+            // raises `RecursiveAliasDefinitionError` even when an included
+            // interface supplies one of the names. A self-alias is a singleton
+            // SCC and stays buildable when inherited.
+            if alias_cycle_over_own_edges(raw.aliases.iter().copied()) {
+                ok = false;
+            }
+        }
+        if ok {
+            // RBS's `MethodBuilder` orders interface aliases by their
+            // originals; this worklist reaches the same closure in the same
+            // declaration order as the old fixpoint, resolving each alias once
+            // instead of one full pass per alias-chain link. A pure cycle or
+            // unknown original stays unresolved (the reference raises
+            // `UnknownMethodAliasError` / `RecursiveAliasDefinitionError`).
+            let mut by_old: HashMap<&'static str, Vec<usize>> = HashMap::new();
+            for (idx, &(_, old)) in raw.aliases.iter().enumerate() {
+                by_old.entry(old).or_default().push(idx);
+            }
+            let mut current: BTreeSet<usize> = BTreeSet::new();
+            let mut next: BTreeSet<usize> = BTreeSet::new();
+            for &n in &names {
+                if let Some(ready) = by_old.remove(n) {
+                    current.extend(ready);
+                }
+            }
+            let mut resolved = 0usize;
+            while !current.is_empty() {
+                while let Some(idx) = current.pop_first() {
+                    resolved += 1;
+                    let (new_name, old_name) = raw.aliases[idx];
+                    // RBS's alias definition copies the original method's
+                    // overloads/type defs (and annotations), so the signature
+                    // tables follow the same closure as the name set.
+                    if let Some(&slot) = signatures.methods.get(old_name) {
+                        signatures.methods.insert(new_name, slot);
+                    }
+                    if let Some(ov) = signatures.method_overloads.get(old_name).cloned() {
+                        signatures.method_overloads.insert(new_name, ov);
+                    }
+                    if let Some(shapes) = signatures.tuple_returns.get(old_name).cloned() {
+                        signatures.tuple_returns.insert(new_name, shapes);
+                    }
+                    if let Some(&ret) = signatures.block_returns.get(old_name) {
+                        signatures.block_returns.insert(new_name, ret);
+                    }
+                    if let Some(&ret) = signatures.block_free_returns.get(old_name) {
+                        signatures.block_free_returns.insert(new_name, ret);
+                    }
+                    if signatures.void_methods.contains(old_name) {
+                        signatures.void_methods.insert(new_name);
+                    }
+                    if signatures.bot_methods.contains(old_name) {
+                        signatures.bot_methods.insert(new_name);
+                    }
+                    if let Some(&owner) = signatures.owners.get(old_name) {
+                        signatures.owners.insert(new_name, owner);
+                    }
+                    if members.insert(new_name) {
+                        names.push(new_name);
+                        if let Some(ready) = by_old.remove(new_name) {
+                            for j in ready {
+                                if j > idx {
+                                    current.insert(j);
+                                } else {
+                                    next.insert(j);
+                                }
+                            }
+                        }
+                    }
+                }
+                current = std::mem::take(&mut next);
+            }
+            if resolved != raw.aliases.len() {
+                ok = false;
+            }
+        }
+        memo.visiting.remove(key);
+        let out = ok.then(|| {
+            Arc::new(InterfaceSurface {
+                names,
+                members,
+                signatures: Arc::new(signatures),
+            })
+        });
+        memo.surfaces.insert(key, out.clone());
+        out
+    }
+
+    fn flattened_interface_data(&self) -> InterfaceTables {
+        let mut memo = InterfaceMemo::default();
+        let mut names_out = HashMap::new();
+        let mut sig_out = HashMap::new();
+        let keys: Vec<&'static str> = self.interface_raw.keys().copied().collect();
+        for key in keys {
+            if let Some(surface) = self.flatten_interface_methods(key, &mut memo) {
+                names_out.insert(key, surface.names.clone());
+                sig_out.insert(key, surface.signatures.clone());
+            }
+        }
+        (names_out, sig_out)
     }
 
     /// Finish: apply implicit-`Object` superclass defaulting (every class except
@@ -9234,12 +14751,14 @@ impl Builder {
             .copied()
             .chain(self.class_alias_targets.keys().copied())
             .collect();
+        let (interface_method_names, interface_members) = self.flattened_interface_data();
         (
             self.classes,
             self.toplevel_classes,
             self.type_alias_defs,
             self.type_alias_params,
-            self.interface_method_names,
+            interface_method_names,
+            interface_members,
             self.qualified,
             self.short_to_qualified,
             self.object_constants,
@@ -9330,11 +14849,9 @@ fn project_sig_files(
 ) -> (std::collections::BTreeMap<String, conformance::Phase>, bool) {
     let mut files: std::collections::BTreeMap<String, conformance::Phase> =
         std::collections::BTreeMap::new();
-    // Issue #1218: the stored on-disk spelling is the DEDUP IDENTITY only; the
-    // key, printed path and stats attribution use the FIRST occurrence's
-    // configured spelling with ASCII-lettered segments replaced by their
-    // on-disk names. The map value is the phase (project wins over
-    // collection) while the map key stays the first occurrence's spelling.
+    // The key, printed path and stats attribution are the spelling Ruby's glob
+    // gives the file. Dedup composes the whole path too: names the glob READS
+    // stay raw on APFS but not on HFS+. The first occurrence's key wins.
     let mut identities: HashMap<String, String> = HashMap::new();
     let mut clean = true;
     // Issue #1122: one per-parent `read_dir` memo across every dir in the pass
@@ -9353,25 +14870,14 @@ fn project_sig_files(
             // A name the port cannot read as UTF-8: Ruby's glob sees it.
             clean &= glob_rbs(dir, &mut found);
             // Issue #159: key each file by the spelling Ruby's glob yields —
-            // the directory's literal segments as the volume spells them —
-            // so `[sig, Sig]` loads `sig/a.rbs` ONCE, as there. Issue #1122:
-            // where Ruby's UTF8-MAC composition cannot be rendered (a
-            // lettered non-ASCII segment) the scan stands down. Issue #1218:
-            // dedup by the stored on-disk spelling, but key/print/attribute
-            // by the configured spelling (ASCII-lettered segments on disk).
-            let spelled = ruby_glob_root_parts(dir, &mut roots);
-            if spelled.rendered.is_none() {
-                clean = false;
-            }
-            let key_root = spelled.keyed.as_ref().or(spelled.stored.as_ref());
-            let id_root = spelled.stored.as_ref().or(spelled.keyed.as_ref());
+            // the directory's literal segments as the volume spells them,
+            // composed — so `[sig, Sig]` loads `sig/a.rbs` ONCE, as there.
+            // The `conforms-to` scan stands down on a lettered non-ASCII
+            // segment (issue #1122).
+            let root = ruby_glob_root_parts(dir, &mut roots);
+            clean &= root.ascii_lettered && root.spelling.is_some();
             for f in found {
-                let rel = f.strip_prefix(dir).ok();
-                let keyed = match (&key_root, rel) {
-                    (Some(root), Some(rel)) => root.join(rel),
-                    _ => f.clone(),
-                };
-                let stored = match (&id_root, rel) {
+                let keyed = match (&root.spelling, f.strip_prefix(dir).ok()) {
                     (Some(root), Some(rel)) => root.join(rel),
                     _ => f,
                 };
@@ -9380,18 +14886,18 @@ fn project_sig_files(
                 // component ABOVE the sig dir, on Linux) would be keyed and
                 // re-read lossily here: stand the scan down instead.
                 let keyed = expand_path(&keyed);
-                let stored = expand_path(&stored);
-                let (Some(keyed), Some(stored)) = (keyed.to_str(), stored.to_str()) else {
+                let Some(keyed) = keyed.to_str() else {
                     clean = false;
                     continue;
                 };
-                if let Some(first) = identities.get(stored) {
+                let identity = ospath::compose(keyed).into_owned();
+                if let Some(first) = identities.get(&identity) {
                     if phase == conformance::Phase::Project {
                         files.insert(first.clone(), phase);
                     }
                     continue;
                 }
-                identities.insert(stored.to_string(), keyed.to_string());
+                identities.insert(identity, keyed.to_string());
                 files.insert(keyed.to_string(), phase);
             }
         }
@@ -9779,6 +15285,193 @@ fn collect_function_type_names(
     collect_type_node_names(&ft.return_type(), ctx, out);
 }
 
+/// rigor-rs#1320: one name-bearing type node with its source byte range.
+#[derive(Clone, Copy)]
+struct TypeNodeRef {
+    name: &'static str,
+    start: i32,
+    end: i32,
+}
+
+
+fn collect_method_type_refs(
+    mt: &ruby_rbs::node::MethodTypeNode,
+    ctx: Option<&FileSigCtx>,
+    out: &mut Vec<TypeNodeRef>,
+) {
+    walk_method_type_refs(mt, ctx, &mut |name, start, end| {
+        out.push(TypeNodeRef { name, start, end });
+    });
+}
+
+
+fn collect_type_node_refs(node: &Node, ctx: Option<&FileSigCtx>, out: &mut Vec<TypeNodeRef>) {
+    walk_type_node_refs(node, ctx, &mut |name, start, end| {
+        out.push(TypeNodeRef { name, start, end });
+    });
+}
+
+fn walk_method_type_refs(
+    mt: &ruby_rbs::node::MethodTypeNode,
+    ctx: Option<&FileSigCtx>,
+    f: &mut dyn FnMut(&'static str, i32, i32),
+) {
+    walk_type_node_refs(&mt.type_(), ctx, f);
+    if let Some(b) = mt.block() {
+        walk_type_node_refs(&b.type_(), ctx, f);
+        if let Some(st) = b.self_type() {
+            walk_type_node_refs(&st, ctx, f);
+        }
+    }
+}
+
+fn walk_type_node_refs(
+    node: &Node,
+    ctx: Option<&FileSigCtx>,
+    f: &mut dyn FnMut(&'static str, i32, i32),
+) {
+    let loc = node.location();
+    let (start, end) = (loc.start(), loc.end());
+    match node {
+        Node::ClassInstanceType(ci) => {
+            if let Some(n) = member_name(ctx, &ci.name()) {
+                f(n, start, end);
+            }
+            for a in ci.args().iter() {
+                walk_type_node_refs(&a, ctx, f);
+            }
+        }
+        Node::InterfaceType(i) => {
+            if let Some(n) = member_name(ctx, &i.name()) {
+                f(n, start, end);
+            }
+            for a in i.args().iter() {
+                walk_type_node_refs(&a, ctx, f);
+            }
+        }
+        Node::AliasType(a) => {
+            if let Some(n) = member_name(ctx, &a.name()) {
+                f(n, start, end);
+            }
+            for arg in a.args().iter() {
+                walk_type_node_refs(&arg, ctx, f);
+            }
+        }
+        Node::UnionType(u) => {
+            for t in u.types().iter() {
+                walk_type_node_refs(&t, ctx, f);
+            }
+        }
+        Node::IntersectionType(u) => {
+            for t in u.types().iter() {
+                walk_type_node_refs(&t, ctx, f);
+            }
+        }
+        Node::OptionalType(o) => walk_type_node_refs(&o.type_(), ctx, f),
+        Node::TupleType(t) => {
+            for e in t.types().iter() {
+                walk_type_node_refs(&e, ctx, f);
+            }
+        }
+        Node::RecordType(r) => {
+            for (_k, field) in r.all_fields().iter() {
+                match field {
+                    Node::RecordFieldType(rf) => walk_type_node_refs(&rf.type_(), ctx, f),
+                    other => walk_type_node_refs(&other, ctx, f),
+                }
+            }
+        }
+        Node::ProcType(p) => {
+            walk_type_node_refs(&p.type_(), ctx, f);
+            if let Some(b) = p.block() {
+                walk_type_node_refs(&b.type_(), ctx, f);
+                if let Some(st) = b.self_type() {
+                    walk_type_node_refs(&st, ctx, f);
+                }
+            }
+            if let Some(st) = p.self_type() {
+                walk_type_node_refs(&st, ctx, f);
+            }
+        }
+        Node::FunctionType(ft) => walk_function_type_refs(ft, ctx, f),
+        Node::MethodType(mt) => walk_method_type_refs(mt, ctx, f),
+        Node::BlockType(b) => {
+            walk_type_node_refs(&b.type_(), ctx, f);
+            if let Some(st) = b.self_type() {
+                walk_type_node_refs(&st, ctx, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_function_type_refs(
+    ft: &ruby_rbs::node::FunctionTypeNode,
+    ctx: Option<&FileSigCtx>,
+    f: &mut dyn FnMut(&'static str, i32, i32),
+) {
+    for p in ft
+        .required_positionals()
+        .iter()
+        .chain(ft.optional_positionals().iter())
+        .chain(ft.trailing_positionals().iter())
+    {
+        match p {
+            Node::FunctionParam(fp) => walk_type_node_refs(&fp.type_(), ctx, f),
+            other => walk_type_node_refs(&other, ctx, f),
+        }
+    }
+    for p in [
+        ft.rest_positionals(),
+        ft.rest_keywords(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match p {
+            Node::FunctionParam(fp) => walk_type_node_refs(&fp.type_(), ctx, f),
+            other => walk_type_node_refs(&other, ctx, f),
+        }
+    }
+    for (_k, v) in ft
+        .required_keywords()
+        .iter()
+        .chain(ft.optional_keywords().iter())
+    {
+        match v {
+            Node::FunctionParam(fp) => walk_type_node_refs(&fp.type_(), ctx, f),
+            other => walk_type_node_refs(&other, ctx, f),
+        }
+    }
+    walk_type_node_refs(&ft.return_type(), ctx, f);
+}
+
+/// rigor-rs#1320: the reference's `RBS::Location#to_s` for a type node's byte
+/// range — `file:start_line:start_col...end_line:end_col` with 1-based lines
+/// and 0-based character columns (RBS `Buffer#pos_to_loc`).
+fn rbs_location_string(file: &str, code: &str, start: i32, end: i32) -> String {
+    let to_byte = |pos: i32| usize::try_from(pos).unwrap_or(0).min(code.len());
+    let pos = |byte: usize| -> (usize, usize) {
+        let mut line = 1usize;
+        let mut col = 0usize;
+        for (idx, ch) in code.char_indices() {
+            if idx >= byte {
+                break;
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    };
+    let (sl, sc) = pos(to_byte(start));
+    let (el, ec) = pos(to_byte(end));
+    format!("{file}:{sl}:{sc}...{el}:{ec}")
+}
+
 /// Issue #168 (`synthesize_missing_namespaces` in the reference): a project
 /// decl `class Foo::Bar` whose enclosing `Foo` was never declared makes
 /// `DefinitionBuilder#build_instance` raise `NoTypeFoundError` there — the
@@ -9808,7 +15501,10 @@ fn synthesize_missing_namespaces(builder: &mut Builder) {
             is_module: true,
             ..Default::default()
         };
-        builder.merge_qualified(key, entry);
+        builder.merge_qualified(key, entry.clone());
+        let leaf = key.rsplit("::").next().unwrap_or(key);
+        builder.short_to_qualified_push(leaf, key);
+        builder.merge(leaf, entry, false);
         builder.known_type_names.insert(key);
         builder.synthesized_type_names.insert(key);
     }
@@ -9916,7 +15612,10 @@ fn synthesize_stub(builder: &mut Builder, name: &str, names: &BTreeSet<String>) 
             is_module: true,
             ..Default::default()
         };
-        builder.merge_qualified(key, entry);
+        builder.merge_qualified(key, entry.clone());
+        let leaf = key.rsplit("::").next().unwrap_or(key);
+        builder.short_to_qualified_push(leaf, key);
+        builder.merge(leaf, entry, false);
         builder.known_type_names.insert(key);
         builder.synthesized_type_names.insert(key);
         true
@@ -9925,7 +15624,7 @@ fn synthesize_stub(builder: &mut Builder, name: &str, names: &BTreeSet<String>) 
         // `qualified_self_type_provides` walk must know exists-but-is-empty
         // (it answers "provides nothing" rather than "unknown ⇒ assume
         // provided"). Not a class decl ⇒ stays out of `synthesized_type_names`.
-        builder.interface_method_names.entry(intern(leaf)).or_default();
+        builder.interface_raw.entry(intern(leaf)).or_default();
         builder.known_type_names.insert(intern(name));
         true
     } else if leaf.chars().next().is_some_and(|c| c.is_lowercase()) {
@@ -9992,12 +15691,10 @@ fn glob_rbs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> bool {
 ///   symlink `lnk` → `Lnk` (the link's own name, not its target's);
 /// - a segment without one (`123`, `..`, an all-Hangul name) stays as
 ///   spelled, NFD bytes included;
-/// - a replaced non-ASCII name goes through Ruby's UTF8-MAC composition,
-///   which is not plain NFC (`U+F900` and `U+2126` stay, jamo compose,
-///   `U+0344` decomposes). The port has no tables for it and answers `None`
-///   here (the caller stands the `conforms-to` scan down); the on-disk
-///   stored spelling is still available for file-key dedup (issue #1122),
-///   as it is for a name it cannot find or read.
+/// - a replaced non-ASCII name is composed ([`ospath::compose`]). This
+///   function still answers `None` for one (the `conforms-to` scan stands
+///   down); [`GlobRootCache::glob_spelling`] returns the composed spelling.
+///   A name it cannot find or read answers `None` too.
 ///
 /// Elsewhere Ruby keeps every literal segment as spelled (`FNM_SYSCASE` is
 /// 0 off Windows and the real-basename pass is Darwin-only), so the root is
@@ -10029,16 +15726,15 @@ impl GlobRootCache {
 
     /// [`ruby_glob_root`] sharing this cache's per-parent `read_dir` memo.
     pub fn glob_root(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
-        ruby_glob_root_parts(dir, self).rendered
+        let root = ruby_glob_root_parts(dir, self);
+        root.spelling.filter(|_| root.ascii_lettered)
     }
 
-    /// [`ruby_glob_root`] with the on-disk stored spelling as fallback when
-    /// Ruby's UTF8-MAC rendering cannot be modelled (issue #1218). Used by
-    /// callers that pass the path on to the loader's keying/attribution
-    /// rather than gating an exact Ruby-spelling comparison.
-    pub fn glob_root_or_stored(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
-        let parts = ruby_glob_root_parts(dir, self);
-        parts.rendered.or(parts.stored)
+    /// [`ruby_glob_root`] without the `conforms-to` scan's stand-down on a
+    /// lettered non-ASCII segment: for callers that pass the path on to the
+    /// loader's keying and attribution.
+    pub fn glob_spelling(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
+        ruby_glob_root_parts(dir, self).spelling
     }
 
     fn entries(&mut self, parent: &std::path::Path) -> Option<&[std::ffi::OsString]> {
@@ -10056,78 +15752,58 @@ impl GlobRootCache {
     }
 }
 
-/// Every spelling one literal root yields:
-/// - `rendered` is what Ruby's glob prints (the `conforms-to` scan's gate);
-/// - `stored` is the on-disk spelling of every lettered segment — the
-///   file-key dedup identity (issue #1122), even where Ruby's UTF8-MAC
-///   composition is not modelled;
-/// - `keyed` is the configured spelling with ASCII-lettered segments
-///   replaced by their on-disk names (issue #1218): the key, printed path and
-///   stats-attribution spelling.
-///
-/// `rendered` is `None` where Ruby's spelling cannot be modelled; `stored`
-/// is `None` where the on-disk name cannot be found.
-struct GlobRootSpellings {
-    rendered: Option<PathBuf>,
-    stored: Option<PathBuf>,
-    keyed: Option<PathBuf>,
+/// The spelling Ruby's glob gives one literal root.
+struct GlobRoot {
+    /// `None` where the on-disk name of a segment cannot be found.
+    spelling: Option<PathBuf>,
+    /// `false` when a lettered segment is non-ASCII.
+    ascii_lettered: bool,
 }
 
-fn ruby_glob_root_parts(dir: &std::path::Path, cache: &mut GlobRootCache) -> GlobRootSpellings {
+fn ruby_glob_root_parts(dir: &std::path::Path, cache: &mut GlobRootCache) -> GlobRoot {
+    let unknown = GlobRoot { spelling: None, ascii_lettered: false };
     if !cfg!(target_os = "macos") {
-        let path = dir.to_path_buf();
-        return GlobRootSpellings {
-            rendered: Some(path.clone()),
-            stored: Some(path.clone()),
-            keyed: Some(path),
-        };
+        return GlobRoot { spelling: Some(dir.to_path_buf()), ascii_lettered: true };
     }
     use std::path::Component;
     let Ok(abs) = std::path::absolute(dir) else {
-        return GlobRootSpellings { rendered: None, stored: None, keyed: None };
+        return unknown;
     };
-    // `walk` is the path as spelled (what the OS resolves); `rendered` is
-    // Ruby's glob spelling, `stored` the on-disk names of every lettered
-    // segment, and `keyed` the configured spelling with ASCII-lettered
-    // segments replaced by their on-disk names.
+    // Ruby's `Dir.pwd` is composed but the port's cwd is not: leave its
+    // segments alone so keys still match the stats prefixes and path labels.
+    let cwd_len = std::env::current_dir()
+        .ok()
+        .filter(|cwd| abs.starts_with(cwd))
+        .map_or(0, |cwd| cwd.components().count());
+    // `walk` is the path as spelled (what the OS resolves).
     let mut walk = PathBuf::new();
-    let mut rendered = Some(PathBuf::new());
-    let mut stored = Some(PathBuf::new());
-    let mut keyed = Some(PathBuf::new());
-    for c in abs.components() {
+    let mut spelling = Some(PathBuf::new());
+    let mut ascii_lettered = true;
+    for (i, c) in abs.components().enumerate() {
         if let Component::Normal(os) = c {
             let Some(name) = os.to_str() else {
-                return GlobRootSpellings { rendered: None, stored: None, keyed: None };
+                return unknown;
             };
-            if name.bytes().any(|b| b.is_ascii_alphabetic()) {
-                let on_disk = on_disk_name(&walk, name, cache);
-                if name.is_ascii() {
-                    push_spelling(&mut rendered, on_disk.as_deref());
-                    push_spelling(&mut keyed, on_disk.as_deref());
-                } else {
-                    rendered = None;
-                    push_spelling(&mut keyed, Some(name));
-                }
-                push_spelling(&mut stored, on_disk.as_deref());
+            if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+                push_spelling(&mut spelling, Some(name));
+            } else if name.is_ascii() {
+                push_spelling(&mut spelling, on_disk_name(&walk, name, cache).as_deref());
             } else {
-                push_spelling(&mut rendered, Some(name));
-                push_spelling(&mut stored, Some(name));
-                push_spelling(&mut keyed, Some(name));
+                ascii_lettered = false;
+                if i < cwd_len {
+                    push_spelling(&mut spelling, Some(name));
+                } else {
+                    let found = on_disk_name(&walk, name, cache);
+                    let found = found.as_deref().unwrap_or(name);
+                    push_spelling(&mut spelling, Some(&ospath::compose(found)));
+                }
             }
-        } else {
-            if let Some(out) = rendered.as_mut() {
-                out.push(c.as_os_str());
-            }
-            if let Some(out) = stored.as_mut() {
-                out.push(c.as_os_str());
-            }
-            if let Some(out) = keyed.as_mut() {
-                out.push(c.as_os_str());
-            }
+        } else if let Some(out) = spelling.as_mut() {
+            out.push(c.as_os_str());
         }
         walk.push(c.as_os_str());
     }
-    GlobRootSpellings { rendered, stored, keyed }
+    GlobRoot { spelling, ascii_lettered }
 }
 
 /// Push one rendered segment, or clear the whole spelling when it cannot be
@@ -10144,8 +15820,8 @@ fn push_spelling(out: &mut Option<PathBuf>, part: Option<&str>) {
 /// the one entry equal to it up to ASCII case (for an ASCII name) that is
 /// the same file (`symlink_metadata`, so a link is matched as itself). For a
 /// lettered non-ASCII name (issue #1122) the file identity alone matches:
-/// APFS resolves the other normalization form to the same stored entry,
-/// whose own name is what the caller needs for dedup. `None` when the
+/// APFS resolves the other normalization form (or case) to the same stored
+/// entry, whose own name is what Ruby composes. `None` when the
 /// directory cannot be listed or no stored entry resolves.
 fn on_disk_name(parent: &std::path::Path, name: &str, cache: &mut GlobRootCache) -> Option<String> {
     #[cfg(unix)]
@@ -10885,6 +16561,19 @@ fn project_member_name(
     }
 }
 
+/// Whether an annotation string is the reference's `rigor:v1:return:`
+/// directive: the reference pattern requires whitespace after the colon and a
+/// non-empty payload (`\Arigor:v1:return:\s+(?<payload>\S(?:.*\S)?)\s*\z`).
+fn is_return_override_directive(annotation: &str) -> bool {
+    let Some(rest) = annotation.strip_prefix("rigor:v1:return:") else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    first.is_whitespace() && !rest.trim().is_empty()
+}
+
 /// Whether one RBS overload node carries `%a{implicitly-returns-nil}` — the
 /// overload annotation the reference reads through
 /// `OptimisticOrigin.optimistic_overload?`.
@@ -10911,6 +16600,18 @@ fn method_overloads(
     enclosing: &[&'static str],
     b: &Builder,
 ) -> Vec<OverloadSignature> {
+    let return_override = md.annotations().iter().any(|annotation| {
+        matches!(
+            annotation,
+            Node::Annotation(a) if is_return_override_directive(a.string().as_str())
+        )
+    });
+    let inferred_signature = md.annotations().iter().any(|annotation| {
+        matches!(
+            annotation,
+            Node::Annotation(a) if a.string().as_str().trim() == "rigor:v1:inferred-signature"
+        )
+    });
     let mut out: Vec<OverloadSignature> = Vec::new();
     for overload in md.overloads().iter() {
         let Node::MethodDefinitionOverload(ov) = overload else {
@@ -10963,11 +16664,14 @@ fn method_overloads(
             has_rest_keywords: ft.rest_keywords().is_some(),
             has_trailing_positionals: ft.trailing_positionals().iter().next().is_some(),
             block_required: mt.block().is_some_and(|b| b.required()),
+            has_block: mt.block().is_some(),
             type_param_bounds: bounds,
             implicitly_returns_nil: overload_implicitly_returns_nil(&ov),
             return_type: retained_param_type(&ft.return_type(), code, ctx, enclosing, b),
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
             return_shape: retained_const_type(&ft.return_type(), ctx, enclosing, b),
+            return_override,
+            inferred_signature,
         });
     }
     out
@@ -11059,6 +16763,53 @@ fn param_node_name(param: &Node) -> Option<&'static str> {
 /// `resolve_lexical_type_name` against the live [`Builder`]); anything whose
 /// translation needs a context a constant never has — a variable, `self`,
 /// `instance`, an interface — collapses to [`RbsConstantShape::Unknown`].
+/// Convert one retained constant shape to a retained parameter shape for
+/// generic alias substitution (`type t[T] = T; t[String]`). Only the
+/// truthiness-relevant leaves are exact; the rest keep the same truthiness
+/// through the `Other` spelling (rigor-rs#1311).
+fn shape_to_retained(shape: &RbsConstantShape) -> RetainedParamType {
+    match shape {
+        RbsConstantShape::ClassInstance(name, args) => RetainedParamType::ClassInstance(
+            name,
+            args.iter().map(shape_to_retained).collect(),
+        ),
+        RbsConstantShape::ClassSingleton(name) => {
+            RetainedParamType::Other(format!("singleton({name})"))
+        }
+        RbsConstantShape::Proc => RetainedParamType::Other("^".to_string()),
+        RbsConstantShape::Tuple(items) => {
+            RetainedParamType::Tuple(items.iter().map(shape_to_retained).collect())
+        }
+        RbsConstantShape::Record(_) => RetainedParamType::Other("{".to_string()),
+        RbsConstantShape::Literal(scalar) => RetainedParamType::Other(match scalar {
+            rigor_types::Scalar::Nil => "nil".to_string(),
+            rigor_types::Scalar::Bool(false) => "false".to_string(),
+            _ => "true".to_string(),
+        }),
+        RbsConstantShape::Nil => RetainedParamType::Other("nil".to_string()),
+        RbsConstantShape::Bool => RetainedParamType::Other("bool".to_string()),
+        RbsConstantShape::SelfType => RetainedParamType::Other("self".to_string()),
+        RbsConstantShape::InstanceType => RetainedParamType::Other("instance".to_string()),
+        RbsConstantShape::Optional(inner) => {
+            RetainedParamType::Optional(Box::new(shape_to_retained(inner)))
+        }
+        RbsConstantShape::Union(items) => {
+            RetainedParamType::Union(items.iter().map(shape_to_retained).collect())
+        }
+        RbsConstantShape::Intersection(items) => {
+            RetainedParamType::Intersection(items.iter().map(shape_to_retained).collect())
+        }
+        RbsConstantShape::Alias(name, args) => RetainedParamType::Alias(
+            name,
+            args.iter().map(shape_to_retained).collect(),
+        ),
+        RbsConstantShape::Variable(name) => RetainedParamType::Variable(name),
+        RbsConstantShape::Top => RetainedParamType::Other("top".to_string()),
+        RbsConstantShape::Bot => RetainedParamType::Other("bot".to_string()),
+        RbsConstantShape::Unknown => RetainedParamType::Other("untyped".to_string()),
+    }
+}
+
 fn retained_const_type(
     node: &Node,
     ctx: Option<&FileSigCtx>,
@@ -11184,8 +16935,23 @@ fn retained_const_type(
             RbsConstantShape::Record(fields)
         }
         Node::ProcType(_) => RbsConstantShape::Proc,
+        Node::VariableType(v) => {
+            let name = v.name();
+            if name.as_str().is_empty() {
+                RbsConstantShape::Unknown
+            } else {
+                RbsConstantShape::Variable(intern(name.as_str()))
+            }
+        }
         Node::BoolType(_) => RbsConstantShape::Bool,
         Node::NilType(_) => RbsConstantShape::Nil,
+        Node::SelfType(_) => RbsConstantShape::SelfType,
+        Node::InstanceType(_) => RbsConstantShape::InstanceType,
+        // `translate_top` / `translate_bot` stay apart from `Unknown`
+        // (`untyped`/`class`/variable/interface): a union with `top` collapses
+        // to `Top`, and an intersection with `bot` picks `Bot` (rigor-rs#1343).
+        Node::TopType(_) | Node::VoidType(_) => RbsConstantShape::Top,
+        Node::BottomType(_) => RbsConstantShape::Bot,
         _ => RbsConstantShape::Unknown,
     }
 }
@@ -11300,6 +17066,12 @@ fn retained_param_type(
             enclosing,
             b,
         ))),
+        Node::IntersectionType(i) => RetainedParamType::Intersection(
+            i.types()
+                .iter()
+                .map(|t| retained_param_type(&t, code, ctx, enclosing, b))
+                .collect(),
+        ),
         Node::TupleType(t) => RetainedParamType::Tuple(
             t.types()
                 .iter()
@@ -11640,6 +17412,9 @@ mod qualified_ancestor_soundness_tests;
 
 #[cfg(test)]
 mod qualified_singleton_witness_tests;
+
+#[cfg(test)]
+mod qualified_singleton_extends_tests;
 
 #[cfg(test)]
 mod qualified_instance_method_tests;

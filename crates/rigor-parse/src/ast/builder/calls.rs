@@ -317,6 +317,45 @@ impl<'src> Builder<'src> {
                         })
                     })
             });
+            let arg_nodes: Vec<ruby_prism::Node<'_>> = call
+                .arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default();
+            let literal_empty_double_splat = |arg: &ruby_prism::Node<'_>| -> bool {
+                arg.as_keyword_hash_node().is_some_and(|h| {
+                    let elements: Vec<_> = h.elements().iter().collect();
+                    !elements.is_empty()
+                        && elements.iter().all(|e| {
+                            e.as_assoc_splat_node().is_some_and(|splat| {
+                                splat.value().is_some_and(|v| {
+                                    v.as_hash_node().is_some_and(|hash| {
+                                        hash.elements().is_empty()
+                                    })
+                                })
+                            })
+                        })
+                })
+            };
+            let args_literal_empty_double_splat_tail = arg_nodes
+                .last()
+                .is_some_and(literal_empty_double_splat);
+            let args_unknown_correspondence = arg_nodes.iter().enumerate().any(|(i, arg)| {
+                if arg.as_splat_node().is_some()
+                    || arg.as_forwarding_arguments_node().is_some()
+                {
+                    return true;
+                }
+                if i + 1 == arg_nodes.len() {
+                    if let Some(hash) = arg.as_keyword_hash_node() {
+                        let has_splat = hash
+                            .elements()
+                            .iter()
+                            .any(|e| e.as_assoc_splat_node().is_some());
+                        return has_splat && !literal_empty_double_splat(arg);
+                    }
+                }
+                false
+            });
             // Lower an attached block so calls/reads inside it reach the walk.
             //   * a BlockNode (`{ … }` / `do…end`) — lower its body statements.
             //   * a `&expr` block-pass (BlockArgumentNode) — lower the passed
@@ -326,6 +365,7 @@ impl<'src> Builder<'src> {
             //     `while action = q.pop; f(&action); end` with no read of `action`
             //     and FALSELY flag the write. `&` alone (argument forwarding) has
             //     no expression and lowers to nothing.
+            let mut block_param_defaults = Vec::new();
             let block_body = match call.block() {
                 None => Vec::new(),
                 Some(b) => {
@@ -357,7 +397,7 @@ impl<'src> Builder<'src> {
                         }
                         if let Some(params) = bn.parameters() {
                             if let Some(bp) = params.as_block_parameters_node() {
-                                self.lower_closure_param_defaults(&bp);
+                                block_param_defaults = self.lower_closure_param_defaults(&bp);
                             }
                         }
                         let body = self.lower_optional_body(bn.body().as_ref());
@@ -380,6 +420,7 @@ impl<'src> Builder<'src> {
                     }
                 }
             };
+            let has_block = call.block().is_some();
             let block_span = call
                 .block()
                 .and_then(|b| b.as_block_node().map(|bn| span_of(&bn.location())));
@@ -417,10 +458,12 @@ impl<'src> Builder<'src> {
                 method,
                 args,
                 block_body,
+                has_block,
                 block_span,
                 block_locals,
                 block_params,
                 block_param_clause,
+                block_param_defaults,
                 explicit_arg_list: call.arguments().is_some(),
                 message_span,
                 // `x&.foo` ⇒ safe-nav; `x.foo` ⇒ plain dot. Threaded so
@@ -438,6 +481,8 @@ impl<'src> Builder<'src> {
                 args_have_definite_positional,
                 args_all_plain,
                 args_static_kwhash_tail,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 span: span_of(&call.location()),
             });
         }

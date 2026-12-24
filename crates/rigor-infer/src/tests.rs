@@ -1727,6 +1727,269 @@ fn arm_scope_join_reads_operands_index_and_post_pred() {
     }
 }
 
+/// rigor-rs#1208 — static range literals type `Constant<Range>` (endpoint
+/// values and `Range#inspect` rendering), dynamic / unbuildable ranges type
+/// `Nominal[Range, [T]]`, and the constant folds (endpoint methods, per-element
+/// block folds, `to_s`, `Range.new`) answer the reference's values. Also
+/// pins the conversion-free multi-assignment of a scalar Range RHS.
+#[test]
+fn range_literals_type_constant_and_nominal() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env.get(name).unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| {
+            index.class_name_for_id(c).map(str::to_string)
+        })
+    };
+    for (src, want) in [
+        ("x = 1..3", "1..3"),
+        ("x = 1...3", "1...3"),
+        ("x = \"a\"..\"c\"", "\"a\"..\"c\""),
+        ("x = 1.0..2.0", "1.0..2.0"),
+        ("x = 1..2.0", "1..2.0"),
+        ("x = 1..\"a\"", "Range[Integer | String]"),
+        ("x = nil..3", "Range[Integer]"),
+        ("x = (1..)", "1.."),
+        ("x = (..3)", "..3"),
+        ("v = 3; x = v..6", "3..6"),
+        ("x = (1..3).size", "3"),
+        ("x = (1..3).to_s", "\"1..3\""),
+        ("x = (1..3).to_a", "[1, 2, 3]"),
+        ("x = (1..3).map { |i| i * 2 }", "[2, 4, 6]"),
+        ("x = (1..3).select { |i| i > 1 }", "[2, 3]"),
+        ("x = Range.new(1, 3)", "1..3"),
+        ("x = Range.new(1, 3, true)", "1...3"),
+        ("x = Range.new(1, \"a\")", "Range"),
+        ("r = 1..2; x = r || 5", "1..2"),
+        ("r = 1..2; x = r && 5", "5"),
+        ("r = 1..2; x = r.nil?", "false"),
+        ("def g; rand(3); end\nr = g..3\nx = r", "Range[Integer]"),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+    assert_eq!(x_of("a, b = 1..2", "a"), "1..2");
+    assert_eq!(x_of("a, b = 1..2", "b"), "nil");
+    assert_eq!(x_of("def g; rand(3); end\nr = g..3\na, b = r", "a"), "Range[Integer]");
+    assert_eq!(x_of("def g; rand(3); end\nr = g..3\na, b = r", "b"), "nil");
+}
+
+/// rigor-rs#1259 — `Constant<Range>` consumers: `String()`/`Array()` do not
+/// over-fold a Range; `size`/`count`/union reads keep the reference's answers;
+/// a blockless `Range#select` types the `Enumerator[...]` return.
+#[test]
+fn range_constant_consumers_match_reference_1259() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, want) in [
+        // `String()` / `Array()` over-fold guards.
+        ("x = String(1..3)", "String"),
+        ("x = String(1..3).size", "non-negative-int"),
+        ("x = Array(1..3)", "Array[1..3]"),
+        ("x = Array(1..3).size", "non-negative-int"),
+        // Range#size / #count across endpoint shapes.
+        ("x = (1..2.5).size", "2"),
+        ("x = (1..Float::INFINITY).size", "Infinity"),
+        ("x = (0..2**64).size", "18446744073709551617"),
+        ("x = (0..2**64).count", "18446744073709551617"),
+        ("x = (1..).count", "Float | Integer"),
+        ("x = (\"a\"..\"e\").count", "Float | Integer"),
+        ("x = (1.0..2.0).count", "Float | Integer"),
+        // Union of Constant<Range> receivers folds catalog leaves only.
+        ("c = rand(2); r = c == 0 ? (1..2) : (3..4); x = r.size", "2"),
+        (
+            "c = rand(2); r = c == 0 ? (1..2) : (3..5); x = r.size",
+            "2 | 3",
+        ),
+        (
+            "c = rand(2); r = c == 0 ? (1..2) : (3..4); x = r.count",
+            "Float | Integer",
+        ),
+        (
+            "c = rand(2); r = c == 0 ? (1..2) : (3..4); x = r.to_s",
+            "\"1..2\" | \"3..4\"",
+        ),
+        // Block-free Enumerator returns.
+        (
+            "x = (1..3).select",
+            "Enumerator[Dynamic[top], Array[Dynamic[top]]]",
+        ),
+        ("x = (1..3).each", "Enumerator[Dynamic[top], Range]"),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+}
+
+/// rigor-rs#1273 — `Array(v)` residual shapes and the range-union output cap:
+/// every `Array(v)` element type is `Array[E]` (never a one-element tuple),
+/// `Array[E]#first`/`#last` bind `E` (and `Array[E]` for the count form), and
+/// a union of more than 8 distinct range-fold results declines the fold and
+/// falls to the Range RBS return.
+#[test]
+fn array_and_range_union_residuals_match_reference_1273() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, want) in [
+        // `Array(v)` is always a nominal Array with the element type.
+        ("x = Array(5)", "Array[5]"),
+        ("x = Array(nil)", "Array[bot]"),
+        ("x = Array([1, 2])", "Array[1 | 2]"),
+        // `Array[E]#first` / `#last` answer the element (or Array[E] for n).
+        ("x = Array(5).first", "5"),
+        ("x = Array(1..3).first", "1..3"),
+        ("x = Array(1..3).last", "1..3"),
+        ("x = Array(\"a\"..\"c\").first", "\"a\"..\"c\""),
+        ("x = Array(1..3).first(1)", "Array[1..3]"),
+        ("x = Array(nil).first", "bot"),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+    // 8 distinct results stay a union; the 9th crosses
+    // UNION_FOLD_OUTPUT_LIMIT and falls back to Range's declared return.
+    let ranges8 = "c = rand(9); r = c == 0 ? 1..1 : c == 1 ? 1..2 : c == 2 ? 1..3 : c == 3 ? 1..4 : c == 4 ? 1..5 : c == 5 ? 1..6 : c == 6 ? 1..7 : 1..8";
+    assert_eq!(x_of(&format!("{ranges8}; x = r.size"), "x"), "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8");
+    let ranges9 = "c = rand(9); r = c == 0 ? 1..1 : c == 1 ? 1..2 : c == 2 ? 1..3 : c == 3 ? 1..4 : c == 4 ? 1..5 : c == 5 ? 1..6 : c == 6 ? 1..7 : c == 7 ? 1..8 : 1..9";
+    assert_eq!(x_of(&format!("{ranges9}; x = r.size"), "x"), "Float | Integer | nil");
+    assert_eq!(x_of(&format!("{ranges9}; x = r.to_s"), "x"), "String");
+    // 9 distinct `begin` results erase E to Dynamic[top].
+    let begins9 = "c = rand(9); r = c == 0 ? 1..1 : c == 1 ? 2..2 : c == 2 ? 3..3 : c == 3 ? 4..4 : c == 4 ? 5..5 : c == 5 ? 6..6 : c == 6 ? 7..7 : c == 7 ? 8..8 : 9..9";
+    assert_eq!(x_of(&format!("{begins9}; x = r.begin"), "x"), "Dynamic[top]");
+}
+
+/// rigor-rs#1273 — a project reopening a CORE class contributes its methods
+/// to that class's core-id nominal instances (`Enumerator.new { }.foo`),
+/// while a value-pinned literal receiver keeps the reference's silent path.
+#[test]
+fn reopened_core_class_methods_type_on_core_nominal_instances_1273() {
+    let idx = CoreIndex::new();
+    if !idx.knows_class("Enumerator") {
+        return;
+    }
+    for src in [
+        &b"class Enumerator; def foo = 1; end\nx = Enumerator.new { }.foo\n"[..],
+        b"class Enumerator; def foo = 1; end\ne = Enumerator.new { }\nx = e.foo\n",
+        b"class String; def foo = 1; end\nx = String.new.foo\n",
+    ] {
+        let (i, ty) = bound_type(&idx, src, "x");
+        assert_eq!(
+            rigor_types::describe(&i, ty),
+            "Constant[1]",
+            "{:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let (i, ty) = bound_type(&idx, b"class String; def foo = 1; end\nx = \"\".foo\n", "x");
+    assert_eq!(rigor_types::describe(&i, ty), "Dynamic[top]");
+}
+
+/// rigor-rs#1321 — the literal/shape folds the reference keeps out of the
+/// reopened-core-class method-return tier: `split`, `sort`, `merge`,
+/// `to_sym`, and `join` produce Tuple / HashShape / Constant carriers, not a
+/// plain Nominal that could reach a project reopening of the core class.
+#[test]
+fn literal_shape_folds_match_reference_1321() {
+    let idx = CoreIndex::new();
+    for (src, want) in [
+        ("x = 'a b'.split", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = ' a  b '.split", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'a,b,'.split(',')", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'a b'.split(' ')", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'abc'.split('')", "Tuple[Constant[\"a\"], Constant[\"b\"], Constant[\"c\"]]"),
+        ("x = 'a'.to_sym", "Constant[:a]"),
+        ("x = [3, 1].sort", "Tuple[Constant[1], Constant[3]]"),
+        (
+            "x = {a: 1}.merge(b: 2)",
+            "{:a => Constant[1], :b => Constant[2]}",
+        ),
+        (
+            "x = {a: 1}.merge({a: 2, b: 3})",
+            "{:a => Constant[2], :b => Constant[3]}",
+        ),
+        ("x = [1, 2].join(',')", "Constant[\"1,2\"]"),
+        ("x = ['a', 'b'].join", "Constant[\"ab\"]"),
+        ("x = 'a b'.split.join", "Constant[\"ab\"]"),
+    ] {
+        let (i, ty) = bound_type(&idx, src.as_bytes(), "x");
+        assert_eq!(rigor_types::describe(&i, ty), want, "{src}");
+    }
+    // Incomparable sort elements decline to the RBS Array answer.
+    let (i, ty) = bound_type(&idx, b"x = [1, 'a'].sort", "x");
+    assert!(
+        matches!(i.get(ty), Type::Nominal { .. }),
+        "mixed sort must decline, got {}",
+        rigor_types::describe(&i, ty)
+    );
+}
+
+/// rigor-rs#1272: a block that lowers to nothing — an empty literal block
+/// (`{ }`, `{ |x| }`) or the bare anonymous `&` pass — is still a BLOCK call.
+/// `expr_type` must branch on `has_block`, not on `block_body.is_empty()`, so
+/// `(1..3).map { }` answers the block-overload `Array`, not the block-free
+/// `Enumerator[...]`, and `sum { }` does not constant-fold to `6`.
+#[test]
+fn empty_and_anonymous_blocks_take_the_block_call_path_1272() {
+    let index = CoreIndex::new();
+    if !index.knows_class("Enumerable") || !index.class_has_method("Range", "map") {
+        return; // stub fallback: block returns are unmodeled and the test is vacuous.
+    }
+    let typer = Typer::new(&index);
+    let describe_call = |src: &[u8], method: &str| {
+        let ast = lower_src(src);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_env(&ast, &mut i);
+        let call = find_call(&ast, method);
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, method) in [
+        (&b"(1..3).map { }\n"[..], "map"),
+        (b"(1..3).map { |x| }\n", "map"),
+        (b"(1..3).select { }\n", "select"),
+        (b"(1..3).each { }\n", "each"),
+    ] {
+        let got = describe_call(src, method);
+        assert!(
+            !got.starts_with("Enumerator"),
+            "empty block must select the block overload, got {got} for {:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    assert_eq!(describe_call(b"(1..3).map { }\n", "map"), "Array");
+    // The fold must not run on a block call: `sum { }` / `min { }` are Dynamic.
+    for (src, method) in [
+        (&b"(1..3).sum { }\n"[..], "sum"),
+        (b"(1..3).min { }\n", "min"),
+    ] {
+        assert_eq!(
+            describe_call(src, method),
+            "Dynamic[top]",
+            "{:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
 /// rigor-rs#1042 — a statically folded mixed-type Range iterates its
 /// FIRST endpoint's class (`constant_element_type` reads `first.class`),
 /// and a receiver-call `each`/`lazy` collection keeps the element through

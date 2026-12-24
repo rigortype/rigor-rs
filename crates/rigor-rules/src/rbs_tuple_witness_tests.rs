@@ -160,6 +160,64 @@ fn a_synthesized_stub_receiver_is_not_witnessed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1280: a namespaced type project `sig/` only REFERENCES is a
+/// synthesized stub, and the reference declines it on the SINGLETON side too
+/// (`synthesized_stub_receiver?` via `unbounded_receiver_surface?` /
+/// `try_synthesized_stub_type`). `Google::Protobuf::Any.pack` fired
+/// `for singleton(Google::Protobuf::Any)` on the port where the oracle is
+/// silent. A DECLARED namespaced class beside the stub still witnesses on both
+/// sides, so the gate is the stub set, not the `::` spelling.
+#[test]
+fn a_synthesized_stub_singleton_receiver_is_not_witnessed() {
+    let dir = std::env::temp_dir().join(format!("rigor_i1280_stub_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("foo.rbs"),
+        "class X\n  def a: () -> Ns::Missing\n  def b: () -> Missing\nend\n\
+         module Ns\n  class Declared\n    def self.k: () -> Integer\n  end\nend\n",
+    )
+    .unwrap();
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let run_p = |src: &[u8]| analyze(&lower(&parse(src)), &mut Interner::new(), &index);
+    for src in [
+        &b"Ns::Missing.pack\n"[..],
+        b"X.new.a.pack\n",
+        b"Missing.pack\n",
+        b"Ns::Missing.new.zork\n",
+        b"X.new.a.zork\n",
+    ] {
+        let d = run_p(src);
+        assert!(d.is_empty(), "{}: {d:?}", String::from_utf8_lossy(src));
+    }
+    // The must-still-fire controls: a DECLARED namespaced class keeps its
+    // singleton witness (and its own declared method stays silent).
+    assert!(run_p(b"Ns::Declared.k\n").is_empty());
+    let d = run_p(b"Ns::Declared.zork\n");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(d[0].message, "undefined method `zork' for singleton(Ns::Declared)");
+    let d = run_p(b"Ns::Declared.new.zork\n");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].message, "undefined method `zork' for Ns::Declared");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The generic-wrapped reference (`Array[Ns::Missing]`) synthesizes the same
+    // stub and must stay silent on the singleton read too.
+    let dir = std::env::temp_dir().join(format!("rigor_i1280_stub_arr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("foo.rbs"),
+        "class X\n  def arr: () -> Array[Ns::Missing]\nend\n",
+    )
+    .unwrap();
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let run_p = |src: &[u8]| analyze(&lower(&parse(src)), &mut Interner::new(), &index);
+    assert!(run_p(b"Ns::Missing.pack\n").is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#288 review round 1 — upstream #2792 `rbs_missing_hook?`: a
 /// `method_missing` the RBS declares on the class or an ancestor (other than
 /// the universal `BasicObject` one) opens the surface. `Delegator` was a

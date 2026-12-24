@@ -2821,6 +2821,16 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => {
                 self.interner.bottom()
             }
+            Type::Refined { refinement, .. }
+                if refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+            {
+                ty
+            }
+            Type::Refined { refinement, .. }
+                if refinement == rigor_types::RefinementId::RBS_FALSEY =>
+            {
+                self.interner.bottom()
+            }
             Type::Nominal { .. } if self.falsey_nominal_type(ty) => self.interner.bottom(),
             Type::Union(members) => {
                 let narrowed = members
@@ -2839,6 +2849,16 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         match self.interner.get(ty).clone() {
             Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => ty,
             Type::Constant(_) => self.interner.bottom(),
+            Type::Refined { refinement, .. }
+                if refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+            {
+                self.interner.bottom()
+            }
+            Type::Refined { refinement, .. }
+                if refinement == rigor_types::RefinementId::RBS_FALSEY =>
+            {
+                ty
+            }
             Type::Nominal { .. } => {
                 if self.falsey_nominal_type(ty) {
                     ty

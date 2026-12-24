@@ -225,31 +225,28 @@ fn s2e_qualified_constant_path_resolves() {
     assert_eq!(ty_of_last_recv_call(U1), "Array");
 }
 
-/// DECLINE: an AMBIGUOUS path — two DIFFERENT qualified constants that the
-/// use site's lexical candidates both reach — resolves to nothing rather
-/// than guessing which one Ruby would pick.
+/// K5: `B::C::PR` inside `module A` walks `Module.nesting` innermost first,
+/// so `A::B::C::PR` wins over the top-level `B::C::PR` (oracle v0.4.8:
+/// `[:nested]`). An unknown path still declines.
 #[test]
 fn s2e_ambiguous_qualified_path_declines() {
-    // `B::C::PR` at a use site inside `module A` matches BOTH the top-level
-    // `B::C::PR` and `A::B::C::PR`.
     let src = b"module B\n  module C\n    PR = { top: 1 }.freeze\n  end\nend\n\nmodule A\n  module B\n    module C\n      PR = { nested: 1 }.freeze\n    end\n  end\n\n  class Use\n    def f\n      x = B::C::PR.keys\n    end\n  end\nend\n";
-    assert_eq!(ty_of_last_recv_call(src), "Dynamic[top]");
-    // An unknown path declines too.
+    assert_eq!(ty_of_last_recv_call(src), "Array");
     assert_eq!(
         ty_of_last_recv_call(b"def f\n  x = ::No::Such::CONST_ZZZ.keys\nend\n"),
         "Dynamic[top]"
     );
 }
 
-/// DECLINE (measured on the sweep): a resolved path whose constant is NOT
-/// lexically visible from the use site stays untyped, exactly like the bare
-/// spelling. Gitlab's `Gitlab::GitalyClient::DiffBlob::ATTRS` read from a
-/// SIBLING class `…::DiffBlobsStitcher` is the shape; the reference is
-/// silent there, and folding it was an oracle FP on the first cut.
+/// K5: a fully-qualified path is the as-written candidate the top-level
+/// rung (and the segment walk) consults. Same-file `G::Client::Blob::ATTRS`
+/// read from sibling `Stitcher` folds on oracle v0.4.8 (`{ a: 1 }`). The
+/// gitlab sweep row that must stay silent is a different shape (relative
+/// `DiffBlob::ATTRS` plus per-file / mutation gates), not this spelling.
 #[test]
 fn s2e_cross_namespace_path_declines() {
     let src = b"module G\n  module Client\n    class Blob\n      ATTRS = { a: 1 }.freeze\n    end\n\n    class Stitcher\n      def f\n        x = G::Client::Blob::ATTRS.keys\n      end\n    end\n  end\nend\n";
-    assert_eq!(ty_of_last_recv_call(src), "Dynamic[top]");
+    assert_eq!(ty_of_last_recv_call(src), "Array");
 }
 
 /// FIRE (rigor-rs#907): a NILABLE declared return on the object constant's

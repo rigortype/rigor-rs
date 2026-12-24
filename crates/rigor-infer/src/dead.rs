@@ -907,8 +907,10 @@ impl<'i> Typer<'i> {
                 args,
                 block_body,
                 span,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
-            } if args.is_empty() && block_body.is_empty() => {
+            } if block_body.is_empty() => {
                 let (qual, kind) = match self.call_self(ast, *span) {
                     CallSelf::Singleton(q) => (q, DefKind::Singleton),
                     CallSelf::Instance(q) => (q, DefKind::Instance),
@@ -916,9 +918,38 @@ impl<'i> Typer<'i> {
                     // no class table lookup.
                     CallSelf::Unmodelled => (String::new(), DefKind::Instance),
                 };
-                self.source
-                    .implicit_self_literal(self.index, &qual, kind, method)
-                    .or_else(|| self.file_def_literal(ast, method, *span, seen))
+                let arg_count = crate::source_index::positional_arg_count(
+                    *args_literal_empty_double_splat_tail,
+                    *args_unknown_correspondence,
+                    args.len(),
+                );
+                if let Some(answer) = self.source.implicit_self_answer_for(
+                    self.index,
+                    &qual,
+                    kind,
+                    method,
+                    arg_count,
+                    false,
+                ) {
+                    return match answer {
+                        crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
+                            Some(!matches!(scalar, Scalar::Nil | Scalar::Bool(false)))
+                        }
+                        crate::source_index::ImplicitSelfAnswer::Rbs(ret) => match ret {
+                            rigor_index::RbsConcreteReturn::Class(name) => Some(!matches!(
+                                name.strip_prefix("::").unwrap_or(name),
+                                "NilClass" | "FalseClass"
+                            )),
+                            rigor_index::RbsConcreteReturn::Literal(s) => {
+                                Some(!matches!(s, Scalar::Nil | Scalar::Bool(false)))
+                            }
+                            rigor_index::RbsConcreteReturn::Bool => None,
+                            rigor_index::RbsConcreteReturn::Truthy => Some(true),
+                            rigor_index::RbsConcreteReturn::Falsey => Some(false),
+                        },
+                    };
+                }
+                self.file_def_literal(ast, method, *span, seen)
             }
             // A `Const.m` no-arg call folds through the singleton literal-tail
             // table the call-dispatch tier-4c walk records (`def self.off? =
@@ -932,11 +963,21 @@ impl<'i> Typer<'i> {
                 args,
                 block_body,
                 span,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
             } if args.is_empty() && block_body.is_empty() => match ast.get(*recv) {
                 Node::ConstantRead { name, .. } => self
                     .source
-                    .const_singleton_literal(name, method)
+                    .const_singleton_literal_for_call(
+                        name,
+                        method,
+                        crate::source_index::positional_arg_count(
+                            *args_literal_empty_double_splat_tail,
+                            *args_unknown_correspondence,
+                            args.len(),
+                        ),
+                    )
                     .or_else(|| self.expr_scalar(ast, pred, seen)),
                 // `self.class.m` inside a `def` — `self.class` is the
                 // enclosing class object itself, so `self.class.off?`
@@ -955,7 +996,9 @@ impl<'i> Typer<'i> {
                     && matches!(ast.get(*r2), Node::SelfExpr { .. }) =>
                 {
                     match self.call_self(ast, *span) {
-                        CallSelf::Instance(q) => self.source.const_singleton_literal(&q, method),
+                        CallSelf::Instance(q) => self
+                            .source
+                            .const_singleton_literal_for_call(&q, method, Some(0)),
                         CallSelf::Singleton(_) | CallSelf::Unmodelled => None,
                     }
                     .or_else(|| self.expr_scalar(ast, pred, seen))
@@ -990,9 +1033,6 @@ impl<'i> Typer<'i> {
         site: Span,
         seen: &mut Vec<String>,
     ) -> Option<Scalar> {
-        if self.self_answers(ast, site, name) {
-            return None;
-        }
         // The LAST same-named `def` wins a call (Ruby re-definition), so a
         // shadowing second `def` never lets the first one's literal fold.
         // A receiver-bearing `def Foo.bar` / `def obj.x` files under
@@ -1005,7 +1045,8 @@ impl<'i> Typer<'i> {
         // O(calls × nodes) path (rigor-rs#980).
         //
         // [`ReachIndex`]: crate::reach_index::ReachIndex
-        self.reach_index(ast)
+        let tail = self
+            .reach_index(ast)
             .file_literal_def_candidates(name)
             .iter()
             .rev()
@@ -1027,8 +1068,13 @@ impl<'i> Typer<'i> {
                     return None;
                 }
                 body.last().copied()
-            })
-            .and_then(|tail| self.expr_scalar(ast, tail, seen))
+            })?;
+        // Only pay for the singleton-chain veto when this file actually has a
+        // candidate to fold — most implicit-self calls have none.
+        if self.self_answers(ast, site, name) {
+            return None;
+        }
+        self.expr_scalar(ast, tail, seen)
     }
 
     /// `self_type_answers?` (`expression_typer.rb:1541`) — whether the call
@@ -1118,10 +1164,14 @@ impl<'i> Typer<'i> {
         let mut frames: Vec<(String, bool)> = Vec::new();
         for n in chain.iter().rev() {
             match n {
-                Node::ClassDef { name, .. } | Node::ModuleDef { name, .. }
+                Node::ClassDef { name, rooted, .. } | Node::ModuleDef { name, rooted, .. }
                     if !name.is_empty() =>
                 {
-                    frames.push((name.clone(), false));
+                    // `class ::Foo` resets the lexical prefix (rigor-rs#1237).
+                    if *rooted {
+                        frames.clear();
+                    }
+                    frames.push((name.trim_start_matches("::").to_string(), false));
                 }
                 Node::Definition {
                     is_singleton_class: true,
@@ -1213,6 +1263,11 @@ impl<'i> Typer<'i> {
         self.source
             .project_declares_method_through_ancestors(self.file_key(), qual, name)
             || self.rbs_ancestor_answers(qual, name)
+            // Issue #2968 / #2994 — a class on the chain whose methods or
+            // mixins no table names (`attr_accessor(*N)`, `Struct.new(*F)`,
+            // `include(*MODS)`) may answer `name` ahead of the toplevel `def`.
+            || self.source.instance_open_names_on_chain(qual)
+            || self.source.unnamed_mixin_on_chain(qual)
     }
 
     /// `rbs_ancestor_answers?` — whether an RBS surface the enclosing class
@@ -1260,46 +1315,17 @@ impl<'i> Typer<'i> {
         false
     }
 
-    /// `singleton_self_answers?` — a `def self.name` (or `class <<` def) on
-    /// `qual`, on one of its `extend`ed modules' INSTANCE surface
-    /// (ScopeIndexer folds `extend` into the extender's own singleton
-    /// entries), or on a superclass reached through
-    /// `singleton_def_through_ancestors`'s SUPERCLASS-ONLY chain
-    /// (`mixins: false` — an `include`d module's `def self.x` is not
-    /// callable on the includer); plus the RBS arm, which is own-class
-    /// only (`rbs_declared_on_class?` on the `:singleton` definition).
+    /// `singleton_self_answers?` — whether `qual`'s class object answers
+    /// `name` through the reference's singleton discovery chain: its own
+    /// singleton defs and macros, the INSTANCE surface of its `extend`ed /
+    /// hook-extended modules (and their include/prepend closure), and the
+    /// written superclass chain; plus the RBS arm, which is own-class only
+    /// (`rbs_declared_on_class?` on the `:singleton` definition), and the
+    /// unnamed-mixin arm (issue #2994).
     fn singleton_answers(&self, qual: &str, name: &str) -> bool {
-        let mut current = qual.to_string();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut visited = 0usize;
-        loop {
-            if !seen.insert(current.clone()) {
-                break;
-            }
-            visited += 1;
-            // Past the walk cap the answer is "answers" — declining the
-            // fold is the uncertainty side, mirroring
-            // `discovered_method_through_ancestors?`.
-            if visited > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
-                return true;
-            }
-            if self
-                .source
-                .owner_defines(&current, name, DefKind::Singleton)
-            {
-                return true;
-            }
-            for ext in self.source.extended_names(&current) {
-                if self.source.owner_defines(&ext, name, DefKind::Instance) {
-                    return true;
-                }
-            }
-            let Some(next) = self.source.project_superclass(&current) else {
-                break;
-            };
-            current = next;
-        }
-        self.index.singleton_declared_own(qual, name)
+        self.source.singleton_def_may_be_declared(qual, name)
+            || self.index.singleton_declared_own(qual, name)
+            || self.source.singleton_unnamed_mixin_on_chain(qual)
     }
 
     /// The locals a folded-dead predicate narrows on the ARM's edge —
