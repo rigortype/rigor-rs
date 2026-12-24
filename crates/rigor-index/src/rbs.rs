@@ -10765,6 +10765,14 @@ impl InterfaceSurface {
 struct InterfaceMemo {
     surfaces: HashMap<&'static str, Option<Arc<InterfaceSurface>>>,
     visiting: HashSet<&'static str>,
+    /// Memo for a class/module self-type's `define_instance` validation when
+    /// the receiver context is empty (the common root module case, including
+    /// the implicit `Object` self-type of every module).
+    preimport_empty: HashMap<&'static str, bool>,
+    /// Modules whose self-type clauses already validated (their targets'
+    /// `build_instance` succeeds and any interface flattens), so a repeated
+    /// `define_instance` walk does not re-resolve them per path.
+    self_types_ok: HashSet<&'static str>,
 }
 
 /// One surface already folded into the receiver's `definition.methods` while
@@ -11841,12 +11849,18 @@ impl Builder {
         false
     }
 
-    /// rigor-rs#1278: the instance/singleton definitions whose build fails on
-    /// a project alias whose original no surface supplies. The reference
-    /// resolves an alias against the receiver's `definition.methods` first,
-    /// then the declaring module's self-types — so a module's own failure
-    /// stays, but an includer or extender that already holds the original
-    /// builds. Each definition is simulated in `define_instance` /
+    /// rigor-rs#1278 / #1375: the instance/singleton definitions whose build
+    /// fails on an alias original or an overloading-only method that no
+    /// visible surface supplies. Every loaded entry's own aliases and
+    /// overloading-only instance methods are checked (bundled core ones too —
+    /// a self-type such as `Integer` fails its `define_instance` pre-import),
+    /// and a module's implicit `Object` self-type is pre-imported exactly like
+    /// an explicit one (Object without BasicObject). Header references resolve
+    /// class/module aliases to their targets, never by leaf name. The
+    /// reference resolves an alias against the receiver's `definition.methods`
+    /// first, then the declaring module's self-types — so a module's own
+    /// failure stays, but an includer or extender that already holds the
+    /// original builds. Each definition is simulated in `define_instance` /
     /// `build_singleton0` order (superclass, module self-types, earlier
     /// mixins, own members, prepends; `Class` / `Module` for `extend`).
     fn alias_original_failures(
@@ -11854,35 +11868,40 @@ impl Builder {
         tracking: &DefinitionTracking,
         interface_memo: &mut InterfaceMemo,
     ) -> (HashSet<&'static str>, HashSet<&'static str>) {
-        if tracking.alias_decls.is_empty() && tracking.selftype_clauses.is_empty() {
-            return (HashSet::new(), HashSet::new());
-        }
-        // The self-type pre-import simulation resolves aliases and
-        // overloading-only methods declared by ANY loaded class/module (a
-        // bundled core self-type such as `Integer` fails on its own core
-        // aliases; a project self-type fails on its own), not only aliases the
-        // project itself wrote. `sing_aliases` stays project-scoped: only the
-        // project singleton-alias failures are simulated here.
-        let mut inst_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
-            HashMap::new();
-        let mut sing_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
-            HashMap::new();
-        for (&qual, entry) in &self.qualified {
-            if !entry.aliases.is_empty() {
-                let list = inst_aliases.entry(qual).or_default();
-                for (&new, &old) in &entry.aliases {
-                    list.push((new, old));
-                }
+        if tracking.alias_decls.is_empty() {
+            // With no project alias, the only reason to run the self-type
+            // pre-import simulation is a written self-type whose target
+            // carries an alias or overloading-only method (`module A :
+            // Integer` / `module A : U`). A self-type cycle of alias-free
+            // modules (e.g. stacked include diamonds) has nothing to validate.
+            let risky = tracking.selftype_clauses.keys().any(|&qual| {
+                self.qualified.get(qual).is_some_and(|entry| {
+                    entry.self_types_written.iter().any(|(w, ctx)| {
+                        let leaf = w.rsplit("::").next().unwrap_or(w);
+                        if leaf.starts_with('_') {
+                            return false;
+                        }
+                        self.resolve_header_ref(w, ctx).is_some_and(|t| {
+                            self.qualified.get(t).is_some_and(|te| {
+                                !te.aliases.is_empty() || !te.overload_only_instance.is_empty()
+                            })
+                        })
+                    })
+                })
+            });
+            if !risky {
+                return (HashSet::new(), HashSet::new());
             }
         }
+        // Instance aliases are read directly from each entry's merged
+        // `aliases` table (bundled core aliases included — a core self-type
+        // such as `Integer` fails on its own core alias); `sing_aliases` stays
+        // project-scoped: only project singleton-alias failures are simulated.
+        let mut sing_aliases: HashMap<&'static str, Vec<(&'static str, &'static str)>> =
+            HashMap::new();
         for &(qual, new, old, singleton) in &tracking.alias_decls {
             if singleton {
                 sing_aliases.entry(qual).or_default().push((new, old));
-            } else {
-                let list = inst_aliases.entry(qual).or_default();
-                if !list.contains(&(new, old)) {
-                    list.push((new, old));
-                }
             }
         }
 
@@ -12002,15 +12021,11 @@ impl Builder {
         // Modules whose `define_instance` surface contains an alias or an
         // overloading-only instance method: every other mixin contributes one
         // opaque provider and is not walked.
-        let mut define_alias_set: HashSet<&'static str> = inst_aliases
-            .keys()
-            .copied()
-            .chain(
-                self.qualified
-                    .iter()
-                    .filter(|(_, e)| !e.overload_only_instance.is_empty())
-                    .map(|(&q, _)| q),
-            )
+        let mut define_alias_set: HashSet<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(_, e)| !e.aliases.is_empty() || !e.overload_only_instance.is_empty())
+            .map(|(&q, _)| q)
             .collect();
         let mut define_queue: std::collections::VecDeque<&'static str> =
             define_alias_set.iter().copied().collect();
@@ -12028,7 +12043,6 @@ impl Builder {
         for &q in &affected_instance {
             if self.instance_alias_fails(
                 q,
-                &inst_aliases,
                 &affected_instance,
                 &define_alias_set,
                 &mut inst_memo,
@@ -12041,7 +12055,6 @@ impl Builder {
         for &q in &affected_singleton {
             if self.singleton_alias_fails(
                 q,
-                &inst_aliases,
                 &sing_aliases,
                 &affected_instance,
                 &affected_singleton,
@@ -12062,7 +12075,6 @@ impl Builder {
     fn instance_alias_fails(
         &self,
         root: &'static str,
-        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         affected: &HashSet<&'static str>,
         define_aliases: &HashSet<&'static str>,
         memo: &mut HashMap<&'static str, bool>,
@@ -12071,7 +12083,6 @@ impl Builder {
         let mut stack = HashSet::new();
         self.instance_alias_fails_rec(
             root,
-            aliases,
             affected,
             define_aliases,
             memo,
@@ -12084,7 +12095,6 @@ impl Builder {
     fn instance_alias_fails_rec(
         &self,
         root: &'static str,
-        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         affected: &HashSet<&'static str>,
         define_aliases: &HashSet<&'static str>,
         memo: &mut HashMap<&'static str, bool>,
@@ -12120,7 +12130,6 @@ impl Builder {
                     }
                     if self.instance_alias_fails_rec(
                         sup,
-                        aliases,
                         affected,
                         define_aliases,
                         memo,
@@ -12136,7 +12145,6 @@ impl Builder {
                     Some((&object, _)) => {
                         if self.instance_alias_fails_rec(
                             object,
-                            aliases,
                             affected,
                             define_aliases,
                             memo,
@@ -12163,7 +12171,6 @@ impl Builder {
                             }
                             if self.instance_alias_fails_rec(
                                 t,
-                                aliases,
                                 affected,
                                 define_aliases,
                                 memo,
@@ -12182,7 +12189,6 @@ impl Builder {
                 root,
                 &mut ctx,
                 true,
-                aliases,
                 affected,
                 define_aliases,
                 memo,
@@ -12196,18 +12202,19 @@ impl Builder {
         result
     }
 
-    /// Simulate one `define_instance` contribution (rigor-rs#1278): process
-    /// included modules in declaration order, check this module's own aliases
-    /// against its own members + the accumulated receiver surface + its
-    /// self-type fallback, then prepended modules. Returns `true` when an
-    /// alias original is unresolved.
+    /// Simulate one `define_instance` contribution (rigor-rs#1278 / #1375):
+    /// process included modules in declaration order, check this module's own
+    /// aliases against its own members + the accumulated receiver surface +
+    /// its self-type fallback, check its overloading-only instance methods
+    /// against the accumulated surface (never its superclass), then prepended
+    /// modules. Returns `true` when an alias original is unresolved or an
+    /// overloading-only method has no base.
     #[allow(clippy::too_many_arguments)]
     fn define_instance_alias_fails(
         &self,
         qual: &'static str,
         ctx: &mut Vec<AliasProvider>,
         is_root: bool,
-        aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         affected: &HashSet<&'static str>,
         define_aliases: &HashSet<&'static str>,
         inst_memo: &mut HashMap<&'static str, bool>,
@@ -12216,13 +12223,12 @@ impl Builder {
         path: &mut HashSet<&'static str>,
     ) -> bool {
         if let Some(entry) = self.qualified.get(qual) {
-            if entry.is_module {
+            if entry.is_module && !interface_memo.self_types_ok.contains(qual) {
                 if entry.self_types_written.is_empty() {
                     match self.qualified.get_key_value("Object") {
                         Some((&object, _)) => {
                             if self.instance_alias_fails_rec(
                                 object,
-                                aliases,
                                 affected,
                                 define_aliases,
                                 inst_memo,
@@ -12252,7 +12258,6 @@ impl Builder {
                             Some(t) if self.qualified.contains_key(t) => {
                                 if self.instance_alias_fails_rec(
                                     t,
-                                    aliases,
                                     affected,
                                     define_aliases,
                                     inst_memo,
@@ -12266,9 +12271,10 @@ impl Builder {
                         }
                     }
                 }
+                interface_memo.self_types_ok.insert(qual);
             }
         }
-        if !define_aliases.contains(qual) && !affected.contains(qual) {
+        if !affected.contains(qual) && !define_aliases.contains(qual) {
             ctx.push(AliasProvider::DefineInstance(qual));
             return false;
         }
@@ -12320,20 +12326,48 @@ impl Builder {
                         // an included module) declares cannot resolve
                         // through `Object` here even though the self-type
                         // builds on its own.
-                        if self.define_instance_alias_fails(
-                            t,
-                            ctx,
-                            false,
-                            aliases,
-                            affected,
-                            define_aliases,
-                            inst_memo,
-                            interface_memo,
-                            stack,
-                            path,
-                        ) {
+                        let empty_ctx = ctx.is_empty();
+                        let failed = if empty_ctx {
+                            if let Some(&failed) = interface_memo.preimport_empty.get(t) {
+                                failed
+                            } else {
+                                let mut tmp_ctx = Vec::new();
+                                let mut tmp_path = HashSet::new();
+                                let failed = self.define_instance_alias_fails(
+                                    t,
+                                    &mut tmp_ctx,
+                                    false,
+                                                affected,
+                                    define_aliases,
+                                    inst_memo,
+                                    interface_memo,
+                                    stack,
+                                    &mut tmp_path,
+                                );
+                                interface_memo.preimport_empty.insert(t, failed);
+                                failed
+                            }
+                        } else {
+                            self.define_instance_alias_fails(
+                                t,
+                                ctx,
+                                false,
+                                        affected,
+                                define_aliases,
+                                inst_memo,
+                                interface_memo,
+                                stack,
+                                path,
+                            )
+                        };
+                        if failed {
                             path.remove(qual);
                             return true;
+                        }
+                        if empty_ctx {
+                            // Same surface as the walked contribution, without
+                            // re-walking it per receiver root.
+                            ctx.push(AliasProvider::DefineInstance(t));
                         }
                     }
                     _ => {
@@ -12352,7 +12386,6 @@ impl Builder {
                         t,
                         ctx,
                         false,
-                        aliases,
                         affected,
                         define_aliases,
                         inst_memo,
@@ -12373,36 +12406,32 @@ impl Builder {
                 }
             }
         }
-        if let Some(list) = aliases.get(qual) {
-            for &(new_name, old) in list {
-                let own = self.own_instance_member_contains(qual, old, Some(new_name));
-                let via_interface = !own
-                    && own_interfaces
-                        .iter()
-                        .any(|&t| self.interface_surface_contains(t, old, interface_memo));
-                let via_self = !own
-                    && !via_interface
-                    && self.module_self_type_fallback_contains(qual, old, interface_memo);
-                let via_ctx = !own
-                    && !via_interface
-                    && !via_self
-                    && self.alias_ctx_contains(ctx, old, interface_memo);
-                if !own && !via_interface && !via_ctx && !via_self {
-                    path.remove(qual);
-                    return true;
-                }
+        for (&new_name, &old) in &entry.aliases {
+            let own = self.own_instance_member_contains(qual, old, Some(new_name));
+            let via_interface = !own
+                && own_interfaces
+                    .iter()
+                    .any(|&t| self.interface_surface_contains(t, old, interface_memo));
+            let via_self = !own
+                && !via_interface
+                && self.module_self_type_fallback_contains(qual, old, interface_memo);
+            let via_ctx = !own
+                && !via_interface
+                && !via_self
+                && self.alias_ctx_contains(ctx, old, interface_memo);
+            if !own && !via_interface && !via_ctx && !via_self {
+                path.remove(qual);
+                return true;
             }
         }
-        if let Some(entry) = self.qualified.get(qual) {
-            for &name in &entry.overload_only_instance {
-                // `define_method`'s overloading-only arm raises
-                // `InvalidOverloadMethodError` unless the base method is
-                // already in this definition or this import's `new_methods`
-                // (never the declaring class's superclass).
-                if !self.alias_ctx_contains(ctx, name, interface_memo) {
-                    path.remove(qual);
-                    return true;
-                }
+        for &name in &entry.overload_only_instance {
+            // `define_method`'s overloading-only arm raises
+            // `InvalidOverloadMethodError` unless the base method is already
+            // in this definition or this import's `new_methods` (never the
+            // declaring class's superclass).
+            if !self.alias_ctx_contains(ctx, name, interface_memo) {
+                path.remove(qual);
+                return true;
             }
         }
         ctx.push(AliasProvider::Own(qual));
@@ -12416,7 +12445,6 @@ impl Builder {
                         t,
                         ctx,
                         false,
-                        aliases,
                         affected,
                         define_aliases,
                         inst_memo,
@@ -12797,7 +12825,6 @@ impl Builder {
     fn singleton_alias_fails(
         &self,
         root: &'static str,
-        inst_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         sing_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         affected_instance: &HashSet<&'static str>,
         affected_singleton: &HashSet<&'static str>,
@@ -12809,7 +12836,6 @@ impl Builder {
         let mut stack = HashSet::new();
         self.singleton_alias_fails_rec(
             root,
-            inst_aliases,
             sing_aliases,
             affected_instance,
             affected_singleton,
@@ -12825,7 +12851,6 @@ impl Builder {
     fn singleton_alias_fails_rec(
         &self,
         root: &'static str,
-        inst_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         sing_aliases: &HashMap<&'static str, Vec<(&'static str, &'static str)>>,
         affected_instance: &HashSet<&'static str>,
         affected_singleton: &HashSet<&'static str>,
@@ -12847,7 +12872,6 @@ impl Builder {
         let result = (|| {
             if self.instance_alias_fails_rec(
                 root,
-                inst_aliases,
                 affected_instance,
                 define_aliases,
                 inst_memo,
@@ -12862,8 +12886,7 @@ impl Builder {
                 if root == "BasicObject" {
                     if self.instance_alias_fails_rec(
                         "Class",
-                        inst_aliases,
-                        affected_instance,
+                                affected_instance,
                         define_aliases,
                         inst_memo,
                         stack,
@@ -12888,8 +12911,7 @@ impl Builder {
                     }
                     if self.singleton_alias_fails_rec(
                         sup,
-                        inst_aliases,
-                        sing_aliases,
+                                sing_aliases,
                         affected_instance,
                         affected_singleton,
                         define_aliases,
@@ -12908,8 +12930,7 @@ impl Builder {
                 }
                 if self.instance_alias_fails_rec(
                     "Module",
-                    inst_aliases,
-                    affected_instance,
+                        affected_instance,
                     define_aliases,
                     inst_memo,
                     stack,
@@ -12929,8 +12950,7 @@ impl Builder {
                             t,
                             &mut ctx,
                             false,
-                            inst_aliases,
-                            affected_instance,
+                                        affected_instance,
                             define_aliases,
                             inst_memo,
                             interface_memo,
@@ -13039,7 +13059,13 @@ impl Builder {
     /// leaves it: lexical scopes innermost→root, chasing class/module aliases
     /// to their canonical target (`class U2 = U` ⇒ `U`). Never resolves an
     /// alias by its leaf name; a failed alias normalization returns `None`.
+    #[inline]
     fn resolve_header_ref(&self, written: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        // Fast path: with no class/module aliases loaded, the lexical walk
+        // cannot chase an alias and the cheaper lookup is equivalent.
+        if self.class_alias_targets.is_empty() {
+            return self.resolve_type_name_rbs(written, ctx);
+        }
         resolve_lexical_name(written, ctx, self)
     }
 
