@@ -927,7 +927,7 @@ pub(crate) fn check_argument_type_mismatch(
             } else {
                 index.singleton_method_overloads(name, method)?
             };
-            (name.to_string(), ov.to_vec())
+            (name.to_string(), ov)
         } else {
             let name = concrete_class_name(interner, index, source, recv_ty)?;
             let qualified = is_qualified(&name);
