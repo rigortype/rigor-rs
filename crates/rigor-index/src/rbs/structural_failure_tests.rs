@@ -1583,6 +1583,220 @@ fn namespaced_core_module_merge_keeps_core_witnesses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1319: a namespaced same-leaf `Comparable` / `Object` / `Kernel` /
+/// `BasicObject` / `Enumerable` that DEFINES a method (or includes a loaded
+/// module defining one) must not leak that method into core receivers through
+/// the merged short-key chain. The qualified walk resolves the core class's
+/// own written ancestors, so both the short and qualified witnesses fire while
+/// the namespaced entries keep their own method.
+#[test]
+fn namespaced_core_module_method_definition_does_not_leak() {
+    let (idx, dir) = load(
+        "namespaced_core_method_leak",
+        "module AppA\n  module Comparable\n    def zork: () -> Integer\n  end\nend\n\
+         module AppB\n  module Object\n    def zork: () -> Integer\n  end\nend\n\
+         module AppC\n  module Kernel\n    def zork: () -> Integer\n  end\nend\n\
+         module AppD\n  module BasicObject\n    def zork: () -> Integer\n  end\nend\n\
+         module AppE\n  module Enumerable\n    def zork: () -> Integer\n  end\nend\n\
+         module AppF\n  module Helper\n    def zork: () -> Integer\n  end\n  module Comparable\n    include Helper\n  end\nend\n\
+         module AppG\n  class String\n    def zork: () -> Integer\n  end\nend\n\
+         class PlainControl\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "NilClass",
+        "Comparable",
+        "Object",
+        "Kernel",
+        "BasicObject",
+        "Enumerable",
+    ] {
+        assert!(
+            !idx.class_has_method(class, "zork"),
+            "{class}: short-key witness must fire"
+        );
+        assert!(
+            !idx.qualified_class_has_method(class, "zork"),
+            "{class}: qualified witness must fire"
+        );
+    }
+    // The namespaced entries keep their own method (own def or loaded include).
+    for q in [
+        "AppA::Comparable",
+        "AppB::Object",
+        "AppC::Kernel",
+        "AppD::BasicObject",
+        "AppE::Enumerable",
+        "AppF::Comparable",
+        "AppG::String",
+    ] {
+        assert!(
+            idx.qualified_class_has_method(q, "zork"),
+            "{q}.zork must stay present"
+        );
+    }
+    // Must-still-fire controls: real core methods stay present and a buildable
+    // project class still witnesses absence.
+    for (class, method) in [
+        ("String", "upcase"),
+        ("Integer", "to_s"),
+        ("Array", "each"),
+        ("Comparable", "<"),
+        ("Object", "frozen?"),
+        ("Kernel", "tap"),
+    ] {
+        assert!(
+            idx.class_has_method(class, method),
+            "{class}#{method} must stay present"
+        );
+        assert!(
+            idx.qualified_class_has_method(class, method),
+            "qualified {class}#{method} must stay present"
+        );
+    }
+    assert!(!idx.class_has_method("PlainControl", "zork"));
+    assert!(!idx.qualified_class_has_method("PlainControl", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1333: the return-lookup family routes a core receiver through the
+/// qualified registry whenever one exists (as `class_has_method` does since
+/// #1308/#1319), so a namespaced same-leaf twin (`AppK::Kernel#zork`,
+/// `AppS::String#zork_str`, `AppO::Object#zork_obj`,
+/// `AppC::Comparable#zork_cmp`) must not leak its return, nil bit, tuple
+/// shape, block return, block-free return, void mark, arity or singleton
+/// return into core receivers through the merged short-key chain.
+#[test]
+fn namespaced_core_twin_return_lookups_do_not_leak() {
+    let (idx, dir) = load(
+        "namespaced_core_return_leak",
+        "module AppK\n  module Kernel\n    def zork: () -> Integer\n    def zork_nil: () -> String?\n    def zork_tuple: () -> [Integer, String]\n    def zork_block: () { () -> Integer } -> String\n    def zork_void: () -> void\n    def zork_arity: (Integer, String) -> Integer\n    def zork_bf: (String) -> Integer\n               | (String) { (String) -> void } -> nil\n  end\nend\n\
+         module AppS\n  class String\n    def zork_str: () -> Integer\n    def self.zork_s: () -> Integer\n    def self.zork_snil: () -> String?\n    def self.zork_stuple: () -> [Integer, Integer]\n    def self.zork_svoid: () -> void\n  end\nend\n\
+         module AppO\n  class Object\n    def zork_obj: () -> Integer\n    def self.zork_os: () -> Integer\n  end\nend\n\
+         module AppC\n  module Comparable\n    def zork_cmp: () -> Integer\n  end\nend\n\
+         class ZzVoidControl\n  def v: () -> void\n  def self.sv: () -> void\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "NilClass",
+        "Comparable",
+        "Object",
+        "Kernel",
+        "BasicObject",
+    ] {
+        assert_eq!(idx.method_return(class, "zork"), None, "{class}: zork return leaked");
+        assert_eq!(
+            idx.method_return(class, "zork_obj"),
+            None,
+            "{class}: AppO::Object return leaked"
+        );
+        assert_eq!(
+            idx.method_return_nilable(class, "zork_nil"),
+            None,
+            "{class}: nilable return leaked"
+        );
+        assert_eq!(
+            idx.method_tuple_return(class, "zork_tuple"),
+            None,
+            "{class}: tuple return leaked"
+        );
+        assert_eq!(
+            idx.method_return_with_block(class, "zork_block"),
+            None,
+            "{class}: block return leaked"
+        );
+        assert_eq!(
+            idx.method_return_block_free(class, "zork_bf"),
+            None,
+            "{class}: block-free return leaked"
+        );
+        assert!(
+            !idx.method_return_is_void(class, "zork_void"),
+            "{class}: void mark leaked"
+        );
+        assert_eq!(
+            idx.method_arity(class, "zork_arity"),
+            None,
+            "{class}: arity leaked"
+        );
+    }
+    for class in ["Integer", "String", "Array", "NilClass", "Comparable", "Kernel"] {
+        assert_eq!(
+            idx.method_return(class, "zork_cmp"),
+            None,
+            "{class}: AppC::Comparable return leaked"
+        );
+    }
+    // The namespaced `AppS::String` twin leaks only into the short `String`
+    // leaf, so check that core receiver directly.
+    assert_eq!(idx.method_return("String", "zork_str"), None);
+    assert_eq!(idx.singleton_method_return("String", "zork_s"), None);
+    assert_eq!(
+        idx.receiver_singleton_method_return_nilable("String", "zork_snil"),
+        None
+    );
+    assert_eq!(idx.singleton_method_tuple_return("String", "zork_stuple"), None);
+    assert!(!idx.singleton_method_is_void("String", "zork_svoid"));
+    assert_eq!(idx.singleton_method_return("Object", "zork_os"), None);
+    // Receiver-aware routes prefer the qualified entry for core names too.
+    assert_eq!(idx.receiver_method_return("String", "zork"), None);
+    assert_eq!(idx.receiver_method_tuple_return("String", "zork_tuple"), None);
+
+    // The namespaced entries keep their own returns, shapes and marks.
+    assert_eq!(idx.method_return("AppK::Kernel", "zork"), Some("Integer"));
+    assert_eq!(
+        idx.method_return_nilable("AppK::Kernel", "zork_nil"),
+        Some(("String", true))
+    );
+    assert!(idx.method_tuple_return("AppK::Kernel", "zork_tuple").is_some());
+    assert_eq!(
+        idx.method_return_with_block("AppK::Kernel", "zork_block"),
+        Some("String")
+    );
+    assert_eq!(
+        idx.method_return_block_free("AppK::Kernel", "zork_bf"),
+        Some("Integer")
+    );
+    assert!(idx.method_return_is_void("AppK::Kernel", "zork_void"));
+    assert_eq!(idx.method_arity("AppK::Kernel", "zork_arity"), Some((2, Some(2))));
+    assert_eq!(idx.method_return("AppS::String", "zork_str"), Some("Integer"));
+    assert_eq!(idx.singleton_method_return("AppS::String", "zork_s"), Some("Integer"));
+    assert_eq!(
+        idx.receiver_singleton_method_return_nilable("AppS::String", "zork_snil"),
+        Some(("AppS::String", true))
+    );
+    assert!(idx.singleton_method_tuple_return("AppS::String", "zork_stuple").is_some());
+    assert!(idx.singleton_method_is_void("AppS::String", "zork_svoid"));
+    assert_eq!(idx.method_return("AppO::Object", "zork_obj"), Some("Integer"));
+    assert_eq!(idx.method_return("AppC::Comparable", "zork_cmp"), Some("Integer"));
+
+    // Must-still-fire controls: real core returns and the project void control
+    // resolve through the same qualified routing.
+    assert_eq!(idx.method_return("String", "upcase"), Some("String"));
+    assert_eq!(idx.method_return("Hash", "compact"), Some("Hash"));
+    assert_eq!(
+        idx.method_return_nilable("String", "byteslice"),
+        Some(("String", true))
+    );
+    assert!(idx.method_tuple_return("String", "partition").is_some());
+    assert_eq!(idx.method_return_with_block("Array", "map"), Some("Array"));
+    assert_eq!(idx.method_return_block_free("String", "split"), Some("Array"));
+    assert_eq!(idx.singleton_method_return("Time", "now"), Some("Time"));
+    assert_eq!(
+        idx.singleton_method_return_block_free("Dir", "glob"),
+        Some("Array")
+    );
+    assert_eq!(idx.method_arity("Integer", "+"), Some((1, Some(1))));
+    assert!(idx.method_return_is_void("ZzVoidControl", "v"));
+    assert!(idx.singleton_method_is_void("ZzVoidControl", "sv"));
+    assert!(!idx.method_return_is_void("String", "upcase"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1293: an instance `alias` declared in a module whose original
 /// comes from the module's self-type (`module A : K; alias ya y; end`) is
 /// imported into an includer/prepender by RBS's `define_instance`, so

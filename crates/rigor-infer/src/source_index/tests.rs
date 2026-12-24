@@ -2779,6 +2779,158 @@ fn residual_hook_evidence_forms_issue_1315() {
 }
 
 #[test]
+fn project_sig_module_hook_evidence_issue_1324() {
+    // rigor-rs#1324: a module declared only in project `sig/` has no
+    // override-table row, so a hook defined on it in Ruby must still count
+    // as hook evidence on the external candidate (`external_may_answer?`'s
+    // `open_extend?` arm), as on the reference. A candidate with its own
+    // source `def`s is a project entry on the reference chain and keeps
+    // firing, as does a non-hook def and a hook on another module.
+    let dir = std::env::temp_dir().join(format!("rigor-source-sig1324-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp sig dir");
+    std::fs::write(dir.join("q.rbs"), "module Q\nend\n").expect("write sig");
+    let core = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+
+    let rows: &[(&str, &[u8])] = &[
+        (
+            "top-level def Q.included",
+            b"def Q.included(b); end\nclass Integer; include Q; end\n",
+        ),
+        (
+            "def Q.included inside class Integer",
+            b"class Integer; def Q.included(b); end; include Q; end\n",
+        ),
+        (
+            "Q.define_singleton_method(:included)",
+            b"Q.define_singleton_method(:included) { |b| }\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.singleton_class.class_eval def included",
+            b"Q.singleton_class.class_eval { def included(b); end }\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.singleton_class.class_eval def self.included",
+            b"Q.singleton_class.class_eval { def self.included(b); end }\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.singleton_class.define_method(:included)",
+            b"Q.singleton_class.define_method(:included) { |b| }\nclass Integer; include Q; end\n",
+        ),
+    ];
+    for (label, src) in rows {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance surface must open for {label}"
+        );
+    }
+
+    let controls: &[(&str, &[u8])] = &[
+        ("no hook", b"class Integer; include Q; end\n"),
+        (
+            "non-hook def Q.foo",
+            b"def Q.foo(b); end\nclass Integer; include Q; end\n",
+        ),
+        (
+            "hook on another module",
+            b"module R; end\ndef R.included(b); end\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.define_method(:included) is a project entry",
+            b"Q.define_method(:included) { |b| }\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.instance_eval def self.included is a project entry",
+            b"Q.instance_eval { def self.included(b); end }\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.instance_eval def included is a project entry",
+            b"Q.instance_eval { def included(b); end }\nclass Integer; include Q; end\n",
+        ),
+        (
+            "class << Q def included is a project entry",
+            b"class << Q\n  def included(b); end\nend\nclass Integer; include Q; end\n",
+        ),
+        (
+            "Q.class_eval def included is a project entry",
+            b"Q.class_eval { def included(b); end }\nclass Integer; include Q; end\n",
+        ),
+    ];
+    for (label, src) in controls {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            !idx.core_ancestor_may_answer(&core, "Integer", "zzz"),
+            "instance control must keep firing: {label}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_sig_module_hook_evidence_singleton_issue_1324() {
+    // rigor-rs#1324 review: `external_may_answer` is shared with the
+    // singleton (`extend`) side. A module whose only project fact is an
+    // override row (a Concern body, a foreign `def Q.extended`) is still an
+    // external candidate on the reference chain and must keep its open
+    // surface there too.
+    let dir = std::env::temp_dir().join(format!(
+        "rigor-source-sig1324-singleton-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp sig dir");
+    std::fs::write(dir.join("q.rbs"), "module Q\nend\n").expect("write sig");
+    let core = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+
+    let silent: &[(&str, &[u8])] = &[
+        (
+            "Concern module extended onto a core class",
+            b"module Q\n  extend ActiveSupport::Concern\nend\nclass Integer\n  extend Q\nend\n",
+        ),
+        (
+            "def Q.extended with sig Q",
+            b"module Q; end\ndef Q.extended(b); end\nInteger.extend(Q)\n",
+        ),
+    ];
+    for (label, src) in silent {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            idx.core_singleton_mixin_may_answer(&core, "Integer", "zzz"),
+            "singleton surface must open for {label}"
+        );
+    }
+
+    // The no-sig row: a bundled module reopened with a hook but no project
+    // `sig/` entry.
+    let no_sig_core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"module Comparable; end\ndef Comparable.extended(b); end\nInteger.extend(Comparable)\n",
+        &no_sig_core,
+    );
+    assert!(
+        idx.core_singleton_mixin_may_answer(&no_sig_core, "Integer", "zzz"),
+        "singleton surface must open for a bundled module with an extended hook"
+    );
+
+    let controls: &[(&str, &[u8])] = &[
+        ("extend Q no hook", b"module Q; end\nInteger.extend(Q)\n"),
+        (
+            "sig-only def Q.foo on extend",
+            b"def Q.foo(b); end\nInteger.extend(Q)\n",
+        ),
+    ];
+    for (label, src) in controls {
+        let (_a, idx) = build_one(src, &core);
+        assert!(
+            !idx.core_singleton_mixin_may_answer(&core, "Integer", "zzz"),
+            "singleton control must keep firing: {label}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn singleton_mixin_chain_limit_counts_the_root_entry() {
     // `extends_answer?`'s singleton chain roots at the class object itself:
     // `Comparable`'s singleton entry plus 100 modules truncates.

@@ -3016,12 +3016,22 @@ impl CoreData {
     /// qualified entry (`qualified["Status"]` = the project's own surface, NOT
     /// the short-key merge of project `Status` + stdlib `Process::Status`). The
     /// LEAF's own methods + instance aliases come from the qualified entry; its
-    /// ANCESTORS (superclass / includes — stored short, but ancestors are
-    /// top-level/global names) resolve through the existing short-key chain
-    /// walk, so `Object`/`Kernel`/`BasicObject` are found. A class with no
-    /// declared superclass defaults to `Object` (mirroring [`Self::finish`],
-    /// which defaults only the short map). Absence is witnessed ONLY when the
-    /// whole chain is loaded (conservative-complete, never a false positive).
+    /// ANCESTORS resolve AS WRITTEN against their recorded lexical context
+    /// through [`Self::qualified_ancestors`] / [`Self::resolve_written_ref`]
+    /// (`collect_qualified`), so `Object`/`Kernel`/`BasicObject` are found and
+    /// a namespaced same-leaf twin never leaks in. Absence is witnessed ONLY
+    /// when the whole chain is loaded (conservative-complete, never a false
+    /// positive).
+    ///
+    /// rigor-rs#1319: there is deliberately NO short-key ancestor fallback.
+    /// The short `classes` map merges every same-leaf declaration, so a
+    /// namespaced `App::Comparable` / `App::Object` / `App::Kernel` /
+    /// `App::BasicObject` / `App::Enumerable` that DEFINES a method (or
+    /// includes a loaded module defining one) leaks it into core receivers
+    /// through the short chain even though the qualified chain resolves the
+    /// core class's own written ancestors. The qualified walk is the faithful
+    /// surface: every declaration populates the written fields, and a link it
+    /// cannot resolve already reads as present (`!qcomplete`).
     pub fn qualified_class_has_method(&self, qname: &str, method: &str) -> bool {
         let Some((&qkey, entry)) = self.qualified.get_key_value(qname) else {
             return true; // unknown ⇒ silent
@@ -3037,56 +3047,16 @@ impl CoreData {
         if entry.methods.contains_key(method) || Self::instance_alias_resolves(entry, method) {
             return true;
         }
-        // Ancestors: walk each include + the superclass through the SHORT-key
-        // chain (ancestors are global names). A class's implicit `Object`
-        // superclass is defaulted here (the qualified map is not Object-defaulted
-        // in `finish`).
-        let mut order: Vec<&'static str> = Vec::new();
-        let mut seen: HashSet<&'static str> = HashSet::new();
-        let mut _short_complete = true;
-        for pre in &entry.prepends {
-            self.collect(pre, &mut order, &mut seen, &mut _short_complete, false);
-        }
-        for inc in &entry.includes {
-            self.collect(inc, &mut order, &mut seen, &mut _short_complete, false);
-        }
-        // A MODULE gets `Object` here too. RBS gives a module declaration an
-        // implicit self-type of `::Object` when it declares none, so a value
-        // that satisfies `is_a?(Digest::Instance)` carries Object's surface —
-        // oracle-verified 2026-08-08: the reference is SILENT on
-        // `Digest::Instance#frozen?` while it FIRES on a typo (probe q5). The
-        // pre-S1 `!entry.is_module` guard made every Object method on a module
-        // guard target read as proven-absent, which S2 would have turned into a
-        // live false positive.
-        let sup = entry.superclass.or({
-            if qname != "BasicObject" {
-                Some("Object")
-            } else {
-                None
-            }
-        });
-        if let Some(s) = sup {
-            self.collect(s, &mut order, &mut seen, &mut _short_complete, false);
-        }
-        if self.lookup_on_chain(&order, method).is_some() || self.attr_on_chain(&order, method) {
-            return true;
-        }
-        // S1 (2026-08-08): the SHORT-key ancestor walk above under-reports
-        // inherited methods for a namespaced entry, because a nested
-        // superclass/include is stored LEAF-only and the leaf may be the wrong
-        // class or a merged composite. Measured "proven absent" while the
-        // reference is SILENT: `Digest::SHA256#hexdigest` / `#digest`
-        // (`Digest::Base → Digest::Class → include Digest::Instance`, whose
-        // leaves `Base`/`Class` are both ambiguous), probes v1/v2/v3/p7b.
-        //
-        // The PR #64 machinery already resolves those references AS WRITTEN
-        // against their recorded lexical context (`collect_qualified` →
-        // `resolve_written_ref`), so consult that chain too. It is an
-        // additional PRESENT source, never a new absence witness: the
-        // short-key result above is left untouched, and a walk that could not
-        // resolve every link (`complete == false`) reads as PRESENT — the safe
-        // direction for an absence witness, and exactly the spec's
-        // "residual ambiguity ⇒ treat the method as present" rule.
+        // S1 (2026-08-08): the as-written ancestor walk. The PR #64 machinery
+        // resolves every superclass/include/self-type reference AS WRITTEN
+        // against its recorded lexical context (`collect_qualified` →
+        // `resolve_written_ref`). Measured "proven absent" while the reference
+        // is SILENT before this existed: `Digest::SHA256#hexdigest` /
+        // `#digest` (`Digest::Base → Digest::Class → include Digest::Instance`,
+        // whose leaves `Base`/`Class` are both ambiguous), probes v1/v2/v3/p7b.
+        // A walk that could not resolve every link (`complete == false`) reads
+        // as PRESENT — the safe direction for an absence witness, and exactly
+        // the spec's "residual ambiguity ⇒ treat the method as present" rule.
         let (qchain, qcomplete) = self.qualified_ancestors(qname);
         if !qcomplete
             || self.qualified_lookup_on_chain(&qchain, method, 0).is_some()
@@ -3120,10 +3090,8 @@ impl CoreData {
         }
         // Absent across the leaf + its resolvable ancestry. The qualified
         // chain's completeness is the reference's build condition and was
-        // checked above (`!qcomplete` returns present). The short-key order is
-        // only a positive fallback and must not gate absence: a namespaced
-        // same-leaf mixin/superclass can truncate it while the qualified class
-        // builds cleanly (rigor-rs#1308).
+        // checked above (`!qcomplete` returns present); the short-key merge is
+        // never consulted (rigor-rs#1308, rigor-rs#1319).
         false
     }
 
@@ -3588,11 +3556,14 @@ impl CoreData {
         if self.instance_receiver_failed(class_name) {
             return None;
         }
-        // ADR-0042 Slice 5: a namespaced receiver (absent from the short map,
-        // present in the qualified registry) routes to qualified resolution; a
-        // top-level name never takes this branch (its qualified key IS its
-        // short key), so short-key behavior is byte-identical.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: route through the qualified registry whenever this
+        // exact name has a qualified entry, mirroring `class_has_method`
+        // (rigor-rs#1308/#1319). The short `classes` map merges every
+        // same-leaf declaration, so a namespaced core twin (`App::Kernel`,
+        // `App::Object`, `App::String`, `App::Comparable`) would otherwise
+        // leak its return into core receivers. The short path remains only
+        // for a short key with no qualified twin.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_core(class_name, method).map(|(r, _)| r);
         }
         let ret = self
@@ -3606,7 +3577,9 @@ impl CoreData {
     /// and [`Self::method_return_nilable`] (rigor-rs#658: a receiver chain's
     /// `type_call` asked the same `("Array", "push")` query per level). A
     /// class the short map does not hold computes the plain walk (its chain
-    /// declines at once) — the qualified branch sits ABOVE every caller.
+    /// declines at once) — the qualified branch sits ABOVE every caller and
+    /// fires whenever `class_name` has a qualified entry (rigor-rs#1333), so
+    /// this short walk serves only a short key with no qualified twin.
     fn chain_method_lookup(
         &self,
         class_name: &str,
@@ -3663,8 +3636,9 @@ impl CoreData {
         if self.instance_receiver_failed(class_name) {
             return None;
         }
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a tuple shape.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_tuple_return(class_name, method);
         }
         let target = match self.classes.get_key_value(class_name) {
@@ -3686,8 +3660,10 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a singleton
+        // tuple shape.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_tuple_return(class_name, method);
         }
         let mut seen: HashSet<&str> = HashSet::new();
@@ -3744,8 +3720,10 @@ impl CoreData {
     /// untyped — `name`/`to_s` are handled by the caller (C3a Part B) and
     /// anything else declines (FP-safe under-emit).
     pub fn singleton_method_return(&self, class_name: &str, method: &str) -> Option<&'static str> {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a singleton
+        // return.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_method_return(class_name, method, 0);
         }
         self.singleton_method_return_inner(class_name, method, 0)
@@ -3761,8 +3739,9 @@ impl CoreData {
         if self.instance_receiver_failed(class_name) {
             return false;
         }
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a void mark.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_is_void(class_name, method);
         }
         let target = match self.classes.get_key_value(class_name) {
@@ -3779,8 +3758,10 @@ impl CoreData {
     /// (`def self.x: () -> void`), walked over the own superclass chain like
     /// [`Self::singleton_method_return`].
     pub fn singleton_method_is_void(&self, class_name: &str, method: &str) -> bool {
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a singleton
+        // void mark.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_is_void(class_name, method);
         }
         let mut seen: HashSet<&str> = HashSet::new();
@@ -3862,8 +3843,10 @@ impl CoreData {
         if self.instance_receiver_failed(class_name) {
             return None;
         }
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a nilable
+        // return.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_core(class_name, method);
         }
         self.chain_method_lookup(class_name, method)
@@ -3887,8 +3870,9 @@ impl CoreData {
         if self.instance_receiver_failed(class_name) {
             return None;
         }
-        // ADR-0042 Slice 5: see `method_return` — namespaced receivers only.
-        if !self.classes.contains_key(class_name) && self.qualified.contains_key(class_name) {
+        // rigor-rs#1333: see `method_return` — route whenever a qualified
+        // entry exists, so a namespaced core twin cannot leak a block return.
+        if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_with_block(class_name, method);
         }
         let target = match self.classes.get_key_value(class_name) {
@@ -4493,14 +4477,20 @@ impl CoreData {
     /// Instance `alias`es are resolved in each declaring entry's own context
     /// (rigor-rs#1302).
     ///
-    /// A NAMESPACED receiver absent from the short map declines (`None`): the
-    /// qualified registry has no twin for this slot, which is a pure under-emit
-    /// (the caller stays Dynamic ⇒ silent), never a wrong answer.
+    /// rigor-rs#1333: route through the qualified registry whenever a
+    /// qualified entry exists, so a namespaced core twin cannot leak its
+    /// block-free return into a core receiver.
     pub fn method_return_block_free(
         &self,
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
+        if self.qualified.contains_key(class_name) {
+            return self.qualified_method_return_block_free(class_name, method);
+        }
         let (&key, _) = self.classes.get_key_value(class_name)?;
         if let Some(hit) = self
             .method_memo
@@ -4527,12 +4517,16 @@ impl CoreData {
     /// The singleton twin of [`Self::method_return_block_free`] (`Dir.glob`,
     /// `Dir.[]`), walked over the own superclass chain like
     /// [`Self::singleton_method_return`]. Singleton aliases resolve through
-    /// their target on the QUERIED class. A namespaced receiver declines.
+    /// their target on the QUERIED class. rigor-rs#1333: route through the
+    /// qualified registry whenever a qualified entry exists.
     pub fn singleton_method_return_block_free(
         &self,
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.qualified.contains_key(class_name) {
+            return self.qualified_singleton_method_return_block_free(class_name, method);
+        }
         self.singleton_block_free_inner(class_name, method, 0)
     }
 
@@ -4571,12 +4565,15 @@ impl CoreData {
     // namespaced receiver (`Digest::SHA256`) missed to `None` ⇒ Dynamic and the
     // chained call went unwitnessed. Each public member of the family
     // (`method_return`, `method_tuple_return`, `method_return_nilable`,
-    // `method_return_with_block`, `method_return_is_void`,
-    // `singleton_method_return`, `singleton_method_tuple_return`,
-    // `singleton_method_is_void`) now routes a name that is ABSENT from the
-    // short map but PRESENT in the qualified registry to the twins below; a
-    // top-level name never takes the new branch, so short-key behavior is
-    // byte-identical.
+    // `method_return_with_block`, `method_return_block_free`,
+    // `method_return_is_void`, `singleton_method_return`,
+    // `singleton_method_tuple_return`, `singleton_method_return_block_free`,
+    // `singleton_method_is_void`) routes a name PRESENT in the qualified
+    // registry to the twins below (rigor-rs#1333). A top-level core name now
+    // takes the qualified branch too: the short map merges every same-leaf
+    // declaration, so a namespaced twin (`App::Kernel`, `App::Object`, …) must
+    // not leak into core receivers. The short path remains only for a short
+    // key with no qualified twin.
     //
     // Name resolution is the FP boundary of this slice and is two-tiered:
     //
@@ -5305,6 +5302,28 @@ impl CoreData {
         }
     }
 
+    /// The qualified twin of [`Self::method_return_block_free`]; a `self`
+    /// return yields the QUALIFIED receiver key.
+    fn qualified_method_return_block_free(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<&'static str> {
+        let (&key, _) = self.qualified.get_key_value(qname)?;
+        let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        let ret = self.resolved_block_free_return(target)?;
+        if ret == SELF_RETURN {
+            self.qualified.get_key_value(qname).map(|(&k, _)| k)
+        } else {
+            match target.table {
+                MethodTable::Interface => {
+                    self.resolve_interface_member_type_ref(target.owner, target.method, ret)
+                }
+                _ => self.resolve_member_type_ref(target.owner, ret),
+            }
+        }
+    }
+
     /// The qualified twin of [`Self::singleton_method_return_inner`]: walk the
     /// qualified singleton chain; the first entry defining the method wins. An
     /// `-> instance` return late-binds to the QUALIFIED queried class
@@ -5364,6 +5383,28 @@ impl CoreData {
                 if entry.singleton_methods.contains_key(method) {
                     let shapes = entry.singleton_tuple_returns.get(method).map(|v| v.as_slice())?;
                     return self.tuple_shapes_self_resolving(anc, shapes).then_some(shapes);
+                }
+            }
+        }
+        None
+    }
+
+    /// The qualified twin of [`Self::singleton_method_return_block_free`].
+    fn qualified_singleton_method_return_block_free(
+        &self,
+        qname: &str,
+        method: &str,
+    ) -> Option<&'static str> {
+        let chain = self.qualified_singleton_chain_prefix(qname);
+        for anc in chain {
+            if let Some(entry) = self.qualified.get(anc) {
+                if entry.singleton_methods.contains_key(method) {
+                    let ret = entry.singleton_block_free_returns.get(method).copied()?;
+                    return if ret == SELF_RETURN {
+                        self.qualified.get_key_value(qname).map(|(&k, _)| k)
+                    } else {
+                        self.resolve_member_type_ref(anc, ret)
+                    };
                 }
             }
         }
@@ -6159,12 +6200,14 @@ impl CoreData {
     /// Whether `class_name` takes the QUALIFIED return path — the issue-#168
     /// member names a project signature stores (`::`-anchored or
     /// context-relative) only resolve through the member-context resolver.
-    /// Project-sig names always do; a qualified-only name (absent from
-    /// `classes`) does (the ADR-0042 Slice-5 routing); every other name keeps
-    /// the legacy short path — byte-identical bundled behaviour.
+    /// Project-sig names always do; any name with a qualified entry does
+    /// (rigor-rs#1333, mirroring `class_has_method`), because the short
+    /// `classes` map merges every same-leaf declaration and a namespaced core
+    /// twin must not leak into a core receiver. The short path remains only
+    /// for a short key with no qualified twin.
     fn prefers_qualified_return(&self, class_name: &str) -> bool {
         self.qualified_project_sig_classes.contains(class_name)
-            || (!self.classes.contains_key(class_name) && self.qualified.contains_key(class_name))
+            || self.qualified.contains_key(class_name)
     }
 
     /// The instance ancestor chain for `class_name` together with the
@@ -6361,9 +6404,7 @@ impl CoreData {
     ) -> Option<(&'static str, bool)> {
         // The routing of `receiver_singleton_method_return` →
         // `singleton_method_return` (ADR-0042 Slice 5), flattened.
-        if self.prefers_qualified_return(class_name)
-            || (!self.classes.contains_key(class_name) && self.qualified.contains_key(class_name))
-        {
+        if self.prefers_qualified_return(class_name) {
             self.qualified_singleton_method_return_nilable(class_name, method, 0)
         } else {
             self.singleton_method_return_nilable_inner(class_name, method, 0)
