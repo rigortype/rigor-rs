@@ -219,16 +219,12 @@ fn mark_alias_only(entry: &mut ClassEntry, instance: bool, singleton: bool) {
 /// the declaration tables stay intact so an includer/extender that supplies an
 /// original in an earlier layer can still import them; the receiver itself
 /// reads `Dynamic[top]` through the unbuildable flags.
-fn mark_overload_soft(entry: &mut ClassEntry, instance: bool, singleton: bool) {
-    if instance {
-        entry.instance_unbuildable = true;
-        entry.instance_def_nil = true;
-        entry.overload_soft_instance = true;
-    }
-    if singleton {
-        entry.singleton_unbuildable = true;
-        entry.singleton_def_nil = true;
-    }
+fn mark_overload_soft(entry: &mut ClassEntry) {
+    entry.instance_unbuildable = true;
+    entry.instance_def_nil = true;
+    entry.overload_soft_instance = true;
+    entry.singleton_unbuildable = true;
+    entry.singleton_def_nil = true;
 }
 
 /// Whether a declaration's OWN alias edges contain a cycle of two or more
@@ -396,30 +392,11 @@ enum SingletonStateOutcome {
     Invalid,
 }
 
-/// One step of RBS's `build_instance` / `define_instance` import order
-/// (rigor-rs#1368). Mirrors [`SingletonLayer`] for the instance definition:
-/// superclass / module self-types first, then included modules, interfaces,
-/// own instance members, and prepended modules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InstanceLayerKind {
-    InstanceOwn,
-    Interface,
-}
-
-#[derive(Clone)]
-struct InstanceLayer {
-    entry: &'static str,
-    kind: InstanceLayerKind,
-    subst: Vec<(&'static str, RetainedParamType)>,
-}
-
 /// The effective instance method definition accumulated across the instance
 /// layer walk (rigor-rs#1368).
 #[derive(Clone)]
 struct InstanceMethodState {
-    target: ResolvedMethod,
     overloads: Vec<OverloadSignature>,
-    continued: bool,
 }
 
 enum InstanceStateOutcome {
@@ -6897,7 +6874,7 @@ impl CoreData {
 
     fn push_define_instance_layers(
         &self,
-        module_key: &'static str,
+        key: &'static str,
         subst: &[(&'static str, RetainedParamType)],
         layers: &mut Vec<SingletonLayer>,
         stack: &mut HashSet<&'static str>,
@@ -6906,14 +6883,10 @@ impl CoreData {
         if !*ok {
             return;
         }
-        let Some(entry) = self.qualified.get(module_key) else {
+        let Some(entry) = self.qualified.get(key) else {
             *ok = false;
             return;
         };
-        if !entry.is_module {
-            *ok = false;
-            return;
-        }
         if entry.instance_unbuildable
             && !entry.instance_def_nil
             && !entry.instance_alias_only
@@ -6921,7 +6894,7 @@ impl CoreData {
             *ok = false;
             return;
         }
-        if !stack.insert(module_key) {
+        if !stack.insert(key) {
             *ok = false;
             return;
         }
@@ -6931,36 +6904,36 @@ impl CoreData {
                 continue;
             }
             let Some(m) = self.resolve_written_ref(w, ctx) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             let Some(mentry) = self.qualified.get(m) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             if !mentry.is_module || !self.qualified_define_instance_complete(m) {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             }
             self.push_define_instance_layers(m, &[], layers, stack, ok);
             if !*ok {
-                stack.remove(module_key);
+                stack.remove(key);
                 return;
             }
         }
         // Included interfaces are imported in the same `import_methods` step,
         // ahead of the module's own members.
         let Some(ifaces) = self.direct_interface_keys(entry) else {
-            stack.remove(module_key);
+            stack.remove(key);
             *ok = false;
             return;
         };
         for iface in ifaces {
             if !self.interface_members.contains_key(iface) {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             }
@@ -6970,40 +6943,40 @@ impl CoreData {
                 subst: Vec::new(),
             });
         }
-        // The module's own instance members (with its extension type args).
+        // The entry's own instance members (with its extension type args).
         layers.push(SingletonLayer {
-            entry: module_key,
+            entry: key,
             kind: SingletonLayerKind::InstanceOwn,
             subst: subst.to_vec(),
         });
         // Prepended modules are imported after the own members (later prepend
-        // wins; a prepended module sits ahead of the module in RBS's MRO).
+        // wins; a prepended module sits ahead of the entry in RBS's MRO).
         for (w, ctx) in &entry.prepends_written {
             let Some(m) = self.resolve_written_ref(w, ctx) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             let Some(mentry) = self.qualified.get(m) else {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             };
             if !mentry.is_module || !self.qualified_define_instance_complete(m) {
-                stack.remove(module_key);
+                stack.remove(key);
                 *ok = false;
                 return;
             }
             self.push_define_instance_layers(m, &[], layers, stack, ok);
             if !*ok {
-                stack.remove(module_key);
+                stack.remove(key);
                 return;
             }
         }
-        stack.remove(module_key);
+        stack.remove(key);
     }
 
-    fn qualified_instance_layers(&self, qname: &str) -> (Vec<InstanceLayer>, bool) {
+    fn qualified_instance_layers(&self, qname: &str) -> (Vec<SingletonLayer>, bool) {
         let Some((&start, _)) = self.qualified.get_key_value(qname) else {
             return (Vec::new(), false);
         };
@@ -7019,7 +6992,7 @@ impl CoreData {
         &self,
         key: &'static str,
         subst: &[(&'static str, RetainedParamType)],
-        layers: &mut Vec<InstanceLayer>,
+        layers: &mut Vec<SingletonLayer>,
         stack: &mut HashSet<&'static str>,
         at_start: bool,
         ok: &mut bool,
@@ -7089,9 +7062,9 @@ impl CoreData {
                         *ok = false;
                         return;
                     }
-                    layers.push(InstanceLayer {
+                    layers.push(SingletonLayer {
                         entry: iface,
-                        kind: InstanceLayerKind::Interface,
+                        kind: SingletonLayerKind::Interface,
                         subst: Vec::new(),
                     });
                     continue;
@@ -7114,239 +7087,38 @@ impl CoreData {
             }
         }
         stack.remove(key);
-        self.push_instance_define_layers(key, subst, layers, stack, ok);
-    }
-
-    fn push_instance_define_layers(
-        &self,
-        key: &'static str,
-        subst: &[(&'static str, RetainedParamType)],
-        layers: &mut Vec<InstanceLayer>,
-        stack: &mut HashSet<&'static str>,
-        ok: &mut bool,
-    ) {
-        if !*ok {
-            return;
-        }
-        let Some(entry) = self.qualified.get(key) else {
-            *ok = false;
-            return;
-        };
-        if entry.instance_unbuildable
-            && !entry.instance_def_nil
-            && !entry.instance_alias_only
-        {
-            *ok = false;
-            return;
-        }
-        if !stack.insert(key) {
-            *ok = false;
-            return;
-        }
-        for (w, ctx) in &entry.includes_written {
-            if self.is_interface_include(w, ctx) {
-                continue;
-            }
-            let Some(m) = self.resolve_written_ref(w, ctx) else {
-                stack.remove(key);
-                *ok = false;
-                return;
-            };
-            let Some(mentry) = self.qualified.get(m) else {
-                stack.remove(key);
-                *ok = false;
-                return;
-            };
-            if !mentry.is_module || !self.qualified_define_instance_complete(m) {
-                stack.remove(key);
-                *ok = false;
-                return;
-            }
-            self.push_instance_define_layers(m, &[], layers, stack, ok);
-            if !*ok {
-                stack.remove(key);
-                return;
-            }
-        }
-        let Some(ifaces) = self.direct_interface_keys(entry) else {
-            stack.remove(key);
-            *ok = false;
-            return;
-        };
-        for iface in ifaces {
-            if !self.interface_members.contains_key(iface) {
-                stack.remove(key);
-                *ok = false;
-                return;
-            }
-            layers.push(InstanceLayer {
-                entry: iface,
-                kind: InstanceLayerKind::Interface,
-                subst: Vec::new(),
-            });
-        }
-        layers.push(InstanceLayer {
-            entry: key,
-            kind: InstanceLayerKind::InstanceOwn,
-            subst: subst.to_vec(),
-        });
-        for (w, ctx) in &entry.prepends_written {
-            let Some(m) = self.resolve_written_ref(w, ctx) else {
-                stack.remove(key);
-                *ok = false;
-                return;
-            };
-            let Some(mentry) = self.qualified.get(m) else {
-                stack.remove(key);
-                *ok = false;
-                return;
-            };
-            if !mentry.is_module || !self.qualified_define_instance_complete(m) {
-                stack.remove(key);
-                *ok = false;
-                return;
-            }
-            self.push_instance_define_layers(m, &[], layers, stack, ok);
-            if !*ok {
-                stack.remove(key);
-                return;
-            }
-        }
-        stack.remove(key);
-    }
-
-    fn layer_direct_instance_method_key(
-        &self,
-        layer: &InstanceLayer,
-        method: &str,
-    ) -> Option<&'static str> {
-        match layer.kind {
-            InstanceLayerKind::InstanceOwn => {
-                let entry = self.qualified.get(layer.entry)?;
-                entry
-                    .methods
-                    .get_key_value(method)
-                    .map(|(&k, _)| k)
-                    .or_else(|| entry.attr_methods.get(method).copied())
-            }
-            InstanceLayerKind::Interface => self
-                .interface_members
-                .get(layer.entry)?
-                .methods
-                .get_key_value(method)
-                .map(|(&k, _)| k),
-        }
-    }
-
-    fn layer_direct_instance_overloads(
-        &self,
-        layer: &InstanceLayer,
-        method: &str,
-    ) -> Option<Vec<OverloadSignature>> {
-        let raw: &[OverloadSignature] = match layer.kind {
-            InstanceLayerKind::InstanceOwn => self
-                .qualified
-                .get(layer.entry)?
-                .method_overloads
-                .get(method)
-                .map(Vec::as_slice)?,
-            InstanceLayerKind::Interface => self
-                .interface_members
-                .get(layer.entry)?
-                .method_overloads
-                .get(method)
-                .map(Vec::as_slice)?,
-        };
-        Some(
-            raw.iter()
-                .map(|ov| Self::substitute_overload(ov, &layer.subst))
-                .collect(),
-        )
-    }
-
-    fn layer_is_overloading_only_instance(&self, layer: &InstanceLayer, method: &str) -> bool {
-        match layer.kind {
-            InstanceLayerKind::InstanceOwn => self
-                .qualified
-                .get(layer.entry)
-                .is_some_and(|e| e.is_overloading_only_method(method)),
-            InstanceLayerKind::Interface => false,
-        }
-    }
-
-    fn layer_instance_alias_target(
-        &self,
-        layer: &InstanceLayer,
-        method: &str,
-    ) -> Option<(&'static str, &'static str)> {
-        match layer.kind {
-            InstanceLayerKind::InstanceOwn => self
-                .qualified
-                .get(layer.entry)?
-                .aliases
-                .get_key_value(method)
-                .map(|(&new, &old)| (new, old)),
-            InstanceLayerKind::Interface => None,
-        }
+        self.push_define_instance_layers(key, subst, layers, stack, ok);
     }
 
     fn resolve_instance_state_in_prefix(
         &self,
-        layers: &[InstanceLayer],
+        layers: &[SingletonLayer],
         prefix_len: usize,
         method: &str,
         visits: &mut HashSet<(usize, &'static str)>,
     ) -> InstanceStateOutcome {
         for idx in (0..prefix_len).rev() {
             let layer = &layers[idx];
-            if let Some(key) = self.layer_direct_instance_method_key(layer, method) {
-                let overloads = self
-                    .layer_direct_instance_overloads(layer, key)
-                    .unwrap_or_default();
-                if self.layer_is_overloading_only_instance(layer, key) {
-                    let prev = self.resolve_instance_state_in_prefix(
-                        layers,
-                        idx,
-                        method,
-                        visits,
-                    );
+            if let Some(key) = self.layer_direct_method_key(layer, method) {
+                let overloads = self.layer_direct_overloads(layer, key).unwrap_or_default();
+                if self.layer_is_overloading_only(layer, key) {
+                    let prev = self.resolve_instance_state_in_prefix(layers, idx, method, visits);
                     return match prev {
                         InstanceStateOutcome::Found(prev) => {
                             let mut merged = overloads;
                             merged.extend(prev.overloads);
                             InstanceStateOutcome::Found(InstanceMethodState {
-                                target: prev.target,
                                 overloads: merged,
-                                continued: true,
                             })
                         }
                         InstanceStateOutcome::Absent
                         | InstanceStateOutcome::Invalid => InstanceStateOutcome::Invalid,
                     };
                 }
-                let table = match layer.kind {
-                    InstanceLayerKind::Interface => MethodTable::Interface,
-                    InstanceLayerKind::InstanceOwn => MethodTable::Qualified,
-                };
-                return InstanceStateOutcome::Found(InstanceMethodState {
-                    target: ResolvedMethod {
-                        table,
-                        owner: layer.entry,
-                        method: key,
-                        via_alias: false,
-                    },
-                    overloads,
-                    continued: false,
-                });
+                return InstanceStateOutcome::Found(InstanceMethodState { overloads });
             }
-            if let Some((alias_key, old)) = self.layer_instance_alias_target(layer, method) {
-                return self.resolve_instance_alias_state(
-                    layers,
-                    idx,
-                    alias_key,
-                    old,
-                    visits,
-                );
+            if let Some((alias_key, old)) = self.layer_alias_target(layer, method) {
+                return self.resolve_instance_alias_state(layers, idx, alias_key, old, visits);
             }
         }
         InstanceStateOutcome::Absent
@@ -7354,7 +7126,7 @@ impl CoreData {
 
     fn resolve_instance_alias_state(
         &self,
-        layers: &[InstanceLayer],
+        layers: &[SingletonLayer],
         idx: usize,
         alias_method: &'static str,
         old: &'static str,
@@ -7365,14 +7137,14 @@ impl CoreData {
         }
         let layer = &layers[idx];
         let out = (|| {
-            if self.layer_direct_instance_method_key(layer, old).is_some() {
+            if self.layer_direct_method_key(layer, old).is_some() {
                 if old == alias_method {
                     return self.resolve_instance_state_in_prefix(layers, idx, old, visits);
                 }
                 return self.resolve_instance_state_in_prefix(layers, idx + 1, old, visits);
             }
             if old != alias_method {
-                if let Some((next_key, next_old)) = self.layer_instance_alias_target(layer, old) {
+                if let Some((next_key, next_old)) = self.layer_alias_target(layer, old) {
                     return self.resolve_instance_alias_state(
                         layers,
                         idx,
@@ -7386,7 +7158,7 @@ impl CoreData {
                 InstanceStateOutcome::Found(state) => InstanceStateOutcome::Found(state),
                 InstanceStateOutcome::Invalid => InstanceStateOutcome::Invalid,
                 InstanceStateOutcome::Absent => {
-                    if layer.kind == InstanceLayerKind::InstanceOwn {
+                    if layer.kind == SingletonLayerKind::InstanceOwn {
                         if let Some(entry) = self.qualified.get(layer.entry) {
                             if let Some(found) = self.resolve_module_self_type_method(
                                 MethodTable::Qualified,
@@ -7396,13 +7168,8 @@ impl CoreData {
                                 &mut ResolveVisits::default(),
                             ) {
                                 if let Some(raw) = self.resolved_overloads(found) {
-                                    let overloads = raw.to_vec();
-                                    let mut target = found;
-                                    target.via_alias = true;
                                     return InstanceStateOutcome::Found(InstanceMethodState {
-                                        target,
-                                        overloads,
-                                        continued: false,
+                                        overloads: raw.to_vec(),
                                     });
                                 }
                             }
@@ -8673,11 +8440,11 @@ impl CoreData {
         // but their declaration tables stay available to rescued contexts.
         for &q in soft.keys() {
             if let Some(entry) = self.qualified.get_mut(q) {
-                mark_overload_soft(entry, true, true);
+                mark_overload_soft(entry);
             }
             if !q.contains("::") {
                 if let Some(entry) = self.classes.get_mut(q) {
-                    mark_overload_soft(entry, true, true);
+                    mark_overload_soft(entry);
                 }
             }
         }
@@ -8758,7 +8525,7 @@ impl CoreData {
             let (ilayers, iok) = self.qualified_instance_layers(q);
             if iok {
                 for (idx, layer) in ilayers.iter().enumerate() {
-                    if layer.kind != InstanceLayerKind::InstanceOwn {
+                    if layer.kind != SingletonLayerKind::InstanceOwn {
                         continue;
                     }
                     let Some(methods) = soft.get(layer.entry) else { continue };
@@ -8833,7 +8600,7 @@ impl CoreData {
             if !inst_fail.is_empty() {
                 let mark = |entry: &mut ClassEntry| {
                     if is_module {
-                        mark_overload_soft(entry, true, true);
+                        mark_overload_soft(entry);
                     } else {
                         blank_unbuildable(entry, true, true);
                     }
