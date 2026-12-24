@@ -11288,6 +11288,26 @@ fn singleton_inherited_base_instance_methods_1383() {
         rows("1383-mod-dup", "", "Comparable.dup.zork\n"),
         vec![undef(1, 16, "zork", "singleton(Comparable)")]
     );
+    // A private base-instance method (`Kernel#select`, `puts`, `sleep`) is
+    // not callable with an explicit receiver on a class object: the reference
+    // keeps the chain Dynamic rather than minting `Kernel#select`'s
+    // `Array[String]` (the mastodon `Account.select(...).find_remote` FP).
+    assert_eq!(
+        rows(
+            "1383-private-base",
+            "",
+            "class Account\nend\nAccount.select([], [], []).find_remote('x')\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-private-base-rbs",
+            "",
+            "Integer.select([], [], []).find_remote('x')\n"
+        ),
+        vec![]
+    );
 
     // Source definitions on a source-only class win over the base RBS answer;
     // an RBS-known class keeps the reference's RBS dispatch answer.

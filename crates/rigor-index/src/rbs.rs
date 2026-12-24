@@ -10350,6 +10350,19 @@ impl CoreData {
             }
         }
         let base = if receiver_is_module { "Module" } else { "Class" };
+        // A private base-instance method (`Kernel#select`, `puts`, `sleep`,
+        // `format`, …) is not callable with an explicit receiver on a class
+        // object: Ruby raises `NoMethodError: private method`, and the
+        // reference keeps the call `Dynamic[top]`. Resolving its RBS return
+        // here minted a bogus carrier (`Account.select(...)` typed
+        // `Array[String]` from `Kernel#select`) and witnessed the next chain
+        // call on real Rails code.
+        if self
+            .instance_declaration(base, method)
+            .is_some_and(|(_, private)| private)
+        {
+            return None;
+        }
         let overloads = self.method_overloads(base, method)?;
         let selected = self.select_overloads_for_shape(
             base,
