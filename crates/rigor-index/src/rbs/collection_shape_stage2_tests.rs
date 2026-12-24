@@ -93,6 +93,138 @@ fn divergent_block_free_overloads_decline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1337: the qualified singleton block-free lookup follows singleton
+/// aliases — core `Dir.foreach` (`alias self.foreach self.each_child`) and a
+/// project `alias self.sya self.sy`, including chained, inherited and
+/// self-over-inherited aliases. Alias targets resolve in the declaring entry's
+/// context (an ancestor's alias does not rebind to a descendant override), and
+/// a cycle or unknown target declines without recursing forever.
+#[test]
+fn singleton_block_free_follows_aliases() {
+    let idx = CoreData::load();
+    if !idx.knows_class("Dir") {
+        return;
+    }
+    // Core singleton alias: `Dir.foreach` is `alias self.foreach self.each_child`.
+    assert_eq!(idx.singleton_method_return("Dir", "foreach"), None);
+    assert_eq!(
+        idx.singleton_method_return_block_free("Dir", "foreach"),
+        Some("Enumerator")
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("Dir", "each_child"),
+        Some("Enumerator")
+    );
+    // Must-still-fire controls: a direct block-free return answers, while a
+    // method with no divergent block overload leaves the block-free slot empty
+    // and an unknown method stays silent.
+    assert_eq!(
+        idx.singleton_method_return_block_free("Dir", "glob"),
+        Some("Array")
+    );
+    assert_eq!(idx.singleton_method_return_block_free("Dir", "[]"), None);
+    assert_eq!(
+        idx.singleton_method_return_block_free("Dir", "nope_alias_ctrl"),
+        None
+    );
+
+    let dir = std::env::temp_dir().join("rigor_singleton_alias_block_free_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.rbs"),
+        concat!(
+            "class ZzAliasBase\n",
+            "  def self.sy: (String) -> Integer\n",
+            "               | (String) { (String) -> void } -> nil\n",
+            "  alias self.sya self.sy\n",
+            "end\n",
+            "class ZzAliasChild < ZzAliasBase\n",
+            "  alias self.syb self.sya\n",
+            "  alias self.sy self.sy\n",
+            "end\n",
+            "class ZzAliasOverride < ZzAliasBase\n",
+            "  def self.sy: (String) -> String\n",
+            "               | (String) { (String) -> void } -> nil\n",
+            "end\n",
+            "class ZzAliasCycle\n",
+            "  alias self.p self.q\n",
+            "  alias self.q self.p\n",
+            "end\n",
+            "class ZzAliasMissing\n",
+            "  alias self.p self.nope_target\n",
+            "end\n",
+            "class ZzAliasControl\n",
+            "  def self.plain: () -> Integer\n",
+            "  def self.bf: (String) -> Integer\n",
+            "             | (String) { (String) -> void } -> nil\n",
+            "end\n",
+        ),
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+
+    // Flat slot collapses for every block-free target here; the alias resolves
+    // through the block-free slot.
+    assert_eq!(idx.singleton_method_return("ZzAliasBase", "sya"), None);
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasBase", "sya"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasChild", "sya"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasChild", "syb"),
+        Some("Integer")
+    );
+    // `alias self.sy self.sy` on the child resolves to the inherited original.
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasChild", "sy"),
+        Some("Integer")
+    );
+    // An ancestor's alias binds in the ancestor's context, not to the child's
+    // override of the target.
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasOverride", "sya"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasOverride", "sy"),
+        Some("String")
+    );
+    // Cycle and unknown alias targets decline (and must not overflow).
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasCycle", "p"),
+        None
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasMissing", "p"),
+        None
+    );
+    // Controls: direct block-free target answers; a plain method's flat return
+    // still resolves; the block-free slot stays empty for it; unknown method
+    // declines.
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasControl", "bf"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.singleton_method_return("ZzAliasControl", "plain"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasControl", "plain"),
+        None
+    );
+    assert_eq!(
+        idx.singleton_method_return_block_free("ZzAliasControl", "nope"),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Stage 2b — TOP-LEVEL RBS object-constant declarations are ingested, and
 /// only the ones whose declared type is a bare class instance.
 #[test]

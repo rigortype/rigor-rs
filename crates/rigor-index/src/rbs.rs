@@ -4770,7 +4770,7 @@ impl CoreData {
         method: &str,
     ) -> Option<&'static str> {
         if self.qualified.contains_key(class_name) {
-            return self.qualified_singleton_method_return_block_free(class_name, method);
+            return self.qualified_singleton_method_return_block_free(class_name, method, 0);
         }
         self.singleton_block_free_inner(class_name, method, 0)
     }
@@ -5660,28 +5660,60 @@ impl CoreData {
     }
 
     /// The qualified twin of [`Self::singleton_method_return_block_free`].
+    /// A singleton alias resolves through its target in the DECLARING entry's
+    /// own context (that entry plus its ancestors, as RBS's `define_instance`
+    /// binds it), bounded against alias cycles; a `self`/`instance` return
+    /// still late-binds to the QUERIED class.
     fn qualified_singleton_method_return_block_free(
         &self,
         qname: &str,
         method: &str,
+        depth: usize,
     ) -> Option<&'static str> {
-        let (&self_key, _) = self.qualified.get_key_value(qname)?;
         let chain = self.qualified_singleton_chain_prefix(qname);
-        for anc in chain {
-            if let Some(entry) = self.qualified.get(anc) {
-                if entry.singleton_unbuildable
-                    && (!entry.singleton_def_nil || anc == self_key)
-                {
-                    return None;
+        self.qualified_singleton_block_free_on_chain(qname, &chain, method, depth)
+    }
+
+    fn qualified_singleton_block_free_on_chain(
+        &self,
+        qname: &str,
+        chain: &[&'static str],
+        method: &str,
+        depth: usize,
+    ) -> Option<&'static str> {
+        if depth >= 16 {
+            return None;
+        }
+        let (&self_key, _) = self.qualified.get_key_value(qname)?;
+        for (idx, &anc) in chain.iter().enumerate() {
+            let Some(entry) = self.qualified.get(anc) else {
+                continue;
+            };
+            if entry.singleton_unbuildable
+                && (!entry.singleton_def_nil || anc == self_key)
+            {
+                return None;
+            }
+            if entry.singleton_methods.contains_key(method) {
+                let ret = entry.singleton_block_free_returns.get(method).copied()?;
+                return if ret == SELF_RETURN {
+                    self.qualified.get_key_value(qname).map(|(&k, _)| k)
+                } else {
+                    self.resolve_member_type_ref(anc, ret)
+                };
+            }
+            if let Some(&target) = entry.singleton_aliases.get(method) {
+                // A self-alias (`alias self.sy self.sy`) resolves against the
+                // inherited original, never its own alias key (rigor-rs#1297).
+                if target == method {
+                    continue;
                 }
-                if entry.singleton_methods.contains_key(method) {
-                    let ret = entry.singleton_block_free_returns.get(method).copied()?;
-                    return if ret == SELF_RETURN {
-                        self.qualified.get_key_value(qname).map(|(&k, _)| k)
-                    } else {
-                        self.resolve_member_type_ref(anc, ret)
-                    };
-                }
+                return self.qualified_singleton_block_free_on_chain(
+                    qname,
+                    &chain[idx..],
+                    target,
+                    depth + 1,
+                );
             }
         }
         None
