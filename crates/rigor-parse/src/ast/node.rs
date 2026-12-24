@@ -500,6 +500,12 @@ pub enum Node {
         /// `STOP_ITERATION_FREE_NODES` (rigor-rs#1011). `false` with no
         /// literal block and for a `&expr` pass.
         block_param_clause: bool,
+        /// Lowered parameter DEFAULT-VALUE expressions of the attached literal
+        /// block (`{ |a = expr| }`), in parameter order. Kept outside
+        /// `block_body` because defaults run in the block's scope, not as body
+        /// statements; the refine walk reaches them as the reference's
+        /// `BlockNode#parameters` children (rigor-rs#1346).
+        block_param_defaults: Vec<NodeId>,
         /// Span of the whole call expression.
         span: Span,
     },
@@ -584,6 +590,11 @@ pub enum Node {
         /// local. Over-collection is safe there (a name wrongly counted as a
         /// parameter only declines more); a missed name is not.
         param_names: Vec<String>,
+        /// Lowered parameter DEFAULT-VALUE expressions (optional positionals
+        /// and optional keywords), in parameter order. They stay outside `body`
+        /// (a default is not a body statement) but are linked here so context
+        /// walks such as `refine_walk` reach them (rigor-rs#1346).
+        param_defaults: Vec<NodeId>,
         /// Precise span of the method-NAME token (Prism `name_loc`), or `None`
         /// for a name-less `class << self` body. The
         /// `def.override-visibility-reduced` rule anchors its diagnostic here
@@ -830,6 +841,9 @@ pub enum Node {
     /// ([`Node::Call::block_locals`], rigor-rs#166).
     Lambda {
         body: Vec<NodeId>,
+        /// Lowered parameter DEFAULT-VALUE expressions of the lambda
+        /// (`->(a = expr) {}`), in parameter order (rigor-rs#1346).
+        param_defaults: Vec<NodeId>,
         locals: Vec<String>,
         span: Span,
     },
@@ -865,6 +879,9 @@ pub enum Node {
         elements: Vec<NodeId>,
         all_assoc: bool,
         dup_keys: Vec<HashKey>,
+        /// The lowered key nodes of every `AssocNode` (a hash key is data, not
+        /// a `:refine` method-name literal — rigor-rs#1346).
+        assoc_keys: Vec<NodeId>,
         span: Span,
     },
     /// A range (`a..b` / `a...b`). Both bounds (when present) lowered and

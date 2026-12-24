@@ -252,13 +252,16 @@ impl<'src> Builder<'src> {
             // must fall back to the bare `Hash` nominal.
             let dup_keys = self.hash_keys_of(&hash.elements());
             let mut elements = Vec::new();
+            let mut assoc_keys = Vec::new();
             let mut all_assoc = true;
             // Assoc keys/values are `eval_value_container` operand elements —
             // each re-gated on `OperandEffects.any?` (rigor-rs#343, #361).
             self.typed_depth += 1;
             for el in hash.elements().iter() {
                 if let Some(assoc) = el.as_assoc_node() {
-                    elements.push(self.lower_typed_operand(&assoc.key()));
+                    let key = self.lower_typed_operand(&assoc.key());
+                    assoc_keys.push(key);
+                    elements.push(key);
                     elements.push(self.lower_typed_operand(&assoc.value()));
                 } else {
                     all_assoc = false;
@@ -270,6 +273,7 @@ impl<'src> Builder<'src> {
                 elements,
                 all_assoc,
                 dup_keys,
+                assoc_keys,
                 span: span_of(&hash.location()),
             });
         }
@@ -303,12 +307,15 @@ impl<'src> Builder<'src> {
             // — Prism's KeywordHashNode, same `-w` warning as a braced literal).
             let dup_keys = self.hash_keys_of(&khash.elements());
             let mut elements = Vec::new();
+            let mut assoc_keys = Vec::new();
             // Keyword arguments are `type_of` operands too (rigor-rs#343) —
             // gated per element on `OperandEffects.any?` (rigor-rs#361).
             self.typed_depth += 1;
             for el in khash.elements().iter() {
                 if let Some(assoc) = el.as_assoc_node() {
-                    elements.push(self.lower_typed_operand(&assoc.key()));
+                    let key = self.lower_typed_operand(&assoc.key());
+                    assoc_keys.push(key);
+                    elements.push(key);
                     elements.push(self.lower_typed_operand(&assoc.value()));
                 } else {
                     elements.push(self.lower_typed_operand(&el));
@@ -321,6 +328,7 @@ impl<'src> Builder<'src> {
                 elements,
                 all_assoc: false,
                 dup_keys,
+                assoc_keys,
                 span: span_of(&khash.location()),
             });
         }
@@ -516,9 +524,10 @@ impl<'src> Builder<'src> {
             if let Some(b) = lambda.body() {
                 self.iterated_body_spans.push(span_of(&b.location()));
             }
+            let mut param_defaults = Vec::new();
             if let Some(params) = lambda.parameters() {
                 if let Some(bp) = params.as_block_parameters_node() {
-                    self.lower_closure_param_defaults(&bp);
+                    param_defaults = self.lower_closure_param_defaults(&bp);
                 }
             }
             let body = self.lower_optional_body(lambda.body().as_ref());
@@ -528,6 +537,7 @@ impl<'src> Builder<'src> {
             self.closure_depth -= 1;
             return self.push(Node::Lambda {
                 body,
+                param_defaults,
                 locals: constant_list_names(&lambda.locals()),
                 span: span_of(&lambda.location()),
             });
