@@ -35,6 +35,7 @@ mod rbs;
 pub use rbs::{
     ClassOrdering, DefinitionBuildFacts, DefinitionBuildFailure, OverloadSignature,
     RbsConcreteReturn, RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
+    UnresolvedTypeDetail,
 };
 /// The build-time-embedded vendored RBS `(path, contents)` table — sig-gen
 /// reads the declared type parameters of a reopened generic class from it.

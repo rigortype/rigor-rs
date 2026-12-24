@@ -2025,7 +2025,30 @@ fn definition_build_demanded_in_file(
         let Node::Call { receiver: Some(recv), span: call_span, .. } = node else {
             continue;
         };
-        let Node::ConstantRead { name, dynamic_base, rooted, .. } = ast.get(*recv) else {
+        let recv_node = ast.get(*recv);
+        let Node::ConstantRead { name, dynamic_base, rooted, .. } = recv_node else {
+            // rigor-rs#1320: a literal receiver types to its class, so a call
+            // on it demands that class's instance definition on the reference
+            // (`1.zork` demands `Integer`).
+            let lit = match recv_node {
+                Node::IntegerLit { .. } => "Integer",
+                Node::FloatLit { .. } => "Float",
+                Node::StringLit { .. } | Node::InterpolatedString { .. } => "String",
+                Node::SymbolLit { .. } | Node::InterpolatedSymbol { .. } => "Symbol",
+                Node::RegexpLit { .. } => "Regexp",
+                Node::RationalLit { .. } => "Rational",
+                Node::ImaginaryLit { .. } => "Complex",
+                Node::NilLit { .. } => "NilClass",
+                Node::TrueLit { .. } => "TrueClass",
+                Node::FalseLit { .. } => "FalseClass",
+                Node::ArrayLit { .. } => "Array",
+                Node::HashLit { .. } => "Hash",
+                Node::Range { .. } => "Range",
+                _ => continue,
+            };
+            if let Some(&hit) = failing.get(lit) {
+                out.insert(hit);
+            }
             continue;
         };
         if *dynamic_base || name.is_empty() {
@@ -3340,7 +3363,34 @@ fn definition_file_label(file: &str) -> String {
 /// missing-superclass and superclass-mismatch shapes have bespoke advice at
 /// v0.4.8; every other error class falls through to the generic duplicate
 /// sentence (including `NoSelfTypeFoundError` and `InheritModuleError`).
-fn definition_build_advice(error_class: &str, member: Option<&str>) -> String {
+fn definition_build_advice(
+    error_class: &str,
+    member: Option<&str>,
+    unresolved: Option<&rigor_index::UnresolvedTypeDetail>,
+) -> String {
+    if let Some(detail) = unresolved {
+        let position = detail
+            .location
+            .as_deref()
+            .map(|loc| format!(" at `{loc}`"))
+            .unwrap_or_default();
+        if let Some(hint) = detail.refinement_hint.as_deref() {
+            return format!(
+                "`{}`{position} does not name a type RBS can resolve; it is the start of the Rigor \
+                 refinement `{hint}`, which is not valid in an RBS type position. Write it as \
+                 an `%a{{rigor:v1:param: name is {hint}}}` (or `return:` / `assert`) annotation \
+                 alongside the plain RBS type instead — see docs/manual/16-rbs-extended-annotations.md — \
+                 to restore type coverage.",
+                detail.token
+            );
+        }
+        return format!(
+            "One signature source names `{}`{position}, which is not a type RBS can resolve; fix \
+             the typo, or if it names a class, confirm it is loaded (`rbs validate`) to restore type \
+             coverage.",
+            detail.token
+        );
+    }
     match (error_class, member) {
         ("RBS::NoSuperclassFoundError", Some(member)) => {
             let missing = member.strip_prefix("::").unwrap_or(member);
@@ -3419,7 +3469,11 @@ fn definition_build_row(
          — silently read `Dynamic[top]` instead of resolving, and this run is quieter than it \
          should be rather than cleaner. ",
     );
-    message.push_str(&definition_build_advice(first.error_class, first.member));
+    message.push_str(&definition_build_advice(
+        first.error_class,
+        first.member,
+        first.unresolved.as_ref(),
+    ));
 
     let resolved = severity::resolve(
         RULE,

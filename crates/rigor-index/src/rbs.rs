@@ -1321,6 +1321,19 @@ pub struct DefinitionBuildFailure {
     pub member: Option<&'static str>,
     /// Absolute signature files contributing to the exception's locations.
     pub files: Vec<&'static str>,
+    /// Issue #997: the `RBS::NoTypeFoundError` detail — `[token, location,
+    /// refinement_hint]` — for the advice sentence that replaces the
+    /// duplicate-declaration wording. `None` for every other failure kind.
+    pub unresolved: Option<UnresolvedTypeDetail>,
+}
+
+/// The unresolved-name detail a `NoTypeFoundError` failure carries into the
+/// run-level row's advice sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedTypeDetail {
+    pub token: String,
+    pub location: Option<String>,
+    pub refinement_hint: Option<String>,
 }
 
 /// The definition-build facts a run can report exactly. `failures` contains
@@ -1915,6 +1928,27 @@ impl CoreData {
         // synthesized names join the same maps a written decl would (and the
         // project-sig snapshots above already exclude them).
         synthesize_missing_referenced_types(&mut builder, &qualified_project_sig_classes);
+        // rigor-rs#1320: a project reopen of a pre-existing class that names a
+        // type nothing provides fails its definition build (`NoTypeFoundError`)
+        // on the reference — the stub pass only stubs project-primary classes.
+        let unresolved_failures =
+            builder.unresolved_project_type_failures(&qualified_project_sig_classes);
+        if !unresolved_failures.instance_classes.is_empty() {
+            let direct: HashSet<&'static str> =
+                unresolved_failures.instance_classes.iter().copied().collect();
+            let mut memo: HashMap<&'static str, bool> = HashMap::new();
+            let mut stack: HashSet<&'static str> = HashSet::new();
+            let keys: Vec<&'static str> = builder.qualified.keys().copied().collect();
+            for key in keys {
+                builder.health_failed(key, &direct, &mut memo, &mut stack);
+            }
+            for (q, failed) in memo {
+                if failed {
+                    dup_unbuildable.insert((q, false));
+                    dup_unbuildable.insert((q, true));
+                }
+            }
+        }
         // Upstream v0.4.7 (#2517): a supplied core can leave classes the
         // reference fails to build (`rbs.coverage.definition-build-failed`);
         // decline them like an unbuildable definition, both sides.
@@ -1976,6 +2010,37 @@ impl CoreData {
                             entry.instance_def_nil = true;
                         }
                     }
+                }
+            }
+        }
+        // rigor-rs#1320: a module's own instance definition fails on the
+        // reference, but its `define_instance` contribution to includers and
+        // extenders still builds — keep its tables and mark it soft
+        // (`instance_def_nil`) so ancestor walks continue through it; its
+        // singleton build fails with the instance build.
+        for name in unresolved_failures.instance_modules {
+            let apply = |entry: &mut ClassEntry| {
+                entry.instance_unbuildable = true;
+                entry.instance_def_nil = true;
+                blank_unbuildable(entry, false, true);
+            };
+            if let Some(entry) = qualified.get_mut(name) {
+                apply(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    apply(entry);
+                }
+            }
+        }
+        // An unresolved `extend` type argument fails only the singleton build.
+        for name in unresolved_failures.singleton_only {
+            if let Some(entry) = qualified.get_mut(name) {
+                blank_unbuildable(entry, false, true);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    blank_unbuildable(entry, false, true);
                 }
             }
         }
@@ -2854,13 +2919,28 @@ impl CoreData {
         let Some(q) = self.resolve_written_ref(written, ctx) else {
             return false;
         };
+        self.qualified_define_instance_complete(q)
+    }
+
+    /// Whether the `define_instance` surface of module `q` is fully known:
+    /// its ancestor walk completes, or — rigor-rs#1320 — it is a module whose
+    /// own instance build failed on an unresolved member type (soft
+    /// `def_nil`) while its `define_instance` contribution still builds.
+    fn qualified_define_instance_complete(&self, q: &'static str) -> bool {
         let Some(m) = self.qualified.get(q) else {
             return false;
         };
         if !m.is_module {
             return false;
         }
-        self.qualified_ancestors(q).1
+        if self.qualified_ancestors(q).1 {
+            return true;
+        }
+        if m.instance_unbuildable && m.instance_def_nil {
+            let mut memo = self.extended_surface_memo.lock().unwrap();
+            return self.qualified_define_instance_surface(q, &mut memo).is_some();
+        }
+        false
     }
 
     /// Walk the full flattened ancestor chain; a method is present if ANY
@@ -3403,7 +3483,7 @@ impl CoreData {
                 } else {
                     self.resolve_short_unambiguous(module)
                 };
-                if q.is_some_and(|q| !self.qualified_ancestors(q).1) {
+                if q.is_some_and(|q| !self.qualified_define_instance_complete(q)) {
                     complete = false;
                 }
             }
@@ -3473,6 +3553,9 @@ impl CoreData {
     /// ancestor wins), resolving through `alias` definitions. `None` if the
     /// return is not a known concrete class (or the method is unknown).
     pub fn method_return(&self, class_name: &str, method: &str) -> Option<&'static str> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         // rigor-rs#1333: route through the qualified registry whenever this
         // exact name has a qualified entry, mirroring `class_has_method`
         // (rigor-rs#1308/#1319). The short `classes` map merges every
@@ -3550,6 +3633,9 @@ impl CoreData {
     /// `alias`es in each declaring entry's context (rigor-rs#1302). `None` ⇒ no
     /// tuple return ⇒ every caller behaves exactly as before.
     pub fn method_tuple_return(&self, class_name: &str, method: &str) -> Option<&[RbsReturnShape]> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a tuple shape.
         if self.qualified.contains_key(class_name) {
@@ -3650,6 +3736,9 @@ impl CoreData {
     /// context (rigor-rs#1302) — so an override that redeclares a non-void
     /// return correctly reads non-void.
     pub fn method_return_is_void(&self, class_name: &str, method: &str) -> bool {
+        if self.instance_receiver_failed(class_name) {
+            return false;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a void mark.
         if self.qualified.contains_key(class_name) {
@@ -3751,6 +3840,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a nilable
         // return.
@@ -3775,6 +3867,9 @@ impl CoreData {
     /// isn't precisely modeled (no block overload, or a generic/union/void/
     /// unknown return) ⇒ the caller declines to `Dynamic` (zero-FP).
     pub fn method_return_with_block(&self, class_name: &str, method: &str) -> Option<&'static str> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a block return.
         if self.qualified.contains_key(class_name) {
@@ -4390,6 +4485,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         if self.qualified.contains_key(class_name) {
             return self.qualified_method_return_block_free(class_name, method);
         }
@@ -5124,6 +5222,9 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.instance_receiver_failed(qname) {
+            return None;
+        }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
         let (ret, _, nilable) = self.resolved_slot(target)?;
@@ -5149,6 +5250,9 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
+        if self.instance_receiver_failed(qname) {
+            return None;
+        }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
         let shapes = self.resolved_tuple(target)?;
@@ -5163,6 +5267,9 @@ impl CoreData {
 
     /// The qualified twin of [`Self::method_return_is_void`].
     fn qualified_method_return_is_void(&self, qname: &str, method: &str) -> bool {
+        if self.instance_receiver_failed(qname) {
+            return false;
+        }
         let Some((&key, _)) = self.qualified.get_key_value(qname) else {
             return false;
         };
@@ -5177,6 +5284,9 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.instance_receiver_failed(qname) {
+            return None;
+        }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
         let ret = self.resolved_block_return(target)?;
@@ -5451,6 +5561,8 @@ impl CoreData {
                 error_class: &'static str,
                 member: Option<&'static str>,
                 files: Vec<&'static str>,
+                unresolved: Option<UnresolvedTypeDetail>,
+                soft_module: bool,
             },
             Unsupported,
             Builds,
@@ -5478,13 +5590,13 @@ impl CoreData {
                 }
                 (BuildStatus::Builds, other) | (other, BuildStatus::Builds) => other,
                 (
-                    BuildStatus::Exact { error_class: ae, member: am, files: af },
-                    BuildStatus::Exact { error_class: be, member: bm, files: bf },
+                    BuildStatus::Exact { error_class: ae, member: am, files: af, unresolved: au, soft_module: asoft },
+                    BuildStatus::Exact { error_class: be, member: bm, files: bf, unresolved: bu, soft_module: bsoft },
                 ) => {
                     if canonical_key(ae, am, &af) <= canonical_key(be, bm, &bf) {
-                        BuildStatus::Exact { error_class: ae, member: am, files: af }
+                        BuildStatus::Exact { error_class: ae, member: am, files: af, unresolved: au, soft_module: asoft }
                     } else {
-                        BuildStatus::Exact { error_class: be, member: bm, files: bf }
+                        BuildStatus::Exact { error_class: be, member: bm, files: bf, unresolved: bu, soft_module: bsoft }
                     }
                 }
             }
@@ -5508,6 +5620,25 @@ impl CoreData {
             let mut exacts: Vec<BuildStatus> = Vec::new();
             let mut unsupported = false;
 
+            // rigor-rs#1320: an unresolved project member reference on a
+            // pre-existing class fails its build with `NoTypeFoundError`.
+            if let Some(fail) = tracking.unresolved_type_failures.get(qual) {
+                exacts.push(BuildStatus::Exact {
+                    error_class: "RBS::NoTypeFoundError",
+                    member: Some(fail.member),
+                    files: vec![fail.file],
+                    unresolved: Some(UnresolvedTypeDetail {
+                        token: fail.token.to_string(),
+                        location: Some(fail.location.to_string()),
+                        refinement_hint: None,
+                    }),
+                    soft_module: data
+                        .qualified
+                        .get(qual)
+                        .is_some_and(|e| e.is_module),
+                });
+            }
+
             // `class G[T]` reopened as `class G` fails both sides with no
             // exception locations, so the reference prints no file clause.
             if entry.decl_type_params.len() > 1 {
@@ -5515,6 +5646,8 @@ impl CoreData {
                     error_class: "RBS::GenericParameterMismatchError",
                     member: Some(intern(&format!("::{qual}"))),
                     files: Vec::new(),
+                    unresolved: None,
+                    soft_module: false,
                 });
             }
 
@@ -5531,6 +5664,8 @@ impl CoreData {
                     error_class,
                     member: Some(member),
                     files: member_files(tracking, key),
+                    unresolved: None,
+                    soft_module: false,
                 }
             };
             for &key in &tracking.duplicate_keys {
@@ -5569,6 +5704,8 @@ impl CoreData {
                         error_class: "RBS::SuperclassMismatchError",
                         member: Some(intern(&format!("::{qual}"))),
                         files,
+                        unresolved: None,
+                        soft_module: false,
                     });
                 } else if let Some(clause) = clauses.first() {
                     match data.resolve_written_ref(clause.written, &clause.ctx) {
@@ -5582,6 +5719,8 @@ impl CoreData {
                                     error_class: "RBS::NoSuperclassFoundError",
                                     member: Some(clause.written),
                                     files: vec![clause.file],
+                                    unresolved: None,
+                                    soft_module: false,
                                 });
                             }
                         }
@@ -5590,6 +5729,8 @@ impl CoreData {
                                 error_class: "RBS::InheritModuleError",
                                 member: None,
                                 files: vec![clause.file],
+                                unresolved: None,
+                                soft_module: false,
                             });
                         }
                         Some(_) => {}
@@ -5610,6 +5751,8 @@ impl CoreData {
                                 error_class: "RBS::NoSelfTypeFoundError",
                                 member: Some(clause.written),
                                 files: vec![clause.file],
+                                unresolved: None,
+                                soft_module: false,
                             });
                         }
                     }
@@ -5631,6 +5774,8 @@ impl CoreData {
                                         error_class: "RBS::NoMixinFoundError",
                                         member: Some(clause.written),
                                         files: vec![clause.file],
+                                        unresolved: None,
+                                        soft_module: false,
                                     });
                                 }
                             }
@@ -5641,6 +5786,8 @@ impl CoreData {
                                     error_class: "RBS::MixinClassError",
                                     member: Some(intern(&format!("::{qual}"))),
                                     files: vec![clause.file],
+                                    unresolved: None,
+                                    soft_module: false,
                                 });
                             }
                             Some(_) => {}
@@ -5697,6 +5844,8 @@ impl CoreData {
                         error_class: "RBS::RecursiveAncestorError",
                         member: None,
                         files: vec![file],
+                        unresolved: None,
+                        soft_module: false,
                     },
                     None => BuildStatus::Unsupported,
                 };
@@ -5751,6 +5900,15 @@ impl CoreData {
                 }
                 for target in links {
                     let inherited = instance_status_at(data, target, tracking, memo, stack);
+                    // A module's OWN NoTypeFoundError (its method signatures)
+                    // does not fail an includer: `define_instance` imports its
+                    // methods without validating them.
+                    if matches!(
+                        &inherited,
+                        BuildStatus::Exact { soft_module: true, .. }
+                    ) {
+                        continue;
+                    }
                     status = better(status, inherited);
                     // The reference raises on the first failing link and stops
                     // walking: visiting the rest can replace it with a later
@@ -5842,6 +6000,12 @@ impl CoreData {
                                 memo,
                                 &mut HashSet::new(),
                             );
+                            if matches!(
+                                &inherited,
+                                BuildStatus::Exact { soft_module: true, .. }
+                            ) {
+                                continue;
+                            }
                             status = better(status, inherited);
                             if !matches!(status, BuildStatus::Builds) {
                                 return status;
@@ -5868,17 +6032,18 @@ impl CoreData {
             candidates.insert(key.0);
         }
         candidates.extend(tracking.structural_unsupported.iter().copied());
+        candidates.extend(tracking.unresolved_type_failures.keys().copied());
 
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
         for qual in candidates {
             match singleton_status_at(self, qual, tracking, &mut memo) {
-                BuildStatus::Exact { error_class, member, mut files } => {
+                BuildStatus::Exact { error_class, member, mut files, unresolved, soft_module: _ } => {
                     files.sort_unstable();
                     files.dedup();
                     facts.failures.insert(
                         qual,
-                        DefinitionBuildFailure { class: qual, error_class, member, files },
+                        DefinitionBuildFailure { class: qual, error_class, member, files, unresolved },
                     );
                 }
                 BuildStatus::Unsupported => {
@@ -6081,6 +6246,16 @@ impl CoreData {
                 .is_some_and(|e| e.instance_unbuildable)
     }
 
+    /// rigor-rs#1320: whether the receiver's OWN instance definition failed to
+    /// build on the reference (a hard-unbuildable entry, or a module kept soft
+    /// so its `define_instance` contribution still serves includers). Every
+    /// return/arity/overload lookup on that receiver must decline.
+    fn instance_receiver_failed(&self, class_name: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.classes.get(key).is_some_and(|e| e.instance_unbuildable)
+            || self.qualified.get(key).is_some_and(|e| e.instance_unbuildable)
+    }
+
     /// The `(return class, nilable)` of `class_name#method` for a receiver the
     /// source index typed — [`Self::method_return_nilable`] with the
     /// qualified-preferred routing of [`Self::prefers_qualified_return`]. The
@@ -6092,6 +6267,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         if self.prefers_qualified_return(class_name) {
             self.qualified_method_return_core(class_name, method)
         } else {
@@ -6111,6 +6289,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<Vec<RbsReturnShape>> {
+        if self.instance_receiver_failed(class_name) {
+            return None;
+        }
         if !self.prefers_qualified_return(class_name) {
             return self
                 .method_tuple_return(class_name, method)
@@ -7400,7 +7581,7 @@ impl CoreData {
         receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
-        if entry.instance_unbuildable {
+        if entry.instance_unbuildable && !entry.instance_def_nil {
             return None;
         }
         let alias_name = entry.aliases.get_key_value(method).map(|(&k, _)| k)?;
@@ -7452,7 +7633,7 @@ impl CoreData {
         receiver_chain: &[&'static str],
         visits: &mut ResolveVisits,
     ) -> Option<ResolvedMethod> {
-        if entry.instance_unbuildable {
+        if entry.instance_unbuildable && !entry.instance_def_nil {
             return None;
         }
         if let Some((&name, _)) = entry.methods.get_key_value(method) {
@@ -7539,7 +7720,7 @@ impl CoreData {
                 let Some(e) = self.method_table_entry(table, anc) else {
                     continue;
                 };
-                if e.instance_unbuildable {
+                if e.instance_unbuildable && !e.instance_def_nil {
                     return None;
                 }
                 if let Some((&name, _)) = e.methods.get_key_value(method) {
@@ -7640,7 +7821,9 @@ impl CoreData {
             };
             let target = target?;
             let target_entry = self.method_table_entry(table, target)?;
-            if target_entry.instance_unbuildable || visits.full.contains(&(table, target)) {
+            if (target_entry.instance_unbuildable && !target_entry.instance_def_nil)
+                || visits.full.contains(&(table, target))
+            {
                 return None;
             }
             if let Some(found) =
@@ -7690,7 +7873,7 @@ impl CoreData {
                 let Some(e) = self.method_table_entry(table, anc) else {
                     continue;
                 };
-                if e.instance_unbuildable && anc != key {
+                if e.instance_unbuildable && !e.instance_def_nil && anc != key {
                     return None;
                 }
                 if let Some((&name, _)) = e.methods.get_key_value(method) {
@@ -7758,7 +7941,7 @@ impl CoreData {
             let Some(e) = self.method_table_entry(table, anc) else {
                 continue;
             };
-            if e.instance_unbuildable {
+            if e.instance_unbuildable && !e.instance_def_nil {
                 continue;
             }
             if let Some((&name, _)) = e.methods.get_key_value(method) {
@@ -8683,6 +8866,54 @@ struct DefinitionTracking {
     /// declaration's file.
     decl_first_file: HashMap<&'static str, &'static str>,
     decl_super_file: HashMap<&'static str, &'static str>,
+    /// rigor-rs#1320: member-level type references project declarations wrote,
+    /// kept apart from the bundled entries' refs so the unresolved-name build
+    /// failure can be attributed to the project reopen that introduced it.
+    member_type_refs: HashMap<&'static str, Vec<TrackedTypeRef>>,
+    /// rigor-rs#1320: the first unresolved project member reference per
+    /// pre-existing class/module — a `NoTypeFoundError` that fails its build.
+    unresolved_type_failures: HashMap<&'static str, UnresolvedTypeFailure>,
+}
+
+/// rigor-rs#1320: one project-phase member-level type reference with the
+/// source position the reference's `NoTypeFoundError` location names.
+#[derive(Clone, Debug)]
+struct TrackedTypeRef {
+    written: &'static str,
+    ctx: Vec<&'static str>,
+    file: &'static str,
+    /// The file's interned RBS source (one shared copy per file), kept so the
+    /// `RBS::Location#to_s` position is rendered only for the reference that
+    /// ends up failing the build.
+    code: &'static str,
+    start: i32,
+    end: i32,
+    /// `true` for an instance-side reference (method/attribute signature,
+    /// superclass/self-type/include/prepend argument); `false` for an
+    /// `extend` argument, which only the singleton build validates.
+    instance_side: bool,
+    /// Traversal priority: variance-validated member types first, then the
+    /// argument-presence checks, then the singleton-only `extend` args.
+    priority: u8,
+}
+
+/// rigor-rs#1320: the classes/modules split the unresolved-reference pass
+/// reports for the post-`finish` neutralisation.
+#[derive(Default)]
+struct UnresolvedProjectFailures {
+    instance_classes: Vec<&'static str>,
+    instance_modules: Vec<&'static str>,
+    singleton_only: Vec<&'static str>,
+}
+
+/// rigor-rs#1320: one class/module whose own definition build fails with
+/// `RBS::NoTypeFoundError` on an unresolved project member reference.
+#[derive(Clone, Debug)]
+struct UnresolvedTypeFailure {
+    member: &'static str,
+    token: &'static str,
+    location: &'static str,
+    file: &'static str,
 }
 
 /// Issue #1105: where a project-phase type application sits. RBS checks the
@@ -8832,6 +9063,43 @@ impl Builder {
             argc,
             args,
         });
+    }
+
+    /// rigor-rs#1320: record the project-phase member-level type references of
+    /// one declaration, with the source position the reference's
+    /// `NoTypeFoundError` location names.
+    fn track_project_type_refs(
+        &mut self,
+        qual: Option<&'static str>,
+        refs: &[TypeNodeRef],
+        ctx: &[&'static str],
+        code: &'static str,
+        instance_side: bool,
+        priority: u8,
+    ) {
+        if self.member_phase != MemberPhase::Project {
+            return;
+        }
+        let Some(qual) = qual else { return };
+        let Some(file) = self.current_definition_file() else {
+            return;
+        };
+        if refs.is_empty() {
+            return;
+        }
+        let entries = self.definition_tracking.member_type_refs.entry(qual).or_default();
+        for r in refs {
+            entries.push(TrackedTypeRef {
+                written: r.name,
+                ctx: ctx.to_vec(),
+                file,
+                code,
+                start: r.start,
+                end: r.end,
+                instance_side,
+                priority,
+            });
+        }
     }
 
     /// Record the project/collection file carrying one member key.
@@ -9300,6 +9568,78 @@ impl Builder {
         out
     }
 
+    /// rigor-rs#1320: find the pre-existing classes/modules whose project
+    /// reopen references a type no loaded declaration provides. The reference's
+    /// `stub_missing_referenced_types` only stubs references on classes whose
+    /// PRIMARY declaration is a project file; a reopened core/stdlib/plugin
+    /// class therefore reaches `DefinitionBuilder#build_instance` with the
+    /// unresolved name and raises `RBS::NoTypeFoundError` (the class reads
+    /// `Dynamic[top]`). Returns the split for neutralisation and records the
+    /// exact failure tuple for the run-level row.
+    fn unresolved_project_type_failures(
+        &mut self,
+        project_classes: &HashSet<&'static str>,
+    ) -> UnresolvedProjectFailures {
+        let refs_by_qual = std::mem::take(&mut self.definition_tracking.member_type_refs);
+        let mut out = UnresolvedProjectFailures::default();
+        let mut quals: Vec<&'static str> = refs_by_qual.keys().copied().collect();
+        quals.sort_unstable();
+        for qual in quals {
+            if project_classes.contains(qual) {
+                continue;
+            }
+            let Some(refs) = refs_by_qual.get(qual) else { continue };
+            let mut best_instance: Option<(u8, usize, &TrackedTypeRef)> = None;
+            let mut best_singleton: Option<(u8, usize, &TrackedTypeRef)> = None;
+            for (idx, r) in refs.iter().enumerate() {
+                if self.resolve_type_name_rbs(r.written, &r.ctx).is_some() {
+                    continue;
+                }
+                let slot = if r.instance_side { &mut best_instance } else { &mut best_singleton };
+                let key = (r.priority, idx);
+                if slot.is_none_or(|(p, i, _)| key < (p, i)) {
+                    *slot = Some((r.priority, idx, r));
+                }
+            }
+            let Some((_, _, r)) = best_instance.or(best_singleton) else {
+                continue;
+            };
+            let instance = best_instance.is_some();
+            // Variance-validated member types (methods/attributes and
+            // instance-side ancestor args) raise with the written name; the
+            // singleton-only `extend` presence check raises with the
+            // `absolute!`d spelling.
+            let member = if r.priority != 2 || r.written.starts_with("::") {
+                r.written
+            } else {
+                intern(&format!("::{}", r.written))
+            };
+            let token = member.strip_prefix("::").unwrap_or(member);
+            if instance {
+                self.definition_tracking.unresolved_type_failures.insert(
+                    qual,
+                    UnresolvedTypeFailure {
+                        member,
+                        token,
+                        location: intern(&rbs_location_string(
+                            r.file, r.code, r.start, r.end,
+                        )),
+                        file: r.file,
+                    },
+                );
+                let is_module = self.qualified.get(qual).is_some_and(|e| e.is_module);
+                if is_module {
+                    out.instance_modules.push(qual);
+                } else {
+                    out.instance_classes.push(qual);
+                }
+            } else {
+                out.singleton_only.push(qual);
+            }
+        }
+        out
+    }
+
     /// rigor-rs#1105: whether an ancestor of `qual` (superclass chain and
     /// mixins, `qual` excluded) declares a plain `@ivar`. An unresolvable link
     /// answers `false`: the class fails to build anyway.
@@ -9699,7 +10039,7 @@ impl Builder {
     /// the per-file resolution context a PROJECT signature ingests under
     /// (issue #168 — `use` imports and `# resolve-type-names: false`); `None`
     /// is the bundled/plugin path, byte-identical to the previous behaviour.
-    fn ingest_sig(&mut self, code: &str, sig: &SignatureNode<'_>, ctx: Option<&FileSigCtx>) {
+    fn ingest_sig(&mut self, code: &'static str, sig: &SignatureNode<'_>, ctx: Option<&FileSigCtx>) {
         self.conformance.walk(code, sig.directives(), sig.declarations());
         for decl in sig.declarations().iter() {
             // `false` = top-level (file-level) declaration: only these may enter
@@ -9860,7 +10200,7 @@ impl Builder {
         &mut self,
         i: &InterfaceNode,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let Some(name) = type_name_str(&i.name()) else {
@@ -9950,7 +10290,7 @@ impl Builder {
         c: &ClassNode,
         nested: bool,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let tn = c.name();
@@ -9986,11 +10326,20 @@ impl Builder {
         // Issue #168: the superclass's type ARGUMENTS are member-level
         // references (`class D < Goo[Missing]`); the super NAME itself fails
         // the definition build instead of reaching the stub pass.
+        let project = self.member_phase == MemberPhase::Project;
         let mut super_arg_names = Vec::new();
+        let mut super_arg_refs = Vec::new();
         if let Some(sc) = c.super_class() {
             for arg in sc.args().iter() {
-                collect_type_node_names(&arg, ctx, &mut super_arg_names);
+                if project {
+                    collect_type_node_refs(&arg, ctx, &mut super_arg_refs);
+                } else {
+                    collect_type_node_names(&arg, ctx, &mut super_arg_names);
+                }
             }
+        }
+        if project {
+            super_arg_names.extend(super_arg_refs.iter().map(|r| r.name));
         }
         let mut entry = ClassEntry {
             superclass,
@@ -10037,6 +10386,7 @@ impl Builder {
         entry.member_ctxs.push(child_enclosing.clone());
         Self::record_ref_names(&mut entry, super_arg_names.iter().copied());
         Self::record_instance_ref_names(&mut entry, &super_arg_names);
+        self.track_project_type_refs(Some(qual), &super_arg_refs, &child_enclosing, code, true, 1);
         self.collect_members(c.members().iter(), &mut entry, &child_enclosing, code, ctx);
         self.merge_qualified(qual, entry.clone());
         self.short_to_qualified_push(name, qual);
@@ -10048,7 +10398,7 @@ impl Builder {
         m: &ModuleNode,
         nested: bool,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         let tn = m.name();
@@ -10079,7 +10429,9 @@ impl Builder {
         let qual = qualified_name(enclosing, &tn);
         let inner_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
+        let project = self.member_phase == MemberPhase::Project;
         let mut self_arg_names = Vec::new();
+        let mut self_arg_refs = Vec::new();
         for st in m.self_types().iter() {
             if let Node::ModuleSelf(ms) = st {
                 if let Some(w) = written_ref_ctx(ctx, &ms.name()) {
@@ -10089,9 +10441,16 @@ impl Builder {
                     }
                 }
                 for arg in ms.args().iter() {
-                    collect_type_node_names(&arg, ctx, &mut self_arg_names);
+                    if project {
+                        collect_type_node_refs(&arg, ctx, &mut self_arg_refs);
+                    } else {
+                        collect_type_node_names(&arg, ctx, &mut self_arg_names);
+                    }
                 }
             }
+        }
+        if project {
+            self_arg_names.extend(self_arg_refs.iter().map(|r| r.name));
         }
         self.known_type_names.insert(qual);
         if let Some(file) = self.current_definition_file() {
@@ -10125,6 +10484,7 @@ impl Builder {
         entry.member_ctxs.push(child_enclosing.clone());
         Self::record_ref_names(&mut entry, self_arg_names.iter().copied());
         Self::record_instance_ref_names(&mut entry, &self_arg_names);
+        self.track_project_type_refs(Some(qual), &self_arg_refs, &child_enclosing, code, true, 1);
         self.collect_members(m.members().iter(), &mut entry, &child_enclosing, code, ctx);
         self.merge_qualified(qual, entry.clone());
         self.short_to_qualified_push(name, qual);
@@ -10313,7 +10673,7 @@ impl Builder {
         members: impl Iterator<Item = Node<'a>>,
         entry: &mut ClassEntry,
         enclosing: &[&'static str],
-        code: &str,
+        code: &'static str,
         ctx: Option<&FileSigCtx>,
     ) {
         // A bare `private` / `public` member is a SECTION modifier: it applies to
@@ -10366,13 +10726,28 @@ impl Builder {
                     // (`validate_type_params` never reaches them), `def self?.x`
                     // contributes because its instance side exists.
                     if !matches!(kind, MethodDefinitionKind::Singleton) && mname != "initialize" {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
+                        let mut refs = Vec::new();
                         for ov in md.overloads().iter() {
                             if let Node::MethodDefinitionOverload(ovn) = ov {
                                 if let Node::MethodType(mt) = ovn.method_type() {
-                                    collect_method_type_names(&mt, ctx, &mut names);
+                                    if project {
+                                        collect_method_type_refs(&mt, ctx, &mut refs);
+                                    } else {
+                                        collect_method_type_names(&mt, ctx, &mut names);
+                                    }
                                 }
                             }
+                        }
+                        if project {
+                            names.extend(refs.iter().map(|r| r.name));
+                        }
+                        // A `| ...`-overloading member's own types are never
+                        // resolved (`validate_type_params` skips it); only a
+                        // plain member can fail the build on an unresolved ref.
+                        if !md.overloading() {
+                            self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         }
                         Self::record_ref_names(entry, names.clone());
                         // rigor-rs#493 item 12: an `...`-overloading member's
@@ -10525,8 +10900,16 @@ impl Builder {
                     // member-level reference (`kind == :singleton` stands it
                     // down, exactly like `def self.x`).
                     if a.kind() != AttributeKind::Singleton {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
-                        collect_type_node_names(&a.type_(), ctx, &mut names);
+                        let mut refs = Vec::new();
+                        if project {
+                            collect_type_node_refs(&a.type_(), ctx, &mut refs);
+                            names.extend(refs.iter().map(|r| r.name));
+                        } else {
+                            collect_type_node_names(&a.type_(), ctx, &mut names);
+                        }
+                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         Self::record_ref_names(entry, names.clone());
                         Self::record_instance_ref_names(entry, &names);
                     }
@@ -10555,8 +10938,16 @@ impl Builder {
                         Self::record_attr_ivar(entry, a.name().as_str(), a.ivar_name(), &a.type_(), code, ctx, enclosing, self);
                     }
                     if a.kind() != AttributeKind::Singleton {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
-                        collect_type_node_names(&a.type_(), ctx, &mut names);
+                        let mut refs = Vec::new();
+                        if project {
+                            collect_type_node_refs(&a.type_(), ctx, &mut refs);
+                            names.extend(refs.iter().map(|r| r.name));
+                        } else {
+                            collect_type_node_names(&a.type_(), ctx, &mut names);
+                        }
+                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         Self::record_ref_names(entry, names.clone());
                         Self::record_instance_ref_names(entry, &names);
                     }
@@ -10585,8 +10976,16 @@ impl Builder {
                         Self::record_attr_ivar(entry, a.name().as_str(), a.ivar_name(), &a.type_(), code, ctx, enclosing, self);
                     }
                     if a.kind() != AttributeKind::Singleton {
+                        let project = self.member_phase == MemberPhase::Project;
                         let mut names = Vec::new();
-                        collect_type_node_names(&a.type_(), ctx, &mut names);
+                        let mut refs = Vec::new();
+                        if project {
+                            collect_type_node_refs(&a.type_(), ctx, &mut refs);
+                            names.extend(refs.iter().map(|r| r.name));
+                        } else {
+                            collect_type_node_names(&a.type_(), ctx, &mut names);
+                        }
+                        self.track_project_type_refs(qual, &refs, enclosing, code, true, 0);
                         Self::record_ref_names(entry, names.clone());
                         Self::record_instance_ref_names(entry, &names);
                     }
@@ -10633,10 +11032,20 @@ impl Builder {
                     // are also instance-def build inputs — `include G[Hash]`
                     // under a bare `class Hash` fails the includer on the
                     // reference (rigor-rs#493).
+                    let project = self.member_phase == MemberPhase::Project;
                     let mut names = Vec::new();
+                    let mut refs = Vec::new();
                     for arg in inc.args().iter() {
-                        collect_type_node_names(&arg, ctx, &mut names);
+                        if project {
+                            collect_type_node_refs(&arg, ctx, &mut refs);
+                        } else {
+                            collect_type_node_names(&arg, ctx, &mut names);
+                        }
                     }
+                    if project {
+                        names.extend(refs.iter().map(|r| r.name));
+                    }
+                    self.track_project_type_refs(qual, &refs, enclosing, code, true, 1);
                     Self::record_instance_ref_names(entry, &names);
                     Self::record_ref_names(entry, names);
                     if let Some(modname) = type_name_str(&inc.name()) {
@@ -10680,10 +11089,20 @@ impl Builder {
                     // method EXISTENCE that is the same contribution as an
                     // `include`; the walks keep the ordering distinction so a
                     // first-definer-wins return lookup stays faithful.
+                    let project = self.member_phase == MemberPhase::Project;
                     let mut names = Vec::new();
+                    let mut refs = Vec::new();
                     for arg in pre.args().iter() {
-                        collect_type_node_names(&arg, ctx, &mut names);
+                        if project {
+                            collect_type_node_refs(&arg, ctx, &mut refs);
+                        } else {
+                            collect_type_node_names(&arg, ctx, &mut names);
+                        }
                     }
+                    if project {
+                        names.extend(refs.iter().map(|r| r.name));
+                    }
+                    self.track_project_type_refs(qual, &refs, enclosing, code, true, 1);
                     Self::record_instance_ref_names(entry, &names);
                     Self::record_ref_names(entry, names);
                     if let Some(modname) = type_name_str(&pre.name()) {
@@ -10723,10 +11142,20 @@ impl Builder {
                     // Random::Formatter` ⇒ `SecureRandom.hex`). Record the
                     // module name; the singleton lookup resolves it conservatively
                     // (an unknown extended module ⇒ surface incomplete ⇒ silent).
+                    let project = self.member_phase == MemberPhase::Project;
                     let mut names = Vec::new();
+                    let mut refs = Vec::new();
                     for arg in ext.args().iter() {
-                        collect_type_node_names(&arg, ctx, &mut names);
+                        if project {
+                            collect_type_node_refs(&arg, ctx, &mut refs);
+                        } else {
+                            collect_type_node_names(&arg, ctx, &mut names);
+                        }
                     }
+                    if project {
+                        names.extend(refs.iter().map(|r| r.name));
+                    }
+                    self.track_project_type_refs(qual, &refs, enclosing, code, false, 2);
                     Self::record_ref_names(entry, names);
                     if let Some(modname) = type_name_str(&ext.name()) {
                         if !entry.extends.contains(&modname) {
@@ -11960,6 +12389,193 @@ fn collect_function_type_names(
         }
     }
     collect_type_node_names(&ft.return_type(), ctx, out);
+}
+
+/// rigor-rs#1320: one name-bearing type node with its source byte range.
+#[derive(Clone, Copy)]
+struct TypeNodeRef {
+    name: &'static str,
+    start: i32,
+    end: i32,
+}
+
+
+fn collect_method_type_refs(
+    mt: &ruby_rbs::node::MethodTypeNode,
+    ctx: Option<&FileSigCtx>,
+    out: &mut Vec<TypeNodeRef>,
+) {
+    walk_method_type_refs(mt, ctx, &mut |name, start, end| {
+        out.push(TypeNodeRef { name, start, end });
+    });
+}
+
+
+fn collect_type_node_refs(node: &Node, ctx: Option<&FileSigCtx>, out: &mut Vec<TypeNodeRef>) {
+    walk_type_node_refs(node, ctx, &mut |name, start, end| {
+        out.push(TypeNodeRef { name, start, end });
+    });
+}
+
+fn walk_method_type_refs(
+    mt: &ruby_rbs::node::MethodTypeNode,
+    ctx: Option<&FileSigCtx>,
+    f: &mut dyn FnMut(&'static str, i32, i32),
+) {
+    walk_type_node_refs(&mt.type_(), ctx, f);
+    if let Some(b) = mt.block() {
+        walk_type_node_refs(&b.type_(), ctx, f);
+        if let Some(st) = b.self_type() {
+            walk_type_node_refs(&st, ctx, f);
+        }
+    }
+}
+
+fn walk_type_node_refs(
+    node: &Node,
+    ctx: Option<&FileSigCtx>,
+    f: &mut dyn FnMut(&'static str, i32, i32),
+) {
+    let loc = node.location();
+    let (start, end) = (loc.start(), loc.end());
+    match node {
+        Node::ClassInstanceType(ci) => {
+            if let Some(n) = member_name(ctx, &ci.name()) {
+                f(n, start, end);
+            }
+            for a in ci.args().iter() {
+                walk_type_node_refs(&a, ctx, f);
+            }
+        }
+        Node::InterfaceType(i) => {
+            if let Some(n) = member_name(ctx, &i.name()) {
+                f(n, start, end);
+            }
+            for a in i.args().iter() {
+                walk_type_node_refs(&a, ctx, f);
+            }
+        }
+        Node::AliasType(a) => {
+            if let Some(n) = member_name(ctx, &a.name()) {
+                f(n, start, end);
+            }
+            for arg in a.args().iter() {
+                walk_type_node_refs(&arg, ctx, f);
+            }
+        }
+        Node::UnionType(u) => {
+            for t in u.types().iter() {
+                walk_type_node_refs(&t, ctx, f);
+            }
+        }
+        Node::IntersectionType(u) => {
+            for t in u.types().iter() {
+                walk_type_node_refs(&t, ctx, f);
+            }
+        }
+        Node::OptionalType(o) => walk_type_node_refs(&o.type_(), ctx, f),
+        Node::TupleType(t) => {
+            for e in t.types().iter() {
+                walk_type_node_refs(&e, ctx, f);
+            }
+        }
+        Node::RecordType(r) => {
+            for (_k, field) in r.all_fields().iter() {
+                match field {
+                    Node::RecordFieldType(rf) => walk_type_node_refs(&rf.type_(), ctx, f),
+                    other => walk_type_node_refs(&other, ctx, f),
+                }
+            }
+        }
+        Node::ProcType(p) => {
+            walk_type_node_refs(&p.type_(), ctx, f);
+            if let Some(b) = p.block() {
+                walk_type_node_refs(&b.type_(), ctx, f);
+                if let Some(st) = b.self_type() {
+                    walk_type_node_refs(&st, ctx, f);
+                }
+            }
+            if let Some(st) = p.self_type() {
+                walk_type_node_refs(&st, ctx, f);
+            }
+        }
+        Node::FunctionType(ft) => walk_function_type_refs(ft, ctx, f),
+        Node::MethodType(mt) => walk_method_type_refs(mt, ctx, f),
+        Node::BlockType(b) => {
+            walk_type_node_refs(&b.type_(), ctx, f);
+            if let Some(st) = b.self_type() {
+                walk_type_node_refs(&st, ctx, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_function_type_refs(
+    ft: &ruby_rbs::node::FunctionTypeNode,
+    ctx: Option<&FileSigCtx>,
+    f: &mut dyn FnMut(&'static str, i32, i32),
+) {
+    for p in ft
+        .required_positionals()
+        .iter()
+        .chain(ft.optional_positionals().iter())
+        .chain(ft.trailing_positionals().iter())
+    {
+        match p {
+            Node::FunctionParam(fp) => walk_type_node_refs(&fp.type_(), ctx, f),
+            other => walk_type_node_refs(&other, ctx, f),
+        }
+    }
+    for p in [
+        ft.rest_positionals(),
+        ft.rest_keywords(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match p {
+            Node::FunctionParam(fp) => walk_type_node_refs(&fp.type_(), ctx, f),
+            other => walk_type_node_refs(&other, ctx, f),
+        }
+    }
+    for (_k, v) in ft
+        .required_keywords()
+        .iter()
+        .chain(ft.optional_keywords().iter())
+    {
+        match v {
+            Node::FunctionParam(fp) => walk_type_node_refs(&fp.type_(), ctx, f),
+            other => walk_type_node_refs(&other, ctx, f),
+        }
+    }
+    walk_type_node_refs(&ft.return_type(), ctx, f);
+}
+
+/// rigor-rs#1320: the reference's `RBS::Location#to_s` for a type node's byte
+/// range — `file:start_line:start_col...end_line:end_col` with 1-based lines
+/// and 0-based character columns (RBS `Buffer#pos_to_loc`).
+fn rbs_location_string(file: &str, code: &str, start: i32, end: i32) -> String {
+    let to_byte = |pos: i32| usize::try_from(pos).unwrap_or(0).min(code.len());
+    let pos = |byte: usize| -> (usize, usize) {
+        let mut line = 1usize;
+        let mut col = 0usize;
+        for (idx, ch) in code.char_indices() {
+            if idx >= byte {
+                break;
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    };
+    let (sl, sc) = pos(to_byte(start));
+    let (el, ec) = pos(to_byte(end));
+    format!("{file}:{sl}:{sc}...{el}:{ec}")
 }
 
 /// Issue #168 (`synthesize_missing_namespaces` in the reference): a project

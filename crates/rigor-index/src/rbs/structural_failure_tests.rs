@@ -2303,3 +2303,160 @@ end
     assert!(!idx.method_has_inferred_signature("Widget", "run"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// rigor-rs#1320: a project reopen of a pre-existing class that names a type
+/// nothing provides fails its definition build (`RBS::NoTypeFoundError`) on
+/// the reference — the missing-type stub pass only covers classes whose
+/// primary declaration is a project file. The class reads `Dynamic[top]` on
+/// both sides and the run-level row carries the exact unresolved detail.
+#[test]
+fn core_class_reopen_with_unresolved_type_fails_build() {
+    let (idx, dir) = load(
+        "core_reopen_missing",
+        "class Integer\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"), "instance side must decline");
+    assert!(idx.class_has_singleton_method("Integer", "zork"), "singleton side must decline");
+    assert!(idx.method_arity("Integer", "+").is_none(), "arity must decline");
+    assert!(idx.method_return("Integer", "to_s").is_none(), "return must decline");
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let f = facts.failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    assert_eq!(f.files.len(), 1);
+    assert!(f.files[0].ends_with("/s.rbs"), "{:?}", f.files);
+    let detail = f.unresolved.as_ref().expect("unresolved detail");
+    assert_eq!(detail.token, "Missing");
+    assert!(
+        detail.location.as_deref().is_some_and(|l| l.ends_with(":2:12...2:19")),
+        "{:?}",
+        detail.location
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Controls: a declared type, and one a project class's stub pass
+    // supplies, resolve, so the reopened classes still witness `zork`.
+    let (idx, dir) = load(
+        "core_reopen_stubbed",
+        "class Foo\n  def x: (Missing) -> Integer\nend\nclass Integer\n  def zed: (Missing) -> Missing\nend\nclass Float\n  def zed: () -> Integer\nend\n",
+    );
+    assert!(
+        !idx.class_has_method("Integer", "zork"),
+        "stubbed type must build: {:?}",
+        idx.definition_build_facts()
+    );
+    assert!(!idx.class_has_method("Float", "zork"), "buildable reopen must build");
+    let facts = idx.definition_build_facts();
+    assert!(!facts.failures.contains_key("Integer"), "{facts:?}");
+    assert!(!facts.failures.contains_key("Float"), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "core_reopen_declared",
+        "class Missing\nend\nclass Integer\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "declared type must build");
+    assert!(!idx.definition_build_facts().failures.contains_key("Integer"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320: the failure reaches descendants and self-typed modules, but
+/// `def self.x` / `initialize` signatures (never variance-validated) and an
+/// unresolved `extend` argument (singleton-only) stay out of the instance
+/// build.
+#[test]
+fn unresolved_core_reopen_propagation_and_controls() {
+    let (idx, dir) = load(
+        "core_reopen_sub",
+        "class Sub < Integer\nend\nclass Integer\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Sub", "zork"), "descendant instance must decline");
+    assert!(idx.class_has_singleton_method("Sub", "zork"), "descendant singleton must decline");
+    let f = idx.definition_build_facts().failures.get("Sub").expect("Sub failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "core_reopen_selfonly_init",
+        "class Integer\n  def self.zed: (Missing) -> Missing\n  def initialize: (Missing) -> void\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "self-only missing type builds");
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    assert!(
+        !idx.definition_build_facts().failures.contains_key("Integer"),
+        "initialize is not variance-validated: {:?}",
+        idx.definition_build_facts()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An unresolved `include` argument fails both sides; the member keeps the
+    // written spelling. An unresolved `extend` argument fails only the
+    // singleton side.
+    let (idx, dir) = load(
+        "core_reopen_mixin_args",
+        "module M[T]\nend\nclass Integer\n  include M[Missing]\nend\nclass String\n  extend M[Missing]\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"));
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    let f = idx.definition_build_facts().failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    assert!(!idx.class_has_method("String", "zork"), "extend arg leaves instance side");
+    assert!(idx.class_has_singleton_method("String", "zork"), "extend arg singleton declines");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320 review B2: a `| ...`-overloading member's own types are never
+/// variance-validated, so an unresolved type in its signature must not fail
+/// the class build (the usual way to extend a core operator).
+#[test]
+fn overloading_reopen_with_unresolved_type_still_builds() {
+    let (idx, dir) = load(
+        "core_reopen_overloading_missing",
+        "class Integer\n  def +: (Money) -> Money | ...\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "overloading member must build");
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    assert!(idx.method_arity("Integer", "+").is_some());
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.is_empty(), "{facts:?}");
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A plain member beside the `| ...` overload still fails the build, and
+    // the first failure names its own unresolved type.
+    let (idx, dir) = load(
+        "core_reopen_overloading_plus_plain",
+        "class Integer\n  def +: (Money) -> Money | ...\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"));
+    let f = idx.definition_build_facts().failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320: a reopened MODULE's own instance definition fails on the
+/// reference, but its `define_instance` contribution to includers/extenders
+/// still builds; only its own receiver (and singleton) reads `Dynamic[top]`.
+#[test]
+fn unresolved_core_module_reopen_stays_soft_for_includers() {
+    let (idx, dir) = load(
+        "core_module_reopen_missing",
+        "module Kernel\n  def zed: (Missing) -> Missing\nend\nclass C\n  extend Kernel\nend\n",
+    );
+    assert!(idx.class_has_method("Kernel", "zork"), "Kernel instance must decline");
+    assert!(idx.class_has_singleton_method("Kernel", "zork"), "Kernel singleton must decline");
+    assert!(!idx.class_has_method("Integer", "zork"), "Integer still witnesses zork");
+    assert_eq!(idx.method_arity("Integer", "zed"), Some((1, Some(1))));
+    // An extended module keeps its instance methods on the extender's
+    // singleton surface, and the extender does not inherit the module's
+    // failure.
+    assert!(!idx.class_has_method("C", "zork"));
+    assert!(!idx.class_has_singleton_method("C", "zork"));
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.contains_key("Kernel"), "{facts:?}");
+    assert!(!facts.failures.contains_key("C"), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
