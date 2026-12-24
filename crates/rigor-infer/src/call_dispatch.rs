@@ -7,7 +7,7 @@ use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
-use crate::{folding, ParamBoundReturn, TypeEnv, Typer};
+use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
 
 impl<'i> Typer<'i> {
     /// Type a method call with a receiver, running the conservative head of the
@@ -1288,6 +1288,8 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
+            let arg_binding_permitted =
+                self.arg_binding_permitted(&src_name, method, DefKind::Instance);
             if let Some(answer) = self.source.rbs_instance_answer_for_call_with_receiver_args(
                 self.index,
                 &src_name,
@@ -1298,6 +1300,7 @@ impl<'i> Typer<'i> {
                 false,
                 arg_refs.as_deref(),
                 &receiver_type_args,
+                arg_binding_permitted,
             ) {
                 // `Object#class` is `() -> Class` in RBS, but the
                 // reference's meta-introspection types `Nominal[Foo].class`
@@ -1669,6 +1672,9 @@ impl<'i> Typer<'i> {
                 .iter()
                 .position(|param| param == name)
                 .and_then(|pos| receiver_args.get(pos).copied()),
+            RetainedParamType::Literal(scalar) => {
+                Some(interner.intern(Type::Constant(scalar.clone())))
+            }
             RetainedParamType::Optional(inner) => {
                 let value = self.translate_constant_receiver_return(
                     inner, params, receiver_args, interner, depth + 1,
@@ -2005,7 +2011,7 @@ impl<'i> Typer<'i> {
                 args.iter().any(|a| Self::param_mentions_variable(a, name))
             }
             RetainedParamType::Optional(inner) => Self::param_mentions_variable(inner, name),
-            RetainedParamType::Other(_) => false,
+            RetainedParamType::Other(_) | RetainedParamType::Literal(_) => false,
         }
     }
 
@@ -2185,6 +2191,32 @@ impl<'i> Typer<'i> {
         )
     }
 
+    /// The reference's `arg_binding_permitted?` gate (rigor-rs#1372): binding
+    /// method type variables from argument positions is declined when a
+    /// project top-level def or a project definition of the method on the
+    /// receiver's own class (same kind) shadows the RBS method. A source
+    /// superclass or mixin definition is deliberately not consulted (the
+    /// reference's `discovered_method?` is a direct-owner read).
+    pub(crate) fn arg_binding_permitted(
+        &self,
+        class_name: &str,
+        method: &str,
+        kind: DefKind,
+    ) -> bool {
+        if self.source.is_toplevel_def(self.file_key, method) {
+            return false;
+        }
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        match kind {
+            DefKind::Instance => {
+                !self.source.project_declares_method(self.file_key, key, method)
+            }
+            DefKind::Singleton => {
+                !self.source.project_declares_singleton_method(key, method)
+            }
+        }
+    }
+
     /// The project-`sig/` answer for `qualified.method`, shared by the
     /// `Singleton` arm (issue #168) and [`Self::project_sig_singleton_return`]
     /// once each has gated the receiver: a tuple return, else the flat
@@ -2242,12 +2274,19 @@ impl<'i> Typer<'i> {
                         let arg_refs: Option<Vec<&str>> = arg_classes
                             .as_ref()
                             .map(|v| v.iter().map(String::as_str).collect());
-                        let vars =
-                            self.singleton_shape_type_vars(ov, arg_refs.as_deref());
+                        let arg_binding_permitted =
+                            self.arg_binding_permitted(qualified, method, DefKind::Singleton);
+                        let vars = self.singleton_shape_type_vars(
+                            ov,
+                            arg_refs.as_deref(),
+                            arg_binding_permitted,
+                        );
                         if let Some(ty) = self.intern_method_return_shape(
                             &ov.return_shape,
                             interner,
                             &vars,
+                            qualified,
+                            true,
                         ) {
                             return Some(ty);
                         }
@@ -2274,8 +2313,12 @@ impl<'i> Typer<'i> {
         &self,
         ov: &OverloadSignature,
         arg_classes: Option<&[&str]>,
+        arg_binding_permitted: bool,
     ) -> Vec<(&'static str, RbsConstantShape)> {
         let mut vars = Vec::new();
+        if !arg_binding_permitted {
+            return vars;
+        }
         let Some(classes) = arg_classes else {
             return vars;
         };
@@ -2285,8 +2328,11 @@ impl<'i> Typer<'i> {
             .chain(ov.optional_positionals.iter());
         for (param, class) in params.zip(classes) {
             if let RetainedParamType::Variable(name) = param {
-                if !vars.iter().any(|(n, _)| *n == *name) {
-                    vars.push((*name, self.rbs_shape_for_arg_class(class)));
+                let bound = self.rbs_shape_for_arg_class(class);
+                if let Some(entry) = vars.iter_mut().find(|(n, _)| *n == *name) {
+                    entry.1 = RbsConstantShape::union_of([entry.1.clone(), bound]);
+                } else {
+                    vars.push((*name, bound));
                 }
             }
         }
@@ -3447,6 +3493,9 @@ impl crate::Typer<'_> {
                 }
                 _ => None,
             },
+            RetainedParamType::Literal(scalar) => {
+                Some(interner.intern(Type::Constant(scalar.clone())))
+            }
             RetainedParamType::Alias(_, _)
             | RetainedParamType::Interface(_, _)
             | RetainedParamType::Intersection(_) => None,

@@ -81,6 +81,18 @@ impl SourceIndex {
         }
     }
 
+    /// Whether the project declares the SINGLETON method `method` on
+    /// `class_name` (the reference's `discovered_method?(class_name, method,
+    /// :singleton)` direct-owner read): `def self.x`, `def C.x`, `class <<`
+    /// and `instance_eval` defs, plus singleton-side macros. No ancestor walk
+    /// (rigor-rs#1372).
+    pub fn project_declares_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.singleton_methods
+            .get(key)
+            .is_some_and(|m| m.contains(method))
+    }
+
     /// Whether SOME project method named `method` mutates its positional
     /// parameter at `index` in place. See [`Self::mutated_params`].
     pub fn method_mutates_param(&self, method: &str, index: usize) -> bool {

@@ -809,6 +809,30 @@ impl CoreIndex {
             )
     }
 
+    /// See [`rbs::CoreData::concrete_instance_return_for_call_with_receiver_args_and_binding`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn concrete_instance_return_for_call_with_receiver_args_and_binding(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+        arg_binding_permitted: bool,
+    ) -> Option<RbsConcreteReturn> {
+        self.data
+            .concrete_instance_return_for_call_with_receiver_args_and_binding(
+                class_name,
+                method,
+                arg_count,
+                has_block,
+                arg_classes,
+                receiver_type_args,
+                arg_binding_permitted,
+            )
+    }
+
     /// See [`rbs::CoreData::instance_definition_buildable`].
     pub fn instance_definition_buildable(&self, class_name: &str) -> bool {
         self.data.instance_definition_buildable(class_name)

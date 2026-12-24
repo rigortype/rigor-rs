@@ -628,6 +628,8 @@ pub enum RetainedParamType {
     /// `Hash[[K, V], Integer]` renders faithfully; semantically conservative
     /// like `Other` (the acceptance walks admit it).
     Tuple(Vec<RetainedParamType>),
+    /// A literal type argument substituted into a generic alias (rigor-rs#1372).
+    Literal(rigor_types::Scalar),
     /// Any other type shape (base types `bool`/`nil`/`untyped`/`void`/`self`,
     /// literals, records, procs, singletons, …). The `String`
     /// is the verbatim written form sliced from the RBS source.
@@ -679,7 +681,7 @@ impl RetainedParamType {
             RetainedParamType::Optional(inner) => {
                 RetainedParamType::Optional(Box::new(inner.substitute_vars(subst)))
             }
-            RetainedParamType::Other(_) => self.clone(),
+            RetainedParamType::Other(_) | RetainedParamType::Literal(_) => self.clone(),
         }
     }
 }
@@ -984,6 +986,33 @@ impl RbsEvidence {
 }
 
 impl RbsConstantShape {
+    /// `Combinator.union` over retained shapes: flatten nested unions, absorb
+    /// into `Top`, drop `Bot`, and deduplicate (rigor-rs#1372).
+    pub fn union_of(members: impl IntoIterator<Item = RbsConstantShape>) -> RbsConstantShape {
+        let mut flat = Vec::new();
+        for member in members {
+            match member {
+                RbsConstantShape::Union(items) => flat.extend(items),
+                other => flat.push(other),
+            }
+        }
+        if flat.iter().any(|m| matches!(m, RbsConstantShape::Top)) {
+            return RbsConstantShape::Top;
+        }
+        let mut out: Vec<RbsConstantShape> = Vec::new();
+        for member in flat {
+            if matches!(member, RbsConstantShape::Bot) || out.contains(&member) {
+                continue;
+            }
+            out.push(member);
+        }
+        match out.len() {
+            0 => RbsConstantShape::Bot,
+            1 => out.pop().unwrap_or(RbsConstantShape::Bot),
+            _ => RbsConstantShape::Union(out),
+        }
+    }
+
     /// Every class name this shape can mint a `Nominal`/`Singleton` for
     /// (`ClassInstance`, `ClassSingleton`, `Proc` ⇒ `"Proc"`), recursively.
     /// Feeds the Pass-2d registry sweep so `Float::NAN`'s `Float` arg,
@@ -4541,6 +4570,32 @@ impl CoreData {
         arg_classes: Option<&[&str]>,
         receiver_type_args: &[RbsConstantShape],
     ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for_call_with_receiver_args_and_binding(
+            class_name,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+            receiver_type_args,
+            true,
+        )
+    }
+
+    /// [`Self::concrete_instance_return_for_call_with_receiver_args`] with the
+    /// reference's `arg_binding_permitted?` gate (rigor-rs#1372): when the
+    /// project defines the method in source, method type variables are not
+    /// bound from arguments (receiver class type arguments still are).
+    #[allow(clippy::too_many_arguments)]
+    pub fn concrete_instance_return_for_call_with_receiver_args_and_binding(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+        arg_binding_permitted: bool,
+    ) -> Option<RbsConcreteReturn> {
         let qualified = self.prefers_qualified_return(class_name);
         // A definition the reference cannot build has no RBS surface at all
         // (`instance_definition` is nil), so no signature return answers.
@@ -4574,6 +4629,7 @@ impl CoreData {
                 receiver_type_args,
                 Some(ov),
                 arg_classes,
+                arg_binding_permitted,
             );
             let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
                 match self.shape_concrete_depth(&ov.return_shape, 0, &vars) {
@@ -4639,6 +4695,7 @@ impl CoreData {
                 receiver_type_args,
                 Some(ov),
                 arg_classes,
+                arg_binding_permitted,
             );
             let t = self.shape_truthiness(&ov.return_shape, &vars)?;
             match truth {
@@ -4721,6 +4778,7 @@ impl CoreData {
         receiver_type_args: &[RbsConstantShape],
         overload: Option<&OverloadSignature>,
         arg_classes: Option<&[&str]>,
+        arg_binding_permitted: bool,
     ) -> Vec<(&'static str, RbsConstantShape)> {
         let mut vars: Vec<(&'static str, RbsConstantShape)> = Vec::new();
         // The port only threads receiver/method type arguments for project
@@ -4737,6 +4795,10 @@ impl CoreData {
                 vars.push((*name, arg.clone()));
             }
         }
+        let receiver_bound = vars.len();
+        if !arg_binding_permitted {
+            return vars;
+        }
         if let (Some(ov), Some(classes)) = (overload, arg_classes) {
             let params = ov
                 .required_positionals
@@ -4744,8 +4806,16 @@ impl CoreData {
                 .chain(ov.optional_positionals.iter());
             for (param, class) in params.zip(classes) {
                 if let RetainedParamType::Variable(name) = param {
-                    if !vars.iter().any(|(n, _)| *n == *name) {
-                        vars.push((*name, Self::arg_class_shape(class)));
+                    if vars[..receiver_bound].iter().any(|(n, _)| *n == *name) {
+                        continue;
+                    }
+                    let bound = Self::arg_class_shape(class);
+                    if let Some(entry) =
+                        vars[receiver_bound..].iter_mut().find(|(n, _)| *n == *name)
+                    {
+                        entry.1 = RbsConstantShape::union_of([entry.1.clone(), bound]);
+                    } else {
+                        vars.push((*name, bound));
                     }
                 }
             }
@@ -4908,7 +4978,8 @@ impl CoreData {
             RetainedParamType::Other(written) => written.trim() != "untyped",
             RetainedParamType::ClassInstance(_, _)
             | RetainedParamType::Variable(_)
-            | RetainedParamType::Tuple(_) => true,
+            | RetainedParamType::Tuple(_)
+            | RetainedParamType::Literal(_) => true,
         }
     }
 
@@ -5065,6 +5136,30 @@ impl CoreData {
             RetainedParamType::Intersection(_) | RetainedParamType::Variable(_) => {
                 SelectorAcceptance::Maybe
             }
+            RetainedParamType::Literal(scalar) => match scalar {
+                rigor_types::Scalar::Nil => {
+                    if arg == "NilClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                rigor_types::Scalar::Bool(true) => {
+                    if arg == "TrueClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                rigor_types::Scalar::Bool(false) => {
+                    if arg == "FalseClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                _ => SelectorAcceptance::Maybe,
+            },
             RetainedParamType::Other(written) => match written.trim() {
                 "untyped" => SelectorAcceptance::Yes,
                 "nil" => {
@@ -5229,6 +5324,10 @@ impl CoreData {
                     .map(|m| self.retained_evidence_depth(m, depth, type_vars)),
             ),
             RetainedParamType::Tuple(_) => RbsEvidence::Static(Some(true)),
+            RetainedParamType::Literal(scalar) => RbsEvidence::Static(Some(!matches!(
+                scalar,
+                rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false)
+            ))),
             RetainedParamType::Other(text) => Self::other_written_evidence(text),
         }
     }
@@ -5364,6 +5463,9 @@ impl CoreData {
                 )
             }
             RetainedParamType::Tuple(_) => RbsConcreteShape::Unsupported,
+            RetainedParamType::Literal(scalar) => {
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(scalar.clone()))
+            }
             RetainedParamType::Other(text) => Self::other_written_concrete(text),
         }
     }
@@ -8643,6 +8745,9 @@ impl CoreData {
             RetainedParamType::Union(members) => {
                 members.iter().any(|m| self.param_admits_nil_depth(m, depth))
             }
+            RetainedParamType::Literal(scalar) => {
+                matches!(scalar, rigor_types::Scalar::Nil)
+            }
             RetainedParamType::Optional(_)
             | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
@@ -8750,6 +8855,7 @@ impl CoreData {
             RetainedParamType::Union(members) => members
                 .iter()
                 .any(|m| self.param_accepts_arg_class_depth(m, arg_class, depth)),
+            RetainedParamType::Literal(_) => true,
             RetainedParamType::Optional(_)
             | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
@@ -10686,6 +10792,10 @@ struct Builder {
     /// ATM substrate (Slice 1): global `type` alias defs, folded from every
     /// top-level AND nested `type X = ...` declaration. First write wins.
     type_alias_defs: HashMap<&'static str, RetainedParamType>,
+    /// Leaf-name keys in [`Self::type_alias_defs`] that are only a
+    /// namespaced alias's fallback (not a genuine top-level declaration), so
+    /// a real declaration at that key replaces the fallback (rigor-rs#1372).
+    type_alias_leaf_fallbacks: HashSet<&'static str>,
     /// ATM substrate: global `type` alias declared type-parameter names
     /// (`type range[T] = ...` ⇒ `"range" → ["T"]`), parallel to
     /// `type_alias_defs` — the substitution names for a generic alias use site.
@@ -13109,13 +13219,30 @@ impl Builder {
         // `Outer::foo` hits the qualified key; an unresolved `foo` keeps the
         // leaf behaviour every earlier lookup relied on.
         let qual = qualified_name(enclosing, &ta.name());
-        self.type_alias_defs.entry(qual).or_insert(rhs.clone());
-        self.type_alias_params
-            .entry(qual)
-            .or_insert_with(|| params.clone());
-        if qual != name {
-            self.type_alias_defs.entry(name).or_insert(rhs);
-            self.type_alias_params.entry(name).or_insert(params);
+        if qual == name {
+            // A genuine declaration at this leaf replaces a namespaced
+            // fallback under the same key; otherwise first write wins.
+            if self.type_alias_leaf_fallbacks.remove(name) {
+                self.type_alias_defs.insert(name, rhs.clone());
+                self.type_alias_params.insert(name, params.clone());
+            } else {
+                self.type_alias_defs.entry(name).or_insert(rhs.clone());
+                self.type_alias_params
+                    .entry(name)
+                    .or_insert_with(|| params.clone());
+            }
+        } else {
+            self.type_alias_defs.entry(qual).or_insert(rhs.clone());
+            self.type_alias_params
+                .entry(qual)
+                .or_insert_with(|| params.clone());
+            // A leaf fallback never displaces a genuine declaration; the
+            // first namespaced alias claiming a free leaf keeps it.
+            if !self.type_alias_defs.contains_key(name) {
+                self.type_alias_defs.insert(name, rhs);
+                self.type_alias_params.insert(name, params);
+                self.type_alias_leaf_fallbacks.insert(name);
+            }
         }
     }
 
@@ -16832,11 +16959,7 @@ fn shape_to_retained(shape: &RbsConstantShape) -> RetainedParamType {
             RetainedParamType::Tuple(items.iter().map(shape_to_retained).collect())
         }
         RbsConstantShape::Record(_) => RetainedParamType::Other("{".to_string()),
-        RbsConstantShape::Literal(scalar) => RetainedParamType::Other(match scalar {
-            rigor_types::Scalar::Nil => "nil".to_string(),
-            rigor_types::Scalar::Bool(false) => "false".to_string(),
-            _ => "true".to_string(),
-        }),
+        RbsConstantShape::Literal(scalar) => RetainedParamType::Literal(scalar.clone()),
         RbsConstantShape::Nil => RetainedParamType::Other("nil".to_string()),
         RbsConstantShape::Bool => RetainedParamType::Other("bool".to_string()),
         RbsConstantShape::SelfType => RetainedParamType::Other("self".to_string()),

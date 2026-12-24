@@ -12,7 +12,7 @@ use rigor_parse::{BlockParamKind, JumpKind, LoweredAst, Node, NodeId, Statements
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::reach_index::FoldWrite;
-use crate::{shape_key_to_scalar, TypeEnv, Typer};
+use crate::{shape_key_to_scalar, DefKind, TypeEnv, Typer};
 
 /// rigor-rs#140 (upstream rigor#1105): the `(owner, method)` catalogue of
 /// callees that invoke a literal block EXACTLY ONCE, immediately, and before
@@ -285,6 +285,8 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
+            let arg_binding_permitted =
+                self.arg_binding_permitted(class_name, method, DefKind::Instance);
             if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
                 .source
                 .rbs_instance_answer_for_call_with_receiver_args(
@@ -297,6 +299,7 @@ impl<'i> Typer<'i> {
                     true,
                     arg_classes,
                     &receiver_type_args,
+                    arg_binding_permitted,
                 )
             {
                 result = Some(self.intern_rbs_concrete_return(ret, interner));
