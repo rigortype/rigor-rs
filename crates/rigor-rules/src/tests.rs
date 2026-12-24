@@ -10993,6 +10993,151 @@ fn rbs_module_self_class_dynamic_nominal_dispatch_1342() {
     }
 }
 
+/// rigor-rs#1353: `Object#class` answers `singleton(C)` for core values and
+/// `Nominal[C].class` answers `singleton(C)` (an RBS module answers
+/// `Dynamic[Class]`), ported from the reference `meta_class` /
+/// `constant_metaclass`. F1 source reopen rows, F2 witness/message rows, the
+/// must-still-fire controls, and the failed-definition and union guards.
+#[test]
+fn meta_class_core_values_and_nominal_1353() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect()
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+
+    // F2: every core value literal answers its singleton class with the
+    // reference's exact receiver spelling (including the block-call shape).
+    for (src, line, col, recv) in [
+        ("1.class.zork", 1, 9, "singleton(Integer)"),
+        ("1.0.class.zork", 1, 11, "singleton(Float)"),
+        ("'a'.class.zork", 1, 11, "singleton(String)"),
+        (":a.class.zork", 1, 10, "singleton(Symbol)"),
+        ("(1..2).class.zork", 1, 14, "singleton(Range)"),
+        ("true.class.zork", 1, 12, "singleton(TrueClass)"),
+        ("false.class.zork", 1, 13, "singleton(FalseClass)"),
+        ("nil.class.zork", 1, 11, "singleton(NilClass)"),
+        ("1.class { }.zork", 1, 13, "singleton(Integer)"),
+    ] {
+        assert_eq!(
+            rows("1353-singleton", "", src),
+            vec![undef(line, col, "zork", recv)],
+            "{src}"
+        );
+    }
+
+    // F1: reopening `class Class` in source must not let the project body
+    // answer on `1.class` / `'a'.class`; the reference stops at the singleton.
+    let reopen_src = "class Class\n  def zork = 'a'\n  def nilly = nil\nend\n1.class.zork\n";
+    assert_eq!(
+        rows("1353-src-reopen", "", reopen_src),
+        vec![undef(5, 9, "zork", "singleton(Integer)")]
+    );
+    let reopen_src2 =
+        "class Class\n  def zork = 'a'\n  def nilly = nil\nend\n'a'.class.nilly\n";
+    assert_eq!(
+        rows("1353-src-reopen2", "", reopen_src2),
+        vec![undef(5, 11, "nilly", "singleton(String)")]
+    );
+
+    // sig/ reopening Class with `def class` keeps `1.class.zork` firing for
+    // singleton(Integer); a `zork` declaration resolves it (silent), and a
+    // later typo still fires for singleton(Integer).
+    let class_rbs = "class Class\n  def class: () -> String\nend\n";
+    assert_eq!(
+        rows("1353-sig-reopen", class_rbs, "1.class.zork\n"),
+        vec![undef(1, 9, "zork", "singleton(Integer)")]
+    );
+    let zork_rbs = "class Class\n  def zork: () -> String\nend\n";
+    assert_eq!(rows("1353-sig-zork", zork_rbs, "1.class.zork\n"), vec![]);
+    assert_eq!(
+        rows("1353-sig-zork-nope", zork_rbs, "1.class.nope\n"),
+        vec![undef(1, 9, "nope", "singleton(Integer)")]
+    );
+
+    // A project class (project sig) answers singleton(Foo) ahead of its own
+    // `def class`; an open project class without RBS stays silent.
+    let foo_rbs = "class Foo\nend\n";
+    assert_eq!(
+        rows(
+            "1353-foo",
+            foo_rbs,
+            "class Foo\nend\nFoo.new.class.zork\n"
+        ),
+        vec![undef(3, 15, "zork", "singleton(Foo)")]
+    );
+    assert_eq!(
+        rows(
+            "1353-foo-defclass",
+            foo_rbs,
+            "class Foo\n  def class = 123\nend\nFoo.new.class.zork\n"
+        ),
+        vec![undef(4, 15, "zork", "singleton(Foo)")]
+    );
+    assert_eq!(
+        rows("1353-foo-open", "", "class Foo\nend\nFoo.new.class.zork\n"),
+        vec![]
+    );
+
+    // Nominal RBS module -> Dynamic[Class]: no singleton witness, but the
+    // Class facet still resolves `.name` to String.
+    let m_rbs = "module M\n  def f: () -> M\nend\nclass Foo\n  def f: () -> M\nend\n";
+    assert_eq!(
+        rows("1353-module", m_rbs, "Foo.new.f.class.nope\n"),
+        vec![]
+    );
+    assert_eq!(
+        rows("1353-module-name", m_rbs, "Foo.new.f.class.name.nope\n"),
+        vec![undef(1, 22, "nope", "String")]
+    );
+
+    // Failed Class definition (#1357/#1363): meta_class still types
+    // singleton(Integer), but the failed singleton build silences the chain.
+    let fail_rbs = "class Class\n  include NoSuchMod\nend\n";
+    assert_eq!(
+        rows("1353-failed-class", fail_rbs, "1.class.zork\n"),
+        vec![]
+    );
+
+    // A union receiver falls through to the later tiers (Class), never
+    // collapsing to a member singleton.
+    assert_eq!(
+        rows(
+            "1353-union",
+            "",
+            "x = 1\nx = 'a' if rand > 0.5\nx.class.zork\n"
+        ),
+        vec![]
+    );
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the

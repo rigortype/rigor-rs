@@ -354,7 +354,15 @@ pub(crate) fn check_call(
     // `None` for a Singleton carrier, so the instance path below would skip it.
     if let Type::Singleton(class) = interner.get(recv_ty) {
         let class = *class;
-        let Some(name) = typer.source().class_name_for_id(class) else {
+        // rigor-rs#1353: `meta_class` mints core classes that the analyzed
+        // source never names (`nil.class`, `true.class`, `(1..2).class`) with
+        // a core-range id, so resolve through the core index as well as the
+        // source registry (the same two-step as `render_receiver`).
+        let Some(name) = typer
+            .source()
+            .class_name_for_id(class)
+            .or_else(|| index.class_name_for_id(class))
+        else {
             return None; // not round-trippable ⇒ silent (never guess).
         };
         // Upstream #742 — `Class.typo` / `Module.typo`. The reference's
@@ -645,9 +653,10 @@ receiver_classes: Some(vec![name.to_string()]),
     // returns `None` here ⇒ silent (reference leniency, see the rustdoc above).
     let class_name = resolved_class?;
     // Upstream #739/#742 — the core-id twin of the decline above. `class_name_of`
-    // answers only with a `CORE_CLASSES` name today, none of which is a module or a
-    // metaclass, so this is defence in depth: it keeps the two instance paths
-    // answering the same question the same way should that array ever widen.
+    // answers only with a `CORE_CLASSES` name; that array now includes the generic
+    // metaclass `Class` (rigor-rs#1342), so the metaclass half is live rather than
+    // defence in depth, and this keeps the two instance paths answering the same
+    // question the same way as the array widens.
     if unenumerable_instance_receiver(index, class_name)
         || unnamed_mixin_includer(typer.source(), class_name)
     {
