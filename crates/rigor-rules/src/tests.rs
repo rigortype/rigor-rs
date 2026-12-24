@@ -7773,6 +7773,128 @@ fn refine_block_pass_send_and_parameter_defaults_charge_like_reference() {
     );
 }
 
+/// rigor-rs#1356 — refine-body census scan, operands the walk did not reach,
+/// and an own-method refine with an unreadable target. All are pre-existing
+/// port-only FPs where the reference is silent.
+#[test]
+fn refine_body_scan_unreached_operands_and_own_method_unreadable_target() {
+    let undefined = |src: &str| -> Vec<String> {
+        run(src.as_bytes())
+            .into_iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .map(|d| d.message)
+            .collect()
+    };
+
+    // 1. Refine bodies are scanned (census_scan(..., refine_body: true)).
+    for ctx in [
+        "module M; refine(Integer) { def x(&b); refine(String, &b); end }; end",
+        "module M; refine(Integer) { def x; send(:refine, String) { def shout = 1 }; end }; end",
+        "module M; refine(Integer) { def x(a = refine(String) { def shout = 1 }); end }; end",
+        "module M; refine(Integer) { def x; refine(String) { def shout = 1 }; end }; end",
+        "module M; refine(Integer) { def x; :refine; end }; end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Directly in the refine body the literal charges only its own module M,
+    // so `using M` declines while an unrelated `using Q` still fires.
+    for ctx in [
+        "module M; refine(Integer) { send(:refine, String) { def shout = 1 } }; end",
+        "module M; refine(Integer) { :refine }; end",
+    ] {
+        let own = format!("{ctx}; using M; \"a\".shout\n");
+        assert_eq!(undefined(&own), Vec::<String>::new(), "{ctx}");
+        let other = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&other).len(), 1, "{ctx}");
+    }
+    // A nested refine is `:nested` (no row): it marks the outer names
+    // incomplete on Integer, which still does not reach String's `shout`.
+    assert_eq!(
+        undefined(
+            "module M; refine(Integer) { refine(String) { def shout = 1 } }; end; using M; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+    // Must-still-fire controls: a refine body that only defines a method on
+    // another class, and a class-body refine body (the class DSL, no charge).
+    assert_eq!(
+        undefined("module M; refine(Integer) { def x; end }; end; using M; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined(
+            "class X; refine(Integer) { def x; send(:refine, String) { def shout = 1 }; end }; end; module Q; end; using Q; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+
+    // 2. Operands the walk did not reach.
+    for src in [
+        "module M; def go; @y ||= send(:refine, String) { def shout = 1 }; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; @@z += :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; @y ||= :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go(&b); defined?(refine(String, &b)); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; defined?(send(:refine, String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; send(*[:refine, String]) { def shout = 1 }; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; foo(*%i[refine]); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; yield :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; super(:refine); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; super(&:refine); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; defined?(:refine); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; /#{:refine}/; end; end; module Q; end; using Q; \"a\".shout",
+        "BEGIN { :refine }; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in [:refine, *]; end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in :a | :refine; end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in ^(:refine); end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; 1 => :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; undef refine; end; using M; \"a\".shout",
+        "class C < foo(:refine); end; module Q; end; using Q; \"a\".shout",
+        "class << foo(:refine); end; module Q; end; using Q; \"a\".shout",
+    ] {
+        assert_eq!(undefined(src), Vec::<String>::new(), "{src}");
+    }
+    // Must-still-fire controls: the same operands without `:refine`.
+    for src in [
+        "module M; def go; @y ||= 1; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; send(*[:shout]); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in [:foo, *]; end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; undef shout; end; using M; \"a\".shout",
+        "class C < foo(:shout); end; module Q; end; using Q; \"a\".shout",
+        "class << foo(:shout); end; module Q; end; using Q; \"a\".shout",
+    ] {
+        assert_eq!(undefined(src).len(), 1, "{src}");
+    }
+
+    // 3. An own-method refine with an unreadable target charges the
+    // targets-wildcard (own_method_refine_target is nil).
+    for src in [
+        "module M; def self.go(k) = refine(k) { def other = 1 }; end; using M; \"a\".shout",
+        "module M; def self.go(k) = refine(String, 1) { def other = 1 }; end; using M; \"a\".shout",
+        "module M; def self.go(k) = refine(k) { :refine }; end; using M; \"a\".shout",
+    ] {
+        assert_eq!(undefined(src), Vec::<String>::new(), "{src}");
+    }
+    // Controls: a readable target defines only its own name; an unreadable
+    // target charges only its module, so an unrelated `using` still fires.
+    assert_eq!(
+        undefined(
+            "module M; def self.go; refine(String) { def other = 1 }; end; end; using M; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        undefined(
+            "module M; def self.go(k) = refine(k) { def shout = 1 }; end; module Q; end; using Q; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+}
+
 /// rigor-rs#472 item 3: a literal collection local inside a `def` names its
 /// literal shape (the collection-shape snapshot's carrier) as the reference's
 /// scope does; a mutated seed, or one whose element the port types

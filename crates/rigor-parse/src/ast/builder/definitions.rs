@@ -157,6 +157,10 @@ impl<'src> Builder<'src> {
                 .as_ref()
                 .map(direct_method_names)
                 .unwrap_or_default();
+            // The superclass EXPRESSION is evaluated where the `class`
+            // keyword is — lower it so the refine walk (and the call rules)
+            // reach literals in it (`class C < foo(:refine)`, rigor-rs#1356).
+            let superclass_expr = class.superclass().map(|s| self.lower_node(&s));
             let body = self.lower_optional_body(class.body().as_ref());
             // Harvest per-method bodies for tier-4b RETURN inference. The DIRECT
             // children of the lowered class body (lower_optional_body flattens the
@@ -181,6 +185,7 @@ impl<'src> Builder<'src> {
                 self_anchored: constant_path::self_anchored(&class.constant_path()),
                 superclass,
                 superclass_path,
+                superclass_expr,
                 module_superclass,
                 methods,
                 method_bodies,

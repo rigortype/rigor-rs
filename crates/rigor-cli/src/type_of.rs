@@ -457,6 +457,7 @@ pub(crate) fn node_kind(node: &Node) -> &'static str {
         Node::ConstantWrite { .. } => "ConstantWrite",
         Node::SelfExpr { .. } => "SelfExpr",
         Node::Return { .. } => "Return",
+        Node::RefineOnly { .. } => "RefineOnly",
         Node::Other { .. } => "Other",
         Node::UnmodeledWrite { .. } => "UnmodeledWrite",
         Node::Alias { .. } => "Alias",

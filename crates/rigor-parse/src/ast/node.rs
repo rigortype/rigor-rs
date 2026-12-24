@@ -638,6 +638,11 @@ pub enum Node {
         /// override-visibility ancestor walk to resolve against lexical nesting
         /// WITHOUT the last-component name-collision merge.
         superclass_path: Option<String>,
+        /// Lowered superclass EXPRESSION (`class C < foo(:refine)`), when a
+        /// superclass clause is written. Kept outside `body` (the header is
+        /// not a body statement) so the refine walk reaches literals in it
+        /// (rigor-rs#1356). `None` when there is no superclass clause.
+        superclass_expr: Option<NodeId>,
         /// `RefineSelf.class_body(module_subclass)`: the superclass header is a
         /// plain `Module` constant — a bare `ConstantReadNode` or a `::`-rooted
         /// `ConstantPathNode` with no parent (`M::Module`, `self::Module` and
@@ -1008,6 +1013,17 @@ pub enum Node {
     // synthetic-node variants (plugin/macro-generated definitions with no
     // source text) per ADR-0012 / ADR-0013. No plugins yet, so no synthetic
     // variant is materialized in this slice.
+    /// A refine-scan-only node lowered from a `defined?` operand
+    /// (rigor-rs#1356). The reference's census walk (`census_scan`) does not
+    /// prune `DefinedNode`, so a `:refine` literal or `send(:refine, …)` /
+    /// block-pass `refine` under `defined?` still charges its targets-wildcard;
+    /// the check-rule walk (upstream #318) and every other pass must stay
+    /// silent there. Carrying the operand in a variant no other pass matches
+    /// keeps the two walks apart. Only `source_index::refine_walk` reads it.
+    RefineOnly {
+        kind: RefineOnlyKind,
+        span: Span,
+    },
     /// An UNMODELED construct, with an optional control-flow-jump
     /// discriminator.
     ///
@@ -1070,6 +1086,84 @@ pub enum Node {
         new_name: NodeId,
         old_name: NodeId,
         span: Span,
+    },
+}
+
+/// What a refine-scan-only node (`Node::RefineOnly`) represents — a small
+/// syntax tree the reference's census walk descends inside a `defined?`
+/// operand (rigor-rs#1356). No rule or inference pass matches it; only
+/// `source_index::refine_walk` does.
+#[derive(Clone, Debug)]
+pub enum RefineOnlyKind {
+    /// A `SymbolNode` literal (refine-walk checks `value == "refine"`).
+    Symbol { value: String },
+    /// A `StringNode` literal.
+    StringLit { value: String },
+    /// An interpolated string's parts.
+    InterpolatedString { parts: Vec<NodeId> },
+    /// A constant read/path.
+    Constant {
+        name: String,
+        rooted: bool,
+        dynamic_base: bool,
+        self_anchored: bool,
+    },
+    /// `self`.
+    SelfExpr,
+    /// Any leaf the refine scan does not model (still a placeholder so call
+    /// arity and argument positions survive).
+    Other,
+    /// Any wrapper node: its refine-relevant descendants in source order.
+    Children { body: Vec<NodeId> },
+    /// A hash literal / keyword hash; `assoc_keys` marks hash-key symbols
+    /// inert like `Node::HashLit`.
+    Hash {
+        elements: Vec<NodeId>,
+        assoc_keys: Vec<NodeId>,
+    },
+    /// A call node.
+    Call {
+        receiver: Option<NodeId>,
+        method: String,
+        args: Vec<NodeId>,
+        block_body: Vec<NodeId>,
+        block_param_defaults: Vec<NodeId>,
+        has_block: bool,
+        block_span: Option<Span>,
+    },
+    /// A context boundary (`def` / `class` / `module` / `class <<` /
+    /// lambda).
+    Scope {
+        scope: RefineOnlyScope,
+        operand: Option<NodeId>,
+        body: Vec<NodeId>,
+        param_defaults: Vec<NodeId>,
+    },
+}
+
+/// The context boundary a [`RefineOnlyKind::Scope`] node carries.
+#[derive(Clone, Debug)]
+pub enum RefineOnlyScope {
+    Def {
+        name: String,
+        receiver: RefineOnlyDefReceiver,
+    },
+    Class { module_superclass: bool },
+    Module { name: String },
+    SingletonClass { of_self: bool },
+    Lambda,
+}
+
+/// The receiver shape of a `def` inside a refine-scan-only tree.
+#[derive(Clone, Debug)]
+pub enum RefineOnlyDefReceiver {
+    Instance,
+    SelfReceiver,
+    /// A receiver-bearing `def recv.x`: the method name and, when the receiver
+    /// is a constant path, its rendered path.
+    Other {
+        receiver_def_name: Option<String>,
+        def_receiver_path: Option<String>,
     },
 }
 
@@ -1211,6 +1305,7 @@ impl Node {
             | Node::ConstantWrite { span, .. }
             | Node::SelfExpr { span }
             | Node::Return { span, .. }
+            | Node::RefineOnly { span, .. }
             | Node::Other { span, .. }
             | Node::UnmodeledWrite { span, .. }
             | Node::Alias { span, .. } => *span,

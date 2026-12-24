@@ -203,6 +203,9 @@ fn collect_recoverable<'pr>(
     struct Collector<'a, 'pr> {
         out: &'a mut Vec<Recovered<'pr>>,
         suppress_calls: bool,
+        /// Whether `SymbolNode`s are skipped — the `defined?` recovery leaves
+        /// them to the refine-scan-only tree (`builder/refine_only.rs`).
+        suppress_symbols: bool,
         /// `locals` of the `BlockNode` / `LambdaNode` chain the walk is
         /// currently inside — a recovered child's closure-shadow set
         /// (rigor-rs#137).
@@ -1165,6 +1168,11 @@ fn collect_recoverable<'pr>(
             self.const_path_target -= 1;
             self.visit(&node.value());
         }
+        fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
+            if !self.suppress_symbols {
+                self.push(node.as_node());
+            }
+        }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             if self.suppress_calls {
                 // Under a `defined?` operand: not reachable code, so never
@@ -1213,6 +1221,7 @@ fn collect_recoverable<'pr>(
     let mut c = Collector {
         out: &mut out,
         suppress_calls,
+        suppress_symbols: suppress_calls,
         bound: Vec::new(),
         widened: Vec::new(),
         unentered_block: None,
