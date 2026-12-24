@@ -172,6 +172,7 @@ impl<'i> Typer<'i> {
             {
                 let inner = self.block_call_result(
                     ast,
+                    receiver,
                     method,
                     block_body,
                     block_span,
@@ -189,6 +190,7 @@ impl<'i> Typer<'i> {
         }
         self.block_call_result(
             ast,
+            receiver,
             method,
             block_body,
             block_span,
@@ -209,6 +211,7 @@ impl<'i> Typer<'i> {
     fn block_call_result(
         &self,
         ast: &LoweredAst,
+        receiver: NodeId,
         method: &str,
         block_body: &[NodeId],
         block_span: Option<rigor_parse::Span>,
@@ -220,6 +223,14 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
+        // rigor-rs#1353: the reference's `meta_class` runs for block calls too
+        // (the precise tiers precede block-overload RBS selection), so
+        // `1.class { }.zork` witnesses `singleton(Integer)`.
+        if method == "class" {
+            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, interner) {
+                return ty;
+            }
+        }
         // rigor-rs#293 — `block_call_fallback` (`no_match_fallback.rb`,
         // upstream #2429): a block call that NO overload of the method admits
         // by positional count (the collapsed envelope `call.wrong-arity`

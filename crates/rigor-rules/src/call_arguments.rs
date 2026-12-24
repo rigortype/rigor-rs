@@ -948,7 +948,9 @@ pub(crate) fn check_argument_type_mismatch(
     let (class_name, overloads): (String, Vec<OverloadSignature>) =
         if let Type::Singleton(class) = interner.get(recv_ty) {
             let class = *class;
-            let name = source.class_name_for_id(class)?;
+            let name = source
+                .class_name_for_id(class)
+                .or_else(|| index.class_name_for_id(class))?;
             // Upstream #1456 `unauthoritative_inherited_signature?`: on an open
             // receiver only a signature the class DECLARES itself is trusted.
             if unbounded_receiver_surface(index, source, name)

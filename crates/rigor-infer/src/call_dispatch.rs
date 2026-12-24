@@ -251,7 +251,21 @@ impl<'i> Typer<'i> {
                     && matches!(ast.get(*inner), Node::SelfExpr { .. })
                 {
                     if let Node::SelfExpr { span } = ast.get(*inner) {
-                        if !self.enclosing_prefix(*span).is_empty() {
+                        let prefix = self.enclosing_prefix(*span);
+                        if !prefix.is_empty() {
+                            // rigor-rs#1363: `self.class` is a class object; a
+                            // failed `Class`/`Module` base definition (or the
+                            // enclosing class's own failed singleton build) makes
+                            // its singleton dispatch read `Dynamic[top]` on the
+                            // reference, so the always-String `name` / `to_s`
+                            // answer must decline too.
+                            let enclosing = prefix.join("::");
+                            if self.index.singleton_receiver_failed(&enclosing)
+                                || self.index.singleton_receiver_failed("Class")
+                                || self.index.singleton_receiver_failed("Module")
+                            {
+                                return interner.untyped();
+                            }
                             return self.nominal_or_untyped("String", interner);
                         }
                     }
@@ -261,6 +275,20 @@ impl<'i> Typer<'i> {
 
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
+
+        // rigor-rs#1353: the reference's meta-introspection `:class` arm
+        // (`try_meta_introspection` -> `meta_class` -> `constant_metaclass`,
+        // `method_dispatcher.rb:1347-1372, 1805-1820`) runs in
+        // `dispatch_precise_tiers` ahead of ConstantFolding / ShapeDispatch /
+        // RBS dispatch and user-method inference. `Nominal[C].class` is
+        // `Singleton[C]` (an RBS module is `Dynamic[Class]`), and a core
+        // value literal answers its singleton class; other carriers decline
+        // here and keep the later tiers.
+        if method == "class" {
+            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, interner) {
+                return ty;
+            }
+        }
 
         // Upstream v0.4.3 (#1836, rigor #1752): a class-object call whose
         // name a root refinement in scope defines types `Dynamic` — so a
@@ -444,7 +472,7 @@ impl<'i> Typer<'i> {
         let kernel_module_receiver = matches!(
             interner.get(recv_ty),
             Type::Singleton(class) if self.source.class_name_for_id(*class) == Some("Kernel")
-        );
+        ) && !self.index.singleton_receiver_failed("Kernel");
         if kernel_module_receiver {
             if let Some(ty) =
                 self.type_implicit_self_call(ast, method, args, false, None, env, interner)
@@ -1302,18 +1330,6 @@ impl<'i> Typer<'i> {
                 &receiver_type_args,
                 arg_binding_permitted,
             ) {
-                // `Object#class` is `() -> Class` in RBS, but the
-                // reference's meta-introspection types `Nominal[Foo].class`
-                // as `Singleton[Foo]` ahead of RBS dispatch.
-                if method == "class" && args.is_empty() {
-                    if let Some(class) = self
-                        .source
-                        .class_id(&src_name)
-                        .or_else(|| self.index.class_id(&src_name))
-                    {
-                        return interner.intern(Type::Singleton(class));
-                    }
-                }
                 return match answer {
                     crate::source_index::RbsInstanceAnswer::Dynamic => {
                         interner.untyped()
@@ -1408,23 +1424,25 @@ impl<'i> Typer<'i> {
         // (the port leaves `self` untyped), and a typed nominal through its
         // receiver class name. A module the RBS environment does not know
         // answers `Singleton[M]` and stays truthy.
-        let rbs_module_receiver = match ast.get(receiver) {
-            Node::SelfExpr { span } => matches!(
-                self.call_self(ast, *span),
-                crate::dead::CallSelf::Instance(ref qual)
-                    if self.index.is_qualified_module(qual)
-            ),
-            _ => match interner.get(recv_ty) {
-                Type::Nominal { class, .. } => self
-                    .index
-                    .class_name_for_id(*class)
-                    .or_else(|| self.source.class_name_for_id(*class))
-                    .is_some_and(|name| self.index.is_qualified_module(name)),
-                _ => false,
-            },
-        };
-        if method == "class" && args.is_empty() && rbs_module_receiver {
-            return self.dynamic_class_nominal(interner);
+        if method == "class" && args.is_empty() {
+            let rbs_module_receiver = match ast.get(receiver) {
+                Node::SelfExpr { span } => matches!(
+                    self.call_self(ast, *span),
+                    crate::dead::CallSelf::Instance(ref qual)
+                        if self.index.is_qualified_module(qual)
+                ),
+                _ => match interner.get(recv_ty) {
+                    Type::Nominal { class, .. } => self
+                        .index
+                        .class_name_for_id(*class)
+                        .or_else(|| self.source.class_name_for_id(*class))
+                        .is_some_and(|name| self.index.is_qualified_module(name)),
+                    _ => false,
+                },
+            };
+            if rbs_module_receiver {
+                return self.dynamic_class_nominal(interner);
+            }
         }
         let modelled_self = match ast.get(receiver) {
             Node::SelfExpr { span } => !self.enclosing_prefix(*span).is_empty(),
@@ -3095,7 +3113,9 @@ impl<'i> Typer<'i> {
                 .is_some_and(|name| self.index.instance_receiver_failed(name)),
             Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
             Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
-            Type::IntegerRange { .. } => self.index.instance_receiver_failed("Range"),
+            // rigor-rs#1363: an `IntegerRange` is an `Integer` value, not a
+            // `Range` instance (reference `value_class` maps it to `"Integer"`).
+            Type::IntegerRange { .. } => self.index.instance_receiver_failed("Integer"),
             Type::Singleton(class) => self
                 .index
                 .class_name_for_id(*class)

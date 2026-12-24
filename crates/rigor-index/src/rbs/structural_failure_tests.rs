@@ -3465,3 +3465,62 @@ fn mixin_namespace_stub_restores_build_coverage() {
     assert!(idx.class_has_method("MissingHost", "zork"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1363: a failed NESTED same-leaf twin (`Foo::Class`,
+/// `Foo::Module`, `Foo::Object`, `Foo::Kernel`) merges into the short-name
+/// map, but must not fail the TOP-LEVEL `Class`/`Module` singleton base.
+/// The real top-level failure still declines.
+#[test]
+fn failed_nested_twins_do_not_fail_top_level_singleton_base() {
+    let cases = [
+        (
+            "nested_class",
+            "module Foo\n  class Class\n    include Missing\n  end\nend\n",
+        ),
+        (
+            "nested_module",
+            "module Foo\n  module Module\n    include Missing\n  end\nend\n",
+        ),
+        (
+            "nested_object_kernel",
+            "module Foo\n  class Object\n    include Missing\n  end\n  module Kernel\n    include Missing\n  end\nend\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(tag, src);
+        assert!(!idx.singleton_receiver_failed("Integer"), "{tag}: class object");
+        assert!(!idx.singleton_receiver_failed("Enumerable"), "{tag}: module object");
+        assert!(
+            !idx.class_has_singleton_method("Integer", "zork"),
+            "{tag}: Integer must still witness absence"
+        );
+        assert!(
+            !idx.class_has_singleton_method("Enumerable", "zork"),
+            "{tag}: Enumerable must still witness absence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Control: a real top-level Class failure fails class objects but leaves
+    // module objects on Module's own base.
+    let (idx, dir) = load("top_class_failed", "class Class\n  include Missing\nend\n");
+    assert!(idx.singleton_receiver_failed("Integer"));
+    assert!(!idx.singleton_receiver_failed("Enumerable"));
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    assert!(!idx.class_has_singleton_method("Enumerable", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: a real top-level Module failure reaches both.
+    let (idx, dir) = load("top_module_failed", "class Module\n  include Missing\nend\n");
+    assert!(idx.singleton_receiver_failed("Integer"));
+    assert!(idx.singleton_receiver_failed("Enumerable"));
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    assert!(idx.class_has_singleton_method("Enumerable", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: an intact environment still witnesses absence.
+    let (idx, dir) = load("top_singleton_control", "module Foo\nend\n");
+    assert!(!idx.singleton_receiver_failed("Integer"));
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

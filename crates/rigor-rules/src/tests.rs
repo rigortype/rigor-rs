@@ -10993,6 +10993,151 @@ fn rbs_module_self_class_dynamic_nominal_dispatch_1342() {
     }
 }
 
+/// rigor-rs#1353: `Object#class` answers `singleton(C)` for core values and
+/// `Nominal[C].class` answers `singleton(C)` (an RBS module answers
+/// `Dynamic[Class]`), ported from the reference `meta_class` /
+/// `constant_metaclass`. F1 source reopen rows, F2 witness/message rows, the
+/// must-still-fire controls, and the failed-definition and union guards.
+#[test]
+fn meta_class_core_values_and_nominal_1353() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect()
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+
+    // F2: every core value literal answers its singleton class with the
+    // reference's exact receiver spelling (including the block-call shape).
+    for (src, line, col, recv) in [
+        ("1.class.zork", 1, 9, "singleton(Integer)"),
+        ("1.0.class.zork", 1, 11, "singleton(Float)"),
+        ("'a'.class.zork", 1, 11, "singleton(String)"),
+        (":a.class.zork", 1, 10, "singleton(Symbol)"),
+        ("(1..2).class.zork", 1, 14, "singleton(Range)"),
+        ("true.class.zork", 1, 12, "singleton(TrueClass)"),
+        ("false.class.zork", 1, 13, "singleton(FalseClass)"),
+        ("nil.class.zork", 1, 11, "singleton(NilClass)"),
+        ("1.class { }.zork", 1, 13, "singleton(Integer)"),
+    ] {
+        assert_eq!(
+            rows("1353-singleton", "", src),
+            vec![undef(line, col, "zork", recv)],
+            "{src}"
+        );
+    }
+
+    // F1: reopening `class Class` in source must not let the project body
+    // answer on `1.class` / `'a'.class`; the reference stops at the singleton.
+    let reopen_src = "class Class\n  def zork = 'a'\n  def nilly = nil\nend\n1.class.zork\n";
+    assert_eq!(
+        rows("1353-src-reopen", "", reopen_src),
+        vec![undef(5, 9, "zork", "singleton(Integer)")]
+    );
+    let reopen_src2 =
+        "class Class\n  def zork = 'a'\n  def nilly = nil\nend\n'a'.class.nilly\n";
+    assert_eq!(
+        rows("1353-src-reopen2", "", reopen_src2),
+        vec![undef(5, 11, "nilly", "singleton(String)")]
+    );
+
+    // sig/ reopening Class with `def class` keeps `1.class.zork` firing for
+    // singleton(Integer); a `zork` declaration resolves it (silent), and a
+    // later typo still fires for singleton(Integer).
+    let class_rbs = "class Class\n  def class: () -> String\nend\n";
+    assert_eq!(
+        rows("1353-sig-reopen", class_rbs, "1.class.zork\n"),
+        vec![undef(1, 9, "zork", "singleton(Integer)")]
+    );
+    let zork_rbs = "class Class\n  def zork: () -> String\nend\n";
+    assert_eq!(rows("1353-sig-zork", zork_rbs, "1.class.zork\n"), vec![]);
+    assert_eq!(
+        rows("1353-sig-zork-nope", zork_rbs, "1.class.nope\n"),
+        vec![undef(1, 9, "nope", "singleton(Integer)")]
+    );
+
+    // A project class (project sig) answers singleton(Foo) ahead of its own
+    // `def class`; an open project class without RBS stays silent.
+    let foo_rbs = "class Foo\nend\n";
+    assert_eq!(
+        rows(
+            "1353-foo",
+            foo_rbs,
+            "class Foo\nend\nFoo.new.class.zork\n"
+        ),
+        vec![undef(3, 15, "zork", "singleton(Foo)")]
+    );
+    assert_eq!(
+        rows(
+            "1353-foo-defclass",
+            foo_rbs,
+            "class Foo\n  def class = 123\nend\nFoo.new.class.zork\n"
+        ),
+        vec![undef(4, 15, "zork", "singleton(Foo)")]
+    );
+    assert_eq!(
+        rows("1353-foo-open", "", "class Foo\nend\nFoo.new.class.zork\n"),
+        vec![]
+    );
+
+    // Nominal RBS module -> Dynamic[Class]: no singleton witness, but the
+    // Class facet still resolves `.name` to String.
+    let m_rbs = "module M\n  def f: () -> M\nend\nclass Foo\n  def f: () -> M\nend\n";
+    assert_eq!(
+        rows("1353-module", m_rbs, "Foo.new.f.class.nope\n"),
+        vec![]
+    );
+    assert_eq!(
+        rows("1353-module-name", m_rbs, "Foo.new.f.class.name.nope\n"),
+        vec![undef(1, 22, "nope", "String")]
+    );
+
+    // Failed Class definition (#1357/#1363): meta_class still types
+    // singleton(Integer), but the failed singleton build silences the chain.
+    let fail_rbs = "class Class\n  include NoSuchMod\nend\n";
+    assert_eq!(
+        rows("1353-failed-class", fail_rbs, "1.class.zork\n"),
+        vec![]
+    );
+
+    // A union receiver falls through to the later tiers (Class), never
+    // collapsing to a member singleton.
+    assert_eq!(
+        rows(
+            "1353-union",
+            "",
+            "x = 1\nx = 'a' if rand > 0.5\nx.class.zork\n"
+        ),
+        vec![]
+    );
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the
@@ -11717,5 +11862,187 @@ fn issue1367_nilable_core_singleton_return_stays_silent() {
     let diags = run(b"Dir.pwd.nope\n");
     assert_eq!(diags.len(), 1, "expected one witness, got {diags:?}");
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+}
+
+/// rigor-rs#1363 F1: a failed nested same-leaf `Class` / `Module` /
+/// `Object` + `Kernel` twin must not leak through the short-name map into
+/// top-level class/module objects. Real top-level failures and the intact
+/// control keep their rows.
+#[test]
+fn failed_nested_class_module_twins_do_not_leak() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let foo_class = "module Foo\n  class Class\n    include Missing\n  end\nend\n";
+    let diags = call_diags(
+        "nested-class-nilq",
+        foo_class,
+        b"y = Integer.nil? ? nil : 1; y.succ\n",
+    );
+    assert!(diags.is_empty(), "nested Foo::Class leaked nil?, got {diags:?}");
+    for (label, src, message) in [
+        ("zork", &b"Integer.zork\n"[..], "undefined method `zork' for singleton(Integer)"),
+        ("join", b"File.join(\"a\",\"b\").nope\n", "undefined method `nope' for String"),
+    ] {
+        let diags = call_diags(&format!("nested-class-{label}"), foo_class, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+    let diags = call_diags("nested-class-raise", foo_class, b"raise Integer\n");
+    assert_eq!(diags.len(), 1, "raise control must fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_RAISE_NON_EXCEPTION);
+
+    let foo_module = "module Foo\n  module Module\n    include Missing\n  end\nend\n";
+    let diags = call_diags(
+        "nested-module-nilq",
+        foo_module,
+        b"y = Integer.nil? ? nil : 1; y.succ\n",
+    );
+    assert!(diags.is_empty(), "nested Foo::Module leaked nil?, got {diags:?}");
+    for (label, src, message) in [
+        ("int", &b"Integer.zork\n"[..], "undefined method `zork' for singleton(Integer)"),
+        ("enum", b"Enumerable.zork\n", "undefined method `zork' for singleton(Enumerable)"),
+    ] {
+        let diags = call_diags(&format!("nested-module-{label}"), foo_module, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+
+    let foo_object_kernel = "module Foo\n  class Object\n    include Missing\n  end\n  module Kernel\n    include Missing\n  end\nend\n";
+    for (label, src, message) in [
+        ("int", &b"Integer.zork\n"[..], "undefined method `zork' for singleton(Integer)"),
+        ("enum", b"Enumerable.zork\n", "undefined method `zork' for singleton(Enumerable)"),
+    ] {
+        let diags = call_diags(&format!("nested-object-kernel-{label}"), foo_object_kernel, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+
+    // Controls: Foo::String and Foo::Range do not leak; the clean environment
+    // fires; a real top-level Class failure stays silent.
+    let foo_string = "module Foo\n  class String\n    include Missing\n  end\nend\n";
+    for (label, src, message) in [
+        ("int", &b"Integer.zork\n"[..], "undefined method `zork' for singleton(Integer)"),
+        ("join", b"File.join(\"a\",\"b\").nope\n", "undefined method `nope' for String"),
+        ("string", b"String.zork\n", "undefined method `zork' for singleton(String)"),
+    ] {
+        let diags = call_diags(&format!("nested-string-{label}"), foo_string, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+    let foo_range = "module Foo\n  class Range\n    include Missing\n  end\nend\n";
+    for (label, src, message) in [
+        ("int", &b"Integer.zork\n"[..], "undefined method `zork' for singleton(Integer)"),
+        ("range", b"Range.zork\n", "undefined method `zork' for singleton(Range)"),
+    ] {
+        let diags = call_diags(&format!("nested-range-{label}"), foo_range, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+
+    let diags = call_diags("nested-clean", "module Foo\nend\n", b"Integer.zork\n");
+    assert_eq!(diags.len(), 1, "clean control must fire, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for singleton(Integer)");
+    let class_bad = "class Class\n  include NoSuchMod\nend\n";
+    let diags = call_diags("top-class-failed", class_bad, b"Integer.zork\n");
+    assert!(diags.is_empty(), "real top-level Class failure must decline, got {diags:?}");
+}
+
+/// rigor-rs#1363 F2: an `IntegerRange` receiver checks the failed build of
+/// `Integer`, not `Range` (reference `value_class` maps it to `Integer`).
+#[test]
+fn integer_range_checks_integer_failure_not_range() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let integer_bad = "class Integer\n  include NoSuchMod\nend\n";
+    let diags = call_diags(
+        "range-int-failed",
+        integer_bad,
+        b"x = [1]; x << 2; x.size.nil?.nope\n",
+    );
+    assert!(diags.is_empty(), "failed Integer must decline, got {diags:?}");
+
+    let range_bad = "class Range[out Elem]\n  include NoSuchMod\nend\n";
+    let diags = call_diags(
+        "range-range-failed",
+        range_bad,
+        b"x = [1]; x << 2; x.size.nil?.nope\n",
+    );
+    assert_eq!(diags.len(), 1, "failed Range must still fold Integer, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+
+    let diags = call_diags(
+        "range-range-failed-ternary",
+        range_bad,
+        b"x = [1]; x << 2; y = x.size.nil? ? nil : 1; y.succ\n",
+    );
+    assert!(diags.is_empty(), "failed Range ternary must stay silent, got {diags:?}");
+
+    // Control: a real Range value whose class failed stays silent.
+    let diags = call_diags("range-real-failed", range_bad, b"r = (1..3); r.zork\n");
+    assert!(diags.is_empty(), "failed Range instance must decline, got {diags:?}");
+}
+
+/// rigor-rs#1363 F3: failed union members must not collapse to a truthy
+/// marker, and `.new` / explicit `Kernel.` intrinsic dispatch must decline
+/// when the class object's singleton build failed.
+#[test]
+fn failed_build_guards_union_constructor_and_kernel_dispatch() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let string_bad = "class String\n  include NoSuchMod\nend\nclass Q\n  def os: () -> (String | Integer)\nend\n";
+    let diags = call_diags("union-string-failed", string_bad, b"Q.new.os.nil?.nope\n");
+    assert!(diags.is_empty(), "failed String union member must decline, got {diags:?}");
+
+    let q_good = "class Q\n  def os: () -> (String | Integer)\nend\n";
+    let diags = call_diags("union-control", q_good, b"Q.new.os.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "buildable union control must fire, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+
+    let class_bad = "class Class\n  include NoSuchMod\nend\n";
+    let diags = call_diags("new-class-failed", class_bad, b"Regexp.new(\"a\").zork\n");
+    assert!(diags.is_empty(), "failed Class must decline Regexp.new, got {diags:?}");
+
+    let module_bad = "class Module\n  include NoSuchMod\nend\n";
+    let diags = call_diags("kernel-module-failed", module_bad, b"Kernel.rand.nope\n");
+    assert!(diags.is_empty(), "failed Module must decline Kernel.rand, got {diags:?}");
+
+    let diags = call_diags("kernel-control", "module M\nend\n", b"Kernel.rand.nope\n");
+    assert_eq!(diags.len(), 1, "Kernel.rand control must fire, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for Float");
+}
+
+/// rigor-rs#1363 F7: `self.class.name` declines when the enclosing class's
+/// singleton build or the `Class` / `Module` base failed; the intact control
+/// still fires.
+#[test]
+fn self_class_name_declines_on_failed_class_or_module_base() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let src = b"module Mo; def q; self.class.name.nope; end; end\n";
+    let mo = "module Mo\n  def q: () -> void\nend\n";
+    for (label, rbs) in [
+        ("class-failed", format!("class Class\n  include NoSuchMod\nend\n{mo}")),
+        ("module-failed", format!("class Module\n  include NoSuchMod\nend\n{mo}")),
+        ("mo-singleton-failed", "class Mo\n  extend NoSuchMod\nend\n".to_string()),
+    ] {
+        let diags = call_diags(&format!("self-class-{label}"), &rbs, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags("self-class-control", mo, src);
+    assert_eq!(diags.len(), 1, "intact self.class.name control must fire, got {diags:?}");
     assert_eq!(diags[0].message, "undefined method `nope' for String");
 }
