@@ -4182,11 +4182,13 @@ impl CoreData {
                 out
             }
             // `translate_intersection` reads the first member carrying static
-            // evidence; a shape with no truthiness is the untyped/top member
-            // that adds no evidence.
+            // evidence. `bool` (`true | false`) IS evidence with unknown
+            // truthiness, so it must stop the walk instead of being skipped
+            // for a later truthy member (`bool & Integer` keeps both arms).
             RbsConstantShape::Intersection(members) => members
                 .iter()
-                .find_map(|m| self.shape_truthiness_depth(m, depth)),
+                .find(|m| self.shape_has_static_evidence(m, depth))
+                .and_then(|m| self.shape_truthiness_depth(m, depth)),
             RbsConstantShape::Alias(name, args) => {
                 if depth >= Self::ALIAS_EXPANSION_CAP {
                     return None;
@@ -4196,6 +4198,94 @@ impl CoreData {
                 self.alias_truthiness(name, &args, depth + 1)
             }
             RbsConstantShape::Unknown => None,
+        }
+    }
+
+    /// Whether `shape` translates to a static carrier on the reference
+    /// (`RbsTypeTranslator.translate_in`) rather than `Dynamic[top]` / `Top`.
+    /// Mirrors `translate_intersection`'s "first member carrying static
+    /// evidence" predicate: a `bool` union, an optional, or a union with one
+    /// informative member is evidence even when its truthiness is unknown.
+    fn shape_has_static_evidence(&self, shape: &RbsConstantShape, depth: usize) -> bool {
+        match shape {
+            RbsConstantShape::ClassInstance(_, _)
+            | RbsConstantShape::ClassSingleton(_)
+            | RbsConstantShape::Proc
+            | RbsConstantShape::Literal(_)
+            | RbsConstantShape::Nil
+            | RbsConstantShape::Bool
+            | RbsConstantShape::Tuple(_)
+            | RbsConstantShape::Record(_)
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType => true,
+            RbsConstantShape::Optional(inner) => self.shape_has_static_evidence(inner, depth),
+            RbsConstantShape::Union(members) | RbsConstantShape::Intersection(members) => {
+                members.iter().any(|m| self.shape_has_static_evidence(m, depth))
+            }
+            RbsConstantShape::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return false;
+                }
+                let args: Vec<RetainedParamType> =
+                    args.iter().map(shape_to_retained).collect();
+                self.alias_has_static_evidence(name, &args, depth + 1)
+            }
+            RbsConstantShape::Unknown => false,
+        }
+    }
+
+    /// The retained-`RetainedParamType` twin of [`Self::shape_has_static_evidence`]
+    /// for an alias expansion.
+    fn alias_has_static_evidence(
+        &self,
+        name: &str,
+        args: &[RetainedParamType],
+        depth: usize,
+    ) -> bool {
+        if depth >= Self::ALIAS_EXPANSION_CAP {
+            return false;
+        }
+        let Some(rhs) = self.resolve_type_alias(name).cloned() else {
+            return false;
+        };
+        let params = self.type_alias_params(name);
+        let rhs = match params {
+            Some(params) if !params.is_empty() && params.len() == args.len() => {
+                let subst: Vec<(&'static str, RetainedParamType)> = params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (*p, a.clone()))
+                    .collect();
+                rhs.substitute_vars(&subst)
+            }
+            _ => rhs,
+        };
+        self.retained_has_static_evidence(&rhs, depth)
+    }
+
+    fn retained_has_static_evidence(&self, t: &RetainedParamType, depth: usize) -> bool {
+        match t {
+            RetainedParamType::ClassInstance(_, _) | RetainedParamType::Tuple(_) => true,
+            RetainedParamType::Alias(name, args) => {
+                self.alias_has_static_evidence(name, args, depth + 1)
+            }
+            RetainedParamType::Interface(_, _) | RetainedParamType::Variable(_) => false,
+            RetainedParamType::Union(members) => {
+                members.iter().any(|m| self.retained_has_static_evidence(m, depth))
+            }
+            RetainedParamType::Optional(inner) => {
+                self.retained_has_static_evidence(inner, depth)
+            }
+            RetainedParamType::Other(text) => Self::other_written_has_evidence(text),
+        }
+    }
+
+    fn other_written_has_evidence(text: &str) -> bool {
+        let s = text.trim();
+        match s {
+            "untyped" | "top" | "void" | "class" => false,
+            _ if s.starts_with('_') => false,
+            _ => true,
         }
     }
 

@@ -42,7 +42,7 @@ use rigor_index::CoreIndex;
 use rigor_infer::{SourceIndex, TypeEnv, Typer};
 use rigor_parse::ruby_prism::{self, Node, Visit};
 use rigor_parse::{lower, LoweredAst};
-use rigor_types::{ruby_float_to_s, Interner, Scalar, Type, TypeId};
+use rigor_types::{ruby_float_to_s, Interner, RefinementId, Scalar, Type, TypeId};
 
 use crate::config::Config;
 
@@ -2062,6 +2062,20 @@ fn classify_type(interner: &Interner, id: TypeId) -> Tier {
         Type::Tuple(_) | Type::HashShape(_, _) | Type::IntegerRange { .. } | Type::App { .. } => {
             Tier::Shaped
         }
+        // Internal markers are not reference `Refined` carriers: their display
+        // erases to the base (`RBS_TRUTHY`/`RBS_FALSEY` over `Dynamic[top]`
+        // render `Dynamic[top]`; `OPTIMISTIC_NIL_FREE` erases to its nominal),
+        // so classify by the base rather than over-counting them as precise.
+        Type::Refined { base, refinement }
+            if matches!(
+                *refinement,
+                RefinementId::RBS_TRUTHY
+                    | RefinementId::RBS_FALSEY
+                    | RefinementId::OPTIMISTIC_NIL_FREE
+            ) =>
+        {
+            classify_type(interner, *base)
+        }
         Type::Refined { .. } => Tier::Refined,
         Type::Dynamic(facet) => {
             if matches!(interner.get(*facet), Type::Top) {
@@ -2765,5 +2779,34 @@ mod rebind_taint_regressions {
         assert_eq!(r.tier(Tier::Constant), 2);
         assert_eq!(r.tier(Tier::Nominal), 5);
         assert_eq!(r.tier(Tier::DynamicTop), 1);
+    }
+
+    #[test]
+    fn internal_markers_classify_by_base_not_refined() {
+        // rigor-rs#1312: RBS truthiness markers over Dynamic[top] display as
+        // Dynamic[top] (type-of/annotate) and must not count as precise;
+        // OPTIMISTIC_NIL_FREE erases to its nominal base. Only a real
+        // reference refinement (`DECIMAL_INT`) stays `refined`.
+        let index = CoreIndex::new();
+        let mut i = Interner::new();
+        let dyn_top = i.untyped();
+        for refinement in [RefinementId::RBS_TRUTHY, RefinementId::RBS_FALSEY] {
+            let marker = i.intern(Type::Refined { base: dyn_top, refinement });
+            assert_eq!(classify_type(&i, marker), Tier::DynamicTop);
+        }
+        let string = i.intern(Type::Nominal {
+            class: index.class_id("String").unwrap(),
+            args: vec![],
+        });
+        let optimistic = i.intern(Type::Refined {
+            base: string,
+            refinement: RefinementId::OPTIMISTIC_NIL_FREE,
+        });
+        assert_eq!(classify_type(&i, optimistic), Tier::Nominal);
+        let decimal = i.intern(Type::Refined {
+            base: string,
+            refinement: RefinementId::DECIMAL_INT,
+        });
+        assert_eq!(classify_type(&i, decimal), Tier::Refined);
     }
 }

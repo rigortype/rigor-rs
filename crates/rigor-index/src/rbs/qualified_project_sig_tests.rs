@@ -70,6 +70,42 @@ fn memberless_project_class_tracks_surface_and_authorship() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1312: an RBS intersection reads its first member carrying static
+/// evidence — `bool` is evidence with unknown truthiness, not an untyped
+/// member to skip for a later truthy class.
+#[test]
+fn bool_intersection_return_truthiness_1312() {
+    let dir = std::env::temp_dir().join("rigor_bool_intersection_1312_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("n.rbs"),
+        "class Foo\n  def m: () -> (bool & Integer)\n  def m_rev: () -> (Integer & bool)\n  def tim: () -> Time\nend\n",
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    if !idx.knows_class("Foo") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // stub fallback.
+    }
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Foo", "m", Some(0), false, None),
+        None,
+        "bool & Integer keeps unknown truthiness"
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Foo", "m_rev", Some(0), false, None),
+        Some(RbsConcreteReturn::Truthy),
+        "Integer & bool reads truthy from Integer"
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Foo", "tim", Some(0), false, None),
+        Some(RbsConcreteReturn::Class("Time")),
+        "plain class return stays a class"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1273 — the qualified overload lookup walks the ancestor chain in
 /// Ruby MRO order, so `Enumerable`'s `alias select find_all` (earlier in the
 /// chain) wins over `Kernel#select` (later, with a required positional).
