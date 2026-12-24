@@ -2283,8 +2283,11 @@ impl<'i> Typer<'i> {
             .chain(ov.optional_positionals.iter());
         for (param, class) in params.zip(classes) {
             if let RetainedParamType::Variable(name) = param {
-                if !vars.iter().any(|(n, _)| *n == *name) {
-                    vars.push((*name, self.rbs_shape_for_arg_class(class)));
+                let bound = self.rbs_shape_for_arg_class(class);
+                if let Some(entry) = vars.iter_mut().find(|(n, _)| *n == *name) {
+                    entry.1 = RbsConstantShape::union_of([entry.1.clone(), bound]);
+                } else {
+                    vars.push((*name, bound));
                 }
             }
         }

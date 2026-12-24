@@ -984,6 +984,33 @@ impl RbsEvidence {
 }
 
 impl RbsConstantShape {
+    /// `Combinator.union` over retained shapes: flatten nested unions, absorb
+    /// into `Top`, drop `Bot`, and deduplicate (rigor-rs#1372).
+    pub fn union_of(members: impl IntoIterator<Item = RbsConstantShape>) -> RbsConstantShape {
+        let mut flat = Vec::new();
+        for member in members {
+            match member {
+                RbsConstantShape::Union(items) => flat.extend(items),
+                other => flat.push(other),
+            }
+        }
+        if flat.iter().any(|m| matches!(m, RbsConstantShape::Top)) {
+            return RbsConstantShape::Top;
+        }
+        let mut out: Vec<RbsConstantShape> = Vec::new();
+        for member in flat {
+            if matches!(member, RbsConstantShape::Bot) || out.contains(&member) {
+                continue;
+            }
+            out.push(member);
+        }
+        match out.len() {
+            0 => RbsConstantShape::Bot,
+            1 => out.pop().unwrap_or(RbsConstantShape::Bot),
+            _ => RbsConstantShape::Union(out),
+        }
+    }
+
     /// Every class name this shape can mint a `Nominal`/`Singleton` for
     /// (`ClassInstance`, `ClassSingleton`, `Proc` ⇒ `"Proc"`), recursively.
     /// Feeds the Pass-2d registry sweep so `Float::NAN`'s `Float` arg,
@@ -4722,6 +4749,7 @@ impl CoreData {
                 vars.push((*name, arg.clone()));
             }
         }
+        let receiver_bound = vars.len();
         if let (Some(ov), Some(classes)) = (overload, arg_classes) {
             let params = ov
                 .required_positionals
@@ -4729,8 +4757,16 @@ impl CoreData {
                 .chain(ov.optional_positionals.iter());
             for (param, class) in params.zip(classes) {
                 if let RetainedParamType::Variable(name) = param {
-                    if !vars.iter().any(|(n, _)| *n == *name) {
-                        vars.push((*name, Self::arg_class_shape(class)));
+                    if vars[..receiver_bound].iter().any(|(n, _)| *n == *name) {
+                        continue;
+                    }
+                    let bound = Self::arg_class_shape(class);
+                    if let Some(entry) =
+                        vars[receiver_bound..].iter_mut().find(|(n, _)| *n == *name)
+                    {
+                        entry.1 = RbsConstantShape::union_of([entry.1.clone(), bound]);
+                    } else {
+                        vars.push((*name, bound));
                     }
                 }
             }
@@ -10640,6 +10676,10 @@ struct Builder {
     /// ATM substrate (Slice 1): global `type` alias defs, folded from every
     /// top-level AND nested `type X = ...` declaration. First write wins.
     type_alias_defs: HashMap<&'static str, RetainedParamType>,
+    /// Leaf-name keys in [`Self::type_alias_defs`] that are only a
+    /// namespaced alias's fallback (not a genuine top-level declaration), so
+    /// a real declaration at that key replaces the fallback (rigor-rs#1372).
+    type_alias_leaf_fallbacks: HashSet<&'static str>,
     /// ATM substrate: global `type` alias declared type-parameter names
     /// (`type range[T] = ...` ⇒ `"range" → ["T"]`), parallel to
     /// `type_alias_defs` — the substitution names for a generic alias use site.
@@ -13063,13 +13103,30 @@ impl Builder {
         // `Outer::foo` hits the qualified key; an unresolved `foo` keeps the
         // leaf behaviour every earlier lookup relied on.
         let qual = qualified_name(enclosing, &ta.name());
-        self.type_alias_defs.entry(qual).or_insert(rhs.clone());
-        self.type_alias_params
-            .entry(qual)
-            .or_insert_with(|| params.clone());
-        if qual != name {
-            self.type_alias_defs.entry(name).or_insert(rhs);
-            self.type_alias_params.entry(name).or_insert(params);
+        if qual == name {
+            // A genuine declaration at this leaf replaces a namespaced
+            // fallback under the same key; otherwise first write wins.
+            if self.type_alias_leaf_fallbacks.remove(name) {
+                self.type_alias_defs.insert(name, rhs.clone());
+                self.type_alias_params.insert(name, params.clone());
+            } else {
+                self.type_alias_defs.entry(name).or_insert(rhs.clone());
+                self.type_alias_params
+                    .entry(name)
+                    .or_insert_with(|| params.clone());
+            }
+        } else {
+            self.type_alias_defs.entry(qual).or_insert(rhs.clone());
+            self.type_alias_params
+                .entry(qual)
+                .or_insert_with(|| params.clone());
+            // A leaf fallback never displaces a genuine declaration; the
+            // first namespaced alias claiming a free leaf keeps it.
+            if !self.type_alias_defs.contains_key(name) {
+                self.type_alias_defs.insert(name, rhs);
+                self.type_alias_params.insert(name, params);
+                self.type_alias_leaf_fallbacks.insert(name);
+            }
         }
     }
 
