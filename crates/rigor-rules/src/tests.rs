@@ -10122,6 +10122,114 @@ end
     }
 }
 
+/// rigor-rs#1342: `self.class` in an RBS-known module is `Dynamic[Class]`
+/// on the reference (`meta_class` checks `rbs_module?`), so chained calls
+/// dispatch against the `Class` facet: `.nil?` folds to `false`, `.class`
+/// stays truthy, safe navigation matches, and the wrapper itself still does
+/// not narrow. Every row from #1342 plus must-still-fire controls.
+#[test]
+fn rbs_module_self_class_dynamic_nominal_dispatch_1342() {
+    type Row = (&'static str, usize, usize);
+    type Case = (&'static str, &'static str, Vec<Row>);
+    let rbs = "module M\n  def go: () -> void\nend\n";
+    let rows = |label: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (d.rule_id, line, d.start_offset - line_start + 1)
+            })
+            .collect()
+    };
+
+    let issue_rows: [Case; 5] = [
+        (
+            "1342-unless-nil",
+            "module M\n  def go\n    y = nil\n    y = 2 unless self.class.nil?\n    y.succ\n  end\nend\n",
+            vec![],
+        ),
+        (
+            "1342-class-class",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class.class\n    c.succ\n  end\nend\n",
+            vec![],
+        ),
+        (
+            "1342-safe-nav-class",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class&.class\n    c.succ\n  end\nend\n",
+            vec![],
+        ),
+        (
+            "1342-not-nil",
+            "module M\n  def go\n    y = nil\n    y = 2 if !self.class.nil?\n    y.succ\n  end\nend\n",
+            vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 4, 14)],
+        ),
+        // Reference fires `call.undefined-method@5:7` here; the port's
+        // pre-existing exact-nil-local-in-def coverage gap keeps the dead
+        // branch's `c` silent (base was silent too — safe coverage loss, no
+        // possible-nil FP).
+        (
+            "1342-nil-branch-dead",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class.nil?\n    c.succ\n  end\nend\n",
+            vec![],
+        ),
+    ];
+    for (label, src, expected) in issue_rows {
+        assert_eq!(rows(label, src), expected, "{label}");
+    }
+
+    // Must-still-fire controls: `self.class` still does not narrow in the
+    // RBS module, a dynamic receiver's `.nil?` / `.class` stays unknown, and
+    // a literal `nil.nil?` still folds to `true`.
+    let controls: [Case; 4] = [
+        (
+            "1342-control-module-truthy",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+            vec![(CALL_POSSIBLE_NIL_RECEIVER, 5, 7)],
+        ),
+        (
+            "1342-control-dynamic-nil",
+            "def f(x)\n  y = nil\n  y = 2 unless x.nil?\n  y.succ\nend\n",
+            vec![(CALL_POSSIBLE_NIL_RECEIVER, 4, 5)],
+        ),
+        (
+            "1342-control-dynamic-class",
+            "def f(x)\n  c = nil\n  c = 1 if x.class\n  c.succ\nend\n",
+            vec![(CALL_POSSIBLE_NIL_RECEIVER, 4, 5)],
+        ),
+        (
+            "1342-control-literal-nil-question",
+            "def f\n  if !nil.nil?\n    1\n  end\nend\n",
+            vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 2, 6)],
+        ),
+    ];
+    for (label, src, expected) in controls {
+        assert_eq!(rows(label, src), expected, "{label}");
+    }
+
+    // A module without RBS, a class, and a singleton `self` keep the truthy
+    // marker and stay silent.
+    for src in [
+        "module N\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "module M\n  def self.go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+    ] {
+        assert_eq!(
+            rows("1342-control-silent", src),
+            vec![],
+            "silent control: {src}"
+        );
+    }
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested
