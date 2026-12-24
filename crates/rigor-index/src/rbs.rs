@@ -4081,13 +4081,28 @@ impl CoreData {
         // `Module`. Each base's own instance ancestor chain already carries
         // the rest (`Class < Module < Object` and `Kernel`/`BasicObject`), so
         // a module object never reaches `Class#new` / `Class#superclass`.
+        // Read the QUALIFIED registry: the short map merges a nested same-leaf
+        // twin (`Foo::Class`) into the top-level entry, which must not truncate
+        // the real base chain (#1363).
         let base = if receiver_is_module { "Module" } else { "Class" };
-        if !self.classes.contains_key(base) {
+        if !self.qualified.contains_key(base) {
             return (false, false);
         }
-        let (chain, complete) = self.ancestors(base);
-        let found = self.lookup_on_chain(&chain, method).is_some();
+        let (chain, complete) = self.qualified_ancestors(base);
+        let found = self.lookup_on_qualified_chain(&chain, method).is_some();
         (found, complete)
+    }
+
+    /// `lookup_on_chain` over the QUALIFIED method table (top-level core names
+    /// are in both maps; only the qualified walk is immune to same-leaf nested
+    /// twins merged into the short map).
+    fn lookup_on_qualified_chain(
+        &self,
+        chain: &[&'static str],
+        method: &str,
+    ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
+        let target = self.resolve_method_on_chain(MethodTable::Qualified, chain, method)?;
+        self.resolved_slot(target)
     }
 
     /// Walk `class_name` and its superclass chain collecting OWN singleton
@@ -10893,11 +10908,11 @@ impl CoreData {
             return (None, false, false);
         }
         let base = if receiver_is_module { "Module" } else { "Class" };
-        if !self.classes.contains_key(base) {
+        if !self.qualified.contains_key(base) {
             return (None, false, false);
         }
-        let (chain, complete) = self.ancestors(base);
-        if let Some((ret, _, _)) = self.lookup_on_chain(&chain, method) {
+        let (chain, complete) = self.qualified_ancestors(base);
+        if let Some((ret, _, _)) = self.lookup_on_qualified_chain(&chain, method) {
             // Same as the `extend` path: the receiver here is a class
             // object, so a call-site `instance` return declines.
             return (drop_call_site_return(ret), true, complete);
@@ -10973,15 +10988,15 @@ impl CoreData {
         // (3) the class object's own ancestry — the base chain a class
         //     object (Class) or module object (Module) is an instance of.
         let base = if self.receiver_is_module(class_name) { "Module" } else { "Class" };
-        if !self.classes.contains_key(base) {
+        if !self.qualified.contains_key(base) {
             return None;
         }
-        let (chain, complete) = self.ancestors(base);
+        let (chain, complete) = self.qualified_ancestors(base);
         if !complete {
             return None;
         }
         for anc in chain {
-            if let Some(entry) = self.classes.get(anc) {
+            if let Some(entry) = self.qualified.get(anc) {
                 if entry.methods.contains_key(method) {
                     return Some((anc, entry.bot_methods.contains(method)));
                 }
