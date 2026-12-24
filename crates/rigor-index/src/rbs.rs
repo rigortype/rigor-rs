@@ -4778,6 +4778,7 @@ impl CoreData {
             arg_count,
             has_block,
             arg_classes,
+            None,
             receiver_type_args,
             true,
         )
@@ -4795,6 +4796,7 @@ impl CoreData {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         receiver_type_args: &[RbsConstantShape],
         arg_binding_permitted: bool,
     ) -> Option<RbsConcreteReturn> {
@@ -4892,6 +4894,7 @@ impl CoreData {
             arg_count,
             has_block,
             arg_classes,
+            arg_shapes,
         );
         if merged {
             let mut selected_ret: Option<RbsConcreteReturn> = None;
@@ -4986,6 +4989,7 @@ impl CoreData {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         receiver_type_args: &[RbsConstantShape],
         arg_binding_permitted: bool,
     ) -> Option<RbsConcreteReturn> {
@@ -5061,6 +5065,7 @@ impl CoreData {
             arg_count,
             has_block,
             arg_classes,
+            arg_shapes,
         );
         let mut truth: Option<bool> = None;
         for ov in selected {
@@ -5236,6 +5241,7 @@ impl CoreData {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
     ) -> Vec<&'a OverloadSignature> {
         if arg_count.is_none() {
             return overloads.iter().collect();
@@ -5249,6 +5255,8 @@ impl CoreData {
         } else {
             arg_classes.filter(|classes| classes.len() == n)
         };
+        let concrete_shapes: Option<&[RbsConstantShape]> = arg_shapes
+            .filter(|shapes| concrete_classes.is_some_and(|classes| shapes.len() == classes.len()));
         let matches_for = |order: &[&'a OverloadSignature],
                            allow: &dyn Fn(&OverloadSignature) -> bool|
          -> Vec<&'a OverloadSignature> {
@@ -5258,15 +5266,9 @@ impl CoreData {
                 .filter(|ov| {
                     allow(ov)
                         && !ov.has_required_keywords
-                        && {
-                            let min = ov.required_positionals.len()
-                                + usize::from(ov.has_trailing_positionals);
-                            n >= min
-                                && (ov.has_rest_positionals
-                                    || n <= min + ov.optional_positionals.len())
-                        }
+                        && Self::overload_arity_admits(ov, n)
                         && concrete_classes.is_none_or(|classes| {
-                            self.overload_acceptance(ov, classes)
+                            self.overload_acceptance(ov, classes, concrete_shapes)
                                 != SelectorAcceptance::No
                         })
                 })
@@ -5286,6 +5288,27 @@ impl CoreData {
             matches_for(&ordered, &|ov| !ov.block_required)
         };
         if matches.is_empty() {
+            if has_block && ordered.iter().any(|ov| ov.has_block) {
+                // The reference's `block_call_fallback` (#2429): a block call
+                // nothing admits answers by arity among the block-declaring
+                // overloads when they agree on the return; otherwise no
+                // overload is selected.
+                let admitted: Vec<&'a OverloadSignature> = ordered
+                    .iter()
+                    .copied()
+                    .filter(|ov| ov.has_block && Self::overload_arity_admits(ov, n))
+                    .collect();
+                return match admitted.first() {
+                    Some(first)
+                        if admitted
+                            .iter()
+                            .all(|ov| ov.return_form == first.return_form) =>
+                    {
+                        vec![*first]
+                    }
+                    _ => Vec::new(),
+                };
+            }
             return ordered
                 .iter()
                 .copied()
@@ -5318,11 +5341,17 @@ impl CoreData {
             return matches;
         };
         if !std::ptr::eq(pick, declared)
-            || self.overload_acceptance(pick, classes) != SelectorAcceptance::Yes
+            || self.overload_acceptance(pick, classes, concrete_shapes)
+                != SelectorAcceptance::Yes
         {
             return matches;
         }
         vec![pick]
+    }
+
+    fn overload_arity_admits(ov: &OverloadSignature, n: usize) -> bool {
+        let min = ov.required_positionals.len() + usize::from(ov.has_trailing_positionals);
+        n >= min && (ov.has_rest_positionals || n <= min + ov.optional_positionals.len())
     }
 
     /// The reference `OverloadSelector`'s `strictly_typed_params?` over the
@@ -5417,6 +5446,7 @@ impl CoreData {
         &self,
         ov: &OverloadSignature,
         arg_classes: &[&str],
+        arg_shapes: Option<&[RbsConstantShape]>,
     ) -> SelectorAcceptance {
         if arg_classes.len() < ov.required_positionals.len() {
             return SelectorAcceptance::No;
@@ -5424,13 +5454,15 @@ impl CoreData {
         let needed = arg_classes.len() - ov.required_positionals.len();
         let optional_taken = needed.min(ov.optional_positionals.len());
         let mut outcome = SelectorAcceptance::Yes;
-        for (param, arg) in ov
+        for (index, (param, arg)) in ov
             .required_positionals
             .iter()
             .chain(ov.optional_positionals.iter().take(optional_taken))
             .zip(arg_classes.iter())
+            .enumerate()
         {
-            match self.param_selector_acceptance(param, arg) {
+            let shape = arg_shapes.and_then(|shapes| shapes.get(index));
+            match self.param_selector_acceptance(param, arg, shape) {
                 SelectorAcceptance::No => return SelectorAcceptance::No,
                 SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
                 SelectorAcceptance::Yes => {}
@@ -5450,26 +5482,20 @@ impl CoreData {
     /// [`Self::param_accepts_arg_class`] (which must stay accept-by-default for
     /// its other consumers): shapes the reference can refute (`nil`, literals,
     /// `bool`, `T?`, tuples) are rejected or kept undecidable so they never
-    /// prove a wrong overload pick.
+    /// prove a wrong overload pick. When the call site knows the argument's
+    /// generic type arguments (`arg_shape`), a parameter carrying type
+    /// arguments is checked against them; a raw or unknown argument stays
+    /// `Maybe` (rigor-rs#1361).
     fn param_selector_acceptance(
         &self,
         param: &RetainedParamType,
         arg_class: &str,
+        arg_shape: Option<&RbsConstantShape>,
     ) -> SelectorAcceptance {
         let arg = arg_class.strip_prefix("::").unwrap_or(arg_class);
         match param {
-            RetainedParamType::ClassInstance(name, _) => {
-                match self.param_accepts_ordering(arg_class, name) {
-                    ClassOrdering::Equal | ClassOrdering::Subclass => SelectorAcceptance::Yes,
-                    ClassOrdering::Disjoint | ClassOrdering::Superclass => {
-                        if host_resolvable_class(arg_class) {
-                            SelectorAcceptance::No
-                        } else {
-                            SelectorAcceptance::Maybe
-                        }
-                    }
-                    ClassOrdering::Unknown => SelectorAcceptance::Maybe,
-                }
+            RetainedParamType::ClassInstance(name, type_args) => {
+                self.class_instance_acceptance(name, type_args, arg_class, arg_shape)
             }
             RetainedParamType::Alias(_, _) | RetainedParamType::Interface(_, _) => {
                 if self.param_accepts_arg_class(param, arg_class) {
@@ -5481,7 +5507,7 @@ impl CoreData {
             RetainedParamType::Union(members) => {
                 let mut maybe = false;
                 for member in members {
-                    match self.param_selector_acceptance(member, arg_class) {
+                    match self.param_selector_acceptance(member, arg_class, arg_shape) {
                         SelectorAcceptance::Yes => return SelectorAcceptance::Yes,
                         SelectorAcceptance::Maybe => maybe = true,
                         SelectorAcceptance::No => {}
@@ -5497,16 +5523,27 @@ impl CoreData {
                 if arg == "NilClass" {
                     SelectorAcceptance::Yes
                 } else {
-                    self.param_selector_acceptance(inner, arg_class)
+                    self.param_selector_acceptance(inner, arg_class, arg_shape)
                 }
             }
-            RetainedParamType::Tuple(_) => {
-                if arg == "Array" {
-                    SelectorAcceptance::Maybe
-                } else {
-                    SelectorAcceptance::No
+            RetainedParamType::Tuple(formal_elems) => match arg_shape {
+                Some(RbsConstantShape::Tuple(actual_elems)) => {
+                    if formal_elems.len() != actual_elems.len() {
+                        return SelectorAcceptance::No;
+                    }
+                    let mut outcome = SelectorAcceptance::Yes;
+                    for (formal, actual) in formal_elems.iter().zip(actual_elems) {
+                        match self.type_arg_acceptance(formal, actual) {
+                            SelectorAcceptance::No => return SelectorAcceptance::No,
+                            SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                            SelectorAcceptance::Yes => {}
+                        }
+                    }
+                    outcome
                 }
-            }
+                _ if arg == "Array" => SelectorAcceptance::Maybe,
+                _ => SelectorAcceptance::No,
+            },
             RetainedParamType::Intersection(_) | RetainedParamType::Variable(_) => {
                 SelectorAcceptance::Maybe
             }
@@ -5566,6 +5603,262 @@ impl CoreData {
                 }
                 _ => SelectorAcceptance::Maybe,
             },
+        }
+    }
+
+    fn class_instance_acceptance(
+        &self,
+        name: &str,
+        type_args: &[RetainedParamType],
+        arg_class: &str,
+        arg_shape: Option<&RbsConstantShape>,
+    ) -> SelectorAcceptance {
+        match self.param_accepts_ordering(arg_class, name) {
+            ClassOrdering::Equal | ClassOrdering::Subclass if type_args.is_empty() => {
+                SelectorAcceptance::Yes
+            }
+            ClassOrdering::Equal | ClassOrdering::Subclass => {
+                self.class_instance_type_args_acceptance(name, type_args, arg_shape)
+            }
+            ClassOrdering::Disjoint | ClassOrdering::Superclass => {
+                if host_resolvable_class(arg_class) {
+                    SelectorAcceptance::No
+                } else {
+                    SelectorAcceptance::Maybe
+                }
+            }
+            ClassOrdering::Unknown => SelectorAcceptance::Maybe,
+        }
+    }
+
+    /// The reference `accepts_nominal_args` / `accepts_range_constant_type_arg`
+    /// over an argument whose type shape the call site knows (rigor-rs#1361).
+    /// A raw or unknown argument is `Maybe`; a literal Range's endpoints are
+    /// checked against a single formal type argument, matching the reference.
+    fn class_instance_type_args_acceptance(
+        &self,
+        name: &str,
+        type_args: &[RetainedParamType],
+        arg_shape: Option<&RbsConstantShape>,
+    ) -> SelectorAcceptance {
+        let Some(shape) = arg_shape else {
+            return SelectorAcceptance::Maybe;
+        };
+        match shape {
+            RbsConstantShape::Literal(rigor_types::Scalar::Range(range)) => {
+                if type_args.len() != 1 {
+                    return SelectorAcceptance::Yes;
+                }
+                let endpoints: Vec<&rigor_types::Scalar> =
+                    [range.begin(), range.end()].into_iter().flatten().collect();
+                if endpoints.is_empty() {
+                    return SelectorAcceptance::Yes;
+                }
+                let mut outcome = SelectorAcceptance::Yes;
+                for endpoint in endpoints {
+                    let endpoint_shape = RbsConstantShape::Literal(endpoint.clone());
+                    match self.type_arg_acceptance(&type_args[0], &endpoint_shape) {
+                        SelectorAcceptance::No => return SelectorAcceptance::No,
+                        SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                        SelectorAcceptance::Yes => {}
+                    }
+                }
+                outcome
+            }
+            RbsConstantShape::Literal(_) | RbsConstantShape::Nil | RbsConstantShape::Bool => {
+                // The reference ignores type arguments for a Constant argument
+                // except the Range endpoint check above.
+                SelectorAcceptance::Yes
+            }
+            RbsConstantShape::ClassInstance(actual_name, actual_args) => {
+                let param_class = name.strip_prefix("::").unwrap_or(name);
+                let actual_name = actual_name.strip_prefix("::").unwrap_or(actual_name);
+                let projected: Vec<RbsConstantShape> =
+                    if type_args.len() == actual_args.len() {
+                        actual_args.clone()
+                    } else if !type_args.is_empty() && !actual_args.is_empty() {
+                        if param_class == "Enumerable"
+                            && type_args.len() == 1
+                            && actual_name == "Hash"
+                            && actual_args.len() == 2
+                        {
+                            vec![RbsConstantShape::Tuple(actual_args.clone())]
+                        } else if param_class == "Enumerator"
+                            && type_args.len() == 2
+                            && actual_name == "Enumerator::ArithmeticSequence"
+                            && actual_args.len() == 1
+                        {
+                            vec![actual_args[0].clone(), RbsConstantShape::Top]
+                        } else {
+                            return SelectorAcceptance::No;
+                        }
+                    } else {
+                        actual_args.clone()
+                    };
+                if projected.is_empty() || projected.len() != type_args.len() {
+                    return if projected.is_empty() {
+                        SelectorAcceptance::Maybe
+                    } else {
+                        SelectorAcceptance::No
+                    };
+                }
+                let mut outcome = SelectorAcceptance::Yes;
+                for (formal, actual) in type_args.iter().zip(projected.iter()) {
+                    match self.type_arg_acceptance(formal, actual) {
+                        SelectorAcceptance::No => return SelectorAcceptance::No,
+                        SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                        SelectorAcceptance::Yes => {}
+                    }
+                }
+                outcome
+            }
+            RbsConstantShape::Tuple(actual_elems) => {
+                let projected = if actual_elems.is_empty() {
+                    RbsConstantShape::ClassInstance("Array", Vec::new())
+                } else {
+                    RbsConstantShape::ClassInstance(
+                        "Array",
+                        vec![RbsConstantShape::union_of(actual_elems.iter().cloned())],
+                    )
+                };
+                self.class_instance_acceptance(name, type_args, "Array", Some(&projected))
+            }
+            RbsConstantShape::Union(members) => {
+                let mut outcome = SelectorAcceptance::Yes;
+                for member in members {
+                    match self.class_instance_type_args_acceptance(name, type_args, Some(member))
+                    {
+                        SelectorAcceptance::No => return SelectorAcceptance::No,
+                        SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                        SelectorAcceptance::Yes => {}
+                    }
+                }
+                outcome
+            }
+            _ => SelectorAcceptance::Maybe,
+        }
+    }
+
+    /// The reference `Type#accepts` for one actual type-argument shape against
+    /// one retained formal parameter type (rigor-rs#1361).
+    fn type_arg_acceptance(
+        &self,
+        formal: &RetainedParamType,
+        actual: &RbsConstantShape,
+    ) -> SelectorAcceptance {
+        if let RetainedParamType::Other(written) = formal {
+            if matches!(written.trim(), "untyped" | "top" | "void") {
+                return SelectorAcceptance::Yes;
+            }
+        }
+        match actual {
+            RbsConstantShape::Bot => SelectorAcceptance::Yes,
+            RbsConstantShape::Union(members) => {
+                let mut outcome = SelectorAcceptance::Yes;
+                for member in members {
+                    match self.type_arg_acceptance(formal, member) {
+                        SelectorAcceptance::No => return SelectorAcceptance::No,
+                        SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                        SelectorAcceptance::Yes => {}
+                    }
+                }
+                outcome
+            }
+            RbsConstantShape::Optional(inner) => {
+                let nil = RbsConstantShape::Literal(rigor_types::Scalar::Nil);
+                let inner_result = self.type_arg_acceptance(formal, inner);
+                let nil_result = self.type_arg_acceptance(formal, &nil);
+                match (inner_result, nil_result) {
+                    (SelectorAcceptance::No, _) | (_, SelectorAcceptance::No) => {
+                        SelectorAcceptance::No
+                    }
+                    (SelectorAcceptance::Maybe, _) | (_, SelectorAcceptance::Maybe) => {
+                        SelectorAcceptance::Maybe
+                    }
+                    _ => SelectorAcceptance::Yes,
+                }
+            }
+            RbsConstantShape::Intersection(members) => {
+                let mut maybe = false;
+                for member in members {
+                    match self.type_arg_acceptance(formal, member) {
+                        SelectorAcceptance::Yes => return SelectorAcceptance::Yes,
+                        SelectorAcceptance::Maybe => maybe = true,
+                        SelectorAcceptance::No => {}
+                    }
+                }
+                if maybe {
+                    SelectorAcceptance::Maybe
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RbsConstantShape::Bool => {
+                let t = RbsConstantShape::Literal(rigor_types::Scalar::Bool(true));
+                let f = RbsConstantShape::Literal(rigor_types::Scalar::Bool(false));
+                let tr = self.type_arg_acceptance(formal, &t);
+                let fr = self.type_arg_acceptance(formal, &f);
+                match (tr, fr) {
+                    (SelectorAcceptance::No, _) | (_, SelectorAcceptance::No) => {
+                        SelectorAcceptance::No
+                    }
+                    (SelectorAcceptance::Maybe, _) | (_, SelectorAcceptance::Maybe) => {
+                        SelectorAcceptance::Maybe
+                    }
+                    _ => SelectorAcceptance::Yes,
+                }
+            }
+            RbsConstantShape::Literal(scalar) => {
+                self.param_selector_acceptance(
+                    formal,
+                    crate::scalar_class(scalar),
+                    Some(actual),
+                )
+            }
+            RbsConstantShape::Nil => {
+                self.param_selector_acceptance(formal, "NilClass", Some(actual))
+            }
+            RbsConstantShape::ClassInstance(name, _) => {
+                self.param_selector_acceptance(formal, name, Some(actual))
+            }
+            RbsConstantShape::Tuple(actual_elems) => {
+                if let RetainedParamType::Tuple(formal_elems) = formal {
+                    if formal_elems.len() != actual_elems.len() {
+                        return SelectorAcceptance::No;
+                    }
+                    let mut outcome = SelectorAcceptance::Yes;
+                    for (formal, actual) in formal_elems.iter().zip(actual_elems) {
+                        match self.type_arg_acceptance(formal, actual) {
+                            SelectorAcceptance::No => return SelectorAcceptance::No,
+                            SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                            SelectorAcceptance::Yes => {}
+                        }
+                    }
+                    return outcome;
+                }
+                let projected = if actual_elems.is_empty() {
+                    RbsConstantShape::ClassInstance("Array", Vec::new())
+                } else {
+                    RbsConstantShape::ClassInstance(
+                        "Array",
+                        vec![RbsConstantShape::union_of(actual_elems.iter().cloned())],
+                    )
+                };
+                self.type_arg_acceptance(formal, &projected)
+            }
+            RbsConstantShape::ClassSingleton(_) => {
+                self.param_selector_acceptance(formal, "Class", None)
+            }
+            RbsConstantShape::Proc => {
+                self.param_selector_acceptance(formal, "Proc", None)
+            }
+            RbsConstantShape::Top
+            | RbsConstantShape::Alias(_, _)
+            | RbsConstantShape::Variable(_)
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType
+            | RbsConstantShape::Record(_)
+            | RbsConstantShape::Unknown => SelectorAcceptance::Maybe,
         }
     }
 
@@ -8302,14 +8595,21 @@ impl CoreData {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
     ) -> Option<Vec<OverloadSignature>> {
         let overloads = if self.qualified.contains_key(qname) {
             self.qualified_singleton_method_overloads(qname, method)?
         } else {
             self.singleton_method_overloads(qname, method)?
         };
-        let selected =
-            self.select_overloads_for_shape(qname, &overloads, arg_count, has_block, arg_classes);
+        let selected = self.select_overloads_for_shape(
+            qname,
+            &overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+            arg_shapes,
+        );
         Some(selected.into_iter().cloned().collect())
     }
 
