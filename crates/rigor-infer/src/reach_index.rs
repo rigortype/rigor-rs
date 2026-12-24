@@ -162,8 +162,6 @@ pub(crate) struct ReachIndex {
     last_toplevel_defs: HashMap<String, NodeId>,
     /// The lexical scope containers in start order (see [`ScopeContainer`]).
     scope_containers: Vec<ScopeContainer>,
-    /// Reverse lookup from a scope node to its `scope_containers` slot.
-    scope_ids: HashMap<NodeId, usize>,
     /// Exact duplicate scope spans make the old arena-order tie visible in
     /// `call_self`; keep the legacy scan there rather than guessing it.
     scope_chain_fallback: bool,
@@ -519,7 +517,6 @@ impl ReachIndex {
             toplevel_defs,
             last_toplevel_defs,
             scope_containers,
-            scope_ids,
             scope_chain_fallback,
             file_literal_defs,
             defined_method_names,
