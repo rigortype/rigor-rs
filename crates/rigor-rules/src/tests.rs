@@ -12046,3 +12046,414 @@ fn self_class_name_declines_on_failed_class_or_module_base() {
     assert_eq!(diags.len(), 1, "intact self.class.name control must fire, got {diags:?}");
     assert_eq!(diags[0].message, "undefined method `nope' for String");
 }
+
+/// Analyze `src` against a project `sig/` made of several named files
+/// (for multi-file alias-duplication probes, rigor-rs#1381).
+fn run_with_project_sig_files(
+    label: &str,
+    files: &[(&str, &str)],
+    src: &[u8],
+) -> Vec<Diagnostic> {
+    let dir = std::env::temp_dir()
+        .join(format!("rigor-rules-projsigfiles-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp sig dir");
+    for (name, rbs) in files {
+        std::fs::write(dir.join(name), rbs).expect("write sig");
+    }
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let ast = lower(&parse(src));
+    let refs = [&ast];
+    let source = rigor_infer::SourceIndex::build_project(&refs, &index);
+    let mut interner = Interner::new();
+    let diags = analyze_with_source(&ast, &mut interner, &index, &source);
+    let _ = std::fs::remove_dir_all(&dir);
+    diags
+}
+
+/// rigor-rs#1381 A: an intersection or plain return whose static first
+/// member the port cannot represent still proves truthiness (and stays silent
+/// for dispatch) without inventing a class. `untyped`/`top`/`void`, unbound
+/// variables, optionals, unresolved aliases and nilable unions keep their
+/// unknown truthiness; `BasicObject` gets truthiness without a `nil?` fold.
+#[test]
+fn nonnil_evidence_unrepresentable_returns_1381() {
+    let f45 = "\
+type rcd = { a: Integer }
+type gid[T] = T
+class Nd
+  def nd: () -> Integer
+end
+class PL
+  def self.c: () -> (Comparable & Nd)
+  def self.e: () -> (Enumerable[Integer] & Nd)
+  def self.r: () -> (rcd & String)
+  def self.i: () -> (instance & String)
+  def self.dy: () -> (untyped? & String)
+  def self.un: [X] (Integer) -> (X? & String)
+  def self.req: [X] (X) -> (X? & String)
+  def self.g3: () -> gid[3]
+  def self.its: () -> Array[instance]
+  def self.ai: () -> Array[Integer]
+  def id: [X] (X) -> X
+end
+";
+    let src = b"\
+c = nil; c = 1 if PL.c; c.succ
+c = nil; c = 1 if PL.e; c.succ
+c = nil; c = 1 if PL.r; c.succ
+kn = nil; kn = \"a\" if PL.e; kn.upcase
+kl = (PL.r ? 1 : \"a\"); kl.hey
+kk = PL.c && \"a\"; kk.hey
+c = nil; c = 1 if PL.dy; c.succ
+c = nil; c = 1 if PL.un(1); c.succ
+c = nil; c = 1 if PL.req(Nd.new); c.succ
+PL.g3.succ
+PL.i.hey
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> =
+        run_with_project_sig("1381-f45", f45, src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+            .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `hey' for 1".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `hey' for \"a\"".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                7,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                8,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                9,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                11,
+                "undefined method `hey' for PL".to_string()
+            ),
+        ]
+    );
+
+    let sig = "\
+interface _N
+end
+type rcd = { a: Integer }
+class Nd
+end
+class W
+  def self.g: () -> Comparable
+  def self.r: () -> rcd
+  def self.s: () -> self
+  def self.p: () -> ^() -> void
+  def self.u: () -> (rcd | String)
+  def self.inter: () -> (Comparable & Nd)
+  def self.with_block: () { () -> void } -> Comparable
+  def self.with_block_inter: () { () -> void } -> (Comparable & Nd)
+end
+class Ctl
+  def self.b: () -> BasicObject
+  def self.iface: () -> _N
+  def self.top_t: () -> top
+  def self.void_t: () -> void
+  def self.untyped_t: () -> untyped
+  def self.cls: () -> class
+  def self.opt: () -> Comparable?
+  def self.union_nil: () -> (Comparable | nil)
+  def self.bool_t: () -> bool
+  def self.inter_bot: () -> (bot & Comparable)
+end
+";
+    let ok = b"\
+c = nil; c = 1 if W.g; c.succ
+c = nil; c = 1 if W.r; c.succ
+c = nil; c = 1 if W.s; c.succ
+c = nil; c = 1 if W.p; c.succ
+c = nil; c = 1 if W.u; c.succ
+c = nil; c = 1 if W.inter; c.succ
+c = nil; c = 1 if W.with_block { 1 }; c.succ
+c = nil; c = 1 if W.with_block_inter { 1 }; c.succ
+c = nil; c = 1 if Ctl.b; c.succ
+class W
+  def self.use_g; c = nil; c = 1 if g; c.succ; end
+  def self.use_inter; c = nil; c = 1 if inter; c.succ; end
+end
+W.use_g
+W.use_inter
+";
+    let diags = run_with_project_sig("1381-paths", sig, ok);
+    assert!(
+        !diags.iter().any(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER),
+        "unrepresentable truthy returns must narrow: {diags:?}"
+    );
+
+    let controls = b"\
+c = nil; c = 1 if Ctl.iface; c.succ
+c = nil; c = 1 if Ctl.top_t; c.succ
+c = nil; c = 1 if Ctl.void_t; c.succ
+c = nil; c = 1 if Ctl.untyped_t; c.succ
+c = nil; c = 1 if Ctl.cls; c.succ
+c = nil; c = 1 if Ctl.opt; c.succ
+c = nil; c = 1 if Ctl.union_nil; c.succ
+c = nil; c = 1 if Ctl.bool_t; c.succ
+c = nil; c = 1 if Ctl.inter_bot; c.succ
+";
+    let ids: Vec<&str> = run_with_project_sig("1381-controls", sig, controls)
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![CALL_POSSIBLE_NIL_RECEIVER; 9],
+        "unknown-truthiness controls must still fire"
+    );
+
+    // `nil?` folds where the reference folds it; `BasicObject` has no nil?,
+    // so the truthiness-only marker must not invent an ATC warning. `!`, `==`,
+    // `&.` and `case` keep the reference's silence.
+    let ops = b"\
+x = W.g.nil?; puts 1 if x
+if W.g.nil?; 1; end
+x = !W.g; puts 1 if x
+x = W.g == 1; puts 1 if x
+c = nil; c = 1 if W.g&.to_s; c.succ
+x = W.g; case x; when nil then 2; end
+if W.g; 1; end
+x = Ctl.b.nil?; puts 1 if x
+if Ctl.b.nil?; 1; end
+x = !Ctl.b; puts 1 if x
+x = Ctl.b == 1; puts 1 if x
+c = nil; c = 1 if Ctl.b&.to_s; c.succ
+x = Ctl.b; case x; when nil then 2; end
+";
+    let line_of = |off: usize| ops[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut rows: Vec<(&str, usize)> = run_with_project_sig("1381-ops", sig, ops)
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset)))
+        .collect();
+    rows.sort_by_key(|(_, line)| *line);
+    assert_eq!(
+        rows,
+        vec![
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1),
+            (CALL_POSSIBLE_NIL_RECEIVER, 12),
+        ],
+        "nil? folds only where the reference knows it; no new ATC on BasicObject"
+    );
+}
+
+/// rigor-rs#1381 H: a namespaced type alias no longer gets a leaf fallback the
+/// reference cannot resolve; valid lexical/absolute/top-level resolution keeps
+/// working; a duplicate alias follows the reference's per-file quarantine in
+/// both file orders.
+#[test]
+fn alias_leaf_fallback_and_duplicate_1381() {
+    let h1 = "module App\n  type id = Integer\nend\nclass V\n  def self.f: () -> id\nend\n";
+    let src = b"V.f.nope\nc = nil\nc = 1 if V.f\nc.succ\n";
+    let rows: Vec<(&str, usize, String)> = run_with_project_sig("1381-h1", h1, src)
+        .into_iter()
+        .map(|d| {
+            let line = src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1;
+            (d.rule_id, line, d.message)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(
+            CALL_POSSIBLE_NIL_RECEIVER,
+            4,
+            "possible nil receiver: `succ' is undefined on NilClass".to_string()
+        )],
+        "unresolved namespaced alias must stay untyped"
+    );
+
+    let ctrl = "\
+type id = String
+module App
+  type id = Integer
+  class V
+    def self.f: () -> id
+    def self.abs: () -> ::id
+  end
+  module Inner
+    class V
+      def self.f: () -> id
+    end
+  end
+end
+class TopV
+  def self.f: () -> id
+end
+";
+    let ctrl_src = b"\
+App::V.f.nope
+App::V.abs.nope
+App::Inner::V.f.nope
+TopV.f.nope
+";
+    let line_of = |off: usize| ctrl_src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> = run_with_project_sig("1381-hctrl", ctrl, ctrl_src)
+        .into_iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (CALL_UNDEFINED_METHOD, 1, "undefined method `nope' for Integer".to_string()),
+            (CALL_UNDEFINED_METHOD, 2, "undefined method `nope' for String".to_string()),
+            (CALL_UNDEFINED_METHOD, 3, "undefined method `nope' for Integer".to_string()),
+            (CALL_UNDEFINED_METHOD, 4, "undefined method `nope' for String".to_string()),
+        ]
+    );
+
+    let int_alias = "module App\n  type id = Integer\nend\n";
+    let str_alias = "module App\n  type id = String\nend\n";
+    let v_decl = "module App\n  class V\n    def self.f: () -> id\n  end\nend\n";
+    let dup_src = b"App::V.f.nope\n";
+    // First sorted file wins; the second duplicate file is dropped whole.
+    for (label, files, expect) in [
+        (
+            "int-then-str-v-in-first",
+            vec![
+                ("a.rbs", "module App\n  type id = Integer\nend\nmodule App\n  class V\n    def self.f: () -> id\n  end\nend\n"),
+                ("b.rbs", str_alias),
+            ],
+            Some("undefined method `nope' for Integer"),
+        ),
+        (
+            "str-then-int-v-in-second",
+            vec![
+                ("a.rbs", str_alias),
+                ("b.rbs", "module App\n  type id = Integer\nend\nmodule App\n  class V\n    def self.f: () -> id\n  end\nend\n"),
+            ],
+            None,
+        ),
+        (
+            "int-then-str-v-in-third",
+            vec![("a.rbs", int_alias), ("b.rbs", str_alias), ("c.rbs", v_decl)],
+            Some("undefined method `nope' for Integer"),
+        ),
+        (
+            "str-then-int-v-in-third",
+            vec![("a.rbs", str_alias), ("b.rbs", int_alias), ("c.rbs", v_decl)],
+            Some("undefined method `nope' for String"),
+        ),
+    ] {
+        let diags = run_with_project_sig_files(&format!("1381-{label}"), &files, dup_src);
+        let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        match expect {
+            Some(msg) => assert_eq!(msgs, vec![msg], "{label}"),
+            None => assert!(msgs.is_empty(), "{label}: {diags:?}"),
+        }
+    }
+}
+
+/// rigor-rs#1381 I: a `def` after a bare `module_function` is a singleton
+/// method for the source-definition guard — across resets, reopens and nested
+/// class/module scopes, while named `module_function :m` / `module_function
+/// def m` keep the reference's arg-binding behavior.
+#[test]
+fn bare_module_function_singleton_guard_1381() {
+    let sig = "\
+module MF
+  def self.m: [X] (X) -> (X? & String)
+  def self.n: [X] (X) -> (X? & String)
+  def self.p: [X] (X) -> (X? & String)
+  class C
+    def self.m: [X] (X) -> (X? & String)
+  end
+  module Inner
+    def self.m: [X] (X) -> (X? & String)
+  end
+end
+";
+    let src = b"\
+module MF; module_function; def m(x) = x; end; x = MF.m(nil); puts 1 if x
+module MF; module_function; def m(x) = x; public; def m(x) = x; end; x = MF.m(nil); puts 1 if x
+module MF; module_function; def n(x) = x; private; def n(x) = x; end; x = MF.n(nil); puts 1 if x
+module MF; module_function; end; module MF; def p(x) = x; end; x = MF.p(nil); puts 1 if x
+module MF; def p(x) = x; end; module MF; module_function; end; x = MF.p(nil); puts 1 if x
+module MF; module_function; class C; def self.m(x) = x; end; end; x = MF::C.m(nil); puts 1 if x
+module MF; module_function; module Inner; def self.m(x) = x; end; end; x = MF::Inner.m(nil); puts 1 if x
+";
+    let diags = run_with_project_sig("1381-i-bare", sig, src);
+    assert!(diags.is_empty(), "bare module_function rows must be silent: {diags:?}");
+
+    // Nested class/module controls: the toggle stays scoped to MF's own body.
+    let scoped = b"\
+module MF; module_function; class C; def m(x) = x; end; end; x = MF::C.m(nil); puts 1 if x
+module MF; module_function; module Inner; def m(x) = x; end; end; x = MF::Inner.m(nil); puts 1 if x
+";
+    let line_of = |off: usize| scoped[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize)> = run_with_project_sig("1381-i-scoped", sig, scoped)
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset)))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1),
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 2),
+        ]
+    );
+
+    // Named `module_function` forms are not the bare toggle on the reference.
+    let named = b"\
+module MF; def m(x) = x; module_function :m; end; x = MF.m(nil); puts 1 if x
+module MF; module_function def m(x) = x; end; x = MF.m(nil); puts 1 if x
+";
+    let rows: Vec<(&str, usize)> = run_with_project_sig("1381-i-named", sig, named)
+        .iter()
+        .map(|d| {
+            let line = named[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1;
+            (d.rule_id, line)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1),
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 2),
+        ]
+    );
+}
+
+/// rigor-rs#1381 follow-up rows: an intersection first member `Comparable`
+/// stays truthy in a ternary arm and chains through `nil?` to the constant
+/// `false` the reference folds.
+#[test]
+fn intersection_ternary_and_nil_chain_1381() {
+    let sig = "class S\n  def self.s: () -> (Comparable & String)\nend\n";
+    let src = b"y = S.s ? 1 : nil; y.succ\nS.s.nil?.nope\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> = run_with_project_sig("1381-s", sig, src)
+        .into_iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            2,
+            "undefined method `nope' for false".to_string()
+        )]
+    );
+}

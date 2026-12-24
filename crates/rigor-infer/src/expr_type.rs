@@ -1722,12 +1722,14 @@ impl<'i> Typer<'i> {
                 interner.intern(Type::Bottom)
             }
             Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY
+                    || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
             {
                 ty
             }
             Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_FALSEY =>
+                if *refinement == rigor_types::RefinementId::RBS_FALSEY
+                    || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
             {
                 interner.intern(Type::Bottom)
             }
@@ -1773,12 +1775,14 @@ impl<'i> Typer<'i> {
             }
             // rigor-rs#1258: RBS truthiness markers narrow to their edge.
             Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY
+                    || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
             {
                 interner.intern(Type::Bottom)
             }
             Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_FALSEY =>
+                if *refinement == rigor_types::RefinementId::RBS_FALSEY
+                    || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
             {
                 ty
             }
@@ -2031,12 +2035,14 @@ impl<'i> Typer<'i> {
             | Type::Singleton(_)
             | Type::DataInstance { .. } => Some(true),
             Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY
+                    || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
             {
                 Some(true)
             }
             Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_FALSEY =>
+                if *refinement == rigor_types::RefinementId::RBS_FALSEY
+                    || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
             {
                 Some(false)
             }
@@ -2877,9 +2883,20 @@ impl<'i> Typer<'i> {
                     .or_else(|| self.source.class_id(name))
                 else {
                     // Reference `translate_class_instance` is a static Nominal;
-                    // the port cannot name it, so the intersection stops here
-                    // rather than skipping to a later member (rigor-rs#1372).
-                    return ShapeWalk::Unsupported;
+                    // the port cannot name it, but its truthiness is still
+                    // known (rigor-rs#1372/#1381). Keep it as a truthiness
+                    // marker so an intersection stops here and a condition
+                    // narrows, without inventing a class id.
+                    let truthy = !matches!(
+                        name.strip_prefix("::").unwrap_or(name),
+                        "NilClass" | "FalseClass"
+                    );
+                    return ShapeWalk::Static(self.intern_static_truthiness(
+                        truthy,
+                        Some(name),
+                        false,
+                        interner,
+                    ));
                 };
                 let args = args
                     .iter()
@@ -2903,7 +2920,12 @@ impl<'i> Typer<'i> {
                 .or_else(|| self.source.class_id(name))
             {
                 Some(class) => ShapeWalk::Static(interner.intern(Type::Singleton(class))),
-                None => ShapeWalk::Unsupported,
+                None => ShapeWalk::Static(self.intern_static_truthiness(
+                    true,
+                    Some(name),
+                    true,
+                    interner,
+                )),
             },
             S::Literal(scalar) => {
                 ShapeWalk::Static(interner.intern(Type::Constant(scalar.clone())))
@@ -2917,7 +2939,12 @@ impl<'i> Typer<'i> {
                 Some(class) => ShapeWalk::Static(
                     interner.intern(Type::Nominal { class, args: vec![] }),
                 ),
-                None => ShapeWalk::Unsupported,
+                None => ShapeWalk::Static(self.intern_static_truthiness(
+                    true,
+                    Some("Proc"),
+                    false,
+                    interner,
+                )),
             },
             S::Bool => {
                 let t = interner.intern(Type::Constant(Scalar::Bool(true)));
@@ -3054,14 +3081,20 @@ impl<'i> Typer<'i> {
                 let Some(class_name) = ctx.class_name else {
                     return ShapeWalk::Dynamic;
                 };
+                let singleton_ctx = matches!(shape, S::SelfType) && ctx.singleton;
                 let Some(class) = self
                     .index
                     .class_id(class_name)
                     .or_else(|| self.source.class_id(class_name))
                 else {
-                    return ShapeWalk::Unsupported;
+                    return ShapeWalk::Static(self.intern_static_truthiness(
+                        true,
+                        Some(class_name),
+                        singleton_ctx,
+                        interner,
+                    ));
                 };
-                if matches!(shape, S::SelfType) && ctx.singleton {
+                if singleton_ctx {
                     ShapeWalk::Static(interner.intern(Type::Singleton(class)))
                 } else {
                     ShapeWalk::Static(interner.intern(Type::Nominal {
@@ -3091,7 +3124,16 @@ impl<'i> Typer<'i> {
                     .class_id(name)
                     .or_else(|| self.source.class_id(name))
                 else {
-                    return ShapeWalk::Unsupported;
+                    let truthy = !matches!(
+                        name.strip_prefix("::").unwrap_or(name),
+                        "NilClass" | "FalseClass"
+                    );
+                    return ShapeWalk::Static(self.intern_static_truthiness(
+                        truthy,
+                        Some(name),
+                        false,
+                        interner,
+                    ));
                 };
                 let args = args
                     .iter()
@@ -3233,14 +3275,20 @@ impl<'i> Typer<'i> {
                         let Some(class_name) = ctx.class_name else {
                             return ShapeWalk::Dynamic;
                         };
+                        let singleton_ctx = s == "self" && ctx.singleton;
                         let Some(class) = self
                             .index
                             .class_id(class_name)
                             .or_else(|| self.source.class_id(class_name))
                         else {
-                            return ShapeWalk::Unsupported;
+                            return ShapeWalk::Static(self.intern_static_truthiness(
+                                true,
+                                Some(class_name),
+                                singleton_ctx,
+                                interner,
+                            ));
                         };
-                        if s == "self" && ctx.singleton {
+                        if singleton_ctx {
                             ShapeWalk::Static(interner.intern(Type::Singleton(class)))
                         } else {
                             ShapeWalk::Static(interner.intern(Type::Nominal {
@@ -3258,12 +3306,36 @@ impl<'i> Typer<'i> {
                         Some(class) => ShapeWalk::Static(
                             interner.intern(Type::Nominal { class, args: vec![] }),
                         ),
-                        None => ShapeWalk::Unsupported,
+                        None => ShapeWalk::Static(self.intern_static_truthiness(
+                            true,
+                            Some("Proc"),
+                            false,
+                            interner,
+                        )),
                     },
                     s if s.starts_with('_') => ShapeWalk::Dynamic,
                     // Records, singletons, literals and other shapes lost in
                     // the retained encoding are static in the reference: stop
                     // an intersection here instead of skipping (rigor-rs#1372).
+                    // The reference's truthiness for each is known: records,
+                    // procs, singletons and non-false literals are truthy;
+                    // `nil`/`false` are handled above. Anything else stays
+                    // unknown (`Unsupported` stops the intersection).
+                    s if s.starts_with('{')
+                        || s.starts_with("singleton(")
+                        || s.starts_with('"')
+                        || s.starts_with('\'')
+                        || s.starts_with(':')
+                        || s.starts_with('-')
+                        || s.chars().next().is_some_and(|c| c.is_ascii_digit()) =>
+                    {
+                        ShapeWalk::Static(self.intern_static_truthiness(
+                            true,
+                            None,
+                            false,
+                            interner,
+                        ))
+                    }
                     _ => ShapeWalk::Unsupported,
                 }
             }
@@ -3441,7 +3513,7 @@ impl<'i> Typer<'i> {
                     name.strip_prefix("::").unwrap_or(name),
                     "NilClass" | "FalseClass"
                 );
-                self.intern_rbs_truthiness(truthy, interner)
+                self.intern_static_truthiness(truthy, Some(name), false, interner)
             }
             rigor_index::RbsConcreteReturn::Literal(scalar) => {
                 interner.intern(Type::Constant(scalar))
@@ -3464,6 +3536,36 @@ impl<'i> Typer<'i> {
             rigor_types::RefinementId::RBS_TRUTHY
         } else {
             rigor_types::RefinementId::RBS_FALSEY
+        };
+        let base = interner.untyped();
+        interner.intern(Type::Refined { base, refinement })
+    }
+
+    /// The truthiness marker for an unrepresentable static RBS carrier
+    /// (rigor-rs#1381). When the class's `nil?` answer is known (`Comparable`,
+    /// `Kernel`, `Time`, ...) the full RBS marker is used, matching the
+    /// reference's `nil?` fold and chained `to_s`. For a class with no
+    /// `nil?` (`BasicObject`) the truthiness-only marker keeps `nil?` and
+    /// `to_s` unknown, so the port does not invent a diagnostic the reference
+    /// never emits.
+    fn intern_static_truthiness(
+        &self,
+        truthy: bool,
+        class_name: Option<&str>,
+        singleton: bool,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let refinement = if truthy {
+            let nil_known = class_name.is_none_or(|name| {
+                self.index.core_nil_answer(name, singleton).is_some()
+            });
+            if nil_known {
+                rigor_types::RefinementId::RBS_TRUTHY
+            } else {
+                rigor_types::RefinementId::STATIC_TRUTHY
+            }
+        } else {
+            rigor_types::RefinementId::STATIC_FALSEY
         };
         let base = interner.untyped();
         interner.intern(Type::Refined { base, refinement })

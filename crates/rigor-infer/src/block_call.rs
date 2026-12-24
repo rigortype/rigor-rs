@@ -268,6 +268,36 @@ impl<'i> Typer<'i> {
         ) {
             return folded;
         }
+        // rigor-rs#1381: a singleton (class-object) block call on a project
+        // signature (`W.with_block { … }`) reads the singleton overloads, not
+        // the instance surface. The concrete/truthiness twin keeps an
+        // unrepresentable static return (`Comparable`, an intersection) truthy.
+        if let Type::Singleton(class) = interner.get(recv_ty).clone() {
+            if let Some(name) = self
+                .index
+                .class_name_for_id(class)
+                .or_else(|| self.source.class_name_for_id(class))
+            {
+                let empty: [&str; 0] = [];
+                let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+                let arg_binding_permitted =
+                    self.arg_binding_permitted(name, method, DefKind::Singleton);
+                if let Some(ret) = self
+                    .index
+                    .concrete_singleton_return_for_call_with_receiver_args_and_binding(
+                        name,
+                        method,
+                        plain_arg_count,
+                        true,
+                        arg_classes,
+                        &[],
+                        arg_binding_permitted,
+                    )
+                {
+                    return self.intern_rbs_concrete_return(ret, interner);
+                }
+            }
+        }
         // The receiver must resolve to a concrete class the index models (or a
         // project-sig/source class for the RBS truthiness fallback); a Dynamic
         // / unknown receiver ⇒ silent (never guess the block return).

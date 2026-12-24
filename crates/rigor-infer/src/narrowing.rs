@@ -2822,12 +2822,14 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 self.interner.bottom()
             }
             Type::Refined { refinement, .. }
-                if refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+                if refinement == rigor_types::RefinementId::RBS_TRUTHY
+                    || refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
             {
                 ty
             }
             Type::Refined { refinement, .. }
-                if refinement == rigor_types::RefinementId::RBS_FALSEY =>
+                if refinement == rigor_types::RefinementId::RBS_FALSEY
+                    || refinement == rigor_types::RefinementId::STATIC_FALSEY =>
             {
                 self.interner.bottom()
             }
@@ -2850,12 +2852,14 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => ty,
             Type::Constant(_) => self.interner.bottom(),
             Type::Refined { refinement, .. }
-                if refinement == rigor_types::RefinementId::RBS_TRUTHY =>
+                if refinement == rigor_types::RefinementId::RBS_TRUTHY
+                    || refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
             {
                 self.interner.bottom()
             }
             Type::Refined { refinement, .. }
-                if refinement == rigor_types::RefinementId::RBS_FALSEY =>
+                if refinement == rigor_types::RefinementId::RBS_FALSEY
+                    || refinement == rigor_types::RefinementId::STATIC_FALSEY =>
             {
                 ty
             }

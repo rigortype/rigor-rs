@@ -2315,13 +2315,55 @@ impl<'i> Typer<'i> {
         if let Some(shapes) = self.index.receiver_singleton_tuple_return(qualified, method) {
             return Some(self.intern_rbs_tuple(&shapes, interner));
         }
-        let (ret, nilable) =
-            self.index.receiver_singleton_method_return_nilable(qualified, method)?;
-        if nilable {
-            return Some(interner.untyped());
+        if let Some((ret, nilable)) =
+            self.index.receiver_singleton_method_return_nilable(qualified, method)
+        {
+            if nilable {
+                return Some(interner.untyped());
+            }
+            if let Some(class_id) = self.index.class_id(ret).or_else(|| self.source.class_id(ret)) {
+                return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
+            }
         }
-        let class_id = self.index.class_id(ret).or_else(|| self.source.class_id(ret))?;
-        Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }))
+        // rigor-rs#1381: a plain return whose static type the port cannot
+        // intern (`Comparable`, an alias record, `self`, a proc, an
+        // intersection) still carries the reference's truthiness. Keep the
+        // legacy short-key flat tier's answer ahead of this fallback: the
+        // extends/inheritance tests rely on that slot (which resolves a
+        // different owner than the qualified overload walk in some chains).
+        if let Some(ret) = self
+            .index
+            .singleton_method_return(qualified, method)
+            .or_else(|| self.index.singleton_method_return_block_free(qualified, method))
+        {
+            if self.index.class_id(ret).or_else(|| self.source.class_id(ret)).is_some() {
+                return None;
+            }
+        }
+        let arg_classes = arg_count.and_then(|n| {
+            (args.len() == n)
+                .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                .flatten()
+        });
+        let arg_refs: Option<Vec<&str>> =
+            arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+        let arg_binding_permitted =
+            self.arg_binding_permitted(qualified, method, DefKind::Singleton);
+        if let Some(ret) = self
+            .index
+            .concrete_singleton_return_for_call_with_receiver_args_and_binding(
+                qualified,
+                method,
+                arg_count,
+                false,
+                arg_refs.as_deref(),
+                &[],
+                arg_binding_permitted,
+            )
+        {
+            return Some(self.intern_rbs_concrete_return(ret, interner));
+        }
+        None
     }
 
     /// Method type-variable bindings for a singleton project-sig return:

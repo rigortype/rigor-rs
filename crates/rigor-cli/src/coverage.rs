@@ -2071,6 +2071,8 @@ fn classify_type(interner: &Interner, id: TypeId) -> Tier {
                 *refinement,
                 RefinementId::RBS_TRUTHY
                     | RefinementId::RBS_FALSEY
+                    | RefinementId::STATIC_TRUTHY
+                    | RefinementId::STATIC_FALSEY
                     | RefinementId::OPTIMISTIC_NIL_FREE
             ) =>
         {

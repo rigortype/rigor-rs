@@ -335,6 +335,21 @@ impl SourceIndex {
                 Some(RbsInstanceAnswer::Dynamic) => return None,
                 None => {}
             }
+        } else if let Some(ret) = core
+            .concrete_singleton_return_for_call_with_receiver_args_and_binding(
+                self_qual,
+                method,
+                arg_count,
+                has_block,
+                arg_classes,
+                &[],
+                arg_binding_permitted,
+            )
+        {
+            // rigor-rs#1381: an implicit-self call inside a singleton method
+            // resolves the class's RBS singleton surface, including the
+            // truthiness of an unrepresentable static return.
+            return Some(ImplicitSelfAnswer::Rbs(ret));
         }
         scalar.cloned().map(ImplicitSelfAnswer::Literal)
     }
