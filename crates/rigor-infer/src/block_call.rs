@@ -279,9 +279,11 @@ impl<'i> Typer<'i> {
                 .class_name_for_id(class)
                 .or_else(|| self.source.class_name_for_id(class))
             {
-                if self.index.is_qualified_project_sig_class(name)
-                    || self.index.is_project_sig_class(name)
-                {
+                let project_sig = self.index.is_qualified_project_sig_class(name)
+                    || self.index.is_project_sig_class(name);
+                let empty: [&str; 0] = [];
+                let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+                if project_sig {
                     // rigor-rs#1388: a block-level `break` can leave the call
                     // with an arbitrary value, so the declared singleton return
                     // is not the whole answer. Decline to untyped (the same
@@ -296,9 +298,32 @@ impl<'i> Typer<'i> {
                             return interner.untyped();
                         }
                     }
+                    // Prefer the selected overload's exact shape (keeps type
+                    // arguments and `self` as `singleton(C)`); unrepresentable
+                    // shapes (`Comparable`, intersections) fall through to the
+                    // #1381 truthiness twin below, both reading the same merged
+                    // singleton overload list. Core class objects keep their
+                    // legacy block path below.
+                    if let Some(selected) = self.index.select_singleton_overloads_for_call(
+                        name,
+                        method,
+                        plain_arg_count,
+                        true,
+                        arg_classes,
+                    ) {
+                        if selected.len() == 1 {
+                            if let Some(ty) = self.intern_method_return_shape(
+                                &selected[0].return_shape,
+                                interner,
+                                &[],
+                                name,
+                                true,
+                            ) {
+                                return ty;
+                            }
+                        }
+                    }
                 }
-                let empty: [&str; 0] = [];
-                let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
                 let arg_binding_permitted =
                     self.arg_binding_permitted(name, method, DefKind::Singleton);
                 if let Some(ret) = self

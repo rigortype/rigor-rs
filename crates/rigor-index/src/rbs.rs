@@ -5062,64 +5062,6 @@ impl CoreData {
             has_block,
             arg_classes,
         );
-        // If the selected overload(s) agree on a representable concrete return,
-        // answer it (rigor-rs#1368: a block overload returning `nil` after a
-        // continued block-free overload); unrepresentable shapes (`Comparable`,
-        // intersections) fall through to the #1381 truthiness marker below.
-        let mut selected_ret: Option<RbsConcreteReturn> = None;
-        let mut selected_exact = true;
-        for ov in &selected {
-            let vars = self.shape_type_vars(
-                class_name,
-                receiver_type_args,
-                Some(ov),
-                arg_classes,
-                arg_binding_permitted,
-            );
-            let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
-                match self.shape_concrete_depth(&ov.return_shape, 0, &vars) {
-                    RbsConcreteShape::Concrete(ret) => Some(ret),
-                    _ => None,
-                }
-            } else {
-                match &ov.return_shape {
-                    RbsConstantShape::ClassInstance(name, _) => {
-                        if !self.qualified.contains_key(name)
-                            && !self.classes.contains_key(name)
-                        {
-                            None
-                        } else {
-                            Some(RbsConcreteReturn::Class(name))
-                        }
-                    }
-                    RbsConstantShape::Literal(scalar) => {
-                        Some(RbsConcreteReturn::Literal(scalar.clone()))
-                    }
-                    RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
-                    RbsConstantShape::Nil => Some(RbsConcreteReturn::Literal(
-                        rigor_types::Scalar::Nil,
-                    )),
-                    _ => None,
-                }
-            };
-            let Some(this) = this else {
-                selected_exact = false;
-                break;
-            };
-            match &selected_ret {
-                Some(prev) if *prev != this => {
-                    selected_exact = false;
-                    break;
-                }
-                Some(_) => {}
-                None => selected_ret = Some(this),
-            }
-        }
-        if selected_exact {
-            if let Some(answer) = selected_ret {
-                return Some(answer);
-            }
-        }
         let mut truth: Option<bool> = None;
         for ov in selected {
             let vars = self.shape_type_vars(

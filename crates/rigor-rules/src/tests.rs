@@ -12699,3 +12699,106 @@ Bk.b(\"a\").nope
         .collect();
     assert!(bad.is_empty(), "no call diagnostics, got {bad:?}");
 }
+
+/// rigor-rs#1388 finding 1 / PR #1386 review finding 2: a class-object block
+/// call with a block-level `break` declines to `untyped` (no false positive);
+/// the same calls without `break`, with a nested/loop `break`, or with
+/// `next`/`return` keep their existing return typing. The reference still
+/// reports PNR on the two rows where the break value is checked; the port is
+/// silent there (disclosed coverage loss).
+#[test]
+fn project_sig_singleton_block_break_1388() {
+    let rbs = r#"
+class Repo
+  def self.each_row: () { (Integer) -> void } -> Integer
+  def self.nilr: () { (Integer) -> void } -> nil
+  def self.arr: () { (Integer) -> void } -> Array[Integer]
+  def self.slf: () { (Integer) -> void } -> self
+  def self.open: () { (Repo) -> void } -> Repo
+  def self.cmp: () { (Integer) -> void } -> Comparable
+  def size: () -> Integer
+end
+"#;
+    let src = b"\
+row = Repo.nilr { |r| break r if r > 1 }; puts 1 if row
+row = Repo.nilr { |r| break r if r > 1 }; row.succ
+row = Repo.arr { |r| break r if r > 1 }; row.succ
+row = Repo.slf { |r| break r if r > 1 }; row.succ
+Repo.each_row { |r| break r.to_s if r > 1 }.upcase
+x = Repo.open { |r| break r.size }; x.succ
+x = Repo.open { |v| break \"a\" }; x.upcase
+x = Repo.cmp { |v| break nil }; z = x.nil?; puts 1 if z
+x = Repo.open { break }; y = nil; y = 1 if x; y.succ
+row = Repo.nilr { |r| r }; row.succ
+row = Repo.arr { |r| r }; row.succ
+row = Repo.slf { |r| r }; row.succ
+Repo.each_row { |r| r.to_s }.upcase
+x = Repo.open { |r| r.size }; x.succ
+x = Repo.open { |v| \"a\" }; x.upcase
+row = Repo.nilr { |r| [1].each { break r }; r }; row.succ
+row = Repo.nilr { |r| while true; break; end; r }; row.succ
+row = Repo.nilr { |r| next r }; row.succ
+def f; Repo.nilr { return 1 }; end; f.succ
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> =
+        run_with_project_sig("issue1388-break", rbs, src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+            .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                9,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                10,
+                "undefined method `succ' for nil".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                11,
+                "undefined method `succ' for Array[Integer]".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                12,
+                "undefined method `succ' for singleton(Repo)".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                13,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                14,
+                "undefined method `succ' for Repo".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                15,
+                "undefined method `upcase' for Repo".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                16,
+                "undefined method `succ' for nil".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                17,
+                "undefined method `succ' for nil".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                18,
+                "undefined method `succ' for nil".to_string()
+            ),
+        ]
+    );
+}
