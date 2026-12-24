@@ -2460,3 +2460,124 @@ fn unresolved_core_module_reopen_stays_soft_for_includers() {
     assert!(!facts.failures.contains_key("C"), "{facts:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1336: a project reopen of a core class with an unresolvable mixin
+/// fails `String`'s definition build on the reference (`NoMixinFoundError`), so
+/// every signature lookup on the class reads `Dynamic[top]` — returns, arity,
+/// tuple/block shapes and void marks included — and the existence witness
+/// declines. The `definition_build_facts` row still classifies the failure
+/// exactly; a buildable control keeps answering.
+#[test]
+fn reopened_core_missing_mixin_marks_definition_unbuildable() {
+    let (idx, dir) = load(
+        "core_reopen_missing_mixin",
+        "class String\n  include NoSuchMod\n  def shout: (Integer) -> Integer\n  def pair: () -> [Integer, String]\n  def blk: () { () -> Integer } -> String\n  def voidy: () -> void\nend\n\
+         class Plain\n  def shout: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("String").expect("String failure");
+    assert_eq!(failure.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(failure.member, Some("NoSuchMod"));
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    assert_eq!(idx.method_return("String", "shout"), None);
+    assert_eq!(idx.method_arity("String", "shout"), None);
+    assert_eq!(idx.method_tuple_return("String", "pair"), None);
+    assert_eq!(idx.method_return_with_block("String", "blk"), None);
+    assert!(!idx.method_return_is_void("String", "voidy"));
+    assert!(idx.qualified_class_has_method("String", "zork"));
+    assert!(idx.class_has_method("String", "zork"));
+    // Control: a buildable class still answers its own signature and witnesses
+    // absence.
+    assert_eq!(idx.method_return("Plain", "shout"), Some("Integer"));
+    assert!(!idx.class_has_method("Plain", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: `prepend` and a non-module mixin (`include Integer`) fail the
+/// instance build the same way; a valid interface include keeps the class
+/// buildable.
+#[test]
+fn reopened_core_missing_prepend_and_nonmodule_mixin_fail() {
+    let (idx, dir) = load(
+        "core_reopen_prepend_mixin_class",
+        "class String\n  prepend NoSuchMod\n  def shout: () -> Integer\nend\n\
+         class Integer\n  include String\n  def shout: () -> Integer\nend\n\
+         interface _I\n  def hi: () -> Integer\nend\n\
+         class Symbol\n  include _I\n  def shout: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert_eq!(
+        facts.failures.get("String").map(|f| f.error_class),
+        Some("RBS::NoMixinFoundError")
+    );
+    assert_eq!(idx.method_return("String", "shout"), None);
+    assert!(idx.class_has_method("String", "zork"));
+    assert_eq!(
+        facts.failures.get("Integer").map(|f| f.error_class),
+        Some("RBS::MixinClassError")
+    );
+    assert_eq!(idx.method_return("Integer", "shout"), None);
+    assert!(idx.class_has_method("Integer", "zork"));
+    // Control: an interface include builds normally.
+    assert_eq!(idx.method_return("Symbol", "shout"), Some("Integer"));
+    assert!(!idx.class_has_method("Symbol", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: an unresolved `extend` fails only the SINGLETON build — the
+/// instance surface keeps answering and witnessing — while the class-method
+/// lookup declines. A valid `extend` control still resolves.
+#[test]
+fn reopened_core_missing_extend_is_singleton_only() {
+    let (idx, dir) = load(
+        "core_reopen_extend",
+        "class String\n  extend NoSuchMod\n  def shout: () -> Integer\n  def self.sing: () -> Integer\nend\n\
+         module M\n  def sm: () -> Integer\nend\n\
+         class Integer\n  extend M\n  def self.ok: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("String").expect("String failure");
+    assert_eq!(failure.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(failure.member, Some("NoSuchMod"));
+    assert_eq!(idx.method_return("String", "shout"), Some("Integer"));
+    assert_eq!(idx.method_arity("String", "shout"), Some((0, Some(0))));
+    assert!(!idx.class_has_method("String", "zork"));
+    assert_eq!(idx.singleton_method_return("String", "sing"), None);
+    assert!(idx.class_has_singleton_method("String", "zork"));
+    // Control: a valid `extend` builds both sides.
+    assert!(idx.class_has_singleton_method("Integer", "sm"));
+    assert_eq!(idx.singleton_method_return("Integer", "ok"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: an instance-failed module takes its includers and `extend`ers
+/// (and their superclasses) with it on the build — extenders fail only their
+/// singleton build; a direct singleton failure is inherited down the
+/// superclass chain.
+#[test]
+fn mixin_failure_propagates_to_includers_extenders_and_subclasses() {
+    let (idx, dir) = load(
+        "mixin_failure_propagation",
+        "module M\n  include NoSuchMod\n  def shout: () -> Integer\nend\n\
+         class C\n  extend M\n  def self.mine: () -> Integer\nend\n\
+         class D < C\n  def self.dm: () -> Integer\nend\n\
+         class Inc\n  include M\n  def own: () -> Integer\nend\n\
+         class Sub < Inc\n  def sub: () -> Integer\nend\n\
+         class A\n  alias self.y self.x\n  def self.ok: () -> Integer\nend\n\
+         class B < A\n  def self.bm: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.method_return("M", "shout"), None);
+    assert_eq!(idx.singleton_method_return("C", "mine"), None);
+    assert_eq!(idx.singleton_method_return("D", "dm"), None);
+    assert!(!idx.class_has_method("C", "zork"));
+    assert!(!idx.class_has_method("D", "zork"));
+    assert_eq!(idx.method_return("Inc", "own"), None);
+    assert_eq!(idx.method_return("Sub", "sub"), None);
+    assert!(idx.class_has_method("Inc", "zork"));
+    assert!(idx.class_has_method("Sub", "zork"));
+    assert_eq!(idx.singleton_method_return("A", "ok"), None);
+    assert_eq!(idx.singleton_method_return("B", "bm"), None);
+    assert!(!idx.class_has_method("B", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
