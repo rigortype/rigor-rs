@@ -820,6 +820,11 @@ pub enum RbsConstantShape {
     /// through the loader with an 8-deep budget); the infer side resolves it
     /// through `resolve_type_alias` / `type_alias_params`.
     Alias(&'static str, Vec<RbsConstantShape>),
+    /// An RBS type variable (`T` in a generic class/method return). The
+    /// reference substitutes the receiver's type arguments (class variables)
+    /// or the call's argument types (method variables) before translating;
+    /// unbound, it degrades to `Dynamic[top]`.
+    Variable(&'static str),
     /// RBS `self`: the receiver's own type. Context-dependent; truthiness is
     /// the receiver's (a project instance / class object is truthy).
     SelfType,
@@ -860,6 +865,66 @@ enum RbsEvidence {
     /// Translates to a static carrier; `Some(b)` is known truthiness, `None`
     /// unknown (`bool`, a mixed union, ...).
     Static(Option<bool>),
+}
+
+/// The reference translator's answer for one RBS shape when read for an
+/// exact [`RbsConcreteReturn`] carrier. `Concrete` is a shape the port can
+/// intern losslessly; `Bot`/`Top`/`Dynamic` mirror the translator's
+/// intersection skip rules; `Unsupported` is a static carrier this descriptor
+/// cannot name (`Union` of distinct types, tuple, proc, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RbsConcreteShape {
+    Concrete(RbsConcreteReturn),
+    Bot,
+    Top,
+    Dynamic,
+    Unsupported,
+}
+
+impl RbsConcreteShape {
+    /// `Combinator.union`: `Top` absorbs, `Bot` drops, and the union is a
+    /// concrete carrier only when every surviving member is the same one.
+    fn union_of(members: impl IntoIterator<Item = RbsConcreteShape>) -> RbsConcreteShape {
+        let members: Vec<RbsConcreteShape> = members.into_iter().collect();
+        if members.iter().any(|m| matches!(m, RbsConcreteShape::Top)) {
+            return RbsConcreteShape::Top;
+        }
+        let members: Vec<RbsConcreteShape> = members
+            .into_iter()
+            .filter(|m| !matches!(m, RbsConcreteShape::Bot))
+            .collect();
+        if members.is_empty() {
+            return RbsConcreteShape::Bot;
+        }
+        let mut agreed: Option<RbsConcreteReturn> = None;
+        for member in members {
+            match member {
+                RbsConcreteShape::Concrete(ret) => match &agreed {
+                    Some(prev) if *prev != ret => return RbsConcreteShape::Unsupported,
+                    Some(_) => {}
+                    None => agreed = Some(ret),
+                },
+                RbsConcreteShape::Bot | RbsConcreteShape::Top => unreachable!(),
+                RbsConcreteShape::Dynamic | RbsConcreteShape::Unsupported => {
+                    return RbsConcreteShape::Unsupported;
+                }
+            }
+        }
+        agreed
+            .map(RbsConcreteShape::Concrete)
+            .unwrap_or(RbsConcreteShape::Bot)
+    }
+
+    /// `translate_intersection`: the first member that is neither `Top` nor
+    /// `Dynamic` (`Bot` qualifies; an unsupported static carrier stops it).
+    fn intersection_of(
+        members: impl IntoIterator<Item = RbsConcreteShape>,
+    ) -> RbsConcreteShape {
+        members
+            .into_iter()
+            .find(|m| !matches!(m, RbsConcreteShape::Top | RbsConcreteShape::Dynamic))
+            .unwrap_or(RbsConcreteShape::Dynamic)
+    }
 }
 
 impl RbsEvidence {
@@ -952,7 +1017,8 @@ impl RbsConstantShape {
                     a.collect_class_names(out);
                 }
             }
-            RbsConstantShape::Literal(_)
+            RbsConstantShape::Variable(_)
+            | RbsConstantShape::Literal(_)
             | RbsConstantShape::Nil
             | RbsConstantShape::Bool
             | RbsConstantShape::SelfType
@@ -4436,6 +4502,30 @@ impl CoreData {
         has_block: bool,
         arg_classes: Option<&[&str]>,
     ) -> Option<RbsConcreteReturn> {
+        self.concrete_instance_return_for_call_with_receiver_args(
+            class_name,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+            &[],
+        )
+    }
+
+    /// Receiver-type-argument-aware twin of
+    /// [`Self::concrete_instance_return_for_call`]: `Box[top]` supplies
+    /// `T = top` to the generic class's method return before its truthiness
+    /// and exact-carrier translation (rigor-rs#1351). An empty slice is the
+    /// no-type-argument receiver the older callers use.
+    pub fn concrete_instance_return_for_call_with_receiver_args(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+    ) -> Option<RbsConcreteReturn> {
         let qualified = self.prefers_qualified_return(class_name);
         // A definition the reference cannot build has no RBS surface at all
         // (`instance_definition` is nil), so no signature return answers.
@@ -4457,30 +4547,49 @@ impl CoreData {
         }
         // The #1241 concrete answer: every overload agrees on an internable
         // class / literal / bool. Keep its exact shape so chained dispatch is
-        // unchanged.
+        // unchanged. A return carrying a type variable (generic class/method
+        // return, rigor-rs#1351) or a union that reaches an alias (F1's
+        // `(ali & String) | bot`) is translated through the alias/type-var
+        // aware walk; the long-standing top-level shapes keep the flat match.
         let mut agreed: Option<RbsConcreteReturn> = None;
         let mut exact = true;
         for ov in overloads {
-            let this = match &ov.return_shape {
-                RbsConstantShape::ClassInstance(name, _) => {
-                    // `retained_const_type` already resolved the name lexically
-                    // (an absolute `::Name` keeps its root spelling). Re-running
-                    // the member resolver here would re-resolve a root `String`
-                    // against the enclosing namespace (`App::String`, #1253).
-                    if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
-                        None
-                    } else {
-                        Some(RbsConcreteReturn::Class(name))
+            let vars = self.shape_type_vars(
+                class_name,
+                receiver_type_args,
+                Some(ov),
+                arg_classes,
+            );
+            let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
+                match self.shape_concrete_depth(&ov.return_shape, 0, &vars) {
+                    RbsConcreteShape::Concrete(ret) => Some(ret),
+                    _ => None,
+                }
+            } else {
+                match &ov.return_shape {
+                    RbsConstantShape::ClassInstance(name, _) => {
+                        // `retained_const_type` already resolved the name
+                        // lexically (an absolute `::Name` keeps its root
+                        // spelling). Re-running the member resolver here would
+                        // re-resolve a root `String` against the enclosing
+                        // namespace (`App::String`, #1253).
+                        if !self.qualified.contains_key(name)
+                            && !self.classes.contains_key(name)
+                        {
+                            None
+                        } else {
+                            Some(RbsConcreteReturn::Class(name))
+                        }
                     }
+                    RbsConstantShape::Literal(scalar) => {
+                        Some(RbsConcreteReturn::Literal(scalar.clone()))
+                    }
+                    RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
+                    RbsConstantShape::Nil => Some(RbsConcreteReturn::Literal(
+                        rigor_types::Scalar::Nil,
+                    )),
+                    _ => None,
                 }
-                RbsConstantShape::Literal(scalar) => {
-                    Some(RbsConcreteReturn::Literal(scalar.clone()))
-                }
-                RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
-                RbsConstantShape::Nil => {
-                    Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))
-                }
-                _ => None,
             };
             let Some(this) = this else {
                 exact = false;
@@ -4510,7 +4619,13 @@ impl CoreData {
         );
         let mut truth: Option<bool> = None;
         for ov in selected {
-            let t = self.shape_truthiness(&ov.return_shape)?;
+            let vars = self.shape_type_vars(
+                class_name,
+                receiver_type_args,
+                Some(ov),
+                arg_classes,
+            );
+            let t = self.shape_truthiness(&ov.return_shape, &vars)?;
             match truth {
                 Some(prev) if prev != t => return None,
                 _ => truth = Some(t),
@@ -4520,6 +4635,120 @@ impl CoreData {
             Some(true) => Some(RbsConcreteReturn::Truthy),
             Some(false) => Some(RbsConcreteReturn::Falsey),
             None => None,
+        }
+    }
+
+    /// Whether an overload return shape needs the alias/type-variable-aware
+    /// exact walk: a return mentioning a type variable (generic class/method
+    /// return, rigor-rs#1351) or a top-level union that reaches an alias
+    /// (`(ali & String) | bot`). Other shapes keep the legacy flat exact match
+    /// and truthiness fallback.
+    fn shape_needs_exact_translation(shape: &RbsConstantShape) -> bool {
+        fn has_variable(shape: &RbsConstantShape) -> bool {
+            match shape {
+                RbsConstantShape::Variable(_) => true,
+                RbsConstantShape::ClassInstance(_, args)
+                | RbsConstantShape::Alias(_, args)
+                | RbsConstantShape::Union(args)
+                | RbsConstantShape::Intersection(args)
+                | RbsConstantShape::Tuple(args) => args.iter().any(has_variable),
+                RbsConstantShape::Optional(inner) => has_variable(inner),
+                RbsConstantShape::Record(fields) => {
+                    fields.iter().any(|(_, ty, _)| has_variable(ty))
+                }
+                RbsConstantShape::ClassSingleton(_)
+                | RbsConstantShape::Literal(_)
+                | RbsConstantShape::Proc
+                | RbsConstantShape::Nil
+                | RbsConstantShape::Bool
+                | RbsConstantShape::SelfType
+                | RbsConstantShape::InstanceType
+                | RbsConstantShape::Top
+                | RbsConstantShape::Bot
+                | RbsConstantShape::Unknown => false,
+            }
+        }
+        fn has_alias(shape: &RbsConstantShape) -> bool {
+            match shape {
+                RbsConstantShape::Alias(_, _) => true,
+                RbsConstantShape::ClassInstance(_, args)
+                | RbsConstantShape::Union(args)
+                | RbsConstantShape::Intersection(args)
+                | RbsConstantShape::Tuple(args) => args.iter().any(has_alias),
+                RbsConstantShape::Optional(inner) => has_alias(inner),
+                RbsConstantShape::Record(fields) => {
+                    fields.iter().any(|(_, ty, _)| has_alias(ty))
+                }
+                RbsConstantShape::Variable(_)
+                | RbsConstantShape::ClassSingleton(_)
+                | RbsConstantShape::Literal(_)
+                | RbsConstantShape::Proc
+                | RbsConstantShape::Nil
+                | RbsConstantShape::Bool
+                | RbsConstantShape::SelfType
+                | RbsConstantShape::InstanceType
+                | RbsConstantShape::Top
+                | RbsConstantShape::Bot
+                | RbsConstantShape::Unknown => false,
+            }
+        }
+        has_variable(shape)
+            || matches!(shape, RbsConstantShape::Union(_)) && has_alias(shape)
+    }
+
+    /// The type-variable bindings in scope for one overload: the receiver
+    /// class's declared type parameters zipped with its type arguments, plus
+    /// any method type parameter bound directly from a positional argument's
+    /// class (`[X] (X) -> ...` called with `nil`).
+    fn shape_type_vars(
+        &self,
+        class_name: &str,
+        receiver_type_args: &[RbsConstantShape],
+        overload: Option<&OverloadSignature>,
+        arg_classes: Option<&[&str]>,
+    ) -> Vec<(&'static str, RbsConstantShape)> {
+        let mut vars: Vec<(&'static str, RbsConstantShape)> = Vec::new();
+        // The port only threads receiver/method type arguments for project
+        // `sig/` classes (rigor-rs#1351); core generic methods keep the
+        // pre-existing unbound-variable truthiness so unrelated redefinition
+        // and dispatch behavior does not drift.
+        if !self.is_project_sig_class(class_name)
+            && !self.is_qualified_project_sig_class(class_name)
+        {
+            return vars;
+        }
+        if let Some(params) = self.class_type_param_names(class_name) {
+            for (name, arg) in params.iter().zip(receiver_type_args) {
+                vars.push((*name, arg.clone()));
+            }
+        }
+        if let (Some(ov), Some(classes)) = (overload, arg_classes) {
+            let params = ov
+                .required_positionals
+                .iter()
+                .chain(ov.optional_positionals.iter());
+            for (param, class) in params.zip(classes) {
+                if let RetainedParamType::Variable(name) = param {
+                    if !vars.iter().any(|(n, _)| *n == *name) {
+                        vars.push((*name, Self::arg_class_shape(class)));
+                    }
+                }
+            }
+        }
+        vars
+    }
+
+    /// The RBS type variable substitution for a positional argument class
+    /// (`nil`'s `NilClass` is falsey, `false`'s `FalseClass` falsey, every
+    /// other concrete class is a truthy nominal).
+    fn arg_class_shape(class: &str) -> RbsConstantShape {
+        match class {
+            "NilClass" => RbsConstantShape::Nil,
+            "FalseClass" => {
+                RbsConstantShape::Literal(rigor_types::Scalar::Bool(false))
+            }
+            "TrueClass" => RbsConstantShape::Literal(rigor_types::Scalar::Bool(true)),
+            _ => RbsConstantShape::ClassInstance(intern(class), Vec::new()),
         }
     }
 
@@ -4858,16 +5087,26 @@ impl CoreData {
 
     /// The truthiness of one retained RBS return shape: `Some(true)` always
     /// truthy, `Some(false)` always falsey, `None` unknown (rigor-rs#1258).
-    fn shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
-        self.shape_evidence_depth(shape, 0).truthiness()
+    fn shape_truthiness(
+        &self,
+        shape: &RbsConstantShape,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> Option<bool> {
+        self.shape_evidence_depth(shape, 0, type_vars).truthiness()
     }
 
     /// One unified walk over an RBS return shape, mirroring the reference
     /// translator's static-evidence outcome (`RbsTypeTranslator.translate_in`).
     /// This replaces the paired evidence/truthiness walks of #1312: the two
     /// must agree on which member an intersection picks, and only `Top` (not
-    /// `Dynamic`/`untyped`) absorbs a union (rigor-rs#1343).
-    fn shape_evidence_depth(&self, shape: &RbsConstantShape, depth: usize) -> RbsEvidence {
+    /// `Dynamic`/`untyped`) absorbs a union (rigor-rs#1343). Type variables
+    /// resolve through `type_vars` before the walk (rigor-rs#1351).
+    fn shape_evidence_depth(
+        &self,
+        shape: &RbsConstantShape,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsEvidence {
         match shape {
             RbsConstantShape::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
                 name.strip_prefix("::").unwrap_or(name),
@@ -4889,18 +5128,18 @@ impl CoreData {
             RbsConstantShape::Bool => RbsEvidence::Static(None),
             // `translate_optional` is `union(inner, Constant[nil])`.
             RbsConstantShape::Optional(inner) => RbsEvidence::union_of([
-                self.shape_evidence_depth(inner, depth),
+                self.shape_evidence_depth(inner, depth, type_vars),
                 RbsEvidence::Static(Some(false)),
             ]),
             RbsConstantShape::Union(members) => RbsEvidence::union_of(
                 members
                     .iter()
-                    .map(|m| self.shape_evidence_depth(m, depth)),
+                    .map(|m| self.shape_evidence_depth(m, depth, type_vars)),
             ),
             RbsConstantShape::Intersection(members) => RbsEvidence::intersection_of(
                 members
                     .iter()
-                    .map(|m| self.shape_evidence_depth(m, depth)),
+                    .map(|m| self.shape_evidence_depth(m, depth, type_vars)),
             ),
             RbsConstantShape::Alias(name, args) => {
                 if depth >= Self::ALIAS_EXPANSION_CAP {
@@ -4909,10 +5148,19 @@ impl CoreData {
                 let args: Vec<RetainedParamType> =
                     args.iter().map(shape_to_retained).collect();
                 match self.expand_retained_alias(name, &args) {
-                    Some(rhs) => self.retained_evidence_depth(&rhs, depth + 1),
+                    Some(rhs) => {
+                        self.retained_evidence_depth(&rhs, depth + 1, type_vars)
+                    }
                     None => RbsEvidence::Untyped,
                 }
             }
+            RbsConstantShape::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_evidence_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsEvidence::Untyped),
             RbsConstantShape::Top => RbsEvidence::Top,
             RbsConstantShape::Bot => RbsEvidence::Bot,
             RbsConstantShape::Unknown => RbsEvidence::Untyped,
@@ -4921,7 +5169,12 @@ impl CoreData {
 
     /// The retained-`RetainedParamType` twin of [`Self::shape_evidence_depth`]
     /// (alias RHS, method-parameter aliases).
-    fn retained_evidence_depth(&self, t: &RetainedParamType, depth: usize) -> RbsEvidence {
+    fn retained_evidence_depth(
+        &self,
+        t: &RetainedParamType,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsEvidence {
         match t {
             RetainedParamType::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
                 name.strip_prefix("::").unwrap_or(name),
@@ -4932,29 +5185,192 @@ impl CoreData {
                     return RbsEvidence::Untyped;
                 }
                 match self.expand_retained_alias(name, args) {
-                    Some(rhs) => self.retained_evidence_depth(&rhs, depth + 1),
+                    Some(rhs) => {
+                        self.retained_evidence_depth(&rhs, depth + 1, type_vars)
+                    }
                     None => RbsEvidence::Untyped,
                 }
             }
-            RetainedParamType::Interface(_, _) | RetainedParamType::Variable(_) => {
-                RbsEvidence::Untyped
-            }
+            RetainedParamType::Interface(_, _) => RbsEvidence::Untyped,
+            RetainedParamType::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_evidence_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsEvidence::Untyped),
             RetainedParamType::Union(members) => RbsEvidence::union_of(
                 members
                     .iter()
-                    .map(|m| self.retained_evidence_depth(m, depth)),
+                    .map(|m| self.retained_evidence_depth(m, depth, type_vars)),
             ),
             RetainedParamType::Optional(inner) => RbsEvidence::union_of([
-                self.retained_evidence_depth(inner, depth),
+                self.retained_evidence_depth(inner, depth, type_vars),
                 RbsEvidence::Static(Some(false)),
             ]),
             RetainedParamType::Intersection(members) => RbsEvidence::intersection_of(
                 members
                     .iter()
-                    .map(|m| self.retained_evidence_depth(m, depth)),
+                    .map(|m| self.retained_evidence_depth(m, depth, type_vars)),
             ),
             RetainedParamType::Tuple(_) => RbsEvidence::Static(Some(true)),
             RetainedParamType::Other(text) => Self::other_written_evidence(text),
+        }
+    }
+
+    /// The exact-carrier twin of [`Self::shape_evidence_depth`], mirroring
+    /// `RbsTypeTranslator.translate_in` for the shapes [`RbsConcreteReturn`]
+    /// can name. Aliases expand, intersections pick their first non-`Top`
+    /// non-`Dynamic` member, and unions drop `Bot`/absorb `Top`.
+    fn shape_concrete_depth(
+        &self,
+        shape: &RbsConstantShape,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsConcreteShape {
+        match shape {
+            RbsConstantShape::ClassInstance(name, _) => {
+                // `retained_const_type` already resolved the name lexically
+                // (an absolute `::Name` keeps its root spelling). Re-running
+                // the member resolver here would re-resolve a root `String`
+                // against the enclosing namespace (`App::String`, #1253).
+                if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
+                    RbsConcreteShape::Unsupported
+                } else {
+                    RbsConcreteShape::Concrete(RbsConcreteReturn::Class(name))
+                }
+            }
+            RbsConstantShape::Literal(scalar) => {
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(scalar.clone()))
+            }
+            RbsConstantShape::Bool => {
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Bool)
+            }
+            RbsConstantShape::Nil => RbsConcreteShape::Concrete(
+                RbsConcreteReturn::Literal(rigor_types::Scalar::Nil),
+            ),
+            RbsConstantShape::ClassSingleton(_)
+            | RbsConstantShape::Proc
+            | RbsConstantShape::Tuple(_)
+            | RbsConstantShape::Record(_)
+            | RbsConstantShape::SelfType
+            | RbsConstantShape::InstanceType => RbsConcreteShape::Unsupported,
+            RbsConstantShape::Optional(inner) => RbsConcreteShape::union_of([
+                self.shape_concrete_depth(inner, depth, type_vars),
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                    rigor_types::Scalar::Nil,
+                )),
+            ]),
+            RbsConstantShape::Union(members) => RbsConcreteShape::union_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_concrete_depth(m, depth, type_vars)),
+            ),
+            RbsConstantShape::Intersection(members) => RbsConcreteShape::intersection_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_concrete_depth(m, depth, type_vars)),
+            ),
+            RbsConstantShape::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsConcreteShape::Dynamic;
+                }
+                let args: Vec<RetainedParamType> =
+                    args.iter().map(shape_to_retained).collect();
+                match self.expand_retained_alias(name, &args) {
+                    Some(rhs) => {
+                        self.retained_concrete_depth(&rhs, depth + 1, type_vars)
+                    }
+                    None => RbsConcreteShape::Dynamic,
+                }
+            }
+            RbsConstantShape::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_concrete_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsConcreteShape::Dynamic),
+            RbsConstantShape::Top => RbsConcreteShape::Top,
+            RbsConstantShape::Bot => RbsConcreteShape::Bot,
+            RbsConstantShape::Unknown => RbsConcreteShape::Dynamic,
+        }
+    }
+
+    fn retained_concrete_depth(
+        &self,
+        t: &RetainedParamType,
+        depth: usize,
+        type_vars: &[(&'static str, RbsConstantShape)],
+    ) -> RbsConcreteShape {
+        match t {
+            RetainedParamType::ClassInstance(name, _) => {
+                if !self.qualified.contains_key(name) && !self.classes.contains_key(name) {
+                    RbsConcreteShape::Unsupported
+                } else {
+                    RbsConcreteShape::Concrete(RbsConcreteReturn::Class(name))
+                }
+            }
+            RetainedParamType::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsConcreteShape::Dynamic;
+                }
+                match self.expand_retained_alias(name, args) {
+                    Some(rhs) => {
+                        self.retained_concrete_depth(&rhs, depth + 1, type_vars)
+                    }
+                    None => RbsConcreteShape::Dynamic,
+                }
+            }
+            RetainedParamType::Interface(_, _) => RbsConcreteShape::Dynamic,
+            RetainedParamType::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.shape_concrete_depth(bound, depth + 1, type_vars)
+                })
+                .unwrap_or(RbsConcreteShape::Dynamic),
+            RetainedParamType::Union(members) => RbsConcreteShape::union_of(
+                members
+                    .iter()
+                    .map(|m| self.retained_concrete_depth(m, depth, type_vars)),
+            ),
+            RetainedParamType::Optional(inner) => RbsConcreteShape::union_of([
+                self.retained_concrete_depth(inner, depth, type_vars),
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                    rigor_types::Scalar::Nil,
+                )),
+            ]),
+            RetainedParamType::Intersection(members) => {
+                RbsConcreteShape::intersection_of(
+                    members
+                        .iter()
+                        .map(|m| self.retained_concrete_depth(m, depth, type_vars)),
+                )
+            }
+            RetainedParamType::Tuple(_) => RbsConcreteShape::Unsupported,
+            RetainedParamType::Other(text) => Self::other_written_concrete(text),
+        }
+    }
+
+    fn other_written_concrete(text: &str) -> RbsConcreteShape {
+        let s = text.trim();
+        match s {
+            "nil" => RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                rigor_types::Scalar::Nil,
+            )),
+            "false" => RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                rigor_types::Scalar::Bool(false),
+            )),
+            "true" => RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(
+                rigor_types::Scalar::Bool(true),
+            )),
+            "bool" => RbsConcreteShape::Concrete(RbsConcreteReturn::Bool),
+            "top" | "void" => RbsConcreteShape::Top,
+            "bot" => RbsConcreteShape::Bot,
+            "untyped" | "class" => RbsConcreteShape::Dynamic,
+            _ if s.starts_with('_') => RbsConcreteShape::Dynamic,
+            _ => RbsConcreteShape::Unsupported,
         }
     }
 
@@ -16364,6 +16780,7 @@ fn shape_to_retained(shape: &RbsConstantShape) -> RetainedParamType {
             name,
             args.iter().map(shape_to_retained).collect(),
         ),
+        RbsConstantShape::Variable(name) => RetainedParamType::Variable(name),
         RbsConstantShape::Top => RetainedParamType::Other("top".to_string()),
         RbsConstantShape::Bot => RetainedParamType::Other("bot".to_string()),
         RbsConstantShape::Unknown => RetainedParamType::Other("untyped".to_string()),
@@ -16495,6 +16912,14 @@ fn retained_const_type(
             RbsConstantShape::Record(fields)
         }
         Node::ProcType(_) => RbsConstantShape::Proc,
+        Node::VariableType(v) => {
+            let name = v.name();
+            if name.as_str().is_empty() {
+                RbsConstantShape::Unknown
+            } else {
+                RbsConstantShape::Variable(intern(name.as_str()))
+            }
+        }
         Node::BoolType(_) => RbsConstantShape::Bool,
         Node::NilType(_) => RbsConstantShape::Nil,
         Node::SelfType(_) => RbsConstantShape::SelfType,

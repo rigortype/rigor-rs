@@ -10400,6 +10400,215 @@ end
     }
 }
 
+/// rigor-rs#1351: an intersection return reaching a `type` alias in the
+/// method-return context expands the alias (matching the reference's loader
+/// expander) instead of skipping it and landing on the next member; a generic
+/// class/method intersection return substitutes its type argument before the
+/// evidence walk, so `Box[top]` stays silent while `Box[Integer]` still fires.
+/// Constants keep the reference's no-expander translation.
+#[test]
+fn rbs_intersection_alias_and_generic_arg_1351() {
+    let rbs = "\
+type ali = Integer
+type alo = top | Integer
+class Nd
+end
+class Box[T]
+  def v1: () -> (T? & String)
+end
+class Mk
+  def self.t: () -> Box[top]
+  def self.tn: () -> Box[nil]
+  def self.tb: () -> Box[bot]
+  def self.ti: () -> Box[Integer]
+end
+class G
+  def self.m: [X] (X) -> (X? & String)
+end
+class Foo
+  def self.a1: () -> ((ali & String) | bot)
+  def self.a2: () -> ((ali & Nd) | bot)
+  def self.a3: () -> ((top & ali & String) | bot)
+  def self.a4: () -> ((ali & String) | (bot & Integer))
+  def self.a5: () -> ((alo & String) | bot)
+  def to_s: () -> ((ali & String) | bot)
+end
+KK: (ali & String) | bot
+";
+    let src = b"\
+Foo.a1.bit_length
+Foo.a1.nope
+Foo.a1[:a]
+Foo.a2.nope
+Foo.a3.nope
+Foo.a4.nope
+Foo.a5.nope
+Foo.new.to_s.bit_length
+Foo.new.to_s.nope
+KK.bit_length
+KK.nope
+";
+    let diags = run_with_project_sig("1351-alias", rbs, src);
+    let rows: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d.rule_id, d.message.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                "argument type mismatch at `[]' on Integer: expected int | Range[::int], got :a",
+            ),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for String"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (
+                CALL_UNDEFINED_METHOD,
+                "undefined method `bit_length' for String",
+            ),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for String"),
+        ],
+        "F1 alias rows (singleton, instance, and the unexpanded constant control)"
+    );
+
+    let f2 = b"\
+c = nil
+c = 1 if Mk.t.v1
+c.succ
+d = 1
+d = nil if Mk.tn.v1
+d.succ
+e = 1
+e = nil if Mk.tb.v1
+e.succ
+f = nil
+f = 1 if Mk.ti.v1
+f.succ
+g = 1
+g = nil if G.m(nil)
+g.succ
+h = nil
+h = 1 if G.m(1)
+h.succ
+";
+    let diags = run_with_project_sig("1351-generic", rbs, f2);
+    let rows: Vec<(&str, usize)> = diags
+        .iter()
+        .map(|d| {
+            let line =
+                f2[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1;
+            (d.rule_id, line)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(CALL_POSSIBLE_NIL_RECEIVER, 12), (CALL_POSSIBLE_NIL_RECEIVER, 18)],
+        "only Box[Integer] and G.m(1) keep the unknown truthiness arm"
+    );
+}
+
+/// rigor-rs#1351 interaction rows: a project-sig generic return whose receiver
+/// class failed to build stays `Dynamic[top]` (#1357's failure guards), and an
+/// overloaded truthiness return on a `Box[...]` receiver keeps #1358's
+/// first-strict-overload selection after type-argument substitution.
+#[test]
+fn rbs_generic_failed_receiver_and_overload_1351() {
+    let failed_rbs = "\
+class Bad[T] < Missing
+  def v1: () -> (T? & String)
+  def self.m: () -> (T? & String)
+end
+class MkBad
+  def self.t: () -> Bad[top]
+end
+";
+    let failed_src = b"\
+c = nil
+c = 1 if MkBad.t.v1
+c.succ
+d = nil
+d = 1 if Bad.new.v1
+d.succ
+e = nil
+e = 1 if Bad.m
+e.succ
+";
+    let lines = |src: &[u8], diags: &[Diagnostic]| -> Vec<usize> {
+        diags
+            .iter()
+            .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+            .map(|d| src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1)
+            .collect()
+    };
+    let diags = run_with_project_sig("1351-failed-receiver", failed_rbs, failed_src);
+    assert_eq!(
+        lines(failed_src, &diags),
+        vec![3, 6, 9],
+        "failed-receiver generic returns must decline to Dynamic"
+    );
+
+    let overload_rbs = "\
+class Box[T]
+  def m1: (Integer) -> (T? & String) | (Integer) -> bool
+  def m2: (Integer) -> bool | (Integer) -> (T? & String)
+end
+class Mk
+  def self.t: () -> Box[top]
+end
+";
+    let overload_src = b"\
+c = nil
+c = 1 if Mk.t.m1(1)
+c.succ
+d = nil
+d = 1 if Mk.t.m2(1)
+d.succ
+";
+    let diags = run_with_project_sig("1351-box-overload", overload_rbs, overload_src);
+    assert_eq!(
+        lines(overload_src, &diags),
+        vec![6],
+        "the first strict overload decides the Box[top] truthiness"
+    );
+}
+
+/// rigor-rs#1351: `render_tos` mirrors `RBS::Types::*#to_s(level)`, so a union
+/// or optional inside an intersection parenthesises as the reference prints it.
+#[test]
+fn render_tos_parenthesizes_union_in_intersection_1351() {
+    let rbs = "\
+class Nd
+end
+class Mx
+end
+class Foo
+  def self.m: (Array[(Nd | String) & Mx] x) -> void
+  def self.o: (Array[(Nd | String)? & Mx] y) -> void
+  def self.p: (Array[(Nd & Mx) | String] z) -> void
+  def self.q: (Array[(Nd & Mx)? | String] w) -> void
+end
+";
+    let src = b"Foo.m(nil)\nFoo.o(nil)\nFoo.p(nil)\nFoo.q(nil)\n";
+    let msgs: Vec<String> = run_with_project_sig("1351-render-tos", rbs, src)
+        .into_iter()
+        .filter(|d| d.rule_id == CALL_ARGUMENT_TYPE_MISMATCH)
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "argument type mismatch at parameter `x' of `m' on Foo: expected Array[(::Nd | ::String) & ::Mx], got nil",
+            "argument type mismatch at parameter `y' of `o' on Foo: expected Array[(::Nd | ::String)? & ::Mx], got nil",
+            "argument type mismatch at parameter `z' of `p' on Foo: expected Array[(::Nd & ::Mx) | ::String], got nil",
+            "argument type mismatch at parameter `w' of `q' on Foo: expected Array[(::Nd & ::Mx)? | ::String], got nil",
+        ]
+    );
+}
+
 /// rigor-rs#1342: `self.class` in an RBS-known module is `Dynamic[Class]`
 /// on the reference (`meta_class` checks `rbs_module?`), so chained calls
 /// dispatch against the `Class` facet: `.nil?` folds to `false`, `.class`

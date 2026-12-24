@@ -314,6 +314,82 @@ fn overload_truthiness_selection_1352() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1351: a generic intersection return substitutes the receiver's
+/// type argument (`Box[top]` / `Box[nil]` / `Box[bot]` / `Box[Integer]`) and a
+/// method type parameter from the argument class (`[X] (X)`), and a top-level
+/// union reaching an alias resolves the alias's exact carrier.
+#[test]
+fn rbs_intersection_alias_and_generic_arg_1351() {
+    let dir = std::env::temp_dir().join("rigor_intersection_generic_1351_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("n.rbs"),
+        "type ali = Integer\n\
+         type alo = top | Integer\n\
+         class Nd\nend\n\
+         class Box[T]\n\
+           def v1: () -> (T? & String)\n\
+         end\n\
+         class G\n\
+           def m: [X] (X) -> (X? & String)\n\
+         end\n\
+         class Foo\n\
+           def self.a1: () -> ((ali & String) | bot)\n\
+           def self.a2: () -> ((ali & Nd) | bot)\n\
+           def self.a3: () -> ((top & ali & String) | bot)\n\
+           def self.a4: () -> ((ali & String) | (bot & Integer))\n\
+           def self.a5: () -> ((alo & String) | bot)\n\
+           def to_s: () -> ((ali & String) | bot)\n\
+         end\n",
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    if !idx.knows_class("Box") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // stub fallback.
+    }
+    let top = RbsConstantShape::Top;
+    let nil = RbsConstantShape::Nil;
+    let bot = RbsConstantShape::Bot;
+    let int = RbsConstantShape::ClassInstance("Integer", Vec::new());
+    for (args, expected) in [
+        (vec![top], Some(RbsConcreteReturn::Class("String"))),
+        (vec![nil], Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))),
+        (vec![bot], Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))),
+        (vec![int], None),
+        (vec![], None),
+    ] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call_with_receiver_args(
+                "Box", "v1", Some(0), false, None, &args,
+            ),
+            expected,
+            "Box[{args:?}]#v1"
+        );
+    }
+    assert_eq!(
+        idx.concrete_instance_return_for_call(
+            "G", "m", Some(1), false, Some(&["NilClass"]),
+        ),
+        Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil)),
+        "G#m(nil) binds X to nil"
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call(
+            "G", "m", Some(1), false, Some(&["Integer"]),
+        ),
+        None,
+        "G#m(1) binds X to Integer, leaving unknown truthiness"
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Foo", "to_s", Some(0), false, None),
+        Some(RbsConcreteReturn::Class("Integer")),
+        "the instance union resolves the alias to Integer"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1273 — the qualified overload lookup walks the ancestor chain in
 /// Ruby MRO order, so `Enumerable`'s `alias select find_all` (earlier in the
 /// chain) wins over `Kernel#select` (later, with a required positional).
