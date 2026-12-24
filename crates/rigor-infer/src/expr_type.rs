@@ -3348,12 +3348,6 @@ impl<'i> Typer<'i> {
         if *dynamic_base || name.is_empty() || CLASS_RETURNING_NEW.contains(&name.as_str()) {
             return None;
         }
-        // rigor-rs#1363: `X.new` goes through the class object's singleton
-        // definition; when that definition (or the Class/Module base it builds
-        // on) failed, the reference reads `Dynamic[top]` and the minted
-        // instance must decline. The resolved qualified name replaces the
-        // short spelling when the lexical ladder finds one below.
-        let mut target_singleton_failed = self.index.singleton_receiver_failed(name);
         // The receiver's constant resolves as the `ConstantRead` arm does —
         // the reference types `X.new`'s X through its constant-value and
         // shadow tables, not the RBS name alone. A visible NESTED write owns
@@ -3375,7 +3369,6 @@ impl<'i> Typer<'i> {
                     self.source
                         .resolve_ladder_name(name, &nesting, enclosing_s, rooted);
                 if let Some(q) = resolved.as_deref() {
-                    target_singleton_failed = self.index.singleton_receiver_failed(q);
                     if self.source.literal_constant_at(q, ast.file_key()).is_some() {
                         return None;
                     }
@@ -3393,9 +3386,6 @@ impl<'i> Typer<'i> {
                         return None;
                     }
                     if let Some(class_id) = self.source.class_id(q) {
-                        if target_singleton_failed {
-                            return None;
-                        }
                         return Some(interner.intern(Type::Nominal {
                             class: class_id,
                             args: vec![],
@@ -3514,13 +3504,19 @@ impl<'i> Typer<'i> {
         if pinned_lift {
             return None;
         }
-        if target_singleton_failed {
-            return None;
-        }
         // Prefer a core (CORE_CLASSES) nominal id — its method existence resolves
         // via the core path; else a source class or a registered RBS-only instance
         // class (e.g. Pathname) carries a registry id in the high range.
         if let Some(class_id) = self.index.class_id(name) {
+            // rigor-rs#1363: a CORE class constant's `.new` reads its singleton
+            // definition on the reference; when that build failed (its own, or
+            // the Class/Module base it builds on) the call reads `Dynamic[top]`.
+            // Project classes keep their `.new` mint (their own instance-side
+            // failure is caught by the later method witness; `Sub.new` still
+            // fires through an unresolved `extend` singleton failure).
+            if self.index.singleton_receiver_failed(name) {
+                return None;
+            }
             return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
         }
         if let Some(class_id) = self.source.class_id(name) {
