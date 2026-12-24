@@ -9775,10 +9775,17 @@ impl CoreData {
     /// Whether `class_name` is a module declaration (short or qualified).
     pub fn receiver_is_module(&self, class_name: &str) -> bool {
         let key = class_name.strip_prefix("::").unwrap_or(class_name);
-        self.classes
+        // Prefer the qualified entry: the short map merges every same-leaf
+        // nested twin (`AST::Processor::Mixin` into `Mixin`, `Digest::Instance`
+        // into `Instance`) and ORs `is_module`, so a top-level project CLASS
+        // colliding with a nested stdlib MODULE would otherwise be treated as
+        // a module object and lose `Class#new` (#1383). Fall back to the short
+        // map only for a name the qualified registry does not carry (a
+        // nested-only short key).
+        self.qualified
             .get(key)
             .map(|e| e.is_module)
-            .or_else(|| self.qualified.get(key).map(|e| e.is_module))
+            .or_else(|| self.classes.get(key).map(|e| e.is_module))
             .unwrap_or(false)
     }
 
