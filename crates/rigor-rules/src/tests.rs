@@ -12457,3 +12457,245 @@ fn intersection_ternary_and_nil_chain_1381() {
         )]
     );
 }
+
+/// rigor-rs#1368: `| ...` overload continuation carries the methods seen so
+/// far through the singleton layer walk (own first, then the continued
+/// definition in import order), including extended/included modules, reopened
+/// declarations, generic `extend` substitution, aliases/private methods, block
+/// overloads, and return selection. Controls without `...` still fire.
+#[test]
+fn project_sig_singleton_overload_continuation_1368() {
+    let rbs = r#"
+module B3Z
+  def x: (Integer) -> Integer
+end
+module B3M
+  include B3Z
+  def x: (String) -> Integer | ...
+end
+class B3
+  extend B3M
+end
+module B3MPlain
+  include B3Z
+  def x: (String) -> Integer
+end
+class B3Ctl
+  extend B3MPlain
+end
+
+class B2A
+  def self.x: (Integer) -> Integer
+end
+module B2M
+  def x: (String) -> String
+end
+class B2 < B2A
+  extend B2M
+  def self.x: (Symbol) -> Symbol | ...
+end
+module B2MPlain
+  def x: (String) -> String
+end
+class B2Ctl < B2A
+  extend B2MPlain
+  def self.x: (Symbol) -> Symbol
+end
+
+module IZ
+  def x: (Integer) -> Integer
+end
+module IM
+  include IZ
+  def x: (String) -> Integer | ...
+end
+class IC
+  include IM
+end
+
+module SBaseM
+  def y: (String) -> String
+end
+class S
+  extend SBaseM
+  def self.y: (Symbol) -> Symbol | ...
+end
+
+module TZ
+  def z: (Integer) -> Integer
+end
+module TM1
+  include TZ
+  def z: (String) -> Integer | ...
+end
+module TM2
+  include TM1
+  def z: (Symbol) -> Integer | ...
+end
+class T
+  extend TM2
+end
+
+class UBase
+  def self.u: (Integer) -> Integer
+end
+module UM
+  def u: (String) -> Integer | ...
+end
+class U < UBase
+  extend UM
+end
+
+module NM
+  def n: (String) -> Integer | ...
+end
+class N
+  extend NM
+end
+
+module GM[T]
+  def g: (T) -> T
+end
+module GN
+  def g: (String) -> String | ...
+end
+class G
+  extend GM[Integer]
+  extend GN
+end
+
+module BM
+  def b: (Integer) -> Integer
+       | (Integer) { (Integer) -> void } -> nil
+end
+module BN
+  def b: (String) -> String | ...
+end
+class Bk
+  extend BM
+  extend BN
+end
+"#;
+    let src = b"\
+B3.x(1)
+B3.x(:a)
+B3Ctl.x(1)
+B2.x(\"a\")
+B2.x(\"a\").nope
+B2.x(1)
+B2Ctl.x(\"a\")
+IC.new.x(1)
+IC.new.x(:a)
+S.y(1.0)
+T.z(1.0)
+U.u(1.0)
+G.g(1).upcase
+G.g(\"a\").nope
+B2.x
+Bk.b(1) { |x| x }.nope
+Bk.b(\"a\").nope
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut diags = run_with_project_sig("issue1368", rbs, src);
+    diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+    let rows: Vec<(&str, usize, String)> = diags
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                2,
+                "argument type mismatch at `x' on B3: expected String | Integer, got :a"
+                    .to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                3,
+                "argument type mismatch at `x' on B3Ctl: expected String, got 1".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                6,
+                "argument type mismatch at `x' on B2: expected Symbol | String, got 1"
+                    .to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                7,
+                "argument type mismatch at `x' on B2Ctl: expected Symbol, got \"a\""
+                    .to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                9,
+                "argument type mismatch at `x' on IC: expected String | Integer, got :a"
+                    .to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                10,
+                "argument type mismatch at `y' on S: expected Symbol | String, got 1.0"
+                    .to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                11,
+                "argument type mismatch at `z' on T: expected Symbol | String | Integer, got 1.0"
+                    .to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                12,
+                "argument type mismatch at `u' on U: expected String | Integer, got 1.0"
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                13,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                14,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                15,
+                "wrong number of arguments to `x' on B2 (given 0, expected 1)".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                16,
+                "undefined method `nope' for nil".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                17,
+                "undefined method `nope' for String".to_string()
+            ),
+        ]
+    );
+
+    // Nothing to continue: InvalidOverloadMethodError drops the definition;
+    // no port-only call diagnostic fires (the run-level warning is checked in
+    // the probe table and by the index definition-build facts).
+    let bad = run_with_project_sig(
+        "issue1368-bad",
+        "module NM\n  def n: (String) -> Integer | ...\nend\nclass N\n  extend NM\nend\n",
+        b"N.nope\nN.n(1)\n",
+    );
+    let bad: Vec<_> = bad
+        .into_iter()
+        .filter(|d| d.rule_id != "rbs.coverage.definition-build-failed")
+        .collect();
+    assert!(bad.is_empty(), "no call diagnostics, got {bad:?}");
+}
