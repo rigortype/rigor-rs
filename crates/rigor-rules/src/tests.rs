@@ -11316,3 +11316,130 @@ FooE.sya(\"x\").upcase\n";
         ]
     );
 }
+
+/// rigor-rs#1367: a method-level type parameter shadows the module's type
+/// parameter, repeated `extend`s keep the later position, and the controls
+/// (module-level substitution, non-nilable core singleton return, repeated
+/// extend in a subclass) still fire.
+#[test]
+fn issue1367_extended_singleton_returns_and_repeated_extends() {
+    let rbs = r#"
+module A1M[T]
+  def m: [T] (T) -> T
+end
+class A1
+  extend A1M[Integer]
+end
+
+module A2X
+  def m: () -> Integer
+end
+module A2Y
+  def m: () -> String
+end
+class A2
+  extend A2X
+  extend A2Y
+end
+class A2
+  extend A2X
+end
+
+module A3M[T]
+  def m: () -> T
+end
+class A3
+  extend A3M[Integer]
+end
+class A3
+  extend A3M[String]
+end
+
+module GMT[T]
+  def gv: (T) -> T
+end
+class GFoo
+  extend GMT[Integer]
+end
+
+module SubM
+  def sm: () -> Integer
+end
+class SubBase
+  extend SubM
+end
+class SubR < SubBase
+  extend SubM
+end
+"#;
+    let src = b"A1.m(\"x\")\n\
+A1.m(\"x\").upcase\n\
+A3.m.upcase\n\
+A3.m.nope\n\
+A2.m.nope\n\
+A2.m.upcase\n\
+GFoo.gv(1).upcase\n\
+GFoo.gv(\"x\")\n\
+SubR.sm.nope\n\
+SubR.sm.upcase\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut rows: Vec<(&str, usize, String)> = run_with_project_sig("issue1367", rbs, src)
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    rows.sort_by_key(|(_, line, _)| *line);
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                4,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `nope' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                7,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                8,
+                "argument type mismatch at `gv' on GFoo: expected Integer, got \"x\""
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                9,
+                "undefined method `nope' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                10,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+        ]
+    );
+}
+
+/// rigor-rs#1367 N6: no project `sig/` needed — a nilable core singleton
+/// return (`RubyVM::InstructionSequence.of`) must stay silent through both
+/// `.to_h` and `&.nope`, while a non-nilable core singleton return still fires.
+#[test]
+fn issue1367_nilable_core_singleton_return_stays_silent() {
+    assert!(run(b"RubyVM::InstructionSequence.of(proc {}).to_h\n").is_empty());
+    assert!(run(b"RubyVM::InstructionSequence.of(proc {})&.nope\n").is_empty());
+    let diags = run(b"Dir.pwd.nope\n");
+    assert_eq!(diags.len(), 1, "expected one witness, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+}

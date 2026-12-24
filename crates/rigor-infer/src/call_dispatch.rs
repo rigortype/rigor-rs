@@ -1962,8 +1962,10 @@ impl<'i> Typer<'i> {
         // `IO` to the class through `class_id` (rigor-rs#775 review).
         // `type_param_bounds` records only BOUNDED params, so an unbounded
         // `[T]` shows up as a `Variable` leaf in the param shapes instead;
-        // check both.
+        // `type_param_names` covers every method-level parameter directly
+        // (including one named in the return alone, rigor-rs#1367).
         if ov.type_param_bounds.iter().any(|(n, _)| *n == name)
+            || ov.type_param_names.contains(&name)
             || ov.required_positionals
                 .iter()
                 .chain(&ov.optional_positionals)
