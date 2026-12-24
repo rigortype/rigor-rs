@@ -399,6 +399,21 @@ impl CoreIndex {
         self.data.class_has_singleton_method(class_name, method)
     }
 
+    /// rigor-rs#1320 / #1347: whether the receiver's own instance definition
+    /// failed to build on the reference. See
+    /// [`rbs::CoreData::instance_receiver_failed`].
+    pub fn instance_receiver_failed(&self, class_name: &str) -> bool {
+        self.data.instance_receiver_failed(class_name)
+    }
+
+    /// rigor-rs#1347: whether the receiver's own singleton definition failed
+    /// to build on the reference (its own failure or the Class/Module base
+    /// instance definition it builds on). See
+    /// [`rbs::CoreData::singleton_receiver_failed`].
+    pub fn singleton_receiver_failed(&self, class_name: &str) -> bool {
+        self.data.singleton_receiver_failed(class_name)
+    }
+
     /// Whether `class_name`'s OWN RBS entry declares `method` as a singleton
     /// method (`def self.x`), no ancestor walk — the reference's
     /// `rbs_declared_on_class?` on the `:singleton` definition. See
