@@ -10363,6 +10363,201 @@ fn rbs_module_self_class_dynamic_nominal_dispatch_1342() {
     }
 }
 
+/// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
+/// selected overload (its strict pass picks the first matching overload), not
+/// an all-overloads agreement. The first-truthy rows stay silent; the
+/// first-unknown/only-unknown and imprecise-argument controls still fire
+/// `call.possible-nil-receiver`.
+#[test]
+fn overload_truthiness_selection_1352() {
+    let rbs = "\
+type str = String
+class Foo
+  def r_bool: () -> Integer | () -> bool
+  def r_opt: () -> Integer | () -> Integer?
+  def r_untyped: () -> Integer | () -> (untyped? & String)
+  def r_false: () -> Integer | () -> false
+  def r_nil: () -> Integer | () -> nil
+  def r_bool_rev: () -> bool | () -> Integer
+  def r_opt_rev: () -> Integer? | () -> Integer
+  def r_untyped_rev: () -> (untyped? & String) | () -> Integer
+  def r_bool_only: () -> bool
+  def r_opt_only: () -> Integer?
+  def r_untyped_only: () -> (untyped? & String)
+  def m_over: (Integer) -> Integer | (String) -> nil
+  def m_int_bool: (Integer) -> Integer | (Integer) -> bool
+  def m_alias_strict: (str) -> nil | (String) -> Integer
+  def m_union_arg: (Integer | String) -> Integer | (String) -> nil
+end
+";
+    let src = b"class Foo
+end
+c0 = nil
+c0 = 1 if Foo.new.r_bool
+c0.succ
+c1 = nil
+c1 = 1 if Foo.new.r_opt
+c1.succ
+c2 = nil
+c2 = 1 if Foo.new.r_untyped
+c2.succ
+c3 = nil
+c3 = 1 if Foo.new.r_false
+c3.succ
+c4 = nil
+c4 = 1 if Foo.new.r_nil
+c4.succ
+d0 = nil
+d0 = 1 if Foo.new.r_bool_rev
+d0.succ
+d1 = nil
+d1 = 1 if Foo.new.r_opt_rev
+d1.succ
+d2 = nil
+d2 = 1 if Foo.new.r_untyped_rev
+d2.succ
+e0 = nil
+e0 = 1 if Foo.new.r_bool_only
+e0.succ
+e1 = nil
+e1 = 1 if Foo.new.r_opt_only
+e1.succ
+e2 = nil
+e2 = 1 if Foo.new.r_untyped_only
+e2.succ
+f0 = nil
+f0 = 1 if Foo.new.m_over(1)
+f0.succ
+f1 = nil
+f1 = 1 if Foo.new.m_over(\"s\")
+f1.succ
+f2 = nil
+f2 = 1 if Foo.new.m_int_bool(1)
+f2.succ
+f3 = nil
+f3 = 1 if Foo.new.m_alias_strict(\"s\")
+f3.succ
+f4 = nil
+f4 = 1 if Foo.new.m_union_arg(\"s\")
+f4.succ
+def dyn(x)
+  g0 = nil
+  g0 = 1 if Foo.new.m_over(x)
+  g0.succ
+end
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let diags = run_with_project_sig("1352-overloads", rbs, src);
+    let possible: Vec<usize> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| line_of(d.start_offset))
+        .collect();
+    assert_eq!(
+        possible,
+        vec![20, 23, 26, 29, 32, 35, 54],
+        "only the first-unknown/only-unknown/dynamic-argument controls fire: {diags:?}"
+    );
+}
+
+/// rigor-rs#1352 Round 1 review: the selector must return one overload only
+/// when the pick is proven. Undecidable param shapes (`nil`, literals, `bool`,
+/// `T?`, tuples, `self`), engaged rest/trailing params, a declared-order vs
+/// affinity-order disagreement, and missing passes 0/1.5 must fall back to
+/// every match and require agreement. Uses the ternary/reassignment shape that
+/// exposes a wrong definite Truthy/Falsey as `call.undefined-method`.
+#[test]
+fn overload_selection_proven_only_1352() {
+    let rbs = "\
+class Foo
+  def m_nil: (nil) -> nil | (String) -> Integer
+  def m_opt: (Integer?) -> nil | (String) -> Integer
+  def m_sym: (:a) -> nil | (:b) -> Integer
+  def m_obj: (Integer) -> Integer | (Object) -> nil
+  def m_untyped: (untyped) -> nil | (int) -> Integer
+  def m_rest: (*String) -> nil | (*Integer) -> Integer
+  def m_one: (1) -> nil | (String) -> Integer
+  def m_bool: (bool) -> nil | (String) -> Integer
+  def m_tuple: ([Integer]) -> nil | (String) -> Integer
+  def m_self: (self) -> nil | (String) -> Integer
+  def c_opt: (Integer?) -> Integer | (String) -> bool
+  def c_nil: (nil) -> Integer | (String) -> bool
+  def c_obj: (Integer) -> bool | (Object) -> Integer
+  def c_untyped: (untyped) -> Integer | (int) -> bool
+  def go: () -> void
+end
+";
+    let silent_src = b"class Foo
+end
+x0 = Foo.new.m_nil(\"s\") ? \"s\" : 1
+x0.upcase
+x1 = Foo.new.m_opt(\"s\") ? \"s\" : 1
+x1.upcase
+x2 = Foo.new.m_sym(:b) ? \"s\" : 1
+x2.upcase
+x3 = Foo.new.m_obj(1) ? \"s\" : 1
+x3.upcase
+x4 = Foo.new.m_untyped(1) ? \"s\" : 1
+x4.upcase
+x5 = Foo.new.m_rest(1) ? \"s\" : 1
+x5.upcase
+x6 = Foo.new.m_one(\"s\") ? \"s\" : 1
+x6.upcase
+x7 = Foo.new.m_bool(\"s\") ? \"s\" : 1
+x7.upcase
+x8 = Foo.new.m_tuple(\"s\") ? \"s\" : 1
+x8.upcase
+x9 = Foo.new.m_self(\"s\") ? \"s\" : 1
+x9.upcase
+y = 1
+if Foo.new.m_nil(\"s\")
+  y = \"s\"
+end
+y.upcase
+class Foo
+  def go
+    z = m_nil(\"s\") ? \"s\" : 1
+    z.upcase
+    r = rand(1..2) ? 1 : \"s\"
+    r.upcase
+  end
+end
+";
+    let diags = run_with_project_sig("1352-proven-silent", rbs, silent_src);
+    assert!(
+        diags.is_empty(),
+        "proven-only selection must keep every blocking row silent: {diags:?}"
+    );
+
+    // Must-still-fire controls that master matches and an unproven single pick
+    // would lose.
+    let ctrl_src = b"c0 = nil
+c0 = 1 if Foo.new.c_opt(\"s\")
+c0.succ
+c1 = nil
+c1 = 1 if Foo.new.c_nil(\"s\")
+c1.succ
+c2 = nil
+c2 = 1 if Foo.new.c_obj(1)
+c2.succ
+c3 = nil
+c3 = 1 if Foo.new.c_untyped(1)
+c3.succ
+";
+    let line_of = |off: usize| ctrl_src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let diags = run_with_project_sig("1352-proven-controls", rbs, ctrl_src);
+    let possible: Vec<usize> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| line_of(d.start_offset))
+        .collect();
+    assert_eq!(
+        possible,
+        vec![3, 6, 9, 12],
+        "all four controls must still fire: {diags:?}"
+    );
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested
