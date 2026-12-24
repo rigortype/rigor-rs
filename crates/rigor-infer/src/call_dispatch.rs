@@ -7,7 +7,7 @@ use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
-use crate::{folding, ParamBoundReturn, TypeEnv, Typer};
+use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
 
 impl<'i> Typer<'i> {
     /// Type a method call with a receiver, running the conservative head of the
@@ -261,6 +261,20 @@ impl<'i> Typer<'i> {
 
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
+
+        // rigor-rs#1353: the reference's meta-introspection `:class` arm
+        // (`try_meta_introspection` -> `meta_class` -> `constant_metaclass`,
+        // `method_dispatcher.rb:1347-1372, 1805-1820`) runs in
+        // `dispatch_precise_tiers` ahead of ConstantFolding / ShapeDispatch /
+        // RBS dispatch and user-method inference. `Nominal[C].class` is
+        // `Singleton[C]` (an RBS module is `Dynamic[Class]`), and a core
+        // value literal answers its singleton class; other carriers decline
+        // here and keep the later tiers.
+        if method == "class" {
+            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, interner) {
+                return ty;
+            }
+        }
 
         // Upstream v0.4.3 (#1836, rigor #1752): a class-object call whose
         // name a root refinement in scope defines types `Dynamic` — so a
@@ -1288,6 +1302,8 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
+            let arg_binding_permitted =
+                self.arg_binding_permitted(&src_name, method, DefKind::Instance);
             if let Some(answer) = self.source.rbs_instance_answer_for_call_with_receiver_args(
                 self.index,
                 &src_name,
@@ -1298,19 +1314,8 @@ impl<'i> Typer<'i> {
                 false,
                 arg_refs.as_deref(),
                 &receiver_type_args,
+                arg_binding_permitted,
             ) {
-                // `Object#class` is `() -> Class` in RBS, but the
-                // reference's meta-introspection types `Nominal[Foo].class`
-                // as `Singleton[Foo]` ahead of RBS dispatch.
-                if method == "class" && args.is_empty() {
-                    if let Some(class) = self
-                        .source
-                        .class_id(&src_name)
-                        .or_else(|| self.index.class_id(&src_name))
-                    {
-                        return interner.intern(Type::Singleton(class));
-                    }
-                }
                 return match answer {
                     crate::source_index::RbsInstanceAnswer::Dynamic => {
                         interner.untyped()
@@ -1405,23 +1410,25 @@ impl<'i> Typer<'i> {
         // (the port leaves `self` untyped), and a typed nominal through its
         // receiver class name. A module the RBS environment does not know
         // answers `Singleton[M]` and stays truthy.
-        let rbs_module_receiver = match ast.get(receiver) {
-            Node::SelfExpr { span } => matches!(
-                self.call_self(ast, *span),
-                crate::dead::CallSelf::Instance(ref qual)
-                    if self.index.is_qualified_module(qual)
-            ),
-            _ => match interner.get(recv_ty) {
-                Type::Nominal { class, .. } => self
-                    .index
-                    .class_name_for_id(*class)
-                    .or_else(|| self.source.class_name_for_id(*class))
-                    .is_some_and(|name| self.index.is_qualified_module(name)),
-                _ => false,
-            },
-        };
-        if method == "class" && args.is_empty() && rbs_module_receiver {
-            return self.dynamic_class_nominal(interner);
+        if method == "class" && args.is_empty() {
+            let rbs_module_receiver = match ast.get(receiver) {
+                Node::SelfExpr { span } => matches!(
+                    self.call_self(ast, *span),
+                    crate::dead::CallSelf::Instance(ref qual)
+                        if self.index.is_qualified_module(qual)
+                ),
+                _ => match interner.get(recv_ty) {
+                    Type::Nominal { class, .. } => self
+                        .index
+                        .class_name_for_id(*class)
+                        .or_else(|| self.source.class_name_for_id(*class))
+                        .is_some_and(|name| self.index.is_qualified_module(name)),
+                    _ => false,
+                },
+            };
+            if rbs_module_receiver {
+                return self.dynamic_class_nominal(interner);
+            }
         }
         let modelled_self = match ast.get(receiver) {
             Node::SelfExpr { span } => !self.enclosing_prefix(*span).is_empty(),
@@ -1669,6 +1676,9 @@ impl<'i> Typer<'i> {
                 .iter()
                 .position(|param| param == name)
                 .and_then(|pos| receiver_args.get(pos).copied()),
+            RetainedParamType::Literal(scalar) => {
+                Some(interner.intern(Type::Constant(scalar.clone())))
+            }
             RetainedParamType::Optional(inner) => {
                 let value = self.translate_constant_receiver_return(
                     inner, params, receiver_args, interner, depth + 1,
@@ -1962,8 +1972,10 @@ impl<'i> Typer<'i> {
         // `IO` to the class through `class_id` (rigor-rs#775 review).
         // `type_param_bounds` records only BOUNDED params, so an unbounded
         // `[T]` shows up as a `Variable` leaf in the param shapes instead;
-        // check both.
+        // `type_param_names` covers every method-level parameter directly
+        // (including one named in the return alone, rigor-rs#1367).
         if ov.type_param_bounds.iter().any(|(n, _)| *n == name)
+            || ov.type_param_names.contains(&name)
             || ov.required_positionals
                 .iter()
                 .chain(&ov.optional_positionals)
@@ -2003,7 +2015,7 @@ impl<'i> Typer<'i> {
                 args.iter().any(|a| Self::param_mentions_variable(a, name))
             }
             RetainedParamType::Optional(inner) => Self::param_mentions_variable(inner, name),
-            RetainedParamType::Other(_) => false,
+            RetainedParamType::Other(_) | RetainedParamType::Literal(_) => false,
         }
     }
 
@@ -2183,6 +2195,32 @@ impl<'i> Typer<'i> {
         )
     }
 
+    /// The reference's `arg_binding_permitted?` gate (rigor-rs#1372): binding
+    /// method type variables from argument positions is declined when a
+    /// project top-level def or a project definition of the method on the
+    /// receiver's own class (same kind) shadows the RBS method. A source
+    /// superclass or mixin definition is deliberately not consulted (the
+    /// reference's `discovered_method?` is a direct-owner read).
+    pub(crate) fn arg_binding_permitted(
+        &self,
+        class_name: &str,
+        method: &str,
+        kind: DefKind,
+    ) -> bool {
+        if self.source.is_toplevel_def(self.file_key, method) {
+            return false;
+        }
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        match kind {
+            DefKind::Instance => {
+                !self.source.project_declares_method(self.file_key, key, method)
+            }
+            DefKind::Singleton => {
+                !self.source.project_declares_singleton_method(key, method)
+            }
+        }
+    }
+
     /// The project-`sig/` answer for `qualified.method`, shared by the
     /// `Singleton` arm (issue #168) and [`Self::project_sig_singleton_return`]
     /// once each has gated the receiver: a tuple return, else the flat
@@ -2240,12 +2278,19 @@ impl<'i> Typer<'i> {
                         let arg_refs: Option<Vec<&str>> = arg_classes
                             .as_ref()
                             .map(|v| v.iter().map(String::as_str).collect());
-                        let vars =
-                            self.singleton_shape_type_vars(ov, arg_refs.as_deref());
+                        let arg_binding_permitted =
+                            self.arg_binding_permitted(qualified, method, DefKind::Singleton);
+                        let vars = self.singleton_shape_type_vars(
+                            ov,
+                            arg_refs.as_deref(),
+                            arg_binding_permitted,
+                        );
                         if let Some(ty) = self.intern_method_return_shape(
                             &ov.return_shape,
                             interner,
                             &vars,
+                            qualified,
+                            true,
                         ) {
                             return Some(ty);
                         }
@@ -2272,8 +2317,12 @@ impl<'i> Typer<'i> {
         &self,
         ov: &OverloadSignature,
         arg_classes: Option<&[&str]>,
+        arg_binding_permitted: bool,
     ) -> Vec<(&'static str, RbsConstantShape)> {
         let mut vars = Vec::new();
+        if !arg_binding_permitted {
+            return vars;
+        }
         let Some(classes) = arg_classes else {
             return vars;
         };
@@ -2283,8 +2332,11 @@ impl<'i> Typer<'i> {
             .chain(ov.optional_positionals.iter());
         for (param, class) in params.zip(classes) {
             if let RetainedParamType::Variable(name) = param {
-                if !vars.iter().any(|(n, _)| *n == *name) {
-                    vars.push((*name, self.rbs_shape_for_arg_class(class)));
+                let bound = self.rbs_shape_for_arg_class(class);
+                if let Some(entry) = vars.iter_mut().find(|(n, _)| *n == *name) {
+                    entry.1 = RbsConstantShape::union_of([entry.1.clone(), bound]);
+                } else {
+                    vars.push((*name, bound));
                 }
             }
         }
@@ -3445,6 +3497,9 @@ impl crate::Typer<'_> {
                 }
                 _ => None,
             },
+            RetainedParamType::Literal(scalar) => {
+                Some(interner.intern(Type::Constant(scalar.clone())))
+            }
             RetainedParamType::Alias(_, _)
             | RetainedParamType::Interface(_, _)
             | RetainedParamType::Intersection(_) => None,

@@ -4244,6 +4244,77 @@ fn core_singleton_name_is_string() {
 }
 
 
+/// rigor-rs#1353: the `meta_class` port — core value literals and
+/// `Nominal[C]` answer `Singleton[C]`, while Tuple/HashShape/Union/Singleton
+/// receivers fall through to the later tiers.
+#[test]
+fn meta_class_carriers_1353() {
+    let ty_of = |src: &[u8]| -> (Type, Option<String>) {
+        let ast = lower_src(src);
+        let idx = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &idx);
+        let scopes = crate::lexical_scopes(&ast);
+        let typer = Typer::with_source(&idx, &source).with_lexical_scopes(&scopes);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_env(&ast, &mut i);
+        let call = find_call(&ast, "class");
+        let ty = typer.type_of(&ast, call, &env, &mut i);
+        let t = i.get(ty).clone();
+        let name = match &t {
+            Type::Singleton(class) => idx
+                .class_name_for_id(*class)
+                .or_else(|| source.class_name_for_id(*class))
+                .map(str::to_string),
+            Type::Nominal { class, .. } => idx
+                .class_name_for_id(*class)
+                .or_else(|| source.class_name_for_id(*class))
+                .map(str::to_string),
+            _ => None,
+        };
+        (t, name)
+    };
+    for (src, want) in [
+        (&b"1.class\n"[..], "Integer"),
+        (b"1.0.class\n", "Float"),
+        (b"'a'.class\n", "String"),
+        (b":a.class\n", "Symbol"),
+        (b"(1..2).class\n", "Range"),
+        (b"true.class\n", "TrueClass"),
+        (b"false.class\n", "FalseClass"),
+        (b"nil.class\n", "NilClass"),
+        (b"class Foo\nend\nFoo.new.class\n", "Foo"),
+        (b"class Foo\n  def class = 123\nend\nFoo.new.class\n", "Foo"),
+    ] {
+        let (ty, name) = ty_of(src);
+        assert!(
+            matches!(ty, Type::Singleton(_)),
+            "expected Singleton[{want}] for {}, got {ty:?}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(name.as_deref(), Some(want), "{}", String::from_utf8_lossy(src));
+    }
+    // Non-Nominal/Constant carriers fall through to the later tiers.
+    for src in [
+        &b"[1, 2].class\n"[..],
+        b"{ a: 1 }.class\n",
+        b"x = 1\nx = 'a' if rand > 0.5\nx.class\n",
+    ] {
+        let (ty, name) = ty_of(src);
+        assert!(
+            matches!(ty, Type::Nominal { .. }),
+            "expected later-tier Class for {}, got {ty:?}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(name.as_deref(), Some("Class"), "{}", String::from_utf8_lossy(src));
+    }
+    // A Singleton receiver is not a meta_class carrier (it falls through).
+    let (ty, _) = ty_of(b"Integer.class\n");
+    assert!(
+        !matches!(ty, Type::Singleton(_)),
+        "Singleton receiver must not hit meta_class, got {ty:?}"
+    );
+}
+
 #[test]
 fn link_writes_read_case_begin_rescue_and_rescue_modifier_arms() {
     // rigor-rs#603: `each_may_be` treats every `selection_branches`

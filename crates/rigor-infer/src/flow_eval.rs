@@ -10284,6 +10284,8 @@ impl<'i> Typer<'i> {
                     let arg_classes = self.rbs_arg_classes(ast, &args, env, interner);
                     let arg_refs: Option<Vec<&str>> =
                         arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    let arg_binding_permitted =
+                        self.arg_binding_permitted(q, &method, self_kind);
                     if let Some(answer) = self.source.implicit_self_answer_for_call(
                         self.index,
                         q,
@@ -10292,6 +10294,7 @@ impl<'i> Typer<'i> {
                         arg_count,
                         false,
                         arg_refs.as_deref(),
+                        arg_binding_permitted,
                     ) {
                         return match answer {
                             crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {

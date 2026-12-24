@@ -222,6 +222,7 @@ fn is_faithful_param(t: &RetainedParamType) -> bool {
         | RetainedParamType::Variable(_)
         | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
+        | RetainedParamType::Literal(_)
         | RetainedParamType::Other(_) => false,
     }
 }
@@ -312,6 +313,7 @@ fn render_tos_level(t: &RetainedParamType, level: usize) -> String {
             "[ {} ]",
             members.iter().map(render_tos).collect::<Vec<_>>().join(", ")
         ),
+        RetainedParamType::Literal(scalar) => rigor_types::scalar_inspect(scalar),
         RetainedParamType::Other(s) => s.clone(),
     }
 }
@@ -391,6 +393,7 @@ fn render_describe(t: &RetainedParamType, index: &CoreIndex, depth: usize) -> St
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        RetainedParamType::Literal(scalar) => rigor_types::scalar_inspect(scalar),
         RetainedParamType::Other(s) => match s.as_str() {
             "untyped" | "self" | "instance" | "class" => "Dynamic[top]".to_string(),
             "void" | "top" => "top".to_string(),
@@ -585,6 +588,7 @@ fn stub_typed_param(index: &CoreIndex, param: &RetainedParamType, depth: usize) 
         | RetainedParamType::Variable(_)
         | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
+        | RetainedParamType::Literal(_)
         | RetainedParamType::Other(_) => false,
     }
 }
@@ -716,6 +720,7 @@ fn translated_param_accepts_depth(
         | RetainedParamType::Variable(_)
         | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
+        | RetainedParamType::Literal(_)
         | RetainedParamType::Other(_) => true,
     }
 }
@@ -943,7 +948,9 @@ pub(crate) fn check_argument_type_mismatch(
     let (class_name, overloads): (String, Vec<OverloadSignature>) =
         if let Type::Singleton(class) = interner.get(recv_ty) {
             let class = *class;
-            let name = source.class_name_for_id(class)?;
+            let name = source
+                .class_name_for_id(class)
+                .or_else(|| index.class_name_for_id(class))?;
             // Upstream #1456 `unauthoritative_inherited_signature?`: on an open
             // receiver only a signature the class DECLARES itself is trusted.
             if unbounded_receiver_surface(index, source, name)

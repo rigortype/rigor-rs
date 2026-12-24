@@ -2816,7 +2816,7 @@ impl<'i> Typer<'i> {
     /// unexpanded `Alias`, a class with no registry id) declines; inside an
     /// argument/element position a decline becomes the `Dynamic[top]` leaf
     /// the reference's `untyped` degrade writes there (see
-    /// [`Self::intern_const_shape_leaf`]).
+    /// [`Self::shape_walk_leaf`]).
     ///
     /// [`RbsConstantShape::Unknown`]: rigor_index::RbsConstantShape::Unknown
     pub(crate) fn intern_const_shape(
@@ -2824,159 +2824,190 @@ impl<'i> Typer<'i> {
         shape: &rigor_index::RbsConstantShape,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        self.intern_const_shape_at(shape, interner, false, &[], 0)
+        let ctx = ConstShapeContext {
+            class_name: None,
+            singleton: false,
+        };
+        match self.walk_const_shape_at(shape, interner, false, &[], 0, ctx) {
+            ShapeWalk::Static(id) => Some(id),
+            ShapeWalk::Top => Some(interner.top()),
+            _ => None,
+        }
     }
 
     /// The method-return twin of [`Self::intern_const_shape`] (rigor-rs#1351):
     /// the reference's method-return translator carries the loader's alias
     /// expander and substitutes the receiver/method type variables, while its
-    /// constant-declaration translator does neither.
+    /// constant-declaration translator does neither. The receiver class gives
+    /// `self`/`instance` their call-site context (rigor-rs#1372).
     pub(crate) fn intern_method_return_shape(
         &self,
         shape: &rigor_index::RbsConstantShape,
         interner: &mut Interner,
         type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+        class_name: &str,
+        singleton: bool,
     ) -> Option<TypeId> {
-        self.intern_const_shape_at(shape, interner, true, type_vars, 0)
+        let ctx = ConstShapeContext {
+            class_name: Some(class_name),
+            singleton,
+        };
+        match self.walk_const_shape_at(shape, interner, true, type_vars, 0, ctx) {
+            ShapeWalk::Static(id) => Some(id),
+            ShapeWalk::Top => Some(interner.top()),
+            _ => None,
+        }
     }
 
-    fn intern_const_shape_at(
+    fn walk_const_shape_at(
         &self,
         shape: &rigor_index::RbsConstantShape,
         interner: &mut Interner,
         expand_aliases: bool,
         type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
         depth: usize,
-    ) -> Option<TypeId> {
+        ctx: ConstShapeContext<'_>,
+    ) -> ShapeWalk {
         use rigor_index::RbsConstantShape as S;
         match shape {
             S::ClassInstance(name, args) => {
-                let class = self
+                let Some(class) = self
                     .index
                     .class_id(name)
-                    .or_else(|| self.source.class_id(name))?;
+                    .or_else(|| self.source.class_id(name))
+                else {
+                    // Reference `translate_class_instance` is a static Nominal;
+                    // the port cannot name it, so the intersection stops here
+                    // rather than skipping to a later member (rigor-rs#1372).
+                    return ShapeWalk::Unsupported;
+                };
                 let args = args
                     .iter()
                     .map(|a| {
-                        self.intern_const_shape_leaf(
+                        let walk = self.walk_const_shape_at(
                             a,
                             interner,
                             expand_aliases,
                             type_vars,
                             depth,
-                        )
+                            ctx,
+                        );
+                        self.shape_walk_leaf(walk, interner)
                     })
                     .collect();
-                Some(interner.intern(Type::Nominal { class, args }))
+                ShapeWalk::Static(interner.intern(Type::Nominal { class, args }))
             }
-            S::ClassSingleton(name) => {
-                let class = self
-                    .index
-                    .class_id(name)
-                    .or_else(|| self.source.class_id(name))?;
-                Some(interner.intern(Type::Singleton(class)))
+            S::ClassSingleton(name) => match self
+                .index
+                .class_id(name)
+                .or_else(|| self.source.class_id(name))
+            {
+                Some(class) => ShapeWalk::Static(interner.intern(Type::Singleton(class))),
+                None => ShapeWalk::Unsupported,
+            },
+            S::Literal(scalar) => {
+                ShapeWalk::Static(interner.intern(Type::Constant(scalar.clone())))
             }
-            S::Literal(scalar) => Some(interner.intern(Type::Constant(scalar.clone()))),
-            S::Nil => Some(interner.intern(Type::Constant(Scalar::Nil))),
-            S::Proc => Some(self.nominal_or_untyped("Proc", interner)),
+            S::Nil => ShapeWalk::Static(interner.intern(Type::Constant(Scalar::Nil))),
+            S::Proc => match self
+                .index
+                .class_id("Proc")
+                .or_else(|| self.source.class_id("Proc"))
+            {
+                Some(class) => ShapeWalk::Static(
+                    interner.intern(Type::Nominal { class, args: vec![] }),
+                ),
+                None => ShapeWalk::Unsupported,
+            },
             S::Bool => {
-                // `translate_bool` — the `BOOL_UNION` fold `true | false`,
-                // which renders `bool` through the union display collapse.
                 let t = interner.intern(Type::Constant(Scalar::Bool(true)));
                 let f = interner.intern(Type::Constant(Scalar::Bool(false)));
-                Some(self.union_members(vec![t, f], interner))
+                ShapeWalk::Static(self.union_members(vec![t, f], interner))
             }
             S::Optional(inner) => {
-                let inner = self.intern_const_shape_leaf(
-                    inner,
-                    interner,
-                    expand_aliases,
-                    type_vars,
-                    depth,
-                );
-                let nil = interner.intern(Type::Constant(Scalar::Nil));
-                Some(self.union_members(vec![inner, nil], interner))
+                let inner =
+                    self.walk_const_shape_at(inner, interner, expand_aliases, type_vars, depth, ctx);
+                self.optional_walk(inner, interner)
             }
             S::Union(members) => {
-                let members = members
+                let walks = members
                     .iter()
                     .map(|m| {
-                        self.intern_const_shape_leaf(
+                        self.walk_const_shape_at(
                             m,
                             interner,
                             expand_aliases,
                             type_vars,
                             depth,
+                            ctx,
                         )
                     })
                     .collect();
-                Some(self.union_members(members, interner))
+                self.union_walks(walks, interner)
             }
             S::Tuple(elems) => {
                 let elems = elems
                     .iter()
                     .map(|e| {
-                        self.intern_const_shape_leaf(
+                        let walk = self.walk_const_shape_at(
                             e,
                             interner,
                             expand_aliases,
                             type_vars,
                             depth,
-                        )
+                            ctx,
+                        );
+                        self.shape_walk_leaf(walk, interner)
                     })
                     .collect();
-                Some(interner.intern(Type::Tuple(elems)))
+                ShapeWalk::Static(interner.intern(Type::Tuple(elems)))
             }
             S::Record(fields) => {
-                // `translate_record` — a closed `HashShape`, optional fields
-                // keeping their `?`-flag (absence is not a present-nil value).
                 let members = fields
                     .iter()
-                    .map(|(key, ty, optional)| ShapeMember {
-                        key: ShapeKey::Sym((*key).to_string()),
-                        value: self.intern_const_shape_leaf(
+                    .map(|(key, ty, optional)| {
+                        let walk = self.walk_const_shape_at(
                             ty,
                             interner,
                             expand_aliases,
                             type_vars,
                             depth,
-                        ),
-                        optional: *optional,
+                            ctx,
+                        );
+                        ShapeMember {
+                            key: ShapeKey::Sym((*key).to_string()),
+                            value: self.shape_walk_leaf(walk, interner),
+                            optional: *optional,
+                        }
                     })
                     .collect();
-                Some(interner.intern(Type::HashShape(members, false)))
+                ShapeWalk::Static(interner.intern(Type::HashShape(members, false)))
             }
             S::Intersection(members) => {
-                // `translate_intersection` — the FIRST member carrying static
-                // evidence; every value of `A & B` IS an `A`, so any single
-                // member is a sound superset read. A member that declines
-                // here (untyped) or is `top` carries no evidence — skip it;
-                // `bot` is evidence (reference `translate_bot`). In the
-                // method-return context aliases expand first (rigor-rs#1351).
-                members.iter().find_map(|m| {
-                    self.intern_const_shape_at(
-                        m,
-                        interner,
-                        expand_aliases,
-                        type_vars,
-                        depth,
-                    )
-                    .filter(|&t| {
-                        !matches!(interner.get(t), Type::Dynamic(_) | Type::Top)
+                let walks = members
+                    .iter()
+                    .map(|m| {
+                        self.walk_const_shape_at(
+                            m,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                            ctx,
+                        )
                     })
-                })
+                    .collect();
+                self.intersection_walks(walks)
             }
-            S::Top => Some(interner.top()),
-            S::Bot => Some(interner.intern(Type::Bottom)),
+            S::Top => ShapeWalk::Top,
+            S::Bot => ShapeWalk::Static(interner.intern(Type::Bottom)),
             S::Alias(name, args) => {
-                // Constant declarations translate without an alias expander
-                // (the reference `translate_constant_decl`), so the decline is
-                // outcome-identical there. A method return carries the loader
-                // expander (8-deep budget), so an alias expands (rigor-rs#1351).
                 if !expand_aliases || depth >= 8 {
-                    return None;
+                    return ShapeWalk::Dynamic;
                 }
-                let rhs = self.index.resolve_type_alias(name)?.clone();
+                let Some(rhs) = self.index.resolve_type_alias(name).cloned() else {
+                    return ShapeWalk::Dynamic;
+                };
                 let params = self.index.type_alias_params(name);
                 let arg_shapes: Vec<rigor_index::RetainedParamType> = args
                     .iter()
@@ -2996,36 +3027,321 @@ impl<'i> Typer<'i> {
                     }
                     _ => rhs,
                 };
-                let expanded_shape = Self::retained_to_const_shape(&expanded);
-                self.intern_const_shape_at(
-                    &expanded_shape,
+                self.walk_retained_const_at(
+                    &expanded,
                     interner,
                     expand_aliases,
                     type_vars,
                     depth + 1,
+                    ctx,
                 )
             }
             S::Variable(name) => type_vars
                 .iter()
                 .find(|(n, _)| *n == *name)
-                .and_then(|(_, bound)| {
-                    self.intern_const_shape_at(
+                .map(|(_, bound)| {
+                    self.walk_const_shape_at(
                         bound,
                         interner,
                         expand_aliases,
                         type_vars,
                         depth + 1,
+                        ctx,
                     )
-                }),
-            // `self`/`instance` need the call-site context a constant never
-            // has; `Unknown` is the `untyped`/interface decline.
-            S::SelfType | S::InstanceType | S::Unknown => None,
+                })
+                .unwrap_or(ShapeWalk::Dynamic),
+            S::SelfType | S::InstanceType => {
+                let Some(class_name) = ctx.class_name else {
+                    return ShapeWalk::Dynamic;
+                };
+                let Some(class) = self
+                    .index
+                    .class_id(class_name)
+                    .or_else(|| self.source.class_id(class_name))
+                else {
+                    return ShapeWalk::Unsupported;
+                };
+                if matches!(shape, S::SelfType) && ctx.singleton {
+                    ShapeWalk::Static(interner.intern(Type::Singleton(class)))
+                } else {
+                    ShapeWalk::Static(interner.intern(Type::Nominal {
+                        class,
+                        args: vec![],
+                    }))
+                }
+            }
+            S::Unknown => ShapeWalk::Dynamic,
         }
     }
 
+    fn walk_retained_const_at(
+        &self,
+        t: &rigor_index::RetainedParamType,
+        interner: &mut Interner,
+        expand_aliases: bool,
+        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+        depth: usize,
+        ctx: ConstShapeContext<'_>,
+    ) -> ShapeWalk {
+        use rigor_index::RetainedParamType as R;
+        match t {
+            R::ClassInstance(name, args) => {
+                let Some(class) = self
+                    .index
+                    .class_id(name)
+                    .or_else(|| self.source.class_id(name))
+                else {
+                    return ShapeWalk::Unsupported;
+                };
+                let args = args
+                    .iter()
+                    .map(|a| {
+                        let walk = self.walk_retained_const_at(
+                            a,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                            ctx,
+                        );
+                        self.shape_walk_leaf(walk, interner)
+                    })
+                    .collect();
+                ShapeWalk::Static(interner.intern(Type::Nominal { class, args }))
+            }
+            R::Alias(name, args) => {
+                if !expand_aliases || depth >= 8 {
+                    return ShapeWalk::Dynamic;
+                }
+                let Some(rhs) = self.index.resolve_type_alias(name).cloned() else {
+                    return ShapeWalk::Dynamic;
+                };
+                let params = self.index.type_alias_params(name);
+                let expanded = match params {
+                    Some(params) if !params.is_empty() && params.len() == args.len() => {
+                        let subst: Vec<(&'static str, R)> =
+                            params.iter().zip(args.iter()).map(|(p, a)| (*p, a.clone())).collect();
+                        rhs.substitute_vars(&subst)
+                    }
+                    _ => rhs,
+                };
+                self.walk_retained_const_at(
+                    &expanded,
+                    interner,
+                    expand_aliases,
+                    type_vars,
+                    depth + 1,
+                    ctx,
+                )
+            }
+            R::Interface(_, _) => ShapeWalk::Dynamic,
+            R::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .map(|(_, bound)| {
+                    self.walk_const_shape_at(
+                        bound,
+                        interner,
+                        expand_aliases,
+                        type_vars,
+                        depth + 1,
+                        ctx,
+                    )
+                })
+                .unwrap_or(ShapeWalk::Dynamic),
+            R::Union(members) => {
+                let walks = members
+                    .iter()
+                    .map(|m| {
+                        self.walk_retained_const_at(
+                            m,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                            ctx,
+                        )
+                    })
+                    .collect();
+                self.union_walks(walks, interner)
+            }
+            R::Optional(inner) => {
+                let inner = self.walk_retained_const_at(
+                    inner,
+                    interner,
+                    expand_aliases,
+                    type_vars,
+                    depth,
+                    ctx,
+                );
+                self.optional_walk(inner, interner)
+            }
+            R::Intersection(members) => {
+                let walks = members
+                    .iter()
+                    .map(|m| {
+                        self.walk_retained_const_at(
+                            m,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                            ctx,
+                        )
+                    })
+                    .collect();
+                self.intersection_walks(walks)
+            }
+            R::Tuple(members) => {
+                let elems = members
+                    .iter()
+                    .map(|m| {
+                        let walk = self.walk_retained_const_at(
+                            m,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                            ctx,
+                        );
+                        self.shape_walk_leaf(walk, interner)
+                    })
+                    .collect();
+                ShapeWalk::Static(interner.intern(Type::Tuple(elems)))
+            }
+            R::Literal(scalar) => {
+                ShapeWalk::Static(interner.intern(Type::Constant(scalar.clone())))
+            }
+            R::Other(text) => {
+                let s = text.trim();
+                match s {
+                    "nil" => ShapeWalk::Static(interner.intern(Type::Constant(Scalar::Nil))),
+                    "true" => ShapeWalk::Static(
+                        interner.intern(Type::Constant(Scalar::Bool(true))),
+                    ),
+                    "false" => ShapeWalk::Static(
+                        interner.intern(Type::Constant(Scalar::Bool(false))),
+                    ),
+                    "bool" => {
+                        let t = interner.intern(Type::Constant(Scalar::Bool(true)));
+                        let f = interner.intern(Type::Constant(Scalar::Bool(false)));
+                        ShapeWalk::Static(self.union_members(vec![t, f], interner))
+                    }
+                    "top" | "void" => ShapeWalk::Top,
+                    "bot" => ShapeWalk::Static(interner.intern(Type::Bottom)),
+                    "self" | "instance" => {
+                        let Some(class_name) = ctx.class_name else {
+                            return ShapeWalk::Dynamic;
+                        };
+                        let Some(class) = self
+                            .index
+                            .class_id(class_name)
+                            .or_else(|| self.source.class_id(class_name))
+                        else {
+                            return ShapeWalk::Unsupported;
+                        };
+                        if s == "self" && ctx.singleton {
+                            ShapeWalk::Static(interner.intern(Type::Singleton(class)))
+                        } else {
+                            ShapeWalk::Static(interner.intern(Type::Nominal {
+                                class,
+                                args: vec![],
+                            }))
+                        }
+                    }
+                    "untyped" | "class" => ShapeWalk::Dynamic,
+                    s if s.starts_with('^') => match self
+                        .index
+                        .class_id("Proc")
+                        .or_else(|| self.source.class_id("Proc"))
+                    {
+                        Some(class) => ShapeWalk::Static(
+                            interner.intern(Type::Nominal { class, args: vec![] }),
+                        ),
+                        None => ShapeWalk::Unsupported,
+                    },
+                    s if s.starts_with('_') => ShapeWalk::Dynamic,
+                    // Records, singletons, literals and other shapes lost in
+                    // the retained encoding are static in the reference: stop
+                    // an intersection here instead of skipping (rigor-rs#1372).
+                    _ => ShapeWalk::Unsupported,
+                }
+            }
+        }
+    }
+
+    fn shape_walk_leaf(&self, walk: ShapeWalk, interner: &mut Interner) -> TypeId {
+        match walk {
+            ShapeWalk::Static(id) => id,
+            ShapeWalk::Top => interner.top(),
+            ShapeWalk::Dynamic | ShapeWalk::Unsupported => interner.untyped(),
+        }
+    }
+
+    fn optional_walk(&self, inner: ShapeWalk, interner: &mut Interner) -> ShapeWalk {
+        match inner {
+            ShapeWalk::Top => ShapeWalk::Top,
+            ShapeWalk::Unsupported => ShapeWalk::Unsupported,
+            ShapeWalk::Dynamic => {
+                let nil = interner.intern(Type::Constant(Scalar::Nil));
+                let res = self.union_members(vec![interner.untyped(), nil], interner);
+                ShapeWalk::Static(res)
+            }
+            ShapeWalk::Static(id) => {
+                let nil = interner.intern(Type::Constant(Scalar::Nil));
+                let res = self.union_members(vec![id, nil], interner);
+                ShapeWalk::Static(res)
+            }
+        }
+    }
+
+    fn union_walks(&self, walks: Vec<ShapeWalk>, interner: &mut Interner) -> ShapeWalk {
+        if walks.iter().any(|w| matches!(w, ShapeWalk::Top)) {
+            return ShapeWalk::Top;
+        }
+        let mut ids = Vec::new();
+        let mut has_dynamic = false;
+        let mut has_unsupported = false;
+        let mut has_static = false;
+        for walk in walks {
+            match walk {
+                ShapeWalk::Top => unreachable!(),
+                ShapeWalk::Dynamic => has_dynamic = true,
+                ShapeWalk::Unsupported => has_unsupported = true,
+                ShapeWalk::Static(id) => {
+                    if matches!(interner.get(id), Type::Bottom) {
+                        continue;
+                    }
+                    has_static = true;
+                    ids.push(id);
+                }
+            }
+        }
+        if !has_static && !has_dynamic && !has_unsupported {
+            return ShapeWalk::Static(interner.intern(Type::Bottom));
+        }
+        if !has_static && !has_unsupported {
+            return ShapeWalk::Dynamic;
+        }
+        if has_dynamic || has_unsupported {
+            ids.push(interner.untyped());
+        }
+        ShapeWalk::Static(self.union_members(ids, interner))
+    }
+
+    fn intersection_walks(&self, walks: Vec<ShapeWalk>) -> ShapeWalk {
+        for walk in walks {
+            match walk {
+                ShapeWalk::Top | ShapeWalk::Dynamic => continue,
+                ShapeWalk::Static(id) => return ShapeWalk::Static(id),
+                ShapeWalk::Unsupported => return ShapeWalk::Unsupported,
+            }
+        }
+        ShapeWalk::Dynamic
+    }
+
     /// Convert one retained constant shape to a retained parameter shape for
-    /// generic alias argument substitution (the inverse of
-    /// [`Self::retained_to_const_shape`]).
+    /// generic alias argument substitution.
     fn const_shape_to_retained(
         shape: &rigor_index::RbsConstantShape,
     ) -> rigor_index::RetainedParamType {
@@ -3054,11 +3370,7 @@ impl<'i> Typer<'i> {
             S::ClassSingleton(name) => R::Other(format!("singleton({name})")),
             S::Proc => R::Other("^".to_string()),
             S::Record(_) => R::Other("{".to_string()),
-            S::Literal(scalar) => R::Other(match scalar {
-                Scalar::Nil => "nil".to_string(),
-                Scalar::Bool(false) => "false".to_string(),
-                _ => "true".to_string(),
-            }),
+            S::Literal(scalar) => R::Literal(scalar.clone()),
             S::Nil => R::Other("nil".to_string()),
             S::Bool => R::Other("bool".to_string()),
             S::SelfType => R::Other("self".to_string()),
@@ -3067,70 +3379,6 @@ impl<'i> Typer<'i> {
             S::Bot => R::Other("bot".to_string()),
             S::Unknown => R::Other("untyped".to_string()),
         }
-    }
-
-    /// Convert a retained parameter shape (an alias's stored RHS, lowered by
-    /// the index's `retained_param_type`) back into a constant/method-return
-    /// shape so alias expansion reuses the same translator walk.
-    fn retained_to_const_shape(
-        t: &rigor_index::RetainedParamType,
-    ) -> rigor_index::RbsConstantShape {
-        use rigor_index::RbsConstantShape as S;
-        use rigor_index::RetainedParamType as R;
-        match t {
-            R::ClassInstance(name, args) => {
-                S::ClassInstance(name, args.iter().map(Self::retained_to_const_shape).collect())
-            }
-            R::Alias(name, args) => {
-                S::Alias(name, args.iter().map(Self::retained_to_const_shape).collect())
-            }
-            R::Variable(name) => S::Variable(name),
-            R::Union(items) => {
-                S::Union(items.iter().map(Self::retained_to_const_shape).collect())
-            }
-            R::Optional(inner) => {
-                S::Optional(Box::new(Self::retained_to_const_shape(inner)))
-            }
-            R::Intersection(items) => S::Intersection(
-                items.iter().map(Self::retained_to_const_shape).collect(),
-            ),
-            R::Tuple(items) => {
-                S::Tuple(items.iter().map(Self::retained_to_const_shape).collect())
-            }
-            R::Interface(_, _) => S::Unknown,
-            R::Other(text) => match text.trim() {
-                "nil" => S::Nil,
-                "true" => S::Literal(Scalar::Bool(true)),
-                "false" => S::Literal(Scalar::Bool(false)),
-                "bool" => S::Bool,
-                "top" | "void" => S::Top,
-                "bot" => S::Bot,
-                "self" => S::SelfType,
-                "instance" => S::InstanceType,
-                "untyped" | "class" => S::Unknown,
-                s if s.starts_with('^') => S::Proc,
-                s if s.starts_with('_') => S::Unknown,
-                _ => S::Unknown,
-            },
-        }
-    }
-
-    /// A `RbsConstantShape` in an ARGUMENT / ELEMENT / MEMBER position: a
-    /// shape the translator cannot pin degrades to `untyped`
-    /// (`Dynamic[top]`) rather than deleting the SIBLING precision — the
-    /// same rule [`RbsReturnShape::Unknown`] documents.
-    ///
-    /// [`RbsReturnShape::Unknown`]: rigor_index::RbsReturnShape::Unknown
-    fn intern_const_shape_leaf(
-        &self,
-        shape: &rigor_index::RbsConstantShape,
-        interner: &mut Interner,
-        expand_aliases: bool,
-        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
-        depth: usize,
-    ) -> TypeId {
-        self.intern_const_shape_at(shape, interner, expand_aliases, type_vars, depth)
-            .unwrap_or_else(|| interner.untyped())
     }
 
     /// Intern one RBS return-shape descriptor (`rigor_index::RbsReturnShape`)
@@ -3234,6 +3482,89 @@ impl<'i> Typer<'i> {
             }
             None => interner.untyped(),
         }
+    }
+
+    /// rigor-rs#1353 — port of the reference `try_meta_introspection` `:class`
+    /// arm (`meta_class` + `constant_metaclass`,
+    /// `method_dispatcher.rb:1347-1372, 1805-1820`). It runs in
+    /// `dispatch_precise_tiers` ahead of ConstantFolding / ShapeDispatch / RBS
+    /// dispatch and user-method inference, so the port consults it before its
+    /// own later tiers.
+    ///
+    /// - `Nominal[C]` answers `Singleton[C]`, except an RBS module (an
+    ///   instance's class is some includer, never the module itself) which
+    ///   answers `Dynamic[Class]` like the #1342 `self.class` path.
+    /// - `Constant` answers the singleton for the reference's eight
+    ///   `CONSTANT_METACLASSES` classes only. The Rust `Scalar` set maps
+    ///   exactly onto those eight (Integer/Float/String/Symbol/Range/
+    ///   TrueClass/FalseClass/NilClass); Rational/Regexp/Array/Hash constants
+    ///   are not in that list and are not represented as `Constant` here.
+    /// - Every other carrier (Tuple, HashShape, Refined, IntegerRange, Union,
+    ///   Singleton, Dynamic, …) declines and keeps the later tiers.
+    ///
+    /// The singleton id prefers the source registry's id so the existing
+    /// Singleton witnesses and renderers (`source.class_name_for_id`) can
+    /// round-trip it; a core-range id is the fallback.
+    pub(crate) fn meta_class_type(
+        &self,
+        recv_ty: TypeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match interner.get(recv_ty) {
+            Type::Nominal { class, .. } => {
+                let class = *class;
+                let name = self
+                    .index
+                    .class_name_for_id(class)
+                    .or_else(|| self.source.class_name_for_id(class));
+                if name.is_some_and(|name| self.index.is_qualified_module(name)) {
+                    return Some(self.dynamic_class_nominal(interner));
+                }
+                let singleton = name
+                    .and_then(|name| self.source.class_id(name))
+                    .unwrap_or(class);
+                Some(interner.intern(Type::Singleton(singleton)))
+            }
+            Type::Constant(scalar) => {
+                let name = crate::folding::scalar_class(scalar);
+                let class = self
+                    .source
+                    .class_id(name)
+                    .or_else(|| self.index.class_id(name))?;
+                Some(interner.intern(Type::Singleton(class)))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::meta_class_type`] at a call site: the flat `TypeEnv` can keep a
+    /// stale single literal for a local whose reference type is a union
+    /// (`x = 1; x = 'a' if cond`), so for value-rooted receivers consult the
+    /// syntactic reach first. The reference's `meta_class` matches only a
+    /// `Nominal` or `Constant`, never a `Union` or `Dynamic`; declining here
+    /// lets the later tiers answer the union the way the reference does.
+    pub(crate) fn meta_class_call_type(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        recv_ty: TypeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let ty = self.meta_class_type(recv_ty, interner)?;
+        if matches!(
+            ast.get(receiver),
+            Node::LocalVariableRead { .. }
+                | Node::VariableRead { .. }
+                | Node::ConstantRead { .. }
+                | Node::If { .. }
+                | Node::Case { .. }
+        ) {
+            let reach = self.arg_reach(ast, receiver);
+            if reach.multi || reach.untyped {
+                return None;
+            }
+        }
+        Some(ty)
     }
 
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a
@@ -4246,6 +4577,7 @@ impl<'i> Typer<'i> {
             let arg_classes = self.rbs_arg_classes(ast, args, env, interner);
             let arg_refs: Option<Vec<&str>> =
                 arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            let arg_binding_permitted = self.arg_binding_permitted(&qual, method, kind);
             if let Some(answer) = self.source.implicit_self_answer_for_call(
                 self.index,
                 &qual,
@@ -4254,6 +4586,7 @@ impl<'i> Typer<'i> {
                 arg_count,
                 has_block,
                 arg_refs.as_deref(),
+                arg_binding_permitted,
             ) {
                 return Some(match answer {
                     crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
@@ -4917,4 +5250,25 @@ fn type_is_interner_free(ty: &Type, interner: &Interner) -> bool {
         ),
         _ => false,
     }
+}
+
+
+/// One step of the infer-side RBS shape walk (rigor-rs#1372): `Static` carries
+/// the interned carrier (even a `Dynamic[top]` carrier that the reference's
+/// union kept static, such as `untyped?`), `Unsupported` is a static carrier
+/// the port cannot name (an intersection stops there), and `Dynamic`/`Top`
+/// are the reference translator's two skipped members.
+#[derive(Clone, Copy)]
+enum ShapeWalk {
+    Static(TypeId),
+    Unsupported,
+    Dynamic,
+    Top,
+}
+
+/// The `self`/`instance` context the method-return translator carries.
+#[derive(Clone, Copy)]
+struct ConstShapeContext<'a> {
+    class_name: Option<&'a str>,
+    singleton: bool,
 }

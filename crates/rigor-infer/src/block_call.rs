@@ -12,7 +12,7 @@ use rigor_parse::{BlockParamKind, JumpKind, LoweredAst, Node, NodeId, Statements
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
 use crate::reach_index::FoldWrite;
-use crate::{shape_key_to_scalar, TypeEnv, Typer};
+use crate::{shape_key_to_scalar, DefKind, TypeEnv, Typer};
 
 /// rigor-rs#140 (upstream rigor#1105): the `(owner, method)` catalogue of
 /// callees that invoke a literal block EXACTLY ONCE, immediately, and before
@@ -172,6 +172,7 @@ impl<'i> Typer<'i> {
             {
                 let inner = self.block_call_result(
                     ast,
+                    receiver,
                     method,
                     block_body,
                     block_span,
@@ -189,6 +190,7 @@ impl<'i> Typer<'i> {
         }
         self.block_call_result(
             ast,
+            receiver,
             method,
             block_body,
             block_span,
@@ -209,6 +211,7 @@ impl<'i> Typer<'i> {
     fn block_call_result(
         &self,
         ast: &LoweredAst,
+        receiver: NodeId,
         method: &str,
         block_body: &[NodeId],
         block_span: Option<rigor_parse::Span>,
@@ -220,6 +223,14 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
+        // rigor-rs#1353: the reference's `meta_class` runs for block calls too
+        // (the precise tiers precede block-overload RBS selection), so
+        // `1.class { }.zork` witnesses `singleton(Integer)`.
+        if method == "class" {
+            if let Some(ty) = self.meta_class_call_type(ast, receiver, recv_ty, interner) {
+                return ty;
+            }
+        }
         // rigor-rs#293 — `block_call_fallback` (`no_match_fallback.rb`,
         // upstream #2429): a block call that NO overload of the method admits
         // by positional count (the collapsed envelope `call.wrong-arity`
@@ -285,6 +296,8 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
+            let arg_binding_permitted =
+                self.arg_binding_permitted(class_name, method, DefKind::Instance);
             if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
                 .source
                 .rbs_instance_answer_for_call_with_receiver_args(
@@ -297,6 +310,7 @@ impl<'i> Typer<'i> {
                     true,
                     arg_classes,
                     &receiver_type_args,
+                    arg_binding_permitted,
                 )
             {
                 result = Some(self.intern_rbs_concrete_return(ret, interner));
