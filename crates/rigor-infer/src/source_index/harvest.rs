@@ -537,6 +537,11 @@ impl SourceIndex {
             idx.nil_singleton_defs.extend(facts.nil_singleton_defs.iter().cloned());
             idx.nil_singleton_definers.extend(facts.nil_singleton_definers.iter().cloned());
             idx.self_extends.extend(facts.self_extends.iter().cloned());
+            for (owners, names) in &facts.singleton_mixins {
+                if owners == names && !owners.is_empty() {
+                    idx.singleton_self_edges.insert(owners.join("::"));
+                }
+            }
             for (owner, names) in &facts.single_forwardable {
                 let entry = idx
                     .singleton_methods
@@ -692,7 +697,7 @@ impl SourceIndex {
         // singleton surface — the reference's `fold_extends_into_singleton_tables`
         // copies the instance def-nodes onto the singleton `discovered_methods`.
         // This is what `arg_binding_permitted`'s source guard reads.
-        for owner in &idx.self_extends {
+        for owner in &idx.singleton_self_edges {
             if let Some(defs) = union_def_names.get(owner) {
                 idx.singleton_methods
                     .entry(owner.clone())

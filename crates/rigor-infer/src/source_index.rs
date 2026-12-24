@@ -629,6 +629,13 @@ pub struct SourceIndex {
     pub(crate) nil_singleton_defs: HashSet<String>,
     pub(crate) nil_singleton_definers: HashSet<String>,
     pub(crate) self_extends: HashSet<String>,
+    /// Owners with a precise reference self-extend edge — a bare
+    /// `module_function` / `extend self` reached by the reference's
+    /// `walk_class_extends` reading (rigor-rs#1381). Unlike [`Self::self_extends`],
+    /// this excludes a call inside an ordinary block / lambda / receiverless
+    /// `tap`, so the source-definition guard sees the same singleton methods
+    /// the reference's `discovered_methods` extends fold does.
+    pub(crate) singleton_self_edges: HashSet<String>,
     toplevel_defs: HashSet<String>,
     /// ADR-0038 interprocedural literal-tail fold: `(qualified owner, method,
     /// kind) -> folded scalar literal`. Populated in Pass 4 of [`build_project`]

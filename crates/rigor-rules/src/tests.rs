@@ -12435,3 +12435,25 @@ module MF; module_function def m(x) = x; end; x = MF.m(nil); puts 1 if x
         ]
     );
 }
+
+/// rigor-rs#1381 follow-up rows: an intersection first member `Comparable`
+/// stays truthy in a ternary arm and chains through `nil?` to the constant
+/// `false` the reference folds.
+#[test]
+fn intersection_ternary_and_nil_chain_1381() {
+    let sig = "class S\n  def self.s: () -> (Comparable & String)\nend\n";
+    let src = b"y = S.s ? 1 : nil; y.succ\nS.s.nil?.nope\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> = run_with_project_sig("1381-s", sig, src)
+        .into_iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            2,
+            "undefined method `nope' for false".to_string()
+        )]
+    );
+}

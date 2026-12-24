@@ -2327,9 +2327,19 @@ impl<'i> Typer<'i> {
         }
         // rigor-rs#1381: a plain return whose static type the port cannot
         // intern (`Comparable`, an alias record, `self`, a proc, an
-        // intersection) still carries the reference's truthiness. Consult the
-        // concrete/truthiness singleton twin; the flat path above already
-        // handled every internable class and nilable decline.
+        // intersection) still carries the reference's truthiness. Keep the
+        // legacy short-key flat tier's answer ahead of this fallback: the
+        // extends/inheritance tests rely on that slot (which resolves a
+        // different owner than the qualified overload walk in some chains).
+        if let Some(ret) = self
+            .index
+            .singleton_method_return(qualified, method)
+            .or_else(|| self.index.singleton_method_return_block_free(qualified, method))
+        {
+            if self.index.class_id(ret).or_else(|| self.source.class_id(ret)).is_some() {
+                return None;
+            }
+        }
         let arg_classes = arg_count.and_then(|n| {
             (args.len() == n)
                 .then(|| self.rbs_arg_classes(ast, args, env, interner))
