@@ -5646,9 +5646,15 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&'static str> {
+        let (&self_key, _) = self.qualified.get_key_value(qname)?;
         let chain = self.qualified_singleton_chain_prefix(qname);
         for anc in chain {
             if let Some(entry) = self.qualified.get(anc) {
+                if entry.singleton_unbuildable
+                    && (!entry.singleton_def_nil || anc == self_key)
+                {
+                    return None;
+                }
                 if entry.singleton_methods.contains_key(method) {
                     let ret = entry.singleton_block_free_returns.get(method).copied()?;
                     return if ret == SELF_RETURN {
@@ -6089,10 +6095,13 @@ impl CoreData {
             memo: &mut HashMap<&'static str, BuildStatus>,
             stack: &mut HashSet<&'static str>,
         ) -> BuildStatus {
-            if tracking.alias_failed_instance.contains(qual) {
+            let hard = hard_instance_status_at(data, qual, tracking, memo, stack);
+            if matches!(hard, BuildStatus::Builds)
+                && tracking.alias_failed_instance.contains(qual)
+            {
                 return BuildStatus::Unsupported;
             }
-            hard_instance_status_at(data, qual, tracking, memo, stack)
+            hard
         }
 
         fn hard_instance_status_at(
@@ -6220,10 +6229,13 @@ impl CoreData {
             tracking: &DefinitionTracking,
             memo: &mut HashMap<&'static str, BuildStatus>,
         ) -> BuildStatus {
-            if tracking.alias_failed_singleton.contains(qual) {
+            let hard = hard_singleton_status_at(data, qual, tracking, memo);
+            if matches!(hard, BuildStatus::Builds)
+                && tracking.alias_failed_singleton.contains(qual)
+            {
                 return BuildStatus::Unsupported;
             }
-            hard_singleton_status_at(data, qual, tracking, memo)
+            hard
         }
 
         fn hard_singleton_status_at(
@@ -10872,7 +10884,12 @@ impl Builder {
             }
             if !entry.is_module {
                 if qual == "BasicObject" {
-                    if self.build_instance_methods_contains("Class", old, interface_memo, seen) {
+                    if self.build_instance_methods_contains(
+                        "Class",
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    ) {
                         return true;
                     }
                 } else {
@@ -10893,7 +10910,12 @@ impl Builder {
                         return true;
                     }
                 }
-            } else if self.build_instance_methods_contains("Module", old, interface_memo, seen) {
+            } else if self.build_instance_methods_contains(
+                "Module",
+                old,
+                interface_memo,
+                &mut HashSet::new(),
+            ) {
                 return true;
             }
             for (w, ctx) in &entry.extends_written {

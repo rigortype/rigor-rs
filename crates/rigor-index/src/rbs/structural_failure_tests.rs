@@ -2880,3 +2880,65 @@ fn failed_singleton_returns_stay_declined() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// rigor-rs#1278 + #1320 merge: a reopened core module can fail on BOTH an
+/// unknown alias original and an unresolved member type. Its own facts stay
+/// the exact `NoTypeFoundError` (not unclassified), and an includer that
+/// supplies the alias original still builds through the soft module.
+#[test]
+fn alias_failure_and_unresolved_type_module_serves_includer() {
+    let (idx, dir) = load(
+        "alias_and_unresolved_module",
+        "module Enumerable[unchecked out Elem]\n  alias ya inspect\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Enumerable", "zork"), "module instance must decline");
+    assert!(idx.class_has_singleton_method("Enumerable", "zork"), "module singleton must decline");
+    assert!(
+        !idx.class_has_method("Array", "zork"),
+        "Array must witness absence through the soft module"
+    );
+    assert!(idx.class_has_method("Array", "ya"), "Array keeps the rescued alias name");
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let f = facts.failures.get("Enumerable").expect("Enumerable failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    assert!(!facts.failures.contains_key("Array"), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1278 round 2: a singleton alias whose original is an
+/// `Object` / `Kernel` instance method (`alias self.say self.puts`) still
+/// builds; the singleton surface walk must not stop at the already-visited
+/// `Object` in the singleton superclass chain.
+#[test]
+fn singleton_alias_to_object_kernel_method_still_builds() {
+    let (idx, dir) = load(
+        "singleton_alias_puts",
+        "class CA\n  alias self.say self.puts\n  def self.sfoo: () -> String\nend\n",
+    );
+    assert!(
+        !idx.class_has_singleton_method("CA", "zork"),
+        "CA singleton must build and witness absence"
+    );
+    assert!(idx.class_has_singleton_method("CA", "say"), "alias name present");
+    assert_eq!(idx.singleton_method_return("CA", "sfoo"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "singleton_alias_file_dup",
+        "class File\n  alias self.copy self.dup\nend\n",
+    );
+    assert!(!idx.class_has_singleton_method("File", "zork"));
+    assert_eq!(idx.singleton_method_return("File", "basename"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "singleton_alias_time_method",
+        "class Time\n  alias self.x self.method\nend\n",
+    );
+    assert!(!idx.class_has_singleton_method("Time", "zork"));
+    assert_eq!(idx.singleton_method_return("Time", "now"), Some("Time"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
