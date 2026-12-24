@@ -11308,6 +11308,25 @@ fn singleton_inherited_base_instance_methods_1383() {
         ),
         vec![]
     );
+    // A top-level project-sig CLASS whose leaf collides with a nested stdlib
+    // MODULE (`Digest::Instance`, `AST::Processor::Mixin`) must still read
+    // `Class#new`, not the module base chain (snapshot fixtures 70 and 177).
+    assert_eq!(
+        rows(
+            "1383-nested-module-leaf-instance",
+            "class Instance\n  def clusters: () -> Array[untyped]\nend\n",
+            "Instance.new\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-nested-module-leaf-mixin",
+            "class Mixin\n  def take: (Integer b) -> void\nend\n",
+            "Mixin.new.take(1)\n"
+        ),
+        vec![]
+    );
 
     // Source definitions on a source-only class win over the base RBS answer;
     // an RBS-known class keeps the reference's RBS dispatch answer.
