@@ -1,0 +1,12 @@
+{
+  "fixture": "harness/corpus/192_pre_publish_dead_set.rb",
+  "diagnostics": [
+    {
+      "rule": "flow.always-truthy-condition",
+      "line": 26,
+      "column": 6,
+      "severity": "warning",
+      "message": "condition is always truthy (the surrounding flow proves it folds to a constant)"
+    }
+  ]
+}

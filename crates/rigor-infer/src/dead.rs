@@ -148,6 +148,10 @@ pub(crate) struct DeadPositions {
     /// region RUNS — its writes reach reads inside it and die with it at the
     /// join.
     dropped_override: Option<Vec<Span>>,
+    /// Whether the lowering's carrier spans are in view. `false` only on the
+    /// empty accumulator a re-entrant fold reads before the scan's first
+    /// publish: every carrier table reads as empty there.
+    carriers: bool,
     /// The spans of the compound attribute writes (`Node::AttrWrite`,
     /// `h.default ||= 0`) inside a `locals_only` argument. At v0.4.7 only
     /// these keep their drop off the post-join scope; a mutator CALL there
@@ -161,6 +165,9 @@ impl DeadPositions {
     /// `if`/`case`/`in`/rescue-clause arm or an exiting `and`/`or` right
     /// side.
     fn dropped<'a>(&'a self, ast: &'a LoweredAst) -> &'a [Span] {
+        if !self.carriers {
+            return &[];
+        }
         self.dropped_override
             .as_deref()
             .unwrap_or_else(|| ast.discarded_spans())
@@ -235,7 +242,7 @@ impl DeadPositions {
         // (`while c; for i; break (h = {}); end; h.f; end`) does see the
         // landed scope. A `while`/`until` `break` argument's rebind
         // still reaches in-body reads — its fixpoint replays it.
-        let bare = ast.bare_locals_only_spans();
+        let bare: &[Span] = if self.carriers { ast.bare_locals_only_spans() } else { &[] };
         if bare.iter().any(|&b| contains(b, write))
             // The argument's own evaluated scope is exempt, not ANY
             // bare span — a sibling `break` argument reads the body's
@@ -263,7 +270,8 @@ impl DeadPositions {
         // The owning carrier is the SMALLEST iterated body holding the
         // write — the block body itself; a read later in an OUTER
         // loop's body still sees the landed scope.
-        if ast.block_break_locals_only_spans().iter().any(|&b| contains(b, write))
+        if self.carriers
+            && ast.block_break_locals_only_spans().iter().any(|&b| contains(b, write))
             && ast
                 .iterated_body_spans()
                 .iter()
@@ -304,6 +312,9 @@ impl DeadPositions {
         use_: Span,
         scanned: bool,
     ) -> bool {
+        if !self.carriers {
+            return self.write_reaches(ast, write, use_);
+        }
         let iterated = ast.iterated_body_spans();
         // A write inside a `locals_only` `break` argument lands on the
         // argument's discarded scope — for a SCANNED method the
@@ -371,7 +382,7 @@ impl DeadPositions {
     /// region — for the keep-the-mark question the folded-arm retain asks
     /// before any use site is known.
     pub(crate) fn inside_iterated(&self, ast: &LoweredAst, span: Span) -> bool {
-        ast.iterated_body_spans().iter().any(|&b| contains(b, span))
+        self.carriers && ast.iterated_body_spans().iter().any(|&b| contains(b, span))
     }
 
     /// Whether `span` sits inside a folded-dead arm — for questions with no
@@ -572,6 +583,7 @@ impl<'i> Typer<'i> {
         }
         let mut dead = DeadPositions {
             dropped_override: self.typed_discarded_spans(ast),
+            carriers: true,
             ..Default::default()
         };
         let locals_only = ast.locals_only_spans();
