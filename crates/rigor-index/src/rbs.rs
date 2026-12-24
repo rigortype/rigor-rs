@@ -4718,6 +4718,119 @@ impl CoreData {
         }
     }
 
+    /// The SINGLETON twin of
+    /// [`Self::concrete_instance_return_for_call_with_receiver_args_and_binding`]
+    /// (rigor-rs#1381): a project-sig class object's RBS return, exact when the
+    /// port can name it and otherwise its truthiness (`Comparable`, an
+    /// intersection, a record alias, `self`, ...). Gated to project-sig
+    /// classes so core singleton block/implicit-self dispatch keeps its
+    /// existing path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn concrete_singleton_return_for_call_with_receiver_args_and_binding(
+        &self,
+        class_name: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+        arg_binding_permitted: bool,
+    ) -> Option<RbsConcreteReturn> {
+        if !self.is_project_sig_class(class_name)
+            && !self.is_qualified_project_sig_class(class_name)
+        {
+            return None;
+        }
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        let overloads = self.qualified_singleton_method_overloads(class_name, method)?;
+        if overloads.iter().any(|ov| ov.return_override) {
+            return None;
+        }
+        let mut agreed: Option<RbsConcreteReturn> = None;
+        let mut exact = true;
+        for ov in &overloads {
+            let vars = self.shape_type_vars(
+                class_name,
+                receiver_type_args,
+                Some(ov),
+                arg_classes,
+                arg_binding_permitted,
+            );
+            let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
+                match self.shape_concrete_depth(&ov.return_shape, 0, &vars) {
+                    RbsConcreteShape::Concrete(ret) => Some(ret),
+                    _ => None,
+                }
+            } else {
+                match &ov.return_shape {
+                    RbsConstantShape::ClassInstance(name, _) => {
+                        if !self.qualified.contains_key(name)
+                            && !self.classes.contains_key(name)
+                        {
+                            None
+                        } else {
+                            Some(RbsConcreteReturn::Class(name))
+                        }
+                    }
+                    RbsConstantShape::Literal(scalar) => {
+                        Some(RbsConcreteReturn::Literal(scalar.clone()))
+                    }
+                    RbsConstantShape::Bool => Some(RbsConcreteReturn::Bool),
+                    RbsConstantShape::Nil => Some(RbsConcreteReturn::Literal(
+                        rigor_types::Scalar::Nil,
+                    )),
+                    _ => None,
+                }
+            };
+            let Some(this) = this else {
+                exact = false;
+                break;
+            };
+            match &agreed {
+                Some(prev) if *prev != this => {
+                    exact = false;
+                    break;
+                }
+                Some(_) => {}
+                None => agreed = Some(this),
+            }
+        }
+        if exact {
+            if let Some(answer) = agreed {
+                return Some(answer);
+            }
+        }
+        let selected = self.select_overloads_for_shape(
+            class_name,
+            &overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+        );
+        let mut truth: Option<bool> = None;
+        for ov in selected {
+            let vars = self.shape_type_vars(
+                class_name,
+                receiver_type_args,
+                Some(ov),
+                arg_classes,
+                arg_binding_permitted,
+            );
+            let t = self.shape_truthiness(&ov.return_shape, &vars)?;
+            match truth {
+                Some(prev) if prev != t => return None,
+                _ => truth = Some(t),
+            }
+        }
+        match truth {
+            Some(true) => Some(RbsConcreteReturn::Truthy),
+            Some(false) => Some(RbsConcreteReturn::Falsey),
+            None => None,
+        }
+    }
+
     /// Whether an overload return shape needs the alias/type-variable-aware
     /// exact walk: a return mentioning a type variable (generic class/method
     /// return, rigor-rs#1351) or a top-level union that reaches an alias
@@ -8741,9 +8854,7 @@ impl CoreData {
     /// alias (`type a = a`) is retained without any risk of a build-time loop.
     pub fn resolve_type_alias(&self, name: &str) -> Option<&RetainedParamType> {
         let key = name.strip_prefix("::").unwrap_or(name);
-        self.type_alias_defs
-            .get(key)
-            .or_else(|| self.type_alias_defs.get(key.rsplit("::").next().unwrap_or(key)))
+        self.type_alias_defs.get(key)
     }
 
     /// The declared type-parameter names of a `type` alias (`type range[T] =
@@ -8753,10 +8864,7 @@ impl CoreData {
     /// the translated-describe label applies before rendering the expansion.
     pub fn type_alias_params(&self, name: &str) -> Option<&[&'static str]> {
         let key = name.strip_prefix("::").unwrap_or(name);
-        self.type_alias_params
-            .get(key)
-            .or_else(|| self.type_alias_params.get(key.rsplit("::").next().unwrap_or(key)))
-            .map(|v| v.as_slice())
+        self.type_alias_params.get(key).map(|v| v.as_slice())
     }
 
     /// The method names required by an `interface`, flattened over its included
@@ -10888,10 +10996,6 @@ struct Builder {
     /// ATM substrate (Slice 1): global `type` alias defs, folded from every
     /// top-level AND nested `type X = ...` declaration. First write wins.
     type_alias_defs: HashMap<&'static str, RetainedParamType>,
-    /// Leaf-name keys in [`Self::type_alias_defs`] that are only a
-    /// namespaced alias's fallback (not a genuine top-level declaration), so
-    /// a real declaration at that key replaces the fallback (rigor-rs#1372).
-    type_alias_leaf_fallbacks: HashSet<&'static str>,
     /// ATM substrate: global `type` alias declared type-parameter names
     /// (`type range[T] = ...` ⇒ `"range" → ["T"]`), parallel to
     /// `type_alias_defs` — the substitution names for a generic alias use site.
@@ -13402,9 +13506,9 @@ impl Builder {
         enclosing: &[&'static str],
         ctx: Option<&FileSigCtx>,
     ) {
-        let Some(name) = type_name_str(&ta.name()) else {
+        if type_name_str(&ta.name()).is_none() {
             return;
-        };
+        }
         self.known_type_names.insert(qualified_name(enclosing, &ta.name()));
         // The alias's declared type params (`type range[T] = Range[T] | _Range[T]`)
         // are retained so a USE site `range[int]` can substitute positionally —
@@ -13422,36 +13526,14 @@ impl Builder {
             })
             .collect();
         let rhs = retained_param_type(&ta.type_(), code, ctx, enclosing, self);
-        // rigor-rs#811: key by the QUALIFIED decl name AND (when distinct, and
-        // still vacant) the leaf — a use site retained as the resolved
-        // `Outer::foo` hits the qualified key; an unresolved `foo` keeps the
-        // leaf behaviour every earlier lookup relied on.
+        // rigor-rs#811/#1381: key ONLY by the QUALIFIED decl name. A use site
+        // retains its lexically resolved name (`App::foo`), so exact lookup is
+        // enough; a namespaced alias must NOT acquire a leaf fallback the
+        // reference's `env.type_alias_decls` would never resolve outside its
+        // namespace.
         let qual = qualified_name(enclosing, &ta.name());
-        if qual == name {
-            // A genuine declaration at this leaf replaces a namespaced
-            // fallback under the same key; otherwise first write wins.
-            if self.type_alias_leaf_fallbacks.remove(name) {
-                self.type_alias_defs.insert(name, rhs.clone());
-                self.type_alias_params.insert(name, params.clone());
-            } else {
-                self.type_alias_defs.entry(name).or_insert(rhs.clone());
-                self.type_alias_params
-                    .entry(name)
-                    .or_insert_with(|| params.clone());
-            }
-        } else {
-            self.type_alias_defs.entry(qual).or_insert(rhs.clone());
-            self.type_alias_params
-                .entry(qual)
-                .or_insert_with(|| params.clone());
-            // A leaf fallback never displaces a genuine declaration; the
-            // first namespaced alias claiming a free leaf keeps it.
-            if !self.type_alias_defs.contains_key(name) {
-                self.type_alias_defs.insert(name, rhs);
-                self.type_alias_params.insert(name, params);
-                self.type_alias_leaf_fallbacks.insert(name);
-            }
-        }
+        self.type_alias_defs.entry(qual).or_insert(rhs);
+        self.type_alias_params.entry(qual).or_insert(params);
     }
 
     /// Fold one `interface _X ... end` into the global raw map (ATM
@@ -15375,6 +15457,14 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         &'static str,
         SignatureNode<'static>,
     )> = Vec::new();
+    // rigor-rs#1381: the reference adds project signatures file-by-file in
+    // sorted order and drops a whole file whose `type` alias duplicates an
+    // already-loaded declaration (`RBS::DuplicatedDeclarationError` in
+    // `add_project_parsed_decls`). Track the accepted alias names so a later
+    // file is skipped whole — its other declarations (a class, a method) must
+    // not survive either, matching the reference in both file orders.
+    let mut seen_aliases: HashSet<&'static str> =
+        builder.type_alias_defs.keys().copied().collect();
     for (abs, phase) in files {
         let Ok(code) = std::fs::read_to_string(&abs) else {
             // A directory named `*.rbs` or a dangling link is skipped upstream
@@ -15395,6 +15485,16 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         let code: &'static str = intern(&code);
         match parse(code) {
             Ok(sig) => {
+                let mut file_aliases: Vec<&'static str> = Vec::new();
+                collect_type_alias_names(sig.declarations(), &[], &mut file_aliases);
+                let mut local: HashSet<&'static str> = HashSet::new();
+                if file_aliases
+                    .iter()
+                    .any(|a| seen_aliases.contains(a) || !local.insert(*a))
+                {
+                    continue;
+                }
+                seen_aliases.extend(file_aliases);
                 // Every declaration name contributes to `known_type_names`
                 // — the set `use Foo::*` expands against (and the missing-type
                 // scan's declared set). `ingest_sig` re-records them on the
@@ -15452,6 +15552,59 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
             builder.conformance.block();
         }
         builder.conformance.set_origin(None);
+    }
+}
+
+/// Every qualified `type` alias name `decls` declares (nested members
+/// included), in source order. Feeds the project-sig duplicate-alias gate
+/// (rigor-rs#1381).
+fn collect_type_alias_names<'a>(
+    decls: ruby_rbs::node::NodeList<'a>,
+    enclosing: &[&'static str],
+    out: &mut Vec<&'static str>,
+) {
+    for decl in decls.iter() {
+        match decl {
+            Node::Class(c) => {
+                let qual = qualified_name(enclosing, &c.name());
+                let mut inner = enclosing.to_vec();
+                inner.push(qual);
+                collect_type_alias_names_inner(c.members().iter(), &inner, out);
+            }
+            Node::Module(m) => {
+                let qual = qualified_name(enclosing, &m.name());
+                let mut inner = enclosing.to_vec();
+                inner.push(qual);
+                collect_type_alias_names_inner(m.members().iter(), &inner, out);
+            }
+            Node::TypeAlias(ta) => out.push(qualified_name(enclosing, &ta.name())),
+            _ => {}
+        }
+    }
+}
+
+fn collect_type_alias_names_inner<'a>(
+    decls: impl Iterator<Item = Node<'a>>,
+    enclosing: &[&'static str],
+    out: &mut Vec<&'static str>,
+) {
+    for decl in decls {
+        match decl {
+            Node::Class(c) => {
+                let qual = qualified_name(enclosing, &c.name());
+                let mut inner = enclosing.to_vec();
+                inner.push(qual);
+                collect_type_alias_names_inner(c.members().iter(), &inner, out);
+            }
+            Node::Module(m) => {
+                let qual = qualified_name(enclosing, &m.name());
+                let mut inner = enclosing.to_vec();
+                inner.push(qual);
+                collect_type_alias_names_inner(m.members().iter(), &inner, out);
+            }
+            Node::TypeAlias(ta) => out.push(qualified_name(enclosing, &ta.name())),
+            _ => {}
+        }
     }
 }
 
