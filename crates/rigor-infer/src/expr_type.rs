@@ -3236,6 +3236,89 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// rigor-rs#1353 — port of the reference `try_meta_introspection` `:class`
+    /// arm (`meta_class` + `constant_metaclass`,
+    /// `method_dispatcher.rb:1347-1372, 1805-1820`). It runs in
+    /// `dispatch_precise_tiers` ahead of ConstantFolding / ShapeDispatch / RBS
+    /// dispatch and user-method inference, so the port consults it before its
+    /// own later tiers.
+    ///
+    /// - `Nominal[C]` answers `Singleton[C]`, except an RBS module (an
+    ///   instance's class is some includer, never the module itself) which
+    ///   answers `Dynamic[Class]` like the #1342 `self.class` path.
+    /// - `Constant` answers the singleton for the reference's eight
+    ///   `CONSTANT_METACLASSES` classes only. The Rust `Scalar` set maps
+    ///   exactly onto those eight (Integer/Float/String/Symbol/Range/
+    ///   TrueClass/FalseClass/NilClass); Rational/Regexp/Array/Hash constants
+    ///   are not in that list and are not represented as `Constant` here.
+    /// - Every other carrier (Tuple, HashShape, Refined, IntegerRange, Union,
+    ///   Singleton, Dynamic, …) declines and keeps the later tiers.
+    ///
+    /// The singleton id prefers the source registry's id so the existing
+    /// Singleton witnesses and renderers (`source.class_name_for_id`) can
+    /// round-trip it; a core-range id is the fallback.
+    pub(crate) fn meta_class_type(
+        &self,
+        recv_ty: TypeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match interner.get(recv_ty) {
+            Type::Nominal { class, .. } => {
+                let class = *class;
+                let name = self
+                    .index
+                    .class_name_for_id(class)
+                    .or_else(|| self.source.class_name_for_id(class));
+                if name.is_some_and(|name| self.index.is_qualified_module(name)) {
+                    return Some(self.dynamic_class_nominal(interner));
+                }
+                let singleton = name
+                    .and_then(|name| self.source.class_id(name))
+                    .unwrap_or(class);
+                Some(interner.intern(Type::Singleton(singleton)))
+            }
+            Type::Constant(scalar) => {
+                let name = crate::folding::scalar_class(scalar);
+                let class = self
+                    .source
+                    .class_id(name)
+                    .or_else(|| self.index.class_id(name))?;
+                Some(interner.intern(Type::Singleton(class)))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::meta_class_type`] at a call site: the flat `TypeEnv` can keep a
+    /// stale single literal for a local whose reference type is a union
+    /// (`x = 1; x = 'a' if cond`), so for value-rooted receivers consult the
+    /// syntactic reach first. The reference's `meta_class` matches only a
+    /// `Nominal` or `Constant`, never a `Union` or `Dynamic`; declining here
+    /// lets the later tiers answer the union the way the reference does.
+    pub(crate) fn meta_class_call_type(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        recv_ty: TypeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let ty = self.meta_class_type(recv_ty, interner)?;
+        if matches!(
+            ast.get(receiver),
+            Node::LocalVariableRead { .. }
+                | Node::VariableRead { .. }
+                | Node::ConstantRead { .. }
+                | Node::If { .. }
+                | Node::Case { .. }
+        ) {
+            let reach = self.arg_reach(ast, receiver);
+            if reach.multi || reach.untyped {
+                return None;
+            }
+        }
+        Some(ty)
+    }
+
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a
     /// [`Type::Tuple`] of interned element shapes. See [`Self::intern_rbs_shape`].
     pub(crate) fn intern_rbs_tuple(

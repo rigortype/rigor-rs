@@ -87,7 +87,11 @@ fn check_void_value_use(
     let recv_ty = typer.type_of(ast, recv, &env, interner);
     // Resolve the receiver to (class name, dispatch kind).
     let (class_name, is_singleton) = if let Type::Singleton(class) = interner.get(recv_ty) {
-        match typer.source().class_name_for_id(*class) {
+        match typer
+            .source()
+            .class_name_for_id(*class)
+            .or_else(|| index.class_name_for_id(*class))
+        {
             Some(n) => (n.to_string(), true),
             None => return,
         }
