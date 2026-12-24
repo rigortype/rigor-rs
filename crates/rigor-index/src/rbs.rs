@@ -964,6 +964,11 @@ pub struct OverloadSignature {
     /// `OverloadSelector.overload_requires_block?`. A block-less call site never
     /// engages such an overload.
     pub block_required: bool,
+    /// `true` iff the overload declares ANY block clause (`{ … }` or `?{ … }`)
+    /// — the reference's `OverloadSelector.overload_has_block?`. A block-bearing
+    /// call engages only block-declaring overloads first, falling back to
+    /// block-ignorable ones when none matches.
+    pub has_block: bool,
     /// The method type's BOUNDED type parameters — `[I < _ToInt, T] (I index)`
     /// records `("I", _ToInt)` here and leaves the positional params' `I` as a
     /// raw [`RetainedParamType::Variable`]. The reference substitutes the bound
@@ -1658,6 +1663,18 @@ struct QualifiedWalk {
     on_stack: HashSet<&'static str>,
     checked: HashSet<&'static str>,
     ok: bool,
+}
+
+/// Selector-local acceptance of one overload parameter against a concrete
+/// argument class (rigor-rs#1352). `Yes` is a proven accept, `No` a proven
+/// reject, and `Maybe` a shape the port cannot decide (literals, tuples,
+/// intersections, variables, engaged rest/trailing params). A `Maybe` keeps
+/// the overload in the candidate set but prevents it from being picked alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorAcceptance {
+    Yes,
+    Maybe,
+    No,
 }
 
 impl CoreData {
@@ -4392,7 +4409,13 @@ impl CoreData {
             }
         }
         // Otherwise carry the selected overloads' truthiness (rigor-rs#1258).
-        let selected = self.select_overloads_for_shape(overloads, arg_count, has_block, arg_classes);
+        let selected = self.select_overloads_for_shape(
+            class_name,
+            overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+        );
         let mut truth: Option<bool> = None;
         for ov in selected {
             let t = self.shape_truthiness(&ov.return_shape)?;
@@ -4410,14 +4433,25 @@ impl CoreData {
 
     /// Mirror the reference `OverloadSelector`'s arity / block-shape / argument
     /// class filter enough to pick which overload(s) answer a condition
-    /// (rigor-rs#1258, #1311): a block-less call skips block-required
-    /// overloads; a block call prefers block-required overloads when the method
-    /// declares any; an arity/argument-class match picks the compatible
-    /// overloads; with no match the reference's `no_match_fallback` picks the
-    /// first non-block-required overload (else the first). An imprecise call
-    /// shape returns every overload so callers require agreement.
+    /// (rigor-rs#1258, #1311, #1352): the reference reorders by receiver
+    /// affinity, then its strict pass picks the FIRST overload whose engaged
+    /// positional params are strictly typed and accept the precise arguments;
+    /// with no strict match the gradual pass picks the first match (for precise
+    /// arguments) or every match (an imprecise argument joins them). A block
+    /// call engages block-declaring overloads first, falling back to
+    /// block-ignorable ones; with no match the reference's `no_match_fallback`
+    /// picks the first non-block-required overload (else the first).
+    ///
+    /// rigor-rs#1352 review: a single overload is returned ONLY when the pick
+    /// is proven. Passes 0 (`find_proven_overload`) and 1.5 (alias strict arms)
+    /// are not ported, and rest/trailing param types are not retained, so an
+    /// unproven pick (undecidable param shape, engaged rest/trailing param,
+    /// declared-order vs affinity-order disagreement, or multiple gradual
+    /// matches with no strict match) returns every match and lets the caller
+    /// require agreement as master did.
     fn select_overloads_for_shape<'a>(
         &self,
+        class_name: &str,
         overloads: &'a [OverloadSignature],
         arg_count: Option<usize>,
         has_block: bool,
@@ -4427,66 +4461,307 @@ impl CoreData {
             return overloads.iter().collect();
         }
         let n = arg_count.unwrap_or(0);
-        let block_matches_block = |ov: &&OverloadSignature| {
-            if has_block {
-                true
-            } else {
-                !ov.block_required
-            }
+        let ordered = self.receiver_affinity_order(overloads, class_name);
+        let precise = arg_classes.is_some() || n == 0;
+        let empty: [&str; 0] = [];
+        let concrete_classes: Option<&[&str]> = if n == 0 && arg_classes.is_none() {
+            Some(&empty)
+        } else {
+            arg_classes.filter(|classes| classes.len() == n)
         };
-        // A block call prefers the block-required overloads when the method
-        // declares any; otherwise the block shape does not narrow.
-        let prefer_block = has_block && overloads.iter().any(|ov| ov.block_required);
-        let matches: Vec<&OverloadSignature> = overloads
-            .iter()
-            .filter(|ov| {
-                block_matches_block(ov)
-                    && (!prefer_block || ov.block_required)
-                    && !ov.has_required_keywords
-                    && {
-                        let min = ov.required_positionals.len()
-                            + usize::from(ov.has_trailing_positionals);
-                        n >= min
-                            && (ov.has_rest_positionals
-                                || n <= min + ov.optional_positionals.len())
-                    }
-                    && arg_classes.is_none_or(|classes| {
-                        classes.len() == n && self.overload_accepts_arg_classes(ov, classes)
-                    })
-            })
-            .collect();
-        if !matches.is_empty() {
+        let matches_for = |order: &[&'a OverloadSignature],
+                           allow: &dyn Fn(&OverloadSignature) -> bool|
+         -> Vec<&'a OverloadSignature> {
+            order
+                .iter()
+                .copied()
+                .filter(|ov| {
+                    allow(ov)
+                        && !ov.has_required_keywords
+                        && {
+                            let min = ov.required_positionals.len()
+                                + usize::from(ov.has_trailing_positionals);
+                            n >= min
+                                && (ov.has_rest_positionals
+                                    || n <= min + ov.optional_positionals.len())
+                        }
+                        && concrete_classes.is_none_or(|classes| {
+                            self.overload_acceptance(ov, classes)
+                                != SelectorAcceptance::No
+                        })
+                })
+                .collect()
+        };
+        let matches = if has_block {
+            // A block-bearing call engages block-declaring overloads first
+            // (required OR optional); only when none matches does it retry
+            // treating the block as ignorable.
+            let block_matches = matches_for(&ordered, &|ov| ov.has_block);
+            if block_matches.is_empty() {
+                matches_for(&ordered, &|ov| !ov.block_required)
+            } else {
+                block_matches
+            }
+        } else {
+            matches_for(&ordered, &|ov| !ov.block_required)
+        };
+        if matches.is_empty() {
+            return ordered
+                .iter()
+                .copied()
+                .find(|ov| !ov.block_required)
+                .or_else(|| ordered.first().copied())
+                .into_iter()
+                .collect();
+        }
+        // Zero arguments carry no imprecision, and `arg_classes` names every
+        // precise positional argument; both let the reference's strict pass
+        // pick one overload. Without concrete argument classes the call is
+        // imprecise, so every match stays live and callers require agreement.
+        if !precise {
             return matches;
         }
-        overloads
+        let Some(classes) = concrete_classes else {
+            return matches;
+        };
+        let affinity_strict = matches
             .iter()
-            .find(|ov| !ov.block_required)
-            .or_else(|| overloads.first())
-            .into_iter()
-            .collect()
+            .copied()
+            .find(|ov| self.overload_params_strict(ov, n));
+        let declared_strict = overloads.iter().find(|ov| {
+            matches.iter().any(|m| std::ptr::eq(*m, *ov))
+                && self.overload_params_strict(ov, n)
+        });
+        let (Some(pick), Some(declared)) = (affinity_strict, declared_strict) else {
+            // No strict match: multiple gradual matches are not proven without
+            // pass 1.5; one match is already the only candidate.
+            return matches;
+        };
+        if !std::ptr::eq(pick, declared)
+            || self.overload_acceptance(pick, classes) != SelectorAcceptance::Yes
+        {
+            return matches;
+        }
+        vec![pick]
     }
 
-    /// Whether every engaged positional parameter of `ov` accepts the
-    /// corresponding concrete argument class. Unknown/gradual parameter shapes
-    /// admit conservatively through [`Self::param_accepts_arg_class`].
-    fn overload_accepts_arg_classes(
+    /// The reference `OverloadSelector`'s `strictly_typed_params?` over the
+    /// engaged positional params: every param is strict (no alias, interface,
+    /// intersection, or `untyped` `Bases::Any`; optional/union recurse). Rest
+    /// and trailing param types are not retained; an engaged one makes the
+    /// overload's acceptance `Maybe`, which blocks a proven pick.
+    fn overload_params_strict(&self, ov: &OverloadSignature, arg_count: usize) -> bool {
+        if arg_count < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = arg_count - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        ov.required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .all(Self::param_is_strict)
+    }
+
+    fn param_is_strict(param: &RetainedParamType) -> bool {
+        match param {
+            RetainedParamType::Alias(_, _)
+            | RetainedParamType::Interface(_, _)
+            | RetainedParamType::Intersection(_) => false,
+            RetainedParamType::Optional(inner) => Self::param_is_strict(inner),
+            RetainedParamType::Union(members) => members.iter().all(Self::param_is_strict),
+            RetainedParamType::Other(written) => written.trim() != "untyped",
+            RetainedParamType::ClassInstance(_, _)
+            | RetainedParamType::Variable(_)
+            | RetainedParamType::Tuple(_) => true,
+        }
+    }
+
+    /// The reference `ReceiverAffinity.reorder`: stable partition pulling
+    /// forward every overload whose positional params all name the receiver's
+    /// class or a proper RBS ancestor of it.
+    fn receiver_affinity_order<'a>(
+        &self,
+        overloads: &'a [OverloadSignature],
+        self_class: &str,
+    ) -> Vec<&'a OverloadSignature> {
+        let mut affinity: Vec<&OverloadSignature> = Vec::new();
+        let mut other: Vec<&OverloadSignature> = Vec::new();
+        for ov in overloads {
+            if self.overload_has_receiver_affinity(ov, self_class) {
+                affinity.push(ov);
+            } else {
+                other.push(ov);
+            }
+        }
+        affinity.extend(other);
+        affinity
+    }
+
+    fn overload_has_receiver_affinity(&self, ov: &OverloadSignature, self_class: &str) -> bool {
+        if ov.has_trailing_positionals
+            || (ov.required_positionals.is_empty() && ov.optional_positionals.is_empty())
+        {
+            return false;
+        }
+        ov.required_positionals
+            .iter()
+            .chain(&ov.optional_positionals)
+            .all(|p| self.param_class_in_ancestry(p, self_class))
+    }
+
+    fn param_class_in_ancestry(&self, param: &RetainedParamType, self_class: &str) -> bool {
+        match param {
+            RetainedParamType::ClassInstance(name, _) => {
+                let name = name.strip_prefix("::").unwrap_or(name);
+                name == self_class
+                    || matches!(
+                        self.param_arg_ordering(self_class, name),
+                        ClassOrdering::Subclass
+                    )
+            }
+            RetainedParamType::Optional(inner) => {
+                self.param_class_in_ancestry(inner, self_class)
+            }
+            RetainedParamType::Union(members) => members
+                .iter()
+                .all(|m| self.param_class_in_ancestry(m, self_class)),
+            _ => false,
+        }
+    }
+
+    /// Selector-local acceptance of `ov` against every concrete argument class.
+    /// Returns `No` on any proven reject, `Maybe` when an engaged param shape
+    /// (or engaged rest/trailing param) cannot be decided, else `Yes`.
+    fn overload_acceptance(
         &self,
         ov: &OverloadSignature,
         arg_classes: &[&str],
-    ) -> bool {
+    ) -> SelectorAcceptance {
         if arg_classes.len() < ov.required_positionals.len() {
-            return false;
+            return SelectorAcceptance::No;
         }
         let needed = arg_classes.len() - ov.required_positionals.len();
-        let engaged: Vec<&RetainedParamType> = ov
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        let mut outcome = SelectorAcceptance::Yes;
+        for (param, arg) in ov
             .required_positionals
             .iter()
-            .chain(ov.optional_positionals.iter().take(needed))
-            .collect();
-        engaged
-            .iter()
-            .zip(arg_classes)
-            .all(|(p, a)| self.param_accepts_arg_class(p, a))
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .zip(arg_classes.iter())
+        {
+            match self.param_selector_acceptance(param, arg) {
+                SelectorAcceptance::No => return SelectorAcceptance::No,
+                SelectorAcceptance::Maybe => outcome = SelectorAcceptance::Maybe,
+                SelectorAcceptance::Yes => {}
+            }
+        }
+        let rest_engaged =
+            ov.has_rest_positionals && needed > ov.optional_positionals.len();
+        if (rest_engaged || ov.has_trailing_positionals)
+            && outcome == SelectorAcceptance::Yes
+        {
+            outcome = SelectorAcceptance::Maybe;
+        }
+        outcome
+    }
+
+    /// One parameter's selector-local acceptance (rigor-rs#1352). This is NOT
+    /// [`Self::param_accepts_arg_class`] (which must stay accept-by-default for
+    /// its other consumers): shapes the reference can refute (`nil`, literals,
+    /// `bool`, `T?`, tuples) are rejected or kept undecidable so they never
+    /// prove a wrong overload pick.
+    fn param_selector_acceptance(
+        &self,
+        param: &RetainedParamType,
+        arg_class: &str,
+    ) -> SelectorAcceptance {
+        let arg = arg_class.strip_prefix("::").unwrap_or(arg_class);
+        match param {
+            RetainedParamType::ClassInstance(name, _) => {
+                match self.param_accepts_ordering(arg_class, name) {
+                    ClassOrdering::Equal | ClassOrdering::Subclass => SelectorAcceptance::Yes,
+                    ClassOrdering::Disjoint | ClassOrdering::Superclass => {
+                        if host_resolvable_class(arg_class) {
+                            SelectorAcceptance::No
+                        } else {
+                            SelectorAcceptance::Maybe
+                        }
+                    }
+                    ClassOrdering::Unknown => SelectorAcceptance::Maybe,
+                }
+            }
+            RetainedParamType::Alias(_, _) | RetainedParamType::Interface(_, _) => {
+                if self.param_accepts_arg_class(param, arg_class) {
+                    SelectorAcceptance::Yes
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Union(members) => {
+                let mut maybe = false;
+                for member in members {
+                    match self.param_selector_acceptance(member, arg_class) {
+                        SelectorAcceptance::Yes => return SelectorAcceptance::Yes,
+                        SelectorAcceptance::Maybe => maybe = true,
+                        SelectorAcceptance::No => {}
+                    }
+                }
+                if maybe {
+                    SelectorAcceptance::Maybe
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Optional(inner) => {
+                if arg == "NilClass" {
+                    SelectorAcceptance::Yes
+                } else {
+                    self.param_selector_acceptance(inner, arg_class)
+                }
+            }
+            RetainedParamType::Tuple(_) => {
+                if arg == "Array" {
+                    SelectorAcceptance::Maybe
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Intersection(_) | RetainedParamType::Variable(_) => {
+                SelectorAcceptance::Maybe
+            }
+            RetainedParamType::Other(written) => match written.trim() {
+                "untyped" => SelectorAcceptance::Yes,
+                "nil" => {
+                    if arg == "NilClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                "true" => {
+                    if arg == "TrueClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                "false" => {
+                    if arg == "FalseClass" {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                "bool" => {
+                    if matches!(arg, "TrueClass" | "FalseClass") {
+                        SelectorAcceptance::Yes
+                    } else {
+                        SelectorAcceptance::No
+                    }
+                }
+                _ => SelectorAcceptance::Maybe,
+            },
+        }
     }
 
     /// The truthiness of one retained RBS return shape: `Some(true)` always
@@ -11873,6 +12148,7 @@ impl Builder {
             has_rest_keywords: false,
             has_trailing_positionals: false,
             block_required: false,
+            has_block: false,
             type_param_bounds: Vec::new(),
             return_form: return_form.clone(),
             return_shape: retained_return_shape.clone(),
@@ -15109,6 +15385,7 @@ fn method_overloads(
             has_rest_keywords: ft.rest_keywords().is_some(),
             has_trailing_positionals: ft.trailing_positionals().iter().next().is_some(),
             block_required: mt.block().is_some_and(|b| b.required()),
+            has_block: mt.block().is_some(),
             type_param_bounds: bounds,
             implicitly_returns_nil: overload_implicitly_returns_nil(&ov),
             return_type: retained_param_type(&ft.return_type(), code, ctx, enclosing, b),

@@ -188,6 +188,132 @@ fn intersection_evidence_walk_1343() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1352: the reference's `OverloadSelector` picks the FIRST overload
+/// matching the call shape in its strict pass (receiver-affinity reordered),
+/// not every same-arity overload. When overloads disagree on truthiness the
+/// first selected overload's truthiness answers, matching the oracle.
+#[test]
+fn overload_truthiness_selection_1352() {
+    let dir = std::env::temp_dir().join("rigor_overload_truthiness_1352_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("n.rbs"),
+        "type str = String\n\
+         class Foo\n\
+           def r_bool: () -> Integer | () -> bool\n\
+           def r_opt: () -> Integer | () -> Integer?\n\
+           def r_untyped: () -> Integer | () -> (untyped? & String)\n\
+           def r_false: () -> Integer | () -> false\n\
+           def r_nil: () -> Integer | () -> nil\n\
+           def r_bool_rev: () -> bool | () -> Integer\n\
+           def r_opt_rev: () -> Integer? | () -> Integer\n\
+           def r_untyped_rev: () -> (untyped? & String) | () -> Integer\n\
+           def m_int_bool: (Integer) -> Integer | (Integer) -> bool\n\
+           def m_bool_int: (Integer) -> bool | (Integer) -> Integer\n\
+           def m_alias_strict: (str) -> nil | (String) -> Integer\n\
+           def m_untyped_strict: (untyped) -> nil | (String) -> Integer\n\
+           def m_union_arg: (Integer | String) -> Integer | (String) -> nil\n\
+           def m_nil: (nil) -> nil | (String) -> Integer\n\
+           def m_opt: (Integer?) -> nil | (String) -> Integer\n\
+           def m_sym: (:a) -> nil | (:b) -> Integer\n\
+           def m_obj: (Integer) -> Integer | (Object) -> nil\n\
+           def m_untyped: (untyped) -> nil | (int) -> Integer\n\
+           def m_rest: (*String) -> nil | (*Integer) -> Integer\n\
+           def m_one: (1) -> nil | (String) -> Integer\n\
+           def m_bool: (bool) -> nil | (String) -> Integer\n\
+           def m_tuple: ([Integer]) -> nil | (String) -> Integer\n\
+           def m_self: (self) -> nil | (String) -> Integer\n\
+           def m_optblk: () -> Integer | () ?{ () -> void } -> bool\n\
+           def m_optblk_rev: () -> nil | () ?{ () -> void } -> Integer\n\
+         end\n",
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    if !idx.knows_class("Foo") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // stub fallback.
+    }
+    let empty: [&str; 0] = [];
+    for method in ["r_bool", "r_opt", "r_untyped", "r_false", "r_nil"] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call("Foo", method, Some(0), false, Some(&empty)),
+            Some(RbsConcreteReturn::Truthy),
+            "{method} reads its first overload's truthiness"
+        );
+    }
+    for method in ["r_bool_rev", "r_opt_rev", "r_untyped_rev"] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call("Foo", method, Some(0), false, Some(&empty)),
+            None,
+            "{method} keeps the first overload's unknown truthiness"
+        );
+    }
+    assert_eq!(
+        idx.concrete_instance_return_for_call(
+            "Foo", "m_int_bool", Some(1), false, Some(&["Integer"])
+        ),
+        Some(RbsConcreteReturn::Truthy),
+        "first strict same-param overload wins"
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call(
+            "Foo", "m_bool_int", Some(1), false, Some(&["Integer"])
+        ),
+        None,
+        "reversed first bool stays unknown"
+    );
+    for (method, arg) in [
+        ("m_alias_strict", "String"),
+        ("m_untyped_strict", "String"),
+        ("m_union_arg", "String"),
+        ("m_nil", "String"),
+        ("m_opt", "String"),
+        ("m_bool", "String"),
+        ("m_tuple", "String"),
+    ] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call(
+                "Foo", method, Some(1), false, Some(&[arg])
+            ),
+            Some(RbsConcreteReturn::Truthy),
+            "{method} picks the proven strict overload"
+        );
+    }
+    // Undecidable param shapes, engaged rest params, and a declared-order vs
+    // receiver-affinity disagreement must not pick a single overload (1352
+    // review): all matches stay live and the caller requires agreement.
+    for (method, arg) in [
+        ("m_sym", "Symbol"),
+        ("m_obj", "Integer"),
+        ("m_untyped", "Integer"),
+        ("m_rest", "Integer"),
+        ("m_one", "String"),
+        ("m_self", "String"),
+    ] {
+        assert_eq!(
+            idx.concrete_instance_return_for_call(
+                "Foo", method, Some(1), false, Some(&[arg])
+            ),
+            None,
+            "{method} stays unproven and requires agreement"
+        );
+    }
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Foo", "m_optblk", Some(0), true, Some(&empty)),
+        None,
+        "optional-block overload is selected and its bool stays unknown"
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call(
+            "Foo", "m_optblk_rev", Some(0), true, Some(&empty)
+        ),
+        Some(RbsConcreteReturn::Truthy),
+        "optional-block overload is selected and reads truthy"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1273 — the qualified overload lookup walks the ancestor chain in
 /// Ruby MRO order, so `Enumerable`'s `alias select find_all` (earlier in the
 /// chain) wins over `Kernel#select` (later, with a required positional).
