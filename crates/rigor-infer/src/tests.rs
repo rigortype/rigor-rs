@@ -1832,6 +1832,116 @@ fn range_constant_consumers_match_reference_1259() {
     }
 }
 
+/// rigor-rs#1273 — `Array(v)` residual shapes and the range-union output cap:
+/// every `Array(v)` element type is `Array[E]` (never a one-element tuple),
+/// `Array[E]#first`/`#last` bind `E` (and `Array[E]` for the count form), and
+/// a union of more than 8 distinct range-fold results declines the fold and
+/// falls to the Range RBS return.
+#[test]
+fn array_and_range_union_residuals_match_reference_1273() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, want) in [
+        // `Array(v)` is always a nominal Array with the element type.
+        ("x = Array(5)", "Array[5]"),
+        ("x = Array(nil)", "Array[bot]"),
+        ("x = Array([1, 2])", "Array[1 | 2]"),
+        // `Array[E]#first` / `#last` answer the element (or Array[E] for n).
+        ("x = Array(5).first", "5"),
+        ("x = Array(1..3).first", "1..3"),
+        ("x = Array(1..3).last", "1..3"),
+        ("x = Array(\"a\"..\"c\").first", "\"a\"..\"c\""),
+        ("x = Array(1..3).first(1)", "Array[1..3]"),
+        ("x = Array(nil).first", "bot"),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+    // 8 distinct results stay a union; the 9th crosses
+    // UNION_FOLD_OUTPUT_LIMIT and falls back to Range's declared return.
+    let ranges8 = "c = rand(9); r = c == 0 ? 1..1 : c == 1 ? 1..2 : c == 2 ? 1..3 : c == 3 ? 1..4 : c == 4 ? 1..5 : c == 5 ? 1..6 : c == 6 ? 1..7 : 1..8";
+    assert_eq!(x_of(&format!("{ranges8}; x = r.size"), "x"), "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8");
+    let ranges9 = "c = rand(9); r = c == 0 ? 1..1 : c == 1 ? 1..2 : c == 2 ? 1..3 : c == 3 ? 1..4 : c == 4 ? 1..5 : c == 5 ? 1..6 : c == 6 ? 1..7 : c == 7 ? 1..8 : 1..9";
+    assert_eq!(x_of(&format!("{ranges9}; x = r.size"), "x"), "Float | Integer | nil");
+    assert_eq!(x_of(&format!("{ranges9}; x = r.to_s"), "x"), "String");
+    // 9 distinct `begin` results erase E to Dynamic[top].
+    let begins9 = "c = rand(9); r = c == 0 ? 1..1 : c == 1 ? 2..2 : c == 2 ? 3..3 : c == 3 ? 4..4 : c == 4 ? 5..5 : c == 5 ? 6..6 : c == 6 ? 7..7 : c == 7 ? 8..8 : 9..9";
+    assert_eq!(x_of(&format!("{begins9}; x = r.begin"), "x"), "Dynamic[top]");
+}
+
+/// rigor-rs#1273 — a project reopening a CORE class contributes its methods
+/// to that class's core-id nominal instances (`Enumerator.new { }.foo`),
+/// while a value-pinned literal receiver keeps the reference's silent path.
+#[test]
+fn reopened_core_class_methods_type_on_core_nominal_instances_1273() {
+    let idx = CoreIndex::new();
+    if !idx.knows_class("Enumerator") {
+        return;
+    }
+    for src in [
+        &b"class Enumerator; def foo = 1; end\nx = Enumerator.new { }.foo\n"[..],
+        b"class Enumerator; def foo = 1; end\ne = Enumerator.new { }\nx = e.foo\n",
+        b"class String; def foo = 1; end\nx = String.new.foo\n",
+    ] {
+        let (i, ty) = bound_type(&idx, src, "x");
+        assert_eq!(
+            rigor_types::describe(&i, ty),
+            "Constant[1]",
+            "{:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let (i, ty) = bound_type(&idx, b"class String; def foo = 1; end\nx = \"\".foo\n", "x");
+    assert_eq!(rigor_types::describe(&i, ty), "Dynamic[top]");
+}
+
+/// rigor-rs#1321 — the literal/shape folds the reference keeps out of the
+/// reopened-core-class method-return tier: `split`, `sort`, `merge`,
+/// `to_sym`, and `join` produce Tuple / HashShape / Constant carriers, not a
+/// plain Nominal that could reach a project reopening of the core class.
+#[test]
+fn literal_shape_folds_match_reference_1321() {
+    let idx = CoreIndex::new();
+    for (src, want) in [
+        ("x = 'a b'.split", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = ' a  b '.split", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'a,b,'.split(',')", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'a b'.split(' ')", "Tuple[Constant[\"a\"], Constant[\"b\"]]"),
+        ("x = 'abc'.split('')", "Tuple[Constant[\"a\"], Constant[\"b\"], Constant[\"c\"]]"),
+        ("x = 'a'.to_sym", "Constant[:a]"),
+        ("x = [3, 1].sort", "Tuple[Constant[1], Constant[3]]"),
+        (
+            "x = {a: 1}.merge(b: 2)",
+            "{:a => Constant[1], :b => Constant[2]}",
+        ),
+        (
+            "x = {a: 1}.merge({a: 2, b: 3})",
+            "{:a => Constant[2], :b => Constant[3]}",
+        ),
+        ("x = [1, 2].join(',')", "Constant[\"1,2\"]"),
+        ("x = ['a', 'b'].join", "Constant[\"ab\"]"),
+        ("x = 'a b'.split.join", "Constant[\"ab\"]"),
+    ] {
+        let (i, ty) = bound_type(&idx, src.as_bytes(), "x");
+        assert_eq!(rigor_types::describe(&i, ty), want, "{src}");
+    }
+    // Incomparable sort elements decline to the RBS Array answer.
+    let (i, ty) = bound_type(&idx, b"x = [1, 'a'].sort", "x");
+    assert!(
+        matches!(i.get(ty), Type::Nominal { .. }),
+        "mixed sort must decline, got {}",
+        rigor_types::describe(&i, ty)
+    );
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — an empty literal block
 /// (`{ }`, `{ |x| }`) or the bare anonymous `&` pass — is still a BLOCK call.
 /// `expr_type` must branch on `has_block`, not on `block_body.is_empty()`, so

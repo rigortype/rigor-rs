@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 
 use rigor_index::CoreIndex;
 use rigor_parse::{
-    AncestryFacts, HookExtendKind, MIXIN_UNNAMED, MIXIN_WILDCARD, MixinSide, OpenNamesMark,
+    AncestryFacts, HookExtendKind, MIXIN_UNNAMED, MIXIN_WILDCARD, MixinSide, OpenNamesMark, Visibility,
 };
 
 /// `?` ([`MIXIN_UNNAMED`]) rides beside `*` ([`MIXIN_WILDCARD`]) in every list
@@ -106,6 +106,10 @@ pub(crate) struct AncestryIndex {
     written: HashMap<String, Vec<(bool, Vec<String>)>>,
     decl_files: HashMap<String, usize>,
     def_owners: HashSet<String>,
+    /// Owners with at least one receiverless instance `def`
+    /// ([`AncestryFacts::instance_def_owners`]) — the extends fold's
+    /// `def_nodes` source.
+    instance_def_owners: HashSet<String>,
     /// Upstream v0.4.2 (#1706): every file's top-level `include` names
     /// ([`AncestryFacts::toplevel_includes`]), project-wide, deduplicated.
     toplevel_includes: Vec<String>,
@@ -143,6 +147,26 @@ pub(crate) struct AncestryIndex {
     /// rigor-rs#813 — `(owner, mark)` open-names envelope facts
     /// ([`AncestryFacts::open_names`]).
     open_names: HashSet<(String, OpenNamesMark)>,
+    /// Per owner, the singleton-side `extend`/`module_function` calls in
+    /// write order, each call's names as one group (the reference's
+    /// `discovered_extends` search order: later statements first, one call's
+    /// arguments in call order).
+    singleton_groups: HashMap<String, Vec<Vec<String>>>,
+    /// Per owner, the singleton-side prepend calls in write order.
+    singleton_prepend_groups: HashMap<String, Vec<Vec<String>>>,
+    /// Owners with at least one macro-named call (`macro_names`'s keys), for
+    /// the O(1) `known_user` arm.
+    macro_owners: HashSet<String>,
+    /// `(owner, method)` singleton defs the harvest did not record (a
+    /// conditional or block-written `def self.x`).
+    possible_singletons: HashSet<(String, String)>,
+    /// Per `(owner, method)`, the files holding a possible singleton def.
+    possible_singleton_files: HashMap<(String, String), HashSet<usize>>,
+    /// `(synthetic owner, method)` non-public `class_methods` block defs.
+    concern_block_nonpublic: HashSet<(String, String)>,
+    /// `(owner, method)` foreign singleton definers (`def C.x` outside C's
+    /// body, `C.define_singleton_method(:x)`).
+    object_singleton_definers: HashSet<(String, String)>,
 }
 
 /// The `entry::head` probe `eval_constant_receiver_prefix` makes of the
@@ -159,6 +183,7 @@ fn head_probe(candidate: &str, tail: usize) -> &str {
 impl AncestryIndex {
     pub(crate) fn ingest<'a>(
         &mut self,
+        file: usize,
         facts: &AncestryFacts,
         declared: impl Iterator<Item = &'a str>,
     ) {
@@ -186,9 +211,13 @@ impl AncestryIndex {
             .extend(facts.instance_method_missing_owners.iter().cloned());
         self.extend_hook_owners.extend(facts.extend_hook_owners.iter().cloned());
         self.def_owners.extend(facts.def_owners.iter().cloned());
+        self.instance_def_owners.extend(facts.instance_def_owners.iter().cloned());
         self.required_features.extend(facts.required_features.iter().cloned());
         self.required_segments.extend(facts.required_segments.iter().cloned());
         self.macro_names.extend(facts.macro_names.iter().cloned());
+        for (owner, _) in &facts.macro_names {
+            self.macro_owners.insert(owner.clone());
+        }
         for (owners, names) in &facts.singleton_mixins {
             for o in owners {
                 let list = self.singleton_listed.entry(o.clone()).or_default();
@@ -197,8 +226,32 @@ impl AncestryIndex {
                         list.push(n.clone());
                     }
                 }
+                self.singleton_groups
+                    .entry(o.clone())
+                    .or_default()
+                    .push(names.clone());
             }
         }
+        for (owners, names) in &facts.singleton_prepends {
+            for o in owners {
+                self.singleton_prepend_groups
+                    .entry(o.clone())
+                    .or_default()
+                    .push(names.clone());
+            }
+        }
+        for (owner, method) in &facts.possible_singletons {
+            self.possible_singletons
+                .insert((owner.clone(), method.clone()));
+            self.possible_singleton_files
+                .entry((owner.clone(), method.clone()))
+                .or_default()
+                .insert(file);
+        }
+        self.concern_block_nonpublic
+            .extend(facts.concern_block_nonpublic.iter().cloned());
+        self.object_singleton_definers
+            .extend(facts.object_singleton_definers.iter().cloned());
         for raw in &facts.toplevel_includes {
             if !self.toplevel_includes.contains(raw) {
                 self.toplevel_includes.push(raw.clone());
@@ -308,6 +361,74 @@ pub(crate) struct Chain {
     /// skipped the `include`). A reader stands only where both agree.
     retro: Option<Vec<ChainEntry>>,
     marks: Vec<Mark>,
+}
+
+/// One entry of a class object's singleton chain: a project class/module on
+/// either the singleton side (`def self.x` / `class << self`) or the instance
+/// side (an extended module expanded through its instance chain), or an
+/// external ancestor the project does not declare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SingletonEntry {
+    Project { name: String, side: SingletonSide },
+    External { raw: String, from: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingletonSide {
+    Singleton,
+    Instance,
+}
+
+/// Why a singleton chain's order or set is not a fact, matching the reference
+/// `ResolutionChain::Mark` kinds the singleton typing read consults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingletonMarkKind {
+    /// An unpositioned `extend` edge (`:extend`).
+    Extend,
+    /// An unpositioned include-side edge absorbed from an expanded module's
+    /// instance chain (`:include`).
+    Include,
+    /// The class's own `extend`s and hook-extended modules have no known order
+    /// (`:hook_order`).
+    HookOrderOwn,
+    /// Several hook-extended modules have no known order (`:hook_order`).
+    HookOrderUnordered,
+    /// A module the class includes may extend it through a hook with a module
+    /// no table names (`:include_hook`).
+    IncludeHook,
+}
+
+#[derive(Clone, Debug)]
+struct SingletonMark {
+    node: String,
+    kind: SingletonMarkKind,
+    listed: Vec<String>,
+    multi_file: bool,
+}
+
+impl SingletonMark {
+    /// The reference `order_marks` set: every mark kind except the hook marks.
+    fn is_order_mark(&self) -> bool {
+        matches!(self.kind, SingletonMarkKind::Extend | SingletonMarkKind::Include)
+    }
+}
+
+pub(crate) struct SingletonChain {
+    entries: Vec<SingletonEntry>,
+    marks: Vec<SingletonMark>,
+    level_starts: Vec<usize>,
+    level_classes: Vec<String>,
+}
+
+/// The definer a singleton chain read found: `owner` is the chain entry's
+/// name (what the reference's `compute_singleton_def_with_owner` passes to its
+/// checks), `key_owner` is the module whose literal-fold table holds the body
+/// (a copy the extends fold placed on a class object points at its module).
+struct SingletonFound {
+    owner: String,
+    key_owner: String,
+    kind: DefKind,
+    contested: bool,
 }
 
 /// A chain entry and whether the one forked `include` inserted it.
@@ -493,7 +614,37 @@ impl SourceIndex {
                 || !e.method_visibilities.is_empty()
                 || self.ancestry.def_owners.contains(name)
                 || self.ancestry.include_listed.contains_key(name)
-        })
+        }) || self
+            .discovered_methods
+            .get(name)
+            .is_some_and(|m| !m.is_empty())
+            || self.ancestry.macro_owners.contains(name)
+            || self.extends_project_instance_def(name)
+    }
+
+    /// The reference's extends fold (`fold_extends_into_singleton_tables`):
+    /// an `extend` of a project module that has an instance `def` copies that
+    /// name onto the extender's singleton `discovered_methods`, so
+    /// `known_user_class?` accepts the extender. An `extend` of an empty
+    /// module (no instance `def`) adds nothing and stays unknown.
+    fn extends_project_instance_def(&self, name: &str) -> bool {
+        let check = |raw: &str| {
+            if mixin_marker(raw) {
+                return false;
+            }
+            let Some(m) = self.resolve_override_ancestor(name, raw) else {
+                return false;
+            };
+            self.ancestry.instance_def_owners.contains(&m)
+        };
+        if let Some(groups) = self.ancestry.singleton_groups.get(name) {
+            if groups.iter().flatten().any(|raw| check(raw)) {
+                return true;
+            }
+        }
+        self.override_classes
+            .get(name)
+            .is_some_and(|e| e.extends.iter().any(|raw| check(raw)))
     }
 
     /// The instance-side chain of the project class `class`, or `None` where
@@ -1160,7 +1311,7 @@ impl SourceIndex {
             return true;
         }
         let seg = owner.rsplit("::").next().unwrap_or(owner);
-        if self.def_node_superseded(seg, method) {
+        if self.def_node_superseded(owner, method) {
             return true;
         }
         reads_visibility && self.visibility_replaced(seg, method)
@@ -1654,8 +1805,14 @@ fn rbs_ancestors(core: &CoreIndex, class_name: &str) -> Vec<String> {
     names
 }
 
+/// Whether `cand` is a class or module the loaded RBS declares — bundled or
+/// project `sig/` (`Rigor::Reflection.rbs_class_known?`).
+fn rbs_known_candidate(core: &CoreIndex, cand: &str) -> bool {
+    core.knows_qualified_class(cand) || (!cand.contains("::") && core.knows_toplevel_class(cand))
+}
+
 /// Whether some lexical candidate of `raw` (written from `from`) is a class or
-/// module the bundled RBS declares.
+/// module the loaded RBS declares.
 fn rbs_knows_candidate(core: &CoreIndex, from: &str, raw: &str) -> bool {
     let raw = raw.strip_prefix("::").unwrap_or(raw);
     let segments: Vec<&str> = from.split("::").collect();
@@ -1665,7 +1822,7 @@ fn rbs_knows_candidate(core: &CoreIndex, from: &str, raw: &str) -> bool {
         } else {
             format!("{}::{}", segments[..i].join("::"), raw)
         };
-        core.knows_qualified_class(&cand) || (!cand.contains("::") && core.knows_toplevel_class(&cand))
+        rbs_known_candidate(core, &cand)
     })
 }
 
@@ -1763,55 +1920,907 @@ impl SourceIndex {
     /// `module_function`'s bare toggle is the self-edge.
     pub(crate) fn resolve_singleton_definer(
         &self,
+        core: &CoreIndex,
         qual: &str,
         method: &str,
     ) -> Option<(String, DefKind)> {
-        let mut current = qual.to_string();
-        let mut seen: HashSet<String> = HashSet::new();
-        while seen.insert(current.clone()) {
-            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
-                return None;
+        // A project `sig/` singleton declaration answers ahead of the body
+        // fold (the reference's RbsDispatch tier); a signature the reference
+        // cannot build falls through to the body, as the instance arm does.
+        if core.is_qualified_project_sig_class(qual)
+            && core.project_sig_chain_ok(qual)
+            && core.class_has_singleton_method(qual, method)
+        {
+            return None;
+        }
+        let chain = self.singleton_chain(qual)?;
+        let order_marked = chain.marks.iter().any(SingletonMark::is_order_mark);
+        let found = if order_marked {
+            self.first_singleton_def_chain(&chain, method, true)?
+        } else {
+            self.first_singleton_def_chain(&chain, method, false)?
+        };
+        if found.contested {
+            return None;
+        }
+        // The reference's `compute_singleton_def_with_owner` withholding
+        // checks, ported together.
+        if self.singleton_external_ahead_withhold(core, &chain, method, &found.owner) {
+            return None;
+        }
+        if self.dynamic_singleton_definer_ahead(&chain, qual, method, &found.owner) {
+            return None;
+        }
+        if self.singleton_hook_order_split(&chain, qual, method) {
+            return None;
+        }
+        if self.singleton_mixin_split(&chain, method, &found.owner) {
+            return None;
+        }
+        if self.unseen_definer_split(core, &chain, qual, method, &found) {
+            return None;
+        }
+        // `try_singleton_method_inference`'s `degrade_if_overridable` with
+        // `:singleton`: a related subclass/class object redefining the name
+        // makes the adopted literal unsound.
+        let mut closures = super::AncestorClosures::new();
+        if self.overridden_in_project(&found.owner, method, DefKind::Singleton, &mut closures) {
+            return None;
+        }
+        Some((found.key_owner, found.kind))
+    }
+
+    /// The reference `discovered_extends` search order: later `extend`
+    /// statements sit nearer, one statement's arguments keep call order.
+    fn ordered_singleton_extends(&self, q: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(groups) = self.ancestry.singleton_groups.get(q) {
+            for group in groups {
+                let mut next: Vec<String> = group
+                    .iter()
+                    .filter(|n| !mixin_marker(n))
+                    .cloned()
+                    .collect();
+                next.extend(out);
+                out = next;
             }
-            if self.owner_defines(&current, method, DefKind::Singleton) {
-                return Some((current, DefKind::Singleton));
+        } else if let Some(entry) = self.override_classes.get(q) {
+            out.extend(entry.extends.iter().filter(|n| !mixin_marker(n)).cloned());
+        }
+        let mut dedup = Vec::new();
+        for n in out {
+            if !dedup.contains(&n) {
+                dedup.push(n);
             }
-            let mut owners: Vec<String> = Vec::new();
-            for raw in self.singleton_raws(&current) {
-                if mixin_marker(&raw) {
-                    continue;
-                }
-                let Some(q) = self.resolve_override_ancestor(&current, &raw) else {
-                    continue;
-                };
-                match self.instance_chain_definer(&q, method) {
-                    InstanceDefiner::Found(owner) => owners.push(owner),
-                    InstanceDefiner::Absent => {}
-                    InstanceDefiner::Unknown => return None,
-                }
+        }
+        dedup
+    }
+
+    fn ordered_singleton_prepends(&self, q: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(groups) = self.ancestry.singleton_prepend_groups.get(q) {
+            for group in groups {
+                let mut next: Vec<String> = group
+                    .iter()
+                    .filter(|n| !mixin_marker(n))
+                    .cloned()
+                    .collect();
+                next.extend(out);
+                out = next;
             }
-            for (mixin, raw) in self.singleton_hook_targets(&current) {
-                if mixin_marker(&raw) {
-                    continue;
-                }
-                let Some(q) = self.resolve_override_ancestor(&mixin, &raw) else {
-                    continue;
-                };
-                match self.instance_chain_definer(&q, method) {
-                    InstanceDefiner::Found(owner) => owners.push(owner),
-                    InstanceDefiner::Absent => {}
-                    InstanceDefiner::Unknown => return None,
-                }
+        }
+        let mut dedup = Vec::new();
+        for n in out {
+            if !dedup.contains(&n) {
+                dedup.push(n);
             }
-            owners.sort();
-            owners.dedup();
-            match owners.len() {
-                0 => {}
-                1 => return Some((owners.pop()?, DefKind::Instance)),
-                _ => return None,
+        }
+        dedup
+    }
+
+    fn fold_defines_instance(&self, owner: &str, method: &str) -> bool {
+        self.definers
+            .get(&(method.to_string(), DefKind::Instance))
+            .is_some_and(|owners| owners.iter().any(|o| o == owner))
+    }
+
+    fn fold_defines_singleton(&self, owner: &str, method: &str) -> bool {
+        self.definers
+            .get(&(method.to_string(), DefKind::Singleton))
+            .is_some_and(|owners| owners.iter().any(|o| o == owner))
+    }
+
+    /// Any instance-side definer of the name (a `def`, alias, `attr_*`,
+    /// `define_method`, macro-named call, or a possible/conditional def).
+    fn instance_defines_name(&self, owner: &str, method: &str) -> bool {
+        self.fold_defines_instance(owner, method)
+            || self
+                .discovered_methods
+                .get(owner)
+                .is_some_and(|m| m.contains(method))
+            || self.override_classes.get(owner).is_some_and(|e| {
+                e.methods.contains(method) || e.method_visibilities.contains_key(method)
+            })
+            || self
+                .ancestry
+                .macro_names
+                .contains(&(owner.to_string(), method.to_string()))
+            || self
+                .ancestry
+                .possible
+                .contains(&(owner.to_string(), method.to_string()))
+    }
+
+    /// Any singleton-side definer of the name (a `def`, or a macro that writes
+    /// the singleton slot).
+    fn singleton_defines_name(&self, owner: &str, method: &str) -> bool {
+        self.fold_defines_singleton(owner, method)
+            || self
+                .singleton_methods
+                .get(owner)
+                .is_some_and(|m| m.contains(method))
+            || self
+                .ancestry
+                .possible_singletons
+                .contains(&(owner.to_string(), method.to_string()))
+    }
+
+    fn singleton_slot_uncertain(&self, owner: &str, method: &str) -> bool {
+        let key = (owner.to_string(), method.to_string());
+        let possible = if self.ancestry.possible_singletons.contains(&key) {
+            match self.fold_value_files.get(&(
+                owner.to_string(),
+                method.to_string(),
+                DefKind::Singleton,
+            )) {
+                Some(&site_file) => self
+                    .ancestry
+                    .possible_singleton_files
+                    .get(&key)
+                    .is_some_and(|files| files.iter().any(|&f| f <= site_file)),
+                None => true,
             }
-            current = self.project_superclass(&current)?;
+        } else {
+            false
+        };
+        possible
+            || self.contested_slot(owner, method)
+            || self.def_node_superseded(owner, method)
+    }
+
+    /// The module whose instance `def` the extends fold copies onto
+    /// `class`'s singleton table for `method`, in nearest-first order, plus
+    /// whether that copy is contested (an unpositioned/wildcard edge, or a
+    /// possible/contested source slot).
+    fn singleton_copy_source(&self, class: &str, method: &str) -> Option<(String, bool)> {
+        let listed = self.ancestry.extend_listed.get(class);
+        let wildcard = listed.is_some_and(|l| {
+            l.iter().any(|n| n == MIXIN_WILDCARD || n == MIXIN_UNNAMED)
+        });
+        for raw in self.ordered_singleton_extends(class) {
+            let Some(m) = self.resolve_override_ancestor(class, &raw) else {
+                continue;
+            };
+            if !self.known_user(&m) || !self.fold_defines_instance(&m, method) {
+                continue;
+            }
+            let edge_listed = wildcard
+                || listed.is_some_and(|l| {
+                    l.iter().any(|n| {
+                        n == &raw
+                            || n == &m
+                            || raw.trim_start_matches("::") == n
+                            || m.ends_with(&format!("::{n}"))
+                    })
+                });
+            let source_contested = self
+                .ancestry
+                .possible
+                .contains(&(m.clone(), method.to_string()))
+                || self.contested_slot(&m, method)
+                || self.def_node_superseded(&m, method);
+            return Some((m, edge_listed || source_contested));
         }
         None
+    }
+
+    /// The definer a single chain entry holds for `method`: a class object's
+    /// own singleton `def` (or an extends-fold copy on its singleton table),
+    /// or an instance entry's own `def`.
+    fn singleton_entry_definer(
+        &self,
+        name: &str,
+        side: SingletonSide,
+        method: &str,
+    ) -> Option<(String, DefKind, bool)> {
+        match side {
+            SingletonSide::Singleton => {
+                if self.fold_defines_singleton(name, method) {
+                    return Some((
+                        name.to_string(),
+                        DefKind::Singleton,
+                        self.singleton_slot_uncertain(name, method),
+                    ));
+                }
+                if let Some((src, contested)) = self.singleton_copy_source(name, method) {
+                    return Some((
+                        src,
+                        DefKind::Instance,
+                        contested || self.singleton_slot_uncertain(name, method),
+                    ));
+                }
+                None
+            }
+            SingletonSide::Instance => {
+                if self.fold_defines_instance(name, method) {
+                    let contested = self
+                        .ancestry
+                        .possible
+                        .contains(&(name.to_string(), method.to_string()))
+                        || self.contested_slot(name, method)
+                        || self.def_node_superseded(name, method);
+                    return Some((name.to_string(), DefKind::Instance, contested));
+                }
+                None
+            }
+        }
+    }
+
+    fn first_singleton_def_chain(
+        &self,
+        chain: &SingletonChain,
+        method: &str,
+        side_only_singleton: bool,
+    ) -> Option<SingletonFound> {
+        for entry in &chain.entries {
+            let SingletonEntry::Project { name, side } = entry else {
+                continue;
+            };
+            if side_only_singleton && *side != SingletonSide::Singleton {
+                continue;
+            }
+            if let Some((key_owner, kind, contested)) =
+                self.singleton_entry_definer(name, *side, method)
+            {
+                return Some(SingletonFound {
+                    owner: name.clone(),
+                    key_owner,
+                    kind,
+                    contested,
+                });
+            }
+        }
+        None
+    }
+
+    /// Build the class object's singleton chain: its singleton entry, its
+    /// extends (direct then hook-extended, each expanded through the module's
+    /// instance chain), then the written superclass's singleton chain. `None`
+    /// where the port cannot settle an order (a cycle, a failed module chain).
+    fn singleton_chain(&self, class: &str) -> Option<std::sync::Arc<SingletonChain>> {
+        self.cached_singleton_chain(class, false)
+    }
+
+    fn cached_singleton_chain(
+        &self,
+        class: &str,
+        hooks_first: bool,
+    ) -> Option<std::sync::Arc<SingletonChain>> {
+        let cache = self
+            .singleton_chains
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = (class.to_string(), hooks_first);
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.get(&key) {
+                return hit.clone();
+            }
+        }
+        let built = self
+            .build_singleton_chain(class, &mut Vec::new(), hooks_first)
+            .map(std::sync::Arc::new);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_insert_with(|| built.clone()).clone()
+    }
+
+    fn build_singleton_chain(
+        &self,
+        class: &str,
+        stack: &mut Vec<String>,
+        hooks_first: bool,
+    ) -> Option<SingletonChain> {
+        if stack.iter().any(|s| s == class) || stack.len() > CHAIN_LIMIT {
+            return None;
+        }
+        stack.push(class.to_string());
+        let mut entries: Vec<SingletonEntry> = Vec::new();
+        let mut marks: Vec<SingletonMark> = Vec::new();
+        let mut level_starts: Vec<usize> = Vec::new();
+        let mut level_classes: Vec<String> = Vec::new();
+
+        let prepends = self.ordered_singleton_prepends(class);
+        for raw in &prepends {
+            let resolved = self
+                .resolve_override_ancestor(class, raw)
+                .filter(|p| self.known_user(p));
+            if let Some(p) = resolved {
+                let sub = self.instance_chain(&p)?;
+                for entry in &sub.entries {
+                    entries.push(match entry {
+                        ChainEntry::Project(n) => SingletonEntry::Project {
+                            name: n.clone(),
+                            side: SingletonSide::Instance,
+                        },
+                        ChainEntry::External { raw, from } => SingletonEntry::External {
+                            raw: raw.clone(),
+                            from: from.clone(),
+                        },
+                    });
+                }
+                for mark in &sub.marks {
+                    marks.push(SingletonMark {
+                        node: mark.node.clone(),
+                        kind: SingletonMarkKind::Include,
+                        listed: mark.listed.clone(),
+                        multi_file: mark.multi_file,
+                    });
+                }
+            } else {
+                entries.push(SingletonEntry::External {
+                    raw: raw.strip_prefix("::").unwrap_or(raw).to_string(),
+                    from: class.to_string(),
+                });
+            }
+        }
+        let class_start = entries.len();
+        entries.push(SingletonEntry::Project {
+            name: class.to_string(),
+            side: SingletonSide::Singleton,
+        });
+        level_starts.push(class_start);
+        level_classes.push(class.to_string());
+
+        let own: Vec<String> = self
+            .ordered_singleton_extends(class)
+            .into_iter()
+            .filter(|raw| !prepends.contains(raw))
+            .collect();
+        let hook_pairs = self.singleton_hook_targets(class);
+        let hook_open = hook_pairs
+            .iter()
+            .any(|(_, raw)| mixin_marker(raw));
+        let mut hook_named: Vec<(String, String)> = Vec::new();
+        for (mixin, raw) in &hook_pairs {
+            if mixin_marker(raw) {
+                continue;
+            }
+            hook_named.push((mixin.clone(), raw.clone()));
+        }
+
+        let extend_listed = self
+            .ancestry
+            .extend_listed
+            .get(class)
+            .cloned()
+            .unwrap_or_default();
+        let multi_file = own.len() >= 2
+            && self.ancestry.decl_files.get(class).copied().unwrap_or(0) >= 2;
+        if !extend_listed.is_empty() || multi_file {
+            marks.push(SingletonMark {
+                node: class.to_string(),
+                kind: SingletonMarkKind::Extend,
+                listed: extend_listed,
+                multi_file,
+            });
+        }
+        if hook_open || self.unnamed_instance_mixin(class) {
+            marks.push(SingletonMark {
+                node: class.to_string(),
+                kind: SingletonMarkKind::IncludeHook,
+                listed: vec![MIXIN_WILDCARD.to_string(), MIXIN_UNNAMED.to_string()],
+                multi_file: false,
+            });
+        }
+        if !own.is_empty() && !hook_named.is_empty() {
+            marks.push(SingletonMark {
+                node: class.to_string(),
+                kind: SingletonMarkKind::HookOrderOwn,
+                listed: Vec::new(),
+                multi_file: false,
+            });
+        }
+        if self.hook_plan_unordered(class) {
+            marks.push(SingletonMark {
+                node: class.to_string(),
+                kind: SingletonMarkKind::HookOrderUnordered,
+                listed: Vec::new(),
+                multi_file: false,
+            });
+        }
+
+        let own_extends: Vec<(String, String)> = own
+            .iter()
+            .map(|raw| (class.to_string(), raw.clone()))
+            .collect();
+        let hook_extends: Vec<(String, String)> = hook_named;
+        let all_extends: Vec<(String, String)> = if hooks_first {
+            hook_extends.into_iter().chain(own_extends).collect()
+        } else {
+            own_extends.into_iter().chain(hook_extends).collect()
+        };
+        for (from, raw) in all_extends {
+            let resolved = self.resolve_override_ancestor(&from, &raw);
+            let project = resolved.filter(|p| self.known_user(p));
+            if let Some(p) = project {
+                let sub = self.instance_chain(&p)?;
+                for entry in &sub.entries {
+                    entries.push(match entry {
+                        ChainEntry::Project(n) => SingletonEntry::Project {
+                            name: n.clone(),
+                            side: SingletonSide::Instance,
+                        },
+                        ChainEntry::External { raw, from } => SingletonEntry::External {
+                            raw: raw.clone(),
+                            from: from.clone(),
+                        },
+                    });
+                }
+                for mark in &sub.marks {
+                    marks.push(SingletonMark {
+                        node: mark.node.clone(),
+                        kind: SingletonMarkKind::Include,
+                        listed: mark.listed.clone(),
+                        multi_file: mark.multi_file,
+                    });
+                }
+            } else {
+                entries.push(SingletonEntry::External {
+                    raw: raw.strip_prefix("::").unwrap_or(&raw).to_string(),
+                    from: from.clone(),
+                });
+            }
+        }
+
+        if let Some(entry) = self.override_classes.get(class) {
+            if let Some(raw_sup) = &entry.superclass {
+                let resolved = self
+                    .resolve_override_ancestor(class, raw_sup)
+                    .filter(|p| self.known_user(p));
+                if let Some(sup) = resolved {
+                    let sub = self.build_singleton_chain(&sup, stack, hooks_first)?;
+                    let offset = entries.len();
+                    for start in sub.level_starts {
+                        level_starts.push(offset + start);
+                    }
+                    level_classes.extend(sub.level_classes);
+                    entries.extend(sub.entries);
+                    marks.extend(sub.marks);
+                } else {
+                    entries.push(SingletonEntry::External {
+                        raw: raw_sup.strip_prefix("::").unwrap_or(raw_sup).to_string(),
+                        from: class.to_string(),
+                    });
+                }
+            }
+        }
+        stack.pop();
+        Some(SingletonChain {
+            entries,
+            marks,
+            level_starts,
+            level_classes,
+        })
+    }
+
+    /// `SingletonExternalAhead.withhold?`: an external entry ahead of the
+    /// later of the first writer and the owner may answer first.
+    fn singleton_external_ahead_withhold(
+        &self,
+        core: &CoreIndex,
+        chain: &SingletonChain,
+        method: &str,
+        owner: &str,
+    ) -> bool {
+        let definer = chain.entries.iter().position(|e| match e {
+            SingletonEntry::Project { name, side } => match side {
+                SingletonSide::Singleton => {
+                    self.fold_defines_singleton(name, method)
+                        || self
+                            .singleton_copy_source(name, method)
+                            .is_some_and(|(src, _)| src == *name)
+                }
+                SingletonSide::Instance => self.fold_defines_instance(name, method),
+            },
+            SingletonEntry::External { .. } => false,
+        });
+        let Some(definer) = definer else {
+            return true;
+        };
+        let owner_index = chain.entries.iter().position(|e| {
+            matches!(e, SingletonEntry::Project { name, .. } if name == owner)
+        });
+        let Some(owner_index) = owner_index else {
+            return true;
+        };
+        let stop = definer.max(owner_index);
+        chain.entries[..stop.min(chain.entries.len())]
+            .iter()
+            .any(|e| match e {
+                SingletonEntry::External { raw, from } => {
+                    !external_lacks(core, from, raw, method)
+                }
+                SingletonEntry::Project { .. } => false,
+            })
+    }
+
+    /// `dynamic_singleton_definer_ahead?`: an entry ahead of the owner may
+    /// answer the name without a `def` (a macro/alias/`define_method`, an
+    /// `extended` hook, a hook-open node), or an `inherited` hook on the chain
+    /// runs when the receiver's class is created.
+    fn dynamic_singleton_definer_ahead(
+        &self,
+        chain: &SingletonChain,
+        class_name: &str,
+        method: &str,
+        owner: &str,
+    ) -> bool {
+        if class_name != owner && self.inherited_hook_on_chain(chain, class_name) {
+            return true;
+        }
+        let hook_open = |name: &str| {
+            chain
+                .marks
+                .iter()
+                .any(|m| m.kind == SingletonMarkKind::IncludeHook && m.node == name)
+        };
+        for entry in &chain.entries {
+            let SingletonEntry::Project { name, side } = entry else {
+                continue;
+            };
+            if name == owner {
+                return false;
+            }
+            let defines_without_def = match side {
+                SingletonSide::Instance => {
+                    self.instance_defines_name(name, method)
+                        || self.singleton_defines_name(name, "extended")
+                }
+                SingletonSide::Singleton => {
+                    self.singleton_defines_name(name, method)
+                        || self
+                            .ancestry
+                            .open_names
+                            .contains(&(name.clone(), OpenNamesMark::Singleton))
+                        || self
+                            .ancestry
+                            .open_names
+                            .contains(&(name.clone(), OpenNamesMark::Open))
+                }
+            };
+            if defines_without_def {
+                return true;
+            }
+            if *side == SingletonSide::Singleton && hook_open(name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn inherited_hook_on_chain(&self, chain: &SingletonChain, receiver_name: &str) -> bool {
+        chain.entries.iter().any(|entry| {
+            let SingletonEntry::Project { name, side } = entry else {
+                return false;
+            };
+            if name == receiver_name {
+                return false;
+            }
+            match side {
+                SingletonSide::Singleton => {
+                    self.fold_defines_singleton(name, "inherited")
+                        || self.ancestry.possible_singletons.contains(&(
+                            name.clone(),
+                            "inherited".to_string(),
+                        ))
+                }
+                SingletonSide::Instance => {
+                    self.fold_defines_instance(name, "inherited")
+                        || self.override_classes.get(name).is_some_and(|e| {
+                            e.methods.contains("inherited")
+                                || e.method_visibilities.contains_key("inherited")
+                        })
+                        || self
+                            .discovered_methods
+                            .get(name)
+                            .is_some_and(|m| m.contains("inherited"))
+                        || self.ancestry.possible.contains(&(
+                            name.clone(),
+                            "inherited".to_string(),
+                        ))
+                }
+            }
+        })
+    }
+
+    /// The reference `positioned_singleton_definer`: the first project entry
+    /// that defines the name, reading class objects alone with `copies: true`
+    /// (a fold copy is reported as its module).
+    fn positioned_singleton_definer(
+        &self,
+        chain: &SingletonChain,
+        method: &str,
+        copies: bool,
+    ) -> Option<String> {
+        for entry in &chain.entries {
+            let SingletonEntry::Project { name, side } = entry else {
+                continue;
+            };
+            if copies && *side != SingletonSide::Singleton {
+                continue;
+            }
+            match side {
+                SingletonSide::Singleton => {
+                    if self.fold_defines_singleton(name, method) {
+                        return Some(name.clone());
+                    }
+                    if let Some((src, _)) = self.singleton_copy_source(name, method) {
+                        if copies {
+                            return Some(src);
+                        }
+                        if src == *name {
+                            return Some(name.clone());
+                        }
+                    }
+                }
+                SingletonSide::Instance => {
+                    if !copies && self.fold_defines_instance(name, method) {
+                        return Some(name.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the reference's `hook_extensions` plan for `class_name` is
+    /// unordered: one hook names more than one module, an include edge is
+    /// unpositioned, or a multi-file class has two or more hook targets.
+    fn hook_plan_unordered(&self, class_name: &str) -> bool {
+        let listed = self.ancestry.include_listed.get(class_name);
+        let mut total_targets = 0usize;
+        for (from, raw) in self.ordered_instance_mixin_edges(class_name) {
+            if mixin_marker(&raw) {
+                continue;
+            }
+            let Some(m) = self.resolve_override_ancestor(&from, &raw) else {
+                continue;
+            };
+            let (included, prepended) = self.hook_edge_kinds(class_name, &raw);
+            let unpositioned = listed.is_some_and(|l| {
+                l.iter().any(|n| {
+                    n == &raw || n == MIXIN_WILDCARD || n == MIXIN_UNNAMED
+                })
+            });
+            let mut modules = 0usize;
+            let mut has_targets = false;
+            if let Some(targets) = self.ancestry.hook_extends.get(&m) {
+                for (kind, t) in targets {
+                    let applies = match kind {
+                        HookExtendKind::Included => included,
+                        HookExtendKind::Prepended => prepended,
+                        HookExtendKind::ConstGet => true,
+                    };
+                    if !applies {
+                        continue;
+                    }
+                    if *kind == HookExtendKind::ConstGet {
+                        if self.const_get_target(&m, t).is_some() {
+                            has_targets = true;
+                            total_targets += 1;
+                        }
+                        continue;
+                    }
+                    has_targets = true;
+                    total_targets += 1;
+                    if t != "<included>" && t != "<prepended>" {
+                        modules += 1;
+                    }
+                }
+            }
+            if has_targets && (modules > 1 || unpositioned) {
+                return true;
+            }
+        }
+        total_targets >= 2
+            && self
+                .ancestry
+                .decl_files
+                .get(class_name)
+                .copied()
+                .unwrap_or(0)
+                >= 2
+    }
+
+    /// `singleton_hook_order_split?`: the class's own `extend`s and its
+    /// hook-extended modules have no known order; withhold when the two
+    /// orders answer differently.
+    fn singleton_hook_order_split(
+        &self,
+        chain: &SingletonChain,
+        class_name: &str,
+        method: &str,
+    ) -> bool {
+        let has_own = chain
+            .marks
+            .iter()
+            .any(|m| m.kind == SingletonMarkKind::HookOrderOwn);
+        let has_unordered = chain
+            .marks
+            .iter()
+            .any(|m| m.kind == SingletonMarkKind::HookOrderUnordered);
+        if !has_own && !has_unordered {
+            return false;
+        }
+        let answer = self.positioned_singleton_definer(chain, method, false);
+        if has_unordered {
+            let copies = self.positioned_singleton_definer(chain, method, true);
+            return answer != copies;
+        }
+        let Some(alt) = self.cached_singleton_chain(class_name, true) else {
+            return true;
+        };
+        let other = self.positioned_singleton_definer(&alt, method, false);
+        answer != other
+    }
+
+    /// `singleton_mixin_split?`'s unnamed-extend half: a class with
+    /// `extend(*MODS)` (the `:extend` mark listing UNNAMED) may have a module
+    /// no table names ahead of a definer behind the class object.
+    fn singleton_mixin_split(
+        &self,
+        chain: &SingletonChain,
+        method: &str,
+        _owner: &str,
+    ) -> bool {
+        let answer = self.positioned_singleton_definer(chain, method, false);
+        for mark in &chain.marks {
+            if mark.kind != SingletonMarkKind::Extend
+                || !mark.listed.iter().any(|n| n == MIXIN_UNNAMED)
+            {
+                continue;
+            }
+            let own_index = chain.entries.iter().position(|e| {
+                matches!(
+                    e,
+                    SingletonEntry::Project { name, side: SingletonSide::Singleton } if name == &mark.node
+                )
+            });
+            let answered_ahead = own_index.is_some_and(|idx| {
+                let stop = (idx + 1).min(chain.entries.len());
+                chain.entries[..stop].iter().any(|e| {
+                    matches!(e, SingletonEntry::Project { name, .. } if Some(name) == answer.as_ref())
+                })
+            });
+            if !answered_ahead {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `unseen_definer_split?`: a hidden hook definer, a hook-block rival on
+    /// the owner's level, or a foreign `def C.x` behind a fold copy.
+    fn unseen_definer_split(
+        &self,
+        _core: &CoreIndex,
+        chain: &SingletonChain,
+        class_name: &str,
+        method: &str,
+        found: &SingletonFound,
+    ) -> bool {
+        let owner = &found.owner;
+        if self.hidden_hook_definer(chain, class_name, method, owner) {
+            return true;
+        }
+        if self.hook_block_rival(chain, method, owner) {
+            return true;
+        }
+        found.key_owner != found.owner
+            && self
+                .ancestry
+                .object_singleton_definers
+                .contains(&(found.owner.clone(), method.to_string()))
+    }
+
+    fn hidden_hook_definer(
+        &self,
+        chain: &SingletonChain,
+        class_name: &str,
+        method: &str,
+        owner: &str,
+    ) -> bool {
+        let nonpublic = self
+            .ancestry
+            .concern_block_nonpublic
+            .contains(&(owner.to_string(), method.to_string()))
+            || matches!(
+                self.method_visibility(owner, method),
+                Some(Visibility::Private | Visibility::Protected)
+            );
+        if !nonpublic {
+            return false;
+        }
+        let on_instance_chain = chain.entries.iter().any(|e| {
+            matches!(
+                e,
+                SingletonEntry::Project { name, side: SingletonSide::Instance } if name == owner
+            )
+        });
+        if !on_instance_chain {
+            return false;
+        }
+        let extends = self.singleton_extends_of_raw(class_name);
+        extends.iter().all(|raw| {
+            let written = raw.strip_prefix("::").unwrap_or(raw);
+            owner != written && !owner.ends_with(&format!("::{written}"))
+        })
+    }
+
+    fn singleton_extends_of_raw(&self, class_name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut current = Some(class_name.to_string());
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(c) = current {
+            if !seen.insert(c.clone()) || seen.len() > CHAIN_LIMIT {
+                break;
+            }
+            if let Some(listed) = self.ancestry.singleton_listed.get(&c) {
+                for n in listed.iter().filter(|n| !mixin_marker(n)) {
+                    if !out.contains(n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            if let Some(entry) = self.override_classes.get(&c) {
+                for n in &entry.extends {
+                    if !out.contains(n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            current = self.project_superclass(&c);
+        }
+        out
+    }
+
+    fn hook_block_rival(&self, chain: &SingletonChain, method: &str, owner: &str) -> bool {
+        let Some(index) = chain.entries.iter().position(|e| {
+            matches!(
+                e,
+                SingletonEntry::Project { name, side: SingletonSide::Singleton } if name == owner
+            )
+        }) else {
+            return false;
+        };
+        let Some(level) = chain.level_starts.iter().rposition(|&s| s <= index) else {
+            return false;
+        };
+        let start = chain.level_starts[level];
+        let end = chain
+            .level_starts
+            .get(level + 1)
+            .copied()
+            .unwrap_or(chain.entries.len());
+        chain.entries[start..end.min(chain.entries.len())]
+            .iter()
+            .any(|e| match e {
+                SingletonEntry::Project { name, side: SingletonSide::Instance }
+                    if name.ends_with("::<included>") || name.ends_with("::<prepended>") =>
+                {
+                    self.fold_defines_instance(name, method)
+                }
+                _ => false,
+            })
     }
 
     /// Every instance mixin edge of `q` the port holds, as `(from, raw)`:
@@ -1831,6 +2840,47 @@ impl SourceIndex {
             edges.extend(listed.iter().map(|r| (q.to_string(), r.clone())));
         }
         edges
+    }
+
+    /// `q`'s direct instance mixin spellings in the reference's
+    /// `discovered_includes` search order: prepends ahead of includes, later
+    /// statements nearer, one statement's arguments in call order.
+    fn ordered_instance_mixin_edges(&self, q: &str) -> Vec<(String, String)> {
+        let mut prepends: Vec<String> = Vec::new();
+        let mut includes: Vec<String> = Vec::new();
+        if let Some(groups) = self.ancestry.groups.get(q) {
+            for (prepend, names) in groups {
+                if *prepend {
+                    let mut fresh: Vec<String> = Vec::new();
+                    for n in names {
+                        if !prepends.contains(n) && !fresh.contains(n) {
+                            fresh.push(n.clone());
+                        }
+                    }
+                    fresh.extend(prepends);
+                    prepends = fresh;
+                } else {
+                    let fresh: Vec<String> = names
+                        .iter()
+                        .filter(|n| !includes.contains(*n))
+                        .cloned()
+                        .collect();
+                    let mut next = fresh;
+                    next.extend(includes);
+                    includes = next;
+                }
+            }
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        for raw in prepends.into_iter().chain(includes) {
+            if !out.iter().any(|(_, r)| r == &raw) {
+                out.push((q.to_string(), raw));
+            }
+        }
+        if out.is_empty() {
+            return self.instance_mixin_edges(q);
+        }
+        out
     }
 
     /// Whether one of `q`'s direct `extend`s has an INSTANCE hook `def`:
@@ -1962,8 +3012,7 @@ impl SourceIndex {
                 }
                 None => {
                     if !hook_only
-                        && (external_may_define(core, &from, &raw, method, true)
-                            || (open && !rbs_knows_candidate(core, &from, &raw)))
+                        && self.external_may_answer(core, &from, &raw, method, open)
                     {
                         return true;
                     }
@@ -2139,15 +3188,57 @@ impl SourceIndex {
         false
     }
 
-    /// `external_may_answer?` for an entry written `raw` from `from`.
+    /// Whether a lexical candidate is still a project entry on the
+    /// reference's `ResolutionChain` (`known_user_class?`): a known user (a
+    /// superclass, method, visibility or include row), a `def` node, a
+    /// discovered/macro method key, or an include edge under it.
+    fn candidate_project_entry(&self, cand: &str) -> bool {
+        self.known_user(cand)
+            || self.ancestry.def_owners.contains(cand)
+            || self.discovered_methods.contains_key(cand)
+            || self.ancestry.include_listed.contains_key(cand)
+    }
+
+    /// `external_may_answer?` for an entry written `raw` from `from`: an
+    /// external no project class resolves to still answers through any
+    /// candidate's RBS method table, macro-named slot, or open surface
+    /// (`open_extend?`: a project module's hook evidence, a concern, or an
+    /// extended module closure — a module declared only in project `sig/`
+    /// keeps its `def Q.included` hook evidence here). A candidate that is
+    /// still a project entry (`candidate_project_entry`: a project-`sig/`-only
+    /// module with its own `def`s or a `define_method`) is read like the
+    /// project-entry branch — RBS-known answers only from the discovered/core
+    /// method tables, otherwise from its instance records, macros and open
+    /// hook — but without `chain_answers?`'s `method_missing` check or a walk
+    /// of the entry's own include edges. Only an external no candidate
+    /// declares is opaque under `open`. Shared by the instance and singleton
+    /// mixin walks.
     fn external_may_answer(&self, core: &CoreIndex, from: &str, raw: &str, method: &str, open: bool) -> bool {
         if external_may_define(core, from, raw, method, true) {
             return true;
         }
-        if let Some(q) = self.resolve_override_ancestor(from, raw) {
-            return self.macro_named(&q, method) || (open && self.open_extend(core, &q));
+        let candidates = self.lexical_candidates(from, raw);
+        let answers = |c: &str| {
+            if self.candidate_project_entry(c) {
+                if rbs_known_candidate(core, c) {
+                    self.discovered_methods.get(c).is_some_and(|m| m.contains(method))
+                        || core.qualified_class_has_method(c, method)
+                } else {
+                    self.instance_records(c, method)
+                        || self.macro_named(c, method)
+                        || (open && (self.hook_capable(c) || self.open_extend(core, c)))
+                }
+            } else {
+                self.macro_named(c, method) || (open && self.open_extend(core, c))
+            }
+        };
+        if candidates.iter().any(|c| answers(c)) {
+            return true;
         }
-        open && !rbs_knows_candidate(core, from, raw)
+        open
+            && !candidates
+                .iter()
+                .any(|c| self.discovered_classes.contains(c) || rbs_known_candidate(core, c))
     }
 
     /// Upstream v0.4.6 (#2269 / #2094, `RbsReceiverSurface.singleton_mixin_may_answer?`)
@@ -2292,44 +3383,142 @@ impl SourceIndex {
     /// census cannot name never reaches a hook edge (its own unknown-mixin
     /// silence covers the row).
     fn singleton_hook_targets(&self, class_name: &str) -> Vec<(String, String)> {
-        self.instance_mixin_edges(class_name)
-            .into_iter()
-            .filter(|(_, raw)| !mixin_marker(raw))
-            .filter_map(|(from, raw)| {
-                self.resolve_override_ancestor(&from, &raw)
-                    .map(|m| (m, raw))
-            })
-            .flat_map(|(m, raw)| {
-                let (included, prepended) = self.hook_edge_kinds(class_name, &raw);
-                self.ancestry
-                    .hook_extends
-                    .get(&m)
-                    .map(|targets| {
-                        targets
-                            .iter()
-                            .filter(|(kind, _)| match kind {
-                                HookExtendKind::Included => included,
-                                HookExtendKind::Prepended => prepended,
-                                HookExtendKind::ConstGet => true,
-                            })
-                            .map(|(_, t)| {
-                                // The reference's `hook_target_pair`: a
-                                // constant written in the mixin's body looks
-                                // up `Mixin::Raw` first (the mixin is the
-                                // innermost cref), then falls back to the
-                                // spelling; `<included>` hook blocks resolve
-                                // the same way to `Mixin::<included>`.
-                                let own = (!t.starts_with("::")).then(|| format!("{m}::{t}"));
-                                let resolved = own
-                                    .filter(|own| self.override_classes.contains_key(own))
-                                    .unwrap_or_else(|| t.clone());
-                                (m.clone(), resolved)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect()
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen_mixins: HashSet<String> = HashSet::new();
+        for (from, raw) in self.ordered_instance_mixin_edges(class_name) {
+            if mixin_marker(&raw) {
+                continue;
+            }
+            let Some(m) = self.resolve_override_ancestor(&from, &raw) else {
+                continue;
+            };
+            let (included, prepended) = self.hook_edge_kinds(class_name, &raw);
+            self.collect_hook_targets_recursive(
+                &m,
+                included,
+                prepended,
+                &mut out,
+                &mut seen_mixins,
+            );
+        }
+        out
+    }
+
+    fn collect_hook_targets_recursive(
+        &self,
+        mixin: &str,
+        included: bool,
+        prepended: bool,
+        out: &mut Vec<(String, String)>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !seen.insert(mixin.to_string()) {
+            return;
+        }
+        self.collect_hook_targets(mixin, included, prepended, out);
+        if self.is_concern(mixin) {
+            for (_, dep_raw) in self.ordered_instance_mixin_edges(mixin) {
+                if mixin_marker(&dep_raw) {
+                    continue;
+                }
+                let Some(dep) = self.resolve_override_ancestor(mixin, &dep_raw) else {
+                    continue;
+                };
+                if self.is_concern(&dep) {
+                    self.collect_hook_targets_recursive(
+                        &dep, included, prepended, out, seen,
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_concern(&self, q: &str) -> bool {
+        self.override_classes.get(q).is_some_and(|e| {
+            e.extends
+                .iter()
+                .any(|x| x.strip_prefix("::").unwrap_or(x) == CONCERN)
+        })
+    }
+
+    /// `const_get_target(mixin, raw)` for an ActiveSupport::Concern's
+    /// `ClassMethods`: a project module on `mixin`'s instance chain (or
+    /// `mixin` itself) spelling `Owner::Raw`, else a project top-level `Raw`
+    /// — never a lexical namespace of the mixin (`A::M` does not reach
+    /// `A::ClassMethods`).
+    fn const_get_target(&self, mixin: &str, raw: &str) -> Option<String> {
+        let mut owners: Vec<String> = vec![mixin.to_string()];
+        if let Some(chain) = self.instance_chain(mixin) {
+            for entry in &chain.entries {
+                if let ChainEntry::Project(name) = entry {
+                    if !owners.contains(name) {
+                        owners.push(name.clone());
+                    }
+                }
+            }
+        }
+        for owner in owners {
+            let candidate = format!("{owner}::{raw}");
+            if self.known_user(&candidate) {
+                return Some(candidate);
+            }
+        }
+        self.known_user(raw).then(|| raw.to_string())
+    }
+
+    fn collect_hook_targets(
+        &self,
+        mixin: &str,
+        included: bool,
+        prepended: bool,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let Some(targets) = self.ancestry.hook_extends.get(mixin) else {
+            return;
+        };
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        let mut named: Vec<(String, String)> = Vec::new();
+        let mut const_get: Vec<(String, String)> = Vec::new();
+        for (kind, t) in targets {
+            let applies = match kind {
+                HookExtendKind::Included => included,
+                HookExtendKind::Prepended => prepended,
+                HookExtendKind::ConstGet => true,
+            };
+            if !applies {
+                continue;
+            }
+            if *kind == HookExtendKind::ConstGet {
+                if let Some(found) = self.const_get_target(mixin, t) {
+                    let raw = if found.starts_with("::") {
+                        found
+                    } else {
+                        format!("::{found}")
+                    };
+                    const_get.push((mixin.to_string(), raw));
+                }
+                continue;
+            }
+            // The reference's `hook_target_pair`: a constant written in the
+            // mixin's body looks up `Mixin::Raw` first (the mixin is the
+            // innermost cref), then falls back to the spelling; `<included>`
+            // hook blocks resolve the same way to `Mixin::<included>`.
+            let own = (!t.starts_with("::")).then(|| format!("{mixin}::{t}"));
+            let resolved = own
+                .filter(|own| self.known_user(own))
+                .unwrap_or_else(|| t.clone());
+            let pair = (mixin.to_string(), resolved);
+            if t == "<included>" || t == "<prepended>" {
+                blocks.push(pair);
+            } else {
+                named.push(pair);
+            }
+        }
+        // The reference's `hook_targets` puts hook-block modules first, then
+        // named modules, then the concern's `ClassMethods` const_get.
+        out.extend(blocks);
+        out.extend(named);
+        out.extend(const_get);
     }
 
     /// The hooks an instance-side edge of `owner` to `raw` runs: `included`

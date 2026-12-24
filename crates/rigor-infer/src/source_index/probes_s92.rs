@@ -1147,6 +1147,14 @@ fn legacy_collect_fold_defs(
             owners.push(owner.clone());
         }
     }
+    for ast in asts {
+        for (owner, method, kind) in collect_def_node_candidates(ast) {
+            let owners = definers.entry((method, kind)).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
     (defs, definers)
 }
 

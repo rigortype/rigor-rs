@@ -11,7 +11,7 @@ use super::{
     collect_declared_names, collect_literal_constants, collect_meta_new_writes,
     collect_override_classes, def_root_cx, qualify, DefKind,
     file_orphan_defs, infer_method_returns, invert_definers, mutated_constant_names, walk_defs,
-    walk_fold_defs, ConstLit, DefTables, FileDefs, FoldDefs, FoldSite, Harvest, HarvestedClass,
+    walk_fold_defs, ConstLit, DefTables, FileDefs, FoldDefs, FoldSite, FoldTail, Harvest, HarvestedClass,
     HarvestedFoldDef, SourceIndex, WrittenChain,
 };
 
@@ -106,6 +106,8 @@ impl SourceIndex {
         // positives. Kept entirely separate from the collapsed `classes` map —
         // no other rule is affected.
         collect_override_classes(ast, ast.root(), &[], &mut h.override_classes);
+        h.header_nestings = crate::const_resolver::HeaderNestings::build(ast);
+        h.def_node_candidates = super::literal_fold::collect_def_node_candidates(ast);
 
         // Upstream's refine census (rigor-rs#446): the file-wide
         // `RefineSelf` context walk — per-module rows, the `*`-charged
@@ -152,6 +154,41 @@ impl SourceIndex {
         // defaults, dynamic constant-path parents). The reference's
         // Prism-child walk reaches them; the port mirrors it span-wise.
         file_orphan_defs(ast, &declared, &visited, &mut tables);
+        // rigor-rs#1310 — the instance-side Forwardable delegator names and
+        // the literal `Struct.new` / `Data.define` member names the reference
+        // records in `discovered_methods` alongside `attr_*` / `define_method`.
+        // They join the same call-introduced tables so the merge's
+        // `subtract_def_methods` still lets a plain `def` of the name win.
+        {
+            let facts = ast.ancestry_facts();
+            for (owner, names) in facts
+                .instance_forwardable
+                .iter()
+                .chain(facts.meta_members.iter())
+            {
+                if owner.is_empty() || names.is_empty() {
+                    continue;
+                }
+                tables
+                    .macro_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(names.iter().cloned());
+                tables
+                    .file_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(names.iter().cloned());
+                if owner == "Object" {
+                    tables.file_toplevel.extend(names.iter().cloned());
+                }
+            }
+            for owner in &facts.meta_member_layouts {
+                if !owner.is_empty() {
+                    h.meta_member_layouts.insert(owner.clone());
+                }
+            }
+        }
         // `apply_alias_def_nodes`: an `alias_method :new, :old` whose `old`
         // names a `def` hands the new name `old`'s def node — which the
         // merge's `subtract_def_methods` then strips cross-file. Resolving
@@ -361,6 +398,7 @@ impl SourceIndex {
                     has_explicit_return: d.has_explicit_return,
                     arity: d.arity,
                     params: d.params.clone(),
+                    from_singleton_class: d.from_singleton_class,
                 })
                 .collect();
             h.fold_defs.extend(adoptions);
@@ -443,6 +481,7 @@ impl SourceIndex {
         for (file, (h, _)) in files.iter().enumerate() {
             let h = h.borrow();
             idx.refinement_wildcard |= h.targets_wildcard;
+            idx.header_nestings.merge_buckets_from(&h.header_nestings);
             for oc in &h.override_classes {
                 idx.ingest_override_class(
                     file,
@@ -464,6 +503,7 @@ impl SourceIndex {
             let h = h.borrow();
             let facts = ast.ancestry_facts();
             idx.ancestry.ingest(
+                file,
                 facts,
                 h.override_classes.iter().map(|oc| oc.qualified.as_str()),
             );
@@ -591,6 +631,7 @@ impl SourceIndex {
             idx.file_index.insert(ast.file_key().clone(), i);
             idx.toplevel_defs.extend(h.toplevel_defs.iter().cloned());
             idx.toplevel_nil_q |= h.toplevel_nil_q;
+            idx.meta_member_layouts.extend(h.meta_member_layouts.iter().cloned());
             idx.defined_method_names.extend(h.defined_method_names.iter().cloned());
             for (owner, methods) in &h.macro_methods {
                 idx.discovered_methods
@@ -898,18 +939,47 @@ impl SourceIndex {
         // Issue #113: the site borrows the mini-tree its harvest owns, so this
         // pass reads no AST at all. `asts` above is Pass 3's alone.
         let mut defs: FoldDefs<'_> = FoldDefs::new();
-        for (h, _) in files {
+        for (file, (h, _)) in files.iter().enumerate() {
             for d in &h.borrow().fold_defs {
                 defs.entry((d.owner.clone(), d.method.clone(), d.kind)).or_default().push(
                     FoldSite {
                         tail: &d.tail,
                         has_explicit_return: d.has_explicit_return,
                         arity: d.arity,
+                        file,
+                        from_singleton_class: d.from_singleton_class,
                     },
                 );
             }
         }
         idx.definers = invert_definers(&defs);
+        // The overridable-method degrade reads the reference's whole
+        // `discovered_def_nodes` / `discovered_singleton_def_nodes` tables,
+        // which hold every `def` node the walk files — including a def under a
+        // conditional or modifier (`def helper = 1 if $x`), which the direct
+        // fold-site walk skips. Add those owners/methods as definer candidates
+        // so a related conditional override still degrades the base's fold.
+        for (h, _) in files {
+            for (owner, method, kind) in &h.borrow().def_node_candidates {
+                let owners = idx
+                    .definers
+                    .entry((method.clone(), *kind))
+                    .or_default();
+                if !owners.contains(owner) {
+                    owners.push(owner.clone());
+                }
+            }
+        }
+        for (file, (h, _)) in files.iter().enumerate() {
+            for d in &h.borrow().fold_defs {
+                if matches!(d.tail, FoldTail::Decline) {
+                    continue;
+                }
+                let key = (d.owner.clone(), d.method.clone(), d.kind);
+                idx.fold_arities.insert(key.clone(), d.arity);
+                idx.fold_value_files.insert(key, file);
+            }
+        }
         idx.literal_returns = idx.compute_literal_returns(core, &defs);
         idx.overridden_instance_returns = idx.compute_overridden_instance_returns();
         // rigor-rs#462: the `<toplevel>` call-site arity ranges.

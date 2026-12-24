@@ -1701,6 +1701,341 @@ fn singleton_failure_controls_still_carry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1265 x rigor-rs#1320: a reopened core class whose instance build
+/// fails on an unresolved member type (`NoTypeFoundError`, raised while the
+/// definition is built) and whose singleton build fails on an unresolved
+/// `extend` reports the smaller of the two sides' tuples — the reference names
+/// `NoMixinFoundError on Aa`, for the class and for a subclass.
+#[test]
+fn unresolved_member_type_does_not_preempt_singleton_failure() {
+    let (idx, dir) = load(
+        "notype_instance_extend_singleton",
+        "class String\n  def shout: () -> Missing\n  extend Aa\nend\nclass Sub < String\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["String", "Sub"] {
+        assert_eq!(
+            facts.failures.get(q).map(|f| (f.error_class, f.member)),
+            Some(("RBS::NoMixinFoundError", Some("Aa"))),
+            "{q}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: with no singleton-side failure the instance tuple is reported.
+    let (idx, dir) = load(
+        "notype_instance_only",
+        "class String\n  def shout: () -> Missing\nend\nclass Sub < String\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["String", "Sub"] {
+        assert_eq!(
+            facts.failures.get(q).map(|f| (f.error_class, f.member)),
+            Some(("RBS::NoTypeFoundError", Some("Missing"))),
+            "{q}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1301: a namespaced `Object` / `Kernel` / `Comparable` declared as a
+/// module merges into the short-key leaf entry, where it can form a
+/// self-type/self-include cycle that exists in neither real definition. The
+/// short surface must not read that `None` as present: core receivers still
+/// witness absence (so `call.undefined-method` fires), and `String` still
+/// witnesses absence (so `call.possible-nil-receiver` stays silent on a
+/// nilable `String`). A genuine top-level cycle still declines conservatively.
+///
+/// rigor-rs#1308: the same leaf merge with an UNLOADED mixin or superclass
+/// must not truncate the core chain either, and a namespaced `Integer` method
+/// must not hide the core absence. A class whose own superclass is not loaded
+/// still declines conservatively.
+#[test]
+fn namespaced_core_module_merge_keeps_core_witnesses() {
+    let (idx, dir) = load(
+        "namespaced_core_merge_cycle",
+        "module App1\n  module Helpers\n  end\n  class Object\n    include Helpers\n  end\nend\n\
+         module App2\n  module Helpers\n  end\n  module Kernel\n    include Helpers\n  end\nend\n\
+         module App3\n  module Comparable\n    include ::Comparable\n  end\nend\n\
+         module App4\n  module String\n    include Nope\n  end\nend\n\
+         module App5\n  module Comparable\n    include Nope\n  end\nend\n\
+         module App6\n  module Object\n    include Nope\n  end\nend\n\
+         module App7\n  module Kernel\n    include Nope\n  end\nend\n\
+         module App8\n  class Range\n    include Nope\n  end\nend\n\
+         module App9\n  class Range < Nope\n  end\nend\n\
+         module App10\n  class Array\n    include Nope\n  end\nend\n\
+         module App11\n  class Array < Nope\n  end\nend\n\
+         module App12\n  class Integer\n    def zork: () -> Integer\n  end\nend\n\
+         class OwnSuper < Nope\nend\n\
+         class PlainControl\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "Hash",
+        "Symbol",
+        "Float",
+        "Range",
+        "NilClass",
+        "StandardError",
+        "Comparable",
+        "Object",
+        "Kernel",
+    ] {
+        assert!(
+            !idx.class_has_method(class, "zork"),
+            "{class}: short-key witness must fire"
+        );
+        assert!(
+            !idx.qualified_class_has_method(class, "zork"),
+            "{class}: qualified witness must fire"
+        );
+    }
+    assert!(idx.class_has_method("String", "upcase"));
+    assert!(idx.qualified_class_has_method("String", "upcase"));
+    // rigor-rs#1308: the namespaced `App12::Integer` method stays on that
+    // isolated entry and must not leak onto core `Integer`.
+    assert!(idx.class_has_method("Integer", "to_s"));
+    assert!(idx.qualified_class_has_method("App12::Integer", "zork"));
+    assert!(!idx.qualified_class_has_method("App12::Integer", "nope_zzz"));
+    // rigor-rs#1308 controls: a class whose own superclass is not loaded still
+    // declines, and a buildable project class still witnesses absence.
+    assert!(idx.class_has_method("OwnSuper", "zork"));
+    assert!(idx.qualified_class_has_method("OwnSuper", "zork"));
+    assert!(!idx.class_has_method("PlainControl", "zork"));
+    assert!(!idx.qualified_class_has_method("PlainControl", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: a GENUINE top-level cycle (`module Comparable; include
+    // ::Comparable`) fails the reference's build for String/Integer, so those
+    // witnesses decline while a class outside that chain still fires.
+    let (idx, dir) = load(
+        "reopened_comparable_cycle",
+        "module Comparable\n  include ::Comparable\nend\n",
+    );
+    assert!(idx.class_has_method("String", "zork"), "String build fails on the reference");
+    assert!(idx.class_has_method("Integer", "zork"), "Integer build fails on the reference");
+    assert!(!idx.class_has_method("Array", "zork"), "Array still witnesses absence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1319: a namespaced same-leaf `Comparable` / `Object` / `Kernel` /
+/// `BasicObject` / `Enumerable` that DEFINES a method (or includes a loaded
+/// module defining one) must not leak that method into core receivers through
+/// the merged short-key chain. The qualified walk resolves the core class's
+/// own written ancestors, so both the short and qualified witnesses fire while
+/// the namespaced entries keep their own method.
+#[test]
+fn namespaced_core_module_method_definition_does_not_leak() {
+    let (idx, dir) = load(
+        "namespaced_core_method_leak",
+        "module AppA\n  module Comparable\n    def zork: () -> Integer\n  end\nend\n\
+         module AppB\n  module Object\n    def zork: () -> Integer\n  end\nend\n\
+         module AppC\n  module Kernel\n    def zork: () -> Integer\n  end\nend\n\
+         module AppD\n  module BasicObject\n    def zork: () -> Integer\n  end\nend\n\
+         module AppE\n  module Enumerable\n    def zork: () -> Integer\n  end\nend\n\
+         module AppF\n  module Helper\n    def zork: () -> Integer\n  end\n  module Comparable\n    include Helper\n  end\nend\n\
+         module AppG\n  class String\n    def zork: () -> Integer\n  end\nend\n\
+         class PlainControl\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "NilClass",
+        "Comparable",
+        "Object",
+        "Kernel",
+        "BasicObject",
+        "Enumerable",
+    ] {
+        assert!(
+            !idx.class_has_method(class, "zork"),
+            "{class}: short-key witness must fire"
+        );
+        assert!(
+            !idx.qualified_class_has_method(class, "zork"),
+            "{class}: qualified witness must fire"
+        );
+    }
+    // The namespaced entries keep their own method (own def or loaded include).
+    for q in [
+        "AppA::Comparable",
+        "AppB::Object",
+        "AppC::Kernel",
+        "AppD::BasicObject",
+        "AppE::Enumerable",
+        "AppF::Comparable",
+        "AppG::String",
+    ] {
+        assert!(
+            idx.qualified_class_has_method(q, "zork"),
+            "{q}.zork must stay present"
+        );
+    }
+    // Must-still-fire controls: real core methods stay present and a buildable
+    // project class still witnesses absence.
+    for (class, method) in [
+        ("String", "upcase"),
+        ("Integer", "to_s"),
+        ("Array", "each"),
+        ("Comparable", "<"),
+        ("Object", "frozen?"),
+        ("Kernel", "tap"),
+    ] {
+        assert!(
+            idx.class_has_method(class, method),
+            "{class}#{method} must stay present"
+        );
+        assert!(
+            idx.qualified_class_has_method(class, method),
+            "qualified {class}#{method} must stay present"
+        );
+    }
+    assert!(!idx.class_has_method("PlainControl", "zork"));
+    assert!(!idx.qualified_class_has_method("PlainControl", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1333: the return-lookup family routes a core receiver through the
+/// qualified registry whenever one exists (as `class_has_method` does since
+/// #1308/#1319), so a namespaced same-leaf twin (`AppK::Kernel#zork`,
+/// `AppS::String#zork_str`, `AppO::Object#zork_obj`,
+/// `AppC::Comparable#zork_cmp`) must not leak its return, nil bit, tuple
+/// shape, block return, block-free return, void mark, arity or singleton
+/// return into core receivers through the merged short-key chain.
+#[test]
+fn namespaced_core_twin_return_lookups_do_not_leak() {
+    let (idx, dir) = load(
+        "namespaced_core_return_leak",
+        "module AppK\n  module Kernel\n    def zork: () -> Integer\n    def zork_nil: () -> String?\n    def zork_tuple: () -> [Integer, String]\n    def zork_block: () { () -> Integer } -> String\n    def zork_void: () -> void\n    def zork_arity: (Integer, String) -> Integer\n    def zork_bf: (String) -> Integer\n               | (String) { (String) -> void } -> nil\n  end\nend\n\
+         module AppS\n  class String\n    def zork_str: () -> Integer\n    def self.zork_s: () -> Integer\n    def self.zork_snil: () -> String?\n    def self.zork_stuple: () -> [Integer, Integer]\n    def self.zork_svoid: () -> void\n  end\nend\n\
+         module AppO\n  class Object\n    def zork_obj: () -> Integer\n    def self.zork_os: () -> Integer\n  end\nend\n\
+         module AppC\n  module Comparable\n    def zork_cmp: () -> Integer\n  end\nend\n\
+         class ZzVoidControl\n  def v: () -> void\n  def self.sv: () -> void\nend\n",
+    );
+    for class in [
+        "Integer",
+        "String",
+        "Array",
+        "NilClass",
+        "Comparable",
+        "Object",
+        "Kernel",
+        "BasicObject",
+    ] {
+        assert_eq!(idx.method_return(class, "zork"), None, "{class}: zork return leaked");
+        assert_eq!(
+            idx.method_return(class, "zork_obj"),
+            None,
+            "{class}: AppO::Object return leaked"
+        );
+        assert_eq!(
+            idx.method_return_nilable(class, "zork_nil"),
+            None,
+            "{class}: nilable return leaked"
+        );
+        assert_eq!(
+            idx.method_tuple_return(class, "zork_tuple"),
+            None,
+            "{class}: tuple return leaked"
+        );
+        assert_eq!(
+            idx.method_return_with_block(class, "zork_block"),
+            None,
+            "{class}: block return leaked"
+        );
+        assert_eq!(
+            idx.method_return_block_free(class, "zork_bf"),
+            None,
+            "{class}: block-free return leaked"
+        );
+        assert!(
+            !idx.method_return_is_void(class, "zork_void"),
+            "{class}: void mark leaked"
+        );
+        assert_eq!(
+            idx.method_arity(class, "zork_arity"),
+            None,
+            "{class}: arity leaked"
+        );
+    }
+    for class in ["Integer", "String", "Array", "NilClass", "Comparable", "Kernel"] {
+        assert_eq!(
+            idx.method_return(class, "zork_cmp"),
+            None,
+            "{class}: AppC::Comparable return leaked"
+        );
+    }
+    // The namespaced `AppS::String` twin leaks only into the short `String`
+    // leaf, so check that core receiver directly.
+    assert_eq!(idx.method_return("String", "zork_str"), None);
+    assert_eq!(idx.singleton_method_return("String", "zork_s"), None);
+    assert_eq!(
+        idx.receiver_singleton_method_return_nilable("String", "zork_snil"),
+        None
+    );
+    assert_eq!(idx.singleton_method_tuple_return("String", "zork_stuple"), None);
+    assert!(!idx.singleton_method_is_void("String", "zork_svoid"));
+    assert_eq!(idx.singleton_method_return("Object", "zork_os"), None);
+    // Receiver-aware routes prefer the qualified entry for core names too.
+    assert_eq!(idx.receiver_method_return("String", "zork"), None);
+    assert_eq!(idx.receiver_method_tuple_return("String", "zork_tuple"), None);
+
+    // The namespaced entries keep their own returns, shapes and marks.
+    assert_eq!(idx.method_return("AppK::Kernel", "zork"), Some("Integer"));
+    assert_eq!(
+        idx.method_return_nilable("AppK::Kernel", "zork_nil"),
+        Some(("String", true))
+    );
+    assert!(idx.method_tuple_return("AppK::Kernel", "zork_tuple").is_some());
+    assert_eq!(
+        idx.method_return_with_block("AppK::Kernel", "zork_block"),
+        Some("String")
+    );
+    assert_eq!(
+        idx.method_return_block_free("AppK::Kernel", "zork_bf"),
+        Some("Integer")
+    );
+    assert!(idx.method_return_is_void("AppK::Kernel", "zork_void"));
+    assert_eq!(idx.method_arity("AppK::Kernel", "zork_arity"), Some((2, Some(2))));
+    assert_eq!(idx.method_return("AppS::String", "zork_str"), Some("Integer"));
+    assert_eq!(idx.singleton_method_return("AppS::String", "zork_s"), Some("Integer"));
+    assert_eq!(
+        idx.receiver_singleton_method_return_nilable("AppS::String", "zork_snil"),
+        Some(("AppS::String", true))
+    );
+    assert!(idx.singleton_method_tuple_return("AppS::String", "zork_stuple").is_some());
+    assert!(idx.singleton_method_is_void("AppS::String", "zork_svoid"));
+    assert_eq!(idx.method_return("AppO::Object", "zork_obj"), Some("Integer"));
+    assert_eq!(idx.method_return("AppC::Comparable", "zork_cmp"), Some("Integer"));
+
+    // Must-still-fire controls: real core returns and the project void control
+    // resolve through the same qualified routing.
+    assert_eq!(idx.method_return("String", "upcase"), Some("String"));
+    assert_eq!(idx.method_return("Hash", "compact"), Some("Hash"));
+    assert_eq!(
+        idx.method_return_nilable("String", "byteslice"),
+        Some(("String", true))
+    );
+    assert!(idx.method_tuple_return("String", "partition").is_some());
+    assert_eq!(idx.method_return_with_block("Array", "map"), Some("Array"));
+    assert_eq!(idx.method_return_block_free("String", "split"), Some("Array"));
+    assert_eq!(idx.singleton_method_return("Time", "now"), Some("Time"));
+    assert_eq!(
+        idx.singleton_method_return_block_free("Dir", "glob"),
+        Some("Array")
+    );
+    assert_eq!(idx.method_arity("Integer", "+"), Some((1, Some(1))));
+    assert!(idx.method_return_is_void("ZzVoidControl", "v"));
+    assert!(idx.singleton_method_is_void("ZzVoidControl", "sv"));
+    assert!(!idx.method_return_is_void("String", "upcase"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1293: an instance `alias` declared in a module whose original
 /// comes from the module's self-type (`module A : K; alias ya y; end`) is
 /// imported into an includer/prepender by RBS's `define_instance`, so
@@ -1820,5 +2155,1313 @@ module Ns2\n  class K\n    def y: () -> Integer\n  end\n  module A : K\n    alia
             );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1302: an instance alias imported through a module's self-type must
+/// carry the original's return type, arity and overloads into the includer /
+/// prepender. Covers the issue's class self-type table, alias chains, inherited
+/// self-types, interface self-types, attributes, qualified nested declarations,
+/// own/included-module/included-interface shadowing, implicit-Object self-types
+/// and the must-still-fire controls.
+#[test]
+fn module_self_type_alias_signature_resolves() {
+    type SigCase = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<(&'static str, bool)>,
+        Option<(usize, Option<usize>)>,
+    );
+    let cases: Vec<SigCase> = vec![
+        (
+            "sig_basic",
+            "class K1\n  def y: () -> Integer\nend\nmodule A1 : K1\n  alias ya y\nend\nclass CA1\n  include A1\nend\n",
+            "CA1",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_prepend",
+            "class K2\n  def y: () -> Integer\nend\nmodule A2 : K2\n  alias ya y\nend\nclass CA2\n  prepend A2\nend\n",
+            "CA2",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_chain",
+            "class K3\n  def y: () -> Integer\nend\nmodule A3 : K3\n  alias z y\n  alias ya z\nend\nclass CA3\n  include A3\nend\n",
+            "CA3",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_inherit",
+            "class Base4\n  def y: () -> Integer\nend\nclass K4 < Base4\nend\nmodule A4 : K4\n  alias ya y\nend\nclass CA4\n  include A4\nend\n",
+            "CA4",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_interface",
+            "interface _I5\n  def y: () -> Integer\nend\nmodule A5 : _I5\n  alias ya y\nend\nclass CA5\n  include A5\nend\n",
+            "CA5",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_interface_include",
+            "interface _J6\n  def y: () -> Integer\nend\ninterface _I6\n  include _J6\nend\nmodule A6 : _I6\n  alias ya y\nend\nclass CA6\n  include A6\nend\n",
+            "CA6",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_original_alias",
+            "class K7\n  def foo: () -> Integer\n  alias y foo\nend\nmodule A7 : K7\n  alias ya y\nend\nclass CA7\n  include A7\nend\n",
+            "CA7",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_own_def_wins",
+            "class K8\n  def y: () -> Integer\nend\nmodule A8 : K8\n  def y: () -> String\n  alias ya y\nend\nclass CA8\n  include A8\nend\n",
+            "CA8",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_included_module_wins",
+            "class K9\n  def y: () -> Integer\nend\nmodule M9\n  def y: () -> String\nend\nmodule A9 : K9\n  include M9\n  alias ya y\nend\nclass CA9\n  include A9\nend\n",
+            "CA9",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_included_interface_wins",
+            "class K10\n  def y: () -> Integer\nend\ninterface _J10\n  def y: () -> String\nend\nmodule A10 : K10\n  include _J10\n  alias ya y\nend\nclass CA10\n  include A10\nend\n",
+            "CA10",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_attr_selftype",
+            "class K11\n  attr_reader y: Integer\nend\nmodule A11 : K11\n  alias ya y\nend\nclass CA11\n  include A11\nend\n",
+            "CA11",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_module_selftype",
+            "module K12\n  def y: () -> Integer\nend\nmodule A12 : K12\n  alias ya y\nend\nclass CA12\n  include A12\nend\n",
+            "CA12",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_include_chain",
+            "class K13\n  def y: () -> Integer\nend\nmodule A13 : K13\n  alias ya y\nend\nmodule B13\n  include A13\nend\nclass CA13\n  include B13\nend\n",
+            "CA13",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_implicit_object",
+            "module A14\n  alias ya to_s\nend\nclass CA14\n  include A14\nend\n",
+            "CA14",
+            Some(("String", false)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_nilable",
+            "class K15\n  def y: () -> String?\nend\nmodule A15 : K15\n  alias ya y\nend\nclass CA15\n  include A15\nend\n",
+            "CA15",
+            Some(("String", true)),
+            Some((0, Some(0))),
+        ),
+        (
+            "sig_required_arg",
+            "class K16\n  def y: (String) -> Integer\nend\nmodule A16 : K16\n  alias ya y\nend\nclass CA16\n  include A16\nend\n",
+            "CA16",
+            Some(("Integer", false)),
+            Some((1, Some(1))),
+        ),
+        (
+            "sig_interface_alias",
+            "interface _I21\n  def y: () -> Integer\n  alias z y\nend\nmodule A21 : _I21\n  alias ya z\nend\nclass CA21\n  include A21\nend\n",
+            "CA21",
+            Some(("Integer", false)),
+            Some((0, Some(0))),
+        ),
+    ];
+    let mut src = String::new();
+    for (_, case_src, _, _, _) in &cases {
+        src.push_str(case_src);
+    }
+    // Shadowing controls: an includer's `y` must not retarget the alias, while
+    // a nearer own `ya` overrides it.
+    src.push_str("\
+class K17\n  def y: () -> Integer\nend\nmodule A17 : K17\n  alias ya y\nend\nclass CA17\n  include A17\n  def y: () -> String\nend\n\
+class K18\n  def y: () -> Integer\nend\nmodule A18 : K18\n  alias ya y\nend\nmodule B18\n  include A18\n  def ya: () -> String\nend\nclass CA18\n  include B18\nend\n\
+class K19\n  def y: () -> Integer\nend\nmodule A19 : K19\n  alias ya y\nend\nclass CA19\n  include A19\n  def ya: () -> String\nend\n\
+module Ns20\n  class K20\n    def y: () -> Integer\n  end\n  module A20 : K20\n    alias ya y\n  end\n  class CA20\n    include A20\n  end\nend\n\
+class NegK\n  def y: () -> Integer\nend\nmodule NegA : NegK\n  alias ya nope\nend\nclass NegCA\n  include NegA\nend\n\
+module CycA : CycB\n  alias ya y\nend\nmodule CycB : CycA\n  def y: () -> Integer\nend\nclass CycCA\n  include CycA\nend\n");
+    let (idx, dir) = load("instance_selftype_alias_signature", &src);
+    for (tag, _, class, ret, arity) in &cases {
+        assert_eq!(
+            idx.receiver_method_return(class, "ya"),
+            *ret,
+            "{tag}: qualified receiver return for {class}#ya"
+        );
+        assert_eq!(
+            idx.method_return(class, "ya"),
+            ret.map(|(c, _)| c),
+            "{tag}: short method_return for {class}#ya"
+        );
+        assert_eq!(
+            idx.method_arity(class, "ya"),
+            *arity,
+            "{tag}: arity for {class}#ya"
+        );
+        assert!(
+            idx.method_overloads(class, "ya").is_some(),
+            "{tag}: overloads for {class}#ya"
+        );
+        assert!(
+            idx.qualified_method_overloads(class, "ya").is_some(),
+            "{tag}: qualified overloads for {class}#ya"
+        );
+        // Must-still-fire controls: the self-type's own method does not leak to
+        // an includer/prepender (unless the module itself defines `y`), and a
+        // typo still witnesses absence.
+        if !matches!(
+            *tag,
+            "sig_own_def_wins" | "sig_included_module_wins" | "sig_included_interface_wins"
+        ) {
+            assert!(
+                !idx.class_has_method(class, "y"),
+                "{tag}: {class}.y must not leak from the self-type"
+            );
+        }
+        if *tag != "sig_included_interface_wins" {
+            assert!(
+                !idx.class_has_method(class, "zork"),
+                "{tag}: {class}.zork must witness absence"
+            );
+        }
+        assert_eq!(idx.method_return(class, "zork"), None, "{tag}: typo return");
+        assert_eq!(idx.method_arity(class, "zork"), None, "{tag}: typo arity");
+    }
+    // Shadowing: includer's y does not change the imported alias signature.
+    assert_eq!(idx.receiver_method_return("CA17", "ya"), Some(("Integer", false)));
+    assert_eq!(idx.method_arity("CA17", "ya"), Some((0, Some(0))));
+    // Nearer own `ya` overrides the imported alias.
+    for class in ["CA18", "CA19"] {
+        assert_eq!(
+            idx.receiver_method_return(class, "ya"),
+            Some(("String", false)),
+            "{class}.ya override"
+        );
+        assert_eq!(idx.method_arity(class, "ya"), Some((0, Some(0))));
+    }
+    // Nested namespace: qualified resolver path.
+    assert_eq!(
+        idx.receiver_method_return("Ns20::CA20", "ya"),
+        Some(("Integer", false))
+    );
+    assert_eq!(
+        idx.method_return("Ns20::CA20", "ya"),
+        Some("Integer")
+    );
+    assert_eq!(
+        idx.qualified_method_overloads("Ns20::CA20", "ya").map(|ov| ov.len()),
+        Some(1)
+    );
+    assert_eq!(idx.method_arity("Ns20::CA20", "ya"), Some((0, Some(0))));
+    assert!(idx.method_overloads("Ns20::CA20", "ya").is_some());
+    // Negative controls: a missing alias original and a self-type cycle both
+    // fail the reference's definition build, so the port must decline the
+    // signature lookups (never invent a return type or arity).
+    for class in ["NegCA", "CycCA"] {
+        assert_eq!(
+            idx.method_return(class, "ya"),
+            None,
+            "{class}: return must decline"
+        );
+        assert_eq!(
+            idx.receiver_method_return(class, "ya"),
+            None,
+            "{class}: qualified return must decline"
+        );
+        assert_eq!(
+            idx.method_arity(class, "ya"),
+            None,
+            "{class}: arity must decline"
+        );
+        assert!(
+            idx.method_overloads(class, "ya").is_none(),
+            "{class}: overloads must decline"
+        );
+        assert!(
+            idx.qualified_method_overloads(class, "ya").is_none(),
+            "{class}: qualified overloads must decline"
+        );
+        assert_eq!(
+            idx.method_return(class, "zork"),
+            None,
+            "{class}: typo must decline"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1302 Round 1 review, blocking 2: RBS resolves an alias original
+/// against the receiver's definition built so far (superclass, earlier
+/// includes, a prepend's owner), and only then against the declaring module's
+/// self-types. Every provider here differs in arity or return from the
+/// self-type, so the receiver-chain answer is observable.
+#[test]
+fn alias_original_prefers_receiver_definition_over_self_type() {
+    let src = "\
+class K
+  def y: () -> Integer
+end
+module A : K
+  alias ya y
+end
+class Base
+  def y: (Integer) -> String
+end
+class CS < Base
+  include A
+end
+module M
+  def y: (Integer) -> String
+end
+class CM
+  include M
+  include A
+end
+class CPP
+  prepend A
+  def y: (Integer) -> String
+end
+interface _Y
+  def y: () -> Integer
+end
+module AI : _Y
+  alias yi y
+end
+class CAI < Base
+  include AI
+end
+class BaseObj
+  def to_s: () -> Integer
+end
+module Obj
+  alias s to_s
+end
+class CObj2 < BaseObj
+  include Obj
+end
+class CM2
+  include A
+  include M
+end
+class COwn
+  include A
+  def y: () -> String
+end
+";
+    let (idx, dir) = load("alias_receiver_definition_order", src);
+    for (class, method) in [
+        ("CS", "ya"),
+        ("CM", "ya"),
+        ("CPP", "ya"),
+        ("CAI", "yi"),
+    ] {
+        assert_eq!(
+            idx.method_return(class, method),
+            Some("String"),
+            "{class}#{method}: receiver-chain return"
+        );
+        assert_eq!(
+            idx.receiver_method_return(class, method),
+            Some(("String", false)),
+            "{class}#{method}: qualified receiver-chain return"
+        );
+        assert_eq!(
+            idx.method_arity(class, method),
+            Some((1, Some(1))),
+            "{class}#{method}: receiver-chain arity"
+        );
+    }
+    assert_eq!(idx.method_return("CObj2", "s"), Some("Integer"));
+    assert_eq!(idx.method_arity("CObj2", "s"), Some((0, Some(0))));
+    // Must-still-fire control: M included AFTER A is not in the receiver
+    // definition yet when A's alias is resolved, so the self-type K wins.
+    assert_eq!(idx.method_return("CM2", "ya"), Some("Integer"));
+    assert_eq!(idx.method_arity("CM2", "ya"), Some((0, Some(0))));
+    // The receiver's own method before an include is not after the declaring
+    // entry in MRO, so the self-type still wins.
+    assert_eq!(idx.method_return("COwn", "ya"), Some("Integer"));
+    assert_eq!(idx.method_arity("COwn", "ya"), Some((0, Some(0))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1302 Round 1 review, blocking 1: arity/overloads read the isolated
+/// qualified registry, so a top-level class sharing a leaf with a nested RBS
+/// declaration uses its own signature, and an `inferred-signature` member is
+/// detectable.
+#[test]
+fn qualified_registry_disambiguates_leaf_collisions_and_inferred_signature() {
+    let src = "\
+module Admin
+  class Widget
+    def run: (Integer) -> String
+  end
+end
+class Widget
+  def run: () -> Integer
+end
+class InferredFoo
+  %a{rigor:v1:inferred-signature}
+  def run: (Integer) -> String
+end
+";
+    let (idx, dir) = load("leaf_collision_arity", src);
+    assert_eq!(idx.method_arity("Widget", "run"), Some((0, Some(0))));
+    assert_eq!(
+        idx.method_arity("Admin::Widget", "run"),
+        Some((1, Some(1)))
+    );
+    assert!(idx.method_overloads("Widget", "run").is_some());
+    assert!(idx.method_overloads("Admin::Widget", "run").is_some());
+    assert!(idx.method_has_inferred_signature("InferredFoo", "run"));
+    assert!(!idx.method_has_inferred_signature("Widget", "run"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// rigor-rs#1320: a project reopen of a pre-existing class that names a type
+/// nothing provides fails its definition build (`RBS::NoTypeFoundError`) on
+/// the reference — the missing-type stub pass only covers classes whose
+/// primary declaration is a project file. The class reads `Dynamic[top]` on
+/// both sides and the run-level row carries the exact unresolved detail.
+#[test]
+fn core_class_reopen_with_unresolved_type_fails_build() {
+    let (idx, dir) = load(
+        "core_reopen_missing",
+        "class Integer\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"), "instance side must decline");
+    assert!(idx.class_has_singleton_method("Integer", "zork"), "singleton side must decline");
+    assert!(idx.method_arity("Integer", "+").is_none(), "arity must decline");
+    assert!(idx.method_return("Integer", "to_s").is_none(), "return must decline");
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let f = facts.failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    assert_eq!(f.files.len(), 1);
+    assert!(f.files[0].ends_with("/s.rbs"), "{:?}", f.files);
+    let detail = f.unresolved.as_ref().expect("unresolved detail");
+    assert_eq!(detail.token, "Missing");
+    assert!(
+        detail.location.as_deref().is_some_and(|l| l.ends_with(":2:12...2:19")),
+        "{:?}",
+        detail.location
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Controls: a declared type, and one a project class's stub pass
+    // supplies, resolve, so the reopened classes still witness `zork`.
+    let (idx, dir) = load(
+        "core_reopen_stubbed",
+        "class Foo\n  def x: (Missing) -> Integer\nend\nclass Integer\n  def zed: (Missing) -> Missing\nend\nclass Float\n  def zed: () -> Integer\nend\n",
+    );
+    assert!(
+        !idx.class_has_method("Integer", "zork"),
+        "stubbed type must build: {:?}",
+        idx.definition_build_facts()
+    );
+    assert!(!idx.class_has_method("Float", "zork"), "buildable reopen must build");
+    let facts = idx.definition_build_facts();
+    assert!(!facts.failures.contains_key("Integer"), "{facts:?}");
+    assert!(!facts.failures.contains_key("Float"), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "core_reopen_declared",
+        "class Missing\nend\nclass Integer\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "declared type must build");
+    assert!(!idx.definition_build_facts().failures.contains_key("Integer"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320: the failure reaches descendants and self-typed modules, but
+/// `def self.x` / `initialize` signatures (never variance-validated) and an
+/// unresolved `extend` argument (singleton-only) stay out of the instance
+/// build.
+#[test]
+fn unresolved_core_reopen_propagation_and_controls() {
+    let (idx, dir) = load(
+        "core_reopen_sub",
+        "class Sub < Integer\nend\nclass Integer\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Sub", "zork"), "descendant instance must decline");
+    assert!(idx.class_has_singleton_method("Sub", "zork"), "descendant singleton must decline");
+    let f = idx.definition_build_facts().failures.get("Sub").expect("Sub failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "core_reopen_selfonly_init",
+        "class Integer\n  def self.zed: (Missing) -> Missing\n  def initialize: (Missing) -> void\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "self-only missing type builds");
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    assert!(
+        !idx.definition_build_facts().failures.contains_key("Integer"),
+        "initialize is not variance-validated: {:?}",
+        idx.definition_build_facts()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An unresolved `include` argument fails both sides; the member keeps the
+    // written spelling. An unresolved `extend` argument fails only the
+    // singleton side.
+    let (idx, dir) = load(
+        "core_reopen_mixin_args",
+        "module M[T]\nend\nclass Integer\n  include M[Missing]\nend\nclass String\n  extend M[Missing]\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"));
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    let f = idx.definition_build_facts().failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    assert!(!idx.class_has_method("String", "zork"), "extend arg leaves instance side");
+    assert!(idx.class_has_singleton_method("String", "zork"), "extend arg singleton declines");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320 review B2: a `| ...`-overloading member's own types are never
+/// variance-validated, so an unresolved type in its signature must not fail
+/// the class build (the usual way to extend a core operator).
+#[test]
+fn overloading_reopen_with_unresolved_type_still_builds() {
+    let (idx, dir) = load(
+        "core_reopen_overloading_missing",
+        "class Integer\n  def +: (Money) -> Money | ...\nend\n",
+    );
+    assert!(!idx.class_has_method("Integer", "zork"), "overloading member must build");
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    assert!(idx.method_arity("Integer", "+").is_some());
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.is_empty(), "{facts:?}");
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A plain member beside the `| ...` overload still fails the build, and
+    // the first failure names its own unresolved type.
+    let (idx, dir) = load(
+        "core_reopen_overloading_plus_plain",
+        "class Integer\n  def +: (Money) -> Money | ...\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Integer", "zork"));
+    let f = idx.definition_build_facts().failures.get("Integer").expect("Integer failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1320: a reopened MODULE's own instance definition fails on the
+/// reference, but its `define_instance` contribution to includers/extenders
+/// still builds; only its own receiver (and singleton) reads `Dynamic[top]`.
+#[test]
+fn unresolved_core_module_reopen_stays_soft_for_includers() {
+    let (idx, dir) = load(
+        "core_module_reopen_missing",
+        "module Kernel\n  def zed: (Missing) -> Missing\nend\nclass C\n  extend Kernel\nend\n",
+    );
+    assert!(idx.class_has_method("Kernel", "zork"), "Kernel instance must decline");
+    assert!(idx.class_has_singleton_method("Kernel", "zork"), "Kernel singleton must decline");
+    assert!(!idx.class_has_method("Integer", "zork"), "Integer still witnesses zork");
+    assert_eq!(idx.method_arity("Integer", "zed"), Some((1, Some(1))));
+    // An extended module keeps its instance methods on the extender's
+    // singleton surface, and the extender does not inherit the module's
+    // failure.
+    assert!(!idx.class_has_method("C", "zork"));
+    assert!(!idx.class_has_singleton_method("C", "zork"));
+    let facts = idx.definition_build_facts();
+    assert!(facts.failures.contains_key("Kernel"), "{facts:?}");
+    assert!(!facts.failures.contains_key("C"), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: a project reopen of a core class with an unresolvable mixin
+/// fails `String`'s definition build on the reference (`NoMixinFoundError`), so
+/// every signature lookup on the class reads `Dynamic[top]` — returns, arity,
+/// tuple/block shapes and void marks included — and the existence witness
+/// declines. The `definition_build_facts` row still classifies the failure
+/// exactly; a buildable control keeps answering.
+#[test]
+fn reopened_core_missing_mixin_marks_definition_unbuildable() {
+    let (idx, dir) = load(
+        "core_reopen_missing_mixin",
+        "class String\n  include NoSuchMod\n  def shout: (Integer) -> Integer\n  def pair: () -> [Integer, String]\n  def blk: () { () -> Integer } -> String\n  def voidy: () -> void\nend\n\
+         class Plain\n  def shout: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("String").expect("String failure");
+    assert_eq!(failure.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(failure.member, Some("NoSuchMod"));
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    assert_eq!(idx.method_return("String", "shout"), None);
+    assert_eq!(idx.method_arity("String", "shout"), None);
+    assert_eq!(idx.method_tuple_return("String", "pair"), None);
+    assert_eq!(idx.method_return_with_block("String", "blk"), None);
+    assert!(!idx.method_return_is_void("String", "voidy"));
+    assert!(idx.qualified_class_has_method("String", "zork"));
+    assert!(idx.class_has_method("String", "zork"));
+    // Control: a buildable class still answers its own signature and witnesses
+    // absence.
+    assert_eq!(idx.method_return("Plain", "shout"), Some("Integer"));
+    assert!(!idx.class_has_method("Plain", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: `prepend` and a non-module mixin (`include Integer`) fail the
+/// instance build the same way; a valid interface include keeps the class
+/// buildable.
+#[test]
+fn reopened_core_missing_prepend_and_nonmodule_mixin_fail() {
+    let (idx, dir) = load(
+        "core_reopen_prepend_mixin_class",
+        "class String\n  prepend NoSuchMod\n  def shout: () -> Integer\nend\n\
+         class Integer\n  include String\n  def shout: () -> Integer\nend\n\
+         interface _I\n  def hi: () -> Integer\nend\n\
+         class Symbol\n  include _I\n  def shout: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert_eq!(
+        facts.failures.get("String").map(|f| f.error_class),
+        Some("RBS::NoMixinFoundError")
+    );
+    assert_eq!(idx.method_return("String", "shout"), None);
+    assert!(idx.class_has_method("String", "zork"));
+    assert_eq!(
+        facts.failures.get("Integer").map(|f| f.error_class),
+        Some("RBS::MixinClassError")
+    );
+    assert_eq!(idx.method_return("Integer", "shout"), None);
+    assert!(idx.class_has_method("Integer", "zork"));
+    // Control: an interface include builds normally.
+    assert_eq!(idx.method_return("Symbol", "shout"), Some("Integer"));
+    assert!(!idx.class_has_method("Symbol", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: an unresolved `extend` fails only the SINGLETON build — the
+/// instance surface keeps answering and witnessing — while the class-method
+/// lookup declines. A valid `extend` control still resolves.
+#[test]
+fn reopened_core_missing_extend_is_singleton_only() {
+    let (idx, dir) = load(
+        "core_reopen_extend",
+        "class String\n  extend NoSuchMod\n  def shout: () -> Integer\n  def self.sing: () -> Integer\nend\n\
+         module M\n  def sm: () -> Integer\nend\n\
+         class Integer\n  extend M\n  def self.ok: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("String").expect("String failure");
+    assert_eq!(failure.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(failure.member, Some("NoSuchMod"));
+    assert_eq!(idx.method_return("String", "shout"), Some("Integer"));
+    assert_eq!(idx.method_arity("String", "shout"), Some((0, Some(0))));
+    assert!(!idx.class_has_method("String", "zork"));
+    assert_eq!(idx.singleton_method_return("String", "sing"), None);
+    assert!(idx.class_has_singleton_method("String", "zork"));
+    // Control: a valid `extend` builds both sides.
+    assert!(idx.class_has_singleton_method("Integer", "sm"));
+    assert_eq!(idx.singleton_method_return("Integer", "ok"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1336: an instance-failed module takes its includers and `extend`ers
+/// (and their superclasses) with it on the build — extenders fail only their
+/// singleton build; a direct singleton failure is inherited down the
+/// superclass chain.
+#[test]
+fn mixin_failure_propagates_to_includers_extenders_and_subclasses() {
+    let (idx, dir) = load(
+        "mixin_failure_propagation",
+        "module M\n  include NoSuchMod\n  def shout: () -> Integer\nend\n\
+         class C\n  extend M\n  def self.mine: () -> Integer\nend\n\
+         class D < C\n  def self.dm: () -> Integer\nend\n\
+         class Inc\n  include M\n  def own: () -> Integer\nend\n\
+         class Sub < Inc\n  def sub: () -> Integer\nend\n\
+         class A\n  alias self.y self.x\n  def self.ok: () -> Integer\nend\n\
+         class B < A\n  def self.bm: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.method_return("M", "shout"), None);
+    assert_eq!(idx.singleton_method_return("C", "mine"), None);
+    assert_eq!(idx.singleton_method_return("D", "dm"), None);
+    assert!(!idx.class_has_method("C", "zork"));
+    assert!(!idx.class_has_method("D", "zork"));
+    assert_eq!(idx.method_return("Inc", "own"), None);
+    assert_eq!(idx.method_return("Sub", "sub"), None);
+    assert!(idx.class_has_method("Inc", "zork"));
+    assert!(idx.class_has_method("Sub", "zork"));
+    assert_eq!(idx.singleton_method_return("A", "ok"), None);
+    assert_eq!(idx.singleton_method_return("B", "bm"), None);
+    assert!(!idx.class_has_method("B", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+
+
+/// rigor-rs#1278: an unknown alias original in a module fails the module's
+/// own build, but an includer or extender retries it against the receiver
+/// definition it has accumulated (superclass surface, earlier mixins, and
+/// `Class`/`Module` for `extend`). The rescued includer builds and witnesses
+/// absence; the module itself still declines.
+#[test]
+fn unknown_alias_original_supplied_by_receiver_builds_includer() {
+    let cases = [
+        (
+            "enumerable_reopen",
+            "module Enumerable[unchecked out Elem]\n  alias ya inspect\nend\n",
+            "Enumerable",
+            &["Array", "Hash"][..],
+        ),
+        (
+            "comparable_reopen",
+            "module Comparable\n  alias ya to_s\nend\n",
+            "Comparable",
+            &["Integer", "String"][..],
+        ),
+        (
+            "module_include_object_to_s",
+            "module A : Comparable\n  alias ya to_s\nend\nclass CA\n  include A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "interface_extend_class_to_s",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya to_s\nend\nclass CA\n  extend A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "interface_include_super",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass P\n  def y: () -> Integer\nend\nclass CA < P\n  include A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "plain_module_include_super",
+            "module A\n  alias ya y\nend\nclass P\n  def y: () -> Integer\nend\nclass CA < P\n  include A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "earlier_include",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nmodule M\n  def y: () -> Integer\nend\nclass CA\n  include M\n  include A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "earlier_extend",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nmodule M\n  def y: () -> Integer\nend\nclass CA\n  extend M\n  extend A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "extend_super_singleton",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass P\n  def self.y: () -> Integer\nend\nclass CA < P\n  extend A\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "prepend_own_method",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass CA\n  prepend A\n  def y: () -> Integer\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+        (
+            "nested_include_super",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nmodule B\n  include A\nend\nclass P\n  def y: () -> Integer\nend\nclass CA < P\n  include B\nend\n",
+            "A",
+            &["CA"][..],
+        ),
+    ];
+    for (tag, src, module, witnesses) in cases {
+        let (idx, dir) = load(&format!("alias_supplied_{tag}"), src);
+        assert!(
+            idx.class_has_method(module, "zork"),
+            "{tag}: declaring module must still decline"
+        );
+        for &class in witnesses {
+            assert!(
+                !idx.class_has_method(class, "zork"),
+                "{tag}: {class} instance side must witness absence"
+            );
+            assert!(
+                !idx.class_has_singleton_method(class, "zork"),
+                "{tag}: {class} singleton side must witness absence"
+            );
+        }
+        let facts = idx.definition_build_facts();
+        assert!(
+            facts.unclassified.contains(module),
+            "{tag}: declaring module stays a known failure"
+        );
+        for &class in witnesses {
+            assert!(
+                !facts.unclassified.contains(class) && !facts.failures.contains_key(class),
+                "{tag}: rescued {class} is not a build failure: {facts:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1278 must-still-silent controls: the #1252 rows where no
+/// ancestor supplies the original still fail the includer/extender; an
+/// ordering that puts the supplying mixin AFTER the alias module does not
+/// rescue; a subclass cannot supply its failed superclass's original; and a
+/// module self-type that rescues its own include does not carry into a
+/// further includer.
+#[test]
+fn unknown_alias_original_unsupplied_controls_stay_silent() {
+    let cases = [
+        (
+            "comparable_extend_no_y",
+            "module A : Comparable\n  alias ya y\nend\nclass CA\n  extend A\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "comparable_include_no_y",
+            "module A : Comparable\n  alias ya y\nend\nclass CA\n  include A\nend\n",
+            "CA",
+            true,
+        ),
+        (
+            "later_include",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nmodule M\n  def y: () -> Integer\nend\nclass CA\n  include A\n  include M\nend\n",
+            "CA",
+            true,
+        ),
+        (
+            "later_extend",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nmodule M\n  def y: () -> Integer\nend\nclass CA\n  extend A\n  extend M\nend\n",
+            "CA",
+            false,
+        ),
+        (
+            "subclass_cannot_rescue",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass P\n  include A\nend\nclass CA < P\n  def y: () -> Integer\nend\n",
+            "CA",
+            true,
+        ),
+        (
+            "self_type_rescue_not_inherited",
+            "interface _I\n  def q: () -> Integer\nend\nclass K\n  def y: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nmodule CA : K\n  include A\nend\nclass C\n  include CA\nend\n",
+            "C",
+            true,
+        ),
+    ];
+    for (tag, src, class, instance_declines) in cases {
+        let (idx, dir) = load(&format!("alias_unsupplied_{tag}"), src);
+        assert_eq!(
+            idx.class_has_method(class, "zork"),
+            instance_declines,
+            "{tag}: {class} instance side"
+        );
+        assert!(
+            idx.class_has_singleton_method(class, "zork"),
+            "{tag}: {class} singleton side must decline"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+/// rigor-rs#1278 review round 1, blocking 1: a self-type cycle through the
+/// includer must terminate (no stack overflow), counting the revisit as a
+/// failed build. The unrelated control still witnesses absence.
+#[test]
+fn self_type_cycle_through_includer_terminates() {
+    let cases = [
+        (
+            "include",
+            "class User\n  include Taggable\n  def name: () -> String\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+        (
+            "prepend",
+            "class User\n  prepend Taggable\n  def name: () -> String\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+        (
+            "subclass_selftype",
+            "class User\n  include Taggable\n  def name: () -> String\nend\nclass Sub < User\nend\nmodule Taggable : Sub\n  alias label name\nend\n",
+        ),
+        (
+            "nested_include",
+            "class User\n  include M\n  def name: () -> String\nend\nmodule M\n  include Taggable\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+        (
+            "module_include_self_typed",
+            "module A\n  include B\n  alias label name\n  def name: () -> String\nend\nmodule B : A\nend\n",
+        ),
+        (
+            "extend_selftype",
+            "class User\n  extend Taggable\n  def self.name: () -> String\nend\nmodule Taggable : User\n  alias label name\nend\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(&format!("selftype_cycle_{tag}"), &format!("{src}class CK\nend\n"));
+        assert!(
+            !idx.class_has_method("CK", "zork"),
+            "{tag}: control must still witness absence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1278 review round 1, blocking 2: once an extender is known to
+/// build, every alias declared in its extended modules (and what they
+/// include) is present on the extender, even when the module alone could not
+/// resolve the original.
+#[test]
+fn rescued_extender_alias_names_stay_present() {
+    let cases = [
+        (
+            "build_new",
+            "module ClassMethods\n  alias build new\nend\nclass CA\n  extend ClassMethods\nend\n",
+            "CA",
+            "build",
+        ),
+        (
+            "alloc_allocate",
+            "module ClassMethods\n  alias alloc allocate\nend\nclass CA\n  extend ClassMethods\nend\n",
+            "CA",
+            "alloc",
+        ),
+        (
+            "instance_method",
+            "module G\n  alias im instance_method\nend\nmodule CA\n  extend G\nend\n",
+            "CA",
+            "im",
+        ),
+        (
+            "superclass_singleton",
+            "module G\n  alias lookup find\nend\nclass Base\n  def self.find: (Integer) -> Integer\nend\nclass CA < Base\n  extend G\nend\n",
+            "CA",
+            "lookup",
+        ),
+        (
+            "earlier_extend",
+            "module F\n  def find: (Integer) -> Integer\nend\nmodule G\n  alias lookup find\nend\nclass CA\n  extend F\n  extend G\nend\n",
+            "CA",
+            "lookup",
+        ),
+        (
+            "nested_include",
+            "module F\n  def find: (Integer) -> Integer\nend\nmodule G\n  alias lookup find\nend\nmodule H\n  include F\n  include G\nend\nclass CA\n  extend H\nend\n",
+            "CA",
+            "lookup",
+        ),
+        (
+            "extend_super_singleton",
+            "interface _I\n  def q: () -> Integer\nend\nmodule A : _I\n  alias ya y\nend\nclass P\n  def self.y: () -> Integer\nend\nclass CA < P\n  extend A\nend\n",
+            "CA",
+            "ya",
+        ),
+        (
+            "namespaced",
+            "module N\n  module ClassMethods\n    alias build new\n  end\n  class CA\n    extend ClassMethods\n  end\nend\n",
+            "N::CA",
+            "build",
+        ),
+    ];
+    for (tag, src, class, method) in cases {
+        let (idx, dir) = load(&format!("rescued_extender_present_{tag}"), src);
+        assert!(
+            idx.class_has_singleton_method(class, method),
+            "{tag}: {class}.{method} must be present"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1278 review round 1, blocking 3: a class or module whose own
+/// singleton definition failed on an alias must not type its singleton
+/// returns (the retained tables stay available only for rescued receivers).
+#[test]
+fn failed_singleton_returns_stay_declined() {
+    let (idx, dir) = load(
+        "failed_singleton_returns",
+        "class CA\n  alias ya nope\n  def self.sfoo: () -> String\n  def self.tup: () -> [String, Integer]\nend\nmodule A\n  alias label title\n  def self.setup: () -> String\nend\nclass CK\n  def self.sfoo: () -> String\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("CA", "sfoo"), None);
+    assert_eq!(idx.receiver_singleton_method_return("CA", "sfoo"), None);
+    assert_eq!(idx.singleton_method_tuple_return("CA", "tup"), None);
+    assert_eq!(idx.singleton_method_return("A", "setup"), None);
+    assert_eq!(
+        idx.singleton_method_return("CK", "sfoo"),
+        Some("String"),
+        "control still resolves"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// rigor-rs#1278 + #1320 merge: a reopened core module can fail on BOTH an
+/// unknown alias original and an unresolved member type. Its own facts stay
+/// the exact `NoTypeFoundError` (not unclassified), and an includer that
+/// supplies the alias original still builds through the soft module.
+#[test]
+fn alias_failure_and_unresolved_type_module_serves_includer() {
+    let (idx, dir) = load(
+        "alias_and_unresolved_module",
+        "module Enumerable[unchecked out Elem]\n  alias ya inspect\n  def zed: (Missing) -> Missing\nend\n",
+    );
+    assert!(idx.class_has_method("Enumerable", "zork"), "module instance must decline");
+    assert!(idx.class_has_singleton_method("Enumerable", "zork"), "module singleton must decline");
+    assert!(
+        !idx.class_has_method("Array", "zork"),
+        "Array must witness absence through the soft module"
+    );
+    assert!(idx.class_has_method("Array", "ya"), "Array keeps the rescued alias name");
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let f = facts.failures.get("Enumerable").expect("Enumerable failure");
+    assert_eq!(f.error_class, "RBS::NoTypeFoundError");
+    assert_eq!(f.member, Some("Missing"));
+    assert!(!facts.failures.contains_key("Array"), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1278 round 2: a singleton alias whose original is an
+/// `Object` / `Kernel` instance method (`alias self.say self.puts`) still
+/// builds; the singleton surface walk must not stop at the already-visited
+/// `Object` in the singleton superclass chain.
+#[test]
+fn singleton_alias_to_object_kernel_method_still_builds() {
+    let (idx, dir) = load(
+        "singleton_alias_puts",
+        "class CA\n  alias self.say self.puts\n  def self.sfoo: () -> String\nend\n",
+    );
+    assert!(
+        !idx.class_has_singleton_method("CA", "zork"),
+        "CA singleton must build and witness absence"
+    );
+    assert!(idx.class_has_singleton_method("CA", "say"), "alias name present");
+    assert_eq!(idx.singleton_method_return("CA", "sfoo"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "singleton_alias_file_dup",
+        "class File\n  alias self.copy self.dup\nend\n",
+    );
+    assert!(!idx.class_has_singleton_method("File", "zork"));
+    assert_eq!(idx.singleton_method_return("File", "basename"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "singleton_alias_time_method",
+        "class Time\n  alias self.x self.method\nend\n",
+    );
+    assert!(!idx.class_has_singleton_method("Time", "zork"));
+    assert_eq!(idx.singleton_method_return("Time", "now"), Some("Time"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1355: a module whose self-type fails on an alias original fails
+/// its own build AND every class that mixes it in, including through prepend,
+/// a subclass, a two-step include, and an `extend` (singleton side only). The
+/// reviewer's early-return guard missed the includer when the failing module
+/// itself declared no alias in its include closure.
+#[test]
+fn self_type_alias_failure_propagates_to_mixins_and_subclasses() {
+    let src = "\
+class Uu
+  alias a nope
+end
+module Au : Uu
+  def self.y: () -> String
+end
+class CAu
+  include Au
+  def self.y: () -> String
+  def i: () -> String
+end
+class CPu
+  prepend Au
+  def self.y: () -> String
+  def i: () -> String
+end
+class CSu < CAu
+  def self.y: () -> String
+  def i: () -> String
+end
+class CEu
+  extend Au
+  def self.y: () -> String
+  def i: () -> String
+end
+module B2u
+  include Au
+end
+class CB2u
+  include B2u
+  def self.y: () -> String
+  def i: () -> String
+end
+
+class Ur
+  def real_method: () -> String
+  alias a real_method
+end
+module Ar : Ur
+  def self.y: () -> String
+end
+class CAr
+  include Ar
+  def self.y: () -> String
+  def i: () -> String
+end
+class Ctl
+  def self.y: () -> String
+  def i: () -> String
+end
+";
+    let (idx, dir) = load("selftype_alias_propagation", src);
+    // The module's own build fails: both sides decline.
+    assert!(idx.class_has_method("Au", "zork"));
+    assert!(idx.class_has_singleton_method("Au", "zork"));
+    // Include / prepend / subclass / two-step include take both sides down.
+    for class in ["CAu", "CPu", "CSu", "CB2u"] {
+        assert!(
+            idx.class_has_method(class, "zork"),
+            "{class}: instance side must decline"
+        );
+        assert!(
+            idx.class_has_singleton_method(class, "zork"),
+            "{class}: singleton side must decline"
+        );
+        assert_eq!(idx.method_return(class, "i"), None, "{class}: instance return must decline");
+        assert_eq!(
+            idx.singleton_method_return(class, "y"),
+            None,
+            "{class}: singleton return must decline"
+        );
+    }
+    // `extend` folds the failed module into the singleton build only.
+    assert!(idx.class_has_singleton_method("CEu", "zork"));
+    assert_eq!(idx.singleton_method_return("CEu", "y"), None);
+    assert!(!idx.class_has_method("CEu", "zork"));
+    assert_eq!(idx.method_return("CEu", "i"), Some("String"));
+    // Controls: a resolvable alias keeps the module and includer buildable,
+    // and an unrelated class still witnesses absence.
+    assert!(!idx.class_has_singleton_method("Ar", "zork"));
+    assert_eq!(idx.singleton_method_return("Ar", "y"), Some("String"));
+    assert!(!idx.class_has_method("CAr", "zork"));
+    assert!(!idx.class_has_singleton_method("CAr", "zork"));
+    assert_eq!(idx.method_return("CAr", "i"), Some("String"));
+    assert_eq!(idx.singleton_method_return("CAr", "y"), Some("String"));
+    assert!(!idx.class_has_method("Ctl", "zork"));
+    assert!(!idx.class_has_singleton_method("Ctl", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1355: `module A : U` where `U` declares (or includes a module
+/// declaring) an alias of an `Object` method fails A's build, because RBS's
+/// `build_instance` pre-imports `U` through `define_instance` without `U`'s
+/// superclass surface. A class that includes `A` still builds through `A`'s
+/// self-type method table, and a self-type that really provides the original
+/// (`Comparable#<`) keeps both buildable.
+#[test]
+fn self_type_object_method_alias_fails_only_self_typed_module() {
+    let src = "\
+class U1
+  alias a puts
+end
+module A1 : U1
+  def self.y: () -> String
+end
+class C1
+  include A1
+  def self.y: () -> String
+  def i: () -> String
+end
+
+module M2 : Comparable
+  alias a puts
+end
+class U2
+  include M2
+end
+module A2 : U2
+  def self.y: () -> String
+end
+class C2
+  include A2
+  def self.y: () -> String
+  def i: () -> String
+end
+
+class U3
+  def real_method: () -> String
+  alias a real_method
+end
+module A3 : U3
+  def self.y: () -> String
+end
+
+module M4 : Comparable
+  alias a <
+end
+class U4
+  include M4
+end
+module A4 : U4
+  def self.y: () -> String
+end
+";
+    let (idx, dir) = load("selftype_object_alias", src);
+    for module in ["A1", "A2"] {
+        assert!(
+            idx.class_has_method(module, "zork"),
+            "{module}: instance side must decline"
+        );
+        assert!(
+            idx.class_has_singleton_method(module, "zork"),
+            "{module}: singleton side must decline"
+        );
+        assert_eq!(idx.singleton_method_return(module, "y"), None, "{module}");
+    }
+    // Includers build: `A`'s self-type method table supplies the alias name.
+    for class in ["C1", "C2"] {
+        assert!(!idx.class_has_method(class, "zork"), "{class}: instance witnesses");
+        assert!(
+            !idx.class_has_singleton_method(class, "zork"),
+            "{class}: singleton witnesses"
+        );
+        assert_eq!(idx.method_return(class, "i"), Some("String"), "{class}");
+        assert_eq!(
+            idx.singleton_method_return(class, "y"),
+            Some("String"),
+            "{class}"
+        );
+    }
+    // Controls: resolvable originals (own method and Comparable#<) build.
+    for module in ["A3", "A4"] {
+        assert!(
+            !idx.class_has_singleton_method(module, "zork"),
+            "{module}: singleton must witness absence"
+        );
+        assert_eq!(idx.singleton_method_return(module, "y"), Some("String"), "{module}");
+    }
+    assert!(!idx.class_has_method("A3", "zork"));
+    assert!(!idx.class_has_method("A4", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1347: a singleton-only unresolved `extend` type argument on a
+/// reopened core class fails the singleton build of its subclasses too — the
+/// superclass singleton link reaches the failed definition — while the
+/// instance side keeps answering and witnessing. Control: an unrelated class
+/// keeps its singleton surface.
+#[test]
+fn unresolved_extend_singleton_failure_reaches_subclasses() {
+    let (idx, dir) = load(
+        "core_reopen_extend_unresolved_sub",
+        "module GG[T]\nend\n\
+         class String\n  extend GG[Unkn]\nend\n\
+         class Sub < String\n  def self.u: () -> Integer\nend\n\
+         class Control\n  def self.u: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.method_return("String", "upcase"), Some("String"));
+    assert!(!idx.class_has_method("String", "zork"));
+    assert_eq!(idx.singleton_method_return("String", "u"), None);
+    assert_eq!(idx.singleton_method_return("Sub", "u"), None);
+    assert!(idx.class_has_singleton_method("Sub", "zork"));
+    assert!(!idx.class_has_method("Sub", "zork"));
+    // Control: a class outside the failed superclass chain keeps its own
+    // singleton return and witnesses absence.
+    assert_eq!(idx.singleton_method_return("Control", "u"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("Control", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1347: reopening `Class` or `Module` with a missing mixin fails
+/// every class object's singleton build (a class object is an instance of
+/// `Class`, a module object of `Module`). Class-level returns and absence
+/// witnesses decline; a `Class` failure leaves module objects untouched, while
+/// a `Module` failure reaches both. Controls keep answering.
+#[test]
+fn reopened_class_or_module_missing_mixin_fails_class_object_singletons() {
+    let (idx, dir) = load(
+        "reopen_class_missing_mixin",
+        "class Class\n  include NoSuchMod\nend\n\
+         class Integer\n  def self.foo: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("Integer", "foo"), None);
+    assert_eq!(idx.receiver_singleton_method_return("Integer", "foo"), None);
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    assert!(!idx.class_has_singleton_method("Enumerable", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "reopen_module_missing_mixin",
+        "class Module\n  include NoSuchMod\nend\n\
+         class Integer\n  def self.foo: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("Integer", "foo"), None);
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    assert!(idx.class_has_singleton_method("Enumerable", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: an intact reopen builds the singleton surface normally.
+    let (idx, dir) = load(
+        "reopen_class_control",
+        "class Class\nend\n\
+         class Integer\n  def self.foo: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("Integer", "foo"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1347: the missing-referenced-type stub pass runs before the mixin
+/// check, so `include` / `extend` of a namespace prefix that only appears as
+/// `Ns::Foo` builds on both engines. A genuinely missing mixin still fails,
+/// and a valid include control keeps its rows.
+#[test]
+fn mixin_namespace_stub_restores_build_coverage() {
+    let (idx, dir) = load(
+        "mixin_namespace_stub",
+        "class Symbol\n  include CoreExt\n  def shout: () -> Integer\nend\n\
+         module CoreExt::Sym\nend\n\
+         class C\n  include Ns\n  def own: () -> Integer\nend\n\
+         class Ns::Foo\nend\n\
+         class E\n  extend Ns\n  def self.own: () -> Integer\nend\n\
+         class MissingHost\n  include Missing\n  def own: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.method_return("Symbol", "shout"), Some("Integer"));
+    assert!(!idx.class_has_method("Symbol", "zork"));
+    assert_eq!(idx.method_return("C", "own"), Some("Integer"));
+    assert!(!idx.class_has_method("C", "zork"));
+    assert_eq!(idx.singleton_method_return("E", "own"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("E", "zork"));
+    // Control: an undeclared mixin still fails the class's build.
+    assert_eq!(idx.method_return("MissingHost", "own"), None);
+    assert!(idx.class_has_method("MissingHost", "zork"));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -947,8 +947,10 @@ impl<'i> Typer<'i> {
                 args,
                 block_body,
                 span,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
-            } if args.is_empty() && block_body.is_empty() => {
+            } if block_body.is_empty() => {
                 let (qual, kind) = match self.call_self(ast, *span) {
                     CallSelf::Singleton(q) => (q, DefKind::Singleton),
                     CallSelf::Instance(q) => (q, DefKind::Instance),
@@ -956,20 +958,34 @@ impl<'i> Typer<'i> {
                     // no class table lookup.
                     CallSelf::Unmodelled => (String::new(), DefKind::Instance),
                 };
-                if let Some(answer) = self
-                    .source
-                    .implicit_self_answer(self.index, &qual, kind, method)
-                {
+                let arg_count = crate::source_index::positional_arg_count(
+                    *args_literal_empty_double_splat_tail,
+                    *args_unknown_correspondence,
+                    args.len(),
+                );
+                if let Some(answer) = self.source.implicit_self_answer_for(
+                    self.index,
+                    &qual,
+                    kind,
+                    method,
+                    arg_count,
+                    false,
+                ) {
                     return match answer {
                         crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
                             Some(!matches!(scalar, Scalar::Nil | Scalar::Bool(false)))
                         }
                         crate::source_index::ImplicitSelfAnswer::Rbs(ret) => match ret {
-                            rigor_index::RbsConcreteReturn::Class(_) => Some(true),
+                            rigor_index::RbsConcreteReturn::Class(name) => Some(!matches!(
+                                name.strip_prefix("::").unwrap_or(name),
+                                "NilClass" | "FalseClass"
+                            )),
                             rigor_index::RbsConcreteReturn::Literal(s) => {
                                 Some(!matches!(s, Scalar::Nil | Scalar::Bool(false)))
                             }
                             rigor_index::RbsConcreteReturn::Bool => None,
+                            rigor_index::RbsConcreteReturn::Truthy => Some(true),
+                            rigor_index::RbsConcreteReturn::Falsey => Some(false),
                         },
                     };
                 }
@@ -987,11 +1003,21 @@ impl<'i> Typer<'i> {
                 args,
                 block_body,
                 span,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
                 ..
             } if args.is_empty() && block_body.is_empty() => match ast.get(*recv) {
                 Node::ConstantRead { name, .. } => self
                     .source
-                    .const_singleton_literal(name, method)
+                    .const_singleton_literal_for_call(
+                        name,
+                        method,
+                        crate::source_index::positional_arg_count(
+                            *args_literal_empty_double_splat_tail,
+                            *args_unknown_correspondence,
+                            args.len(),
+                        ),
+                    )
                     .or_else(|| self.expr_scalar(ast, pred, seen)),
                 // `self.class.m` inside a `def` — `self.class` is the
                 // enclosing class object itself, so `self.class.off?`
@@ -1010,7 +1036,9 @@ impl<'i> Typer<'i> {
                     && matches!(ast.get(*r2), Node::SelfExpr { .. }) =>
                 {
                     match self.call_self(ast, *span) {
-                        CallSelf::Instance(q) => self.source.const_singleton_literal(&q, method),
+                        CallSelf::Instance(q) => self
+                            .source
+                            .const_singleton_literal_for_call(&q, method, Some(0)),
                         CallSelf::Singleton(_) | CallSelf::Unmodelled => None,
                     }
                     .or_else(|| self.expr_scalar(ast, pred, seen))

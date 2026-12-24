@@ -69,8 +69,8 @@ pub(crate) use constants::*;
 pub use element_mutation::ElementReadStep;
 pub use lowered_ast::{lower, lower_with_key, FileKey, LoweredAst};
 pub use node::{
-    Compound, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind, RescueClause, RescueReference,
-    StatementsKind,
+    Compound, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind, RefineOnlyDefReceiver,
+    RefineOnlyKind, RefineOnlyScope, RescueClause, RescueReference, StatementsKind,
 };
 pub(crate) use builder::*;
 

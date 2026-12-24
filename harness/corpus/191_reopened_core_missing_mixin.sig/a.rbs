@@ -1,0 +1,9 @@
+class String
+  include NoSuchMod
+  def shout: () -> Integer
+  def pair: () -> [Integer, String]
+end
+class Symbol
+  extend AlsoMissing
+  def self.zing: () -> Integer
+end

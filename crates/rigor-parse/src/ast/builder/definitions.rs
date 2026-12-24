@@ -67,15 +67,16 @@ impl<'src> Builder<'src> {
             // write is not mis-attributed to the method body). Params themselves
             // stay unbound (Dynamic ⇒ silent), so only a literal/constant
             // receiver in a default is ever witnessed — the FP-safe subset.
+            let mut param_defaults = Vec::new();
             if let Some(params) = def.parameters() {
                 for opt in params.optionals().iter() {
                     if let Some(o) = opt.as_optional_parameter_node() {
-                        let _ = self.lower_node(&o.value());
+                        param_defaults.push(self.lower_node(&o.value()));
                     }
                 }
                 for kw in params.keywords().iter() {
                     if let Some(o) = kw.as_optional_keyword_parameter_node() {
-                        let _ = self.lower_node(&o.value());
+                        param_defaults.push(self.lower_node(&o.value()));
                     }
                 }
             }
@@ -111,6 +112,7 @@ impl<'src> Builder<'src> {
                 params,
                 param_shape,
                 param_names: all_param_names(def.parameters().as_ref()),
+                param_defaults,
                 name_span,
                 singleton_operand: None,
                 body,
@@ -128,16 +130,41 @@ impl<'src> Builder<'src> {
             let superclass = class
                 .superclass()
                 .and_then(|s| constant_node_name(&s));
-            // The FULL written superclass path (for the override-visibility walk).
-            let superclass_path = class
-                .superclass()
-                .map(|s| constant_path::qualified_name(&s).unwrap_or_default())
-                .filter(|s| !s.is_empty());
+            // The FULL written superclass path (for the override-visibility walk),
+            // carrying the leading `::` marker of a rooted spelling (reference
+            // `recorded_ancestor_name`).
+            let superclass_path = class.superclass().and_then(|s| {
+                let name = constant_path::qualified_name(&s)?;
+                if name.is_empty() {
+                    None
+                } else if constant_path::rooted(&s) {
+                    Some(format!("::{name}"))
+                } else {
+                    Some(name)
+                }
+            });
+            // Reference `RefineSelf`'s `declaration_context`: a bare `Module`
+            // read or a `::`-rooted `::Module` path, not `M::Module`,
+            // `self::Module` or a dynamic base.
+            let module_superclass = class.superclass().is_some_and(|s| {
+                (s.as_constant_read_node().is_some()
+                    || s.as_constant_path_node()
+                        .is_some_and(|cp| cp.parent().is_none()))
+                    && constant_node_name(&s).as_deref() == Some("Module")
+            });
             let methods = class
                 .body()
                 .as_ref()
                 .map(direct_method_names)
                 .unwrap_or_default();
+            // The superclass EXPRESSION is evaluated where the `class`
+            // keyword is — lower it into the refine-scan-only tree so the
+            // refine walk reaches literals in it (`class C < foo(:refine)`,
+            // rigor-rs#1356) without making the header live code for every
+            // other rule (the flow scope is not threaded through it).
+            let superclass_expr = class
+                .superclass()
+                .map(|s| self.lower_refine_only_node(&s));
             let body = self.lower_optional_body(class.body().as_ref());
             // Harvest per-method bodies for tier-4b RETURN inference. The DIRECT
             // children of the lowered class body (lower_optional_body flattens the
@@ -162,6 +189,8 @@ impl<'src> Builder<'src> {
                 self_anchored: constant_path::self_anchored(&class.constant_path()),
                 superclass,
                 superclass_path,
+                superclass_expr,
+                module_superclass,
                 methods,
                 method_bodies,
                 method_visibilities: discovered.table,
@@ -216,6 +245,7 @@ impl<'src> Builder<'src> {
                 params: None,    // no single method ⇒ no param binding.
                 param_shape: ParamShape::default(),
                 param_names: Vec::new(),
+                param_defaults: Vec::new(),
                 name_span: None, // no single name ⇒ no name span.
                 singleton_operand: Some(operand),
                 body,

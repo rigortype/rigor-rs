@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use rigor_index::RbsConstantShape;
 use rigor_parse::{BlockParamKind, JumpKind, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
@@ -256,18 +257,51 @@ impl<'i> Typer<'i> {
         ) {
             return folded;
         }
-        // The receiver must resolve to a concrete class the index models; a
-        // Dynamic / unknown receiver ⇒ silent (never guess the block return).
-        let Some(class_name) = self.index.class_name_of(interner, recv_ty) else {
+        // The receiver must resolve to a concrete class the index models (or a
+        // project-sig/source class for the RBS truthiness fallback); a Dynamic
+        // / unknown receiver ⇒ silent (never guess the block return).
+        let core_class = self.index.class_name_of(interner, recv_ty);
+        let source_class = self.source.class_name_for_id_of(interner, recv_ty);
+        let Some(class_name) = core_class.or(source_class) else {
             return interner.untyped();
         };
         // The block-overload return for `class_name#method`. `None` ⇒ the block
         // form isn't precisely modeled ⇒ decline to Dynamic (silent).
-        let result = self
-            .index
-            .method_return_with_block(class_name, method)
+        let mut result = core_class
+            .and_then(|class_name| self.index.method_return_with_block(class_name, method))
             .and_then(|ret_class| self.index.class_id(ret_class))
             .map(|class_id| interner.intern(Type::Nominal { class: class_id, args: vec![] }));
+        // rigor-rs#1311: a block call's RBS return truthiness (`def m: ()
+        // { () -> void } -> Time`) was dropped when the return class was not
+        // internable or the receiver was a project-sig class. Consult the
+        // call-shape-aware RBS answer with `has_block = true` as a fallback.
+        if result.is_none() {
+            let empty: [&str; 0] = [];
+            let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+            let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
+                Type::Nominal { args, .. } if !args.is_empty() => args
+                    .iter()
+                    .map(|&a| self.rbs_shape_for_type(a, interner))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
+                .source
+                .rbs_instance_answer_for_call_with_receiver_args(
+                    self.index,
+                    class_name,
+                    method,
+                    false,
+                    true,
+                    plain_arg_count,
+                    true,
+                    arg_classes,
+                    &receiver_type_args,
+                )
+            {
+                result = Some(self.intern_rbs_concrete_return(ret, interner));
+            }
+        }
 
         // rigor-rs#140 (upstream rigor#1105): `Kernel#tap` / `#then` /
         // `#yield_self` run a literal block exactly once, immediately, before

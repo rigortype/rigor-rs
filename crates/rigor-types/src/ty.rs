@@ -42,6 +42,16 @@ impl RefinementId {
     /// narrowing does not treat the wrapper as a proof-shaped nominal.
     pub const OPTIMISTIC_NIL_FREE: Self = Self(1);
 
+    /// Internal truthiness marker for a non-nilable RBS return whose concrete
+    /// class the port cannot intern (rigor-rs#1258). The base is `Dynamic[top]`
+    /// so dispatch stays silent; narrowing reads the marker as always truthy
+    /// and branch certainty proves the falsey edge unreachable.
+    pub const RBS_TRUTHY: Self = Self(2);
+
+    /// Internal falsey marker for an RBS return proven to hold only `nil` /
+    /// `false` (rigor-rs#1258). Mirror of [`Self::RBS_TRUTHY`].
+    pub const RBS_FALSEY: Self = Self(3);
+
     /// The reference's `Refined::CANONICAL_NAMES` — a registered
     /// `(base class name, predicate)` pair prints its kebab-case name
     /// through `describe`; unregistered pairs fall back to the

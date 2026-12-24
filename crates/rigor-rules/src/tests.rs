@@ -1454,6 +1454,653 @@ fn singleton_chain_literal_body_folds_across_shapes() {
     }
 }
 
+/// rigor-rs#1304: the singleton-chain literal fold withholds wherever the
+/// reference's `compute_singleton_def_with_owner` withholds, instead of
+/// folding a literal body and emitting a port-only diagnostic.
+#[test]
+fn singleton_literal_fold_withholds_like_compute_singleton_def_with_owner() {
+    let cases: Vec<(&str, String, &[&str])> = vec![
+        (
+            "flags class_eval hook (issue repro)",
+            "module Flags
+  def self.included(base)
+    base.extend ClassMethods
+    base.class_eval do
+      scope :a, -> { 1 }
+    end
+  end
+  module ClassMethods
+    def logger = nil
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    logger.info(\"x\")
+  end
+end
+".to_string(),
+            &[],
+        ),
+        (
+            "flags class_eval hook predicate",
+            "module Flags
+  def self.included(base)
+    base.extend ClassMethods
+    base.class_eval do
+      scope :a, -> { 1 }
+    end
+  end
+  module ClassMethods
+    def audited? = false
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    y = 1 if audited?
+    y.succ
+  end
+end
+".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "private class_methods block",
+            "module Flags
+  def self.included(base)
+    base.extend ClassMethods
+    base.class_eval do
+      scope :a, -> { 1 }
+    end
+  end
+  class_methods do
+    private
+    def width = 0
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    1 / width
+  end
+end
+".to_string(),
+            &[],
+        ),
+        (
+            "private module ClassMethods",
+            "module Flags
+  extend ActiveSupport::Concern
+  module ClassMethods
+    private
+    def width = 0
+  end
+end
+class Post
+  include Flags
+  def self.sync
+    1 / width
+  end
+end
+".to_string(),
+            &[],
+        ),
+        (
+            "unnamed extend",
+            "def helper = true\nmodule N; end\nmodule Util\n  extend self\n  extend(*X)\n  def helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "include unknown ahead of included definer",
+            "module Q\n  def helper = true\nend\nmodule Util\n  extend self\n  include Q\n  include Unknown\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "alias ahead of literal definer",
+            "module N\n  def z; end\n  alias helper z\nend\nmodule Q\n  def helper = true\nend\nmodule Util\n  extend Q\n  extend N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "attr_reader ahead of literal definer",
+            "module N\n  attr_reader :helper\nend\nmodule Q\n  def helper = true\nend\nmodule Util\n  extend self\n  include Q\n  include N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "define_method ahead of literal definer",
+            "module N\n  define_method(:helper) { 1 }\nend\nmodule Q\n  def helper = true\nend\nmodule Util\n  extend self\n  include Q\n  include N\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "inherited hook on the chain",
+            "class Base\n  extend self\n  def helper = true\n  def self.inherited(sub); end\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "subclass singleton override",
+            "class Base\n  extend self\n  def helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass Foo < Base\n  def self.helper = false\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "later empty redefinition",
+            "module Util\n  extend self\n  def helper = true\n  def helper; end\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "later conditional redefinition",
+            "module Util\n  extend self\n  def helper = true\n  def helper = false if $x\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "required argument missing",
+            "module Util\n  extend self\n  def helper(x) = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "def in a nested block of class_methods",
+            "module M\n  extend ActiveSupport::Concern\n  class_methods do\n    [1].each do\n      def helper = true\n    end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "def in a nested block of included",
+            "module M\n  extend ActiveSupport::Concern\n  included do\n    [1].each do\n      def self.helper = true\n    end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "early return in hook",
+            "module M\n  def self.included(base)\n    return\n    base.extend CM\n  end\n  module CM\n    def helper = true\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[CALL_POSSIBLE_NIL_RECEIVER],
+        ),
+        (
+            "extend A, B uses A",
+            "module A\n  def helper = true\nend\nmodule B\n  def helper = false\nend\nmodule Util\n  extend A, B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "two concerns use the later one",
+            "module A\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = false\n  end\nend\nclass Foo\n  include A\n  include B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "class_methods nested in a condition is not read",
+            "def helper = true\nmodule M\n  extend ActiveSupport::Concern\n  if $x\n    class_methods do\n      def helper = false\n    end\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "concern ClassMethods beside class_methods block",
+            "module M\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = true\n  end\n  class_methods do\n    def helper = false\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "concern dependency ClassMethods",
+            "module Dep\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def helper = true\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include Dep\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+        (
+            "concern nested namespace does not reach outer ClassMethods",
+            "def helper = true\nmodule A\n  module ClassMethods\n    def helper = false\n  end\n  module M\n    extend ActiveSupport::Concern\n  end\nend\nclass Foo\n  include A::M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            &[FLOW_ALWAYS_TRUTHY_CONDITION],
+        ),
+    ];
+    for (label, src, expected) in cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, expected, "{label}: {src}");
+    }
+}
+
+/// rigor-rs#1304: a project `sig/` singleton return answers ahead of an
+/// `extend self` literal fold, as the reference's RbsDispatch does.
+#[test]
+fn project_sig_singleton_return_outranks_extend_self_literal_fold() {
+    let diags = run_with_project_sig(
+        "1304-extend-self-sig",
+        "module Util\n  def self.helper: () -> bool\nend\n",
+        b"module Util\n  extend self\n  def helper = nil\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n",
+    );
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "{diags:?}");
+}
+
+/// rigor-rs#1304 review round 1: the hook-order split compares the whole
+/// chain in both orders, so an unrelated `extend` never withholds when both
+/// orders answer alike, and only a genuine competing definer does.
+#[test]
+fn singleton_hook_order_split_compares_whole_chain_in_both_orders() {
+    let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
+        (
+            "concern + unrelated extend folds",
+            "module Searchable\n  extend ActiveSupport::Concern\n  class_methods do\n    def searchable? = true\n  end\nend\nclass Post\n  extend Forwardable\n  include Searchable\n  def self.lookup(q)\n    index = \"posts\" if searchable?\n    index.upcase\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "own def + both folds own",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule Z\n  def helper = false\nend\nclass Foo\n  include A\n  extend Z\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "child override folds own",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule Z\n  def helper = false\nend\nclass Base\n  include A\n  extend Z\nend\nclass Foo < Base\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "both really compete withholds",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule Z\n  def helper = false\nend\nclass Foo\n  include A\n  extend Z\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "true positive flow.always-raises survives unrelated extend",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def width = 0\n  end\nend\nclass Foo\n  extend Forwardable\n  include A\n  def self.m\n    1 / width\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_RAISES,
+            None,
+        ),
+    ];
+    for (label, src, rule, msg) in cases {
+        let diags = run(src.as_bytes());
+        let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+        if let Some(msg) = msg {
+            assert!(diags[0].message.contains(msg), "{label}: {:?}", diags[0].message);
+        }
+    }
+}
+
+/// rigor-rs#1304 review round 1: arity is checked against the site that
+/// supplied the folded value; hook target ordering is nearest-first and puts
+/// hook-block/extension targets ahead of ClassMethods; a foreign `def C.x`
+/// behind an extends-fold copy withholds.
+#[test]
+fn singleton_review_round1_regressions() {
+    let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
+        (
+            "arity follows the supplying last site",
+            "class Foo\n  def helper = true\n  def helper(x) = false\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "singleton arity follows the supplying last site",
+            "class Foo\n  def self.helper = true\n  def self.helper(x) = false\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "concern dependencies include D then E -> E nearer",
+            "module D\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule E\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = false\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include D\n  include E\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always falsey"),
+        ),
+        (
+            "concern dependencies include E then D -> D nearer",
+            "module D\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule E\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = false\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include E\n  include D\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "concern dependencies include D, E -> D first",
+            "module D\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule E\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = false\n  end\nend\nmodule Foo\n  extend ActiveSupport::Concern\n  include D, E\nend\nclass Bar\n  include Foo\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "included block def ahead of class_methods",
+            "module M\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\n  included do\n    def self.helper = false\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always falsey"),
+        ),
+        (
+            "included extend Q ahead of class_methods",
+            "module Q\n  def helper = false\nend\nmodule M\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\n  included do\n    extend Q\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always falsey"),
+        ),
+        (
+            "two extends from one hook withhold",
+            "module P\n  def helper = true\nend\nmodule Q\n  def helper = false\nend\nmodule M\n  def self.included(base)\n    base.extend P\n    base.extend Q\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "two extends in one hook call withhold",
+            "module P\n  def helper = true\nend\nmodule Q\n  def helper = false\nend\nmodule M\n  def self.included(base)\n    base.extend P, Q\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "foreign def Foo.helper behind extends copy",
+            "module A\n  def helper = true\nend\nclass Foo\n  extend A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\ndef Foo.helper = false\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "foreign def inside another class behind copy",
+            "module A\n  def helper = true\nend\nclass Foo\n  extend A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass Other\n  def Foo.helper = false\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "define_singleton_method behind extends copy",
+            "module A\n  def helper = true\nend\nclass Foo\n  extend A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nFoo.define_singleton_method(:helper) { false }\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "next inside block does not open hook",
+            "module M\n  def self.included(base)\n    [1].each { |x| next if x }\n    base.extend CM\n  end\n  module CM\n    def helper = true\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "return inside lambda does not open hook",
+            "module M\n  def self.included(base)\n    -> { return }.call\n    base.extend CM\n  end\n  module CM\n    def helper = true\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "explicit splat call binds",
+            "module Foo\n  def self.helper(x) = true\n  def self.m(xs)\n    y = 1 if Foo.helper(*xs)\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "explicit double-splat call binds",
+            "module Foo\n  def self.helper(x) = true\n  def self.m(**kw)\n    y = 1 if Foo.helper(**kw)\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "explicit literal empty double-splat binds zero args",
+            "module Foo\n  def self.helper = true\n  def self.m\n    y = 1 if Foo.helper(**{})\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "class_methods private then public",
+            "module M\n  extend ActiveSupport::Concern\n  class_methods do\n    private\n    def helper = true\n    public :helper\n  end\nend\nclass Foo\n  include M\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "class << self empty then literal folds literal",
+            "module V\n  class << self\n    def x; end\n    def x = 1\n  end\n  def self.m\n    y = 1 if x\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+        (
+            "class << self literal then empty declines",
+            "module V\n  class << self\n    def x = 1\n    def x; end\n  end\n  def self.m\n    y = 1 if x\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+            None,
+        ),
+        (
+            "define_singleton_method inherited is not an inherited def",
+            "class Base\n  extend self\n  def helper = true\n  define_singleton_method(:inherited) { |sub| }\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            Some("always truthy"),
+        ),
+    ];
+    for (label, src, rule, msg) in cases {
+        let diags = run(src.as_bytes());
+        let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+        if let Some(msg) = msg {
+            assert!(diags[0].message.contains(msg), "{label}: {:?}", diags[0].message);
+        }
+    }
+}
+
+/// rigor-rs#1304 review round 1: across files a later empty or conditional
+/// singleton `def` does not replace the first file's literal.
+#[test]
+fn singleton_cross_file_empty_or_conditional_second_def_keeps_fold() {
+    let a = lower(&parse(
+        b"module V\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n",
+    ));
+    let b_empty = lower(&parse(b"module V\n  def self.helper; end\nend\n"));
+    let b_cond = lower(&parse(b"module V\n  def self.helper = false if $x\nend\n"));
+    let index = CoreIndex::new();
+    for (label, second) in [("empty", &b_empty), ("conditional", &b_cond)] {
+        let source = rigor_infer::SourceIndex::build_project(&[&a, second], &index);
+        let ids: Vec<_> = analyze_with_source(&a, &mut Interner::new(), &index, &source)
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "{label}");
+    }
+}
+
+/// rigor-rs#1318 (PR #1309 review): a same-last-name-segment class's
+/// superseded def-node slot must not cancel another namespace's fold, and an
+/// extend-only base class extending a module with an instance `def` is a
+/// known project class (reference `fold_extends_into_singleton_tables` +
+/// `known_user_class?`).
+#[test]
+fn singleton_fold_withhold_regressions_issue_1318() {
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "unrelated Bar::Foo class_methods def does not cancel Foo",
+            "class Foo\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nmodule Bar\n  module Foo\n    extend ActiveSupport::Concern\n    class_methods do\n      def helper = compute\n    end\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "unrelated Bar::Foo instance def+attr_reader does not cancel Foo",
+            "class Foo\n  def self.helper = true\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\nmodule Bar\n  module Foo\n    def helper; end\n    attr_reader :helper\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "concern B ClassMethods attr_reader does not cancel concern A",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n    attr_reader :helper\n  end\nend\nclass Foo\n  include A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "concern B conditional ClassMethods def does not cancel A",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = compute if $x\n  end\nend\nclass Foo\n  include A\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "extend-only base class is a known project class",
+            "module P\n  def helper = true\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "extend-only base class true positive nil method",
+            "module P\n  def logger = nil\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    logger.info(\"x\")\n  end\nend\n".to_string(),
+            CALL_UNDEFINED_METHOD,
+        ),
+        (
+            "extend-only base class true positive division by zero",
+            "module P\n  def width = 0\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    1 / width\n  end\nend\n".to_string(),
+            FLOW_ALWAYS_RAISES,
+        ),
+        // Must-still-fire controls: an empty module extend stays unknown, and
+        // a module with only a singleton def does not make the extender known.
+        (
+            "extend of an empty module stays unknown",
+            "module P\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "extend of a singleton-def-only module stays unknown",
+            "module P\n  def self.helper = true\nend\nclass Base\n  extend P\nend\nclass Foo < Base\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        // A conditional def in the concern actually included still withholds.
+        (
+            "conditional def in the included concern still withholds",
+            "module A\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = true\n  end\nend\nmodule B\n  extend ActiveSupport::Concern\n  class_methods do\n    def helper = compute if $x\n  end\nend\nclass Foo\n  include B\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        // PR #1327 round 1: nested eval receivers must qualify via
+        // `eval_constant_receiver_prefix` (declared-name walk), not the
+        // last segment / self-reopen shortcut alone.
+        (
+            "nested eval class_eval define_method",
+            "module M\n  module P\n    def helper = true\n  end\n  P.class_eval do\n    define_method(:helper) { false }\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested eval class_eval alias_method",
+            "module M\n  module P\n    def helper = true\n    def other = false\n  end\n  P.class_eval do\n    alias_method :helper, :other\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested eval class_eval alias",
+            "module M\n  module P\n    def helper = true\n    def other = false\n  end\n  P.class_eval do\n    alias helper other\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested eval class_eval def_delegator",
+            "module M\n  module P\n    def helper = true\n  end\n  P.class_eval do\n    extend Forwardable\n    def_delegator :@x, :helper\n  end\n  class Foo\n    extend P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "compact N::P.module_eval inside M",
+            "module M\n  module N\n    module P\n      def helper = true\n    end\n  end\n  N::P.module_eval do\n    define_method(:helper) { false }\n  end\n  class Foo\n    extend N::P\n    def self.m\n      y = 1 if helper\n      y.succ\n    end\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested class Foo.class_eval define_method",
+            "module M\n  class Foo\n    def helper = true\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  Foo.class_eval do\n    define_method(:helper) { nil }\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested class Foo.class_eval alias_method",
+            "module M\n  class Foo\n    def helper = true\n    def other = false\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  Foo.class_eval do\n    alias_method :helper, :other\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "inherited Base.class_eval define_method",
+            "module M\n  class Base\n    def helper = true\n  end\n  class Foo < Base\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  Base.class_eval do\n    define_method(:helper) { nil }\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "ClassMethods.module_eval after module ClassMethods via extend",
+            "module M\n  module ClassMethods\n    def helper = true\n  end\n  ClassMethods.module_eval do\n    define_method(:helper) { false }\n  end\nend\nclass Foo\n  extend M::ClassMethods\n  def self.m\n    y = 1 if helper\n    y.succ\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "included P.class_eval define_method",
+            "module M\n  module P\n    def helper = true\n  end\n  class Foo\n    include P\n    def m\n      y = 1 if helper\n      y.succ\n    end\n  end\n  P.class_eval do\n    define_method(:helper) { nil }\n  end\nend\n".to_string(),
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+    ];
+    for (label, src, rule) in cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+    }
+    // Inverse: a later define_method that replaces a nil def must not
+    // emit a port-only undefined-method (the original def is superseded).
+    let silent = [
+        (
+            "nested class Foo.class_eval inverse",
+            "module M\n  class Foo\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  Foo.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+        ),
+        (
+            "nested eval class_eval inverse",
+            "module M\n  module P\n    def helper = nil\n  end\n  P.class_eval do\n    define_method(:helper) { 1 }\n  end\n  class Foo\n    extend P\n    def self.m\n      helper.foo\n    end\n  end\nend\n",
+        ),
+    ];
+    for (label, src) in silent {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert!(ids.is_empty(), "{label}: {src} -> {ids:?}");
+    }
+}
+
+/// rigor-rs#1330 (PR #1327 review): a `self::` eval receiver anchors on the
+/// enclosing self (`eval_receiver_prefix`'s `self_anchored_tail` arm) so its
+/// superseded def-node mark reaches the nested class, and a rooted or compact
+/// ancestor resolves through the recorded declaration-site header nesting
+/// instead of the subclass's own peeled name; a conditional override def is a
+/// discovered definer that still degrades the base fold.
+#[test]
+fn self_eval_receiver_and_rooted_ancestor_issue_1330() {
+    let silent = [
+        (
+            "self::T.class_eval define_method",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  self::T.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+        ),
+        (
+            "self::T.class_eval alias_method",
+            "class Foo\n  class T\n    def helper = nil\n    def other = 1\n    def m\n      helper.foo\n    end\n  end\n  self::T.class_eval do\n    alias_method :helper, :other\n  end\nend\n",
+        ),
+        (
+            "self::T.class_eval alias",
+            "class Foo\n  class T\n    def helper = nil\n    def other = 1\n    def m\n      helper.foo\n    end\n  end\n  self::T.class_eval do\n    alias helper other\n  end\nend\n",
+        ),
+        (
+            "self::N::P.module_exec define_method",
+            "class Foo\n  class N\n    class P\n      def helper = nil\n      def m\n        helper.foo\n      end\n    end\n  end\n  self::N::P.module_exec do\n    define_method(:helper) { 1 }\n  end\nend\n",
+        ),
+        (
+            "nested eval self::T",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  Foo.class_eval do\n    self::T.class_eval do\n      define_method(:helper) { 1 }\n    end\n  end\nend\n",
+        ),
+    ];
+    for (label, src) in silent {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert!(ids.is_empty(), "{label}: {src} -> {ids:?}");
+    }
+    let cases: Vec<(&str, &str, &str)> = vec![
+        // Must-still-fire controls: another receiver / namespace does not
+        // supersede the original class's def.
+        (
+            "self::Other.class_eval control",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\n  class Other; end\n  self::Other.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+            CALL_UNDEFINED_METHOD,
+        ),
+        (
+            "T.class_eval in another namespace control",
+            "class Foo\n  class T\n    def helper = nil\n    def m\n      helper.foo\n    end\n  end\nend\nclass Other\n  class T\n  end\n  T.class_eval do\n    define_method(:helper) { 1 }\n  end\nend\n",
+            CALL_UNDEFINED_METHOD,
+        ),
+        // Rooted / compact ancestor resolution and conditional overrides.
+        (
+            "rooted ancestor conditional override",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < ::Foo\n  def helper = 1 if $x\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "rooted ancestor plain override",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < ::Foo\n  def helper = 1\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "rooted include",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo\n  include ::Foo\n  def helper = 1\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "nested rooted ancestor",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nmodule P\n  class Foo < ::Foo\n    def helper = 1 if $x\n  end\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        (
+            "compact unrooted ancestor",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < Foo\n  def helper = 1 if $x\nend\n",
+            CALL_POSSIBLE_NIL_RECEIVER,
+        ),
+        // Must-still-fire controls: no override, and an unrelated override,
+        // both keep folding the base's nil condition.
+        (
+            "rooted subclass without override control",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass P::Foo < ::Foo\nend\n",
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+        (
+            "unrelated conditional override control",
+            "module P; end\nclass Foo\n  def helper = nil\n  def m\n    y = 1 if helper\n    y.succ\n  end\nend\nclass Unrelated\n  def helper = 1 if $x\nend\n",
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+        ),
+    ];
+    for (label, src, rule) in cases {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [rule], "{label}: {src}");
+    }
+}
+
 /// rigor-rs#1283: the reference's `each_hooked_mixin` runs `:included` only
 /// when `includes.count(raw) > prepends.count(raw)`, and a prepended name is
 /// also listed in the (set-shaped) `includes` table, so a module both included
@@ -2275,6 +2922,40 @@ fn correct_arity_is_silent() {
     assert!(run(b"s = \"x\"\ns.include?(\"a\")\n").is_empty());
     assert!(run(b"s = \"x\"\ns.gsub(\"a\")\n").is_empty());
     assert!(run(b"s = \"x\"\ns.gsub(\"a\", \"b\")\n").is_empty());
+}
+
+/// rigor-rs#1321 — a method added to a reopened core class must not fire on
+/// the literal/shape results the reference keeps out of the user-method tier
+/// (`split`/`sort`/`merge`/`to_sym`/`join`). Plain Nominal receivers keep
+/// firing (must-still-fire controls).
+#[test]
+fn reopened_core_methods_stay_silent_on_literal_shapes_1321() {
+    for src in [
+        &b"class Array; def foo = 1; end; 'a b'.split.foo.upcase\n"[..],
+        b"class Array; def foo = 1; end; [3, 1].sort.foo.upcase\n",
+        b"class Hash; def foo = 1; end; {a: 1}.merge(b: 2).foo.upcase\n",
+        b"class Symbol; def foo = 1; end; 'a'.to_sym.foo.upcase\n",
+        b"class String; def foo = 1; end; [1, 2].join(',').foo.upcase\n",
+        b"class String; def blank? = false; end; puts 1 if 'a b'.split.join.blank?\n",
+        b"class Array; def blank? = false; end; puts 1 if 'a b'.split.blank?\n",
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "{:?}: {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let diags = run(b"class String; def foo = 1; end; String.new.foo.upcase\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for 1");
+    let diags = run(b"class String; def foo = 1; end; \"a#{rand}\".foo.upcase\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `upcase' for 1");
+    let diags = run(b"class Array; def blank? = false; end; puts 1 if Array(nil).blank?\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
 }
 
 #[test]
@@ -4359,6 +5040,269 @@ fn run_with_project_sig(label: &str, rbs: &str, src: &[u8]) -> Vec<Diagnostic> {
     let diags = analyze_with_source(&ast, &mut interner, &index, &source);
     let _ = std::fs::remove_dir_all(&dir);
     diags
+}
+
+/// rigor-rs#1302: an alias imported through a module self-type carries its
+/// return type and arity through project-sig dispatch: the chained typo, the
+/// local-binding typo, and the wrong-arity call all fire as on the reference.
+#[test]
+fn project_sig_self_type_alias_import_signatures() {
+    let rbs = "\
+class K
+  def y: () -> Integer
+end
+module A : K
+  alias ya y
+end
+class CA
+  include A
+end
+module Ns
+  class K
+    def y: () -> Integer
+  end
+  module A : K
+    alias ya y
+  end
+  class CA
+    include A
+  end
+end
+";
+    let src = b"CA.new.ya.zork\nx = CA.new.ya\nx.upcase\nCA.new.ya(1, 2)\nNs::CA.new.ya.zork\nNs::CA.new.ya(1)\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let diags = run_with_project_sig("issue1302", rbs, src);
+    let rows: Vec<(&str, usize, String)> = diags
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                1,
+                "undefined method `zork' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                3,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                4,
+                "wrong number of arguments to `ya' on CA (given 2, expected 0)".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `zork' for Integer".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                6,
+                "wrong number of arguments to `ya' on Ns::CA (given 1, expected 0)".to_string()
+            ),
+        ]
+    );
+    // Shadowing control: the includer's own `y` does not retarget the alias.
+    let shadow_src = b"CA.new.ya.abs\nCA.new.ya.upcase\n";
+    let shadow = run_with_project_sig(
+        "issue1302-shadow",
+        "class K\n  def y: () -> Integer\nend\nmodule A : K\n  alias ya y\nend\nclass CA\n  include A\n  def y: () -> String\nend\n",
+        shadow_src,
+    );
+    assert_eq!(
+        shadow
+            .iter()
+            .map(|d| {
+                (
+                    d.rule_id,
+                    shadow_src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1,
+                    d.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            2,
+            "undefined method `upcase' for Integer"
+        )]
+    );
+}
+
+/// rigor-rs#1302 Round 1 review, blocking 1: `call.wrong-arity` must keep the
+/// reference's receiver/signature declines while still admitting project-sig
+/// classes. Covers leaf-name collisions, module/Class metaclass receivers,
+/// OpenStruct's open receiver, and `inferred-signature` members.
+#[test]
+fn review_1322_wrong_arity_receiver_gates() {
+    // Source-only classes sharing a leaf with a namespaced stdlib RBS class
+    // (`Process::Status`, `PrettyPrint::Text`, `RubyVM::AbstractSyntaxTree::Node`)
+    // must not borrow that signature from the leaf-merged short table.
+    for (label, src) in [
+        (
+            "status",
+            &b"class Status\n  def to_i(a) = a\nend\nStatus.new.to_i(1)\n"[..],
+        ),
+        (
+            "text",
+            &b"class Text\n  def value(a, b) = a\nend\nText.new.value(1, 2)\n"[..],
+        ),
+        (
+            "node",
+            &b"Node = Struct.new(:next_sibling)\nNode.new(1).parent(1)\n"[..],
+        ),
+        (
+            "names",
+            &b"class Node; def parent(a) = a; end\nNode.new.parent(1)\n\
+               class Document; def parent(a) = a; end\nDocument.new.parent(1)\n\
+               class Element; def parent(a) = a; end\nElement.new.parent(1)\n\
+               class Parser; def parse(a) = a; end\nParser.new.parse(1)\n\
+               class Version; def release(a) = a; end\nVersion.new.release(1)\n\
+               class Location; def path(a) = a; end\nLocation.new.path(1)\n\
+               class Tms; def utime(a) = a; end\nTms.new.utime(1)\n\
+               class Stat; def size(a) = a; end\nStat.new.size(1)\n"[..],
+        ),
+        (
+            "openstruct",
+            &b"require \"ostruct\"\nOpenStruct.new.then(1)\nOpenStruct.new.freeze(1)\n"[..],
+        ),
+    ] {
+        let diags = run(src);
+        assert!(diags.is_empty(), "{label}: expected silent, got {diags:?}");
+    }
+
+    // A top-level project-sig class sharing a leaf with a nested project-sig
+    // class uses its own isolated signature; the nested class still fires.
+    let widget_src = b"Widget.new.run\nAdmin::Widget.new.run\n";
+    let widget = run_with_project_sig(
+        "review1322-widget",
+        "module Admin\n  class Widget\n    def run: (Integer) -> String\n  end\nend\n\
+         class Widget\n  def run: () -> Integer\nend\n",
+        widget_src,
+    );
+    assert_eq!(
+        widget
+            .iter()
+            .map(|d| {
+                (
+                    d.rule_id,
+                    widget_src[..d.start_offset]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count()
+                        + 1,
+                    d.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![(
+            CALL_WRONG_ARITY,
+            2,
+            "wrong number of arguments to `run' on Admin::Widget (given 0, expected 1)"
+        )]
+    );
+
+    // Instance-side module receiver and generic metaclass receiver decline.
+    let meta = run_with_project_sig(
+        "review1322-meta",
+        "module A\n  def ya: () -> Integer\n  def y: () -> Integer\nend\n\
+         class H\n  def a: () -> A\n  def c: () -> Class\nend\n",
+        b"H.new.a.ya(1)\nH.new.a.y(1)\nH.new.c.name(1)\n",
+    );
+    assert!(meta.is_empty(), "metaclass/module receivers: {meta:?}");
+
+    // A member carrying `%a{rigor:v1:inferred-signature}` is a defaulted
+    // rbs-inline skeleton, not an authored parameter contract.
+    let inferred = run_with_project_sig(
+        "review1322-inferred",
+        "class InferredFoo\n  %a{rigor:v1:inferred-signature}\n  def run: (Integer) -> String\nend\n",
+        b"InferredFoo.new.run(1, 2)\nInferredFoo.new.run\n",
+    );
+    assert!(inferred.is_empty(), "inferred-signature: {inferred:?}");
+}
+
+/// rigor-rs#1302 Round 1 review, blocking 2: RBS resolves an alias original
+/// against the receiver definition built so far (superclass, earlier includes,
+/// prepend's owner) before falling back to the declaring module's self-type.
+#[test]
+fn review_1322_alias_resolution_order_matches_reference() {
+    let rbs = "\
+class K
+  def y: () -> Integer
+end
+module A : K
+  alias ya y
+end
+class Base
+  def y: (Integer) -> String
+end
+class CS < Base
+  include A
+end
+module M
+  def y: (Integer) -> String
+end
+class CM
+  include M
+  include A
+end
+class CPP
+  prepend A
+  def y: (Integer) -> String
+end
+interface _Y
+  def y: () -> Integer
+end
+module AI : _Y
+  alias yi y
+end
+class CAI < Base
+  include AI
+end
+class BaseObj
+  def to_s: () -> Integer
+end
+module Obj
+  alias s to_s
+end
+class CObj2 < BaseObj
+  include Obj
+end
+class CM2
+  include A
+  include M
+end
+";
+    let src = b"CS.new.ya(1)\nCS.new.ya(1).upcase\nCM.new.ya(1)\nCPP.new.ya(1)\nCAI.new.yi(1)\nCObj2.new.s.upcase\nCM2.new.ya(1)\n";
+    let diags = run_with_project_sig("review1322-order", rbs, src);
+    let rows: Vec<(&str, usize, String)> = diags
+        .iter()
+        .map(|d| {
+            (
+                d.rule_id,
+                src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1,
+                d.message.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                7,
+                "wrong number of arguments to `ya' on CM2 (given 1, expected 0)".to_string()
+            ),
+        ]
+    );
 }
 
 /// rigor-rs#286: an RBS attr reader types the receiver of the next call.
@@ -6662,6 +7606,316 @@ fn refine_placement_class_contexts_charge_nothing() {
         ),
         Vec::<String>::new()
     );
+    // rigor-rs#1340: a `::`-rooted `Module` superclass counts as the same
+    // syntactic `Module` subclass (reference `declaration_context`), nested
+    // or not.
+    assert_eq!(
+        undefined(
+            b"module RB; end\n\nclass XmodRooted < ::Module\n  def mk\n    refine(String) { def www; end }\n  end\nend\nusing RB\n\"a\".qqq\n"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        undefined(
+            b"module RB; end\n\nmodule A\n  class XmodNested < ::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"
+        ),
+        Vec::<String>::new()
+    );
+    // The reference matches the bare spelling syntactically even when the
+    // enclosing namespace defines its own `Module`.
+    assert_eq!(
+        undefined(
+            b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodShadow < Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Must-still-fire controls: a qualified, `self::` or dynamic-base
+    // `Module` is not the syntactic `Module` superclass.
+    for src in [
+        &b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodScoped < M::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"[..],
+        &b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodRootedScoped < ::M::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"[..],
+        &b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodSelf < self::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"[..],
+    ] {
+        assert_eq!(undefined(src).len(), 1, "{}", String::from_utf8_lossy(src));
+    }
+}
+
+/// rigor-rs#1346 — block-pass `refine(String, &b)`, `send(:refine, String) { … }`
+/// and a `refine` in a parameter default all charge the targets-wildcard the
+/// reference records in a `< Module` / `::Module` subclass method and a plain
+/// module instance `def`, while the class-DSL and module-body controls keep
+/// firing (or charge only their own module).
+#[test]
+fn refine_block_pass_send_and_parameter_defaults_charge_like_reference() {
+    let undefined = |src: &str| -> Vec<String> {
+        run(src.as_bytes())
+            .into_iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .map(|d| d.message)
+            .collect()
+    };
+
+    // Block-pass `refine(String, &b)`.
+    for ctx in [
+        "class X < Module; def go(&b) = refine(String, &b); end",
+        "class X < ::Module; def go(&b) = refine(String, &b); end",
+        "module M; def go(&b) = refine(String, &b); end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Must-still-fire controls: a module body's block-pass `refine` raises
+    // (the reference's `account_other_refine` needs a literal BlockNode), a
+    // plain class's is the class DSL, and a module own method charges only
+    // its own module.
+    assert_eq!(
+        undefined("module M; refine(String, &b); end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("class X; def go(&b) = refine(String, &b); end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("module M; def self.go(&b) = refine(String, &b); end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; def self.go(&b) = refine(String, &b); end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+
+    // `send(:refine, …)` and its literal spellings.
+    for ctx in [
+        "class X < Module; def go; send(:refine, String) { def shout = 1 }; end; end",
+        "class X < ::Module; def go; send(:refine, String) { def shout = 1 }; end; end",
+        "module M; def go; send(:refine, String) { def shout = 1 }; end; end",
+        "class X < Module; def go; public_send(:refine, String) { def shout = 1 }; end; end",
+        "class X < Module; def go; __send__(:refine, String) { def shout = 1 }; end; end",
+        "class X < Module; def go; send(\"refine\", String) { def shout = 1 }; end; end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Controls: a plain class method is data; a module body charges only its
+    // own module; a non-refine symbol, a compared symbol and a hash key are
+    // inert (the hash VALUE is not).
+    assert_eq!(
+        undefined("class X; def go; send(:refine, String) { def shout = 1 }; end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("module M; send(:refine, String) { def shout = 1 }; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; send(:refine, String) { def shout = 1 }; end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+    assert_eq!(
+        undefined("class X < Module; def go; send(:shout); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("class X < Module; def go; x == :refine; end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("class X < Module; def go; h = { refine: 1 }; end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "class X < Module; def go; h = { a: :refine }; end; end; module Q; end; using Q; \"a\".shout\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        "class X < Module; def go; :refine; end; end; module Q; end; using Q; \"a\".shout\n"
+    )
+    .is_empty());
+
+    // Parameter-default `refine` (positional, keyword, block and lambda).
+    for ctx in [
+        "class X < Module; def go(a = refine(String) { def shout = 1 }); end; end",
+        "class X < ::Module; def go(a = refine(String) { def shout = 1 }); end; end",
+        "module M; def go(a = refine(String) { def shout = 1 }); end; end",
+        "class X < Module; def go(a: refine(String) { def shout = 1 }); end; end",
+        "class X < Module; def go; foo { |a = refine(String) { def shout = 1 }| }; end; end",
+        "class X < Module; def go; f = ->(a = refine(String) { def shout = 1 }) {}; end; end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Controls: a plain class default is the class DSL; a module own method
+    // or `def M.go` charges only its module; a plain default fires.
+    assert_eq!(
+        undefined("class X; def go(a = refine(String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("module M; def self.go(a = refine(String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; def self.go(a = refine(String) { def shout = 1 }); end; end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+    assert_eq!(
+        undefined("module M; def M.go(a = refine(String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; def M.go(a = refine(String) { def shout = 1 }); end; end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+    assert_eq!(
+        undefined("class X < Module; def go(a = 1); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+}
+
+/// rigor-rs#1356 Round 1 review — a superclass header is lowered into the
+/// refine-scan-only tree, so a local read there cannot take a later write's
+/// type, and reverting the `call_toplevel` body-span change keeps an
+/// interpolated heredoc at the end of an outermost class/module body from
+/// being reported as a toplevel call.
+#[test]
+fn refine_followup_superclass_header_and_heredoc_body_stay_silent() {
+    for src in [
+        "x = \"a\"\nclass C < Struct.new(x.to_sym)\nend\nx = nil\nx\n",
+        "class A\n  SQL = <<~S\n    #{table_name}\n  S\nend\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(
+            diags.is_empty(),
+            "{src}: {:?}",
+            diags
+                .iter()
+                .map(|d| (&d.rule_id, &d.message))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// rigor-rs#1356 — refine-body census scan, operands the walk did not reach,
+/// and an own-method refine with an unreadable target. All are pre-existing
+/// port-only FPs where the reference is silent.
+#[test]
+fn refine_body_scan_unreached_operands_and_own_method_unreadable_target() {
+    let undefined = |src: &str| -> Vec<String> {
+        run(src.as_bytes())
+            .into_iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .map(|d| d.message)
+            .collect()
+    };
+
+    // 1. Refine bodies are scanned (census_scan(..., refine_body: true)).
+    for ctx in [
+        "module M; refine(Integer) { def x(&b); refine(String, &b); end }; end",
+        "module M; refine(Integer) { def x; send(:refine, String) { def shout = 1 }; end }; end",
+        "module M; refine(Integer) { def x(a = refine(String) { def shout = 1 }); end }; end",
+        "module M; refine(Integer) { def x; refine(String) { def shout = 1 }; end }; end",
+        "module M; refine(Integer) { def x; :refine; end }; end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Directly in the refine body the literal charges only its own module M,
+    // so `using M` declines while an unrelated `using Q` still fires.
+    for ctx in [
+        "module M; refine(Integer) { send(:refine, String) { def shout = 1 } }; end",
+        "module M; refine(Integer) { :refine }; end",
+    ] {
+        let own = format!("{ctx}; using M; \"a\".shout\n");
+        assert_eq!(undefined(&own), Vec::<String>::new(), "{ctx}");
+        let other = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&other).len(), 1, "{ctx}");
+    }
+    // A nested refine is `:nested` (no row): it marks the outer names
+    // incomplete on Integer, which still does not reach String's `shout`.
+    assert_eq!(
+        undefined(
+            "module M; refine(Integer) { refine(String) { def shout = 1 } }; end; using M; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+    // Must-still-fire controls: a refine body that only defines a method on
+    // another class, and a class-body refine body (the class DSL, no charge).
+    assert_eq!(
+        undefined("module M; refine(Integer) { def x; end }; end; using M; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined(
+            "class X; refine(Integer) { def x; send(:refine, String) { def shout = 1 }; end }; end; module Q; end; using Q; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+
+    // 2. Operands the walk did not reach.
+    for src in [
+        "module M; def go; @y ||= send(:refine, String) { def shout = 1 }; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; @@z += :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; @y ||= :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go(&b); defined?(refine(String, &b)); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; defined?(send(:refine, String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; send(*[:refine, String]) { def shout = 1 }; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; foo(*%i[refine]); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; yield :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; super(:refine); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; super(&:refine); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; defined?(:refine); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; /#{:refine}/; end; end; module Q; end; using Q; \"a\".shout",
+        "BEGIN { :refine }; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in [:refine, *]; end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in :a | :refine; end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in ^(:refine); end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; 1 => :refine; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; undef refine; end; using M; \"a\".shout",
+        "class C < foo(:refine); end; module Q; end; using Q; \"a\".shout",
+        "class << foo(:refine); end; module Q; end; using Q; \"a\".shout",
+    ] {
+        assert_eq!(undefined(src), Vec::<String>::new(), "{src}");
+    }
+    // Must-still-fire controls: the same operands without `:refine`.
+    for src in [
+        "module M; def go; @y ||= 1; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; send(*[:shout]); end; end; module Q; end; using Q; \"a\".shout",
+        "module M; def go; case 1; in [:foo, *]; end; end; end; module Q; end; using Q; \"a\".shout",
+        "module M; undef shout; end; using M; \"a\".shout",
+        "class C < foo(:shout); end; module Q; end; using Q; \"a\".shout",
+        "class << foo(:shout); end; module Q; end; using Q; \"a\".shout",
+    ] {
+        assert_eq!(undefined(src).len(), 1, "{src}");
+    }
+
+    // 3. An own-method refine with an unreadable target charges the
+    // targets-wildcard (own_method_refine_target is nil).
+    for src in [
+        "module M; def self.go(k) = refine(k) { def other = 1 }; end; using M; \"a\".shout",
+        "module M; def self.go(k) = refine(String, 1) { def other = 1 }; end; using M; \"a\".shout",
+        "module M; def self.go(k) = refine(k) { :refine }; end; using M; \"a\".shout",
+    ] {
+        assert_eq!(undefined(src), Vec::<String>::new(), "{src}");
+    }
+    // Controls: a readable target defines only its own name; an unreadable
+    // target charges only its module, so an unrelated `using` still fires.
+    assert_eq!(
+        undefined(
+            "module M; def self.go; refine(String) { def other = 1 }; end; end; using M; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        undefined(
+            "module M; def self.go(k) = refine(k) { def shout = 1 }; end; module Q; end; using Q; \"a\".shout\n"
+        )
+        .len(),
+        1
+    );
 }
 
 /// rigor-rs#472 item 3: a literal collection local inside a `def` names its
@@ -8553,6 +9807,1111 @@ fn rbs_answered_condition_narrows_by_truthy_type() {
     );
 }
 
+/// rigor-rs#1258: a project `sig/` return the port cannot intern (`Time`,
+/// `Comparable`, generic classes, unions, overloads, aliases, procs, records,
+/// singletons, `BasicObject`, tuples, `self`, `instance`) still proves the
+/// condition truthy, so the nil arm does not stay live. `nil` proves it falsey
+/// (`unless`'s then-arm runs; `flow.always-truthy-condition` fires as on the
+/// reference). Every row was probed against the pinned reference: the
+/// reference's `def.return-type-mismatch` is an unported coverage gap, so the
+/// port-side assertion checks the possible-nil row is gone.
+#[test]
+fn non_internable_rbs_returns_narrow_condition_1258() {
+    let sigs = [
+        ("Time", "m_time", "Time"),
+        ("Comparable", "m_comp", "Comparable"),
+        ("Enumerable", "m_enum", "Enumerable[Integer]"),
+        ("Enumerator", "m_enumr", "Enumerator[Integer, void]"),
+        ("union", "m_union", "(Integer | String)"),
+        (
+            "overload",
+            "m_over",
+            "String | (Integer) -> Integer",
+        ),
+        ("alias", "m_alias", "str"),
+        ("proc", "m_proc", "^() -> Integer"),
+        ("record", "m_rec", "{ a: Integer }"),
+        ("singleton", "m_sing", "singleton(Foo)"),
+        ("BasicObject", "m_basic", "BasicObject"),
+        ("tuple", "m_tuple", "[Integer, String]"),
+        ("self", "m_self", "self"),
+        ("instance", "m_inst", "instance"),
+    ];
+    // One project-sig load covers every shape, explicit and implicit.
+    let mut rbs = String::from("type str = String\nclass Foo\n");
+    for (_, method, ret) in sigs {
+        rbs.push_str(&format!("  def {method}: () -> {ret}\n"));
+    }
+    rbs.push_str("end\n");
+    let mut src = String::from("class Foo\n");
+    for (_, method, _) in sigs {
+        src.push_str(&format!("  def {method} = 1\n"));
+    }
+    src.push_str("  def go\n    c = nil\n");
+    for (_, method, _) in sigs {
+        src.push_str(&format!("    c = 1 if {method}\n    c.succ\n"));
+    }
+    src.push_str("  end\nend\n");
+    for (_, method, _) in sigs {
+        src.push_str(&format!(
+            "c = nil\nc = 1 if Foo.new.{method}\nc.succ\n"
+        ));
+    }
+    let diags = run_with_project_sig("1258-shapes", &rbs, src.as_bytes());
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert!(
+        !ids.contains(&CALL_POSSIBLE_NIL_RECEIVER),
+        "all non-internable shapes must narrow, got {diags:?}"
+    );
+
+    // `nil` is falsey: `y = 1 unless m` always runs, and the reference emits
+    // always-truthy (the unported `def.return-type-mismatch` is ignored).
+    let nil_rbs = "class Foo\n  def m: () -> nil\nend\n";
+    let nil_src = "class Foo\n  def m = 1\n  def go\n    y = 1 unless m\n    y.succ\n  end\nend\ny = 1 unless Foo.new.m\ny.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-nil", nil_rbs, nil_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [FLOW_ALWAYS_TRUTHY_CONDITION, FLOW_ALWAYS_TRUTHY_CONDITION],
+        "nil return falsey rows"
+    );
+
+    // Must-still-fire controls: `bool`, nilable `Time?`, `untyped`, and a
+    // body the port cannot type with no RBS declaration all keep both arms.
+    let ctrl_rbs = "class Foo\n  def maybe: () -> bool\n  def opt: () -> Time?\n  def unk: () -> untyped\nend\n";
+    let ctrl_src = "class Foo\n  def maybe = compute\n  def opt = compute\n  def unk = compute\nend\nc = nil\nc = 1 if Foo.new.maybe\nc.succ\nd = nil\nd = 1 if Foo.new.opt\nd.succ\ne = nil\ne = 1 if Foo.new.unk\ne.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-ctrl", ctrl_rbs, ctrl_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            CALL_POSSIBLE_NIL_RECEIVER,
+            CALL_POSSIBLE_NIL_RECEIVER,
+            CALL_POSSIBLE_NIL_RECEIVER
+        ],
+        "bool/opt/untyped controls"
+    );
+    let no_sig = "class Foo\n  def yes = compute\nend\nc = nil\nc = 1 if Foo.new.yes\nc.succ\n";
+    let ids: Vec<_> = run(no_sig.as_bytes()).iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "no-sig untyped body control");
+}
+
+/// rigor-rs#1258: no-`sig/` literal-body overrides of `Object` / `Kernel`
+/// methods still narrow by the RBS declaration's truthiness (the reference
+/// dispatches to RBS ahead of the body). Covers explicit and implicit rows,
+/// plus the private implicit-only Kernel names, with an override control that
+/// must still fire.
+#[test]
+fn object_kernel_overrides_narrow_condition_1258() {
+    let explicit_names = [
+        "dup",
+        "clone",
+        "freeze",
+        "itself",
+        "tap",
+        "yield_self",
+        "extend",
+        "to_enum",
+        "enum_for",
+        "method",
+        "public_method",
+        "singleton_method",
+    ];
+    for name in explicit_names {
+        let src = format!(
+            "class Foo\n  def {name} = 1\nend\nc = nil\nc = 1 if Foo.new.{name}\nc.succ\n"
+        );
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "explicit {name}: got {diags:?}");
+    }
+    for name in explicit_names
+        .iter()
+        .copied()
+        .chain(["caller", "caller_locations", "loop", "rand", "untrace_var"])
+    {
+        let src = format!(
+            "class Foo\n  def {name} = 1\n  def go\n    c = nil\n    c = 1 if {name}\n    c.succ\n  end\nend\n"
+        );
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "implicit {name}: got {diags:?}");
+    }
+    // Control: a related override of a project method still degrades its
+    // literal return, so the nil arm stays live.
+    let ctrl = b"class O\n  def flag = 1\nend\nclass P < O\n  def flag = nil\nend\nc = nil\nc = 1 if O.new.flag\nc.succ\n";
+    let ids: Vec<_> = run(ctrl).iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "override control");
+}
+
+/// rigor-rs#1310: a project class with no RBS whose public `Object` / `Kernel`
+/// name is defined by a macro or factory — `attr_*`, `define_method`,
+/// Forwardable's `def_delegator`, or a `Struct` / `Data` member — answers
+/// `Dynamic`, not the `Object` RBS return. Every row below was probed silent
+/// on reference `v0.4.8` (Ruby 4.0.5).
+#[test]
+fn object_rbs_fallback_yields_to_discovered_definers_1310() {
+    let names = [
+        "hash",
+        "display",
+        "inspect",
+        "to_s",
+        "methods",
+        "object_id",
+        "instance_variables",
+        "frozen?",
+        "method",
+        "then",
+        "freeze",
+        "dup",
+        "itself",
+        "tap",
+        "extend",
+        "singleton_class",
+    ];
+    let attr_list = names.iter().map(|n| format!(":{n}")).collect::<Vec<_>>().join(", ");
+    for attr in ["attr_reader", "attr_accessor"] {
+        let mut src = format!("class Foo\n  {attr} {attr_list}\nend\n");
+        for name in names {
+            src.push_str(&format!("Foo.new.{name}.upcase\n"));
+        }
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "{attr} all names: got {diags:?}");
+    }
+    for quote in ['"', '\''] {
+        let mut src = String::from("class Foo\n");
+        for name in names {
+            let literal = if quote == '"' { format!("\"{name}\"") } else { format!(":{name}") };
+            src.push_str(&format!("  define_method({literal}) {{ 1 }}\n"));
+        }
+        src.push_str("end\n");
+        for name in names {
+            src.push_str(&format!("Foo.new.{name}.upcase\n"));
+        }
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "define_method {quote} names: got {diags:?}");
+    }
+    for src in [
+        &b"class Commit\n  attr_reader :hash\n  def initialize(hash)\n    @hash = hash\n  end\nend\nputs Commit.new(\"deadbeef\").hash.upcase\n"[..],
+        &b"class Widget\n  attr_accessor :display\nend\nw = Widget.new\nw.display = \"block\"\nw.display.upcase\n"[..],
+        &b"class Foo\n  attr_accessor :display\nend\n1 + Foo.new.display\nInteger.sqrt(Foo.new.display)\nraise Foo.new.display\n"[..],
+        &b"require \"forwardable\"\nclass Foo\n  extend Forwardable\n  def_delegator :@x, :hash\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:display, :hash)\nend\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+        &b"class Foo < Data.define(:display, :hash)\nend\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+        &b"Foo = Struct.new(:display, :hash)\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+        &b"Foo = Data.define(:display, :hash)\nFoo.new(\"x\", \"y\").display.upcase\nFoo.new(\"x\", \"y\").hash.upcase\n"[..],
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "expected silent for {:?}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // The Dynamic answer restores the reference's possible-nil diagnostic
+    // for a name whose RBS return the port cannot intern.
+    let method_src = "class Foo\n  attr_accessor :method\nend\nc = nil\nc = 1 if Foo.new.method\nc.succ\n";
+    let ids: Vec<_> = run(method_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "attr_accessor :method");
+
+    // A plain `def hash` keeps the body path and the reference's Integer
+    // answer (the `Object` RBS return is not consulted ahead of it).
+    let plain_def = b"class Foo\n  def hash = @h\nend\nFoo.new.hash.upcase\n";
+    let diags = run(plain_def);
+    assert_eq!(diags.len(), 1, "plain def hash: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+
+    // A class with its own RBS is untouched: its declared `Integer` return
+    // still answers ahead of the `attr_reader` body.
+    let rbs = "class Foo\n  def hash: () -> Integer\nend\n";
+    let src = b"class Foo\n  attr_reader :hash\nend\nFoo.new.hash.upcase\n";
+    let diags = run_with_project_sig("1310-own-rbs", rbs, src);
+    assert_eq!(diags.len(), 1, "own RBS: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+}
+
+/// rigor-rs#1325: a non-member `Object` / `Kernel` name on a closed
+/// `Struct` / `Data` header class (a member carrier) and a name introduced by
+/// `send(:define_method, …)` / `__send__(:define_method, …)` answer Dynamic,
+/// not the `Object` RBS return. Every row below was probed silent on reference
+/// `v0.4.8` (Ruby 4.0.5).
+#[test]
+fn object_rbs_fallback_nonmember_carriers_and_sent_define_method_1325() {
+    for src in [
+        &b"class Foo < Struct.new(:a)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Data.define(:a)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:a)\nend\nFoo.new(1).display.upcase\n"[..],
+        &b"class Foo < Class.new(Struct.new(:a))\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Struct.new(\"Named\", :a)\nend\nFoo.new(1).to_s.squish\nStruct::Named.new(1).to_s.squish\n"[..],
+        &b"class Foo\n  send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  __send__(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  public_send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  self.send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  send(:define_method, \"hash\") { \"x\" }\nend\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo\n  send(:define_method, :display) { \"x\" }\nend\nFoo.new.display.upcase\n"[..],
+        &b"class Foo\n  class << self\n    send(:define_method, :hash) { \"x\" }\n  end\nend\nFoo.hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:a)\n  def hash = @h\nend\nFoo.new(1).hash.upcase\n"[..],
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.is_empty(),
+            "expected silent for {:?}, got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // Must-still-fire controls: an open or empty member list keeps the
+    // nominal fallback, a subclass is nominal, a constant-receiver `send` is
+    // not a lexical-self definer, and another name still gets the Object
+    // fallback.
+    for src in [
+        &b"F = [:a]\nclass Foo < Struct.new(*F)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
+        &b"class Foo < Data.define()\nend\nFoo.new.to_s.squish\nFoo.new.hash.upcase\n"[..],
+        &b"class Foo < Struct.new(:a)\nend\nclass Bar < Foo\nend\nBar.new(1).to_s.squish\nBar.new(1).hash.upcase\n"[..],
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 2, "control {:?}: {diags:?}", String::from_utf8_lossy(src));
+        assert!(diags.iter().all(|d| d.rule_id == CALL_UNDEFINED_METHOD));
+    }
+    for (src, expected) in [
+        (
+            &b"class Foo\n  attr_writer :hash\nend\nFoo.new.hash.upcase\n"[..],
+            "undefined method `upcase' for Integer",
+        ),
+        (
+            &b"class Foo; end\nFoo.send(:define_method, :hash) { \"x\" }\nFoo.new.hash.upcase\n"[..],
+            "undefined method `upcase' for Integer",
+        ),
+        (
+            &b"class Foo\n  send(:define_method, :hash) { \"x\" }\nend\nFoo.new.to_s.squish\n"[..],
+            "undefined method `squish' for String",
+        ),
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 1, "control {:?}: {diags:?}", String::from_utf8_lossy(src));
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, expected);
+    }
+
+    // A class with its own RBS is untouched: its declared `Integer` return
+    // still answers ahead of both the carrier and discovered declines.
+    let rbs = "class Foo\n  def hash: () -> Integer\nend\n";
+    let src = b"class Foo < Struct.new(:a)\nend\nFoo.new(1).hash.upcase\n";
+    let diags = run_with_project_sig("1325-own-rbs-struct", rbs, src);
+    assert_eq!(diags.len(), 1, "own RBS on struct header: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+    let src = b"class Foo\n  send(:define_method, :hash) { \"x\" }\nend\nFoo.new.hash.upcase\n";
+    let diags = run_with_project_sig("1325-own-rbs-send", rbs, src);
+    assert_eq!(diags.len(), 1, "own RBS with send define_method: {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `upcase' for Integer");
+}
+
+/// rigor-rs#1258: tier 4b consults RBS before the project-body absence and
+/// before the overridable degrade, and `.class` on a known receiver is
+/// truthy (while a Dynamic receiver stays unknown like the reference).
+#[test]
+fn rbs_dispatch_precedes_body_and_override_1258() {
+    // `def yes = compute` has no body answer, but the sig's `true` answers.
+    let rbs = "class Foo\n  def yes: () -> true\nend\n";
+    let yes_src = "class Foo\n  def yes = compute\n  def go\n    c = nil\n    c = 1 if yes\n    c.succ\n  end\nend\nc = nil\nc = 1 if Foo.new.yes\nc.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-yes", rbs, yes_src.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [FLOW_ALWAYS_TRUTHY_CONDITION, FLOW_ALWAYS_TRUTHY_CONDITION],
+        "yes explicit+implicit"
+    );
+    // Control: a `bool` sig over the same untyped body keeps both arms.
+    let bool_rbs = "class Foo\n  def yes: () -> bool\nend\n";
+    let explicit = "class Foo\n  def yes = compute\nend\nc = nil\nc = 1 if Foo.new.yes\nc.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1258-yes-bool", bool_rbs, explicit.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "bool control");
+
+    // `instance_return_overridden` used to return Dynamic before RBS.
+    let overridden =
+        "class O\n  def to_s = \"o\"\nend\nclass P < O\n  def to_s = \"p\"\nend\nc = nil\nc = 1 if O.new.to_s\nc.succ\n";
+    let diags = run(overridden.as_bytes());
+    assert!(diags.is_empty(), "overridden to_s: got {diags:?}");
+
+    // `.class` on a known receiver is a truthy Class object; a Dynamic
+    // receiver stays untyped (probed: the reference fires there).
+    for src in [
+        "class Foo\nend\nc = nil\nc = 1 if Foo.new.class\nc.succ\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if \"a\".class\n    c.succ\n  end\nend\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), ".class row: {src} got {diags:?}");
+    }
+    let dyn_class = "def f(x)\n  c = nil\n  c = 1 if x.class\n  c.succ\nend\n";
+    let ids: Vec<_> = run(dyn_class.as_bytes()).iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "dynamic .class control");
+}
+
+/// rigor-rs#1311: every other reader of the RBS truthiness marker (`nil?`,
+/// `&.`, chained `.to_s`), the call shapes that were dropped (implicit-self
+/// arguments, block calls, overloads chosen by argument type), the definer
+/// shapes (`attr_reader` on implicit self, generic type aliases), and `.class`
+/// on receivers the port leaves untyped must narrow like the reference.
+/// Every row was probed against pin `v0.4.8`; the reference's unported
+/// `def.return-type-mismatch` is ignored.
+#[test]
+fn rbs_truthiness_reads_shapes_and_untyped_class_1311() {
+    let rbs = "type t[T] = T\nclass Foo\n  def tim: () -> Time\n  def opt: () -> Time?\n  def m_arg: (Integer) -> Time\n  def m_str: (Integer) -> String\n  def m_blk: () { () -> void } -> Time\n  def m_nil: () { () -> void } -> nil\n  def m_over: (Integer) -> Time | (String) -> nil\n  attr_reader m_attr: Time\n  attr_reader m_opt: Time?\n  def m_alias: () -> t[String]\n  def m_alias_opt: () -> t[String?]\nend\n";
+    let src = concat!(
+        "class Foo\n",
+        "  def tim = 1\n  def opt = 1\n  def m_arg(x) = 1\n  def m_str(x) = 1\n",
+        "  def m_blk = 1\n  def m_nil = 1\n  def m_over(x) = 1\n",
+        "  attr_reader :m_attr\n  attr_reader :m_opt\n",
+        "  def m_alias = 1\n  def m_alias_opt = 1\n",
+        "  def go\n",
+        "    c = 1\n    c = nil if Foo.new.tim.nil?\n    c.succ\n",
+        "    t = Foo.new.tim\n    d = 1\n    d = nil if t.nil?\n    d.succ\n",
+        "    e = nil\n    e = 1 if Foo.new.tim&.to_s\n    e.succ\n",
+        "    f = nil\n    f = 1 if Foo.new.tim.to_s\n    f.succ\n",
+        "    g = nil\n    g = 1 if m_arg(1)\n    g.succ\n",
+        "    h = nil\n    h = 1 if m_str(1)\n    h.succ\n",
+        "    i = nil\n    i = 1 if m_blk { 2 }\n    i.succ\n",
+        "    j = nil\n    j = 1 if m_over(1)\n    j.succ\n",
+        "    k = nil\n    k = 1 if m_attr\n    k.succ\n",
+        "    l = nil\n    l = 1 if m_alias\n    l.succ\n",
+        "  end\n",
+        "end\n",
+        "c = nil\nc = 1 if Foo.new.m_arg(1)\nc.succ\n",
+        "d = nil\nd = 1 if Foo.new.m_blk { 2 }\nd.succ\n",
+        "e = nil\ne = 1 if Foo.new.m_over(1)\ne.succ\n",
+        "f = nil\nf = 1 if Foo.new.m_alias\nf.succ\n",
+        // A falsey overload selected by argument type keeps the other arm.
+        "g = 1\ng = nil if Foo.new.m_over(\"s\")\ng.succ\n",
+    );
+    let diags = run_with_project_sig("1311-reads-shapes", rbs, src.as_bytes());
+    assert!(
+        !diags.iter().any(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER),
+        "all truthiness reads/shapes must narrow, got {diags:?}"
+    );
+
+    // Must-still-fire controls: nilable returns, nilable attr_reader, nilable
+    // generic alias, safe navigation on nilable, and an untyped overload arg.
+    let controls = [
+        "class Foo\n  def opt = 1\nend\nc = nil\nc = 1 if Foo.new.opt&.to_s\nc.succ\n",
+        "class Foo\n  attr_reader :m_opt\n  def go\n    c = nil\n    c = 1 if m_opt\n    c.succ\n  end\nend\n",
+        "class Foo\n  def m_alias_opt = 1\nend\nc = nil\nc = 1 if Foo.new.m_alias_opt\nc.succ\n",
+        "class Foo\n  def m_over(x) = 1\nend\ndef f(x)\n  c = nil\n  c = 1 if Foo.new.m_over(x)\n  c.succ\nend\n",
+    ];
+    for (i, control) in controls.iter().enumerate() {
+        let ids: Vec<_> = run_with_project_sig("1311-controls", rbs, control.as_bytes())
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(
+            ids,
+            [CALL_POSSIBLE_NIL_RECEIVER],
+            "nilable control {i}: {control}"
+        );
+    }
+    // A falsey block overload still proves the condition falsey.
+    let falsey_block = "class Foo\n  def m_nil = 1\nend\nc = nil\nc = 1 if Foo.new.m_nil { 2 }\nc.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1311-falsey-block", rbs, falsey_block.as_bytes())
+        .iter()
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [FLOW_ALWAYS_TRUTHY_CONDITION], "falsey block control");
+}
+
+/// rigor-rs#1311: `.class` on receivers the port leaves untyped (literals,
+/// `__FILE__`, Kernel helpers, anonymous struct instances, ivars typed by the
+/// class-level write census) is a truthy Class object, while a genuinely
+/// Dynamic receiver still keeps the nil arm live.
+#[test]
+fn class_on_untyped_receivers_is_truthy_1311() {
+    let rbs = "class Foo\n  def tim: () -> Time\nend\n";
+    let rows = [
+        "c = nil\nc = 1 if /a/.class\nc.succ\n",
+        "c = nil\nc = 1 if ->{}.class\nc.succ\n",
+        "c = nil\nc = 1 if __FILE__.class\nc.succ\n",
+        "c = nil\nc = 1 if binding.class\nc.succ\n",
+        "c = nil\nc = 1 if method(:p).class\nc.succ\n",
+        "c = nil\nc = 1 if Struct.new(:a).new(1).class\nc.succ\n",
+        "class Foo\nend\nc = nil\nc = 1 if Foo.class\nc.succ\n",
+        "class Foo\n  def initialize\n    @x = \"s\"\n  end\n  def go\n    c = nil\n    c = 1 if @x.class\n    c.succ\n  end\nend\n",
+        "def f\n  @x = \"s\"\n  c = nil\n  c = 1 if @x.class\n  c.succ\nend\n",
+    ];
+    for row in rows {
+        let diags = run_with_project_sig("1311-class", rbs, row.as_bytes());
+        assert!(diags.is_empty(), ".class row: {row} got {diags:?}");
+    }
+    let controls = [
+        "def f(x)\n  c = nil\n  c = 1 if x.class\n  c.succ\nend\n",
+        "def f\n  c = nil\n  c = 1 if @y.class\n  c.succ\nend\n",
+        "def f\n  c = nil\n  c = 1 if yield.class\n  c.succ\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if super.class\n    c.succ\n  end\nend\n",
+        "def f\n  c = nil\n  c = 1 if UnknownConst.class\n  c.succ\nend\n",
+        "class Foo\n  def initialize(x)\n    @x = x\n  end\n  def go\n    c = nil\n    c = 1 if @x.class\n    c.succ\n  end\nend\n",
+    ];
+    for control in controls {
+        let ids: Vec<_> = run_with_project_sig("1311-class-controls", rbs, control.as_bytes())
+            .iter()
+            .map(|d| d.rule_id)
+            .collect();
+        assert_eq!(
+            ids,
+            [CALL_POSSIBLE_NIL_RECEIVER],
+            "dynamic .class control: {control}"
+        );
+    }
+}
+
+/// rigor-rs#1312: `self.class` inside an RBS-known module answers
+/// `Dynamic[Class]` on the reference (`meta_class` checks `rbs_module?`) and
+/// does not narrow; a module without RBS stays truthy. An RBS intersection
+/// takes its first member carrying static evidence, so `bool & Integer` keeps
+/// both arms (`bool` is evidence with unknown truthiness) while
+/// `Integer & bool` reads truthy from `Integer`.
+#[test]
+fn rbs_module_self_class_and_bool_intersection_1312() {
+    let rbs = "module M\n  def go: () -> void\nend\nclass Foo\n  def m: () -> (bool & Integer)\n  def m_rev: () -> (Integer & bool)\nend\n";
+    let module_src = "module M\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n";
+    let ids: Vec<_> = run_with_project_sig("1312-module", rbs, module_src.as_bytes())
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "RBS module self.class");
+
+    // Core RBS modules (`Comparable`, `Kernel`) match the reference; a module
+    // without RBS and a class keep `self.class` truthy (both silent).
+    for src in [
+        "module Comparable\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "module Kernel\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "core RBS module: {src}");
+    }
+    for src in [
+        "module N\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "module M\n  def self.go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "must-still-fire control: {src} got {diags:?}");
+    }
+
+    let intersection_src = "class Foo\n  def m = compute\n  def m_rev = compute\nend\nc = nil\nc = 1 if Foo.new.m\nc.succ\nd = nil\nd = 1 if Foo.new.m_rev\nd.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1312-intersection", rbs, intersection_src.as_bytes())
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "bool & Integer fires, Integer & bool silent");
+}
+
+/// rigor-rs#1343: the unified evidence/truthiness walk keeps `top` apart from
+/// `untyped`, reads an intersection's first static-evidence member, and keeps
+/// alias-RHS intersections structured. The #1343 FP rows stay silent while
+/// the opposite-direction coverage rows (and the near controls `bool & Integer`,
+/// `top | Integer`, `bool`, `Integer?`) still fire.
+#[test]
+fn intersection_evidence_walk_1343() {
+    let rbs = "\
+class Nd
+end
+interface _N
+end
+interface _Foo
+end
+type b = top | Integer
+type nd = Nd & _N
+type zz = Integer & bool
+type zz2 = (Integer & _Foo) | String
+class Foo
+  def m_top_int: () -> ((top | Integer) & String)
+  def m_top_bool: () -> ((top | bool) & Integer)
+  def m_top_nil: () -> ((top | nil) & Integer)
+  def m_alias_b: () -> (b & Integer)
+  def m_alias_nd: () -> (nd & Comparable)
+  def m_alias_zz: () -> (zz & String)
+  def m_top: () -> (top & Integer)
+  def m_untyped: () -> (untyped & Integer)
+  def m_alias_zz2: () -> (zz2 & String)
+  def m_untyped_q: () -> (untyped? & String)
+  def m_iface_q: () -> (_Foo? & String)
+  def m_bot: () -> (bot & Integer)
+  def m_bool_int: () -> (bool & Integer)
+  def m_plain_union_top: () -> (top | Integer)
+  def m_plain_bool: () -> bool
+  def m_plain_opt: () -> Integer?
+end
+";
+    let run_row = |label: &str, method: &str| {
+        let src = format!(
+            "c = nil\nc = 1 if Foo.new.{method}\nc.succ\n"
+        );
+        run_with_project_sig(label, rbs, src.as_bytes())
+            .iter()
+            .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+            .count()
+    };
+    for method in [
+        "m_top_int",
+        "m_top_bool",
+        "m_top_nil",
+        "m_alias_b",
+        "m_alias_nd",
+        "m_alias_zz",
+        "m_top",
+        "m_untyped",
+        "m_alias_zz2",
+    ] {
+        assert_eq!(
+            run_row(&format!("1343-silent-{method}"), method),
+            0,
+            "{method} must be silent (truthy)"
+        );
+    }
+    for method in [
+        "m_untyped_q",
+        "m_iface_q",
+        "m_bot",
+        "m_bool_int",
+        "m_plain_union_top",
+        "m_plain_bool",
+        "m_plain_opt",
+    ] {
+        assert_eq!(
+            run_row(&format!("1343-fire-{method}"), method),
+            1,
+            "{method} must still fire (unknown truthiness)"
+        );
+    }
+}
+
+/// rigor-rs#1351: an intersection return reaching a `type` alias in the
+/// method-return context expands the alias (matching the reference's loader
+/// expander) instead of skipping it and landing on the next member; a generic
+/// class/method intersection return substitutes its type argument before the
+/// evidence walk, so `Box[top]` stays silent while `Box[Integer]` still fires.
+/// Constants keep the reference's no-expander translation.
+#[test]
+fn rbs_intersection_alias_and_generic_arg_1351() {
+    let rbs = "\
+type ali = Integer
+type alo = top | Integer
+class Nd
+end
+class Box[T]
+  def v1: () -> (T? & String)
+end
+class Mk
+  def self.t: () -> Box[top]
+  def self.tn: () -> Box[nil]
+  def self.tb: () -> Box[bot]
+  def self.ti: () -> Box[Integer]
+end
+class G
+  def self.m: [X] (X) -> (X? & String)
+end
+class Foo
+  def self.a1: () -> ((ali & String) | bot)
+  def self.a2: () -> ((ali & Nd) | bot)
+  def self.a3: () -> ((top & ali & String) | bot)
+  def self.a4: () -> ((ali & String) | (bot & Integer))
+  def self.a5: () -> ((alo & String) | bot)
+  def to_s: () -> ((ali & String) | bot)
+end
+KK: (ali & String) | bot
+";
+    let src = b"\
+Foo.a1.bit_length
+Foo.a1.nope
+Foo.a1[:a]
+Foo.a2.nope
+Foo.a3.nope
+Foo.a4.nope
+Foo.a5.nope
+Foo.new.to_s.bit_length
+Foo.new.to_s.nope
+KK.bit_length
+KK.nope
+";
+    let diags = run_with_project_sig("1351-alias", rbs, src);
+    let rows: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d.rule_id, d.message.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                "argument type mismatch at `[]' on Integer: expected int | Range[::int], got :a",
+            ),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for String"),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for Integer"),
+            (
+                CALL_UNDEFINED_METHOD,
+                "undefined method `bit_length' for String",
+            ),
+            (CALL_UNDEFINED_METHOD, "undefined method `nope' for String"),
+        ],
+        "F1 alias rows (singleton, instance, and the unexpanded constant control)"
+    );
+
+    let f2 = b"\
+c = nil
+c = 1 if Mk.t.v1
+c.succ
+d = 1
+d = nil if Mk.tn.v1
+d.succ
+e = 1
+e = nil if Mk.tb.v1
+e.succ
+f = nil
+f = 1 if Mk.ti.v1
+f.succ
+g = 1
+g = nil if G.m(nil)
+g.succ
+h = nil
+h = 1 if G.m(1)
+h.succ
+";
+    let diags = run_with_project_sig("1351-generic", rbs, f2);
+    let rows: Vec<(&str, usize)> = diags
+        .iter()
+        .map(|d| {
+            let line =
+                f2[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1;
+            (d.rule_id, line)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(CALL_POSSIBLE_NIL_RECEIVER, 12), (CALL_POSSIBLE_NIL_RECEIVER, 18)],
+        "only Box[Integer] and G.m(1) keep the unknown truthiness arm"
+    );
+}
+
+/// rigor-rs#1351 interaction rows: a project-sig generic return whose receiver
+/// class failed to build stays `Dynamic[top]` (#1357's failure guards), and an
+/// overloaded truthiness return on a `Box[...]` receiver keeps #1358's
+/// first-strict-overload selection after type-argument substitution.
+#[test]
+fn rbs_generic_failed_receiver_and_overload_1351() {
+    let failed_rbs = "\
+class Bad[T] < Missing
+  def v1: () -> (T? & String)
+  def self.m: () -> (T? & String)
+end
+class MkBad
+  def self.t: () -> Bad[top]
+end
+";
+    let failed_src = b"\
+c = nil
+c = 1 if MkBad.t.v1
+c.succ
+d = nil
+d = 1 if Bad.new.v1
+d.succ
+e = nil
+e = 1 if Bad.m
+e.succ
+";
+    let lines = |src: &[u8], diags: &[Diagnostic]| -> Vec<usize> {
+        diags
+            .iter()
+            .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+            .map(|d| src[..d.start_offset].iter().filter(|&&b| b == b'\n').count() + 1)
+            .collect()
+    };
+    let diags = run_with_project_sig("1351-failed-receiver", failed_rbs, failed_src);
+    assert_eq!(
+        lines(failed_src, &diags),
+        vec![3, 6, 9],
+        "failed-receiver generic returns must decline to Dynamic"
+    );
+
+    let overload_rbs = "\
+class Box[T]
+  def m1: (Integer) -> (T? & String) | (Integer) -> bool
+  def m2: (Integer) -> bool | (Integer) -> (T? & String)
+end
+class Mk
+  def self.t: () -> Box[top]
+end
+";
+    let overload_src = b"\
+c = nil
+c = 1 if Mk.t.m1(1)
+c.succ
+d = nil
+d = 1 if Mk.t.m2(1)
+d.succ
+";
+    let diags = run_with_project_sig("1351-box-overload", overload_rbs, overload_src);
+    assert_eq!(
+        lines(overload_src, &diags),
+        vec![6],
+        "the first strict overload decides the Box[top] truthiness"
+    );
+}
+
+/// rigor-rs#1351: `render_tos` mirrors `RBS::Types::*#to_s(level)`, so a union
+/// or optional inside an intersection parenthesises as the reference prints it.
+#[test]
+fn render_tos_parenthesizes_union_in_intersection_1351() {
+    let rbs = "\
+class Nd
+end
+class Mx
+end
+class Foo
+  def self.m: (Array[(Nd | String) & Mx] x) -> void
+  def self.o: (Array[(Nd | String)? & Mx] y) -> void
+  def self.p: (Array[(Nd & Mx) | String] z) -> void
+  def self.q: (Array[(Nd & Mx)? | String] w) -> void
+end
+";
+    let src = b"Foo.m(nil)\nFoo.o(nil)\nFoo.p(nil)\nFoo.q(nil)\n";
+    let msgs: Vec<String> = run_with_project_sig("1351-render-tos", rbs, src)
+        .into_iter()
+        .filter(|d| d.rule_id == CALL_ARGUMENT_TYPE_MISMATCH)
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "argument type mismatch at parameter `x' of `m' on Foo: expected Array[(::Nd | ::String) & ::Mx], got nil",
+            "argument type mismatch at parameter `y' of `o' on Foo: expected Array[(::Nd | ::String)? & ::Mx], got nil",
+            "argument type mismatch at parameter `z' of `p' on Foo: expected Array[(::Nd & ::Mx) | ::String], got nil",
+            "argument type mismatch at parameter `w' of `q' on Foo: expected Array[(::Nd & ::Mx)? | ::String], got nil",
+        ]
+    );
+}
+
+/// rigor-rs#1342: `self.class` in an RBS-known module is `Dynamic[Class]`
+/// on the reference (`meta_class` checks `rbs_module?`), so chained calls
+/// dispatch against the `Class` facet: `.nil?` folds to `false`, `.class`
+/// stays truthy, safe navigation matches, and the wrapper itself still does
+/// not narrow. Every row from #1342 plus must-still-fire controls.
+#[test]
+fn rbs_module_self_class_dynamic_nominal_dispatch_1342() {
+    type Row = (&'static str, usize, usize);
+    type Case = (&'static str, &'static str, Vec<Row>);
+    let rbs = "module M\n  def go: () -> void\nend\n";
+    let rows = |label: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (d.rule_id, line, d.start_offset - line_start + 1)
+            })
+            .collect()
+    };
+
+    let issue_rows: [Case; 5] = [
+        (
+            "1342-unless-nil",
+            "module M\n  def go\n    y = nil\n    y = 2 unless self.class.nil?\n    y.succ\n  end\nend\n",
+            vec![],
+        ),
+        (
+            "1342-class-class",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class.class\n    c.succ\n  end\nend\n",
+            vec![],
+        ),
+        (
+            "1342-safe-nav-class",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class&.class\n    c.succ\n  end\nend\n",
+            vec![],
+        ),
+        (
+            "1342-not-nil",
+            "module M\n  def go\n    y = nil\n    y = 2 if !self.class.nil?\n    y.succ\n  end\nend\n",
+            vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 4, 14)],
+        ),
+        // Reference fires `call.undefined-method@5:7` here; the port's
+        // pre-existing exact-nil-local-in-def coverage gap keeps the dead
+        // branch's `c` silent (base was silent too — safe coverage loss, no
+        // possible-nil FP).
+        (
+            "1342-nil-branch-dead",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class.nil?\n    c.succ\n  end\nend\n",
+            vec![],
+        ),
+    ];
+    for (label, src, expected) in issue_rows {
+        assert_eq!(rows(label, src), expected, "{label}");
+    }
+
+    // Must-still-fire controls: `self.class` still does not narrow in the
+    // RBS module, a dynamic receiver's `.nil?` / `.class` stays unknown, and
+    // a literal `nil.nil?` still folds to `true`.
+    let controls: [Case; 4] = [
+        (
+            "1342-control-module-truthy",
+            "module M\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+            vec![(CALL_POSSIBLE_NIL_RECEIVER, 5, 7)],
+        ),
+        (
+            "1342-control-dynamic-nil",
+            "def f(x)\n  y = nil\n  y = 2 unless x.nil?\n  y.succ\nend\n",
+            vec![(CALL_POSSIBLE_NIL_RECEIVER, 4, 5)],
+        ),
+        (
+            "1342-control-dynamic-class",
+            "def f(x)\n  c = nil\n  c = 1 if x.class\n  c.succ\nend\n",
+            vec![(CALL_POSSIBLE_NIL_RECEIVER, 4, 5)],
+        ),
+        (
+            "1342-control-literal-nil-question",
+            "def f\n  if !nil.nil?\n    1\n  end\nend\n",
+            vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 2, 6)],
+        ),
+    ];
+    for (label, src, expected) in controls {
+        assert_eq!(rows(label, src), expected, "{label}");
+    }
+
+    // A module without RBS, a class, and a singleton `self` keep the truthy
+    // marker and stay silent.
+    for src in [
+        "module N\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "module M\n  def self.go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+    ] {
+        assert_eq!(
+            rows("1342-control-silent", src),
+            vec![],
+            "silent control: {src}"
+        );
+    }
+}
+
+/// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
+/// selected overload (its strict pass picks the first matching overload), not
+/// an all-overloads agreement. The first-truthy rows stay silent; the
+/// first-unknown/only-unknown and imprecise-argument controls still fire
+/// `call.possible-nil-receiver`.
+#[test]
+fn overload_truthiness_selection_1352() {
+    let rbs = "\
+type str = String
+class Foo
+  def r_bool: () -> Integer | () -> bool
+  def r_opt: () -> Integer | () -> Integer?
+  def r_untyped: () -> Integer | () -> (untyped? & String)
+  def r_false: () -> Integer | () -> false
+  def r_nil: () -> Integer | () -> nil
+  def r_bool_rev: () -> bool | () -> Integer
+  def r_opt_rev: () -> Integer? | () -> Integer
+  def r_untyped_rev: () -> (untyped? & String) | () -> Integer
+  def r_bool_only: () -> bool
+  def r_opt_only: () -> Integer?
+  def r_untyped_only: () -> (untyped? & String)
+  def m_over: (Integer) -> Integer | (String) -> nil
+  def m_int_bool: (Integer) -> Integer | (Integer) -> bool
+  def m_alias_strict: (str) -> nil | (String) -> Integer
+  def m_union_arg: (Integer | String) -> Integer | (String) -> nil
+end
+";
+    let src = b"class Foo
+end
+c0 = nil
+c0 = 1 if Foo.new.r_bool
+c0.succ
+c1 = nil
+c1 = 1 if Foo.new.r_opt
+c1.succ
+c2 = nil
+c2 = 1 if Foo.new.r_untyped
+c2.succ
+c3 = nil
+c3 = 1 if Foo.new.r_false
+c3.succ
+c4 = nil
+c4 = 1 if Foo.new.r_nil
+c4.succ
+d0 = nil
+d0 = 1 if Foo.new.r_bool_rev
+d0.succ
+d1 = nil
+d1 = 1 if Foo.new.r_opt_rev
+d1.succ
+d2 = nil
+d2 = 1 if Foo.new.r_untyped_rev
+d2.succ
+e0 = nil
+e0 = 1 if Foo.new.r_bool_only
+e0.succ
+e1 = nil
+e1 = 1 if Foo.new.r_opt_only
+e1.succ
+e2 = nil
+e2 = 1 if Foo.new.r_untyped_only
+e2.succ
+f0 = nil
+f0 = 1 if Foo.new.m_over(1)
+f0.succ
+f1 = nil
+f1 = 1 if Foo.new.m_over(\"s\")
+f1.succ
+f2 = nil
+f2 = 1 if Foo.new.m_int_bool(1)
+f2.succ
+f3 = nil
+f3 = 1 if Foo.new.m_alias_strict(\"s\")
+f3.succ
+f4 = nil
+f4 = 1 if Foo.new.m_union_arg(\"s\")
+f4.succ
+def dyn(x)
+  g0 = nil
+  g0 = 1 if Foo.new.m_over(x)
+  g0.succ
+end
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let diags = run_with_project_sig("1352-overloads", rbs, src);
+    let possible: Vec<usize> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| line_of(d.start_offset))
+        .collect();
+    assert_eq!(
+        possible,
+        vec![20, 23, 26, 29, 32, 35, 54],
+        "only the first-unknown/only-unknown/dynamic-argument controls fire: {diags:?}"
+    );
+}
+
+/// rigor-rs#1352 Round 1 review: the selector must return one overload only
+/// when the pick is proven. Undecidable param shapes (`nil`, literals, `bool`,
+/// `T?`, tuples, `self`), engaged rest/trailing params, a declared-order vs
+/// affinity-order disagreement, and missing passes 0/1.5 must fall back to
+/// every match and require agreement. Uses the ternary/reassignment shape that
+/// exposes a wrong definite Truthy/Falsey as `call.undefined-method`.
+#[test]
+fn overload_selection_proven_only_1352() {
+    let rbs = "\
+class Foo
+  def m_nil: (nil) -> nil | (String) -> Integer
+  def m_opt: (Integer?) -> nil | (String) -> Integer
+  def m_sym: (:a) -> nil | (:b) -> Integer
+  def m_obj: (Integer) -> Integer | (Object) -> nil
+  def m_untyped: (untyped) -> nil | (int) -> Integer
+  def m_rest: (*String) -> nil | (*Integer) -> Integer
+  def m_one: (1) -> nil | (String) -> Integer
+  def m_bool: (bool) -> nil | (String) -> Integer
+  def m_tuple: ([Integer]) -> nil | (String) -> Integer
+  def m_self: (self) -> nil | (String) -> Integer
+  def c_opt: (Integer?) -> Integer | (String) -> bool
+  def c_nil: (nil) -> Integer | (String) -> bool
+  def c_obj: (Integer) -> bool | (Object) -> Integer
+  def c_untyped: (untyped) -> Integer | (int) -> bool
+  def go: () -> void
+end
+";
+    let silent_src = b"class Foo
+end
+x0 = Foo.new.m_nil(\"s\") ? \"s\" : 1
+x0.upcase
+x1 = Foo.new.m_opt(\"s\") ? \"s\" : 1
+x1.upcase
+x2 = Foo.new.m_sym(:b) ? \"s\" : 1
+x2.upcase
+x3 = Foo.new.m_obj(1) ? \"s\" : 1
+x3.upcase
+x4 = Foo.new.m_untyped(1) ? \"s\" : 1
+x4.upcase
+x5 = Foo.new.m_rest(1) ? \"s\" : 1
+x5.upcase
+x6 = Foo.new.m_one(\"s\") ? \"s\" : 1
+x6.upcase
+x7 = Foo.new.m_bool(\"s\") ? \"s\" : 1
+x7.upcase
+x8 = Foo.new.m_tuple(\"s\") ? \"s\" : 1
+x8.upcase
+x9 = Foo.new.m_self(\"s\") ? \"s\" : 1
+x9.upcase
+y = 1
+if Foo.new.m_nil(\"s\")
+  y = \"s\"
+end
+y.upcase
+class Foo
+  def go
+    z = m_nil(\"s\") ? \"s\" : 1
+    z.upcase
+    r = rand(1..2) ? 1 : \"s\"
+    r.upcase
+  end
+end
+";
+    let diags = run_with_project_sig("1352-proven-silent", rbs, silent_src);
+    assert!(
+        diags.is_empty(),
+        "proven-only selection must keep every blocking row silent: {diags:?}"
+    );
+
+    // Must-still-fire controls that master matches and an unproven single pick
+    // would lose.
+    let ctrl_src = b"c0 = nil
+c0 = 1 if Foo.new.c_opt(\"s\")
+c0.succ
+c1 = nil
+c1 = 1 if Foo.new.c_nil(\"s\")
+c1.succ
+c2 = nil
+c2 = 1 if Foo.new.c_obj(1)
+c2.succ
+c3 = nil
+c3 = 1 if Foo.new.c_untyped(1)
+c3.succ
+";
+    let line_of = |off: usize| ctrl_src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let diags = run_with_project_sig("1352-proven-controls", rbs, ctrl_src);
+    let possible: Vec<usize> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| line_of(d.start_offset))
+        .collect();
+    assert_eq!(
+        possible,
+        vec![3, 6, 9, 12],
+        "all four controls must still fire: {diags:?}"
+    );
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested
@@ -8619,4 +10978,341 @@ fn empty_and_anonymous_blocks_are_not_block_free_calls_1272() {
     let diags = run(b"(1..3).map.join(\",\")\n");
     assert_eq!(diags.len(), 1, "block-free control must still fire, got {diags:?}");
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+}
+
+/// rigor-rs#1347: failed-receiver `nil?` folds decline like the return lookups
+/// do — the reference's `nil?` on a non-nil scalar goes through RBS dispatch,
+/// which reads `Dynamic[top]` when the class build failed. The direct call,
+/// local, safe-nav and interprocedural tail fold all stay silent; buildable
+/// and instance-only-failure controls still fold and fire.
+#[test]
+fn failed_receiver_nil_question_fold_declines() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let bad = "class String\n  include NoSuchMod\nend\n";
+    for (label, src) in [
+        ("direct", &b"\"x\".nil?.nope\n"[..]),
+        ("local", b"a = \"x\"; a.nil?.nope\n"),
+        ("safe-nav", b"\"x\"&.nil?.nope\n"),
+        ("interproc", b"def f; \"x\".nil?; end; a = f; a.nope\n"),
+        ("interproc-endless", b"def f = \"x\".nil?; a = f; a.nope\n"),
+    ] {
+        let diags = call_diags(&format!("nil-failed-{label}"), bad, src);
+        assert!(
+            diags.is_empty(),
+            "{label}: failed String must not fold nil?, got {diags:?}"
+        );
+    }
+    // Controls: a buildable String folds to false and witnesses the typo; an
+    // `extend` failure leaves the instance build standing so the instance fold
+    // still fires, while the class object's singleton fold declines.
+    let good = "class String\n  include Comparable\nend\n";
+    let diags = call_diags("nil-control", good, b"\"x\".nil?.nope\n");
+    assert_eq!(diags.len(), 1, "control must fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let extend_bad = "class String\n  extend NoSuchMod\nend\n";
+    let diags = call_diags("nil-extend-instance", extend_bad, b"\"x\".nil?.nope\n");
+    assert_eq!(diags.len(), 1, "instance fold control must fire, got {diags:?}");
+    let diags = call_diags("nil-extend-singleton", extend_bad, b"String.nil?.nope\n");
+    assert!(diags.is_empty(), "failed singleton must decline, got {diags:?}");
+}
+
+/// rigor-rs#1347: a singleton-only unresolved `extend` type argument reaches
+/// the subclass's singleton build, and reopening `Class` / `Module` with a
+/// missing mixin fails class-object singletons — no port-only typo fires.
+#[test]
+fn singleton_failure_propagation_and_class_object_build() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let extend_sig = "module GG[T]\nend\nclass String\n  extend GG[Unkn]\nend\nclass Sub < String\n  def self.u: () -> Integer\nend\n";
+    for src in [&b"a = Sub.u; a.nope\n"[..], b"Sub.u.nope\n"] {
+        let diags = call_diags("extend-unresolved-sub", extend_sig, src);
+        assert!(diags.is_empty(), "Sub.u must read Dynamic, got {diags:?}");
+    }
+    // Control: Sub's instance build still stands and witnesses the typo.
+    let diags = call_diags("extend-unresolved-instance", extend_sig, b"Sub.new.nope\n");
+    assert_eq!(diags.len(), 1, "Sub instance control must fire, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for Sub");
+
+    let class_bad = "class Class\n  include NoSuchMod\nend\n";
+    for src in [&b"Integer.zork\n"[..], b"Integer.name.nope\n"] {
+        let diags = call_diags("class-missing-mixin", class_bad, src);
+        assert!(diags.is_empty(), "class object must read Dynamic, got {diags:?}");
+    }
+    let module_bad = "class Module\n  include NoSuchMod\nend\n";
+    for src in [&b"Integer.zork\n"[..], b"Enumerable.zork\n"] {
+        let diags = call_diags("module-missing-mixin", module_bad, src);
+        assert!(diags.is_empty(), "class/module object must read Dynamic, got {diags:?}");
+    }
+    // Control: intact Class reopen still witnesses the class-level typo.
+    let diags = call_diags("class-control", "class Class\nend\n", b"Integer.zork\n");
+    assert_eq!(diags.len(), 1, "class-level control must fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+}
+
+/// rigor-rs#1347: the missing-type stub pass runs before the mixin check, so a
+/// mixin naming a namespace prefix (`include CoreExt` with only
+/// `module CoreExt::Sym` declared) builds and restores its rows; a genuinely
+/// missing mixin still declines.
+#[test]
+fn namespace_stub_mixin_restores_rows() {
+    let sig = "class Symbol\n  include CoreExt\n  def shout: () -> Integer\nend\nmodule CoreExt::Sym\nend\n";
+    let diags = run_with_project_sig(
+        "namespace-stub-mixin",
+        sig,
+        b":a.shout.nope\n:a.zork\n:a.shout(1)\n",
+    );
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert_eq!(
+        ids,
+        [
+            CALL_UNDEFINED_METHOD,
+            CALL_UNDEFINED_METHOD,
+            CALL_WRONG_ARITY
+        ],
+        "stubbed mixin must restore rows, got {diags:?}"
+    );
+    let missing_sig = "class Symbol\n  include Missing\n  def shout: () -> Integer\nend\n";
+    let mut missing = run_with_project_sig(
+        "namespace-stub-missing-control",
+        missing_sig,
+        b":a.shout.nope\n",
+    );
+    missing.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+    assert!(missing.is_empty(), "missing mixin control must stay silent, got {missing:?}");
+}
+
+/// rigor-rs#1360: a project-sig singleton chain follows `extend`ed modules
+/// (own alias vs extended method, last extend wins, included module, namespaced
+/// module, generic `extend M[Integer]`, block-free return) with argument-type
+/// lookup, and the must-still-fire controls stay diagnostic.
+#[test]
+fn project_sig_singleton_extends_1360() {
+    let rbs = r#"
+module M
+  def sya: (String) -> String
+end
+class Base
+  def self.sy: (String) -> Integer
+             | (String) { (String) -> void } -> nil
+  alias self.sya self.sy
+end
+class Foo < Base
+  extend M
+end
+class Ctl < Base
+end
+
+module M2
+  def sya: (String) -> String
+end
+class Base2
+  def self.sy: (String) -> Integer
+  alias self.sya self.sy
+end
+class Mid2 < Base2
+  extend M2
+end
+class Foo2 < Mid2
+end
+
+module MA
+  def sy: (String) -> String
+end
+class BaseA
+  def self.sy: (String) -> Integer
+  alias self.sya self.sy
+end
+class FooA < BaseA
+  extend MA
+end
+
+module MB
+  def sy: (String) -> String
+end
+class FooB
+  extend MB
+  alias self.sya self.sy
+end
+
+module MD1
+  def dup: (String) -> Integer
+end
+module MD2
+  def dup: (String) -> String
+end
+class Foo4
+  extend MD1
+  extend MD2
+end
+class Foo4r
+  extend MD2
+  extend MD1
+end
+
+module NE
+  def incm: (String) -> String
+end
+module ME
+  include NE
+end
+class Foo5
+  extend ME
+end
+
+module Ns6
+  module M6
+    def sya: (String) -> String
+  end
+end
+module M6
+  def sya: (String) -> Integer
+end
+class Base6
+  def self.sya: (String) -> Integer
+end
+class Foo6 < Base6
+  extend Ns6::M6
+end
+
+module MBF
+  def bf: (String) -> String
+        | (String) { (String) -> void } -> nil
+end
+class FooBF
+  extend MBF
+end
+
+module GMT[T]
+  def gv: (T) -> T
+  def gs: (T) -> String
+end
+class GFoo
+  extend GMT[Integer]
+end
+
+module MEmpty
+end
+class FooE < Base
+  extend MEmpty
+end
+"#;
+    let src = b"FooA.sy(\"x\").upcase\n\
+FooA.sya(\"x\").upcase\n\
+Foo.sya(\"x\").upcase\n\
+Foo.sya(\"x\").nope\n\
+Ctl.sya(\"x\").upcase\n\
+Foo2.sya(\"x\").nope\n\
+FooB.sy(\"x\").nope\n\
+FooB.sya(\"x\").nope\n\
+Foo.sya(1)\n\
+Foo.sy(\"x\").upcase\n\
+Foo4.dup(\"x\").nope\n\
+Foo4r.dup(\"x\").upcase\n\
+Foo5.incm(\"x\").nope\n\
+Foo6.sya(\"x\").nope\n\
+FooBF.bf(\"x\").nope\n\
+GFoo.gv(1).upcase\n\
+GFoo.gs(\"x\")\n\
+FooE.sya(\"x\").upcase\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut rows: Vec<(&str, usize, String)> = run_with_project_sig("issue1360", rbs, src)
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    rows.sort_by_key(|(_, line, _)| *line);
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                2,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                4,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                7,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                8,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                9,
+                "argument type mismatch at `sya' on Foo: expected String, got 1"
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                10,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                11,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                12,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                13,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                14,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                15,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                16,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                17,
+                "argument type mismatch at `gs' on GFoo: expected Integer, got \"x\""
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                18,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+        ]
+    );
 }

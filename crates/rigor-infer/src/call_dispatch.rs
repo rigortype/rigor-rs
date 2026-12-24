@@ -3,7 +3,7 @@
 //! and object-constant receivers included), with its untyped-argument and
 //! bare-nominal-join declines and in-source parameter bounds.
 
-use rigor_index::{OverloadSignature, RetainedParamType};
+use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
@@ -40,6 +40,8 @@ impl<'i> Typer<'i> {
         args: &[NodeId],
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
         has_block: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -60,6 +62,8 @@ impl<'i> Typer<'i> {
             args,
             args_plain_positional,
             args_static_kwhash_tail,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
             env,
             interner,
             true,
@@ -144,7 +148,7 @@ impl<'i> Typer<'i> {
     ) -> TypeId {
         // The synthesized `recv[k]`/`recv.attr` read carries only the index /
         // plain exprs — plain positional by construction.
-        self.type_call_declines(ast, receiver, method, args, true, false, env, interner, false, None)
+        self.type_call_declines(ast, receiver, method, args, true, false, false, false, env, interner, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,6 +162,8 @@ impl<'i> Typer<'i> {
         // `Node::Call::args_static_kwhash_tail`: the list is plain
         // positionals then one bare static-keyed keyword hash (rigor-rs#202).
         args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
         env: &TypeEnv,
         interner: &mut Interner,
         user_facing: bool,
@@ -198,12 +204,22 @@ impl<'i> Typer<'i> {
                     receiver,
                     name,
                     method,
-                    args.is_empty(),
+                    args,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    env,
                     interner,
                 ) {
                     return ty;
                 }
-                if let Some(scalar) = self.source.const_singleton_literal(name, method) {
+                let arg_count = crate::source_index::positional_arg_count(
+                    args_literal_empty_double_splat_tail,
+                    args_unknown_correspondence,
+                    args.len(),
+                );
+                if let Some(scalar) =
+                    self.source.const_singleton_literal_for_call(name, method, arg_count)
+                {
                     return interner.intern(Type::Constant(scalar));
                 }
             }
@@ -395,10 +411,22 @@ impl<'i> Typer<'i> {
         // zero-FP; the returned `String` is NON-nilable, so the possible-nil
         // channel (which resolves the receiver via `class_name_of`, `None` for a
         // `Singleton`) never mints a nilable fact from it.
-        if (method == "name" || method == "to_s")
-            && matches!(interner.get(recv_ty), Type::Singleton(_))
-        {
-            return self.nominal_or_untyped("String", interner);
+        if method == "name" || method == "to_s" {
+            if let Type::Singleton(class) = interner.get(recv_ty) {
+                // rigor-rs#1347: a class object whose singleton definition failed
+                // to build (its own, or the Class/Module base instance definition
+                // it builds on) reads `Dynamic[top]` on the reference, so the
+                // always-String `name` / `to_s` answer must decline too.
+                let failed = self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .is_some_and(|name| self.index.singleton_receiver_failed(name));
+                if failed {
+                    return interner.untyped();
+                }
+                return self.nominal_or_untyped("String", interner);
+            }
         }
 
         // Kernel intrinsic explicit-receiver spelling: `Kernel.p(x)` /
@@ -419,7 +447,7 @@ impl<'i> Typer<'i> {
         );
         if kernel_module_receiver {
             if let Some(ty) =
-                self.type_implicit_self_call(ast, method, args, None, env, interner)
+                self.type_implicit_self_call(ast, method, args, false, None, env, interner)
             {
                 return ty;
             }
@@ -504,10 +532,15 @@ impl<'i> Typer<'i> {
                 if self.index.is_qualified_project_sig_class(class_name)
                     && self.index.project_sig_chain_ok(class_name)
                 {
+                    let arg_count = (args_plain_positional && !args_static_kwhash_tail)
+                        .then_some(args.len());
                     if let Some(ty) = self.project_sig_singleton_answer(
                         class_name,
                         method,
-                        args.is_empty(),
+                        arg_count,
+                        ast,
+                        args,
+                        env,
                         interner,
                     ) {
                         return ty;
@@ -626,8 +659,14 @@ impl<'i> Typer<'i> {
                         .iter()
                         .all(|&m| matches!(interner.get(m), Type::Constant(Scalar::Range(_))))
                 {
-                    if let Some(ty) = self.fold_constant_range_union(&members, method, interner) {
-                        return ty;
+                    match self.fold_constant_range_union(&members, method, interner) {
+                        ConstantRangeUnionFold::Folded(ty) => return ty,
+                        ConstantRangeUnionFold::Capped => {
+                            if let Some(ty) = self.range_union_rbs_fallback(method, interner) {
+                                return ty;
+                            }
+                        }
+                        ConstantRangeUnionFold::NotApplicable => {}
                     }
                 }
             }
@@ -676,42 +715,55 @@ impl<'i> Typer<'i> {
                             _ => ast.reads_local_within(ast.get(id).span()),
                         });
                 if !stale_risk {
-                    match folding::fold_outcome(&scalar, method, &arg_scalars) {
-                        folding::FoldOutcome::Value(folded) => {
-                            if folding::oversized_string_result(&folded) {
+                    // rigor-rs#1347: the reference's `ConstantFolding` does not
+                    // own `nil?` on a non-nil scalar (only `NIL_UNARY` does), so
+                    // a failed receiver class reaches RBS dispatch and reads
+                    // `Dynamic[top]` instead of folding to `false`. A `nil`
+                    // literal stays on the constant-fold arm.
+                    let nil_on_failed_receiver = method == "nil?"
+                        && arg_scalars.is_empty()
+                        && !matches!(scalar, Scalar::Nil)
+                        && self
+                            .index
+                            .instance_receiver_failed(folding::scalar_class(&scalar));
+                    if !nil_on_failed_receiver {
+                        match folding::fold_outcome(&scalar, method, &arg_scalars) {
+                            folding::FoldOutcome::Value(folded) => {
+                                if folding::oversized_string_result(&folded) {
+                                    return interner.untyped();
+                                }
+                                return interner.intern(Type::Constant(folded));
+                            }
+                            // `lift_array_result` / `try_fold_divmod`: a
+                            // Tuple of pinned constants — `big.divmod(3)`
+                            // types `for [33333333333333333333, 0]` like the
+                            // oracle (rigor-rs#877).
+                            folding::FoldOutcome::Tuple(elems) => {
+                                let ids: Vec<TypeId> = elems
+                                    .into_iter()
+                                    .map(|s| interner.intern(Type::Constant(s)))
+                                    .collect();
+                                return interner.intern(Type::Tuple(ids));
+                            }
+                            // The reference folds to a Rational/Complex
+                            // constant `Scalar` cannot hold; its pinned
+                            // carrier is silent downstream, so untyped — the
+                            // RBS `Rational`/`Complex` nominal would fire a
+                            // diagnostic the oracle never emits (rigor-rs#877).
+                            folding::FoldOutcome::Unrepresentable => {
                                 return interner.untyped();
                             }
-                            return interner.intern(Type::Constant(folded));
+                            // Upstream #2115's `WidenedResult`: a fold past
+                            // `INTEGER_FOLD_BIT_LIMIT` still knows its class —
+                            // the reference answers `Nominal[Integer]` (or
+                            // `Rational` for a negative exponent), where the
+                            // port's plain decline landed on `Dynamic` and
+                            // `x.zz` stayed silent (rigor-rs#694).
+                            folding::FoldOutcome::Widened(class) => {
+                                return self.nominal_or_untyped(class, interner);
+                            }
+                            folding::FoldOutcome::Declined => {}
                         }
-                        // `lift_array_result` / `try_fold_divmod`: a
-                        // Tuple of pinned constants — `big.divmod(3)`
-                        // types `for [33333333333333333333, 0]` like the
-                        // oracle (rigor-rs#877).
-                        folding::FoldOutcome::Tuple(elems) => {
-                            let ids: Vec<TypeId> = elems
-                                .into_iter()
-                                .map(|s| interner.intern(Type::Constant(s)))
-                                .collect();
-                            return interner.intern(Type::Tuple(ids));
-                        }
-                        // The reference folds to a Rational/Complex
-                        // constant `Scalar` cannot hold; its pinned
-                        // carrier is silent downstream, so untyped — the
-                        // RBS `Rational`/`Complex` nominal would fire a
-                        // diagnostic the oracle never emits (rigor-rs#877).
-                        folding::FoldOutcome::Unrepresentable => {
-                            return interner.untyped();
-                        }
-                        // Upstream #2115's `WidenedResult`: a fold past
-                        // `INTEGER_FOLD_BIT_LIMIT` still knows its class —
-                        // the reference answers `Nominal[Integer]` (or
-                        // `Rational` for a negative exponent), where the
-                        // port's plain decline landed on `Dynamic` and
-                        // `x.zz` stayed silent (rigor-rs#694).
-                        folding::FoldOutcome::Widened(class) => {
-                            return self.nominal_or_untyped(class, interner);
-                        }
-                        folding::FoldOutcome::Declined => {}
                     }
                 }
                 // rigor-rs#499 — a STALE pin cannot fold (the env literal is
@@ -814,9 +866,15 @@ impl<'i> Typer<'i> {
         // uncertainty, so the RBS `Hash` dispatch below still answers (and a
         // typo'd method still witnesses via `class_name_of(HashShape) == Hash`).
         // Block-free only (block calls never reach `type_call`), so no over-fold.
-        if let Some(folded) =
-            self.fold_hash_shape_projection(recv_ty, method, ast, args, env, interner)
-        {
+        if let Some(folded) = self.fold_hash_shape_projection(
+            recv_ty,
+            method,
+            ast,
+            args,
+            args_static_kwhash_tail,
+            env,
+            interner,
+        ) {
             return folded;
         }
 
@@ -851,7 +909,7 @@ impl<'i> Typer<'i> {
         }
 
         // Tier 3 (-ish): resolve receiver class -> method return class.
-        if let Some(class_name) = self.index.class_name_of(interner, recv_ty) {
+        if let Some(class_name) = self.dispatch_class_name(interner, recv_ty) {
             // `Array[E]#[]` binds the receiver's element type variable on the
             // `(int)` overload. The port's flat return table cannot represent
             // that substitution (and the overload set also carries the Range
@@ -878,6 +936,24 @@ impl<'i> Typer<'i> {
                         Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
                     ) {
                         return elem;
+                    }
+                }
+            }
+            // `Array[E]#first` / `#last` bind the receiver's single type
+            // argument: the no-arg form answers `E` (`Array#first: () -> E`;
+            // its `%a{implicitly-returns-nil}` annotation is an optimistic
+            // side channel, not a nil union), and the 1-arg count form answers
+            // `Array[E]` itself (rigor-rs#1273). Without this, `Array(1..3)`
+            // and every scalar `Array(5)` lost the element's chained
+            // diagnostics once #1270 made `Array(v)` a `Nominal`.
+            if matches!(method, "first" | "last")
+                && args_plain_positional
+                && args.len() <= 1
+                && class_name == "Array"
+            {
+                if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
+                    if type_args.len() == 1 {
+                        return if args.is_empty() { type_args[0] } else { recv_ty };
                     }
                 }
             }
@@ -988,12 +1064,13 @@ impl<'i> Typer<'i> {
                     // bare nominal — `s = "abc"; s[0].frobnicate` still fires
                     // — and `class_name_of` only reaches here for carriers
                     // whose reads the reference also runs RBS dispatch on.
-                    if matches!(interner.get(recv_ty), Type::Nominal { .. })
-                        && matches!(
-                            self.index.method_return_nilable(class_name, method),
-                            Some((ret, true)) if ret == ret_class
-                        )
-                    {
+                    if matches!(
+                        interner.get(recv_ty),
+                        Type::Nominal { .. } | Type::Dynamic(_)
+                    ) && matches!(
+                        self.index.method_return_nilable(class_name, method),
+                        Some((ret, true)) if ret == ret_class
+                    ) {
                         return rigor_types::Algebra::join(interner, nominal, interner.nil());
                     }
                     return nominal;
@@ -1046,12 +1123,33 @@ impl<'i> Typer<'i> {
         // precomputed concrete CORE return interns that CORE nominal, so the
         // chained call witnesses against the real RBS (e.g. `user.full_name :
         // String`, then `.lenght` flags against String). The source receiver is
-        // recovered via `class_name_for_id_of` (the core `class_name_of` above
-        // returns `None` for a source-range id, so this never overlaps tier 3).
-        // Any miss — no source receiver, no inferred return, or an unregistered
-        // core name — falls through to Dynamic (silent; zero-FP).
-        if let Some(src_name) = self.source.class_name_for_id_of(interner, recv_ty) {
-            let src_name = src_name.to_string();
+        // recovered from a source-range id, OR from a core-range id whose class
+        // the project reopens with THIS method (`class Enumerator; def foo = 1;
+        // end` — adding Enumerator to CORE_CLASSES moved its instances to the
+        // core id, which the source table alone could not name; rigor-rs#1273).
+        // A core-range id without a project declaration must NOT enter this
+        // tier: on master `rbs_instance_answer_for` runs unconditionally below,
+        // and re-answering core RBS methods here would override tier 3's
+        // deliberate declines (`Float#/` gradual superclass, `Integer#divmod`
+        // non-bare tuple return). A non-Nominal carrier (`Constant`, `Tuple`,
+        // ...) keeps the old source-only path so a literal receiver never picks
+        // up a reopened core class's body (the reference is silent on `"".foo`
+        // there). Any miss falls through to Dynamic (silent; zero-FP).
+        let src_name = match interner.get(recv_ty) {
+            Type::Nominal { class, .. } => {
+                if let Some(name) = self.source.class_name_for_id(*class) {
+                    Some(name.to_string())
+                } else {
+                    self.index.class_name_for_id(*class).and_then(|name| {
+                        self.source
+                            .project_declares_method(self.file_key, name, method)
+                            .then(|| name.to_string())
+                    })
+                }
+            }
+            _ => None,
+        };
+        if let Some(src_name) = src_name {
             // Issue #168: a SYNTHESIZED missing-type stub receiver is
             // `Dynamic[top]` in the reference (`try_synthesized_stub_type`) —
             // never a carrier a source method table may answer for either
@@ -1149,15 +1247,6 @@ impl<'i> Typer<'i> {
                     return interner.untyped();
                 }
             }
-            // rigor-rs#202: the reference types the body
-            // (`try_user_method_inference`), so a literal tail answers its
-            // value (`for 1`, not `for Integer`). It then degrades a pinned
-            // return to `Dynamic[top]` when a related class overrides the
-            // method (`degrade_if_overridable`). The tier-4b tables cannot
-            // tell pinned from nominal, so every overridden key declines.
-            if self.source.instance_return_overridden(&src_name, method) {
-                return interner.untyped();
-            }
             // Arguments the def cannot bind leave the body untyped on the
             // reference (`bind_params_from_call_types` answers nil; probed:
             // `def bar = 1` then `Foo.new.bar(1).zzz` is silent there, with
@@ -1181,37 +1270,64 @@ impl<'i> Typer<'i> {
             // rigor-rs#1113: an RBS declaration answers ahead of either body
             // tier below. rigor-rs#1241: answer the RBS return where it is a
             // concrete, non-nilable one; otherwise decline to Dynamic.
-            let has_body_answer = self.source.method_return(&src_name, method).is_some()
-                || self.source.param_bound_return(&src_name, method).is_some();
-            if has_body_answer {
-                if let Some(answer) = self.source.rbs_instance_answer(
-                    self.index,
-                    &src_name,
-                    method,
-                    false,
-                    true,
-                ) {
-                    // `Object#class` is `() -> Class` in RBS, but the
-                    // reference's meta-introspection types `Nominal[Foo].class`
-                    // as `Singleton[Foo]` ahead of RBS dispatch.
-                    if method == "class" && args.is_empty() {
-                        if let Some(class) = self
-                            .source
-                            .class_id(&src_name)
-                            .or_else(|| self.index.class_id(&src_name))
-                        {
-                            return interner.intern(Type::Singleton(class));
-                        }
+            // rigor-rs#1258: consult it even when the project body has no
+            // inferable return (`def yes = compute`), and before the
+            // overridable degrade below — the reference dispatches to RBS
+            // ahead of both.
+            let arg_shape = (args_plain_positional && !args_static_kwhash_tail)
+                .then_some(args.len());
+            let arg_classes = (args_plain_positional && !args_static_kwhash_tail)
+                .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                .flatten();
+            let arg_refs: Option<Vec<&str>> =
+                arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
+                Type::Nominal { args, .. } if !args.is_empty() => args
+                    .iter()
+                    .map(|&a| self.rbs_shape_for_type(a, interner))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Some(answer) = self.source.rbs_instance_answer_for_call_with_receiver_args(
+                self.index,
+                &src_name,
+                method,
+                false,
+                true,
+                arg_shape,
+                false,
+                arg_refs.as_deref(),
+                &receiver_type_args,
+            ) {
+                // `Object#class` is `() -> Class` in RBS, but the
+                // reference's meta-introspection types `Nominal[Foo].class`
+                // as `Singleton[Foo]` ahead of RBS dispatch.
+                if method == "class" && args.is_empty() {
+                    if let Some(class) = self
+                        .source
+                        .class_id(&src_name)
+                        .or_else(|| self.index.class_id(&src_name))
+                    {
+                        return interner.intern(Type::Singleton(class));
                     }
-                    return match answer {
-                        crate::source_index::RbsInstanceAnswer::Dynamic => {
-                            interner.untyped()
-                        }
-                        crate::source_index::RbsInstanceAnswer::Return(ret) => {
-                            self.intern_rbs_concrete_return(ret, interner)
-                        }
-                    };
                 }
+                return match answer {
+                    crate::source_index::RbsInstanceAnswer::Dynamic => {
+                        interner.untyped()
+                    }
+                    crate::source_index::RbsInstanceAnswer::Return(ret) => {
+                        self.intern_rbs_concrete_return(ret, interner)
+                    }
+                };
+            }
+            // rigor-rs#202: the reference types the body
+            // (`try_user_method_inference`), so a literal tail answers its
+            // value (`for 1`, not `for Integer`). It then degrades a pinned
+            // return to `Dynamic[top]` when a related class overrides the
+            // method (`degrade_if_overridable`). The tier-4b tables cannot
+            // tell pinned from nominal, so every overridden key declines.
+            if self.source.instance_return_overridden(&src_name, method) {
+                return interner.untyped();
             }
             if let Some(ret_core) = self.source.method_return(&src_name, method) {
                 // The literal REFINES tier 4b's own answer, so every tier-4b
@@ -1255,6 +1371,72 @@ impl<'i> Typer<'i> {
                     }
                 }
             }
+        }
+
+        // rigor-rs#1311: a chained `to_s` on an RBS truthiness marker answers
+        // the non-nil String the reference's RBS dispatch resolves for the
+        // underlying class (`Time#to_s`, `nil.to_s`, `false.to_s`), so a
+        // condition on the result narrows like the reference.
+        if method == "to_s"
+            && args.is_empty()
+            && matches!(
+                interner.get(recv_ty),
+                Type::Refined { refinement, .. }
+                    if *refinement == RefinementId::RBS_TRUTHY
+                        || *refinement == RefinementId::RBS_FALSEY
+            )
+        {
+            return self.nominal_or_untyped("String", interner);
+        }
+
+        // rigor-rs#1258: `x.class` is always a truthy Class object. The
+        // reference's meta-introspection answers `Singleton[receiver]` for a
+        // known receiver (and leaves a `Dynamic` receiver untyped — probed);
+        // when no earlier tier minted a concrete carrier, keep the truthiness
+        // for a known receiver so branch narrowing matches. The marker's base
+        // is `Dynamic[top]`, so dispatch stays silent.
+        //
+        // rigor-rs#1342: the reference's `meta_class`
+        // (`method_dispatcher.rb:1354`) answers `Dynamic[Class]` when the
+        // receiver is an instance of an RBS-known module
+        // (`environment.rbs_module?`), which does not narrow but still
+        // dispatches `Class`'s instance surface (`.nil?`, `.class`, …).
+        // Enclosing instance `self` reaches it through `CallSelf::Instance`
+        // (the port leaves `self` untyped), and a typed nominal through its
+        // receiver class name. A module the RBS environment does not know
+        // answers `Singleton[M]` and stays truthy.
+        let rbs_module_receiver = match ast.get(receiver) {
+            Node::SelfExpr { span } => matches!(
+                self.call_self(ast, *span),
+                crate::dead::CallSelf::Instance(ref qual)
+                    if self.index.is_qualified_module(qual)
+            ),
+            _ => match interner.get(recv_ty) {
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .is_some_and(|name| self.index.is_qualified_module(name)),
+                _ => false,
+            },
+        };
+        if method == "class" && args.is_empty() && rbs_module_receiver {
+            return self.dynamic_class_nominal(interner);
+        }
+        let modelled_self = match ast.get(receiver) {
+            Node::SelfExpr { span } => !self.enclosing_prefix(*span).is_empty(),
+            _ => false,
+        };
+        if method == "class"
+            && args.is_empty()
+            && (modelled_self
+                || self.class_receiver_known_non_nil(ast, receiver)
+                || !matches!(
+                    interner.get(recv_ty),
+                    Type::Dynamic(_) | Type::Top | Type::Bottom
+                ))
+        {
+            return self.intern_rbs_truthiness(true, interner);
         }
 
         // Tier 5: unknown -> Dynamic[top].
@@ -1816,6 +1998,7 @@ impl<'i> Typer<'i> {
             | RetainedParamType::Alias(_, args)
             | RetainedParamType::Interface(_, args)
             | RetainedParamType::Union(args)
+            | RetainedParamType::Intersection(args)
             | RetainedParamType::Tuple(args) => {
                 args.iter().any(|a| Self::param_mentions_variable(a, name))
             }
@@ -1955,13 +2138,17 @@ impl<'i> Typer<'i> {
     /// [`Self::project_sig_singleton_answer`] (a nilable return ⇒ `Dynamic`;
     /// a union is `None` in the flat slot ⇒ decline). A root refinement of
     /// the name in scope declines too (`refined_class_object_method`).
+    #[allow(clippy::too_many_arguments)]
     fn project_sig_singleton_return(
         &self,
         ast: &LoweredAst,
         receiver: NodeId,
         name: &str,
         method: &str,
-        no_args: bool,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let Node::ConstantRead { dynamic_base, self_anchored, rooted, .. } = ast.get(receiver) else {
@@ -1983,7 +2170,17 @@ impl<'i> Typer<'i> {
         if self.refined_class_object_method(ast, site, &qualified, method) {
             return None;
         }
-        self.project_sig_singleton_answer(&qualified, method, no_args, interner)
+        let arg_count = (args_plain_positional && !args_static_kwhash_tail)
+            .then_some(args.len());
+        self.project_sig_singleton_answer(
+            &qualified,
+            method,
+            arg_count,
+            ast,
+            args,
+            env,
+            interner,
+        )
     }
 
     /// The project-`sig/` answer for `qualified.method`, shared by the
@@ -1993,39 +2190,63 @@ impl<'i> Typer<'i> {
     /// `Dynamic` — the instance arm's `method_return_nilable` decline; the
     /// flat slot alone would answer the non-nil class (rigor-rs#450). `None`
     /// when the signature names no return the index can mint.
+    #[allow(clippy::too_many_arguments)]
     fn project_sig_singleton_answer(
         &self,
         qualified: &str,
         method: &str,
-        no_args: bool,
+        arg_count: Option<usize>,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        // A union return is invisible to the flat head-class slot. When
-        // exactly one overload admits the no-arg call, lower it through the
-        // same retained structural translator the RBS constant declarations
-        // use; `Array[Integer] | Array[String]` then keeps both type
-        // arguments, which the union element-read dispatch consumes
-        // member-wise. Optional and rest positionals admit an empty call,
-        // while required positionals/keywords, trailing positionals and a
+        // A union/intersection/alias/generic return is invisible to the flat
+        // head-class slot. When exactly one overload admits the call shape,
+        // lower it through the method-return translator (alias expansion and
+        // method type-variable substitution included); `Array[Integer] |
+        // Array[String]` and `Box[top]` then keep their type arguments, which
+        // downstream dispatch consumes. Optional and rest positionals admit
+        // the call, while trailing positionals, required keywords and a
         // required block do not.
-        if no_args {
+        if let Some(n) = arg_count {
             if let Some(overloads) = self
                 .index
                 .qualified_singleton_method_overloads(qualified, method)
             {
                 let mut compatible = overloads.iter().filter(|ov| {
-                    ov.required_positionals.is_empty()
-                        && !ov.has_trailing_positionals
+                    let min = ov.required_positionals.len();
+                    !ov.has_trailing_positionals
                         && !ov.has_required_keywords
                         && !ov.block_required
+                        && n >= min
+                        && (ov.has_rest_positionals
+                            || n <= min + ov.optional_positionals.len())
                 });
                 if let (Some(ov), None) = (compatible.next(), compatible.next()) {
-                    if matches!(
+                    let shape_needs_translation = matches!(
                         &ov.return_shape,
-                        rigor_index::RbsConstantShape::Union(_)
-                    ) {
-                        if let Some(ty) = self.intern_const_shape(&ov.return_shape, interner)
-                        {
+                        RbsConstantShape::Union(_)
+                            | RbsConstantShape::Intersection(_)
+                            | RbsConstantShape::Alias(_, _)
+                    ) || matches!(
+                        &ov.return_shape,
+                        RbsConstantShape::ClassInstance(_, args) if !args.is_empty()
+                    );
+                    if shape_needs_translation {
+                        let arg_classes = (args.len() == n)
+                            .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                            .flatten();
+                        let arg_refs: Option<Vec<&str>> = arg_classes
+                            .as_ref()
+                            .map(|v| v.iter().map(String::as_str).collect());
+                        let vars =
+                            self.singleton_shape_type_vars(ov, arg_refs.as_deref());
+                        if let Some(ty) = self.intern_method_return_shape(
+                            &ov.return_shape,
+                            interner,
+                            &vars,
+                        ) {
                             return Some(ty);
                         }
                     }
@@ -2042,6 +2263,95 @@ impl<'i> Typer<'i> {
         }
         let class_id = self.index.class_id(ret).or_else(|| self.source.class_id(ret))?;
         Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }))
+    }
+
+    /// Method type-variable bindings for a singleton project-sig return:
+    /// a positional parameter that is a bare `Variable(X)` binds `X` to the
+    /// argument's class shape (`[X] (X) -> (X? & String)` called with `nil`).
+    fn singleton_shape_type_vars(
+        &self,
+        ov: &OverloadSignature,
+        arg_classes: Option<&[&str]>,
+    ) -> Vec<(&'static str, RbsConstantShape)> {
+        let mut vars = Vec::new();
+        let Some(classes) = arg_classes else {
+            return vars;
+        };
+        let params = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter());
+        for (param, class) in params.zip(classes) {
+            if let RetainedParamType::Variable(name) = param {
+                if !vars.iter().any(|(n, _)| *n == *name) {
+                    vars.push((*name, self.rbs_shape_for_arg_class(class)));
+                }
+            }
+        }
+        vars
+    }
+
+    fn rbs_shape_for_arg_class(&self, class: &str) -> RbsConstantShape {
+        match class {
+            "NilClass" => RbsConstantShape::Nil,
+            "FalseClass" => RbsConstantShape::Literal(Scalar::Bool(false)),
+            "TrueClass" => RbsConstantShape::Literal(Scalar::Bool(true)),
+            _ => self
+                .index
+                .class_id(class)
+                .and_then(|id| self.index.class_name_for_id(id))
+                .map(|name| RbsConstantShape::ClassInstance(name, Vec::new()))
+                .unwrap_or(RbsConstantShape::Unknown),
+        }
+    }
+
+    /// Convert an interned receiver type argument into the retained shape the
+    /// index's RBS translator reads (`Box[top]` ⇒ `T = top`).
+    pub(crate) fn rbs_shape_for_type(
+        &self,
+        ty: TypeId,
+        interner: &Interner,
+    ) -> RbsConstantShape {
+        match interner.get(ty) {
+            Type::Top => RbsConstantShape::Top,
+            Type::Bottom => RbsConstantShape::Bot,
+            Type::Constant(Scalar::Nil) => RbsConstantShape::Nil,
+            Type::Constant(scalar) => RbsConstantShape::Literal(scalar.clone()),
+            Type::Nominal { class, args } => match self.index.class_name_for_id(*class) {
+                Some(name) => RbsConstantShape::ClassInstance(
+                    name,
+                    args.iter()
+                        .map(|&a| self.rbs_shape_for_type(a, interner))
+                        .collect(),
+                ),
+                None => RbsConstantShape::Unknown,
+            },
+            Type::Singleton(class) => self
+                .index
+                .class_name_for_id(*class)
+                .map(RbsConstantShape::ClassSingleton)
+                .unwrap_or(RbsConstantShape::Unknown),
+            Type::Union(members) => RbsConstantShape::Union(
+                members
+                    .iter()
+                    .map(|&m| self.rbs_shape_for_type(m, interner))
+                    .collect(),
+            ),
+            Type::Intersection(members) => RbsConstantShape::Intersection(
+                members
+                    .iter()
+                    .map(|&m| self.rbs_shape_for_type(m, interner))
+                    .collect(),
+            ),
+            Type::Tuple(elems) => RbsConstantShape::Tuple(
+                elems
+                    .iter()
+                    .map(|&e| self.rbs_shape_for_type(e, interner))
+                    .collect(),
+            ),
+            Type::Refined { base, .. } => self.rbs_shape_for_type(*base, interner),
+            _ => RbsConstantShape::Unknown,
+        }
     }
 
     /// Whether a refinement in effect at `site` (a `using M` of a project
@@ -2637,8 +2947,137 @@ impl<'i> Typer<'i> {
             .map(|is_nil| interner.intern(Type::Constant(Scalar::Bool(is_nil))))
     }
 
-    fn nil_question_answer(&self, ty: TypeId, interner: &Interner) -> Option<bool> {
+    /// The concrete class names of a plain positional argument list when every
+    /// argument types to a scalar or nominal (rigor-rs#1311). `None` keeps
+    /// the overload selection on arity/block shape alone.
+    pub(crate) fn rbs_arg_classes(
+        &self,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Vec<String>> {
+        let mut out = Vec::with_capacity(args.len());
+        for &arg in args {
+            let ty = self.type_of(ast, arg, env, interner);
+            let name = match interner.get(ty) {
+                Type::Constant(scalar) => folding::scalar_class(scalar).to_string(),
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(str::to_string)?,
+                _ => return None,
+            };
+            out.push(name);
+        }
+        Some(out)
+    }
+
+    /// Whether the receiver of a `.class` call is a construct the reference
+    /// types as a non-nil value while the port leaves it untyped
+    /// (rigor-rs#1311): regexp/proc literals, `__FILE__`, `binding`,
+    /// `method(...)`, an anonymous `Struct`/`Data`/`Class` instance, or an
+    /// ivar whose class-level writes the reach index proves precise.
+    fn class_receiver_known_non_nil(&self, ast: &LoweredAst, receiver: NodeId) -> bool {
+        match ast.get(receiver) {
+            Node::RegexpLit { .. } | Node::Lambda { .. } => true,
+            Node::Other { span, jump: None } => ast.is_source_file(*span),
+            Node::VariableRead { name, span } if crate::def_local_marks::is_ivar(name) => {
+                self.ivar_reach_is_typed(ast, name, *span)
+            }
+            Node::Call { receiver: None, method, args, block_body, .. } if block_body.is_empty() => {
+                match method.as_str() {
+                    "binding" => {
+                        args.is_empty()
+                            && !self.source.project_defines_method_name("binding")
+                    }
+                    "method" => {
+                        args.len() == 1
+                            && !self.source.project_defines_method_name("method")
+                    }
+                    _ => false,
+                }
+            }
+            Node::Call { receiver: Some(inner), method, .. } if method == "new" => {
+                matches!(
+                    ast.get(*inner),
+                    Node::Call { receiver: Some(base), method: inner_method, .. }
+                        if matches!(inner_method.as_str(), "new" | "define")
+                            && matches!(
+                                ast.get(*base),
+                                Node::ConstantRead { name, dynamic_base: false, .. }
+                                    if matches!(name.as_str(), "Struct" | "Data" | "Class")
+                            )
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// The class name RBS dispatch reads off a receiver, unwrapping a
+    /// `Dynamic` static facet the way the reference's `receiver_descriptor`
+    /// does (`rbs_dispatch.rb:530`: `when Type::Dynamic then
+    /// facet_descriptor(receiver.static_facet)`). `Dynamic[top]` still
+    /// resolves to `None`; `CoreIndex::class_name_of` itself stays
+    /// Dynamic-blind for the rule-side witnesses, as the reference's
+    /// `concrete_class_name` also declines a `Dynamic`.
+    fn dispatch_class_name(&self, interner: &Interner, ty: TypeId) -> Option<&'static str> {
         match interner.get(ty) {
+            Type::Dynamic(facet) => self.dispatch_class_name(interner, *facet),
+            _ => self.index.class_name_of(interner, ty),
+        }
+    }
+
+    /// rigor-rs#1347: whether the receiver type's definition failed to build
+    /// on the reference, so a `nil?` call reads `Dynamic[top]` there instead
+    /// of folding to a `Constant[bool]`. A `nil` literal is exempt: the
+    /// reference's `NIL_UNARY` constant fold answers `nil.nil?` even when
+    /// `NilClass` fails to build.
+    fn receiver_type_build_failed(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Constant(Scalar::Nil) => false,
+            Type::Constant(scalar) => {
+                self.index.instance_receiver_failed(folding::scalar_class(scalar))
+            }
+            Type::Nominal { class, .. } => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))
+                .is_some_and(|name| self.index.instance_receiver_failed(name)),
+            Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
+            Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
+            Type::IntegerRange { .. } => self.index.instance_receiver_failed("Range"),
+            Type::Singleton(class) => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))
+                .is_some_and(|name| self.index.singleton_receiver_failed(name)),
+            Type::Union(members) => members
+                .iter()
+                .any(|&member| self.receiver_type_build_failed(member, interner)),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.receiver_type_build_failed(*base, interner)
+            }
+            _ => false,
+        }
+    }
+
+    fn nil_question_answer(&self, ty: TypeId, interner: &Interner) -> Option<bool> {
+        if self.receiver_type_build_failed(ty, interner) {
+            return None;
+        }
+        match interner.get(ty) {
+            Type::Refined { refinement, .. }
+                if *refinement == RefinementId::RBS_TRUTHY =>
+            {
+                Some(false)
+            }
+            Type::Refined { refinement, .. }
+                if *refinement == RefinementId::RBS_FALSEY =>
+            {
+                Some(true)
+            }
             Type::Constant(Scalar::Nil) => Some(true),
             Type::Constant(_) => Some(false),
             Type::Nominal { class, .. } => {
@@ -2678,6 +3117,14 @@ impl<'i> Typer<'i> {
             Type::Refined { base, .. } | Type::Difference { base, .. } => {
                 self.nil_question_answer(*base, interner)
             }
+            // A `Dynamic` facet dispatches `nil?` through its facet class
+            // (`Dynamic[Class]` → `Class` → `false`), matching the reference's
+            // `receiver_descriptor` unwrap. A union facet has no single
+            // descriptor there, so the predicate stays unknown.
+            Type::Dynamic(facet) => match interner.get(*facet) {
+                Type::Union(_) | Type::Top | Type::Bottom => None,
+                _ => self.nil_question_answer(*facet, interner),
+            },
             _ => None,
         }
     }
@@ -2778,6 +3225,19 @@ fn literal_string_compatible(ty: TypeId, interner: &Interner) -> bool {
     }
 }
 
+/// Outcome of folding a `Constant<Range>` union through the reference's
+/// generic `ConstantFolding` set path.
+enum ConstantRangeUnionFold {
+    /// The deduped results fit the reference's `UNION_FOLD_OUTPUT_LIMIT`.
+    Folded(TypeId),
+    /// The result set exceeded the output cap; the reference declines the
+    /// fold and lets `RbsDispatch` distribute over the union members.
+    Capped,
+    /// The method is not a `RANGE_CATALOG` leaf for this path, a member's
+    /// fold declined, or no member produced a foldable result.
+    NotApplicable,
+}
+
 impl crate::Typer<'_> {
     /// Whether `ty` is a single `Constant<Range>` or a union whose every
     /// member is one (rigor-rs#1259).
@@ -2797,23 +3257,27 @@ impl crate::Typer<'_> {
     /// Fold a union of `Constant<Range>` members through the reference's
     /// generic `ConstantFolding` set path (`try_fold_unary_set`): each member
     /// runs the `RANGE_CATALOG` leaf `fold_range_catalog_unary`, and the
-    /// successful results union (deduping identical results, dropping a member
-    /// whose fold declines). `None` when the method is not a catalog leaf for
-    /// Range or the result is an oversized String (which declines the whole
-    /// fold upstream).
+    /// successful results are deduped by value and capped at the reference's
+    /// `UNION_FOLD_OUTPUT_LIMIT` (8) distinct results. Past the cap the fold
+    /// declines (`Capped`) so the caller can run the `RbsDispatch` fallback —
+    /// never an uncapped union of constants (rigor-rs#1273). Widened results
+    /// (`WidenedResult`) are kept out of the cap and unioned by class name,
+    /// matching `build_constant_type`.
     fn fold_constant_range_union(
         &self,
         members: &[TypeId],
         method: &str,
         interner: &mut Interner,
-    ) -> Option<TypeId> {
+    ) -> ConstantRangeUnionFold {
+        const UNION_FOLD_OUTPUT_LIMIT: usize = 8;
         if !folding::range_catalog_unary_allowed(method) {
-            return None;
+            return ConstantRangeUnionFold::NotApplicable;
         }
-        let mut results: Vec<TypeId> = Vec::new();
+        let mut scalars: Vec<Scalar> = Vec::new();
+        let mut widened: Vec<&'static str> = Vec::new();
         for &member in members {
             let Type::Constant(Scalar::Range(range)) = interner.get(member).clone() else {
-                return None;
+                return ConstantRangeUnionFold::NotApplicable;
             };
             // `None` — this member's fold was skipped (Ruby raised / result not
             // scalar); a `Declined` outcome is the whole-fold oversized-String
@@ -2823,20 +3287,73 @@ impl crate::Typer<'_> {
             };
             match outcome {
                 folding::FoldOutcome::Value(scalar) => {
-                    results.push(interner.intern(Type::Constant(scalar)));
+                    if !scalars.contains(&scalar) {
+                        scalars.push(scalar);
+                    }
                 }
                 folding::FoldOutcome::Widened(class) => {
-                    results.push(self.nominal_or_untyped(class, interner));
+                    if !widened.contains(&class) {
+                        widened.push(class);
+                    }
                 }
                 folding::FoldOutcome::Declined
                 | folding::FoldOutcome::Tuple(_)
-                | folding::FoldOutcome::Unrepresentable => return None,
+                | folding::FoldOutcome::Unrepresentable => {
+                    return ConstantRangeUnionFold::NotApplicable;
+                }
             }
         }
+        if scalars.is_empty() && widened.is_empty() {
+            return ConstantRangeUnionFold::NotApplicable;
+        }
+        let constants = if scalars.is_empty() {
+            None
+        } else if scalars.len() <= UNION_FOLD_OUTPUT_LIMIT {
+            let ids: Vec<TypeId> = scalars
+                .iter()
+                .map(|scalar| interner.intern(Type::Constant(scalar.clone())))
+                .collect();
+            Some(rigor_types::Algebra::union(interner, &ids))
+        } else {
+            return ConstantRangeUnionFold::Capped;
+        };
+        let mut results: Vec<TypeId> = Vec::new();
+        if let Some(constants) = constants {
+            results.push(constants);
+        }
+        for class in widened {
+            results.push(self.nominal_or_untyped(class, interner));
+        }
         if results.is_empty() {
+            return ConstantRangeUnionFold::NotApplicable;
+        }
+        ConstantRangeUnionFold::Folded(self.union_members(results, interner))
+    }
+
+    /// Reference `RbsDispatch` after the range-union fold exceeds
+    /// `UNION_FOLD_OUTPUT_LIMIT`: each `Constant<Range>` member erases to the
+    /// `Range` class with no receiver type arguments, so the method's declared
+    /// return translates with an unbound `E` erased to `Dynamic[top]` (e.g.
+    /// `to_s` -> `String`, `size` -> `Float | Integer | nil`, `begin`/`end` ->
+    /// `Dynamic[top]`). Only the block-free no-arg overload qualifies,
+    /// mirroring `block_free_enumerator_return`.
+    fn range_union_rbs_fallback(
+        &self,
+        method: &str,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let overloads = self.index.method_overloads("Range", method)?;
+        let mut block_free = overloads.iter().filter(|ov| {
+            !ov.block_required
+                && !ov.has_required_keywords
+                && !ov.has_trailing_positionals
+                && ov.required_positionals.is_empty()
+        });
+        let ov = block_free.next()?;
+        if block_free.next().is_some() {
             return None;
         }
-        Some(rigor_types::Algebra::union(interner, &results))
+        self.translate_retained_return(&ov.return_type, "Range", interner)
     }
 
     /// A block-free `Range` call whose unique matching overload returns an
@@ -2928,7 +3445,9 @@ impl crate::Typer<'_> {
                 }
                 _ => None,
             },
-            RetainedParamType::Alias(_, _) | RetainedParamType::Interface(_, _) => None,
+            RetainedParamType::Alias(_, _)
+            | RetainedParamType::Interface(_, _)
+            | RetainedParamType::Intersection(_) => None,
         }
     }
 

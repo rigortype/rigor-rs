@@ -1,0 +1,89 @@
+{
+  "fixture": "harness/corpus/190_namespaced_core_twin_return.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 15,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 29,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork_tuple' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 33,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork_block' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 37,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork_bf' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 41,
+      "column": 9,
+      "severity": "error",
+      "message": "undefined method `zork_str' for \"x\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 45,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork_obj' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 48,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork_cmp' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 52,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zork_arity' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 56,
+      "column": 14,
+      "severity": "error",
+      "message": "undefined method `nope' for \"ABC\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 57,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `nope' for \"1\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 58,
+      "column": 19,
+      "severity": "error",
+      "message": "undefined method `nope' for [1]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 61,
+      "column": 24,
+      "severity": "error",
+      "message": "undefined method `nope' for Integer"
+    }
+  ]
+}

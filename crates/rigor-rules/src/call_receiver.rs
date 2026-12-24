@@ -35,7 +35,7 @@ const METACLASS_ARMS: &[&str] = &["Class", "Module"];
 /// `Module.frobnicate` — SINGLETON reads of the two constants — are silent on the
 /// oracle and were rigor-rs false positives (rows x3/x4 of
 /// `docs/notes/20260909-repin-v038-rules-families.md`).
-fn unenumerable_metaclass_receiver(class_name: &str) -> bool {
+pub(crate) fn unenumerable_metaclass_receiver(class_name: &str) -> bool {
     METACLASS_ARMS.contains(&class_name.strip_prefix("::").unwrap_or(class_name))
 }
 

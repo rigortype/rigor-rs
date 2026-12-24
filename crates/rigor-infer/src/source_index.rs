@@ -181,6 +181,9 @@ pub(crate) struct FoldSite<'a> {
     tail: &'a FoldTail,
     has_explicit_return: bool,
     arity: (usize, usize),
+    /// Index of the declaring file in the merge's `files` slice.
+    file: usize,
+    from_singleton_class: bool,
 }
 
 /// The merged def table Pass 4b folds: `(qualified owner, method, kind) -> every
@@ -245,6 +248,17 @@ struct OverrideClass {
     /// silencer (no positive inference reads it).
     refines: Vec<Refinement>,
 }
+
+/// The memoised singleton-chain table: `(root class/module, hooks_first)` to
+/// its lazily built chain. See the `singleton_chains` field.
+type SingletonChainCache = std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (String, bool),
+            Option<std::sync::Arc<resolution_chain::SingletonChain>>,
+        >,
+    >,
+>;
 
 /// One harvested constant value: `(defining namespace segments, the
 /// [`FileKey`] of the ASSIGNING file, the value)`. The file key is slice A's
@@ -394,6 +408,10 @@ pub(crate) struct HarvestedFoldDef {
     /// The site's parameter list, for rigor-rs#202's explicit-receiver
     /// binding test ([`crate::dead::call_binds_param_shape`]).
     params: rigor_parse::ParamShape,
+    /// Whether the site was written inside a `class << ...` body (the
+    /// reference files those as possible/contested rather than a plain
+    /// same-file redefinition).
+    from_singleton_class: bool,
 }
 
 /// One file's slice of the def-attribution tables — the reference's per-file
@@ -455,6 +473,12 @@ pub struct Harvest {
     /// qualified owner (`define_method`/`attr_*`/module-attr/`alias_method`)
     /// ⇒ `discovered_methods` after the merge's `subtract_def_methods`.
     macro_methods: HashMap<String, HashSet<String>>,
+    /// rigor-rs#1325 — qualified owners whose `Struct.new` / `Data.define`
+    /// factory declares a closed literal member layout (the reference's
+    /// `struct_member_layouts` / `data_member_layouts` tables). Read by
+    /// `rbs_instance_answer_for` to decline the `Object` fallback on an
+    /// explicit receiver of a member carrier.
+    meta_member_layouts: HashSet<String>,
     /// Pass 1d, subtraction set: instance-kind names carrying a `def` node
     /// (incl. `alias`-of-def names) ⇒ the names the merge removes from the
     /// cross-file `discovered_methods` (`subtract_def_methods`: a cross-file
@@ -518,10 +542,20 @@ pub struct Harvest {
     discovered_decls: Vec<String>,
     /// Pass 4a, in walk order.
     fold_defs: Vec<HarvestedFoldDef>,
+    /// Every `def` node the reference's `discovered_def_nodes` /
+    /// `discovered_singleton_def_nodes` files (`(owner, method, kind)`),
+    /// including indirect/conditional defs the direct fold walk skips — the
+    /// overridable-method degrade's definer candidates.
+    def_node_candidates: Vec<(String, String, DefKind)>,
     /// rigor-rs#446 — the file holds a `refine` in a context the census
     /// could not charge to a module (`refine_walk::scan_refinements`'s
     /// `global_wildcard`) ⇒ [`SourceIndex::refinement_wildcard`].
     targets_wildcard: bool,
+    /// The file's declaration-site header nestings
+    /// (`const_resolver::HeaderNestings`): the cref each ancestor spelling a
+    /// class's site wrote resolves in, used by `resolve_override_ancestor`
+    /// (reference `ancestor_name_candidates` / `discovered_header_nestings`).
+    header_nestings: crate::const_resolver::HeaderNestings,
 }
 
 /// The per-run source-class index + instance-class registry. Built once per file.
@@ -568,6 +602,10 @@ pub struct SourceIndex {
     /// two (a tail is either param-rooted or not). Same cross-file NAME keying and
     /// the same reopen-disagreement decline apply.
     param_bound_returns: HashMap<(String, String), ParamBoundReturn>,
+    /// Per-file declaration header nestings merged project-wide
+    /// (reference `discovered_header_nestings`): the cref each class's
+    /// ancestor spelling was written in.
+    header_nestings: crate::const_resolver::HeaderNestings,
     /// ADR-35 slice 1: the lexically-qualified override index for
     /// `def.override-visibility-reduced` (see [`OverrideClass`]). Keyed by FULL
     /// qualified name to avoid the last-component name-collision merge.
@@ -603,6 +641,14 @@ pub struct SourceIndex {
     /// (silent). Keyed by NAME (cross-file safe). SEPARATE from `method_returns`
     /// (which widens to Nominal and drops the value pin).
     literal_returns: HashMap<(String, String, DefKind), Scalar>,
+    /// The `(owner, method, kind)` -> accepted positional arity range of the
+    /// site that supplied the folded value. A literal fold adopts a call only
+    /// where that site can bind its arguments (the reference's
+    /// `bind_params_from_call_types` declines a missing required argument).
+    fold_arities: HashMap<(String, String, DefKind), (usize, usize)>,
+    /// The file index of the non-declining site that supplied each folded
+    /// value (used to judge later-file possible singleton redefinitions).
+    fold_value_files: HashMap<(String, String, DefKind), usize>,
     /// rigor-rs#202: the tier-4b `(class, method)` keys (`method_returns` and
     /// `param_bound_returns`) a RELATED project class or module overrides
     /// (`overridden_in_project`). The reference's `try_user_method_inference`
@@ -794,6 +840,13 @@ pub struct SourceIndex {
     /// port's consumers only ever ask `:instance`) — they live in
     /// [`Self::singleton_methods`] instead.
     discovered_methods: HashMap<String, HashSet<String>>,
+    /// rigor-rs#1325 — qualified owners with a closed literal `Struct.new` /
+    /// `Data.define` member layout (`class Foo < Struct.new(:a)`,
+    /// `Foo = Data.define(:a)`). On the reference those classes' instances are
+    /// member carriers (`StructInstance` / `DataInstance`), which
+    /// `try_user_class_fallback` does not route through `Object`, so an
+    /// explicit receiver of one has no `Object` RBS fallback.
+    meta_member_layouts: HashSet<String>,
     /// The `:singleton`-kind existence table the instance tables deliberately
     /// keep out (the reference's `record_def_method` stamps these names and
     /// `discovered_method?(kind: :singleton)` reads them): `def self.x`, a
@@ -918,6 +971,12 @@ pub struct SourceIndex {
     /// fingerprint — it holds no harvest content, only a derived view of
     /// fields the fingerprint already covers.
     object_mixins: std::sync::OnceLock<resolution_chain::ObjectMixins>,
+    /// Memoised singleton chains keyed by the root class/module name and
+    /// whether hooks come first (the reference memoises `ResolutionChain` the
+    /// same way; both orders are cached so the hook-order split does not
+    /// rebuild the chain per call, rigor-rs#1318 finding 3). A pure function
+    /// of the frozen discovery tables; built lazily and never mutated after.
+    singleton_chains: SingletonChainCache,
 }
 
 /// ADR-0023 tier-4b call-site param-binding descriptor (see

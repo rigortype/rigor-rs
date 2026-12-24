@@ -29,7 +29,11 @@
 //! wildcard row — the census' own direction, and `check`'s safe side
 //! (declining more, never less).
 
-use rigor_parse::ast::{LoweredAst, Node, NodeId, Span};
+use std::collections::HashSet;
+
+use rigor_parse::ast::{
+    LoweredAst, Node, NodeId, RefineOnlyDefReceiver, RefineOnlyKind, RefineOnlyScope, Span,
+};
 
 use super::Refinement;
 
@@ -49,24 +53,45 @@ pub struct RefineScan {
     pub block_regions: Vec<(Span, Option<String>)>,
 }
 
-/// The walk's `self` context — a subset of `RefineSelf`'s context record.
+/// The wildcard owner name (`RefineCensus.wildcard` / `REFINEMENT_WILDCARD`).
+const WILDCARD: &str = "*";
+
+/// The walk's `self` context — the port of `RefineSelf::Context`'s relevant
+/// fields. `census` is the port's walk state: calls inside a `def` body (or a
+/// refine body) are charged by the reference's `census_scan` rather than the
+/// module-body `walk_methods_and_def_nodes` (the two differ for a refine call
+/// without a literal block).
 #[derive(Clone)]
-enum Ctx {
+struct Ctx {
+    kind: CtxKind,
+    census: bool,
+    /// The reference's `census_scan(..., refine_body: true)` flag: inside a
+    /// canonical refine body a nested `refine` call is `:nested` (no row)
+    /// rather than a targets-wildcard (rigor-rs#1356).
+    refine_body: bool,
+}
+
+#[derive(Clone)]
+enum CtxKind {
     /// File top level (`MAIN`): a `refine` here records under `""`.
     Top,
-    /// A module's own context — its body, `def self.x`, a `def` inside its
-    /// `class << self`, or a keeps-self block under any of those: real
-    /// `T -> names` rows for `name`.
+    /// A module's own body context — `here` is the module, its instance side
+    /// is the wildcard: a `refine` here records real `T -> names` rows for
+    /// the module when not inside a method body.
     Named(String),
+    /// A named module's own singleton method body (`def self.x`, a `def`
+    /// inside its `class << self`, or a keeps-self block under either):
+    /// `here` is the module, `own_method` true, `deferred` true.
+    NamedMethod(String),
     /// A context charged to `name` whose target the census cannot read:
-    /// `def M.x` or a `define_singleton_method` block under it — the
-    /// `{*:{*:[name]}}` row.
+    /// `def M.x`, a `define_singleton_method` block, or `define_method` in a
+    /// module's `class << self` — the `{*:{*:[name]}}` row.
     WildNamed(String),
     /// A `class << self` body of `name` — `self` is the class object: a
     /// `refine` here is a DSL (records nothing), but its `def`s are the
     /// module's own methods.
     Singleton(String),
-    /// The wildcard context: `{*:{*:[*]}}`.
+    /// The wildcard context (`here` and `literal` the wildcard).
     Wild,
     /// A class's own context — `class`, `Class.new`, `Struct.new`,
     /// `Data.define` bodies: a `refine` is a DSL, nothing (its `self` is a
@@ -76,11 +101,47 @@ enum Ctx {
     /// charge.
     Classy,
     /// A class context whose INSTANCE side is the wildcard — a
-    /// `class << x` body or a `class X < Module` body: a `refine` directly
-    /// here is still the DSL (nothing), but the methods inside run on an
-    /// object the walk cannot name, so a `refine` in them charges the
-    /// global wildcard.
+    /// `class X < Module` body: a `refine` directly here is still the DSL
+    /// (nothing), but the methods inside run on an object the walk cannot
+    /// name, so a `refine` in them charges the global wildcard.
     ClassyWild,
+    /// A `class << <non-self>` body (or `class << self` under a wildcard
+    /// context): `here` is the class, `literal` the wildcard, instance side
+    /// the wildcard.
+    SingletonWild,
+    /// A top-level `class << self` body: `here` is the class, `literal` and
+    /// instance side `MAIN`.
+    SingletonTop,
+    /// The refinement itself (`RefineSelf::REFINEMENT`): a `refine` call or
+    /// `:refine` literal here is `:nested` (no row). Entered by a `def self.x`
+    /// inside a refine body.
+    Refinement,
+}
+
+impl Ctx {
+    fn new(kind: CtxKind) -> Self {
+        Self {
+            kind,
+            census: false,
+            refine_body: false,
+        }
+    }
+
+    fn at(kind: CtxKind, census: bool) -> Self {
+        Self {
+            kind,
+            census,
+            refine_body: false,
+        }
+    }
+
+    fn with_refine_body(kind: CtxKind, census: bool, refine_body: bool) -> Self {
+        Self {
+            kind,
+            census,
+            refine_body,
+        }
+    }
 }
 
 /// `RefineSelf::CORE_ITERATORS` — the core iteration methods whose block
@@ -113,6 +174,26 @@ const EVAL_BLOCK_CALLS: &[&str] = &[
     "instance_exec",
 ];
 
+/// `RefineCensus::SEND_CALLS`.
+const SEND_CALLS: &[&str] = &["send", "__send__", "public_send"];
+
+/// `RefineCensus::NAMING_CALLS` — the other calls whose String argument may
+/// hold `refine` as a method name.
+const NAMING_CALLS: &[&str] = &[
+    "method",
+    "public_method",
+    "singleton_method",
+    "instance_method",
+    "public_instance_method",
+    "define_method",
+    "define_singleton_method",
+    "alias_method",
+];
+
+/// `ScopeIndexer::COMPARISON_OPERATORS` — a `:refine` symbol compared is
+/// inert data, never a method name a call runs.
+const COMPARISON_OPERATORS: &[&str] = &["==", "!=", "==="];
+
 /// Scan `ast` for every `refine` call's census row and block region.
 pub fn scan_refinements(ast: &LoweredAst) -> RefineScan {
     let mut scan = RefineScan {
@@ -121,7 +202,15 @@ pub fn scan_refinements(ast: &LoweredAst) -> RefineScan {
         block_regions: Vec::new(),
     };
     let mut prefix: Vec<String> = Vec::new();
-    walk(ast, ast.root(), &Ctx::Top, &mut prefix, &mut scan);
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    walk(
+        ast,
+        ast.root(),
+        &Ctx::new(CtxKind::Top),
+        &mut prefix,
+        &mut scan,
+        &mut seen,
+    );
     scan
 }
 
@@ -131,54 +220,56 @@ fn walk(
     ctx: &Ctx,
     prefix: &mut Vec<String>,
     scan: &mut RefineScan,
+    seen: &mut HashSet<NodeId>,
 ) {
     match ast.get(id) {
         Node::Program { body, .. } | Node::Statements { body, .. } => {
             for &child in body {
-                walk(ast, child, ctx, prefix, scan);
+                walk(ast, child, ctx, prefix, scan, seen);
             }
         }
         Node::ModuleDef { name, body, .. } => {
             if name.is_empty() {
-                // An un-nameable module: the census charges it by position
-                // only where a `Module.new` write names it — nowhere else —
-                // so a `refine` inside declines to the wildcard.
+                let inner = Ctx::at(CtxKind::Wild, ctx.census);
                 for &child in body {
-                    walk(ast, child, &Ctx::Wild, prefix, scan);
+                    walk(ast, child, &inner, prefix, scan, seen);
                 }
                 return;
             }
             let qualified = qualify_ctx(prefix, name);
             prefix.push(name.clone());
+            let inner = Ctx::at(CtxKind::Named(qualified), ctx.census);
             for &child in body {
-                walk(ast, child, &Ctx::Named(qualified.clone()), prefix, scan);
+                walk(ast, child, &inner, prefix, scan, seen);
             }
             prefix.pop();
         }
         Node::ClassDef {
             name,
             body,
-            superclass_path,
+            module_superclass,
+            superclass_expr,
             ..
         } => {
+            // A superclass expression runs where the `class` keyword is, and
+            // the reference census scans it with the parent context
+            // (rigor-rs#1356).
+            if let Some(sc) = superclass_expr {
+                let sc_ctx = Ctx::with_refine_body(ctx.kind.clone(), true, false);
+                walk(ast, *sc, &sc_ctx, prefix, scan, seen);
+            }
             let pushed = !name.is_empty();
             if pushed {
                 prefix.push(name.clone());
             }
-            // `class_body(module_subclass)`: a plain class's instance side
-            // is {CLASS} — a `refine` in its methods is the class's own DSL
-            // and records nothing; a `Module` subclass's instances are
-            // modules the walk cannot name, so its methods charge the
-            // global wildcard (only the bare/`::`-rooted `Module`
-            // superclass counts — `M::Module` does not).
-            let class_ctx =
-                if superclass_path.as_deref() == Some("Module") {
-                    Ctx::ClassyWild
-                } else {
-                    Ctx::Classy
-                };
+            let kind = if *module_superclass {
+                CtxKind::ClassyWild
+            } else {
+                CtxKind::Classy
+            };
+            let inner = Ctx::at(kind, ctx.census);
             for &child in body {
-                walk(ast, child, &class_ctx, prefix, scan);
+                walk(ast, child, &inner, prefix, scan, seen);
             }
             if pushed {
                 prefix.pop();
@@ -190,259 +281,962 @@ fn walk(
             body,
             ..
         } => {
-            // `class << self` keeps the module's name for the `def`s it
-            // holds (the reference's `runs_on` is the parent's singleton
-            // side: the module under a module body, {CLASS} under a class
-            // body, {MAIN} at the top level, the wildcard under a wildcard
-            // context). A `class << x` body runs on whatever `x` is — the
-            // walk cannot name it, so its methods charge the global
-            // wildcard, while a `refine` directly here is still the class's
-            // own DSL.
+            // The `class << expr` operand runs in the enclosing context.
+            if let Some(op) = singleton_operand {
+                let op_ctx = Ctx::with_refine_body(ctx.kind.clone(), ctx.census, false);
+                walk(ast, *op, &op_ctx, prefix, scan, seen);
+            }
             let self_op = matches!(
                 singleton_operand.map(|op| ast.get(op)),
                 Some(Node::SelfExpr { .. })
+                    | Some(Node::RefineOnly {
+                        kind: RefineOnlyKind::SelfExpr,
+                        ..
+                    })
             );
-            let inner = match ctx {
-                Ctx::Named(owner) if self_op => Ctx::Singleton(owner.clone()),
-                Ctx::Classy | Ctx::ClassyWild | Ctx::Singleton(_) if self_op => Ctx::Classy,
-                Ctx::Top if self_op => Ctx::Top,
-                Ctx::Wild | Ctx::WildNamed(_) if self_op => ctx.clone(),
-                _ => Ctx::ClassyWild,
+            let inner_kind = if !self_op {
+                CtxKind::SingletonWild
+            } else {
+                match &ctx.kind {
+                    CtxKind::Named(owner) => CtxKind::Singleton(owner.clone()),
+                    CtxKind::Classy
+                    | CtxKind::ClassyWild
+                    | CtxKind::Singleton(_)
+                    | CtxKind::SingletonWild
+                    | CtxKind::SingletonTop => CtxKind::Classy,
+                    CtxKind::Top => CtxKind::SingletonTop,
+                    CtxKind::Wild
+                    | CtxKind::WildNamed(_)
+                    | CtxKind::Refinement => CtxKind::SingletonWild,
+                    CtxKind::NamedMethod(_) => CtxKind::SingletonWild,
+                }
             };
+            let inner = Ctx::at(inner_kind, ctx.census);
             for &child in body {
-                walk(ast, child, &inner, prefix, scan);
+                walk(ast, child, &inner, prefix, scan, seen);
             }
         }
         Node::Definition {
-            name: Some(_), body, ..
+            name: Some(_),
+            body,
+            param_defaults,
+            ..
         } => {
-            // An instance `def`: its context's `here` is the parent's
-            // INSTANCE side — the module's own method only inside its
-            // `class << self` (the module), a class or one of its
-            // instances inside a class body ({CLASS} — the refine there is
-            // the class's own DSL and records nothing, #1689), and
-            // whatever object extends the owner anywhere else (the
-            // wildcard).
-            let inner = match ctx {
-                Ctx::Singleton(owner) => Ctx::Named(owner.clone()),
-                Ctx::Classy => Ctx::Classy,
-                Ctx::ClassyWild => Ctx::Wild,
-                _ => Ctx::Wild,
+            let inner_kind = match &ctx.kind {
+                CtxKind::Singleton(owner) if !ctx.refine_body => {
+                    CtxKind::NamedMethod(owner.clone())
+                }
+                CtxKind::Classy => CtxKind::Classy,
+                CtxKind::SingletonTop => CtxKind::Top,
+                _ => CtxKind::Wild,
             };
+            let inner = Ctx::at(inner_kind, true);
+            for &d in param_defaults {
+                walk(ast, d, &inner, prefix, scan, seen);
+            }
             for &child in body {
-                walk(ast, child, &inner, prefix, scan);
+                walk(ast, child, &inner, prefix, scan, seen);
             }
         }
         Node::Definition {
             singleton_name: Some(_),
             body,
+            param_defaults,
             ..
         } => {
-            // `def self.x`: the module's own method only inside the
-            // module's own context — `lexical_self_receiver?` asks
-            // `here.is_a?(String)`, which the singleton-class context
-            // (`CLASS`) and every non-module context fail. A class body's
-            // singleton side is {CLASS}, the top level's {MAIN}: a refine
-            // in such a method is the DSL / records nothing a `using`
-            // reaches; only the wildcard contexts keep charging.
-            let inner = match ctx {
-                Ctx::Named(owner) => Ctx::Named(owner.clone()),
-                Ctx::Singleton(_) | Ctx::Classy | Ctx::ClassyWild => Ctx::Classy,
-                Ctx::Top => Ctx::Top,
-                _ => Ctx::Wild,
+            let inner_kind = match &ctx.kind {
+                CtxKind::Named(_)
+                | CtxKind::NamedMethod(_)
+                | CtxKind::WildNamed(_)
+                    if ctx.refine_body =>
+                {
+                    CtxKind::Refinement
+                }
+                CtxKind::Named(owner) => CtxKind::NamedMethod(owner.clone()),
+                CtxKind::Singleton(_)
+                | CtxKind::Classy
+                | CtxKind::ClassyWild
+                | CtxKind::SingletonWild
+                | CtxKind::SingletonTop => CtxKind::Classy,
+                CtxKind::Top => CtxKind::Top,
+                CtxKind::Refinement => CtxKind::Refinement,
+                _ => CtxKind::Wild,
             };
+            let inner = Ctx::at(inner_kind, true);
+            for &d in param_defaults {
+                walk(ast, d, &inner, prefix, scan, seen);
+            }
             for &child in body {
-                walk(ast, child, &inner, prefix, scan);
+                walk(ast, child, &inner, prefix, scan, seen);
             }
         }
         Node::Definition {
             receiver_def_name: Some(_),
             def_receiver_path,
             body,
+            param_defaults,
             ..
         } => {
-            // `def <Const>.x`: a `def M.x` inside `module M` (matched on
-            // the last segment, as `lexical_self_receiver?` does) is
-            // charged to the module but not the module's own — the
-            // targets-wildcard row. Any other receiver, and every
-            // non-module context, is the global wildcard.
-            let inner = match (ctx, def_receiver_path) {
-                (Ctx::Named(owner), Some(path))
-                    if !path.contains("::")
-                        && owner.rsplit("::").next() == Some(path.as_str()) =>
-                {
-                    Ctx::WildNamed(owner.clone())
-                }
-                _ => Ctx::Wild,
+            let matches_owner = |owner: &str| {
+                def_receiver_path.as_deref().is_some_and(|path| {
+                    !path.contains("::") && owner.rsplit("::").next() == Some(path)
+                })
             };
+            let inner_kind = if ctx.refine_body {
+                match &ctx.kind {
+                    CtxKind::Named(owner)
+                    | CtxKind::NamedMethod(owner)
+                    | CtxKind::WildNamed(owner)
+                        if matches_owner(owner) =>
+                    {
+                        CtxKind::Refinement
+                    }
+                    _ => CtxKind::Wild,
+                }
+            } else {
+                match &ctx.kind {
+                    CtxKind::Named(owner) if matches_owner(owner) => {
+                        CtxKind::WildNamed(owner.clone())
+                    }
+                    _ => CtxKind::Wild,
+                }
+            };
+            let inner = Ctx::at(inner_kind, true);
+            for &d in param_defaults {
+                walk(ast, d, &inner, prefix, scan, seen);
+            }
             for &child in body {
-                walk(ast, child, &inner, prefix, scan);
+                walk(ast, child, &inner, prefix, scan, seen);
             }
         }
-        Node::Lambda { body, .. } => {
-            for &child in body {
-                walk(ast, child, &Ctx::Wild, prefix, scan);
-            }
-        }
-        Node::Call {
-            receiver,
-            method,
-            args,
-            block_span,
-            block_body,
+        Node::Lambda {
+            body,
+            param_defaults,
             ..
         } => {
-            let self_call = matches!(
-                receiver.map(|r| ast.get(r)),
-                None | Some(Node::SelfExpr { .. })
-            );
-
-            // `refine(T) { … }` — the census row plus the block's
-            // activation region. Any `refine`-named call with a block on a
-            // self receiver counts (`refine_call?`); a non-constant or
-            // missing target leaves the class-wildcard.
-            if method == "refine" && self_call && block_span.is_some() {
-                let span = block_span.unwrap();
-                match ctx {
-                    Ctx::Named(owner) => {
-                        // `refine_target` reads exactly one argument — any
-                        // other arity, or a non-constant, is the
-                        // class-wildcard row.
-                        let target = if args.len() == 1 {
-                            args.first().and_then(|a| match ast.get(*a) {
-                                Node::ConstantRead { name, .. } => {
-                                    Some(name.trim_start_matches(':').to_string())
-                                }
-                                _ => None,
-                            })
-                        } else {
-                            None
-                        };
-                        let (names, names_wildcard) =
-                            refine_body_names(ast, block_body, scan);
-                        scan.rows.push((
-                            owner.clone(),
-                            Refinement {
-                                target,
-                                names,
-                                names_wildcard,
-                            },
-                        ));
-                        scan.block_regions.push((span, Some(owner.clone())));
-                    }
-                    Ctx::WildNamed(owner) => {
-                        scan.rows.push((
-                            owner.clone(),
-                            Refinement {
-                                target: None,
-                                names: Vec::new(),
-                                names_wildcard: true,
-                            },
-                        ));
-                        scan.block_regions.push((span, Some(owner.clone())));
-                        // The block's own subtree only yields nested
-                        // `refine` regions — its statements record no row.
-                        collect_nested_refine_regions(ast, block_body, scan);
-                    }
-                    Ctx::Wild | Ctx::Top => {
-                        // `Ctx::Wild` records the `{*:{*:[*]}}` row; `Top`
-                        // records under `""`, which no `using` activates.
-                        // Both put a wildcard-named — opaque — activation
-                        // in effect over the block.
-                        if matches!(ctx, Ctx::Wild) {
-                            scan.global_wildcard = true;
-                        }
-                        scan.block_regions.push((span, None));
-                        collect_nested_refine_regions(ast, block_body, scan);
-                    }
-                    Ctx::Singleton(_) | Ctx::Classy | Ctx::ClassyWild => {
-                        // The class's own `refine` DSL: nothing records,
-                        // nothing activates. A `refine` nested in the
-                        // block still gets its own wildcard region.
-                        collect_nested_refine_regions(ast, block_body, scan);
-                    }
-                }
-                // The block's contents are never walked as the parent's
-                // context — inside it `self` is the refinement itself.
-            } else {
-                // Receiver and argument expressions are evaluated in the
-                // current context; a block runs under its own context.
-                if let Some(recv) = receiver {
-                    walk(ast, *recv, ctx, prefix, scan);
-                }
-                for &arg in args {
-                    walk(ast, arg, ctx, prefix, scan);
-                }
-                if block_span.is_some() {
-                    let block_ctx = block_context(ast, *receiver, method, ctx);
-                    for &child in block_body {
-                        walk(ast, child, &block_ctx, prefix, scan);
-                    }
-                }
+            let inner = Ctx::with_refine_body(CtxKind::Wild, ctx.census, ctx.refine_body);
+            for &d in param_defaults {
+                walk(ast, d, &inner, prefix, scan, seen);
+            }
+            for &child in body {
+                walk(ast, child, &inner, prefix, scan, seen);
             }
         }
-        // Every other node keeps the current context and is descended by
-        // its lowered children — `if`/`case`/`begin`/`loop`/`rescue` arms,
-        // writes, interpolations, ranges and so on.
+        Node::Call { .. } => {
+            if let Some(parts) = call_parts(ast, id) {
+                walk_call(ast, &parts, ctx, prefix, scan, seen);
+            }
+        }
+        Node::RefineOnly { kind, .. } => match kind {
+            RefineOnlyKind::Symbol { value } => {
+                if value == "refine" && seen.insert(id) {
+                    record_self_literal(scan, ctx);
+                }
+            }
+            RefineOnlyKind::Children { body } => {
+                for &child in body {
+                    walk(ast, child, ctx, prefix, scan, seen);
+                }
+            }
+            RefineOnlyKind::Hash {
+                elements,
+                assoc_keys,
+            } => {
+                for &key in assoc_keys {
+                    seen.insert(key);
+                }
+                for &child in elements {
+                    walk(ast, child, ctx, prefix, scan, seen);
+                }
+            }
+            RefineOnlyKind::Call { .. } => {
+                if let Some(parts) = call_parts(ast, id) {
+                    walk_call(ast, &parts, ctx, prefix, scan, seen);
+                }
+            }
+            RefineOnlyKind::Scope {
+                scope,
+                operand,
+                body,
+                param_defaults,
+            } => {
+                walk_refine_only_scope(
+                    ast,
+                    scope,
+                    *operand,
+                    body,
+                    param_defaults,
+                    ctx,
+                    prefix,
+                    scan,
+                    seen,
+                );
+            }
+            RefineOnlyKind::StringLit { .. }
+            | RefineOnlyKind::InterpolatedString { .. }
+            | RefineOnlyKind::Constant { .. }
+            | RefineOnlyKind::SelfExpr
+            | RefineOnlyKind::Other => {}
+        },
+        Node::HashLit {
+            elements,
+            assoc_keys,
+            ..
+        } => {
+            for &key in assoc_keys {
+                seen.insert(key);
+            }
+            for &child in elements {
+                walk(ast, child, ctx, prefix, scan, seen);
+            }
+        }
+        Node::SymbolLit { value, .. } if value == "refine" => {
+            if seen.insert(id) {
+                record_self_literal(scan, ctx);
+            }
+        }
         other => {
             let mut kids = Vec::new();
             child_ids(other, &mut kids);
             for child in kids {
-                walk(ast, child, ctx, prefix, scan);
+                walk(ast, child, ctx, prefix, scan, seen);
             }
         }
     }
 }
 
+/// The call-shaped fields `walk` reads, shared by `Node::Call` and the
+/// refine-scan-only call under a `defined?` operand.
+struct CallParts<'a> {
+    receiver: Option<NodeId>,
+    method: &'a str,
+    args: &'a [NodeId],
+    has_block: bool,
+    block_span: Option<Span>,
+    block_body: &'a [NodeId],
+    block_param_defaults: &'a [NodeId],
+}
+
+fn call_parts<'a>(ast: &'a LoweredAst, id: NodeId) -> Option<CallParts<'a>> {
+    match ast.get(id) {
+        Node::Call {
+            receiver,
+            method,
+            args,
+            has_block,
+            block_span,
+            block_body,
+            block_param_defaults,
+            ..
+        } => Some(CallParts {
+            receiver: *receiver,
+            method: method.as_str(),
+            args: args.as_slice(),
+            has_block: *has_block,
+            block_span: *block_span,
+            block_body: block_body.as_slice(),
+            block_param_defaults: block_param_defaults.as_slice(),
+        }),
+        Node::RefineOnly {
+            kind:
+                RefineOnlyKind::Call {
+                    receiver,
+                    method,
+                    args,
+                    block_body,
+                    block_param_defaults,
+                    has_block,
+                    block_span,
+                },
+            ..
+        } => Some(CallParts {
+            receiver: *receiver,
+            method: method.as_str(),
+            args: args.as_slice(),
+            has_block: *has_block,
+            block_span: *block_span,
+            block_body: block_body.as_slice(),
+            block_param_defaults: block_param_defaults.as_slice(),
+        }),
+        _ => None,
+    }
+}
+
+fn walk_call(
+    ast: &LoweredAst,
+    p: &CallParts<'_>,
+    ctx: &Ctx,
+    prefix: &mut Vec<String>,
+    scan: &mut RefineScan,
+    seen: &mut HashSet<NodeId>,
+) {
+    scan_call_literals(ast, scan, seen, p, ctx, prefix);
+
+    let self_call = matches!(
+        p.receiver.map(|r| ast.get(r)),
+        None | Some(Node::SelfExpr { .. })
+            | Some(Node::RefineOnly {
+                kind: RefineOnlyKind::SelfExpr,
+                ..
+            })
+    );
+
+    if p.method == "refine" && self_call && p.block_span.is_some() {
+        let span = p.block_span.unwrap();
+        walk_refine_literal_block(ast, p, span, ctx, prefix, scan, seen);
+        return;
+    }
+    if p.method == "refine" && self_call && p.has_block {
+        // A block-pass `refine(T, &b)`: the module-body walk's
+        // `account_other_refine` treats a non-BlockNode block as `:raises` and
+        // records nothing; the census accepts any non-nil block and charges a
+        // targets-wildcard unless it is nested in a refine body
+        // (rigor-rs#1346, #1356).
+        if ctx.census && !ctx.refine_body && !matches!(ctx.kind, CtxKind::Refinement) {
+            match &ctx.kind {
+                CtxKind::Named(owner)
+                | CtxKind::NamedMethod(owner)
+                | CtxKind::WildNamed(owner) => record_targets_wildcard(scan, owner),
+                CtxKind::Wild => scan.global_wildcard = true,
+                _ => {}
+            }
+        }
+        if let Some(recv) = p.receiver {
+            walk(ast, recv, ctx, prefix, scan, seen);
+        }
+        for &arg in p.args {
+            walk(ast, arg, ctx, prefix, scan, seen);
+        }
+        for &child in p.block_body {
+            walk(ast, child, ctx, prefix, scan, seen);
+        }
+        return;
+    }
+
+    if let Some(recv) = p.receiver {
+        walk(ast, recv, ctx, prefix, scan, seen);
+    }
+    for &arg in p.args {
+        walk(ast, arg, ctx, prefix, scan, seen);
+    }
+    if p.block_span.is_some() {
+        let mut block_ctx = block_context(ast, p.receiver, p.method, ctx);
+        block_ctx.census = ctx.census;
+        block_ctx.refine_body = ctx.refine_body;
+        for &d in p.block_param_defaults {
+            walk(ast, d, &block_ctx, prefix, scan, seen);
+        }
+        for &child in p.block_body {
+            walk(ast, child, &block_ctx, prefix, scan, seen);
+        }
+    } else {
+        for &child in p.block_body {
+            walk(ast, child, ctx, prefix, scan, seen);
+        }
+    }
+}
+
+fn walk_refine_literal_block(
+    ast: &LoweredAst,
+    p: &CallParts<'_>,
+    span: Span,
+    ctx: &Ctx,
+    prefix: &mut Vec<String>,
+    scan: &mut RefineScan,
+    seen: &mut HashSet<NodeId>,
+) {
+    let walk_inner = |ast: &LoweredAst,
+                      inner: &Ctx,
+                      prefix: &mut Vec<String>,
+                      scan: &mut RefineScan,
+                      seen: &mut HashSet<NodeId>| {
+        for &d in p.block_param_defaults {
+            walk(ast, d, inner, prefix, scan, seen);
+        }
+        for &child in p.block_body {
+            walk(ast, child, inner, prefix, scan, seen);
+        }
+    };
+    match &ctx.kind {
+        CtxKind::Classy
+        | CtxKind::ClassyWild
+        | CtxKind::Singleton(_)
+        | CtxKind::SingletonWild
+        | CtxKind::SingletonTop => {
+            // The class's own `refine` DSL: nothing records, nothing
+            // activates; the body still scans for nested literals.
+            let inner = Ctx::with_refine_body(ctx.kind.clone(), ctx.census, ctx.refine_body);
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        _ if ctx.refine_body || matches!(ctx.kind, CtxKind::Refinement) => {
+            // `census_call`'s `:nested` arm: a self `refine` in a refine body
+            // (or on the refinement itself) records no row; its block is still
+            // an activation for the context's module and is scanned.
+            let owner = match &ctx.kind {
+                CtxKind::Named(owner)
+                | CtxKind::NamedMethod(owner)
+                | CtxKind::WildNamed(owner) => Some(owner.clone()),
+                _ => None,
+            };
+            scan.block_regions.push((span, owner));
+            let inner = refine_body_ctx(ctx);
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        CtxKind::Named(owner) if !ctx.census => {
+            let readable = refine_target(ast, p.args).is_some();
+            push_full_refine(ast, owner, p.args, p.block_body, span, scan);
+            let inner = if readable {
+                Ctx::with_refine_body(CtxKind::Named(owner.clone()), true, true)
+            } else {
+                Ctx::with_refine_body(CtxKind::Named(owner.clone()), false, false)
+            };
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        CtxKind::NamedMethod(owner) => {
+            if refine_target(ast, p.args).is_some() {
+                push_full_refine(ast, owner, p.args, p.block_body, span, scan);
+                let inner = Ctx::with_refine_body(CtxKind::Named(owner.clone()), true, true);
+                walk_inner(ast, &inner, prefix, scan, seen);
+            } else {
+                // An own-method refine with an unreadable target charges the
+                // targets-wildcard (rigor-rs#1356).
+                record_targets_wildcard(scan, owner);
+                scan.block_regions.push((span, Some(owner.clone())));
+                let inner = Ctx::with_refine_body(CtxKind::Named(owner.clone()), true, false);
+                walk_inner(ast, &inner, prefix, scan, seen);
+            }
+        }
+        CtxKind::Named(owner) => {
+            record_targets_wildcard(scan, owner);
+            scan.block_regions.push((span, Some(owner.clone())));
+            let inner = Ctx::with_refine_body(CtxKind::Named(owner.clone()), true, false);
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        CtxKind::WildNamed(owner) => {
+            let readable = refine_target(ast, p.args).is_some();
+            record_targets_wildcard(scan, owner);
+            scan.block_regions.push((span, Some(owner.clone())));
+            let inner = Ctx::with_refine_body(
+                CtxKind::Named(owner.clone()),
+                true,
+                !ctx.census && readable,
+            );
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        CtxKind::Wild => {
+            scan.global_wildcard = true;
+            scan.block_regions.push((span, None));
+            let inner = Ctx::with_refine_body(CtxKind::Wild, true, !ctx.census);
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        CtxKind::Top => {
+            scan.block_regions.push((span, None));
+            let inner = Ctx::with_refine_body(CtxKind::Top, true, !ctx.census);
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+        CtxKind::Refinement => {
+            scan.block_regions.push((span, None));
+            let inner = refine_body_ctx(ctx);
+            walk_inner(ast, &inner, prefix, scan, seen);
+        }
+    }
+}
+
+/// The context inside a refine block (`RefineSelf.refinement_body(parent)`),
+/// mapped to the port's context kinds.
+fn refine_body_ctx(ctx: &Ctx) -> Ctx {
+    let kind = match &ctx.kind {
+        CtxKind::Named(owner)
+        | CtxKind::NamedMethod(owner)
+        | CtxKind::WildNamed(owner) => CtxKind::Named(owner.clone()),
+        CtxKind::Singleton(owner) => CtxKind::Singleton(owner.clone()),
+        other => other.clone(),
+    };
+    Ctx::with_refine_body(kind, ctx.census, ctx.refine_body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_refine_only_scope(
+    ast: &LoweredAst,
+    scope: &RefineOnlyScope,
+    operand: Option<NodeId>,
+    body: &[NodeId],
+    param_defaults: &[NodeId],
+    ctx: &Ctx,
+    prefix: &mut Vec<String>,
+    scan: &mut RefineScan,
+    seen: &mut HashSet<NodeId>,
+) {
+    match scope {
+        RefineOnlyScope::Def { receiver, .. } => {
+            let inner_kind = match receiver {
+                RefineOnlyDefReceiver::Instance => match &ctx.kind {
+                    CtxKind::Singleton(owner) if !ctx.refine_body => {
+                        CtxKind::NamedMethod(owner.clone())
+                    }
+                    CtxKind::Classy => CtxKind::Classy,
+                    CtxKind::SingletonTop => CtxKind::Top,
+                    _ => CtxKind::Wild,
+                },
+                RefineOnlyDefReceiver::SelfReceiver => match &ctx.kind {
+                    CtxKind::Named(_)
+                    | CtxKind::NamedMethod(_)
+                    | CtxKind::WildNamed(_)
+                        if ctx.refine_body =>
+                    {
+                        CtxKind::Refinement
+                    }
+                    CtxKind::Named(owner) => CtxKind::NamedMethod(owner.clone()),
+                    CtxKind::Singleton(_)
+                    | CtxKind::Classy
+                    | CtxKind::ClassyWild
+                    | CtxKind::SingletonWild
+                    | CtxKind::SingletonTop => CtxKind::Classy,
+                    CtxKind::Top => CtxKind::Top,
+                    CtxKind::Refinement => CtxKind::Refinement,
+                    _ => CtxKind::Wild,
+                },
+                RefineOnlyDefReceiver::Other {
+                    def_receiver_path, ..
+                } => {
+                    let matches_owner = |owner: &str| {
+                        def_receiver_path.as_deref().is_some_and(|path| {
+                            !path.contains("::") && owner.rsplit("::").next() == Some(path)
+                        })
+                    };
+                    if ctx.refine_body {
+                        match &ctx.kind {
+                            CtxKind::Named(owner)
+                            | CtxKind::NamedMethod(owner)
+                            | CtxKind::WildNamed(owner)
+                                if matches_owner(owner) =>
+                            {
+                                CtxKind::Refinement
+                            }
+                            _ => CtxKind::Wild,
+                        }
+                    } else {
+                        match &ctx.kind {
+                            CtxKind::Named(owner) if matches_owner(owner) => {
+                                CtxKind::WildNamed(owner.clone())
+                            }
+                            _ => CtxKind::Wild,
+                        }
+                    }
+                }
+            };
+            let inner = Ctx::at(inner_kind, true);
+            for &d in param_defaults {
+                walk(ast, d, &inner, prefix, scan, seen);
+            }
+            for &child in body {
+                walk(ast, child, &inner, prefix, scan, seen);
+            }
+        }
+        RefineOnlyScope::Class { module_superclass } => {
+            if let Some(sc) = operand {
+                let sc_ctx = Ctx::with_refine_body(ctx.kind.clone(), true, false);
+                walk(ast, sc, &sc_ctx, prefix, scan, seen);
+            }
+            let kind = if *module_superclass {
+                CtxKind::ClassyWild
+            } else {
+                CtxKind::Classy
+            };
+            let inner = Ctx::at(kind, ctx.census);
+            for &child in body {
+                walk(ast, child, &inner, prefix, scan, seen);
+            }
+        }
+        RefineOnlyScope::Module { name } => {
+            if name.is_empty() {
+                let inner = Ctx::at(CtxKind::Wild, ctx.census);
+                for &child in body {
+                    walk(ast, child, &inner, prefix, scan, seen);
+                }
+            } else {
+                let qualified = qualify_ctx(prefix, name);
+                prefix.push(name.clone());
+                let inner = Ctx::at(CtxKind::Named(qualified), ctx.census);
+                for &child in body {
+                    walk(ast, child, &inner, prefix, scan, seen);
+                }
+                prefix.pop();
+            }
+        }
+        RefineOnlyScope::SingletonClass { of_self } => {
+            if let Some(op) = operand {
+                let op_ctx = Ctx::with_refine_body(ctx.kind.clone(), ctx.census, false);
+                walk(ast, op, &op_ctx, prefix, scan, seen);
+            }
+            let inner_kind = if !*of_self {
+                CtxKind::SingletonWild
+            } else {
+                match &ctx.kind {
+                    CtxKind::Named(owner) => CtxKind::Singleton(owner.clone()),
+                    CtxKind::Classy
+                    | CtxKind::ClassyWild
+                    | CtxKind::Singleton(_)
+                    | CtxKind::SingletonWild
+                    | CtxKind::SingletonTop => CtxKind::Classy,
+                    CtxKind::Top => CtxKind::SingletonTop,
+                    CtxKind::Wild
+                    | CtxKind::WildNamed(_)
+                    | CtxKind::Refinement => CtxKind::SingletonWild,
+                    CtxKind::NamedMethod(_) => CtxKind::SingletonWild,
+                }
+            };
+            let inner = Ctx::at(inner_kind, ctx.census);
+            for &child in body {
+                walk(ast, child, &inner, prefix, scan, seen);
+            }
+        }
+        RefineOnlyScope::Lambda => {
+            let inner = Ctx::with_refine_body(CtxKind::Wild, ctx.census, ctx.refine_body);
+            for &d in param_defaults {
+                walk(ast, d, &inner, prefix, scan, seen);
+            }
+            for &child in body {
+                walk(ast, child, &inner, prefix, scan, seen);
+            }
+        }
+    }
+}
+
+fn refine_target(ast: &LoweredAst, args: &[NodeId]) -> Option<String> {
+    if args.len() != 1 {
+        return None;
+    }
+    match args.first().map(|a| ast.get(*a)) {
+        Some(Node::ConstantRead { name, .. }) => {
+            Some(name.trim_start_matches(':').to_string())
+        }
+        Some(Node::RefineOnly {
+            kind: RefineOnlyKind::Constant { name, .. },
+            ..
+        }) => Some(name.trim_start_matches(':').to_string()),
+        _ => None,
+    }
+}
+
+fn push_full_refine(
+    ast: &LoweredAst,
+    owner: &str,
+    args: &[NodeId],
+    block_body: &[NodeId],
+    span: Span,
+    scan: &mut RefineScan,
+) {
+    // `refine_target` reads exactly one argument — any other arity, or a
+    // non-constant, is the class-wildcard row.
+    let target = refine_target(ast, args);
+    let (names, names_wildcard) = refine_body_names(ast, block_body);
+    scan.rows.push((
+        owner.to_string(),
+        Refinement {
+            target,
+            names,
+            names_wildcard,
+        },
+    ));
+    scan.block_regions
+        .push((span, Some(owner.to_string())));
+}
+
+/// `{"*" => {"*" => [owner]}}`: some `refine` of `owner` is unreadable.
+fn record_targets_wildcard(scan: &mut RefineScan, owner: &str) {
+    if owner == WILDCARD {
+        scan.global_wildcard = true;
+        return;
+    }
+    scan.rows.push((
+        owner.to_string(),
+        Refinement {
+            target: None,
+            names: Vec::new(),
+            names_wildcard: true,
+        },
+    ));
+}
+
+/// A `:refine` literal charged to the walk's `self` (the reference's
+/// `census_symbol` / `census_literal_argument` with `literal_target == :self`).
+fn record_self_literal(scan: &mut RefineScan, ctx: &Ctx) {
+    match &ctx.kind {
+        // `context.literal == CLASS`: a literal on a plain class is data.
+        CtxKind::Classy | CtxKind::ClassyWild | CtxKind::Refinement => {}
+        CtxKind::Named(owner)
+        | CtxKind::NamedMethod(owner)
+        | CtxKind::WildNamed(owner)
+        | CtxKind::Singleton(owner) => record_targets_wildcard(scan, owner),
+        CtxKind::Top
+        | CtxKind::Wild
+        | CtxKind::SingletonWild
+        | CtxKind::SingletonTop => scan.global_wildcard = true,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LitTarget {
+    SelfCtx,
+    Receiver,
+    Unknown,
+}
+
+fn literal_target(self_receiver: bool, method: &str) -> LitTarget {
+    if SEND_CALLS.contains(&method) || EVAL_BLOCK_CALLS.contains(&method) {
+        if self_receiver {
+            LitTarget::SelfCtx
+        } else {
+            LitTarget::Receiver
+        }
+    } else if method == "eval" {
+        if self_receiver {
+            LitTarget::SelfCtx
+        } else {
+            LitTarget::Unknown
+        }
+    } else {
+        LitTarget::SelfCtx
+    }
+}
+
+/// The reference's `census_literal_arguments`: inspect a call's arguments for
+/// a `:refine` Symbol or (for send/eval/naming calls) a String holding the
+/// word `refine`, and charge a targets-wildcard for the target it names.
+fn scan_call_literals(
+    ast: &LoweredAst,
+    scan: &mut RefineScan,
+    seen: &mut HashSet<NodeId>,
+    p: &CallParts<'_>,
+    ctx: &Ctx,
+    prefix: &[String],
+) {
+    let receiver = p.receiver;
+    let method = p.method;
+    let args = p.args;
+    if args.is_empty() {
+        return;
+    }
+    if COMPARISON_OPERATORS.contains(&method) {
+        // A compared `:refine` is inert data; the reference returns after
+        // marking it seen.
+        if let Some(&first) = args.first() {
+            if is_refine_symbol(ast, first) {
+                seen.insert(first);
+            }
+        }
+        return;
+    }
+    let strings = method == "eval"
+        || EVAL_BLOCK_CALLS.contains(&method)
+        || SEND_CALLS.contains(&method)
+        || NAMING_CALLS.contains(&method);
+    if !strings && !args.iter().any(|&a| is_refine_symbol(ast, a)) {
+        return;
+    }
+    let self_receiver = matches!(
+        receiver.map(|r| ast.get(r)),
+        None | Some(Node::SelfExpr { .. })
+            | Some(Node::RefineOnly {
+                kind: RefineOnlyKind::SelfExpr,
+                ..
+            })
+    );
+    let target = literal_target(self_receiver, method);
+    for &arg in args {
+        let matches = is_refine_symbol(ast, arg)
+            || (strings && is_refine_string(ast, arg));
+        if !matches || !seen.insert(arg) {
+            continue;
+        }
+        match target {
+            LitTarget::SelfCtx => record_self_literal(scan, ctx),
+            LitTarget::Unknown => scan.global_wildcard = true,
+            LitTarget::Receiver => {
+                let owners = receiver
+                    .map(|r| receiver_candidates(ast, r, prefix))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| vec![WILDCARD.to_string()]);
+                for owner in owners {
+                    record_targets_wildcard(scan, &owner);
+                }
+            }
+        }
+    }
+}
+
+fn is_refine_symbol(ast: &LoweredAst, id: NodeId) -> bool {
+    match ast.get(id) {
+        Node::SymbolLit { value, .. } => value == "refine",
+        Node::RefineOnly {
+            kind: RefineOnlyKind::Symbol { value },
+            ..
+        } => value == "refine",
+        _ => false,
+    }
+}
+
+/// `RefineCensus.refine_string?` — a String literal (or a heredoc's literal
+/// part, or an interpolated string's literal part) holding the word `refine`.
+fn is_refine_string(ast: &LoweredAst, id: NodeId) -> bool {
+    match ast.get(id) {
+        Node::StringLit { value, .. } => refine_word_in(value.as_bytes()),
+        Node::RefineOnly {
+            kind: RefineOnlyKind::StringLit { value },
+            ..
+        } => refine_word_in(value.as_bytes()),
+        Node::InterpolatedString { parts, .. } => parts.iter().any(|&p| match ast.get(p) {
+            Node::StringLit { value, .. } => refine_word_in(value.as_bytes()),
+            Node::InterpolatedString { .. } => is_refine_string(ast, p),
+            _ => false,
+        }),
+        Node::RefineOnly {
+            kind: RefineOnlyKind::InterpolatedString { parts },
+            ..
+        } => parts.iter().any(|&p| match ast.get(p) {
+            Node::RefineOnly {
+                kind: RefineOnlyKind::StringLit { value },
+                ..
+            } => refine_word_in(value.as_bytes()),
+            Node::RefineOnly {
+                kind: RefineOnlyKind::InterpolatedString { .. },
+                ..
+            } => is_refine_string(ast, p),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn refine_word_in(bytes: &[u8]) -> bool {
+    const WORD: &[u8] = b"refine";
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + WORD.len() <= bytes.len() {
+        if &bytes[i..i + WORD.len()] == WORD
+            && (i == 0 || !is_word(bytes[i - 1]))
+            && (i + WORD.len() == bytes.len() || !is_word(bytes[i + WORD.len()]))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `ScopeIndexer.constant_receiver_candidates` for the port's lexical prefix.
+fn receiver_candidates(ast: &LoweredAst, id: NodeId, prefix: &[String]) -> Vec<String> {
+    let (name, rooted, dynamic_base) = match ast.get(id) {
+        Node::ConstantRead {
+            name,
+            rooted,
+            dynamic_base,
+            ..
+        } => (name.as_ref(), *rooted, *dynamic_base),
+        Node::RefineOnly {
+            kind:
+                RefineOnlyKind::Constant {
+                    name,
+                    rooted,
+                    dynamic_base,
+                    ..
+                },
+            ..
+        } => (name.as_str(), *rooted, *dynamic_base),
+        _ => return Vec::new(),
+    };
+    if dynamic_base {
+        return Vec::new();
+    }
+    let written = name.trim_start_matches("::");
+    if written.is_empty() {
+        return Vec::new();
+    }
+    if rooted {
+        return vec![written.to_string()];
+    }
+    let mut out = Vec::new();
+    for i in (1..=prefix.len()).rev() {
+        let mut parts = prefix[..i].to_vec();
+        parts.push(written.to_string());
+        out.push(parts.join("::"));
+    }
+    out.push(written.to_string());
+    out
+}
+
 /// The context a call's block body runs in — `RefineSelf.block`'s
 /// `keeps_self?` / `method_block?` / `meta_new_body` / `eval_body`
-/// branches, with the port's unreadable cases declining to [`Ctx::Wild`].
+/// branches, with the port's unreadable cases declining to [`CtxKind::Wild`].
 fn block_context(
     ast: &LoweredAst,
     receiver: Option<NodeId>,
     method: &str,
     ctx: &Ctx,
 ) -> Ctx {
-    match method {
-        "define_method" => {
-            return match ctx {
-                // `class << self`'s `define_method` charges the module
-                // (`runs_on` is its instance side) but the target is
-                // unreadable.
-                Ctx::Singleton(owner) => Ctx::WildNamed(owner.clone()),
-                // A class body's instance side is {CLASS}: the block is a
-                // method of the class, and a refine in it records nothing.
-                Ctx::Classy => Ctx::Classy,
-                // `class << x` / a `Module` subclass: the instance side is
-                // the wildcard, the method runs unnameable.
-                _ => Ctx::Wild,
-            };
+    if method == "refine" {
+        return refine_body_ctx(ctx);
+    }
+    let self_call = matches!(
+        receiver.map(|r| ast.get(r)),
+        None | Some(Node::SelfExpr { .. })
+            | Some(Node::RefineOnly {
+                kind: RefineOnlyKind::SelfExpr,
+                ..
+            })
+    );
+    if self_call {
+        match method {
+            "define_method" => {
+                let kind = match &ctx.kind {
+                    // `class << self`'s `define_method` charges the module
+                    // (`runs_on` is its instance side) but the target is
+                    // unreadable.
+                    CtxKind::Singleton(owner) => CtxKind::WildNamed(owner.clone()),
+                    // A class body's instance side is {CLASS}: the block is a
+                    // method of the class, and a refine in it records nothing.
+                    CtxKind::Classy => CtxKind::Classy,
+                    CtxKind::SingletonTop => CtxKind::Top,
+                    CtxKind::Refinement => CtxKind::Refinement,
+                    // `class << x` / a `Module` subclass: the instance side is
+                    // the wildcard, the method runs unnameable.
+                    _ => CtxKind::Wild,
+                };
+                return Ctx::at(kind, ctx.census);
+            }
+            "define_singleton_method" => {
+                let kind = match &ctx.kind {
+                    CtxKind::Named(owner) => CtxKind::WildNamed(owner.clone()),
+                    // The singleton side of every class context is {CLASS}: the
+                    // block is a class method, and a refine in it records
+                    // nothing.
+                    CtxKind::Singleton(_)
+                    | CtxKind::Classy
+                    | CtxKind::ClassyWild
+                    | CtxKind::SingletonWild
+                    | CtxKind::SingletonTop => CtxKind::Classy,
+                    CtxKind::Refinement => CtxKind::Refinement,
+                    _ => CtxKind::Wild,
+                };
+                return Ctx::at(kind, ctx.census);
+            }
+            _ => {}
         }
-        "define_singleton_method" => {
-            return match ctx {
-                Ctx::Named(owner) => Ctx::WildNamed(owner.clone()),
-                // The singleton side of every class context is {CLASS}: the
-                // block is a class method, and a refine in it records
-                // nothing.
-                Ctx::Singleton(_) | Ctx::Classy | Ctx::ClassyWild => Ctx::Classy,
-                _ => Ctx::Wild,
-            };
-        }
-        _ => {}
     }
     if EVAL_BLOCK_CALLS.contains(&method) {
         // `M.class_eval { refine … }` charges `M` on the reference where
         // the receiver names a constant; the port reads the wildcard —
         // declining more, never less.
-        return Ctx::Wild;
+        return Ctx::at(CtxKind::Wild, ctx.census);
     }
     if let Some(recv) = receiver {
         if let Node::ConstantRead { name, .. } = ast.get(recv) {
             let last = name.rsplit("::").next().unwrap_or(name.as_str());
             match (last, method) {
-                ("Module", "new") => return Ctx::Wild,
+                ("Module", "new") => return Ctx::at(CtxKind::Wild, ctx.census),
                 ("Class", "new") | ("Struct", "new") | ("Data", "define") | ("Data", "new") => {
-                    return Ctx::Classy;
+                    return Ctx::at(CtxKind::Classy, ctx.census);
                 }
                 _ => {}
             }
@@ -451,8 +1245,8 @@ fn block_context(
     // A core iterator's block on a literal receiver keeps `self`; every
     // other block — and every block at the top level — is the wildcard
     // context.
-    match ctx {
-        Ctx::Top => Ctx::Wild,
+    match &ctx.kind {
+        CtxKind::Top => Ctx::at(CtxKind::Wild, ctx.census),
         _ if KEEPS_SELF_METHODS.contains(&method)
             && receiver
                 .map(|r| literal_node(ast.get(r)))
@@ -460,7 +1254,7 @@ fn block_context(
         {
             ctx.clone()
         }
-        _ => Ctx::Wild,
+        _ => Ctx::at(CtxKind::Wild, ctx.census),
     }
 }
 
@@ -489,11 +1283,7 @@ fn literal_node(n: &Node) -> bool {
 /// the body incomplete, the reference's names-wildcard. Calls inside
 /// `def`s, `define_method` blocks and `class_eval` bodies do not classify
 /// (but their nested `refine`s still record regions).
-fn refine_body_names(
-    ast: &LoweredAst,
-    body: &[NodeId],
-    scan: &mut RefineScan,
-) -> (Vec<String>, bool) {
+fn refine_body_names(ast: &LoweredAst, body: &[NodeId]) -> (Vec<String>, bool) {
     let mut names: Vec<String> = Vec::new();
     let mut incomplete = false;
     let mut stack: Vec<NodeId> = body.to_vec();
@@ -515,68 +1305,95 @@ fn refine_body_names(
                 if let Some(n) = def_name {
                     names.push(n);
                 }
-                // The def's BODY does not classify names — but a `refine`
-                // inside it records a region and marks this body
-                // incomplete.
-                if collect_nested_refine_regions(ast, &[id], scan) {
-                    incomplete = true;
-                }
+                // `RefineCensus.scan_body` returns at a `DefNode`: its body
+                // defines nothing on the refined class.
+            }
+            Node::Definition {
+                is_singleton_class: true,
+                ..
+            }
+            | Node::ClassDef { .. }
+            | Node::ModuleDef { .. } => {
+                // Nested declarations open their own scope: `scan_body`
+                // returns without reading anything inside.
             }
             Node::Alias { new_name, .. } => {
                 if let Some(name) = literal_name(ast.get(*new_name)) {
                     names.push(name);
                 }
             }
-            Node::Call {
-                receiver,
-                method,
-                args,
-                block_span,
-                block_body,
+            Node::RefineOnly {
+                kind:
+                    RefineOnlyKind::Scope {
+                        scope: RefineOnlyScope::Def { name, .. },
+                        ..
+                    },
                 ..
             } => {
+                names.push(name.clone());
+            }
+            Node::RefineOnly {
+                kind:
+                    RefineOnlyKind::Scope {
+                        scope:
+                            RefineOnlyScope::Class { .. }
+                            | RefineOnlyScope::Module { .. }
+                            | RefineOnlyScope::SingletonClass { .. },
+                        ..
+                    },
+                ..
+            } => {}
+            other => {
+                let Some(p) = call_parts(ast, id) else {
+                    let mut kids = Vec::new();
+                    child_ids(other, &mut kids);
+                    stack.extend_from_slice(&kids);
+                    continue;
+                };
                 let self_call = matches!(
-                    receiver.map(|r| ast.get(r)),
+                    p.receiver.map(|r| ast.get(r)),
                     None | Some(Node::SelfExpr { .. })
+                        | Some(Node::RefineOnly {
+                            kind: RefineOnlyKind::SelfExpr,
+                            ..
+                        })
                 );
                 if self_call {
-                    match method.as_str() {
+                    match p.method {
                         "refine" => {
-                            // `:nested` — marks the outer body incomplete;
-                            // the block is its own wildcard-owned region.
+                            // `:nested` — marks the outer body incomplete; its
+                            // block is scanned by the census walk.
                             incomplete = true;
-                            if let Some(span) = block_span {
-                                scan.block_regions.push((*span, None));
-                            }
-                            collect_nested_refine_regions(ast, block_body, scan);
                             continue;
                         }
                         "alias_method" => {
-                            if let Some(name) =
-                                args.first().and_then(|a| literal_name(ast.get(*a)))
+                            if let Some(name) = p
+                                .args
+                                .first()
+                                .and_then(|a| literal_name(ast.get(*a)))
                             {
                                 names.push(name);
                             }
                         }
                         "attr" | "attr_reader" => {
-                            for arg in args {
+                            for arg in p.args {
                                 if let Some(name) = literal_name(ast.get(*arg)) {
                                     names.push(name.clone());
-                                    if method == "attr" {
+                                    if p.method == "attr" {
                                         names.push(format!("{name}="));
                                     }
                                 }
                             }
                         }
                         "attr_writer" => {
-                            for arg in args {
+                            for arg in p.args {
                                 if let Some(name) = literal_name(ast.get(*arg)) {
                                     names.push(format!("{name}="));
                                 }
                             }
                         }
                         "attr_accessor" => {
-                            for arg in args {
+                            for arg in p.args {
                                 if let Some(name) = literal_name(ast.get(*arg)) {
                                     names.push(name.clone());
                                     names.push(format!("{name}="));
@@ -584,14 +1401,16 @@ fn refine_body_names(
                             }
                         }
                         "define_method" | "define_singleton_method" => {
-                            if let Some(name) =
-                                args.first().and_then(|a| literal_name(ast.get(*a)))
+                            if let Some(name) = p
+                                .args
+                                .first()
+                                .and_then(|a| literal_name(ast.get(*a)))
                             {
                                 names.push(name);
                             }
                         }
                         "undef" | "undef_method" | "remove_method" => {
-                            for arg in args {
+                            for arg in p.args {
                                 if let Some(name) = literal_name(ast.get(*arg)) {
                                     names.push(name);
                                 }
@@ -610,26 +1429,17 @@ fn refine_body_names(
                 }
                 // Block bodies of `define_method` / eval calls do not
                 // classify; every other block's calls do.
-                if let Some(recv) = receiver {
-                    stack.push(*recv);
+                if let Some(recv) = p.receiver {
+                    stack.push(recv);
                 }
-                stack.extend_from_slice(args);
-                match method.as_str() {
+                stack.extend_from_slice(p.args);
+                match p.method {
                     "define_method" | "define_singleton_method" | "class_eval"
-                    | "module_eval" | "class_exec" | "module_exec" => {
-                        if collect_nested_refine_regions(ast, block_body, scan) {
-                            incomplete = true;
-                        }
-                    }
+                    | "module_eval" | "class_exec" | "module_exec" => {}
                     _ => {
-                        stack.extend_from_slice(block_body);
+                        stack.extend_from_slice(p.block_body);
                     }
                 }
-            }
-            other => {
-                let mut kids = Vec::new();
-                child_ids(other, &mut kids);
-                stack.extend_from_slice(&kids);
             }
         }
     }
@@ -643,42 +1453,12 @@ fn literal_name(n: &Node) -> Option<String> {
         Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => {
             Some(value.clone())
         }
+        Node::RefineOnly {
+            kind: RefineOnlyKind::Symbol { value } | RefineOnlyKind::StringLit { value },
+            ..
+        } => Some(value.clone()),
         _ => None,
     }
-}
-
-/// Walk `body` for `refine`-shaped calls anywhere under it — each one's
-/// block is a wildcard-owned region (`:nested` — no row of its own).
-/// Returns true when at least one was found.
-fn collect_nested_refine_regions(
-    ast: &LoweredAst,
-    body: &[NodeId],
-    scan: &mut RefineScan,
-) -> bool {
-    let mut found = false;
-    let mut stack: Vec<NodeId> = body.to_vec();
-    while let Some(id) = stack.pop() {
-        if let Node::Call {
-            method,
-            receiver,
-            block_span,
-            ..
-        } = ast.get(id)
-        {
-            let self_call = matches!(
-                receiver.map(|r| ast.get(r)),
-                None | Some(Node::SelfExpr { .. })
-            );
-            if method == "refine" && self_call && block_span.is_some() {
-                found = true;
-                scan.block_regions.push((block_span.unwrap(), None));
-            }
-        }
-        let mut kids = Vec::new();
-        child_ids(ast.get(id), &mut kids);
-        stack.extend_from_slice(&kids);
-    }
-    found
 }
 
 fn qualify_ctx(prefix: &[String], name: &str) -> String {
@@ -700,15 +1480,72 @@ pub(super) fn child_ids(n: &Node, out: &mut Vec<NodeId>) {
     match n {
         Node::Program { body, .. }
         | Node::Statements { body, .. }
-        | Node::Definition { body, .. }
-        | Node::ClassDef { body, .. }
-        | Node::ModuleDef { body, .. }
-        | Node::Lambda { body, .. } => out.extend_from_slice(body),
+        | Node::ModuleDef { body, .. } => out.extend_from_slice(body),
+        Node::ClassDef {
+            body,
+            superclass_expr,
+            ..
+        } => {
+            out.extend(superclass_expr.iter().copied());
+            out.extend_from_slice(body);
+        }
+        Node::Definition {
+            body,
+            param_defaults,
+            ..
+        } => {
+            out.extend_from_slice(param_defaults);
+            out.extend_from_slice(body);
+        }
+        Node::Lambda {
+            body,
+            param_defaults,
+            ..
+        } => {
+            out.extend_from_slice(param_defaults);
+            out.extend_from_slice(body);
+        }
         Node::LocalVariableWrite { value, .. }
         | Node::LocalVariableOpWrite { value, .. }
         | Node::VariableWrite { value, .. }
         | Node::InstanceVariableWrite { value, .. }
         | Node::ConstantWrite { value, .. } => out.push(*value),
+        Node::UnmodeledWrite {
+            ivar_write: Some(w),
+            ..
+        } => out.push(w.value),
+        Node::RefineOnly { kind, .. } => match kind {
+            RefineOnlyKind::InterpolatedString { parts } => out.extend_from_slice(parts),
+            RefineOnlyKind::Children { body } => out.extend_from_slice(body),
+            RefineOnlyKind::Hash { elements, .. } => out.extend_from_slice(elements),
+            RefineOnlyKind::Call {
+                receiver,
+                args,
+                block_body,
+                block_param_defaults,
+                ..
+            } => {
+                out.extend(receiver.iter().copied());
+                out.extend_from_slice(args);
+                out.extend_from_slice(block_param_defaults);
+                out.extend_from_slice(block_body);
+            }
+            RefineOnlyKind::Scope {
+                operand,
+                body,
+                param_defaults,
+                ..
+            } => {
+                out.extend(operand.iter().copied());
+                out.extend_from_slice(param_defaults);
+                out.extend_from_slice(body);
+            }
+            RefineOnlyKind::Symbol { .. }
+            | RefineOnlyKind::StringLit { .. }
+            | RefineOnlyKind::Constant { .. }
+            | RefineOnlyKind::SelfExpr
+            | RefineOnlyKind::Other => {}
+        },
         Node::MultiWrite {
             value, target_exprs, ..
         } => {
@@ -738,10 +1575,12 @@ pub(super) fn child_ids(n: &Node, out: &mut Vec<NodeId>) {
             receiver,
             args,
             block_body,
+            block_param_defaults,
             ..
         } => {
             out.extend(receiver.iter().copied());
             out.extend_from_slice(args);
+            out.extend_from_slice(block_param_defaults);
             out.extend_from_slice(block_body);
         }
         Node::If {
@@ -786,9 +1625,9 @@ pub(super) fn child_ids(n: &Node, out: &mut Vec<NodeId>) {
             out.push(*left);
             out.push(*right);
         }
-        Node::ArrayLit { elements, .. } | Node::HashLit { elements, .. } => {
-            out.extend_from_slice(elements);
-        }
+        Node::ArrayLit { elements, .. } => out.extend_from_slice(elements),
+        // `assoc_keys` is a subset of `elements`; list each child once.
+        Node::HashLit { elements, .. } => out.extend_from_slice(elements),
         Node::Range { left, right, .. } => {
             out.extend(left.iter().copied());
             out.extend(right.iter().copied());
