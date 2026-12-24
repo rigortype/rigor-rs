@@ -5218,10 +5218,20 @@ impl CoreData {
         type_vars: &[(&'static str, RbsConstantShape)],
     ) -> RbsEvidence {
         match shape {
-            RbsConstantShape::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
-                name.strip_prefix("::").unwrap_or(name),
-                "NilClass" | "FalseClass"
-            ))),
+            RbsConstantShape::ClassInstance(name, _) => {
+                // rigor-rs#1363: a return whose class definition failed to
+                // build reads `Dynamic[top]` on the reference when dispatched
+                // (`String | Integer` with `String` failed must not collapse
+                // to an always-truthy marker that folds `nil?` to `false`).
+                if self.instance_receiver_failed(name) {
+                    RbsEvidence::Untyped
+                } else {
+                    RbsEvidence::Static(Some(!matches!(
+                        name.strip_prefix("::").unwrap_or(name),
+                        "NilClass" | "FalseClass"
+                    )))
+                }
+            }
             RbsConstantShape::ClassSingleton(_)
             | RbsConstantShape::Proc
             | RbsConstantShape::Tuple(_)
@@ -8222,7 +8232,13 @@ impl CoreData {
     /// `Dynamic[top]` (rigor-rs#1347).
     fn singleton_base_failed(&self, receiver_is_module: bool) -> bool {
         let base = if receiver_is_module { "Module" } else { "Class" };
-        self.instance_receiver_failed(base) || !self.ancestors(base).1
+        // rigor-rs#1363: walk the QUALIFIED chain for the top-level base, not
+        // the short-name map. The short map merges every same-leaf nested
+        // declaration (`Foo::Class`, `Foo::Object`, `Foo::Kernel`) into the
+        // core entry, so a failed nested twin would otherwise fail every class
+        // object's singleton build. The real top-level failure still declines:
+        // `instance_receiver_failed` and the qualified walk both see it.
+        self.instance_receiver_failed(base) || !self.qualified_ancestors(base).1
     }
 
     /// rigor-rs#1347: whether the receiver's OWN singleton definition failed
