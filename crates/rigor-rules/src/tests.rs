@@ -9966,6 +9966,50 @@ fn class_on_untyped_receivers_is_truthy_1311() {
     }
 }
 
+/// rigor-rs#1312: `self.class` inside an RBS-known module answers
+/// `Dynamic[Class]` on the reference (`meta_class` checks `rbs_module?`) and
+/// does not narrow; a module without RBS stays truthy. An RBS intersection
+/// takes its first member carrying static evidence, so `bool & Integer` keeps
+/// both arms (`bool` is evidence with unknown truthiness) while
+/// `Integer & bool` reads truthy from `Integer`.
+#[test]
+fn rbs_module_self_class_and_bool_intersection_1312() {
+    let rbs = "module M\n  def go: () -> void\nend\nclass Foo\n  def m: () -> (bool & Integer)\n  def m_rev: () -> (Integer & bool)\nend\n";
+    let module_src = "module M\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n";
+    let ids: Vec<_> = run_with_project_sig("1312-module", rbs, module_src.as_bytes())
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "RBS module self.class");
+
+    // Core RBS modules (`Comparable`, `Kernel`) match the reference; a module
+    // without RBS and a class keep `self.class` truthy (both silent).
+    for src in [
+        "module Comparable\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "module Kernel\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+    ] {
+        let ids: Vec<_> = run(src.as_bytes()).iter().map(|d| d.rule_id).collect();
+        assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "core RBS module: {src}");
+    }
+    for src in [
+        "module N\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "class Foo\n  def go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+        "module M\n  def self.go\n    c = nil\n    c = 1 if self.class\n    c.succ\n  end\nend\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(diags.is_empty(), "must-still-fire control: {src} got {diags:?}");
+    }
+
+    let intersection_src = "class Foo\n  def m = compute\n  def m_rev = compute\nend\nc = nil\nc = 1 if Foo.new.m\nc.succ\nd = nil\nd = 1 if Foo.new.m_rev\nd.succ\n";
+    let ids: Vec<_> = run_with_project_sig("1312-intersection", rbs, intersection_src.as_bytes())
+        .iter()
+        .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+        .map(|d| d.rule_id)
+        .collect();
+    assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "bool & Integer fires, Integer & bool silent");
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested

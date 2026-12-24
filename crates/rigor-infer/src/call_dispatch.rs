@@ -1353,8 +1353,19 @@ impl<'i> Typer<'i> {
         // when no earlier tier minted a concrete carrier, keep the truthiness
         // for a known receiver so branch narrowing matches. The marker's base
         // is `Dynamic[top]`, so dispatch stays silent.
+        // The reference's `meta_class` (`method_dispatcher.rb:1354`) answers
+        // `Dynamic[Class]` when `self` is an instance of an RBS-known module
+        // (`environment.rbs_module?`), which does not narrow. A module the RBS
+        // environment does not know answers `Singleton[M]` and stays truthy.
         let modelled_self = match ast.get(receiver) {
-            Node::SelfExpr { span } => !self.enclosing_prefix(*span).is_empty(),
+            Node::SelfExpr { span } => {
+                !self.enclosing_prefix(*span).is_empty()
+                    && !matches!(
+                        self.call_self(ast, *span),
+                        crate::dead::CallSelf::Instance(ref qual)
+                            if self.index.is_qualified_module(qual)
+                    )
+            }
             _ => false,
         };
         if method == "class"
