@@ -141,6 +141,15 @@ impl<'src> Builder<'src> {
                     Some(name)
                 }
             });
+            // Reference `RefineSelf`'s `declaration_context`: a bare `Module`
+            // read or a `::`-rooted `::Module` path, not `M::Module`,
+            // `self::Module` or a dynamic base.
+            let module_superclass = class.superclass().is_some_and(|s| {
+                (s.as_constant_read_node().is_some()
+                    || s.as_constant_path_node()
+                        .is_some_and(|cp| cp.parent().is_none()))
+                    && constant_node_name(&s).as_deref() == Some("Module")
+            });
             let methods = class
                 .body()
                 .as_ref()
@@ -170,6 +179,7 @@ impl<'src> Builder<'src> {
                 self_anchored: constant_path::self_anchored(&class.constant_path()),
                 superclass,
                 superclass_path,
+                module_superclass,
                 methods,
                 method_bodies,
                 method_visibilities: discovered.table,

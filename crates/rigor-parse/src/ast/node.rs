@@ -627,6 +627,12 @@ pub enum Node {
         /// override-visibility ancestor walk to resolve against lexical nesting
         /// WITHOUT the last-component name-collision merge.
         superclass_path: Option<String>,
+        /// `RefineSelf.class_body(module_subclass)`: the superclass header is a
+        /// plain `Module` constant — a bare `ConstantReadNode` or a `::`-rooted
+        /// `ConstantPathNode` with no parent (`M::Module`, `self::Module` and
+        /// dynamic bases do not count), matching the reference's
+        /// `declaration_context` test.
+        module_superclass: bool,
         methods: Vec<String>,
         /// Per direct instance method: `(name, lowered body node ids,
         /// has_explicit_return)`. Parallel to `methods` (same inclusion rule —

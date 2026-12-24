@@ -7606,6 +7606,38 @@ fn refine_placement_class_contexts_charge_nothing() {
         ),
         Vec::<String>::new()
     );
+    // rigor-rs#1340: a `::`-rooted `Module` superclass counts as the same
+    // syntactic `Module` subclass (reference `declaration_context`), nested
+    // or not.
+    assert_eq!(
+        undefined(
+            b"module RB; end\n\nclass XmodRooted < ::Module\n  def mk\n    refine(String) { def www; end }\n  end\nend\nusing RB\n\"a\".qqq\n"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        undefined(
+            b"module RB; end\n\nmodule A\n  class XmodNested < ::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"
+        ),
+        Vec::<String>::new()
+    );
+    // The reference matches the bare spelling syntactically even when the
+    // enclosing namespace defines its own `Module`.
+    assert_eq!(
+        undefined(
+            b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodShadow < Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Must-still-fire controls: a qualified, `self::` or dynamic-base
+    // `Module` is not the syntactic `Module` superclass.
+    for src in [
+        &b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodScoped < M::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"[..],
+        &b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodRootedScoped < ::M::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"[..],
+        &b"module RB; end\n\nmodule M\n  class Module; end\n  class XmodSelf < self::Module\n    def mk\n      refine(String) { def www; end }\n    end\n  end\nend\nusing RB\n\"a\".qqq\n"[..],
+    ] {
+        assert_eq!(undefined(src).len(), 1, "{}", String::from_utf8_lossy(src));
+    }
 }
 
 /// rigor-rs#472 item 3: a literal collection local inside a `def` names its
