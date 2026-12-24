@@ -2499,32 +2499,26 @@ fn reopened_core_missing_mixin_marks_definition_unbuildable() {
 #[test]
 fn reopened_core_missing_prepend_and_nonmodule_mixin_fail() {
     let (idx, dir) = load(
-        "core_reopen_missing_prepend",
-        "class String\n  prepend NoSuchMod\n  def shout: () -> Integer\nend\n",
+        "core_reopen_prepend_mixin_class",
+        "class String\n  prepend NoSuchMod\n  def shout: () -> Integer\nend\n\
+         class Integer\n  include String\n  def shout: () -> Integer\nend\n\
+         interface _I\n  def hi: () -> Integer\nend\n\
+         class Symbol\n  include _I\n  def shout: () -> Integer\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert_eq!(
+        facts.failures.get("String").map(|f| f.error_class),
+        Some("RBS::NoMixinFoundError")
     );
     assert_eq!(idx.method_return("String", "shout"), None);
     assert!(idx.class_has_method("String", "zork"));
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let (idx, dir) = load(
-        "core_reopen_mixin_class",
-        "class Integer\n  include String\n  def shout: () -> Integer\nend\n",
+    assert_eq!(
+        facts.failures.get("Integer").map(|f| f.error_class),
+        Some("RBS::MixinClassError")
     );
-    let failure = idx
-        .definition_build_facts()
-        .failures
-        .get("Integer")
-        .expect("Integer failure");
-    assert_eq!(failure.error_class, "RBS::MixinClassError");
     assert_eq!(idx.method_return("Integer", "shout"), None);
     assert!(idx.class_has_method("Integer", "zork"));
-    let _ = std::fs::remove_dir_all(&dir);
-
     // Control: an interface include builds normally.
-    let (idx, dir) = load(
-        "core_reopen_interface_include",
-        "interface _I\n  def hi: () -> Integer\nend\nclass Symbol\n  include _I\n  def shout: () -> Integer\nend\n",
-    );
     assert_eq!(idx.method_return("Symbol", "shout"), Some("Integer"));
     assert!(!idx.class_has_method("Symbol", "zork"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2536,14 +2530,13 @@ fn reopened_core_missing_prepend_and_nonmodule_mixin_fail() {
 #[test]
 fn reopened_core_missing_extend_is_singleton_only() {
     let (idx, dir) = load(
-        "core_reopen_missing_extend",
-        "class String\n  extend NoSuchMod\n  def shout: () -> Integer\n  def self.sing: () -> Integer\nend\n",
+        "core_reopen_extend",
+        "class String\n  extend NoSuchMod\n  def shout: () -> Integer\n  def self.sing: () -> Integer\nend\n\
+         module M\n  def sm: () -> Integer\nend\n\
+         class Integer\n  extend M\n  def self.ok: () -> Integer\nend\n",
     );
-    let failure = idx
-        .definition_build_facts()
-        .failures
-        .get("String")
-        .expect("String failure");
+    let facts = idx.definition_build_facts();
+    let failure = facts.failures.get("String").expect("String failure");
     assert_eq!(failure.error_class, "RBS::NoMixinFoundError");
     assert_eq!(failure.member, Some("NoSuchMod"));
     assert_eq!(idx.method_return("String", "shout"), Some("Integer"));
@@ -2551,12 +2544,7 @@ fn reopened_core_missing_extend_is_singleton_only() {
     assert!(!idx.class_has_method("String", "zork"));
     assert_eq!(idx.singleton_method_return("String", "sing"), None);
     assert!(idx.class_has_singleton_method("String", "zork"));
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let (idx, dir) = load(
-        "core_reopen_valid_extend",
-        "module M\n  def sm: () -> Integer\nend\nclass Integer\n  extend M\n  def self.ok: () -> Integer\nend\n",
-    );
+    // Control: a valid `extend` builds both sides.
     assert!(idx.class_has_singleton_method("Integer", "sm"));
     assert_eq!(idx.singleton_method_return("Integer", "ok"), Some("Integer"));
     assert!(!idx.class_has_singleton_method("Integer", "zork"));
@@ -2575,7 +2563,9 @@ fn mixin_failure_propagates_to_includers_extenders_and_subclasses() {
          class C\n  extend M\n  def self.mine: () -> Integer\nend\n\
          class D < C\n  def self.dm: () -> Integer\nend\n\
          class Inc\n  include M\n  def own: () -> Integer\nend\n\
-         class Sub < Inc\n  def sub: () -> Integer\nend\n",
+         class Sub < Inc\n  def sub: () -> Integer\nend\n\
+         class A\n  alias self.y self.x\n  def self.ok: () -> Integer\nend\n\
+         class B < A\n  def self.bm: () -> Integer\nend\n",
     );
     assert_eq!(idx.method_return("M", "shout"), None);
     assert_eq!(idx.singleton_method_return("C", "mine"), None);
@@ -2586,13 +2576,6 @@ fn mixin_failure_propagates_to_includers_extenders_and_subclasses() {
     assert_eq!(idx.method_return("Sub", "sub"), None);
     assert!(idx.class_has_method("Inc", "zork"));
     assert!(idx.class_has_method("Sub", "zork"));
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let (idx, dir) = load(
-        "singleton_failure_subclass",
-        "class A\n  alias self.y self.x\n  def self.ok: () -> Integer\nend\n\
-         class B < A\n  def self.bm: () -> Integer\nend\n",
-    );
     assert_eq!(idx.singleton_method_return("A", "ok"), None);
     assert_eq!(idx.singleton_method_return("B", "bm"), None);
     assert!(!idx.class_has_method("B", "zork"));
