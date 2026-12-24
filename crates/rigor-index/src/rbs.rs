@@ -1016,6 +1016,13 @@ pub struct OverloadSignature {
     /// which admits `nil` and is never a faithful param — exactly as the
     /// reference declines there.
     pub type_param_bounds: Vec<(&'static str, RetainedParamType)>,
+    /// Every type parameter the METHOD TYPE itself binds, bounded or not
+    /// (`def m: [T] (T) -> T` records `["T"]`). RBS's `MethodType#sub` drops
+    /// these names from the substitution before applying it to the method's
+    /// parameters, return type, block and parameter bounds, so a method-level
+    /// parameter that shadows a module/class parameter stays a raw variable
+    /// (rigor-rs#1367).
+    pub type_param_names: Vec<&'static str>,
     /// `true` when THIS overload carries core RBS's
     /// `%a{implicitly-returns-nil}` annotation. The return type is still the
     /// deliberate non-nil reading (`Array#first: () -> E`); the bit exists so
@@ -4129,7 +4136,15 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&'static str> {
-        self.singleton_method_return_nilable_inner(class_name, method, depth).map(|(r, _)| r)
+        let (ret, nilable) =
+            self.singleton_method_return_nilable_inner(class_name, method, depth)?;
+        // A nilable return (`String?`) is not a non-nil nominal: the flat slot
+        // would mint the bare class and fire diagnostics on a value that may be
+        // nil. Decline here; the nil-aware accessor carries the bit.
+        if nilable {
+            return None;
+        }
+        Some(ret)
     }
 
     /// [`Self::singleton_method_return_inner`] with the definer's nil bit
@@ -6346,7 +6361,8 @@ impl CoreData {
     ) -> Option<(&'static str, bool)> {
         let mut agreed: Option<Option<(&'static str, bool)>> = None;
         for ov in overloads {
-            let ty = ov.return_type.substitute_vars(subst);
+            let subst = Self::subst_without_method_params(ov, subst);
+            let ty = ov.return_type.substitute_vars(&subst);
             let this = Self::retained_flat_return(&ty);
             match agreed {
                 None => agreed = Some(this),
@@ -6374,7 +6390,8 @@ impl CoreData {
                 has_block = true;
                 continue;
             }
-            let ty = ov.return_type.substitute_vars(subst);
+            let subst = Self::subst_without_method_params(ov, subst);
+            let ty = ov.return_type.substitute_vars(&subst);
             let this = match ty {
                 RetainedParamType::ClassInstance(name, _) => Some(name),
                 _ => None,
@@ -6393,6 +6410,24 @@ impl CoreData {
             .map(|name| name.strip_prefix("::").unwrap_or(name))
     }
 
+    /// RBS's `MethodType#sub` drops the method's OWN type parameters from the
+    /// substitution map before applying it (`sub = s.without(*type_param_names)`),
+    /// so a method-level `[T]` shadows a module/class `T` in its parameters,
+    /// return type, block and parameter bounds (rigor-rs#1367).
+    fn subst_without_method_params(
+        ov: &OverloadSignature,
+        subst: &[(&'static str, RetainedParamType)],
+    ) -> Vec<(&'static str, RetainedParamType)> {
+        if ov.type_param_names.is_empty() {
+            return subst.to_vec();
+        }
+        subst
+            .iter()
+            .filter(|(name, _)| !ov.type_param_names.contains(name))
+            .cloned()
+            .collect()
+    }
+
     fn substitute_overload(
         ov: &OverloadSignature,
         subst: &[(&'static str, RetainedParamType)],
@@ -6400,22 +6435,26 @@ impl CoreData {
         if subst.is_empty() {
             return ov.clone();
         }
+        let subst = Self::subst_without_method_params(ov, subst);
+        if subst.is_empty() {
+            return ov.clone();
+        }
         let mut out = ov.clone();
         out.required_positionals = out
             .required_positionals
             .iter()
-            .map(|p| p.substitute_vars(subst))
+            .map(|p| p.substitute_vars(&subst))
             .collect();
         out.optional_positionals = out
             .optional_positionals
             .iter()
-            .map(|p| p.substitute_vars(subst))
+            .map(|p| p.substitute_vars(&subst))
             .collect();
-        out.return_type = out.return_type.substitute_vars(subst);
+        out.return_type = out.return_type.substitute_vars(&subst);
         out.type_param_bounds = out
             .type_param_bounds
             .iter()
-            .map(|(name, bound)| (*name, bound.substitute_vars(subst)))
+            .map(|(name, bound)| (*name, bound.substitute_vars(&subst)))
             .collect();
         out
     }
@@ -6680,7 +6719,14 @@ impl CoreData {
         method: &str,
         depth: usize,
     ) -> Option<&'static str> {
-        self.qualified_singleton_method_return_nilable(qname, method, depth).map(|(r, _)| r)
+        let (ret, nilable) =
+            self.qualified_singleton_method_return_nilable(qname, method, depth)?;
+        // See `singleton_method_return_inner`: never discard the nil bit and
+        // hand the caller a bare nominal for a `T?` return (rigor-rs#1367).
+        if nilable {
+            return None;
+        }
+        Some(ret)
     }
 
     /// [`Self::qualified_singleton_method_return`] with the definer's nil bit
@@ -12972,6 +13018,7 @@ impl Builder {
             block_required: false,
             has_block: false,
             type_param_bounds: Vec::new(),
+            type_param_names: Vec::new(),
             return_form: return_form.clone(),
             return_shape: retained_return_shape.clone(),
             implicitly_returns_nil: false,
@@ -13616,15 +13663,18 @@ impl Builder {
                             );
                         }
                         let pair = (w, enclosing.to_vec());
-                        if !entry.extends_written.contains(&pair) {
-                            entry.extends_written.push(pair);
-                            let retained_args: Vec<RetainedParamType> = ext
-                                .args()
-                                .iter()
-                                .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
-                                .collect();
-                            entry.extends_args.push(retained_args);
-                        }
+                        // Repeated `extend`s are NOT deduplicated: RBS's
+                        // `AncestorBuilder#mixin_ancestors` appends every one
+                        // in declaration order, and `singleton_ancestors`
+                        // unshifts each later module ahead of earlier ones, so
+                        // the LAST written `extend` wins (rigor-rs#1367).
+                        entry.extends_written.push(pair);
+                        let retained_args: Vec<RetainedParamType> = ext
+                            .args()
+                            .iter()
+                            .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
+                            .collect();
+                        entry.extends_args.push(retained_args);
                         if let Some(q) = qual {
                             let file = self.current_definition_file();
                             Self::track_clause_in(
@@ -14053,18 +14103,17 @@ impl Builder {
                 slot.extends.push(ext);
             }
         }
-        // Written extend refs union across reopens the same way the
-        // include/prepend pairs above do; their type arguments ride the
-        // same index.
+        // Written extend refs append in declaration order across reopens (and
+        // repeated `extend`s stay in place) so the LAST written one wins in the
+        // chronological singleton layers, matching RBS's `each_decl` order
+        // (rigor-rs#1367). Their type arguments ride the same index.
         for (pair, args) in entry
             .extends_written
             .into_iter()
             .zip(entry.extends_args.into_iter().chain(std::iter::repeat_with(Vec::new)))
         {
-            if !slot.extends_written.contains(&pair) {
-                slot.extends_written.push(pair);
-                slot.extends_args.push(args);
-            }
+            slot.extends_written.push(pair);
+            slot.extends_args.push(args);
         }
     }
 
@@ -16194,6 +16243,7 @@ fn method_overloads(
         // a bare variable admits `nil` and is never faithfully checkable, so it
         // declines there.
         let bounds = method_type_param_bounds(&mt, code, ctx, enclosing, b);
+        let method_params = type_param_names(mt.type_params());
         let required_positionals = ft
             .required_positionals()
             .iter()
@@ -16227,6 +16277,7 @@ fn method_overloads(
             block_required: mt.block().is_some_and(|b| b.required()),
             has_block: mt.block().is_some(),
             type_param_bounds: bounds,
+            type_param_names: method_params,
             implicitly_returns_nil: overload_implicitly_returns_nil(&ov),
             return_type: retained_param_type(&ft.return_type(), code, ctx, enclosing, b),
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
