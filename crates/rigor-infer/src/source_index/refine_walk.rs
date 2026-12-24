@@ -345,9 +345,9 @@ fn walk(
             ..
         } => {
             let inner_kind = match &ctx.kind {
-                CtxKind::Named(owner)
-                | CtxKind::NamedMethod(owner)
-                | CtxKind::WildNamed(owner)
+                CtxKind::Named(_)
+                | CtxKind::NamedMethod(_)
+                | CtxKind::WildNamed(_)
                     if ctx.refine_body =>
                 {
                     CtxKind::Refinement
@@ -755,6 +755,7 @@ fn refine_body_ctx(ctx: &Ctx) -> Ctx {
     Ctx::with_refine_body(kind, ctx.census, ctx.refine_body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_refine_only_scope(
     ast: &LoweredAst,
     scope: &RefineOnlyScope,
@@ -778,9 +779,9 @@ fn walk_refine_only_scope(
                     _ => CtxKind::Wild,
                 },
                 RefineOnlyDefReceiver::SelfReceiver => match &ctx.kind {
-                    CtxKind::Named(owner)
-                    | CtxKind::NamedMethod(owner)
-                    | CtxKind::WildNamed(owner)
+                    CtxKind::Named(_)
+                    | CtxKind::NamedMethod(_)
+                    | CtxKind::WildNamed(_)
                         if ctx.refine_body =>
                     {
                         CtxKind::Refinement
