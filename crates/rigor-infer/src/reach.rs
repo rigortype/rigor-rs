@@ -345,6 +345,16 @@ impl<'i> Typer<'i> {
                 if folding::sidecar_blows_up(method, &arg_scalars) {
                     return None;
                 }
+                // rigor-rs#1347: `nil?` on a non-nil scalar whose class failed
+                // to build reads `Dynamic[top]` on the reference; only the
+                // `NIL_UNARY` constant fold on a nil literal survives.
+                if method == "nil?"
+                    && arg_scalars.is_empty()
+                    && !matches!(recv_scalar, Scalar::Nil)
+                    && self.index.instance_receiver_failed(folding::scalar_class(&recv_scalar))
+                {
+                    return None;
+                }
                 folding::fold(&recv_scalar, method, &arg_scalars)
             }
             _ => None,

@@ -1897,6 +1897,27 @@ impl CoreData {
                     .insert((qual, name, single));
             }
         }
+        // Issue #168: stub the project-declared references the reference's
+        // `stub_missing_referenced_types` fixes up — BEFORE the structural
+        // build-failure checks and `finish`, so the synthesized names join the
+        // same maps a written decl would (and the project-sig snapshots above
+        // already exclude them). rigor-rs#1347: the mixin check in
+        // `structural_build_failures` must see these stubs, matching the
+        // reference where `include CoreExt` builds when only `module
+        // CoreExt::Sym` is declared.
+        let project_sig_classes: HashSet<&'static str> = builder
+            .classes
+            .keys()
+            .copied()
+            .filter(|k| !pre_sig.contains(k))
+            .collect();
+        let qualified_project_sig_classes: HashSet<&'static str> = builder
+            .qualified
+            .keys()
+            .copied()
+            .filter(|k| !pre_sig_qualified.contains(k))
+            .collect();
+        synthesize_missing_referenced_types(&mut builder, &qualified_project_sig_classes);
         // rigor-rs#1105: superclass mismatch, duplicated variables, invalid
         // type applications and unknown alias originals fail the class's
         // definition build on the reference too.
@@ -2102,25 +2123,8 @@ impl CoreData {
         // own signatures, per declaration (conformance table only).
         builder.conformance.ingest_capability_roles();
         let conformance = std::mem::take(&mut builder.conformance).finish();
-        let project_sig_classes: HashSet<&'static str> = builder
-            .classes
-            .keys()
-            .copied()
-            .filter(|k| !pre_sig.contains(k))
-            .collect();
-        let qualified_project_sig_classes: HashSet<&'static str> = builder
-            .qualified
-            .keys()
-            .copied()
-            .filter(|k| !pre_sig_qualified.contains(k))
-            .collect();
         let stats_unattributed_classes = std::mem::take(&mut builder.stats_unattributed_classes);
 
-        // Issue #168: stub the project-declared references the reference's
-        // `stub_missing_referenced_types` fixes up — BEFORE `finish`, so the
-        // synthesized names join the same maps a written decl would (and the
-        // project-sig snapshots above already exclude them).
-        synthesize_missing_referenced_types(&mut builder, &qualified_project_sig_classes);
         // rigor-rs#1320: a project reopen of a pre-existing class that names a
         // type nothing provides fails its definition build (`NoTypeFoundError`)
         // on the reference — the stub pass only stubs project-primary classes.
@@ -2141,6 +2145,20 @@ impl CoreData {
                     dup_unbuildable.insert((q, true));
                 }
             }
+        }
+        // rigor-rs#1347: a singleton-only unresolved `extend` type argument
+        // (`extend GG[Unkn]`) also fails the singleton build of every class
+        // that inherits the failed singleton down the superclass chain, so
+        // `Sub.u` reads `Dynamic[top]` on the reference too.
+        if !unresolved_failures.singleton_only.is_empty() {
+            for &name in &unresolved_failures.singleton_only {
+                dup_unbuildable.insert((name, true));
+            }
+            let no_instance_failures: HashSet<&'static str> = HashSet::new();
+            builder.propagate_singleton_build_failures(
+                &mut dup_unbuildable,
+                &no_instance_failures,
+            );
         }
         // Upstream v0.4.7 (#2517): a supplied core can leave classes the
         // reference fails to build (`rbs.coverage.definition-build-failed`);
@@ -2474,6 +2492,9 @@ impl CoreData {
     /// class methods judged absent, 36 `singleton(Gem::Specification)` FPs on
     /// dependabot-core when Slice 2 skipped the walk).
     fn qualified_class_has_singleton_method(&self, qname: &str, method: &str) -> bool {
+        if self.singleton_receiver_failed(qname) {
+            return true;
+        }
         let Some(entry) = self.qualified.get(qname) else {
             return true; // unknown ⇒ silent
         };
@@ -2503,7 +2524,8 @@ impl CoreData {
             }
         }
         // The base-object surface (shared with the short-key path).
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method);
+        let (bases_found, bases_loaded) =
+            self.singleton_bases_lookup(method, self.receiver_is_module(qname));
         if bases_found {
             return true;
         }
@@ -2557,8 +2579,12 @@ impl CoreData {
         for &anc in chain {
             if let Some(entry) = self.qualified.get(anc) {
                 if let Some(&old) = entry.singleton_aliases.get(method) {
+                    let receiver_is_module = chain
+                        .first()
+                        .and_then(|k| self.qualified.get(k))
+                        .is_some_and(|e| e.is_module);
                     if self.qualified_singleton_on_chain(chain, old, depth + 1)
-                        || self.singleton_bases_lookup(old).0
+                        || self.singleton_bases_lookup(old, receiver_is_module).0
                     {
                         return true;
                     }
@@ -3589,6 +3615,12 @@ impl CoreData {
     /// are loaded, and none of (a)/(b) defines `method`. If the class is unknown,
     /// its chain is incomplete, or any base class is missing ⇒ `true`.
     pub fn class_has_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        // rigor-rs#1347: a failed singleton definition (its own, or the
+        // Class/Module base instance definition it builds on) has no known
+        // surface, so absence is inconclusive.
+        if self.singleton_receiver_failed(class_name) {
+            return true;
+        }
         // A project-introduced class/module whose INSTANCE definition cannot
         // build (a class mixed in, a module superclass, an undeclared module
         // self-type on the chain …) reads `Dynamic[top]` on the reference for
@@ -3624,7 +3656,8 @@ impl CoreData {
         // (b) Instance methods of the class object's own ancestry (it is a
         //     `Class`) — `new`, `name`, etc. from Class/Module/Object/Kernel/
         //     BasicObject. Their presence is also a completeness precondition.
-        let (bases_found, bases_loaded) = self.singleton_bases_lookup(method);
+        let (bases_found, bases_loaded) =
+            self.singleton_bases_lookup(method, self.receiver_is_module(class_name));
         if bases_found {
             return true;
         }
@@ -3643,7 +3676,10 @@ impl CoreData {
     /// precondition). Shared by [`Self::class_has_singleton_method`] and the
     /// singleton-alias resolution, so an alias whose TARGET is a base method
     /// (`alias self.compile self.new`, where `new` is `Class#new`) resolves.
-    fn singleton_bases_lookup(&self, method: &str) -> (bool, bool) {
+    fn singleton_bases_lookup(&self, method: &str, receiver_is_module: bool) -> (bool, bool) {
+        if self.singleton_base_failed(receiver_is_module) {
+            return (false, false);
+        }
         const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
         let mut loaded = true;
         let mut found = false;
@@ -3765,8 +3801,12 @@ impl CoreData {
                     // The alias target may live on the singleton chain OR on the
                     // base-class surface (`alias self.compile self.new`, where
                     // `new` is `Class#new`), so check both.
+                    let receiver_is_module = chain
+                        .first()
+                        .and_then(|k| self.classes.get(k))
+                        .is_some_and(|e| e.is_module);
                     if self.singleton_on_chain(chain, old, depth + 1)
-                        || self.singleton_bases_lookup(old).0
+                        || self.singleton_bases_lookup(old, receiver_is_module).0
                     {
                         return true;
                     }
@@ -3887,6 +3927,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&[RbsReturnShape]> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a singleton
         // tuple shape.
@@ -3950,6 +3993,9 @@ impl CoreData {
     /// untyped — `name`/`to_s` are handled by the caller (C3a Part B) and
     /// anything else declines (FP-safe under-emit).
     pub fn singleton_method_return(&self, class_name: &str, method: &str) -> Option<&'static str> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a singleton
         // return.
@@ -3988,6 +4034,9 @@ impl CoreData {
     /// (`def self.x: () -> void`), walked over the own superclass chain like
     /// [`Self::singleton_method_return`].
     pub fn singleton_method_is_void(&self, class_name: &str, method: &str) -> bool {
+        if self.singleton_receiver_failed(class_name) {
+            return false;
+        }
         // rigor-rs#1333: see `method_return` — route whenever a qualified
         // entry exists, so a namespaced core twin cannot leak a singleton
         // void mark.
@@ -4769,6 +4818,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         if self.qualified.contains_key(class_name) {
             return self.qualified_singleton_method_return_block_free(class_name, method);
         }
@@ -5739,6 +5791,9 @@ impl CoreData {
         qname: &str,
         method: &str,
     ) -> Option<&[OverloadSignature]> {
+        if self.singleton_receiver_failed(qname) {
+            return None;
+        }
         let (chain, complete) = self.qualified_singleton_chain(qname);
         if !complete {
             return None;
@@ -6567,10 +6622,48 @@ impl CoreData {
     /// build on the reference (a hard-unbuildable entry, or a module kept soft
     /// so its `define_instance` contribution still serves includers). Every
     /// return/arity/overload lookup on that receiver must decline.
-    fn instance_receiver_failed(&self, class_name: &str) -> bool {
+    pub fn instance_receiver_failed(&self, class_name: &str) -> bool {
         let key = class_name.strip_prefix("::").unwrap_or(class_name);
         self.classes.get(key).is_some_and(|e| e.instance_unbuildable)
             || self.qualified.get(key).is_some_and(|e| e.instance_unbuildable)
+    }
+
+    /// Whether `class_name` is a module declaration (short or qualified).
+    fn receiver_is_module(&self, class_name: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.classes
+            .get(key)
+            .map(|e| e.is_module)
+            .or_else(|| self.qualified.get(key).map(|e| e.is_module))
+            .unwrap_or(false)
+    }
+
+    /// Whether the class object's singleton build depends on an unbuildable
+    /// base instance definition. A class object is an instance of `Class`
+    /// (a module object of `Module`); when that base definition failed to
+    /// build, RBS `build_singleton` raises and every class-level call reads
+    /// `Dynamic[top]` (rigor-rs#1347).
+    fn singleton_base_failed(&self, receiver_is_module: bool) -> bool {
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        self.instance_receiver_failed(base) || !self.ancestors(base).1
+    }
+
+    /// rigor-rs#1347: whether the receiver's OWN singleton definition failed
+    /// to build on the reference — its own singleton failure, or a failed
+    /// `Class` / `Module` base instance definition (the class object's
+    /// singleton build inherits it). Every singleton return/overload/void
+    /// lookup and the absence witness must decline on such a receiver.
+    pub fn singleton_receiver_failed(&self, class_name: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.classes.get(key).is_some_and(|e| e.singleton_unbuildable)
+            || self
+                .qualified
+                .get(key)
+                .is_some_and(|e| e.singleton_unbuildable)
+        {
+            return true;
+        }
+        self.singleton_base_failed(self.receiver_is_module(class_name))
     }
 
     /// The `(return class, nilable)` of `class_name#method` for a receiver the
@@ -6704,6 +6797,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&'static str> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         if self.prefers_qualified_return(class_name) {
             self.qualified_singleton_method_return(class_name, method, 0)
         } else {
@@ -6719,6 +6815,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         // The routing of `receiver_singleton_method_return` →
         // `singleton_method_return` (ADR-0042 Slice 5), flattened.
         if self.prefers_qualified_return(class_name) {
@@ -6734,6 +6833,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<Vec<RbsReturnShape>> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         if !self.prefers_qualified_return(class_name) {
             return self
                 .singleton_method_tuple_return(class_name, method)
@@ -6894,6 +6996,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<&[OverloadSignature]> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         // The singleton class inherits down the SUPERCLASS chain (not the
         // include/ancestor chain). Gather it, then take the first ancestor whose
         // own singleton-overload table records `method`.
@@ -7396,7 +7501,8 @@ impl CoreData {
         }
         // (b) the class object's own ancestry (it is a `Class`): the instance
         //     surface of the five base classes.
-        let (ret_b, found_b, bases_loaded) = self.singleton_bases_return(method);
+        let (ret_b, found_b, bases_loaded) =
+            self.singleton_bases_return(method, self.receiver_is_module(class));
         if found_b {
             return Some(ret_b);
         }
@@ -7489,7 +7595,14 @@ impl CoreData {
     /// The INSTANCE-method return of `method` on the class object's own ancestry
     /// (the five base classes), plus whether all five are loaded — the
     /// return-resolving twin of [`Self::singleton_bases_lookup`].
-    fn singleton_bases_return(&self, method: &str) -> (Option<&'static str>, bool, bool) {
+    fn singleton_bases_return(
+        &self,
+        method: &str,
+        receiver_is_module: bool,
+    ) -> (Option<&'static str>, bool, bool) {
+        if self.singleton_base_failed(receiver_is_module) {
+            return (None, false, false);
+        }
         const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
         let mut loaded = true;
         for base in BASES {
@@ -7529,6 +7642,9 @@ impl CoreData {
         class_name: &str,
         method: &str,
     ) -> Option<(&'static str, bool)> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
         let mut chain: Vec<&'static str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut cur = Some(class_name);
@@ -13920,7 +14036,10 @@ fn synthesize_missing_namespaces(builder: &mut Builder) {
             is_module: true,
             ..Default::default()
         };
-        builder.merge_qualified(key, entry);
+        builder.merge_qualified(key, entry.clone());
+        let leaf = key.rsplit("::").next().unwrap_or(key);
+        builder.short_to_qualified_push(leaf, key);
+        builder.merge(leaf, entry, false);
         builder.known_type_names.insert(key);
         builder.synthesized_type_names.insert(key);
     }
@@ -14028,7 +14147,10 @@ fn synthesize_stub(builder: &mut Builder, name: &str, names: &BTreeSet<String>) 
             is_module: true,
             ..Default::default()
         };
-        builder.merge_qualified(key, entry);
+        builder.merge_qualified(key, entry.clone());
+        let leaf = key.rsplit("::").next().unwrap_or(key);
+        builder.short_to_qualified_push(leaf, key);
+        builder.merge(leaf, entry, false);
         builder.known_type_names.insert(key);
         builder.synthesized_type_names.insert(key);
         true

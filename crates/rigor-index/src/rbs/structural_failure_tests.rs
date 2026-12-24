@@ -2942,3 +2942,96 @@ fn singleton_alias_to_object_kernel_method_still_builds() {
     assert_eq!(idx.singleton_method_return("Time", "now"), Some("Time"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1347: a singleton-only unresolved `extend` type argument on a
+/// reopened core class fails the singleton build of its subclasses too — the
+/// superclass singleton link reaches the failed definition — while the
+/// instance side keeps answering and witnessing. Control: an unrelated class
+/// keeps its singleton surface.
+#[test]
+fn unresolved_extend_singleton_failure_reaches_subclasses() {
+    let (idx, dir) = load(
+        "core_reopen_extend_unresolved_sub",
+        "module GG[T]\nend\n\
+         class String\n  extend GG[Unkn]\nend\n\
+         class Sub < String\n  def self.u: () -> Integer\nend\n\
+         class Control\n  def self.u: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.method_return("String", "upcase"), Some("String"));
+    assert!(!idx.class_has_method("String", "zork"));
+    assert_eq!(idx.singleton_method_return("String", "u"), None);
+    assert_eq!(idx.singleton_method_return("Sub", "u"), None);
+    assert!(idx.class_has_singleton_method("Sub", "zork"));
+    assert!(!idx.class_has_method("Sub", "zork"));
+    // Control: a class outside the failed superclass chain keeps its own
+    // singleton return and witnesses absence.
+    assert_eq!(idx.singleton_method_return("Control", "u"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("Control", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1347: reopening `Class` or `Module` with a missing mixin fails
+/// every class object's singleton build (a class object is an instance of
+/// `Class`, a module object of `Module`). Class-level returns and absence
+/// witnesses decline; a `Class` failure leaves module objects untouched, while
+/// a `Module` failure reaches both. Controls keep answering.
+#[test]
+fn reopened_class_or_module_missing_mixin_fails_class_object_singletons() {
+    let (idx, dir) = load(
+        "reopen_class_missing_mixin",
+        "class Class\n  include NoSuchMod\nend\n\
+         class Integer\n  def self.foo: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("Integer", "foo"), None);
+    assert_eq!(idx.receiver_singleton_method_return("Integer", "foo"), None);
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    assert!(!idx.class_has_singleton_method("Enumerable", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "reopen_module_missing_mixin",
+        "class Module\n  include NoSuchMod\nend\n\
+         class Integer\n  def self.foo: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("Integer", "foo"), None);
+    assert!(idx.class_has_singleton_method("Integer", "zork"));
+    assert!(idx.class_has_singleton_method("Enumerable", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: an intact reopen builds the singleton surface normally.
+    let (idx, dir) = load(
+        "reopen_class_control",
+        "class Class\nend\n\
+         class Integer\n  def self.foo: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("Integer", "foo"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("Integer", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1347: the missing-referenced-type stub pass runs before the mixin
+/// check, so `include` / `extend` of a namespace prefix that only appears as
+/// `Ns::Foo` builds on both engines. A genuinely missing mixin still fails,
+/// and a valid include control keeps its rows.
+#[test]
+fn mixin_namespace_stub_restores_build_coverage() {
+    let (idx, dir) = load(
+        "mixin_namespace_stub",
+        "class Symbol\n  include CoreExt\n  def shout: () -> Integer\nend\n\
+         module CoreExt::Sym\nend\n\
+         class C\n  include Ns\n  def own: () -> Integer\nend\n\
+         class Ns::Foo\nend\n\
+         class E\n  extend Ns\n  def self.own: () -> Integer\nend\n\
+         class MissingHost\n  include Missing\n  def own: () -> Integer\nend\n",
+    );
+    assert_eq!(idx.method_return("Symbol", "shout"), Some("Integer"));
+    assert!(!idx.class_has_method("Symbol", "zork"));
+    assert_eq!(idx.method_return("C", "own"), Some("Integer"));
+    assert!(!idx.class_has_method("C", "zork"));
+    assert_eq!(idx.singleton_method_return("E", "own"), Some("Integer"));
+    assert!(!idx.class_has_singleton_method("E", "zork"));
+    // Control: an undeclared mixin still fails the class's build.
+    assert_eq!(idx.method_return("MissingHost", "own"), None);
+    assert!(idx.class_has_method("MissingHost", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -10430,3 +10430,112 @@ fn empty_and_anonymous_blocks_are_not_block_free_calls_1272() {
     assert_eq!(diags.len(), 1, "block-free control must still fire, got {diags:?}");
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
 }
+
+/// rigor-rs#1347: failed-receiver `nil?` folds decline like the return lookups
+/// do — the reference's `nil?` on a non-nil scalar goes through RBS dispatch,
+/// which reads `Dynamic[top]` when the class build failed. The direct call,
+/// local, safe-nav and interprocedural tail fold all stay silent; buildable
+/// and instance-only-failure controls still fold and fire.
+#[test]
+fn failed_receiver_nil_question_fold_declines() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let bad = "class String\n  include NoSuchMod\nend\n";
+    for (label, src) in [
+        ("direct", &b"\"x\".nil?.nope\n"[..]),
+        ("local", b"a = \"x\"; a.nil?.nope\n"),
+        ("safe-nav", b"\"x\"&.nil?.nope\n"),
+        ("interproc", b"def f; \"x\".nil?; end; a = f; a.nope\n"),
+        ("interproc-endless", b"def f = \"x\".nil?; a = f; a.nope\n"),
+    ] {
+        let diags = call_diags(&format!("nil-failed-{label}"), bad, src);
+        assert!(
+            diags.is_empty(),
+            "{label}: failed String must not fold nil?, got {diags:?}"
+        );
+    }
+    // Controls: a buildable String folds to false and witnesses the typo; an
+    // `extend` failure leaves the instance build standing so the instance fold
+    // still fires, while the class object's singleton fold declines.
+    let good = "class String\n  include Comparable\nend\n";
+    let diags = call_diags("nil-control", good, b"\"x\".nil?.nope\n");
+    assert_eq!(diags.len(), 1, "control must fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let extend_bad = "class String\n  extend NoSuchMod\nend\n";
+    let diags = call_diags("nil-extend-instance", extend_bad, b"\"x\".nil?.nope\n");
+    assert_eq!(diags.len(), 1, "instance fold control must fire, got {diags:?}");
+    let diags = call_diags("nil-extend-singleton", extend_bad, b"String.nil?.nope\n");
+    assert!(diags.is_empty(), "failed singleton must decline, got {diags:?}");
+}
+
+/// rigor-rs#1347: a singleton-only unresolved `extend` type argument reaches
+/// the subclass's singleton build, and reopening `Class` / `Module` with a
+/// missing mixin fails class-object singletons — no port-only typo fires.
+#[test]
+fn singleton_failure_propagation_and_class_object_build() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let extend_sig = "module GG[T]\nend\nclass String\n  extend GG[Unkn]\nend\nclass Sub < String\n  def self.u: () -> Integer\nend\n";
+    for src in [&b"a = Sub.u; a.nope\n"[..], b"Sub.u.nope\n"] {
+        let diags = call_diags("extend-unresolved-sub", extend_sig, src);
+        assert!(diags.is_empty(), "Sub.u must read Dynamic, got {diags:?}");
+    }
+    // Control: Sub's instance build still stands and witnesses the typo.
+    let diags = call_diags("extend-unresolved-instance", extend_sig, b"Sub.new.nope\n");
+    assert_eq!(diags.len(), 1, "Sub instance control must fire, got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for Sub");
+
+    let class_bad = "class Class\n  include NoSuchMod\nend\n";
+    for src in [&b"Integer.zork\n"[..], b"Integer.name.nope\n"] {
+        let diags = call_diags("class-missing-mixin", class_bad, src);
+        assert!(diags.is_empty(), "class object must read Dynamic, got {diags:?}");
+    }
+    let module_bad = "class Module\n  include NoSuchMod\nend\n";
+    for src in [&b"Integer.zork\n"[..], b"Enumerable.zork\n"] {
+        let diags = call_diags("module-missing-mixin", module_bad, src);
+        assert!(diags.is_empty(), "class/module object must read Dynamic, got {diags:?}");
+    }
+    // Control: intact Class reopen still witnesses the class-level typo.
+    let diags = call_diags("class-control", "class Class\nend\n", b"Integer.zork\n");
+    assert_eq!(diags.len(), 1, "class-level control must fire, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+}
+
+/// rigor-rs#1347: the missing-type stub pass runs before the mixin check, so a
+/// mixin naming a namespace prefix (`include CoreExt` with only
+/// `module CoreExt::Sym` declared) builds and restores its rows; a genuinely
+/// missing mixin still declines.
+#[test]
+fn namespace_stub_mixin_restores_rows() {
+    let sig = "class Symbol\n  include CoreExt\n  def shout: () -> Integer\nend\nmodule CoreExt::Sym\nend\n";
+    let diags = run_with_project_sig(
+        "namespace-stub-mixin",
+        sig,
+        b":a.shout.nope\n:a.zork\n:a.shout(1)\n",
+    );
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert_eq!(
+        ids,
+        [
+            CALL_UNDEFINED_METHOD,
+            CALL_UNDEFINED_METHOD,
+            CALL_WRONG_ARITY
+        ],
+        "stubbed mixin must restore rows, got {diags:?}"
+    );
+    let missing_sig = "class Symbol\n  include Missing\n  def shout: () -> Integer\nend\n";
+    let mut missing = run_with_project_sig(
+        "namespace-stub-missing-control",
+        missing_sig,
+        b":a.shout.nope\n",
+    );
+    missing.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+    assert!(missing.is_empty(), "missing mixin control must stay silent, got {missing:?}");
+}

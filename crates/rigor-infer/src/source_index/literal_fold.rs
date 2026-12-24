@@ -856,6 +856,16 @@ impl SourceIndex {
                         a, self_qual, self_kind, defs, memo, visiting, closures,
                     )?);
                 }
+                // rigor-rs#1347: a failed receiver class reads `Dynamic[top]`
+                // for `nil?` (except the `NIL_UNARY` constant fold on a nil
+                // literal), so the interprocedural tail fold must decline.
+                if method == "nil?"
+                    && arg_scalars.is_empty()
+                    && !matches!(recv, Scalar::Nil)
+                    && core.instance_receiver_failed(crate::folding::scalar_class(&recv))
+                {
+                    return None;
+                }
                 crate::folding::fold(&recv, method, &arg_scalars)
             }
         }

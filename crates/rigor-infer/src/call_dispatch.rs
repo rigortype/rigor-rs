@@ -408,10 +408,22 @@ impl<'i> Typer<'i> {
         // zero-FP; the returned `String` is NON-nilable, so the possible-nil
         // channel (which resolves the receiver via `class_name_of`, `None` for a
         // `Singleton`) never mints a nilable fact from it.
-        if (method == "name" || method == "to_s")
-            && matches!(interner.get(recv_ty), Type::Singleton(_))
-        {
-            return self.nominal_or_untyped("String", interner);
+        if method == "name" || method == "to_s" {
+            if let Type::Singleton(class) = interner.get(recv_ty) {
+                // rigor-rs#1347: a class object whose singleton definition failed
+                // to build (its own, or the Class/Module base instance definition
+                // it builds on) reads `Dynamic[top]` on the reference, so the
+                // always-String `name` / `to_s` answer must decline too.
+                let failed = self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .is_some_and(|name| self.index.singleton_receiver_failed(name));
+                if failed {
+                    return interner.untyped();
+                }
+                return self.nominal_or_untyped("String", interner);
+            }
         }
 
         // Kernel intrinsic explicit-receiver spelling: `Kernel.p(x)` /
@@ -695,42 +707,55 @@ impl<'i> Typer<'i> {
                             _ => ast.reads_local_within(ast.get(id).span()),
                         });
                 if !stale_risk {
-                    match folding::fold_outcome(&scalar, method, &arg_scalars) {
-                        folding::FoldOutcome::Value(folded) => {
-                            if folding::oversized_string_result(&folded) {
+                    // rigor-rs#1347: the reference's `ConstantFolding` does not
+                    // own `nil?` on a non-nil scalar (only `NIL_UNARY` does), so
+                    // a failed receiver class reaches RBS dispatch and reads
+                    // `Dynamic[top]` instead of folding to `false`. A `nil`
+                    // literal stays on the constant-fold arm.
+                    let nil_on_failed_receiver = method == "nil?"
+                        && arg_scalars.is_empty()
+                        && !matches!(scalar, Scalar::Nil)
+                        && self
+                            .index
+                            .instance_receiver_failed(folding::scalar_class(&scalar));
+                    if !nil_on_failed_receiver {
+                        match folding::fold_outcome(&scalar, method, &arg_scalars) {
+                            folding::FoldOutcome::Value(folded) => {
+                                if folding::oversized_string_result(&folded) {
+                                    return interner.untyped();
+                                }
+                                return interner.intern(Type::Constant(folded));
+                            }
+                            // `lift_array_result` / `try_fold_divmod`: a
+                            // Tuple of pinned constants — `big.divmod(3)`
+                            // types `for [33333333333333333333, 0]` like the
+                            // oracle (rigor-rs#877).
+                            folding::FoldOutcome::Tuple(elems) => {
+                                let ids: Vec<TypeId> = elems
+                                    .into_iter()
+                                    .map(|s| interner.intern(Type::Constant(s)))
+                                    .collect();
+                                return interner.intern(Type::Tuple(ids));
+                            }
+                            // The reference folds to a Rational/Complex
+                            // constant `Scalar` cannot hold; its pinned
+                            // carrier is silent downstream, so untyped — the
+                            // RBS `Rational`/`Complex` nominal would fire a
+                            // diagnostic the oracle never emits (rigor-rs#877).
+                            folding::FoldOutcome::Unrepresentable => {
                                 return interner.untyped();
                             }
-                            return interner.intern(Type::Constant(folded));
+                            // Upstream #2115's `WidenedResult`: a fold past
+                            // `INTEGER_FOLD_BIT_LIMIT` still knows its class —
+                            // the reference answers `Nominal[Integer]` (or
+                            // `Rational` for a negative exponent), where the
+                            // port's plain decline landed on `Dynamic` and
+                            // `x.zz` stayed silent (rigor-rs#694).
+                            folding::FoldOutcome::Widened(class) => {
+                                return self.nominal_or_untyped(class, interner);
+                            }
+                            folding::FoldOutcome::Declined => {}
                         }
-                        // `lift_array_result` / `try_fold_divmod`: a
-                        // Tuple of pinned constants — `big.divmod(3)`
-                        // types `for [33333333333333333333, 0]` like the
-                        // oracle (rigor-rs#877).
-                        folding::FoldOutcome::Tuple(elems) => {
-                            let ids: Vec<TypeId> = elems
-                                .into_iter()
-                                .map(|s| interner.intern(Type::Constant(s)))
-                                .collect();
-                            return interner.intern(Type::Tuple(ids));
-                        }
-                        // The reference folds to a Rational/Complex
-                        // constant `Scalar` cannot hold; its pinned
-                        // carrier is silent downstream, so untyped — the
-                        // RBS `Rational`/`Complex` nominal would fire a
-                        // diagnostic the oracle never emits (rigor-rs#877).
-                        folding::FoldOutcome::Unrepresentable => {
-                            return interner.untyped();
-                        }
-                        // Upstream #2115's `WidenedResult`: a fold past
-                        // `INTEGER_FOLD_BIT_LIMIT` still knows its class —
-                        // the reference answers `Nominal[Integer]` (or
-                        // `Rational` for a negative exponent), where the
-                        // port's plain decline landed on `Dynamic` and
-                        // `x.zz` stayed silent (rigor-rs#694).
-                        folding::FoldOutcome::Widened(class) => {
-                            return self.nominal_or_untyped(class, interner);
-                        }
-                        folding::FoldOutcome::Declined => {}
                     }
                 }
                 // rigor-rs#499 — a STALE pin cannot fold (the env literal is
@@ -2861,7 +2886,44 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// rigor-rs#1347: whether the receiver type's definition failed to build
+    /// on the reference, so a `nil?` call reads `Dynamic[top]` there instead
+    /// of folding to a `Constant[bool]`. A `nil` literal is exempt: the
+    /// reference's `NIL_UNARY` constant fold answers `nil.nil?` even when
+    /// `NilClass` fails to build.
+    fn receiver_type_build_failed(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Constant(Scalar::Nil) => false,
+            Type::Constant(scalar) => {
+                self.index.instance_receiver_failed(folding::scalar_class(scalar))
+            }
+            Type::Nominal { class, .. } => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))
+                .is_some_and(|name| self.index.instance_receiver_failed(name)),
+            Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
+            Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
+            Type::IntegerRange { .. } => self.index.instance_receiver_failed("Range"),
+            Type::Singleton(class) => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))
+                .is_some_and(|name| self.index.singleton_receiver_failed(name)),
+            Type::Union(members) => members
+                .iter()
+                .any(|&member| self.receiver_type_build_failed(member, interner)),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.receiver_type_build_failed(*base, interner)
+            }
+            _ => false,
+        }
+    }
+
     fn nil_question_answer(&self, ty: TypeId, interner: &Interner) -> Option<bool> {
+        if self.receiver_type_build_failed(ty, interner) {
+            return None;
+        }
         match interner.get(ty) {
             Type::Refined { refinement, .. }
                 if *refinement == RefinementId::RBS_TRUTHY =>
