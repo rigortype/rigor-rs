@@ -1137,6 +1137,167 @@ fn qualify_str(parent_qual: &str, name: &str) -> String {
     }
 }
 
+/// The reference's `discovered_def_nodes` / `discovered_singleton_def_nodes`
+/// as `(owner, method, kind)` candidates for the overridable-method degrade
+/// (`redefiners_of`): every `def` node the definition walk files, including
+/// one under a conditional or modifier (`def helper = 1 if $x`) that
+/// [`walk_fold_defs`] does not capture as a direct fold site. Refine bodies
+/// in a module/top-level context file nowhere in the reference's class
+/// tables, and foreign receiver defs (`def Const.x`) are opaque envelopes
+/// rather than def-node slots.
+pub(crate) fn collect_def_node_candidates(
+    ast: &LoweredAst,
+) -> Vec<(String, String, DefKind)> {
+    struct Ctx {
+        owner: String,
+        in_singleton: bool,
+        refine_applies: bool,
+    }
+    fn walk(
+        ast: &LoweredAst,
+        id: NodeId,
+        ctx: &Ctx,
+        out: &mut Vec<(String, String, DefKind)>,
+    ) {
+        match ast.get(id) {
+            Node::Program { body, .. } | Node::Statements { body, .. } => {
+                for &child in body {
+                    walk(ast, child, ctx, out);
+                }
+            }
+            Node::ClassDef { name, rooted, body, .. }
+            | Node::ModuleDef { name, rooted, body, .. } => {
+                if name.is_empty() {
+                    return;
+                }
+                let parent = if rigor_parse::DECL_SITE_NESTING_SWITCH && *rooted {
+                    ""
+                } else {
+                    ctx.owner.as_str()
+                };
+                let owner = qualify_str(parent, name);
+                let is_module = matches!(ast.get(id), Node::ModuleDef { .. });
+                let child = Ctx {
+                    owner,
+                    in_singleton: false,
+                    refine_applies: is_module,
+                };
+                for &stmt in body {
+                    walk(ast, stmt, &child, out);
+                }
+            }
+            Node::Definition {
+                is_singleton_class: true,
+                singleton_operand,
+                body,
+                ..
+            } => {
+                let owner = match singleton_operand.map(|op| ast.get(op)) {
+                    Some(Node::SelfExpr { .. }) => ctx.owner.clone(),
+                    Some(Node::ConstantRead { name, .. }) if !name.is_empty() => {
+                        name.strip_prefix("::").unwrap_or(name).to_string()
+                    }
+                    _ => return,
+                };
+                let child = Ctx {
+                    owner,
+                    in_singleton: true,
+                    refine_applies: ctx.refine_applies,
+                };
+                for &stmt in body {
+                    walk(ast, stmt, &child, out);
+                }
+            }
+            Node::Definition {
+                name,
+                singleton_name,
+                receiver_def_name,
+                ..
+            } => {
+                let owner = if ctx.owner.is_empty() {
+                    TOPLEVEL_FOLD_OWNER.to_string()
+                } else {
+                    ctx.owner.clone()
+                };
+                match (name, singleton_name, receiver_def_name) {
+                    (Some(m), _, None) => {
+                        let kind =
+                            if ctx.in_singleton { DefKind::Singleton } else { DefKind::Instance };
+                        out.push((owner, m.clone(), kind));
+                    }
+                    (None, Some(m), None) if !ctx.in_singleton => {
+                        out.push((owner, m.clone(), DefKind::Singleton));
+                    }
+                    _ => {}
+                }
+            }
+            Node::Call {
+                receiver,
+                method,
+                args,
+                block_body,
+                ..
+            } => {
+                if !block_body.is_empty()
+                    && (INSTANCE_EVALS.contains(&method.as_str())
+                        || CLASS_EVALS.contains(&method.as_str()))
+                {
+                    return;
+                }
+                let meta_new = receiver.is_some_and(|r| {
+                    matches!(
+                        ast.get(r),
+                        Node::ConstantRead { name, .. }
+                            if matches!(
+                                (name.as_str(), method.as_str()),
+                                ("Class", "new")
+                                    | ("Module", "new")
+                                    | ("Struct", "new")
+                                    | ("Data", "define")
+                            )
+                    )
+                });
+                if meta_new && !block_body.is_empty() {
+                    return;
+                }
+                if method == "refine"
+                    && receiver.is_none()
+                    && ctx.refine_applies
+                    && !block_body.is_empty()
+                    && args.first().is_some_and(|&a| {
+                        matches!(
+                            ast.get(a),
+                            Node::ConstantRead { dynamic_base: false, .. }
+                        )
+                    })
+                {
+                    return;
+                }
+                let mut children = Vec::new();
+                super::def_attribution::def_walk_children(ast.get(id), &mut children);
+                for child in children {
+                    walk(ast, child, ctx, out);
+                }
+            }
+            node => {
+                let mut children = Vec::new();
+                super::def_attribution::def_walk_children(node, &mut children);
+                for child in children {
+                    walk(ast, child, ctx, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let root = Ctx {
+        owner: String::new(),
+        in_singleton: false,
+        refine_applies: true,
+    };
+    walk(ast, ast.root(), &root, &mut out);
+    out
+}
+
 pub(crate) fn walk_fold_defs(
     ast: &LoweredAst,
     node: NodeId,

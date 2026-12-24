@@ -282,9 +282,21 @@ impl HeaderNestings {
     /// Merge another file's table into this one. Site rows keep their
     /// `(file, node)` key; buckets fold with `merge_header_nesting_bucket`.
     pub fn merge(&mut self, other: HeaderNestings) {
-        self.sites.extend(other.sites);
-        for (name, incoming) in other.buckets {
-            self.buckets.entry(name).or_default().merge(incoming);
+        self.merge_from(&other);
+    }
+
+    /// [`Self::merge`] without consuming the other file's table.
+    pub fn merge_from(&mut self, other: &HeaderNestings) {
+        self.sites.extend(other.sites.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.merge_buckets_from(other);
+    }
+
+    /// Merge only the class → ancestor-cref buckets (the read surface of
+    /// `resolve_override_ancestor`), without copying per-file declaration
+    /// sites the source index does not read.
+    pub fn merge_buckets_from(&mut self, other: &HeaderNestings) {
+        for (name, incoming) in &other.buckets {
+            self.buckets.entry(name.clone()).or_default().merge(incoming.clone());
         }
     }
 

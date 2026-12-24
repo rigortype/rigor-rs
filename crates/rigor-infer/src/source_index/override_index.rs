@@ -276,21 +276,51 @@ impl SourceIndex {
     }
 
     pub(crate) fn resolve_override_ancestor(&self, subclass: &str, raw: &str) -> Option<String> {
-        let raw = raw.strip_prefix("::").unwrap_or(raw);
+        // `ancestor_name_candidates`: a ROOTED ancestor spelling is anchored
+        // at the top level and has no candidate list.
+        if let Some(rooted) = raw.strip_prefix("::") {
+            return self.override_classes.contains_key(rooted).then(|| rooted.to_string());
+        }
+        // The recorded declaration-site crefs (`discovered_header_nestings`)
+        // answer a compact `class P::Foo` from the top level with no `P`
+        // rung — the peel below would otherwise resolve `< Foo` to the
+        // subclass `P::Foo` itself.
+        let resolve_chain = |chain: &[String]| -> Option<String> {
+            chain
+                .iter()
+                .map(|entry| format!("{entry}::{raw}"))
+                .chain(std::iter::once(raw.to_string()))
+                .find(|candidate| self.override_classes.contains_key(candidate))
+        };
+        if let Some(bucket) = self.header_nestings.bucket(subclass) {
+            if let Some(entries) = bucket.entries_for(Some(raw)) {
+                let resolved: Vec<String> = entries
+                    .chains()
+                    .iter()
+                    .filter_map(|chain| resolve_chain(chain))
+                    .collect();
+                let mut unique = resolved.clone();
+                unique.sort();
+                unique.dedup();
+                if unique.len() > 1 {
+                    return None;
+                }
+                if let Some(answer) = unique.into_iter().next() {
+                    return Some(answer);
+                }
+                return None;
+            }
+        }
         let segments: Vec<&str> = subclass.split("::").collect();
-        // Drop the subclass's own last segment; try its enclosing scopes
-        // longest-first, then the top level (bare `raw`).
-        for i in (0..segments.len()).rev() {
-            let candidate = if i == 0 {
-                raw.to_string()
-            } else {
-                format!("{}::{}", segments[..i].join("::"), raw)
-            };
+        // `peeled_header_nesting`: every proper prefix of the qualified
+        // name, innermost first, then the bare spelling.
+        for i in (1..segments.len()).rev() {
+            let candidate = format!("{}::{}", segments[..i].join("::"), raw);
             if self.override_classes.contains_key(&candidate) {
                 return Some(candidate);
             }
         }
-        None
+        self.override_classes.contains_key(raw).then(|| raw.to_string())
     }
 
     /// Fold one (re)definition of a QUALIFIED override class into the index.

@@ -542,10 +542,20 @@ pub struct Harvest {
     discovered_decls: Vec<String>,
     /// Pass 4a, in walk order.
     fold_defs: Vec<HarvestedFoldDef>,
+    /// Every `def` node the reference's `discovered_def_nodes` /
+    /// `discovered_singleton_def_nodes` files (`(owner, method, kind)`),
+    /// including indirect/conditional defs the direct fold walk skips — the
+    /// overridable-method degrade's definer candidates.
+    def_node_candidates: Vec<(String, String, DefKind)>,
     /// rigor-rs#446 — the file holds a `refine` in a context the census
     /// could not charge to a module (`refine_walk::scan_refinements`'s
     /// `global_wildcard`) ⇒ [`SourceIndex::refinement_wildcard`].
     targets_wildcard: bool,
+    /// The file's declaration-site header nestings
+    /// (`const_resolver::HeaderNestings`): the cref each ancestor spelling a
+    /// class's site wrote resolves in, used by `resolve_override_ancestor`
+    /// (reference `ancestor_name_candidates` / `discovered_header_nestings`).
+    header_nestings: crate::const_resolver::HeaderNestings,
 }
 
 /// The per-run source-class index + instance-class registry. Built once per file.
@@ -592,6 +602,10 @@ pub struct SourceIndex {
     /// two (a tail is either param-rooted or not). Same cross-file NAME keying and
     /// the same reopen-disagreement decline apply.
     param_bound_returns: HashMap<(String, String), ParamBoundReturn>,
+    /// Per-file declaration header nestings merged project-wide
+    /// (reference `discovered_header_nestings`): the cref each class's
+    /// ancestor spelling was written in.
+    header_nestings: crate::const_resolver::HeaderNestings,
     /// ADR-35 slice 1: the lexically-qualified override index for
     /// `def.override-visibility-reduced` (see [`OverrideClass`]). Keyed by FULL
     /// qualified name to avoid the last-component name-collision merge.
