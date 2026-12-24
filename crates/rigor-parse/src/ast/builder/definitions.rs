@@ -67,15 +67,16 @@ impl<'src> Builder<'src> {
             // write is not mis-attributed to the method body). Params themselves
             // stay unbound (Dynamic ⇒ silent), so only a literal/constant
             // receiver in a default is ever witnessed — the FP-safe subset.
+            let mut param_defaults = Vec::new();
             if let Some(params) = def.parameters() {
                 for opt in params.optionals().iter() {
                     if let Some(o) = opt.as_optional_parameter_node() {
-                        let _ = self.lower_node(&o.value());
+                        param_defaults.push(self.lower_node(&o.value()));
                     }
                 }
                 for kw in params.keywords().iter() {
                     if let Some(o) = kw.as_optional_keyword_parameter_node() {
-                        let _ = self.lower_node(&o.value());
+                        param_defaults.push(self.lower_node(&o.value()));
                     }
                 }
             }
@@ -111,6 +112,7 @@ impl<'src> Builder<'src> {
                 params,
                 param_shape,
                 param_names: all_param_names(def.parameters().as_ref()),
+                param_defaults,
                 name_span,
                 singleton_operand: None,
                 body,
@@ -234,6 +236,7 @@ impl<'src> Builder<'src> {
                 params: None,    // no single method ⇒ no param binding.
                 param_shape: ParamShape::default(),
                 param_names: Vec::new(),
+                param_defaults: Vec::new(),
                 name_span: None, // no single name ⇒ no name span.
                 singleton_operand: Some(operand),
                 body,

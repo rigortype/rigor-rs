@@ -365,6 +365,7 @@ impl<'src> Builder<'src> {
             //     `while action = q.pop; f(&action); end` with no read of `action`
             //     and FALSELY flag the write. `&` alone (argument forwarding) has
             //     no expression and lowers to nothing.
+            let mut block_param_defaults = Vec::new();
             let block_body = match call.block() {
                 None => Vec::new(),
                 Some(b) => {
@@ -396,7 +397,7 @@ impl<'src> Builder<'src> {
                         }
                         if let Some(params) = bn.parameters() {
                             if let Some(bp) = params.as_block_parameters_node() {
-                                self.lower_closure_param_defaults(&bp);
+                                block_param_defaults = self.lower_closure_param_defaults(&bp);
                             }
                         }
                         let body = self.lower_optional_body(bn.body().as_ref());
@@ -462,6 +463,7 @@ impl<'src> Builder<'src> {
                 block_locals,
                 block_params,
                 block_param_clause,
+                block_param_defaults,
                 explicit_arg_list: call.arguments().is_some(),
                 message_span,
                 // `x&.foo` ⇒ safe-nav; `x.foo` ⇒ plain dot. Threaded so

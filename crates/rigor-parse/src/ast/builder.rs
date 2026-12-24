@@ -689,20 +689,22 @@ impl<'src> Builder<'src> {
     /// block (`each { |a = x| … }`) and a lambda (`->(a = x) { … }`),
     /// whose parameter lists share Prism's `BlockParametersNode`
     /// (rigor-rs#965 review).
-    fn lower_closure_param_defaults(&mut self, bp: &ruby_prism::BlockParametersNode<'_>) {
+    fn lower_closure_param_defaults(&mut self, bp: &ruby_prism::BlockParametersNode<'_>) -> Vec<NodeId> {
         let Some(params) = bp.parameters() else {
-            return;
+            return Vec::new();
         };
+        let mut defaults = Vec::new();
         for opt in params.optionals().iter() {
             if let Some(o) = opt.as_optional_parameter_node() {
-                let _ = self.lower_node(&o.value());
+                defaults.push(self.lower_node(&o.value()));
             }
         }
         for kw in params.keywords().iter() {
             if let Some(o) = kw.as_optional_keyword_parameter_node() {
-                let _ = self.lower_node(&o.value());
+                defaults.push(self.lower_node(&o.value()));
             }
         }
+        defaults
     }
 
     /// Lower an *optional* body node (a `def`/`class`/`module`/block body, which

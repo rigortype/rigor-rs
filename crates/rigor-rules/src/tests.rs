@@ -7640,6 +7640,139 @@ fn refine_placement_class_contexts_charge_nothing() {
     }
 }
 
+/// rigor-rs#1346 — block-pass `refine(String, &b)`, `send(:refine, String) { … }`
+/// and a `refine` in a parameter default all charge the targets-wildcard the
+/// reference records in a `< Module` / `::Module` subclass method and a plain
+/// module instance `def`, while the class-DSL and module-body controls keep
+/// firing (or charge only their own module).
+#[test]
+fn refine_block_pass_send_and_parameter_defaults_charge_like_reference() {
+    let undefined = |src: &str| -> Vec<String> {
+        run(src.as_bytes())
+            .into_iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .map(|d| d.message)
+            .collect()
+    };
+
+    // Block-pass `refine(String, &b)`.
+    for ctx in [
+        "class X < Module; def go(&b) = refine(String, &b); end",
+        "class X < ::Module; def go(&b) = refine(String, &b); end",
+        "module M; def go(&b) = refine(String, &b); end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Must-still-fire controls: a module body's block-pass `refine` raises
+    // (the reference's `account_other_refine` needs a literal BlockNode), a
+    // plain class's is the class DSL, and a module own method charges only
+    // its own module.
+    assert_eq!(
+        undefined("module M; refine(String, &b); end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("class X; def go(&b) = refine(String, &b); end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("module M; def self.go(&b) = refine(String, &b); end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; def self.go(&b) = refine(String, &b); end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+
+    // `send(:refine, …)` and its literal spellings.
+    for ctx in [
+        "class X < Module; def go; send(:refine, String) { def shout = 1 }; end; end",
+        "class X < ::Module; def go; send(:refine, String) { def shout = 1 }; end; end",
+        "module M; def go; send(:refine, String) { def shout = 1 }; end; end",
+        "class X < Module; def go; public_send(:refine, String) { def shout = 1 }; end; end",
+        "class X < Module; def go; __send__(:refine, String) { def shout = 1 }; end; end",
+        "class X < Module; def go; send(\"refine\", String) { def shout = 1 }; end; end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Controls: a plain class method is data; a module body charges only its
+    // own module; a non-refine symbol, a compared symbol and a hash key are
+    // inert (the hash VALUE is not).
+    assert_eq!(
+        undefined("class X; def go; send(:refine, String) { def shout = 1 }; end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("module M; send(:refine, String) { def shout = 1 }; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; send(:refine, String) { def shout = 1 }; end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+    assert_eq!(
+        undefined("class X < Module; def go; send(:shout); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("class X < Module; def go; x == :refine; end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("class X < Module; def go; h = { refine: 1 }; end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "class X < Module; def go; h = { a: :refine }; end; end; module Q; end; using Q; \"a\".shout\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        "class X < Module; def go; :refine; end; end; module Q; end; using Q; \"a\".shout\n"
+    )
+    .is_empty());
+
+    // Parameter-default `refine` (positional, keyword, block and lambda).
+    for ctx in [
+        "class X < Module; def go(a = refine(String) { def shout = 1 }); end; end",
+        "class X < ::Module; def go(a = refine(String) { def shout = 1 }); end; end",
+        "module M; def go(a = refine(String) { def shout = 1 }); end; end",
+        "class X < Module; def go(a: refine(String) { def shout = 1 }); end; end",
+        "class X < Module; def go; foo { |a = refine(String) { def shout = 1 }| }; end; end",
+        "class X < Module; def go; f = ->(a = refine(String) { def shout = 1 }) {}; end; end",
+    ] {
+        let src = format!("{ctx}; module Q; end; using Q; \"a\".shout\n");
+        assert_eq!(undefined(&src), Vec::<String>::new(), "{ctx}");
+    }
+    // Controls: a plain class default is the class DSL; a module own method
+    // or `def M.go` charges only its module; a plain default fires.
+    assert_eq!(
+        undefined("class X; def go(a = refine(String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert_eq!(
+        undefined("module M; def self.go(a = refine(String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; def self.go(a = refine(String) { def shout = 1 }); end; end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+    assert_eq!(
+        undefined("module M; def M.go(a = refine(String) { def shout = 1 }); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+    assert!(undefined(
+        "module M; def M.go(a = refine(String) { def shout = 1 }); end; end; using M; \"a\".shout\n"
+    )
+    .is_empty());
+    assert_eq!(
+        undefined("class X < Module; def go(a = 1); end; end; module Q; end; using Q; \"a\".shout\n").len(),
+        1
+    );
+}
+
 /// rigor-rs#472 item 3: a literal collection local inside a `def` names its
 /// literal shape (the collection-shape snapshot's carrier) as the reference's
 /// scope does; a mutated seed, or one whose element the port types
