@@ -562,12 +562,17 @@ pub enum RetainedParamType {
     Union(Vec<RetainedParamType>),
     /// An optional `T?` — the inner type retained one level deep.
     Optional(Box<RetainedParamType>),
+    /// An intersection `A & B & ...` — each member retained one level deep
+    /// (rigor-rs#1343: the reference's `translate_intersection` reads its
+    /// first static-evidence member, so an alias RHS must keep the members
+    /// apart instead of collapsing the whole shape to verbatim `Other` text).
+    Intersection(Vec<RetainedParamType>),
     /// A fixed tuple `[A, B]` — element-wise so a generic argument such as
     /// `Hash[[K, V], Integer]` renders faithfully; semantically conservative
     /// like `Other` (the acceptance walks admit it).
     Tuple(Vec<RetainedParamType>),
     /// Any other type shape (base types `bool`/`nil`/`untyped`/`void`/`self`,
-    /// literals, records, procs, singletons, intersections, …). The `String`
+    /// literals, records, procs, singletons, …). The `String`
     /// is the verbatim written form sliced from the RBS source.
     Other(String),
 }
@@ -599,13 +604,18 @@ impl RetainedParamType {
                     _ => RetainedParamType::Interface(name, args),
                 }
             }
-            RetainedParamType::Union(members) | RetainedParamType::Tuple(members) => {
+            RetainedParamType::Union(members)
+            | RetainedParamType::Intersection(members)
+            | RetainedParamType::Tuple(members) => {
                 let members = members
                     .iter()
                     .map(|m| m.substitute_vars(subst))
                     .collect();
                 match self {
                     RetainedParamType::Union(_) => RetainedParamType::Union(members),
+                    RetainedParamType::Intersection(_) => {
+                        RetainedParamType::Intersection(members)
+                    }
                     _ => RetainedParamType::Tuple(members),
                 }
             }
@@ -747,7 +757,7 @@ pub enum RbsConstantShape {
     /// `(key, type, optional)` triples in declaration order.
     Record(Vec<(&'static str, RbsConstantShape, bool)>),
     /// `A & B` ⇒ the translator's "first member carrying static evidence"
-    /// arm — the first member that is not [`Unknown`](Self::Unknown).
+    /// arm — the first member that is not `Top` or `Untyped`/`Dynamic`.
     Intersection(Vec<RbsConstantShape>),
     /// A `type` alias reference, retained UNEXPANDED (the reference expands
     /// through the loader with an 8-deep budget); the infer side resolves it
@@ -758,9 +768,97 @@ pub enum RbsConstantShape {
     SelfType,
     /// RBS `instance`: an instance of the receiver's class (also truthy).
     InstanceType,
-    /// Any other shape (`untyped`, `top`, `bot`, `void`, `class`, a variable,
-    /// an interface) — the decline arm; see the enum doc.
+    /// RBS `top` / `void` — `Type::Top`. Distinct from [`Unknown`](Self::Unknown)
+    /// (`untyped` ⇒ `Dynamic[top]`) because `Combinator.union` absorbs every
+    /// member into `Top`, while a union with `untyped` stays a `Union` and
+    /// carries static evidence with unknown truthiness (rigor-rs#1343).
+    Top,
+    /// RBS `bot` — `Type::Bot`. Carries static evidence (an intersection stops
+    /// here) with unknown truthiness, and is dropped from a union.
+    Bot,
+    /// Any other shape (`untyped`, `class`, a variable, an interface) — the
+    /// `Dynamic[top]` decline arm; see the enum doc.
     Unknown,
+}
+
+/// The reference translator's static-evidence outcome for one RBS shape,
+/// collapsed to what truthiness reads (`RbsTypeTranslator.translate_in`):
+/// whether the translated type is a static carrier, and if so whether its
+/// Ruby truthiness is known. `Top` stays distinct from `Untyped` (`Dynamic`)
+/// because `Combinator.union` absorbs everything into `Top`, while a union
+/// with `Dynamic` remains a `Union` and therefore carries static evidence
+/// with unknown truthiness (rigor-rs#1343).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RbsEvidence {
+    /// Translates to `Top` (`top`/`void`): no static evidence; a union
+    /// containing it collapses to `Top`.
+    Top,
+    /// Translates to `Dynamic[top]` (`untyped`, `class`, an unbound variable,
+    /// an interface): no static evidence; a union with a static member stays a
+    /// `Union` and is evidence with unknown truthiness.
+    Untyped,
+    /// Translates to `Bot`: static evidence (an intersection stops here) with
+    /// unknown truthiness; a union drops it.
+    Bot,
+    /// Translates to a static carrier; `Some(b)` is known truthiness, `None`
+    /// unknown (`bool`, a mixed union, ...).
+    Static(Option<bool>),
+}
+
+impl RbsEvidence {
+    /// `RbsTypeTranslator.translate_union` / `Combinator.union`: `Top`
+    /// absorbs, `Bot` is dropped, a lone `Untyped` collapses to `Dynamic[top]`,
+    /// and any remaining multi-member union is static evidence whose
+    /// truthiness is known only when every member agrees.
+    fn union_of(members: impl IntoIterator<Item = RbsEvidence>) -> RbsEvidence {
+        let members: Vec<RbsEvidence> = members.into_iter().collect();
+        if members.iter().any(|m| matches!(m, RbsEvidence::Top)) {
+            return RbsEvidence::Top;
+        }
+        let members: Vec<RbsEvidence> = members
+            .into_iter()
+            .filter(|m| !matches!(m, RbsEvidence::Bot))
+            .collect();
+        if members.is_empty() {
+            return RbsEvidence::Bot;
+        }
+        if members
+            .iter()
+            .all(|m| matches!(m, RbsEvidence::Untyped))
+        {
+            return RbsEvidence::Untyped;
+        }
+        let mut truth: Option<bool> = None;
+        let mut unknown = false;
+        for member in members {
+            match member {
+                RbsEvidence::Untyped | RbsEvidence::Static(None) => unknown = true,
+                RbsEvidence::Static(Some(b)) => match truth {
+                    Some(prev) if prev != b => unknown = true,
+                    _ => truth = Some(b),
+                },
+                RbsEvidence::Top | RbsEvidence::Bot => unreachable!(),
+            }
+        }
+        RbsEvidence::Static(if unknown { None } else { truth })
+    }
+
+    /// `RbsTypeTranslator.translate_intersection`: the first member that is
+    /// neither `Top` nor `Dynamic[top]` (`Bot` qualifies); no informative
+    /// member degrades to `Dynamic[top]`.
+    fn intersection_of(members: impl IntoIterator<Item = RbsEvidence>) -> RbsEvidence {
+        members
+            .into_iter()
+            .find(|m| !matches!(m, RbsEvidence::Top | RbsEvidence::Untyped))
+            .unwrap_or(RbsEvidence::Untyped)
+    }
+
+    fn truthiness(self) -> Option<bool> {
+        match self {
+            RbsEvidence::Static(truth) => truth,
+            RbsEvidence::Top | RbsEvidence::Untyped | RbsEvidence::Bot => None,
+        }
+    }
 }
 
 impl RbsConstantShape {
@@ -802,6 +900,8 @@ impl RbsConstantShape {
             | RbsConstantShape::Bool
             | RbsConstantShape::SelfType
             | RbsConstantShape::InstanceType
+            | RbsConstantShape::Top
+            | RbsConstantShape::Bot
             | RbsConstantShape::Unknown => {}
         }
     }
@@ -4314,165 +4414,115 @@ impl CoreData {
     /// The truthiness of one retained RBS return shape: `Some(true)` always
     /// truthy, `Some(false)` always falsey, `None` unknown (rigor-rs#1258).
     fn shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
-        self.shape_truthiness_depth(shape, 0)
+        self.shape_evidence_depth(shape, 0).truthiness()
     }
 
-    fn shape_truthiness_depth(&self, shape: &RbsConstantShape, depth: usize) -> Option<bool> {
+    /// One unified walk over an RBS return shape, mirroring the reference
+    /// translator's static-evidence outcome (`RbsTypeTranslator.translate_in`).
+    /// This replaces the paired evidence/truthiness walks of #1312: the two
+    /// must agree on which member an intersection picks, and only `Top` (not
+    /// `Dynamic`/`untyped`) absorbs a union (rigor-rs#1343).
+    fn shape_evidence_depth(&self, shape: &RbsConstantShape, depth: usize) -> RbsEvidence {
         match shape {
-            RbsConstantShape::ClassInstance(name, _) => Some(!matches!(
+            RbsConstantShape::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
                 name.strip_prefix("::").unwrap_or(name),
                 "NilClass" | "FalseClass"
-            )),
+            ))),
             RbsConstantShape::ClassSingleton(_)
             | RbsConstantShape::Proc
             | RbsConstantShape::Tuple(_)
             | RbsConstantShape::Record(_)
             | RbsConstantShape::SelfType
-            | RbsConstantShape::InstanceType => Some(true),
-            RbsConstantShape::Literal(scalar) => Some(!matches!(
+            | RbsConstantShape::InstanceType => RbsEvidence::Static(Some(true)),
+            RbsConstantShape::Literal(scalar) => RbsEvidence::Static(Some(!matches!(
                 scalar,
                 rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false)
-            )),
-            RbsConstantShape::Nil => Some(false),
-            RbsConstantShape::Bool => None,
-            RbsConstantShape::Optional(inner) => match self.shape_truthiness_depth(inner, depth) {
-                Some(false) => Some(false),
-                _ => None,
-            },
-            RbsConstantShape::Union(members) => {
-                let mut out: Option<bool> = None;
-                for m in members {
-                    let t = self.shape_truthiness_depth(m, depth)?;
-                    match out {
-                        Some(prev) if prev != t => return None,
-                        _ => out = Some(t),
-                    }
-                }
-                out
-            }
-            // `translate_intersection` reads the first member carrying static
-            // evidence. `bool` (`true | false`) IS evidence with unknown
-            // truthiness, so it must stop the walk instead of being skipped
-            // for a later truthy member (`bool & Integer` keeps both arms).
-            RbsConstantShape::Intersection(members) => members
-                .iter()
-                .find(|m| self.shape_has_static_evidence(m, depth))
-                .and_then(|m| self.shape_truthiness_depth(m, depth)),
-            RbsConstantShape::Alias(name, args) => {
-                if depth >= Self::ALIAS_EXPANSION_CAP {
-                    return None;
-                }
-                let args: Vec<RetainedParamType> =
-                    args.iter().map(shape_to_retained).collect();
-                self.alias_truthiness(name, &args, depth + 1)
-            }
-            RbsConstantShape::Unknown => None,
-        }
-    }
-
-    /// Whether `shape` translates to a static carrier on the reference
-    /// (`RbsTypeTranslator.translate_in`) rather than `Dynamic[top]` / `Top`.
-    /// Mirrors `translate_intersection`'s "first member carrying static
-    /// evidence" predicate: a `bool` union, an optional, or a union with one
-    /// informative member is evidence even when its truthiness is unknown.
-    fn shape_has_static_evidence(&self, shape: &RbsConstantShape, depth: usize) -> bool {
-        match shape {
-            RbsConstantShape::ClassInstance(_, _)
-            | RbsConstantShape::ClassSingleton(_)
-            | RbsConstantShape::Proc
-            | RbsConstantShape::Literal(_)
-            | RbsConstantShape::Nil
-            | RbsConstantShape::Bool
-            | RbsConstantShape::Tuple(_)
-            | RbsConstantShape::Record(_)
-            | RbsConstantShape::SelfType
-            | RbsConstantShape::InstanceType => true,
-            RbsConstantShape::Optional(inner) => self.shape_has_static_evidence(inner, depth),
-            RbsConstantShape::Union(members) | RbsConstantShape::Intersection(members) => {
-                members.iter().any(|m| self.shape_has_static_evidence(m, depth))
-            }
-            RbsConstantShape::Alias(name, args) => {
-                if depth >= Self::ALIAS_EXPANSION_CAP {
-                    return false;
-                }
-                let args: Vec<RetainedParamType> =
-                    args.iter().map(shape_to_retained).collect();
-                self.alias_has_static_evidence(name, &args, depth + 1)
-            }
-            RbsConstantShape::Unknown => false,
-        }
-    }
-
-    /// The retained-`RetainedParamType` twin of [`Self::shape_has_static_evidence`]
-    /// for an alias expansion.
-    fn alias_has_static_evidence(
-        &self,
-        name: &str,
-        args: &[RetainedParamType],
-        depth: usize,
-    ) -> bool {
-        if depth >= Self::ALIAS_EXPANSION_CAP {
-            return false;
-        }
-        let Some(rhs) = self.resolve_type_alias(name).cloned() else {
-            return false;
-        };
-        let params = self.type_alias_params(name);
-        let rhs = match params {
-            Some(params) if !params.is_empty() && params.len() == args.len() => {
-                let subst: Vec<(&'static str, RetainedParamType)> = params
+            ))),
+            RbsConstantShape::Nil => RbsEvidence::Static(Some(false)),
+            // `translate_bool` folds `bool` to `true | false`: static evidence
+            // whose truthiness is unknown.
+            RbsConstantShape::Bool => RbsEvidence::Static(None),
+            // `translate_optional` is `union(inner, Constant[nil])`.
+            RbsConstantShape::Optional(inner) => RbsEvidence::union_of([
+                self.shape_evidence_depth(inner, depth),
+                RbsEvidence::Static(Some(false)),
+            ]),
+            RbsConstantShape::Union(members) => RbsEvidence::union_of(
+                members
                     .iter()
-                    .zip(args.iter())
-                    .map(|(p, a)| (*p, a.clone()))
-                    .collect();
-                rhs.substitute_vars(&subst)
+                    .map(|m| self.shape_evidence_depth(m, depth)),
+            ),
+            RbsConstantShape::Intersection(members) => RbsEvidence::intersection_of(
+                members
+                    .iter()
+                    .map(|m| self.shape_evidence_depth(m, depth)),
+            ),
+            RbsConstantShape::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsEvidence::Untyped;
+                }
+                let args: Vec<RetainedParamType> =
+                    args.iter().map(shape_to_retained).collect();
+                match self.expand_retained_alias(name, &args) {
+                    Some(rhs) => self.retained_evidence_depth(&rhs, depth + 1),
+                    None => RbsEvidence::Untyped,
+                }
             }
-            _ => rhs,
-        };
-        self.retained_has_static_evidence(&rhs, depth)
-    }
-
-    fn retained_has_static_evidence(&self, t: &RetainedParamType, depth: usize) -> bool {
-        match t {
-            RetainedParamType::ClassInstance(_, _) | RetainedParamType::Tuple(_) => true,
-            RetainedParamType::Alias(name, args) => {
-                self.alias_has_static_evidence(name, args, depth + 1)
-            }
-            RetainedParamType::Interface(_, _) | RetainedParamType::Variable(_) => false,
-            RetainedParamType::Union(members) => {
-                members.iter().any(|m| self.retained_has_static_evidence(m, depth))
-            }
-            RetainedParamType::Optional(inner) => {
-                self.retained_has_static_evidence(inner, depth)
-            }
-            RetainedParamType::Other(text) => Self::other_written_has_evidence(text),
+            RbsConstantShape::Top => RbsEvidence::Top,
+            RbsConstantShape::Bot => RbsEvidence::Bot,
+            RbsConstantShape::Unknown => RbsEvidence::Untyped,
         }
     }
 
-    fn other_written_has_evidence(text: &str) -> bool {
-        let s = text.trim();
-        match s {
-            "untyped" | "top" | "void" | "class" => false,
-            _ if s.starts_with('_') => false,
-            _ => true,
+    /// The retained-`RetainedParamType` twin of [`Self::shape_evidence_depth`]
+    /// (alias RHS, method-parameter aliases).
+    fn retained_evidence_depth(&self, t: &RetainedParamType, depth: usize) -> RbsEvidence {
+        match t {
+            RetainedParamType::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
+                name.strip_prefix("::").unwrap_or(name),
+                "NilClass" | "FalseClass"
+            ))),
+            RetainedParamType::Alias(name, args) => {
+                if depth >= Self::ALIAS_EXPANSION_CAP {
+                    return RbsEvidence::Untyped;
+                }
+                match self.expand_retained_alias(name, args) {
+                    Some(rhs) => self.retained_evidence_depth(&rhs, depth + 1),
+                    None => RbsEvidence::Untyped,
+                }
+            }
+            RetainedParamType::Interface(_, _) | RetainedParamType::Variable(_) => {
+                RbsEvidence::Untyped
+            }
+            RetainedParamType::Union(members) => RbsEvidence::union_of(
+                members
+                    .iter()
+                    .map(|m| self.retained_evidence_depth(m, depth)),
+            ),
+            RetainedParamType::Optional(inner) => RbsEvidence::union_of([
+                self.retained_evidence_depth(inner, depth),
+                RbsEvidence::Static(Some(false)),
+            ]),
+            RetainedParamType::Intersection(members) => RbsEvidence::intersection_of(
+                members
+                    .iter()
+                    .map(|m| self.retained_evidence_depth(m, depth)),
+            ),
+            RetainedParamType::Tuple(_) => RbsEvidence::Static(Some(true)),
+            RetainedParamType::Other(text) => Self::other_written_evidence(text),
         }
     }
 
     /// Resolve `name`'s alias RHS with `args` substituted for its declared type
-    /// parameters (`type t[T] = T; t[String]` ⇒ `String`), then read its
-    /// truthiness.
-    fn alias_truthiness(
+    /// parameters (`type t[T] = T; t[String]` ⇒ `String`).
+    fn expand_retained_alias(
         &self,
         name: &str,
         args: &[RetainedParamType],
-        depth: usize,
-    ) -> Option<bool> {
-        if depth >= Self::ALIAS_EXPANSION_CAP {
-            return None;
-        }
+    ) -> Option<RetainedParamType> {
         let rhs = self.resolve_type_alias(name)?.clone();
         let params = self.type_alias_params(name);
-        let rhs = match params {
+        Some(match params {
             Some(params) if !params.is_empty() && params.len() == args.len() => {
                 let subst: Vec<(&'static str, RetainedParamType)> = params
                     .iter()
@@ -4482,53 +4532,22 @@ impl CoreData {
                 rhs.substitute_vars(&subst)
             }
             _ => rhs,
-        };
-        self.retained_truthiness_depth(&rhs, depth)
+        })
     }
 
-    fn retained_truthiness_depth(
-        &self,
-        t: &RetainedParamType,
-        depth: usize,
-    ) -> Option<bool> {
-        match t {
-            RetainedParamType::ClassInstance(name, _) => Some(!matches!(
-                name.strip_prefix("::").unwrap_or(name),
-                "NilClass" | "FalseClass"
-            )),
-            RetainedParamType::Alias(name, args) => self.alias_truthiness(name, args, depth + 1),
-            RetainedParamType::Interface(_, _)
-            | RetainedParamType::Variable(_) => None,
-            RetainedParamType::Union(members) => {
-                let mut out: Option<bool> = None;
-                for m in members {
-                    let t = self.retained_truthiness_depth(m, depth)?;
-                    match out {
-                        Some(prev) if prev != t => return None,
-                        _ => out = Some(t),
-                    }
-                }
-                out
-            }
-            RetainedParamType::Optional(inner) => {
-                match self.retained_truthiness_depth(inner, depth) {
-                    Some(false) => Some(false),
-                    _ => None,
-                }
-            }
-            RetainedParamType::Tuple(_) => Some(true),
-            RetainedParamType::Other(text) => Self::other_written_truthiness(text),
-        }
-    }
-
-    /// Truthiness of a verbatim RBS `Other` leaf (`true`, `false`, `nil`,
-    /// `bool`, `self`, `instance`, a literal, proc, record or singleton).
-    fn other_written_truthiness(text: &str) -> Option<bool> {
+    /// Static-evidence outcome of a verbatim RBS `Other` leaf (`top`, `bot`,
+    /// `untyped`, `true`, `false`, `nil`, `bool`, `self`, `instance`, a
+    /// literal, proc, record, singleton or interface name).
+    fn other_written_evidence(text: &str) -> RbsEvidence {
         let s = text.trim();
         match s {
-            "nil" | "false" => Some(false),
-            "true" | "self" | "instance" => Some(true),
-            "bool" | "untyped" | "top" | "bot" | "void" | "class" => None,
+            "top" | "void" => RbsEvidence::Top,
+            "untyped" | "class" => RbsEvidence::Untyped,
+            "bot" => RbsEvidence::Bot,
+            "nil" | "false" => RbsEvidence::Static(Some(false)),
+            "true" | "self" | "instance" => RbsEvidence::Static(Some(true)),
+            "bool" => RbsEvidence::Static(None),
+            _ if s.starts_with('_') => RbsEvidence::Untyped,
             _ => {
                 if s.starts_with('^')
                     || s.starts_with('{')
@@ -4539,9 +4558,9 @@ impl CoreData {
                     || s.starts_with('-')
                     || s.chars().next().is_some_and(|c| c.is_ascii_digit())
                 {
-                    Some(true)
+                    RbsEvidence::Static(Some(true))
                 } else {
-                    None
+                    RbsEvidence::Static(None)
                 }
             }
         }
@@ -6892,6 +6911,7 @@ impl CoreData {
                 members.iter().any(|m| self.param_admits_nil_depth(m, depth))
             }
             RetainedParamType::Optional(_)
+            | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
             | RetainedParamType::Other(_) => true,
@@ -6998,6 +7018,7 @@ impl CoreData {
                 .iter()
                 .any(|m| self.param_accepts_arg_class_depth(m, arg_class, depth)),
             RetainedParamType::Optional(_)
+            | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
             | RetainedParamType::Other(_) => true,
@@ -14144,11 +14165,15 @@ fn shape_to_retained(shape: &RbsConstantShape) -> RetainedParamType {
         RbsConstantShape::Union(items) => {
             RetainedParamType::Union(items.iter().map(shape_to_retained).collect())
         }
-        RbsConstantShape::Intersection(_) => RetainedParamType::Other("untyped".to_string()),
+        RbsConstantShape::Intersection(items) => {
+            RetainedParamType::Intersection(items.iter().map(shape_to_retained).collect())
+        }
         RbsConstantShape::Alias(name, args) => RetainedParamType::Alias(
             name,
             args.iter().map(shape_to_retained).collect(),
         ),
+        RbsConstantShape::Top => RetainedParamType::Other("top".to_string()),
+        RbsConstantShape::Bot => RetainedParamType::Other("bot".to_string()),
         RbsConstantShape::Unknown => RetainedParamType::Other("untyped".to_string()),
     }
 }
@@ -14282,6 +14307,11 @@ fn retained_const_type(
         Node::NilType(_) => RbsConstantShape::Nil,
         Node::SelfType(_) => RbsConstantShape::SelfType,
         Node::InstanceType(_) => RbsConstantShape::InstanceType,
+        // `translate_top` / `translate_bot` stay apart from `Unknown`
+        // (`untyped`/`class`/variable/interface): a union with `top` collapses
+        // to `Top`, and an intersection with `bot` picks `Bot` (rigor-rs#1343).
+        Node::TopType(_) | Node::VoidType(_) => RbsConstantShape::Top,
+        Node::BottomType(_) => RbsConstantShape::Bot,
         _ => RbsConstantShape::Unknown,
     }
 }
@@ -14396,6 +14426,12 @@ fn retained_param_type(
             enclosing,
             b,
         ))),
+        Node::IntersectionType(i) => RetainedParamType::Intersection(
+            i.types()
+                .iter()
+                .map(|t| retained_param_type(&t, code, ctx, enclosing, b))
+                .collect(),
+        ),
         Node::TupleType(t) => RetainedParamType::Tuple(
             t.types()
                 .iter()

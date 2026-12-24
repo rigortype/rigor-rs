@@ -1939,6 +1939,7 @@ impl<'i> Typer<'i> {
             | RetainedParamType::Alias(_, args)
             | RetainedParamType::Interface(_, args)
             | RetainedParamType::Union(args)
+            | RetainedParamType::Intersection(args)
             | RetainedParamType::Tuple(args) => {
                 args.iter().any(|a| Self::param_mentions_variable(a, name))
             }
@@ -3199,7 +3200,9 @@ impl crate::Typer<'_> {
                 }
                 _ => None,
             },
-            RetainedParamType::Alias(_, _) | RetainedParamType::Interface(_, _) => None,
+            RetainedParamType::Alias(_, _)
+            | RetainedParamType::Interface(_, _)
+            | RetainedParamType::Intersection(_) => None,
         }
     }
 

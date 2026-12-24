@@ -10042,6 +10042,86 @@ fn rbs_module_self_class_and_bool_intersection_1312() {
     assert_eq!(ids, [CALL_POSSIBLE_NIL_RECEIVER], "bool & Integer fires, Integer & bool silent");
 }
 
+/// rigor-rs#1343: the unified evidence/truthiness walk keeps `top` apart from
+/// `untyped`, reads an intersection's first static-evidence member, and keeps
+/// alias-RHS intersections structured. The #1343 FP rows stay silent while
+/// the opposite-direction coverage rows (and the near controls `bool & Integer`,
+/// `top | Integer`, `bool`, `Integer?`) still fire.
+#[test]
+fn intersection_evidence_walk_1343() {
+    let rbs = "\
+class Nd
+end
+interface _N
+end
+interface _Foo
+end
+type b = top | Integer
+type nd = Nd & _N
+type zz = Integer & bool
+type zz2 = (Integer & _Foo) | String
+class Foo
+  def m_top_int: () -> ((top | Integer) & String)
+  def m_top_bool: () -> ((top | bool) & Integer)
+  def m_top_nil: () -> ((top | nil) & Integer)
+  def m_alias_b: () -> (b & Integer)
+  def m_alias_nd: () -> (nd & Comparable)
+  def m_alias_zz: () -> (zz & String)
+  def m_top: () -> (top & Integer)
+  def m_untyped: () -> (untyped & Integer)
+  def m_alias_zz2: () -> (zz2 & String)
+  def m_untyped_q: () -> (untyped? & String)
+  def m_iface_q: () -> (_Foo? & String)
+  def m_bot: () -> (bot & Integer)
+  def m_bool_int: () -> (bool & Integer)
+  def m_plain_union_top: () -> (top | Integer)
+  def m_plain_bool: () -> bool
+  def m_plain_opt: () -> Integer?
+end
+";
+    let run_row = |label: &str, method: &str| {
+        let src = format!(
+            "c = nil\nc = 1 if Foo.new.{method}\nc.succ\n"
+        );
+        run_with_project_sig(label, rbs, src.as_bytes())
+            .iter()
+            .filter(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER)
+            .count()
+    };
+    for method in [
+        "m_top_int",
+        "m_top_bool",
+        "m_top_nil",
+        "m_alias_b",
+        "m_alias_nd",
+        "m_alias_zz",
+        "m_top",
+        "m_untyped",
+        "m_alias_zz2",
+    ] {
+        assert_eq!(
+            run_row(&format!("1343-silent-{method}"), method),
+            0,
+            "{method} must be silent (truthy)"
+        );
+    }
+    for method in [
+        "m_untyped_q",
+        "m_iface_q",
+        "m_bot",
+        "m_bool_int",
+        "m_plain_union_top",
+        "m_plain_bool",
+        "m_plain_opt",
+    ] {
+        assert_eq!(
+            run_row(&format!("1343-fire-{method}"), method),
+            1,
+            "{method} must still fire (unknown truthiness)"
+        );
+    }
+}
+
 /// rigor-rs#1272: a block that lowers to nothing — the bare anonymous `&`
 /// pass or an empty literal block (`{ }`, `{ |x| }`, comment-only
 /// `do…end`) — is still a block call. Before the fix, `expr_type` tested
