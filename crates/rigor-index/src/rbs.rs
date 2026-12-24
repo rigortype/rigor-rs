@@ -8556,12 +8556,12 @@ impl CoreData {
                             "Class"
                         };
                         let mut visits = HashSet::new();
-                        let rescued = matches!(
-                            self.resolve_singleton_state_in_prefix(
-                                &slayers, idx, m, base_key, &mut visits
-                            ),
-                            SingletonStateOutcome::Found(_)
+                        let prefix = self.resolve_singleton_state_in_prefix(
+                            &slayers, idx, m, base_key, &mut visits,
                         );
+                        let rescued = matches!(prefix, SingletonStateOutcome::Found(_))
+                            || (matches!(prefix, SingletonStateOutcome::Absent)
+                                && self.singleton_base_state(base_key, m).is_some());
                         if !rescued && !sing_fail.iter().any(|(name, _)| *name == m) {
                             sing_fail.push((m, layer.entry));
                         }
