@@ -221,7 +221,7 @@ impl SourceIndex {
         has_block: bool,
     ) -> Option<ImplicitSelfAnswer> {
         self.implicit_self_answer_for_call(
-            core, self_qual, self_kind, method, arg_count, has_block, None,
+            core, self_qual, self_kind, method, arg_count, has_block, None, true,
         )
     }
 
@@ -237,6 +237,7 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_binding_permitted: bool,
     ) -> Option<ImplicitSelfAnswer> {
         // A patch on the receiver's walk BETWEEN `self_qual` and the
         // resolved `owner` answers ahead of the def (the reference walks
@@ -309,6 +310,7 @@ impl SourceIndex {
                         arg_count,
                         has_block,
                         arg_classes,
+                        arg_binding_permitted,
                     )
                     .is_some()
                 {
@@ -325,6 +327,7 @@ impl SourceIndex {
                 arg_count,
                 has_block,
                 arg_classes,
+                arg_binding_permitted,
             ) {
                 Some(RbsInstanceAnswer::Return(ret)) => {
                     return Some(ImplicitSelfAnswer::Rbs(ret));
@@ -384,7 +387,7 @@ impl SourceIndex {
         has_block: bool,
     ) -> Option<RbsInstanceAnswer> {
         self.rbs_instance_answer_for_call(
-            core, qual, method, self_receiver, own_def, arg_count, has_block, None,
+            core, qual, method, self_receiver, own_def, arg_count, has_block, None, true,
         )
     }
 
@@ -401,6 +404,7 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_binding_permitted: bool,
     ) -> Option<RbsInstanceAnswer> {
         self.rbs_instance_answer_for_call_with_receiver_args(
             core,
@@ -412,6 +416,7 @@ impl SourceIndex {
             has_block,
             arg_classes,
             &[],
+            arg_binding_permitted,
         )
     }
 
@@ -431,6 +436,7 @@ impl SourceIndex {
         has_block: bool,
         arg_classes: Option<&[&str]>,
         receiver_type_args: &[RbsConstantShape],
+        arg_binding_permitted: bool,
     ) -> Option<RbsInstanceAnswer> {
         // The reference's static refinement answers `__dir__` on any receiver;
         // its type is a nilable refinement, so keep the silent Dynamic decline.
@@ -438,13 +444,14 @@ impl SourceIndex {
             return Some(RbsInstanceAnswer::Dynamic);
         }
         let answer_for = |definer: &str| {
-            match core.concrete_instance_return_for_call_with_receiver_args(
+            match core.concrete_instance_return_for_call_with_receiver_args_and_binding(
                 definer,
                 method,
                 arg_count,
                 has_block,
                 arg_classes,
                 receiver_type_args,
+                arg_binding_permitted,
             ) {
                 Some(ret) => RbsInstanceAnswer::Return(ret),
                 None => RbsInstanceAnswer::Dynamic,

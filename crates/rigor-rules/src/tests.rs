@@ -10609,6 +10609,282 @@ end
     );
 }
 
+/// rigor-rs#1372 finding 1: a top-level alias wins over a namespaced alias
+/// with the same leaf name in either declaration order, while a nested lookup
+/// still resolves its own namespaced alias and `::id` reaches the root alias.
+#[test]
+fn leaf_name_alias_precedence_1372() {
+    let ns_first = "\
+module App
+  type id = Integer
+  class User
+    def self.f: () -> id
+    def self.abs: () -> ::id
+  end
+  class Inner
+    def self.g: () -> id
+    def self.abs: () -> ::id
+  end
+end
+module Other
+  type id = Symbol
+  class User
+    def self.f: () -> id
+  end
+end
+type id = String
+class User
+  def self.first_id: () -> id
+  def self.ids: () -> Array[id]
+end
+";
+    let top_first = "\
+type id = String
+class User
+  def self.first_id: () -> id
+  def self.ids: () -> Array[id]
+end
+module App
+  type id = Integer
+  class User
+    def self.f: () -> id
+    def self.abs: () -> ::id
+  end
+  class Inner
+    def self.g: () -> id
+    def self.abs: () -> ::id
+  end
+end
+module Other
+  type id = Symbol
+  class User
+    def self.f: () -> id
+  end
+end
+";
+    let src = b"\
+User.first_id.upcase
+User.ids.each { |i| i.upcase }
+App::User.f.upcase
+App::User.abs.upcase
+App::Inner.g.upcase
+App::Inner.abs.upcase
+Other::User.f.upcase
+User.f.upcase
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    for (label, rbs) in [
+        ("1372-alias-ns-first", ns_first),
+        ("1372-alias-top-first", top_first),
+    ] {
+        let rows: Vec<(&str, usize, String)> = run_with_project_sig(label, rbs, src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    CALL_UNDEFINED_METHOD,
+                    3,
+                    "undefined method `upcase' for Integer".to_string()
+                ),
+                (
+                    CALL_UNDEFINED_METHOD,
+                    5,
+                    "undefined method `upcase' for Integer".to_string()
+                ),
+            ],
+            "{label}"
+        );
+    }
+}
+
+/// rigor-rs#1372 finding 2: a method type variable bound by two arguments is
+/// the union of both, on the instance and singleton paths; equal arguments
+/// stay the single type and a single argument is unchanged.
+#[test]
+fn repeated_type_var_args_union_1372() {
+    let rbs = "\
+class G
+  def self.m: [X] (X) -> (X? & String)
+  def self.two: [X] (X, X) -> (X? & String)
+  def self.o2: [X] (X, X) -> (X | nil)
+  def pick: [X] (X, X) -> X
+  def m: [X] (X) -> (X? & String)
+end
+";
+    let src = b"\
+G.new.pick(nil, 'x').upcase
+G.new.pick(1, 2.5).nan?
+G.o2(nil, 1).succ
+x = G.new.pick(nil, 1); puts 1 if x
+c = nil; c = 1 if G.two(nil, 1); c.succ
+c = nil; c = 1 if G.m(1); c.succ
+G.new.pick(1, 2).succ
+G.new.pick('a', 'b').upcase
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> = run_with_project_sig("1372-repeated-typevars", rbs, src)
+        .into_iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                5,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                6,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+        ]
+    );
+}
+
+/// rigor-rs#1372 finding 3: argument-derived type-variable binding declines
+/// when the project defines the method in source (direct class or top-level
+/// def), but not for an unrelated class or an inherited source definition.
+#[test]
+fn arg_binding_source_guard_1372() {
+    let rbs = "\
+class G
+  def self.m: [X] (X) -> (X? & String)
+  def m: [X] (X) -> (X? & String)
+  def self.lst: [X] (X) -> Array[X]
+end
+";
+    let src = b"\
+class G
+  def self.m(x) = x
+  def m(x) = x
+  def self.lst(x) = [x]
+end
+x = G.m(nil); puts 1 if x
+x = G.new.m(nil); puts 1 if x
+G.lst(nil).first.upcase
+";
+    let diags = run_with_project_sig("1372-source-guard", rbs, src);
+    assert!(
+        diags.is_empty(),
+        "a direct source definition must decline argument binding: {diags:?}"
+    );
+
+    let line_of = |src: &[u8], off: usize| {
+        src[..off].iter().filter(|&&b| b == b'\n').count() + 1
+    };
+    let unrelated = b"\
+class Other
+  def m(x) = x
+end
+x = G.new.m(nil); puts 1 if x
+";
+    let rows: Vec<(&str, usize)> = run_with_project_sig("1372-source-unrelated", rbs, unrelated)
+        .iter()
+        .map(|d| (d.rule_id, line_of(unrelated, d.start_offset)))
+        .collect();
+    assert_eq!(rows, vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 4)]);
+
+    let inherited = b"\
+class Base
+  def m(x) = x
+end
+class G < Base
+end
+x = G.new.m(nil); puts 1 if x
+";
+    let rows: Vec<(&str, usize)> = run_with_project_sig("1372-source-inherited", rbs, inherited)
+        .iter()
+        .map(|d| (d.rule_id, line_of(inherited, d.start_offset)))
+        .collect();
+    assert_eq!(rows, vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 6)]);
+
+    let toplevel = b"\
+def m(x) = x
+x = G.new.m(nil); puts 1 if x
+";
+    let diags = run_with_project_sig("1372-source-toplevel", rbs, toplevel);
+    assert!(
+        diags.is_empty(),
+        "a top-level def declines argument binding: {diags:?}"
+    );
+}
+
+/// rigor-rs#1372 findings 4 and 5: an intersection stops at a static member
+/// the port cannot name instead of skipping to a later one, an optional with
+/// an unbound member keeps its static evidence, and a literal type argument
+/// substituted into a generic alias stays that literal.
+#[test]
+fn intersection_unsupported_and_literal_alias_arg_1372() {
+    let rbs = "\
+type rcd = { a: Integer }
+type gid[T] = T
+class Nd
+  def nd: () -> Integer
+end
+class PL
+  def self.c: () -> (Comparable & Nd)
+  def self.e: () -> (Enumerable[Integer] & Nd)
+  def self.r: () -> (rcd & String)
+  def self.i: () -> (instance & String)
+  def self.dy: () -> (untyped? & String)
+  def self.un: [X] (Integer) -> (X? & String)
+  def self.req: [X] (X) -> (X? & String)
+  def self.g3: () -> gid[3]
+  def self.its: () -> Array[instance]
+  def self.ai: () -> Array[Integer]
+  def id: [X] (X) -> X
+end
+";
+    let src = b"\
+PL.c.clamp(1, 2)
+PL.e.first
+PL.r.fetch(:a)
+PL.i.hey
+PL.dy.nope
+PL.un(1).nope
+c = nil; c = 1 if PL.dy; c.succ
+c = nil; c = 1 if PL.req(Nd.new); c.succ
+c = nil; c = 1 if PL.req([1]); c.succ
+PL.g3.succ
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> =
+        run_with_project_sig("1372-intersection-literal", rbs, src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+            .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                4,
+                "undefined method `hey' for PL".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                7,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                8,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                CALL_POSSIBLE_NIL_RECEIVER,
+                9,
+                "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+        ]
+    );
+}
+
 /// rigor-rs#1342: `self.class` in an RBS-known module is `Dynamic[Class]`
 /// on the reference (`meta_class` checks `rbs_module?`), so chained calls
 /// dispatch against the `Class` facet: `.nil?` folds to `false`, `.class`
@@ -11315,4 +11591,131 @@ FooE.sya(\"x\").upcase\n";
             ),
         ]
     );
+}
+
+/// rigor-rs#1367: a method-level type parameter shadows the module's type
+/// parameter, repeated `extend`s keep the later position, and the controls
+/// (module-level substitution, non-nilable core singleton return, repeated
+/// extend in a subclass) still fire.
+#[test]
+fn issue1367_extended_singleton_returns_and_repeated_extends() {
+    let rbs = r#"
+module A1M[T]
+  def m: [T] (T) -> T
+end
+class A1
+  extend A1M[Integer]
+end
+
+module A2X
+  def m: () -> Integer
+end
+module A2Y
+  def m: () -> String
+end
+class A2
+  extend A2X
+  extend A2Y
+end
+class A2
+  extend A2X
+end
+
+module A3M[T]
+  def m: () -> T
+end
+class A3
+  extend A3M[Integer]
+end
+class A3
+  extend A3M[String]
+end
+
+module GMT[T]
+  def gv: (T) -> T
+end
+class GFoo
+  extend GMT[Integer]
+end
+
+module SubM
+  def sm: () -> Integer
+end
+class SubBase
+  extend SubM
+end
+class SubR < SubBase
+  extend SubM
+end
+"#;
+    let src = b"A1.m(\"x\")\n\
+A1.m(\"x\").upcase\n\
+A3.m.upcase\n\
+A3.m.nope\n\
+A2.m.nope\n\
+A2.m.upcase\n\
+GFoo.gv(1).upcase\n\
+GFoo.gv(\"x\")\n\
+SubR.sm.nope\n\
+SubR.sm.upcase\n";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut rows: Vec<(&str, usize, String)> = run_with_project_sig("issue1367", rbs, src)
+        .iter()
+        .map(|d| (d.rule_id, line_of(d.start_offset), d.message.clone()))
+        .collect();
+    rows.sort_by_key(|(_, line, _)| *line);
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                4,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                5,
+                "undefined method `nope' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                6,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                7,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+            (
+                CALL_ARGUMENT_TYPE_MISMATCH,
+                8,
+                "argument type mismatch at `gv' on GFoo: expected Integer, got \"x\""
+                    .to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                9,
+                "undefined method `nope' for Integer".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                10,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+        ]
+    );
+}
+
+/// rigor-rs#1367 N6: no project `sig/` needed — a nilable core singleton
+/// return (`RubyVM::InstructionSequence.of`) must stay silent through both
+/// `.to_h` and `&.nope`, while a non-nilable core singleton return still fires.
+#[test]
+fn issue1367_nilable_core_singleton_return_stays_silent() {
+    assert!(run(b"RubyVM::InstructionSequence.of(proc {}).to_h\n").is_empty());
+    assert!(run(b"RubyVM::InstructionSequence.of(proc {})&.nope\n").is_empty());
+    let diags = run(b"Dir.pwd.nope\n");
+    assert_eq!(diags.len(), 1, "expected one witness, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
 }

@@ -957,3 +957,30 @@ fn atm_acceptance_alias_depth_cap_and_chain() {
     let _ = std::fs::remove_dir_all(&base);
 }
 mod resolved_param_name_tests;
+
+/// rigor-rs#1367: a nilable core singleton return (`RubyVM::InstructionSequence.of:
+/// (...) -> RubyVM::InstructionSequence?`) must NOT leak as a bare non-nil
+/// nominal through the flat singleton-return accessors — the caller would then
+/// fire `call.undefined-method` on a value that may be nil. The nil-aware
+/// accessor still carries the bit, and non-nilable core singleton returns still
+/// resolve for the must-still-fire control.
+#[test]
+fn nilable_core_singleton_return_declines_flat_slot() {
+    let idx = CoreData::load();
+    assert_eq!(
+        idx.singleton_method_return("RubyVM::InstructionSequence", "of"),
+        None
+    );
+    assert_eq!(
+        idx.receiver_singleton_method_return("RubyVM::InstructionSequence", "of"),
+        None
+    );
+    assert_eq!(
+        idx.receiver_singleton_method_return_nilable("RubyVM::InstructionSequence", "of"),
+        Some(("RubyVM::InstructionSequence", true))
+    );
+    // Must-still-fire controls: non-nilable core singleton returns.
+    assert_eq!(idx.singleton_method_return("Dir", "pwd"), Some("String"));
+    assert_eq!(idx.receiver_singleton_method_return("Time", "now"), Some("Time"));
+    assert_eq!(idx.singleton_method_return("Integer", "sqrt"), Some("Integer"));
+}
