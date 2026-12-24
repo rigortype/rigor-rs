@@ -1,0 +1,32 @@
+module AppK
+  module Kernel
+    def zork: () -> Integer
+    def zork_nil: () -> String?
+    def zork_tuple: () -> [Integer, String]
+    def zork_block: () { () -> Integer } -> String
+    def zork_void: () -> void
+    def zork_arity: (Integer, String) -> Integer
+    def zork_bf: (String) -> Integer
+               | (String) { (String) -> void } -> nil
+  end
+end
+module AppS
+  class String
+    def zork_str: () -> Integer
+  end
+end
+module AppO
+  class Object
+    def zork_obj: () -> Integer
+  end
+end
+module AppC
+  module Comparable
+    def zork_cmp: () -> Integer
+  end
+end
+module AppCtl
+  class Str
+    def zork_s: () -> Integer
+  end
+end
