@@ -11609,7 +11609,7 @@ impl Builder {
                 }
             }
         }
-        if !define_aliases.contains(qual) {
+        if !define_aliases.contains(qual) && !affected.contains(qual) {
             ctx.push(AliasProvider::DefineInstance(qual));
             return false;
         }
@@ -11645,7 +11645,30 @@ impl Builder {
                             ctx.push(AliasProvider::Interface(t));
                         }
                         Some(t) if self.qualified.contains_key(t) => {
-                            ctx.push(AliasProvider::DefineInstance(t));
+                            // RBS's `build_instance` pre-imports each
+                            // class/module self-type through `define_instance`
+                            // into THIS definition before running the module's
+                            // own `define_instance`. Simulate that contribution
+                            // in the current receiver context: the self-type's
+                            // own superclass is not merged, so an alias it (or
+                            // an included module) declares cannot resolve
+                            // through `Object` here even though the self-type
+                            // builds on its own.
+                            if self.define_instance_alias_fails(
+                                t,
+                                ctx,
+                                false,
+                                aliases,
+                                affected,
+                                define_aliases,
+                                inst_memo,
+                                interface_memo,
+                                stack,
+                                path,
+                            ) {
+                                path.remove(qual);
+                                return true;
+                            }
                         }
                         _ => {
                             path.remove(qual);
