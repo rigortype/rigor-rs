@@ -1901,9 +1901,67 @@ impl CoreData {
             for key in keys {
                 builder.health_failed(key, &instance_failed, &mut memo, &mut stack);
             }
-            dup_unbuildable.extend(
-                memo.into_iter().filter(|&(_, failed)| failed).map(|(q, _)| (q, true)),
-            );
+            let instance_failed_all: HashSet<&'static str> = memo
+                .iter()
+                .filter(|&(_, failed)| *failed)
+                .map(|(&q, _)| q)
+                .collect();
+            dup_unbuildable.extend(instance_failed_all.iter().map(|&q| (q, true)));
+            // rigor-rs#1336: a HARD instance failure also fails every class
+            // whose superclass / include / prepend / self-type link reaches it
+            // (RBS `build_instance` raises on the failed ancestor), while a
+            // `_def_nil` ancestor keeps its descendants buildable. Those
+            // descendants must blank their own signature tables too: a core
+            // reopen's subclass otherwise still answers its own methods' returns.
+            let hard_instance_failed: HashSet<&'static str> = if instance_failed.is_empty() {
+                HashSet::new()
+            } else {
+                let nil_def_instances: HashSet<&'static str> = nil_marks
+                    .iter()
+                    .filter(|&&(_, single)| !single)
+                    .map(|&(q, _)| q)
+                    .collect();
+                let mut hard: HashSet<&'static str> = instance_failed
+                    .iter()
+                    .filter(|q| !nil_def_instances.contains(**q))
+                    .copied()
+                    .collect();
+                if !hard.is_empty() {
+                    loop {
+                        let mut grew = false;
+                        for &q in builder.qualified.keys() {
+                            if hard.contains(q) || nil_def_instances.contains(q) {
+                                continue;
+                            }
+                            let failed = builder.health_failure_links(q).into_iter().any(|l| {
+                                l.is_some_and(|target| hard.contains(target))
+                            });
+                            if failed {
+                                hard.insert(q);
+                                grew = true;
+                            }
+                        }
+                        if !grew {
+                            break;
+                        }
+                    }
+                }
+                hard
+            };
+            for &q in &hard_instance_failed {
+                dup_unbuildable.insert((q, false));
+                dup_unbuildable.insert((q, true));
+            }
+            // rigor-rs#1336: singleton-side failures also travel down the
+            // superclass chain and across `extend` edges from an
+            // instance-failed module (`extend M` folds M's instance
+            // definition into the extender's singleton).
+            if !dup_unbuildable.is_empty() || !hard_instance_failed.is_empty() {
+                builder.propagate_singleton_build_failures(
+                    &mut dup_unbuildable,
+                    &hard_instance_failed,
+                );
+            }
         }
         // Issue #129: the capability-role catalogue goes in AFTER the project's
         // own signatures, per declaration (conformance table only).
@@ -9554,6 +9612,45 @@ impl Builder {
             }
         }
 
+        // rigor-rs#1336: an unresolved or wrong-kind mixin clause fails the
+        // definition build on the reference (`NoMixinFoundError` /
+        // `MixinClassError`). `compute_definition_build_facts` already
+        // reconstructs the run-level row from the same clauses, but for a
+        // reopened core class the entry itself must also be marked
+        // unbuildable, so its signature tables cannot answer returns, arity,
+        // overloads or void (`"x".shout` reads `Dynamic[top]` there).
+        // Include / prepend failures take the instance side (and through
+        // `health_failed` the singleton side too); an `extend` failure is
+        // singleton-only, leaving the instance surface buildable.
+        let resolve_header = |written: &str, ctx: &[&'static str]| {
+            resolve_lexical_name(written, ctx, self)
+        };
+        let interface_target = |target: &str| {
+            let leaf = target.rsplit("::").next().unwrap_or(target);
+            leaf.starts_with('_')
+                && !self.qualified.contains_key(target)
+                && self.known_type_names.contains(target)
+        };
+        let mixin_fails = |clause: &TrackedTypeClause| {
+            match resolve_header(clause.written, &clause.ctx) {
+                Some(target) => match self.qualified.get(target) {
+                    Some(entry) => !entry.is_module,
+                    None => !interface_target(target),
+                },
+                None => true,
+            }
+        };
+        for (qual, clauses) in &tracking.mixin_clauses {
+            if clauses.iter().any(mixin_fails) {
+                out.push((qual, false));
+            }
+        }
+        for (qual, clauses) in &tracking.extend_clauses {
+            if clauses.iter().any(mixin_fails) {
+                out.push((qual, true));
+            }
+        }
+
         // Invalid type application.
         for app in &tracking.type_apps {
             let Some(target) = self.resolve_type_name_rbs(app.written, &app.ctx) else {
@@ -10122,6 +10219,68 @@ impl Builder {
         stack.remove(key);
         memo.insert(key, failed);
         failed
+    }
+
+    /// rigor-rs#1336: close SINGLETON-side build failures over the links that
+    /// inherit them. A direct singleton failure (`extend` of a missing or
+    /// non-module target, an unknown singleton alias, a duplicated
+    /// `self.@ivar`) is inherited down the class superclass chain, and a
+    /// class/module whose `extend M` resolves to a module whose INSTANCE
+    /// definition fails also fails its own singleton build. Instance-side
+    /// failures already reach this set through `health_failed` (an instance
+    /// failure takes the singleton side with it).
+    fn propagate_singleton_build_failures(
+        &self,
+        dup_unbuildable: &mut HashSet<(&'static str, bool)>,
+        instance_failed: &HashSet<&'static str>,
+    ) {
+        let mut singleton_failed: HashSet<&'static str> = dup_unbuildable
+            .iter()
+            .filter(|&&(_, single)| single)
+            .map(|&(q, _)| q)
+            .collect();
+        singleton_failed.extend(instance_failed.iter().copied());
+        for (&qual, entry) in &self.qualified {
+            for (w, ctx) in &entry.extends_written {
+                let Some(target) = resolve_lexical_name(w, ctx, self) else {
+                    continue;
+                };
+                if self.qualified.get(target).is_some_and(|e| e.is_module)
+                    && instance_failed.contains(target)
+                {
+                    singleton_failed.insert(qual);
+                }
+            }
+        }
+        loop {
+            let mut grew = false;
+            for (&qual, entry) in &self.qualified {
+                if entry.is_module || singleton_failed.contains(qual) {
+                    continue;
+                }
+                let superclass = match &entry.superclass_written {
+                    Some((w, ctx)) => resolve_lexical_name(w, ctx, self),
+                    None if qual != "BasicObject" => {
+                        self.qualified.get_key_value("Object").map(|(&k, _)| k)
+                    }
+                    None => None,
+                };
+                if let Some(sup) = superclass {
+                    if self.qualified.get(sup).is_some_and(|e| !e.is_module)
+                        && singleton_failed.contains(sup)
+                    {
+                        singleton_failed.insert(qual);
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for qual in singleton_failed {
+            dup_unbuildable.insert((qual, true));
+        }
     }
 
     /// Parse one RBS source and fold its top-level class/module declarations in.
