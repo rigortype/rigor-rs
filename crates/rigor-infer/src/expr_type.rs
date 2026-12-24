@@ -2824,6 +2824,30 @@ impl<'i> Typer<'i> {
         shape: &rigor_index::RbsConstantShape,
         interner: &mut Interner,
     ) -> Option<TypeId> {
+        self.intern_const_shape_at(shape, interner, false, &[], 0)
+    }
+
+    /// The method-return twin of [`Self::intern_const_shape`] (rigor-rs#1351):
+    /// the reference's method-return translator carries the loader's alias
+    /// expander and substitutes the receiver/method type variables, while its
+    /// constant-declaration translator does neither.
+    pub(crate) fn intern_method_return_shape(
+        &self,
+        shape: &rigor_index::RbsConstantShape,
+        interner: &mut Interner,
+        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+    ) -> Option<TypeId> {
+        self.intern_const_shape_at(shape, interner, true, type_vars, 0)
+    }
+
+    fn intern_const_shape_at(
+        &self,
+        shape: &rigor_index::RbsConstantShape,
+        interner: &mut Interner,
+        expand_aliases: bool,
+        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+        depth: usize,
+    ) -> Option<TypeId> {
         use rigor_index::RbsConstantShape as S;
         match shape {
             S::ClassInstance(name, args) => {
@@ -2833,7 +2857,15 @@ impl<'i> Typer<'i> {
                     .or_else(|| self.source.class_id(name))?;
                 let args = args
                     .iter()
-                    .map(|a| self.intern_const_shape_leaf(a, interner))
+                    .map(|a| {
+                        self.intern_const_shape_leaf(
+                            a,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                        )
+                    })
                     .collect();
                 Some(interner.intern(Type::Nominal { class, args }))
             }
@@ -2855,21 +2887,43 @@ impl<'i> Typer<'i> {
                 Some(self.union_members(vec![t, f], interner))
             }
             S::Optional(inner) => {
-                let inner = self.intern_const_shape_leaf(inner, interner);
+                let inner = self.intern_const_shape_leaf(
+                    inner,
+                    interner,
+                    expand_aliases,
+                    type_vars,
+                    depth,
+                );
                 let nil = interner.intern(Type::Constant(Scalar::Nil));
                 Some(self.union_members(vec![inner, nil], interner))
             }
             S::Union(members) => {
                 let members = members
                     .iter()
-                    .map(|m| self.intern_const_shape_leaf(m, interner))
+                    .map(|m| {
+                        self.intern_const_shape_leaf(
+                            m,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                        )
+                    })
                     .collect();
                 Some(self.union_members(members, interner))
             }
             S::Tuple(elems) => {
                 let elems = elems
                     .iter()
-                    .map(|e| self.intern_const_shape_leaf(e, interner))
+                    .map(|e| {
+                        self.intern_const_shape_leaf(
+                            e,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                        )
+                    })
                     .collect();
                 Some(interner.intern(Type::Tuple(elems)))
             }
@@ -2880,7 +2934,13 @@ impl<'i> Typer<'i> {
                     .iter()
                     .map(|(key, ty, optional)| ShapeMember {
                         key: ShapeKey::Sym((*key).to_string()),
-                        value: self.intern_const_shape_leaf(ty, interner),
+                        value: self.intern_const_shape_leaf(
+                            ty,
+                            interner,
+                            expand_aliases,
+                            type_vars,
+                            depth,
+                        ),
                         optional: *optional,
                     })
                     .collect();
@@ -2891,22 +2951,167 @@ impl<'i> Typer<'i> {
                 // evidence; every value of `A & B` IS an `A`, so any single
                 // member is a sound superset read. A member that declines
                 // here (untyped) or is `top` carries no evidence — skip it;
-                // `bot` is evidence (reference `translate_bot`).
+                // `bot` is evidence (reference `translate_bot`). In the
+                // method-return context aliases expand first (rigor-rs#1351).
                 members.iter().find_map(|m| {
-                    self.intern_const_shape(m, interner).filter(|&t| {
+                    self.intern_const_shape_at(
+                        m,
+                        interner,
+                        expand_aliases,
+                        type_vars,
+                        depth,
+                    )
+                    .filter(|&t| {
                         !matches!(interner.get(t), Type::Dynamic(_) | Type::Top)
                     })
                 })
             }
             S::Top => Some(interner.top()),
             S::Bot => Some(interner.intern(Type::Bottom)),
-            // `translate_alias` expands through the loader with an 8-deep
-            // budget. The three alias-typed vendored constants all expand to
-            // an interface (untyped there), so the decline is outcome-
-            // identical today; expansion is the follow-up if one ever isn't.
+            S::Alias(name, args) => {
+                // Constant declarations translate without an alias expander
+                // (the reference `translate_constant_decl`), so the decline is
+                // outcome-identical there. A method return carries the loader
+                // expander (8-deep budget), so an alias expands (rigor-rs#1351).
+                if !expand_aliases || depth >= 8 {
+                    return None;
+                }
+                let rhs = self.index.resolve_type_alias(name)?.clone();
+                let params = self.index.type_alias_params(name);
+                let arg_shapes: Vec<rigor_index::RetainedParamType> = args
+                    .iter()
+                    .map(Self::const_shape_to_retained)
+                    .collect();
+                let expanded = match params {
+                    Some(params)
+                        if !params.is_empty() && params.len() == arg_shapes.len() =>
+                    {
+                        let subst: Vec<(&'static str, rigor_index::RetainedParamType)> =
+                            params
+                                .iter()
+                                .zip(arg_shapes.iter())
+                                .map(|(p, a)| (*p, a.clone()))
+                                .collect();
+                        rhs.substitute_vars(&subst)
+                    }
+                    _ => rhs,
+                };
+                let expanded_shape = Self::retained_to_const_shape(&expanded);
+                self.intern_const_shape_at(
+                    &expanded_shape,
+                    interner,
+                    expand_aliases,
+                    type_vars,
+                    depth + 1,
+                )
+            }
+            S::Variable(name) => type_vars
+                .iter()
+                .find(|(n, _)| *n == *name)
+                .and_then(|(_, bound)| {
+                    self.intern_const_shape_at(
+                        bound,
+                        interner,
+                        expand_aliases,
+                        type_vars,
+                        depth + 1,
+                    )
+                }),
             // `self`/`instance` need the call-site context a constant never
-            // has.
-            S::Alias(_, _) | S::SelfType | S::InstanceType | S::Unknown => None,
+            // has; `Unknown` is the `untyped`/interface decline.
+            S::SelfType | S::InstanceType | S::Unknown => None,
+        }
+    }
+
+    /// Convert one retained constant shape to a retained parameter shape for
+    /// generic alias argument substitution (the inverse of
+    /// [`Self::retained_to_const_shape`]).
+    fn const_shape_to_retained(
+        shape: &rigor_index::RbsConstantShape,
+    ) -> rigor_index::RetainedParamType {
+        use rigor_index::RbsConstantShape as S;
+        use rigor_index::RetainedParamType as R;
+        match shape {
+            S::ClassInstance(name, args) => {
+                R::ClassInstance(name, args.iter().map(Self::const_shape_to_retained).collect())
+            }
+            S::Alias(name, args) => {
+                R::Alias(name, args.iter().map(Self::const_shape_to_retained).collect())
+            }
+            S::Variable(name) => R::Variable(name),
+            S::Union(items) => {
+                R::Union(items.iter().map(Self::const_shape_to_retained).collect())
+            }
+            S::Optional(inner) => {
+                R::Optional(Box::new(Self::const_shape_to_retained(inner)))
+            }
+            S::Intersection(items) => R::Intersection(
+                items.iter().map(Self::const_shape_to_retained).collect(),
+            ),
+            S::Tuple(items) => {
+                R::Tuple(items.iter().map(Self::const_shape_to_retained).collect())
+            }
+            S::ClassSingleton(name) => R::Other(format!("singleton({name})")),
+            S::Proc => R::Other("^".to_string()),
+            S::Record(_) => R::Other("{".to_string()),
+            S::Literal(scalar) => R::Other(match scalar {
+                Scalar::Nil => "nil".to_string(),
+                Scalar::Bool(false) => "false".to_string(),
+                _ => "true".to_string(),
+            }),
+            S::Nil => R::Other("nil".to_string()),
+            S::Bool => R::Other("bool".to_string()),
+            S::SelfType => R::Other("self".to_string()),
+            S::InstanceType => R::Other("instance".to_string()),
+            S::Top => R::Other("top".to_string()),
+            S::Bot => R::Other("bot".to_string()),
+            S::Unknown => R::Other("untyped".to_string()),
+        }
+    }
+
+    /// Convert a retained parameter shape (an alias's stored RHS, lowered by
+    /// the index's `retained_param_type`) back into a constant/method-return
+    /// shape so alias expansion reuses the same translator walk.
+    fn retained_to_const_shape(
+        t: &rigor_index::RetainedParamType,
+    ) -> rigor_index::RbsConstantShape {
+        use rigor_index::RbsConstantShape as S;
+        use rigor_index::RetainedParamType as R;
+        match t {
+            R::ClassInstance(name, args) => {
+                S::ClassInstance(name, args.iter().map(Self::retained_to_const_shape).collect())
+            }
+            R::Alias(name, args) => {
+                S::Alias(name, args.iter().map(Self::retained_to_const_shape).collect())
+            }
+            R::Variable(name) => S::Variable(name),
+            R::Union(items) => {
+                S::Union(items.iter().map(Self::retained_to_const_shape).collect())
+            }
+            R::Optional(inner) => {
+                S::Optional(Box::new(Self::retained_to_const_shape(inner)))
+            }
+            R::Intersection(items) => S::Intersection(
+                items.iter().map(Self::retained_to_const_shape).collect(),
+            ),
+            R::Tuple(items) => {
+                S::Tuple(items.iter().map(Self::retained_to_const_shape).collect())
+            }
+            R::Interface(_, _) => S::Unknown,
+            R::Other(text) => match text.trim() {
+                "nil" => S::Nil,
+                "true" => S::Literal(Scalar::Bool(true)),
+                "false" => S::Literal(Scalar::Bool(false)),
+                "bool" => S::Bool,
+                "top" | "void" => S::Top,
+                "bot" => S::Bot,
+                "self" => S::SelfType,
+                "instance" => S::InstanceType,
+                "untyped" | "class" => S::Unknown,
+                s if s.starts_with('^') => S::Proc,
+                s if s.starts_with('_') => S::Unknown,
+                _ => S::Unknown,
+            },
         }
     }
 
@@ -2920,8 +3125,11 @@ impl<'i> Typer<'i> {
         &self,
         shape: &rigor_index::RbsConstantShape,
         interner: &mut Interner,
+        expand_aliases: bool,
+        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+        depth: usize,
     ) -> TypeId {
-        self.intern_const_shape(shape, interner)
+        self.intern_const_shape_at(shape, interner, expand_aliases, type_vars, depth)
             .unwrap_or_else(|| interner.untyped())
     }
 

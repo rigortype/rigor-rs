@@ -3,7 +3,7 @@
 //! and object-constant receivers included), with its untyped-argument and
 //! bare-nominal-join declines and in-source parameter bounds.
 
-use rigor_index::{OverloadSignature, RetainedParamType};
+use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
@@ -204,7 +204,10 @@ impl<'i> Typer<'i> {
                     receiver,
                     name,
                     method,
-                    args.is_empty(),
+                    args,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    env,
                     interner,
                 ) {
                     return ty;
@@ -529,10 +532,15 @@ impl<'i> Typer<'i> {
                 if self.index.is_qualified_project_sig_class(class_name)
                     && self.index.project_sig_chain_ok(class_name)
                 {
+                    let arg_count = (args_plain_positional && !args_static_kwhash_tail)
+                        .then_some(args.len());
                     if let Some(ty) = self.project_sig_singleton_answer(
                         class_name,
                         method,
-                        args.is_empty(),
+                        arg_count,
+                        ast,
+                        args,
+                        env,
                         interner,
                     ) {
                         return ty;
@@ -1273,7 +1281,14 @@ impl<'i> Typer<'i> {
                 .flatten();
             let arg_refs: Option<Vec<&str>> =
                 arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
-            if let Some(answer) = self.source.rbs_instance_answer_for_call(
+            let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
+                Type::Nominal { args, .. } if !args.is_empty() => args
+                    .iter()
+                    .map(|&a| self.rbs_shape_for_type(a, interner))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Some(answer) = self.source.rbs_instance_answer_for_call_with_receiver_args(
                 self.index,
                 &src_name,
                 method,
@@ -1282,6 +1297,7 @@ impl<'i> Typer<'i> {
                 arg_shape,
                 false,
                 arg_refs.as_deref(),
+                &receiver_type_args,
             ) {
                 // `Object#class` is `() -> Class` in RBS, but the
                 // reference's meta-introspection types `Nominal[Foo].class`
@@ -2122,13 +2138,17 @@ impl<'i> Typer<'i> {
     /// [`Self::project_sig_singleton_answer`] (a nilable return ⇒ `Dynamic`;
     /// a union is `None` in the flat slot ⇒ decline). A root refinement of
     /// the name in scope declines too (`refined_class_object_method`).
+    #[allow(clippy::too_many_arguments)]
     fn project_sig_singleton_return(
         &self,
         ast: &LoweredAst,
         receiver: NodeId,
         name: &str,
         method: &str,
-        no_args: bool,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let Node::ConstantRead { dynamic_base, self_anchored, rooted, .. } = ast.get(receiver) else {
@@ -2150,7 +2170,17 @@ impl<'i> Typer<'i> {
         if self.refined_class_object_method(ast, site, &qualified, method) {
             return None;
         }
-        self.project_sig_singleton_answer(&qualified, method, no_args, interner)
+        let arg_count = (args_plain_positional && !args_static_kwhash_tail)
+            .then_some(args.len());
+        self.project_sig_singleton_answer(
+            &qualified,
+            method,
+            arg_count,
+            ast,
+            args,
+            env,
+            interner,
+        )
     }
 
     /// The project-`sig/` answer for `qualified.method`, shared by the
@@ -2160,39 +2190,63 @@ impl<'i> Typer<'i> {
     /// `Dynamic` — the instance arm's `method_return_nilable` decline; the
     /// flat slot alone would answer the non-nil class (rigor-rs#450). `None`
     /// when the signature names no return the index can mint.
+    #[allow(clippy::too_many_arguments)]
     fn project_sig_singleton_answer(
         &self,
         qualified: &str,
         method: &str,
-        no_args: bool,
+        arg_count: Option<usize>,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        // A union return is invisible to the flat head-class slot. When
-        // exactly one overload admits the no-arg call, lower it through the
-        // same retained structural translator the RBS constant declarations
-        // use; `Array[Integer] | Array[String]` then keeps both type
-        // arguments, which the union element-read dispatch consumes
-        // member-wise. Optional and rest positionals admit an empty call,
-        // while required positionals/keywords, trailing positionals and a
+        // A union/intersection/alias/generic return is invisible to the flat
+        // head-class slot. When exactly one overload admits the call shape,
+        // lower it through the method-return translator (alias expansion and
+        // method type-variable substitution included); `Array[Integer] |
+        // Array[String]` and `Box[top]` then keep their type arguments, which
+        // downstream dispatch consumes. Optional and rest positionals admit
+        // the call, while trailing positionals, required keywords and a
         // required block do not.
-        if no_args {
+        if let Some(n) = arg_count {
             if let Some(overloads) = self
                 .index
                 .qualified_singleton_method_overloads(qualified, method)
             {
                 let mut compatible = overloads.iter().filter(|ov| {
-                    ov.required_positionals.is_empty()
-                        && !ov.has_trailing_positionals
+                    let min = ov.required_positionals.len();
+                    !ov.has_trailing_positionals
                         && !ov.has_required_keywords
                         && !ov.block_required
+                        && n >= min
+                        && (ov.has_rest_positionals
+                            || n <= min + ov.optional_positionals.len())
                 });
                 if let (Some(ov), None) = (compatible.next(), compatible.next()) {
-                    if matches!(
+                    let shape_needs_translation = matches!(
                         &ov.return_shape,
-                        rigor_index::RbsConstantShape::Union(_)
-                    ) {
-                        if let Some(ty) = self.intern_const_shape(&ov.return_shape, interner)
-                        {
+                        RbsConstantShape::Union(_)
+                            | RbsConstantShape::Intersection(_)
+                            | RbsConstantShape::Alias(_, _)
+                    ) || matches!(
+                        &ov.return_shape,
+                        RbsConstantShape::ClassInstance(_, args) if !args.is_empty()
+                    );
+                    if shape_needs_translation {
+                        let arg_classes = (args.len() == n)
+                            .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                            .flatten();
+                        let arg_refs: Option<Vec<&str>> = arg_classes
+                            .as_ref()
+                            .map(|v| v.iter().map(String::as_str).collect());
+                        let vars =
+                            self.singleton_shape_type_vars(ov, arg_refs.as_deref());
+                        if let Some(ty) = self.intern_method_return_shape(
+                            &ov.return_shape,
+                            interner,
+                            &vars,
+                        ) {
                             return Some(ty);
                         }
                     }
@@ -2209,6 +2263,95 @@ impl<'i> Typer<'i> {
         }
         let class_id = self.index.class_id(ret).or_else(|| self.source.class_id(ret))?;
         Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }))
+    }
+
+    /// Method type-variable bindings for a singleton project-sig return:
+    /// a positional parameter that is a bare `Variable(X)` binds `X` to the
+    /// argument's class shape (`[X] (X) -> (X? & String)` called with `nil`).
+    fn singleton_shape_type_vars(
+        &self,
+        ov: &OverloadSignature,
+        arg_classes: Option<&[&str]>,
+    ) -> Vec<(&'static str, RbsConstantShape)> {
+        let mut vars = Vec::new();
+        let Some(classes) = arg_classes else {
+            return vars;
+        };
+        let params = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter());
+        for (param, class) in params.zip(classes) {
+            if let RetainedParamType::Variable(name) = param {
+                if !vars.iter().any(|(n, _)| *n == *name) {
+                    vars.push((*name, self.rbs_shape_for_arg_class(class)));
+                }
+            }
+        }
+        vars
+    }
+
+    fn rbs_shape_for_arg_class(&self, class: &str) -> RbsConstantShape {
+        match class {
+            "NilClass" => RbsConstantShape::Nil,
+            "FalseClass" => RbsConstantShape::Literal(Scalar::Bool(false)),
+            "TrueClass" => RbsConstantShape::Literal(Scalar::Bool(true)),
+            _ => self
+                .index
+                .class_id(class)
+                .and_then(|id| self.index.class_name_for_id(id))
+                .map(|name| RbsConstantShape::ClassInstance(name, Vec::new()))
+                .unwrap_or(RbsConstantShape::Unknown),
+        }
+    }
+
+    /// Convert an interned receiver type argument into the retained shape the
+    /// index's RBS translator reads (`Box[top]` ⇒ `T = top`).
+    pub(crate) fn rbs_shape_for_type(
+        &self,
+        ty: TypeId,
+        interner: &Interner,
+    ) -> RbsConstantShape {
+        match interner.get(ty) {
+            Type::Top => RbsConstantShape::Top,
+            Type::Bottom => RbsConstantShape::Bot,
+            Type::Constant(Scalar::Nil) => RbsConstantShape::Nil,
+            Type::Constant(scalar) => RbsConstantShape::Literal(scalar.clone()),
+            Type::Nominal { class, args } => match self.index.class_name_for_id(*class) {
+                Some(name) => RbsConstantShape::ClassInstance(
+                    name,
+                    args.iter()
+                        .map(|&a| self.rbs_shape_for_type(a, interner))
+                        .collect(),
+                ),
+                None => RbsConstantShape::Unknown,
+            },
+            Type::Singleton(class) => self
+                .index
+                .class_name_for_id(*class)
+                .map(RbsConstantShape::ClassSingleton)
+                .unwrap_or(RbsConstantShape::Unknown),
+            Type::Union(members) => RbsConstantShape::Union(
+                members
+                    .iter()
+                    .map(|&m| self.rbs_shape_for_type(m, interner))
+                    .collect(),
+            ),
+            Type::Intersection(members) => RbsConstantShape::Intersection(
+                members
+                    .iter()
+                    .map(|&m| self.rbs_shape_for_type(m, interner))
+                    .collect(),
+            ),
+            Type::Tuple(elems) => RbsConstantShape::Tuple(
+                elems
+                    .iter()
+                    .map(|&e| self.rbs_shape_for_type(e, interner))
+                    .collect(),
+            ),
+            Type::Refined { base, .. } => self.rbs_shape_for_type(*base, interner),
+            _ => RbsConstantShape::Unknown,
+        }
     }
 
     /// Whether a refinement in effect at `site` (a `using M` of a project

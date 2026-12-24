@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use rigor_index::RbsConstantShape;
 use rigor_parse::{BlockParamKind, JumpKind, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
@@ -277,9 +278,16 @@ impl<'i> Typer<'i> {
         if result.is_none() {
             let empty: [&str; 0] = [];
             let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+            let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
+                Type::Nominal { args, .. } if !args.is_empty() => args
+                    .iter()
+                    .map(|&a| self.rbs_shape_for_type(a, interner))
+                    .collect(),
+                _ => Vec::new(),
+            };
             if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
                 .source
-                .rbs_instance_answer_for_call(
+                .rbs_instance_answer_for_call_with_receiver_args(
                     self.index,
                     class_name,
                     method,
@@ -288,6 +296,7 @@ impl<'i> Typer<'i> {
                     plain_arg_count,
                     true,
                     arg_classes,
+                    &receiver_type_args,
                 )
             {
                 result = Some(self.intern_rbs_concrete_return(ret, interner));

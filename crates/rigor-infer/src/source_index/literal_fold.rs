@@ -1,7 +1,7 @@
 //! ADR-0038 interprocedural literal-tail fold: the Pass-4a tail capture (issue #113), the Pass-4b
 //! fold with its overridable degrade (#94), and its lookups.
 
-use rigor_index::{CoreIndex, RbsConcreteReturn};
+use rigor_index::{CoreIndex, RbsConcreteReturn, RbsConstantShape};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -402,18 +402,49 @@ impl SourceIndex {
         has_block: bool,
         arg_classes: Option<&[&str]>,
     ) -> Option<RbsInstanceAnswer> {
+        self.rbs_instance_answer_for_call_with_receiver_args(
+            core,
+            qual,
+            method,
+            self_receiver,
+            own_def,
+            arg_count,
+            has_block,
+            arg_classes,
+            &[],
+        )
+    }
+
+    /// Receiver-type-argument-aware twin of
+    /// [`Self::rbs_instance_answer_for_call`] (rigor-rs#1351): a `Box[top]`
+    /// receiver binds the generic class's type parameters before the RBS
+    /// return is translated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rbs_instance_answer_for_call_with_receiver_args(
+        &self,
+        core: &CoreIndex,
+        qual: &str,
+        method: &str,
+        self_receiver: bool,
+        own_def: bool,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        receiver_type_args: &[RbsConstantShape],
+    ) -> Option<RbsInstanceAnswer> {
         // The reference's static refinement answers `__dir__` on any receiver;
         // its type is a nilable refinement, so keep the silent Dynamic decline.
         if method == "__dir__" {
             return Some(RbsInstanceAnswer::Dynamic);
         }
         let answer_for = |definer: &str| {
-            match core.concrete_instance_return_for_call(
+            match core.concrete_instance_return_for_call_with_receiver_args(
                 definer,
                 method,
                 arg_count,
                 has_block,
                 arg_classes,
+                receiver_type_args,
             ) {
                 Some(ret) => RbsInstanceAnswer::Return(ret),
                 None => RbsInstanceAnswer::Dynamic,

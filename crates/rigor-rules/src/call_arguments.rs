@@ -233,6 +233,16 @@ fn is_faithful_param(t: &RetainedParamType) -> bool {
 /// leaves keep the verbatim written form, which coincides with `to_s` for the
 /// base types and literals that dominate it.
 fn render_tos(t: &RetainedParamType) -> String {
+    render_tos_level(t, 0)
+}
+
+/// `RBS::Types::*#to_s(level)` precedence: `Union#to_s(level)` parenthesises
+/// itself above level 0 (and renders intersection members at level ≥ 1),
+/// `Intersection#to_s(level)` renders members at level 2 and parenthesises
+/// itself above level 0, and `Optional#to_s` renders its inner type at level
+/// one. This is what makes `Array[(Nd | String) & Mx]` print its union member
+/// with parentheses (rigor-rs#1351).
+fn render_tos_level(t: &RetainedParamType, level: usize) -> String {
     match t {
         RetainedParamType::ClassInstance(name, args)
         | RetainedParamType::Alias(name, args) => {
@@ -259,23 +269,42 @@ fn render_tos(t: &RetainedParamType) -> String {
             }
         }
         RetainedParamType::Variable(name) => name.to_string(),
-        RetainedParamType::Union(members) => members
-            .iter()
-            .map(render_tos)
-            .collect::<Vec<_>>()
-            .join(" | "),
-        RetainedParamType::Intersection(members) => members
-            .iter()
-            .map(render_tos)
-            .collect::<Vec<_>>()
-            .join(" & "),
+        RetainedParamType::Union(members) => {
+            let strs: Vec<String> = members
+                .iter()
+                .map(|m| match m {
+                    RetainedParamType::Intersection(_) => {
+                        render_tos_level(m, level.max(1))
+                    }
+                    _ => render_tos_level(m, 0),
+                })
+                .collect();
+            let joined = strs.join(" | ");
+            if level > 0 {
+                format!("({joined})")
+            } else {
+                joined
+            }
+        }
+        RetainedParamType::Intersection(members) => {
+            let strs: Vec<String> = members
+                .iter()
+                .map(|m| render_tos_level(m, 2))
+                .collect();
+            let joined = strs.join(" & ");
+            if level > 0 {
+                format!("({joined})")
+            } else {
+                joined
+            }
+        }
         RetainedParamType::Optional(inner) => match inner.as_ref() {
-            // RBS `Optional#to_s`: a union or proc inner parenthesises —
-            // `(A | B)?`, `(^() -> T)?`; every other shape is `T?` flat
-            // (`:sym?`, `::Set[::String]?`, `untyped?`).
-            RetainedParamType::Union(_) => format!("({})?", render_tos(inner)),
+            // RBS `Optional#to_s`: a union or intersection inner parenthesises
+            // through `to_s(1)` — `(A | B)?`, `(A & B)?`; a proc inner
+            // parenthesises; every other shape is `T?` flat (`:sym?`,
+            // `::Set[::String]?`, `untyped?`).
             RetainedParamType::Other(s) if s.starts_with('^') => format!("({s})?"),
-            _ => format!("{}?", render_tos(inner)),
+            _ => format!("{}?", render_tos_level(inner, 1)),
         },
         // rbs `Tuple#to_s` keeps spaces inside the brackets: `[ A, B ]`.
         RetainedParamType::Tuple(members) if members.is_empty() => "[]".to_string(),
