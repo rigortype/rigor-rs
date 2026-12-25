@@ -1576,6 +1576,8 @@ pub(crate) struct UnspelledMutation {
     pub(crate) span: rigor_parse::Span,
     pub(crate) until: usize,
     pub(crate) name: String,
+    /// The construct is a lambda or a literal block (its own scope).
+    pub(crate) closure: bool,
 }
 
 /// Upstream #3347 (v0.4.9) — the content mutations a call site does not
@@ -1687,11 +1689,14 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
         held_out
     };
     let mut out: Vec<UnspelledMutation> = Vec::new();
-    let mut push = |span: rigor_parse::Span, until: usize, names: HashSet<String>| {
-        let mut names: Vec<String> = names.into_iter().collect();
-        names.sort();
-        out.extend(names.into_iter().map(|name| UnspelledMutation { span, until, name }));
-    };
+    let mut push =
+        |span: rigor_parse::Span, until: usize, closure: bool, names: HashSet<String>| {
+            let mut names: Vec<String> = names.into_iter().collect();
+            names.sort();
+            out.extend(
+                names.into_iter().map(|name| UnspelledMutation { span, until, name, closure }),
+            );
+        };
     for (_, n) in ast.iter() {
         match n {
             Node::Statements { body, span, kind: StatementsKind::Inert }
@@ -1701,17 +1706,17 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 for &child in body {
                     passed_locals(ast, child, &mut names);
                 }
-                push(*span, usize::MAX, names.into_iter().collect());
+                push(*span, usize::MAX, false, names.into_iter().collect());
             }
             Node::Lambda { body, span, .. } => {
                 let found = scan(body);
                 let mut names = through_aliases(&found);
                 names.extend(found.stored.iter().cloned());
-                push(*span, usize::MAX, names);
+                push(*span, usize::MAX, true, names);
             }
             Node::Call { block_body, block_span: Some(_), span, .. } if !block_body.is_empty() => {
                 let found = scan(block_body);
-                push(*span, usize::MAX, through_aliases(&found));
+                push(*span, usize::MAX, true, through_aliases(&found));
             }
             Node::BeginRescue { main_body, clauses, .. } if !clauses.is_empty() => {
                 let found = scan(main_body);
@@ -1721,7 +1726,7 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 // One range per clause: a rebind in one clause says nothing
                 // about its siblings.
                 for clause in clauses {
-                    push(clause.span, clause.span.1, names.clone());
+                    push(clause.span, clause.span.1, false, names.clone());
                 }
             }
             _ => {}
@@ -1828,6 +1833,47 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     );
     let scope_of = |s: rigor_parse::Span| defs.innermost_span(s);
     type Key = (Option<rigor_parse::Span>, String);
+    // The scope a local lives in (PR #1406 review, cause 2): the innermost
+    // literal block or lambda around the position that binds the name —
+    // a parameter, a `;` block-local, or a local first written inside it —
+    // else the innermost `def`. A name a closure only captures resolves
+    // past it. Keying by `def` alone let a lambda-local `out` taint an
+    // unrelated `out` after the lambda, or in a sibling block.
+    let mut closure_names: Vec<HashSet<&str>> = Vec::new();
+    let mut closure_spans: Vec<rigor_parse::Span> = Vec::new();
+    for (_, n) in ast.iter() {
+        match n {
+            Node::Lambda { locals, span, .. } => {
+                closure_spans.push(*span);
+                closure_names.push(locals.iter().map(String::as_str).collect());
+            }
+            Node::Call { block_span: Some(block), block_locals, block_params, .. } => {
+                closure_spans.push(*block);
+                closure_names.push(
+                    block_locals
+                        .iter()
+                        .map(String::as_str)
+                        .chain(block_params.iter().map(|(name, _)| name.as_str()))
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let closures = SpanForest::new(closure_spans.clone());
+    let key_at = |name: &str, at: rigor_parse::Span| -> Key {
+        let frame = scope_of(at);
+        let owner = closures
+            .containing(at)
+            .into_iter()
+            .map(|i| i as usize)
+            .filter(|&i| closure_names[i].contains(name))
+            .map(|i| closure_spans[i])
+            // A closure outside the innermost `def` is another frame.
+            .filter(|c| frame.is_none_or(|f| f.0 <= c.0 && c.1 <= f.1))
+            .min_by_key(|c| c.1 - c.0);
+        (owner.or(frame), name.to_string())
+    };
     // Value roots, each with its local key.
     type Keyed = Vec<(NodeId, Option<Key>)>;
     // Locals with a literal / constant carrier write.
@@ -1845,21 +1891,59 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
                     | Node::StringLit { .. }
                     | Node::ConstantRead { .. }
             ) {
-                carriers.insert((scope_of(*span), name.clone()));
+                carriers.insert(key_at(name, *span));
             }
         }
     }
     let floored: HashSet<Key> = floors
         .into_iter()
         .filter(|f| !proven.contains(f))
-        .map(|(s, name)| (scope_of(s), name))
+        .map(|(s, name)| key_at(&name, s))
         .filter(|k| carriers.contains(k))
         .collect();
     // The unspelled floors, by key: the ranges whose reads are tainted.
     let mut unspelled: std::collections::HashMap<Key, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
+    // The earliest write of each key, for the closure rule below.
+    let mut first_write: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+    for (_, n) in ast.iter() {
+        if let Node::LocalVariableWrite { name, span, .. }
+        | Node::LocalVariableOpWrite { name, span, .. } = n
+        {
+            let at = first_write.entry(key_at(name, *span)).or_insert(span.0);
+            *at = (*at).min(span.0);
+        }
+    }
     for m in unspelled_writes {
-        let key = (scope_of(m.span), m.name);
+        let at = (m.span.0, m.span.0 + 1);
+        let key = if m.closure {
+            // A lambda or block names a local of the scope AROUND it: the
+            // key is read with the closure's own bindings set aside, and
+            // only a local some write binds before the closure can be the
+            // one its body mutates. A name first written inside the body
+            // is the closure's own (`f = -> { out = []; out << 1 }` leaves
+            // a later `out` alone). A parameter of the same name does not
+            // hide the outer local from the reference (`xs = [1];
+            // ->(xs) { xs << 2 }; xs[0].zork` is silent there), so it does
+            // not here either.
+            let frame = scope_of(at);
+            let owner = closures
+                .containing(at)
+                .into_iter()
+                .map(|i| i as usize)
+                .filter(|&i| closure_names[i].contains(m.name.as_str()))
+                .map(|i| closure_spans[i])
+                .filter(|c| !(m.span.0 <= c.0 && c.1 <= m.span.1))
+                .filter(|c| frame.is_none_or(|f| f.0 <= c.0 && c.1 <= f.1))
+                .min_by_key(|c| c.1 - c.0);
+            let key: Key = (owner.or(frame), m.name.clone());
+            if !first_write.get(&key).is_some_and(|&first| first < m.span.0) {
+                continue;
+            }
+            key
+        } else {
+            key_at(&m.name, at)
+        };
         if !carriers.contains(&key) {
             continue;
         }
@@ -1869,7 +1953,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         return HashSet::new();
     }
     let key_of = |id: NodeId| match ast.get(id) {
-        Node::LocalVariableRead { name, span } => Some((scope_of(*span), name.clone())),
+        Node::LocalVariableRead { name, span } => Some(key_at(name, *span)),
         _ => None,
     };
     // A value root with its key, computed once: the fixpoint below re-reads
@@ -1920,7 +2004,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             .collect();
         let mut roots = Vec::new();
         value_roots(ast, *value, &mut roots);
-        writes.push(((scope_of(*span), name.clone()), around, keyed(roots), *span));
+        writes.push((key_at(name, *span), around, keyed(roots), *span));
     }
     // Where an unspelled range ends (PR #1406 review, cause 1): at the end
     // of the first later plain write of the local that runs whenever
@@ -1931,9 +2015,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     let plain_writes: Vec<(Key, rigor_parse::Span)> = ast
         .iter()
         .filter_map(|(_, n)| match n {
-            Node::LocalVariableWrite { name, span, .. } => {
-                Some(((scope_of(*span), name.clone()), *span))
-            }
+            Node::LocalVariableWrite { name, span, .. } => Some((key_at(name, *span), *span)),
             _ => None,
         })
         .collect();
