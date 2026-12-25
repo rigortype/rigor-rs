@@ -1138,7 +1138,7 @@ impl<'i> Typer<'i> {
             if args_plain_positional {
                 if let Some(overloads) = self.index.method_overloads(class_name, method) {
                     if let Some(ty) = self.proven_overload_return(
-                        overloads, recv_ty, ast, args, env, interner,
+                        &overloads, recv_ty, ast, args, env, interner,
                     ) {
                         return ty;
                     }
@@ -1318,12 +1318,14 @@ impl<'i> Typer<'i> {
             };
             let arg_binding_permitted =
                 self.arg_binding_permitted(&src_name, method, DefKind::Instance);
+            let own_def =
+                self.source.project_declares_method(self.file_key, &src_name, method);
             if let Some(answer) = self.source.rbs_instance_answer_for_call_with_receiver_args(
                 self.index,
                 &src_name,
                 method,
                 false,
-                true,
+                own_def,
                 arg_shape,
                 false,
                 arg_refs.as_deref(),
@@ -2079,7 +2081,7 @@ impl<'i> Typer<'i> {
             return true;
         };
         let mut agreed: Option<&str> = None;
-        for ov in overloads {
+        for ov in &overloads {
             // A block-less call site never engages a block-REQUIRING overload,
             // and the reference skips an overload with a required keyword
             // (`rejects_keyword_required?`) because no keyword is passed here.
@@ -2262,52 +2264,36 @@ impl<'i> Typer<'i> {
         // the call, while trailing positionals, required keywords and a
         // required block do not.
         if let Some(n) = arg_count {
-            if let Some(overloads) = self
-                .index
-                .qualified_singleton_method_overloads(qualified, method)
-            {
-                let mut compatible = overloads.iter().filter(|ov| {
-                    let min = ov.required_positionals.len();
-                    !ov.has_trailing_positionals
-                        && !ov.has_required_keywords
-                        && !ov.block_required
-                        && n >= min
-                        && (ov.has_rest_positionals
-                            || n <= min + ov.optional_positionals.len())
-                });
-                if let (Some(ov), None) = (compatible.next(), compatible.next()) {
-                    let shape_needs_translation = matches!(
-                        &ov.return_shape,
-                        RbsConstantShape::Union(_)
-                            | RbsConstantShape::Intersection(_)
-                            | RbsConstantShape::Alias(_, _)
-                    ) || matches!(
-                        &ov.return_shape,
-                        RbsConstantShape::ClassInstance(_, args) if !args.is_empty()
+            let arg_classes = (args.len() == n)
+                .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                .flatten();
+            let arg_refs: Option<Vec<&str>> = arg_classes
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            if let Some(selected) = self.index.select_singleton_overloads_for_call(
+                qualified,
+                method,
+                arg_count,
+                false,
+                arg_refs.as_deref(),
+            ) {
+                if selected.len() == 1 {
+                    let ov = &selected[0];
+                    let arg_binding_permitted =
+                        self.arg_binding_permitted(qualified, method, DefKind::Singleton);
+                    let vars = self.singleton_shape_type_vars(
+                        ov,
+                        arg_refs.as_deref(),
+                        arg_binding_permitted,
                     );
-                    if shape_needs_translation {
-                        let arg_classes = (args.len() == n)
-                            .then(|| self.rbs_arg_classes(ast, args, env, interner))
-                            .flatten();
-                        let arg_refs: Option<Vec<&str>> = arg_classes
-                            .as_ref()
-                            .map(|v| v.iter().map(String::as_str).collect());
-                        let arg_binding_permitted =
-                            self.arg_binding_permitted(qualified, method, DefKind::Singleton);
-                        let vars = self.singleton_shape_type_vars(
-                            ov,
-                            arg_refs.as_deref(),
-                            arg_binding_permitted,
-                        );
-                        if let Some(ty) = self.intern_method_return_shape(
-                            &ov.return_shape,
-                            interner,
-                            &vars,
-                            qualified,
-                            true,
-                        ) {
-                            return Some(ty);
-                        }
+                    if let Some(ty) = self.intern_method_return_shape(
+                        &ov.return_shape,
+                        interner,
+                        &vars,
+                        qualified,
+                        true,
+                    ) {
+                        return Some(ty);
                     }
                 }
             }

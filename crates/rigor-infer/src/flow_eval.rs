@@ -2703,7 +2703,7 @@ impl<'i> Typer<'i> {
         // body keeps the record.
         rebinds.retain(|(s, _)| !dead.covers(*s));
         mutations.retain(|(s, _, m, _)| {
-            !dead.covers(*s) || (is_content_mutator(m) && dead.inside_iterated(*s))
+            !dead.covers(*s) || (is_content_mutator(m) && dead.inside_iterated(ast, *s))
         });
         closure_muts.retain(|(_, w, _)| !dead.covers(*w));
         let mut indexed = collect_indexed_flow(ast);
@@ -2714,7 +2714,7 @@ impl<'i> Typer<'i> {
         // one still never ran, so it takes the `mutations` retain.
         indexed.alias_mutations.retain(|am| {
             !dead.covers(am.span)
-                || (is_content_mutator(&am.method) && dead.inside_iterated(am.span))
+                || (is_content_mutator(&am.method) && dead.inside_iterated(ast, am.span))
         });
         // Spans of every retrying `begin`. Interior sites must reconstruct
         // from the pre-begin env — the second walk's last-write types must
@@ -4720,7 +4720,7 @@ impl<'i> Typer<'i> {
         for (wspan, name) in &flow.effects.rebinds {
             if wspan.0 >= span.0
                 && wspan.1 <= span.1
-                && flow.dead.write_reaches(*wspan, site)
+                && flow.dead.write_reaches(ast, *wspan, site)
             {
                 let u = interner.untyped();
                 env.insert(Rc::from(name.as_str()), u);
@@ -4732,7 +4732,7 @@ impl<'i> Typer<'i> {
                 && wspan.1 <= span.1
                 && flow
                     .dead
-                    .mutation_reaches(*wspan, site, is_content_mutator(method))
+                    .mutation_reaches(ast, *wspan, site, is_content_mutator(method))
             {
                 self.apply_mutation_effects(
                     ast,
@@ -4751,7 +4751,7 @@ impl<'i> Typer<'i> {
         for m in &flow.indexed.slot_mutations {
             if m.span.0 >= span.0
                 && m.span.1 <= span.1
-                && flow.dead.write_reaches(m.span, site)
+                && flow.dead.write_reaches(ast, m.span, site)
                 // (rigor-rs#407): a slot mutation inside a block body's `break` argument
                 // is a scope effect on a locals-only join — its widening
                 // lands nowhere, not even inside the argument.
@@ -4772,7 +4772,7 @@ impl<'i> Typer<'i> {
         // as a slot mutation's does: the narrowings rooted at its local
         // drop, as the rebind it replaced dropped them.
         for (_, m) in flow.indexed.element_reads_within(span) {
-            if flow.dead.write_reaches(m.span, site)
+            if flow.dead.write_reaches(ast, m.span, site)
                 && !ast.in_block_break_locals_only_carrier(m.span)
             {
                 drop_indexed_narrowings(env, &m.name);
@@ -4787,7 +4787,7 @@ impl<'i> Typer<'i> {
         for am in &flow.indexed.alias_mutations {
             if am.span.0 >= span.0
                 && am.span.1 <= span.1
-                && flow.dead.write_reaches(am.span, site)
+                && flow.dead.write_reaches(ast, am.span, site)
                 && !ast.in_block_break_locals_only_carrier(am.span)
             {
                 self.floor_alias_linked(
@@ -4961,7 +4961,7 @@ impl<'i> Typer<'i> {
             if *o == owner
                 && wspan.0 >= span.0
                 && wspan.1 <= span.1
-                && flow.dead.write_reaches(*wspan, site)
+                && flow.dead.write_reaches(ast, *wspan, site)
                 // A block body's `break` argument lands on the locals-only
                 // break join — its drop applies nowhere (rigor-rs#363),
                 // and on a block break EVERY scope effect is dropped
@@ -6117,7 +6117,7 @@ impl<'i> Typer<'i> {
             let span = ast.get(id).span();
             let untyped = interner.untyped();
             for (wspan, name) in self.sigilled_writes(ast).iter() {
-                if !(span.0 <= wspan.0 && wspan.1 <= span.1 && dead.write_reaches(*wspan, (span.1, span.1))) {
+                if !(span.0 <= wspan.0 && wspan.1 <= span.1 && dead.write_reaches(ast, *wspan, (span.1, span.1))) {
                     continue;
                 }
                 // `$!`/`$@` writes inside a rescue begin never escape it:
@@ -6242,7 +6242,7 @@ impl<'i> Typer<'i> {
                         let live_rebinds: Vec<_> = effects
                             .rebinds_within(span)
                             .filter(|(w, _)| {
-                                dead.write_reaches(*w, (span.1, span.1))
+                                dead.write_reaches(ast, *w, (span.1, span.1))
                                     && !dropped_scope(*w)
                             })
                             .cloned()
@@ -6250,7 +6250,7 @@ impl<'i> Typer<'i> {
                         let live_mutations: Vec<_> = effects
                             .mutations_within(span)
                             .filter(|(w, _, m, _)| {
-                                dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                                dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                                     && !dropped_scope(*w)
                             })
                             .cloned()
@@ -6332,12 +6332,12 @@ impl<'i> Typer<'i> {
                         // the inside-`span` entries (rigor-rs#424).
                         let live_rebinds: Vec<_> = effects
                             .rebinds_within(span)
-                            .filter(|(w, _)| dead.write_reaches(*w, (span.1, span.1)))
+                            .filter(|(w, _)| dead.write_reaches(ast, *w, (span.1, span.1)))
                             .cloned()
                             .collect();
                         let live_mutations = effects.mutations_within(span).filter(
                             |(w, _, m, _)| {
-                                dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                                dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                             },
                         );
                         // rigor-rs#443 — the post-`if` env JOINS a conditional
@@ -6422,7 +6422,7 @@ impl<'i> Typer<'i> {
                 let live_mutations: Vec<_> = effects
                     .mutations_within(span)
                     .filter(|(w, _, m, _)| {
-                        dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                        dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                     })
                     .cloned()
                     .collect();
@@ -6473,11 +6473,11 @@ impl<'i> Typer<'i> {
                 };
                 let live_rebinds: Vec<_> = effects
                     .rebinds_within(span)
-                    .filter(|(w, _)| dead.write_reaches(*w, (span.1, span.1)))
+                    .filter(|(w, _)| dead.write_reaches(ast, *w, (span.1, span.1)))
                     .cloned()
                     .collect();
                 let live_mutations = effects.mutations_within(span).filter(|(w, _, m, _)| {
-                    dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                    dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                 });
                 widen_flow_writes(live_rebinds.iter(), span, env, interner);
                 self.drop_indexed_rebinds(live_rebinds.iter(), span, indexed, env);
@@ -6601,11 +6601,11 @@ impl<'i> Typer<'i> {
                 let span = ast.get(id).span();
                 let live_rebinds: Vec<_> = effects
                     .rebinds_within(span)
-                    .filter(|(w, _)| dead.write_reaches(*w, (span.1, span.1)))
+                    .filter(|(w, _)| dead.write_reaches(ast, *w, (span.1, span.1)))
                     .cloned()
                     .collect();
                 let live_mutations = effects.mutations_within(span).filter(|(w, _, m, _)| {
-                    dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                    dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                 });
                 widen_flow_writes(live_rebinds.iter(), span, env, interner);
                 self.drop_indexed_rebinds(live_rebinds.iter(), span, indexed, env);
@@ -6623,7 +6623,7 @@ impl<'i> Typer<'i> {
                 let live_mutations: Vec<_> = effects
                     .mutations_within(span)
                     .filter(|(w, _, m, _)| {
-                        dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                        dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                     })
                     .cloned()
                     .collect();
@@ -6641,11 +6641,11 @@ impl<'i> Typer<'i> {
                 // post-statement scope.
                 let live_rebinds: Vec<_> = effects
                     .rebinds_within(span)
-                    .filter(|(w, _)| dead.write_reaches(*w, (span.1, span.1)))
+                    .filter(|(w, _)| dead.write_reaches(ast, *w, (span.1, span.1)))
                     .cloned()
                     .collect();
                 let live_mutations = effects.mutations_within(span).filter(|(w, _, m, _)| {
-                    dead.mutation_reaches(*w, (span.1, span.1), is_content_mutator(m))
+                    dead.mutation_reaches(ast, *w, (span.1, span.1), is_content_mutator(m))
                 });
                 widen_flow_writes(live_rebinds.iter(), span, env, interner);
                 self.drop_indexed_rebinds(live_rebinds.iter(), span, indexed, env);
@@ -7914,7 +7914,7 @@ impl<'i> Typer<'i> {
                     if !nested.is_empty() {
                         let untyped = interner.untyped();
                         for (wspan, name) in nested {
-                            if dead.write_reaches(wspan, (sspan.1, sspan.1)) {
+                            if dead.write_reaches(ast, wspan, (sspan.1, sspan.1)) {
                                 env.insert(Rc::from(name.as_str()), untyped);
                             }
                         }
@@ -8873,7 +8873,7 @@ impl<'i> Typer<'i> {
         // path, where `env` still holds the pre-`case` binding.
         let live_rebinds: Vec<_> = effects
             .rebinds_within(cspan)
-            .filter(|(w, _)| dead.write_reaches(*w, (cspan.1, cspan.1)))
+            .filter(|(w, _)| dead.write_reaches(ast, *w, (cspan.1, cspan.1)))
             .cloned()
             .collect();
         widen_flow_writes(live_rebinds.iter(), cspan, env, interner);
@@ -9095,7 +9095,7 @@ impl<'i> Typer<'i> {
             // binding when the call may not have run; one in a
             // scope that dies first (a terminated arm) leaves the
             // binding standing, exactly as its writes were dropped.
-            let live = dead.write_reaches(mspan, (span.1, span.1));
+            let live = dead.write_reaches(ast, mspan, (span.1, span.1));
             // A slot mutation inside a block body's `break` argument
             // widens no RECORD anywhere — `join_block_break_bindings`
             // drops every scope effect but the locals (rigor-rs#407).
@@ -9696,11 +9696,11 @@ impl<'i> Typer<'i> {
         writes.sort_by_key(|(w, _)| w.0);
         rebinds.retain(|(s, _)| !dead.covers(*s));
         mutations.retain(|(s, _, m, _)| {
-            !dead.covers(*s) || (is_content_mutator(m) && dead.inside_iterated(*s))
+            !dead.covers(*s) || (is_content_mutator(m) && dead.inside_iterated(ast, *s))
         });
         indexed.alias_mutations.retain(|am| {
             !dead.covers(am.span)
-                || (is_content_mutator(&am.method) && dead.inside_iterated(am.span))
+                || (is_content_mutator(&am.method) && dead.inside_iterated(ast, am.span))
         });
         // The copy links keep their dead-arm rows — upstream's
         // `SiteCollector` walks the whole program.
@@ -10618,7 +10618,7 @@ fn unmanaged_begin_writes(
         }
     };
     for (wspan, name) in effects.rebinds_within(bspan) {
-        if !dead.write_reaches(*wspan, (bspan.1, bspan.1)) {
+        if !dead.write_reaches(ast, *wspan, (bspan.1, bspan.1)) {
             continue;
         }
         if exact.contains(&wspan.0) {

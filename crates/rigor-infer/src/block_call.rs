@@ -271,15 +271,59 @@ impl<'i> Typer<'i> {
         // rigor-rs#1381: a singleton (class-object) block call on a project
         // signature (`W.with_block { … }`) reads the singleton overloads, not
         // the instance surface. The concrete/truthiness twin keeps an
-        // unrepresentable static return (`Comparable`, an intersection) truthy.
+        // unrepresentable static return (`Comparable`, an intersection) truthy,
+        // and uses the merged overload list (rigor-rs#1368).
         if let Type::Singleton(class) = interner.get(recv_ty).clone() {
             if let Some(name) = self
                 .index
                 .class_name_for_id(class)
                 .or_else(|| self.source.class_name_for_id(class))
             {
+                let project_sig = self.index.is_qualified_project_sig_class(name)
+                    || self.index.is_project_sig_class(name);
                 let empty: [&str; 0] = [];
                 let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+                if project_sig {
+                    // rigor-rs#1388: a block-level `break` can leave the call
+                    // with an arbitrary value, so the declared singleton return
+                    // is not the whole answer. Decline to untyped (the same
+                    // #181/#929/#1027 family as instance receivers); nested
+                    // block/loop `break`, `next` and `return` do not count.
+                    if let Some(span) = block_span {
+                        if self
+                            .block_level_jumps(ast, span)
+                            .iter()
+                            .any(|j| matches!(j.kind, JumpKind::Break))
+                        {
+                            return interner.untyped();
+                        }
+                    }
+                    // Prefer the selected overload's exact shape (keeps type
+                    // arguments and `self` as `singleton(C)`); unrepresentable
+                    // shapes (`Comparable`, intersections) fall through to the
+                    // #1381 truthiness twin below, both reading the same merged
+                    // singleton overload list. Core class objects keep their
+                    // legacy block path below.
+                    if let Some(selected) = self.index.select_singleton_overloads_for_call(
+                        name,
+                        method,
+                        plain_arg_count,
+                        true,
+                        arg_classes,
+                    ) {
+                        if selected.len() == 1 {
+                            if let Some(ty) = self.intern_method_return_shape(
+                                &selected[0].return_shape,
+                                interner,
+                                &[],
+                                name,
+                                true,
+                            ) {
+                                return ty;
+                            }
+                        }
+                    }
+                }
                 let arg_binding_permitted =
                     self.arg_binding_permitted(name, method, DefKind::Singleton);
                 if let Some(ret) = self
