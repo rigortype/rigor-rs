@@ -12154,6 +12154,82 @@ fn failed_build_truthiness_union_type_var_and_module_fallback_1378() {
     assert!(diags.is_empty(), "got {diags:?}");
 }
 
+/// rigor-rs#1378 findings 4 and 10-A2: `self.class.name` / `.to_s` in a
+/// module is an instance call on `Class` (the module's own failure does not
+/// matter); in a class it is a singleton call on the enclosing class (a
+/// `Class`/`Module` extend failure does not reach it).
+#[test]
+fn self_class_name_checks_module_class_not_singleton_base_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let name_src = b"module Mo; def q; self.class.name.nope; end; end\n";
+    let to_s_src = b"module Mo; def q2; z = self.class.to_s ? 1 : nil; z.succ; end; end\n";
+    for (label, rbs) in [
+        ("mo-include", "module Mo\n  include NoSuchMod\n  def q: () -> void\nend\n".to_string()),
+        ("mo-extend", "module Mo\n  extend NoSuchMod\n  def q: () -> void\nend\n".to_string()),
+        ("mo-self-type", "module Mo : Integer\n  def q: () -> void\nend\n".to_string()),
+    ] {
+        let diags = call_diags(&format!("name-{label}"), &rbs, name_src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, "undefined method `nope' for String");
+        let diags = call_diags(&format!("tos-{label}"), &rbs, to_s_src);
+        assert!(diags.is_empty(), "{label} to_s: got {diags:?}");
+    }
+    let mo = "module Mo\n  def q: () -> void\nend\n";
+    for (label, prefix) in [
+        ("class-include", "class Class\n  include NoSuchMod\nend\n"),
+        ("module-include", "class Module\n  include NoSuchMod\nend\n"),
+    ] {
+        let diags = call_diags(
+            &format!("decline-{label}"),
+            &format!("{prefix}{mo}"),
+            name_src,
+        );
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags(
+        "decline-mo-class-extend",
+        "class Mo\n  extend NoSuchMod\nend\n",
+        name_src,
+    );
+    assert!(diags.is_empty(), "class Mo singleton failed: got {diags:?}");
+
+    let ko_src = b"class Ko; def q; self.class.name.nope; end; end\n";
+    let ko_tos = b"class Ko; def q; z = self.class.to_s ? 1 : nil; z.succ; end; end\n";
+    for (label, prefix) in [
+        ("class-extend", "class Class\n  extend NoSuchMod\nend\n"),
+        ("module-extend", "class Module\n  extend NoSuchMod\nend\n"),
+    ] {
+        let diags = call_diags(
+            &format!("ko-{label}"),
+            &format!("{prefix}{mo}class Ko\nend\n"),
+            ko_src,
+        );
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for String");
+        let diags = call_diags(
+            &format!("ko-tos-{label}"),
+            &format!("{prefix}{mo}class Ko\nend\n"),
+            ko_tos,
+        );
+        assert!(diags.is_empty(), "{label} to_s: got {diags:?}");
+    }
+    let diags = call_diags(
+        "ko-class-include",
+        "class Class\n  include NoSuchMod\nend\nclass Ko\nend\n",
+        ko_src,
+    );
+    assert!(diags.is_empty(), "failed Class base: got {diags:?}");
+
+    let diags = call_diags("clean", mo, name_src);
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+}
+
 /// Analyze `src` against a project `sig/` made of several named files
 /// (for multi-file alias-duplication probes, rigor-rs#1381).
 fn run_with_project_sig_files(

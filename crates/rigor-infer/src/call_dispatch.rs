@@ -253,17 +253,19 @@ impl<'i> Typer<'i> {
                     if let Node::SelfExpr { span } = ast.get(*inner) {
                         let prefix = self.enclosing_prefix(*span);
                         if !prefix.is_empty() {
-                            // rigor-rs#1363: `self.class` is a class object; a
-                            // failed `Class`/`Module` base definition (or the
-                            // enclosing class's own failed singleton build) makes
-                            // its singleton dispatch read `Dynamic[top]` on the
-                            // reference, so the always-String `name` / `to_s`
-                            // answer must decline too.
+                            // rigor-rs#1378: in a module, `meta_class` answers
+                            // `Dynamic[Class]`, so the call is an INSTANCE call
+                            // on `Class` and the module's own build does not
+                            // matter. In a class it answers `Singleton[Enclosing]`,
+                            // so only that singleton build matters (a `Class` /
+                            // `Module` extend failure does not reach it).
                             let enclosing = prefix.join("::");
-                            if self.index.singleton_receiver_failed(&enclosing)
-                                || self.index.singleton_receiver_failed("Class")
-                                || self.index.singleton_receiver_failed("Module")
-                            {
+                            let failed = if self.index.receiver_is_module(&enclosing) {
+                                self.index.instance_receiver_failed("Class")
+                            } else {
+                                self.index.singleton_receiver_failed(&enclosing)
+                            };
+                            if failed {
                                 return interner.untyped();
                             }
                             return self.nominal_or_untyped("String", interner);

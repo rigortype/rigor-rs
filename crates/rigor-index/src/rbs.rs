@@ -9398,7 +9398,7 @@ impl CoreData {
     }
 
     /// Whether `class_name` is a module declaration (short or qualified).
-    fn receiver_is_module(&self, class_name: &str) -> bool {
+    pub fn receiver_is_module(&self, class_name: &str) -> bool {
         let key = class_name.strip_prefix("::").unwrap_or(class_name);
         self.classes
             .get(key)
