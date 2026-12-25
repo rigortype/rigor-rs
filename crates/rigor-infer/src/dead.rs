@@ -960,6 +960,7 @@ impl<'i> Typer<'i> {
                             | rigor_index::RbsConcreteReturn::TruthyWithFailedClass => Some(true),
                             rigor_index::RbsConcreteReturn::Falsey
                             | rigor_index::RbsConcreteReturn::FalseyWithFailedClass => Some(false),
+                            rigor_index::RbsConcreteReturn::Optimistic(_) => None,
                         },
                     };
                 }

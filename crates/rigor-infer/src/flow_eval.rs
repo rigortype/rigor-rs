@@ -10264,7 +10264,7 @@ impl<'i> Typer<'i> {
             return res;
         }
         if let Node::Call {
-            receiver: None,
+            receiver,
             method,
             args,
             block_body,
@@ -10273,7 +10273,12 @@ impl<'i> Typer<'i> {
             ..
         } = ast.get(predicate)
         {
-            if block_body.is_empty() {
+            let implicit_receiver = receiver.is_none();
+            let explicit_self_receiver = receiver
+                .is_some_and(|r| self.explicit_self_modelled_span(ast, r).is_some());
+            if (implicit_receiver || (explicit_self_receiver && self_qual.is_some()))
+                && block_body.is_empty()
+            {
                 let (method, args) = (method.clone(), args.clone());
                 let arg_count = crate::source_index::positional_arg_count(
                     *args_literal_empty_double_splat_tail,

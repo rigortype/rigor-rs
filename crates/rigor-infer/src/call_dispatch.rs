@@ -1614,12 +1614,38 @@ impl<'i> Typer<'i> {
             // member class failed, dispatch on the resulting `Class` object
             // reads `Dynamic[top]` on the reference (`.class.to_s.nope` and
             // `.class.nil?.nope` stay silent) while the value stays truthy.
+            // A dispatchless truthiness marker (a failed-class return read
+            // through the implicit-self route) keeps that same silence.
+            let dispatchless_receiver = matches!(
+                interner.get(recv_ty),
+                Type::Refined { refinement, .. }
+                    if *refinement == rigor_types::RefinementId::STATIC_TRUTHY
+                        || *refinement == rigor_types::RefinementId::STATIC_FALSEY
+            );
             if self.index.instance_receiver_failed("Class")
                 || self.receiver_type_build_failed(recv_ty, interner)
+                || dispatchless_receiver
             {
                 return self.intern_rbs_dispatchless_truthiness(true, interner);
             }
             return self.intern_rbs_truthiness(true, interner);
+        }
+
+        // Explicit `self.method` shares the implicit-self route: the reference
+        // types `self` to the enclosing class/module's instance or singleton
+        // type, so its RBS/literal answer is the same as the receiverless
+        // spelling. Earlier tiers keep their explicit-self answers (`self.class`,
+        // `self.nil?`, `self.class.name`); this fills the untyped remainder.
+        if let Some(ty) = self.type_explicit_self_call(
+            ast,
+            receiver,
+            method,
+            args,
+            false,
+            env,
+            interner,
+        ) {
+            return ty;
         }
 
         // Tier 5: unknown -> Dynamic[top].

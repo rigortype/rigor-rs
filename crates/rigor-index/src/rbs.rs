@@ -815,6 +815,20 @@ pub enum RbsConcreteReturn {
     TruthyWithFailedClass,
     /// The falsey twin of [`Self::TruthyWithFailedClass`].
     FalseyWithFailedClass,
+    /// A return whose selected overload(s) all carry `%a{implicitly-returns-nil}`:
+    /// the inner answer is the dispatch type, but its nil-freeness is
+    /// optimistic and must not prove a branch (the reference `OptimisticOrigin`).
+    Optimistic(Box<RbsConcreteReturn>),
+}
+
+impl RbsConcreteReturn {
+    fn optimistic(self, optimistic: bool) -> Self {
+        if optimistic {
+            RbsConcreteReturn::Optimistic(Box::new(self))
+        } else {
+            self
+        }
+    }
 }
 
 /// rigor-rs#878 — the retained declared type of an RBS **constant
@@ -4924,9 +4938,11 @@ impl CoreData {
                 None => agreed = Some(this),
             }
         }
+        let optimistic_all = !overloads.is_empty()
+            && overloads.iter().all(|ov| ov.implicitly_returns_nil);
         if exact {
             if let Some(answer) = agreed {
-                return Some(answer);
+                return Some(answer.optimistic(optimistic_all));
             }
         }
         // Otherwise select the overloads matching this call shape: if they
@@ -4991,12 +5007,16 @@ impl CoreData {
                     None => selected_ret = Some(this),
                 }
             }
+            let optimistic_selected = !selected.is_empty()
+                && selected.iter().all(|ov| ov.implicitly_returns_nil);
             if selected_exact {
                 if let Some(answer) = selected_ret {
-                    return Some(answer);
+                    return Some(answer.optimistic(optimistic_selected));
                 }
             }
         }
+        let optimistic_selected = !selected.is_empty()
+            && selected.iter().all(|ov| ov.implicitly_returns_nil);
         let mut truth: Option<bool> = None;
         let mut failed_class = false;
         for ov in selected {
@@ -5016,10 +5036,14 @@ impl CoreData {
             }
         }
         match truth {
-            Some(true) if failed_class => Some(RbsConcreteReturn::TruthyWithFailedClass),
-            Some(false) if failed_class => Some(RbsConcreteReturn::FalseyWithFailedClass),
-            Some(true) => Some(RbsConcreteReturn::Truthy),
-            Some(false) => Some(RbsConcreteReturn::Falsey),
+            Some(true) if failed_class => {
+                Some(RbsConcreteReturn::TruthyWithFailedClass.optimistic(optimistic_selected))
+            }
+            Some(false) if failed_class => {
+                Some(RbsConcreteReturn::FalseyWithFailedClass.optimistic(optimistic_selected))
+            }
+            Some(true) => Some(RbsConcreteReturn::Truthy.optimistic(optimistic_selected)),
+            Some(false) => Some(RbsConcreteReturn::Falsey.optimistic(optimistic_selected)),
             None => None,
         }
     }
@@ -5104,9 +5128,11 @@ impl CoreData {
                 None => agreed = Some(this),
             }
         }
+        let optimistic_all = !overloads.is_empty()
+            && overloads.iter().all(|ov| ov.implicitly_returns_nil);
         if exact {
             if let Some(answer) = agreed {
-                return Some(answer);
+                return Some(answer.optimistic(optimistic_all));
             }
         }
         let selected = self.select_overloads_for_shape(
@@ -5117,6 +5143,8 @@ impl CoreData {
             arg_classes,
             arg_shapes,
         );
+        let optimistic_selected = !selected.is_empty()
+            && selected.iter().all(|ov| ov.implicitly_returns_nil);
         let mut truth: Option<bool> = None;
         let mut failed_class = false;
         for ov in selected {
@@ -5136,10 +5164,14 @@ impl CoreData {
             }
         }
         match truth {
-            Some(true) if failed_class => Some(RbsConcreteReturn::TruthyWithFailedClass),
-            Some(false) if failed_class => Some(RbsConcreteReturn::FalseyWithFailedClass),
-            Some(true) => Some(RbsConcreteReturn::Truthy),
-            Some(false) => Some(RbsConcreteReturn::Falsey),
+            Some(true) if failed_class => {
+                Some(RbsConcreteReturn::TruthyWithFailedClass.optimistic(optimistic_selected))
+            }
+            Some(false) if failed_class => {
+                Some(RbsConcreteReturn::FalseyWithFailedClass.optimistic(optimistic_selected))
+            }
+            Some(true) => Some(RbsConcreteReturn::Truthy.optimistic(optimistic_selected)),
+            Some(false) => Some(RbsConcreteReturn::Falsey.optimistic(optimistic_selected)),
             None => None,
         }
     }
