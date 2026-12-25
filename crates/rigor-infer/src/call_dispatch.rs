@@ -3138,7 +3138,14 @@ impl<'i> Typer<'i> {
                 .index
                 .class_name_for_id(*class)
                 .or_else(|| self.source.class_name_for_id(*class))
-                .is_some_and(|name| self.index.instance_receiver_failed(name)),
+                .is_some_and(|name| {
+                    // rigor-rs#1378: a failed MODULE still answers `nil?`
+                    // through the reference's `Object` fallback; only a failed
+                    // CLASS reads `Dynamic[top]`.
+                    self.index.instance_receiver_failed(name)
+                        && !self.index.is_module(name)
+                        && !self.index.is_qualified_module(name)
+                }),
             Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
             Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
             // rigor-rs#1363: an `IntegerRange` is an `Integer` value, not a

@@ -3525,6 +3525,15 @@ impl<'i> Typer<'i> {
             }
             rigor_index::RbsConcreteReturn::Truthy => self.intern_rbs_truthiness(true, interner),
             rigor_index::RbsConcreteReturn::Falsey => self.intern_rbs_truthiness(false, interner),
+            // A failed CLASS member still proves truthiness, but dispatch on
+            // it reads `Dynamic[top]` on the reference (rigor-rs#1378), so the
+            // dispatchless marker keeps `nil?` / `to_s` unknown.
+            rigor_index::RbsConcreteReturn::TruthyWithFailedClass => {
+                self.intern_rbs_dispatchless_truthiness(true, interner)
+            }
+            rigor_index::RbsConcreteReturn::FalseyWithFailedClass => {
+                self.intern_rbs_dispatchless_truthiness(false, interner)
+            }
         }
     }
 
@@ -3536,6 +3545,22 @@ impl<'i> Typer<'i> {
             rigor_types::RefinementId::RBS_TRUTHY
         } else {
             rigor_types::RefinementId::RBS_FALSEY
+        };
+        let base = interner.untyped();
+        interner.intern(Type::Refined { base, refinement })
+    }
+
+    /// A truthiness marker whose dispatch stays unknown (`nil?` / `to_s`
+    /// decline) while branch narrowing still reads its edge (rigor-rs#1378).
+    pub(crate) fn intern_rbs_dispatchless_truthiness(
+        &self,
+        truthy: bool,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let refinement = if truthy {
+            rigor_types::RefinementId::STATIC_TRUTHY
+        } else {
+            rigor_types::RefinementId::STATIC_FALSEY
         };
         let base = interner.untyped();
         interner.intern(Type::Refined { base, refinement })
