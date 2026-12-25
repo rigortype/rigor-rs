@@ -4783,11 +4783,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // and no falsey edge empties it, so it keeps the `nil` arm. The
         // lowering cannot tell an empty `else` from an absent one, where the
         // reference keeps the `nil` (a coverage loss).
+        // A `case` whose every condition is a String, a Regexp or a String
+        // range never exhausts its subject on the reference, so it is
+        // decided: the `nil` arm stays (`case_conditions_can_narrow`).
         let no_else_when = else_body.is_empty()
             && !saw_pattern
             && branches
                 .iter()
-                .any(|&branch| matches!(self.ast.get(branch), Node::When { .. }));
+                .any(|&branch| matches!(self.ast.get(branch), Node::When { .. }))
+            && crate::expr_type::case_conditions_can_narrow(self.ast, node);
         let mut exhausted_when_case = false;
         let mut undecided_when_case = false;
         if no_else_when {

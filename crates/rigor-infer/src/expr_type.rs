@@ -53,6 +53,38 @@ pub(crate) fn scalar_to_shape_key(s: &Scalar) -> Option<ShapeKey> {
     })
 }
 
+/// Whether any `when` condition of `case` can shrink the subject on its
+/// falsey edge, so that the clauses together could exhaust it (upstream
+/// #3446, `Narrowing.case_when_types`). A String literal has no rule there
+/// (the clause is unread), a Regexp's falsey edge is `falsey_acc` unchanged,
+/// and a String range takes `CaseLiterals.class_fallback`, which keeps
+/// `falsey_acc` too: a `case` made only of those never exhausts its
+/// subject, whatever the subject is, and keeps its `nil` arm. Any other
+/// condition — a class, `nil` / `true` / `false`, an Integer or Symbol
+/// literal, an Integer range, or a form this does not recognise — counts as
+/// one that can (PR #1406 review, B-1).
+pub(crate) fn case_conditions_can_narrow(ast: &LoweredAst, case: NodeId) -> bool {
+    let Node::Case { branches, .. } = ast.get(case) else {
+        return true;
+    };
+    let string = |id: NodeId| {
+        matches!(ast.get(id), Node::StringLit { .. } | Node::InterpolatedString { .. })
+    };
+    let inert = |id: NodeId| match ast.get(id) {
+        Node::StringLit { .. } | Node::InterpolatedString { .. } | Node::RegexpLit { .. } => true,
+        Node::Range { left, right, .. } => {
+            (left.is_some() || right.is_some())
+                && left.is_none_or(string)
+                && right.is_none_or(string)
+        }
+        _ => false,
+    };
+    branches.iter().any(|&branch| match ast.get(branch) {
+        Node::When { conditions, .. } => conditions.iter().any(|&c| !inert(c)),
+        _ => true,
+    })
+}
+
 /// The [`Scalar`] a [`ShapeKey`] denotes — the inverse of [`scalar_to_shape_key`],
 /// used by `HashShape#invert` to turn an original key back into a `Constant`
 /// value. `None` for the `Other` fallback (never built from a literal), so a
@@ -1268,6 +1300,7 @@ impl<'i> Typer<'i> {
         if !else_body.is_empty()
             || branches.is_empty()
             || !branches.iter().all(|&b| matches!(ast.get(b), Node::When { .. }))
+            || !case_conditions_can_narrow(ast, case)
         {
             return false;
         }
