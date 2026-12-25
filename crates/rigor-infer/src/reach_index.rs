@@ -180,6 +180,12 @@ pub(crate) struct ReachIndex {
     /// maximum end up to it — the `inside_block` containment scan as a
     /// binary search.
     block_spans: Vec<(usize, usize)>,
+    /// Literal block spans of calls that rebind `self` inside the block
+    /// (`define_method`, `instance_eval`/`class_eval`/…, `refine`), sorted
+    /// like `block_spans`. The port's `call_self` is syntax-only and does not
+    /// model those block selves, so an explicit `self.` call inside one must
+    /// not borrow the enclosing lexical self.
+    self_rebinding_block_spans: Vec<(usize, usize)>,
     /// [`Typer::call_self`] per call site.
     call_selves: RefCell<HashMap<Span, CallSelf>>,
     /// [`LoweredAst::in_blocked_carrier`] per span.
@@ -278,6 +284,7 @@ impl ReachIndex {
         let mut defined_method_names: HashSet<String> = HashSet::new();
         let mut defines_case_equality = false;
         let mut env_sensitive_starts = Vec::new();
+        let mut self_rebinding_blocks: Vec<Span> = Vec::new();
         let mut note = |name: &str, id: NodeId| {
             let ids = by_name.entry(name.to_string()).or_default();
             if ids.last() != Some(&id) {
@@ -396,6 +403,20 @@ impl ReachIndex {
                 }
                 if let Some(b) = block_span {
                     closure_extents.push((*b, id));
+                    if matches!(
+                        method.as_str(),
+                        "define_method"
+                            | "define_singleton_method"
+                            | "instance_eval"
+                            | "instance_exec"
+                            | "class_eval"
+                            | "class_exec"
+                            | "module_eval"
+                            | "module_exec"
+                            | "refine"
+                    ) {
+                        self_rebinding_blocks.push(*b);
+                    }
                     for l in block_locals {
                         closures.entry(l.clone()).or_default().push(*b);
                     }
@@ -484,6 +505,15 @@ impl ReachIndex {
                 (span.0, max_end)
             })
             .collect();
+        self_rebinding_blocks.sort_by_key(|span| span.0);
+        let mut max_end = 0;
+        let self_rebinding_block_spans: Vec<(usize, usize)> = self_rebinding_blocks
+            .into_iter()
+            .map(|span| {
+                max_end = max_end.max(span.1);
+                (span.0, max_end)
+            })
+            .collect();
         let mut scope_forest_spans: Vec<Span> = Vec::new();
         let mut scope_forest_owner: Vec<u32> = Vec::new();
         for (i, s) in scopes.iter().enumerate() {
@@ -522,6 +552,7 @@ impl ReachIndex {
             defined_method_names,
             defines_case_equality,
             block_spans,
+            self_rebinding_block_spans,
             call_selves: RefCell::new(HashMap::new()),
             blocked: RefCell::new(HashMap::new()),
             ivar_scopes: RefCell::new(HashMap::new()),
@@ -633,6 +664,15 @@ impl ReachIndex {
     pub(crate) fn inside_block_span(&self, site: Span) -> bool {
         let end = self.block_spans.partition_point(|&(start, _)| start <= site.0);
         end > 0 && self.block_spans[end - 1].1 >= site.1
+    }
+
+    /// Whether `site` lies in a block whose call rebinds `self`
+    /// (`define_method`, `instance_eval`/`class_eval`/…, `refine`).
+    pub(crate) fn inside_self_rebinding_block_span(&self, site: Span) -> bool {
+        let end = self
+            .self_rebinding_block_spans
+            .partition_point(|&(start, _)| start <= site.0);
+        end > 0 && self.self_rebinding_block_spans[end - 1].1 >= site.1
     }
 
     /// [`LoweredAst::in_blocked_carrier`] for `span`, memoized — the

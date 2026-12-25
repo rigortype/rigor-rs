@@ -10274,9 +10274,8 @@ impl<'i> Typer<'i> {
         } = ast.get(predicate)
         {
             let implicit_receiver = receiver.is_none();
-            let explicit_self_receiver = receiver.is_some_and(|r| {
-                matches!(ast.get(r), Node::SelfExpr { .. })
-            });
+            let explicit_self_receiver = receiver
+                .is_some_and(|r| self.explicit_self_modelled_span(ast, r).is_some());
             if (implicit_receiver || (explicit_self_receiver && self_qual.is_some()))
                 && block_body.is_empty()
             {

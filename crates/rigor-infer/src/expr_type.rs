@@ -4698,6 +4698,26 @@ impl<'i> Typer<'i> {
     /// `self` (file top level, an unmodelled receiver def) stays untyped: the
     /// reference answers `Dynamic[top]` for `SelfNode` there, while an implicit
     /// call falls back to `Object`.
+    pub(crate) fn explicit_self_modelled_span(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+    ) -> Option<rigor_parse::Span> {
+        let Node::SelfExpr { span } = ast.get(receiver) else {
+            return None;
+        };
+        if matches!(self.call_self(ast, *span), crate::dead::CallSelf::Unmodelled) {
+            return None;
+        }
+        if self
+            .reach_index(ast)
+            .inside_self_rebinding_block_span(*span)
+        {
+            return None;
+        }
+        Some(*span)
+    }
+
     pub(crate) fn type_explicit_self_call(
         &self,
         ast: &LoweredAst,
@@ -4708,14 +4728,9 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        let Node::SelfExpr { span } = ast.get(receiver) else {
-            return None;
-        };
-        if matches!(self.call_self(ast, *span), crate::dead::CallSelf::Unmodelled) {
-            return None;
-        }
+        let span = self.explicit_self_modelled_span(ast, receiver)?;
         self.type_implicit_self_call(
-            ast, method, args, has_block, Some(*span), env, interner, false,
+            ast, method, args, has_block, Some(span), env, interner, false,
         )
     }
 
