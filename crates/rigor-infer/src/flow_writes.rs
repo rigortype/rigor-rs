@@ -1569,6 +1569,85 @@ pub(crate) fn argument_floor_writes(
     out
 }
 
+/// `OpaqueMutation.opaque_receiver`, for a bare local receiver: the local a
+/// call hands to code that may mutate it without spelling a mutator —
+/// `xs.send(name)` with a computed name (or a literal mutator's name and a
+/// block), `xs.instance_eval` / `instance_exec` whose literal block calls a
+/// mutator on `self` (or whose code the call does not show), and
+/// `xs.method(name).call` (`.()`, `[]`, `===`; `public_method` too) under a
+/// computed name. Also the receiver of a LITERAL `send` of a mutator, which
+/// the straight-line walk reads at the call but a `rescue` entry must be
+/// told about (`call_reads`).
+fn opaque_receiver_local(ast: &LoweredAst, call: &Node) -> Option<String> {
+    let Node::Call { receiver: Some(r), method, args, block_body, block_span, .. } = call else {
+        return None;
+    };
+    let local = |id: NodeId| match ast.get(id) {
+        Node::LocalVariableRead { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let literal_name = |id: NodeId| match ast.get(id) {
+        Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => Some(value.clone()),
+        _ => None,
+    };
+    let mutator = |name: &str| {
+        is_shape_mutator(name) || FLOOR_STORE_METHODS.contains(&name) || matches!(name, "send" | "public_send" | "__send__")
+    };
+    match method.as_str() {
+        "send" | "public_send" | "__send__" => {
+            let first = *args.first()?;
+            match literal_name(first) {
+                None => local(*r),
+                Some(name) if mutator(&name) => local(*r),
+                Some(_) => None,
+            }
+        }
+        "instance_eval" | "instance_exec" => {
+            if block_span.is_none() {
+                return local(*r);
+            }
+            // A literal block: a mutator called on `self`, at any depth
+            // outside a nested `def`.
+            let mut stack: Vec<NodeId> = block_body.clone();
+            while let Some(id) = stack.pop() {
+                let node = ast.get(id);
+                match node {
+                    Node::Definition { .. } => continue,
+                    Node::Call { receiver, method, .. } if mutator(method) => {
+                        let on_self = match receiver {
+                            None => true,
+                            Some(recv) => matches!(ast.get(*recv), Node::SelfExpr { .. }),
+                        };
+                        if on_self {
+                            return local(*r);
+                        }
+                    }
+                    _ => {}
+                }
+                stack.extend(crate::evaluator::children_of(node));
+            }
+            None
+        }
+        "call" | "[]" | "===" => {
+            // `recv.method(name).call`: the taker is this call's receiver.
+            let Node::Call { receiver: Some(inner), method: taker, args: taker_args, block_span: None, .. } =
+                ast.get(*r)
+            else {
+                return None;
+            };
+            if !matches!(taker.as_str(), "method" | "public_method") || taker_args.len() != 1 {
+                return None;
+            }
+            match literal_name(taker_args[0]) {
+                None => local(*inner),
+                Some(name) if mutator(&name) => local(*inner),
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// One [`unspelled_mutation_writes`] entry: reads of `name` in
 /// `[span.0, until)` see a shape the reference has forgotten. `span` is the
 /// construct, and also what places the entry in its `def` scope.
@@ -1676,9 +1755,21 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 Node::Call { receiver: Some(r), method, .. } if is_mutator(method) => {
                     if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
                         out.receivers.insert(name.clone());
-                        if is_content_mutator(method) {
+                        // Everything but a remover or reorderer may store
+                        // (`merge!`, `map!`, `flatten!`, …); `default=`
+                        // leaves the shape on the reference.
+                        if !crate::mutation_content::VALUE_PRESERVING_MUTATORS
+                            .contains(&method.as_str())
+                            && method != "default="
+                        {
                             out.stored.insert(name.clone());
                         }
+                    }
+                }
+                Node::Call { .. } if opaque_receiver_local(ast, node).is_some() => {
+                    if let Some(name) = opaque_receiver_local(ast, node) {
+                        out.receivers.insert(name.clone());
+                        out.stored.insert(name);
                     }
                 }
                 Node::IndexWrite { receiver: Some(r), .. } => {
@@ -1740,6 +1831,26 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 if statement_yields.contains(span) =>
             {
                 let names: HashSet<String> = yields[span].iter().cloned().collect();
+                push(*span, usize::MAX, false, names);
+            }
+            // `OpaqueMutation.floor`: the receiver handed to unread code.
+            Node::Call { span, .. } if opaque_receiver_local(ast, n).is_some() => {
+                let names: HashSet<String> = opaque_receiver_local(ast, n).into_iter().collect();
+                push(*span, usize::MAX, false, names);
+            }
+            // An opaque proc called with the local (`blk.call(xs)`,
+            // `blk.(xs)`): ADR-127's `OPAQUE_CALLEES`, which the reference
+            // already floored at v0.4.8.
+            Node::Call { receiver: Some(_), method, args, span, .. }
+                if method == "call" && !args.is_empty() =>
+            {
+                let names: HashSet<String> = args
+                    .iter()
+                    .filter_map(|&a| match ast.get(a) {
+                        Node::LocalVariableRead { name, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 push(*span, usize::MAX, false, names);
             }
             Node::Lambda { body, span, .. } => {
@@ -1926,6 +2037,15 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                     | Node::ConstantRead { .. }
             ) {
                 carriers.insert(key_at(name, *span));
+            }
+        }
+    }
+    // A multiple assignment binds its targets to slots of the right side
+    // (`xs, ys = [1], 2`): any of them may hold a literal carrier.
+    for (_, n) in ast.iter() {
+        if let Node::MultiWrite { targets, span, .. } = n {
+            for (name, _) in targets.bound_names() {
+                carriers.insert(key_at(&name, *span));
             }
         }
     }
