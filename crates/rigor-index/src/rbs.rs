@@ -13214,12 +13214,18 @@ impl Builder {
         // on `Object` (whose original is only in `BasicObject`) fails every
         // module's implicit `Object` self-type pre-import, and the same
         // failure reaches an explicit `: Object` or a module alias include.
+        let unresolved_overload_owners: HashSet<&'static str> = tracking
+            .invalid_overload_keys
+            .iter()
+            .map(|&(qual, _, _)| qual)
+            .collect();
         let project_overload_entries: Vec<&'static str> = self
             .qualified
             .iter()
             .filter(|(q, e)| {
                 !e.overload_only_instance.is_empty()
                     && tracking.decl_first_file.contains_key(*q)
+                    && !unresolved_overload_owners.contains(*q)
             })
             .map(|(&q, _)| q)
             .collect();
