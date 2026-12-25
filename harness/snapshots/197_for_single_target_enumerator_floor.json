@@ -1,0 +1,47 @@
+{
+  "fixture": "harness/corpus/197_for_single_target_enumerator_floor.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 23,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for [1, 2]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 26,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for [:a, 1]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 29,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 32,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for [1]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 35,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for :a"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 36,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    }
+  ]
+}

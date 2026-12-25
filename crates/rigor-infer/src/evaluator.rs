@@ -3452,9 +3452,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.defer(node, DeferredKind::NonLocalWrites);
         }
         let env = post_coll.type_env();
-        let element_type = self
-            .typer
-            .for_element_ty(self.ast, &env, collection, self.interner);
+        // `for_iteration_element_type`: a single target takes the
+        // `enumerator_floor` (upstream #3256).
+        let element_type = if matches!(index_target, Some(MultiTarget::Local { .. })) {
+            self.typer
+                .for_single_target_element_ty(self.ast, &env, collection, self.interner)
+        } else {
+            self.typer
+                .for_element_ty(self.ast, &env, collection, self.interner)
+        };
         let mut body_entry = self.bind_for_index(node, index_target, element_type, &post_coll);
         // `LastLine.forget_if_set` (statement_evaluator.rb:4226): a `for`
         // body runs again after it ran, so a `$_` narrowing from before the
