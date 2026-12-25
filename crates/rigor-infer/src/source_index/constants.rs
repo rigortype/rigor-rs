@@ -1067,6 +1067,15 @@ pub(crate) fn mutated_constant_names(ast: &LoweredAst) -> HashSet<String> {
         if m.receiver.is_empty() {
             continue;
         }
+        // Upstream #3264 (`MutatedElementCensus`): a mutation through an
+        // element read widens that element on the reference. The port has
+        // no per-element widening, so the whole constant widens (a
+        // decline) — unless every element this file gives the constant is
+        // of an `IMMUTABLE_CLASSES` value (`Integer#<<` shifts; nothing is
+        // mutated in place), where the reference keeps the pin.
+        if m.through_element && elements_all_immutable(ast, &m.receiver) {
+            continue;
+        }
         // `constant_mutation_candidates`: `[A, B]` + `C` -> `A::B::C`,
         // `A::C`, `C`. A path receiver contributes the same lexical ladder:
         // its namespace resolves through the nesting for a write (`#690`), so
@@ -1083,6 +1092,61 @@ pub(crate) fn mutated_constant_names(ast: &LoweredAst) -> HashSet<String> {
         }
     }
     out
+}
+
+/// Whether every write of the constant `receiver` names (by its last
+/// segment) in this file is an Array / Hash literal whose elements are all
+/// literals of the reference's `IMMUTABLE_CLASSES` (`mutated_element_census.rb`:
+/// Integer, Float, Symbol, true, false, nil, Range). No such write, or any
+/// other element, answers `false` — the mutation counts.
+fn elements_all_immutable(ast: &LoweredAst, receiver: &str) -> bool {
+    let bare = receiver.rsplit("::").next().unwrap_or(receiver);
+    let immutable = |id: NodeId| {
+        matches!(
+            ast.get(id),
+            Node::IntegerLit { .. }
+                | Node::FloatLit { .. }
+                | Node::SymbolLit { .. }
+                | Node::TrueLit { .. }
+                | Node::FalseLit { .. }
+                | Node::NilLit { .. }
+                | Node::Range { .. }
+        )
+    };
+    let mut seen = false;
+    for (_, node) in ast.iter() {
+        let Node::ConstantWrite { name, value, .. } = node else {
+            continue;
+        };
+        if name.rsplit("::").next().unwrap_or(name) != bare {
+            continue;
+        }
+        seen = true;
+        let mut value = *value;
+        // `[...].freeze` and the other self-returners keep the literal.
+        while let Node::Call { receiver: Some(r), method, args, .. } = ast.get(value) {
+            if args.is_empty() && matches!(method.as_str(), "freeze" | "dup" | "clone" | "itself") {
+                value = *r;
+            } else {
+                break;
+            }
+        }
+        let ok = match ast.get(value) {
+            Node::ArrayLit { elements, .. } => elements.iter().all(|&e| immutable(e)),
+            Node::HashLit { elements, all_assoc, assoc_keys, .. } => {
+                *all_assoc
+                    && elements
+                        .iter()
+                        .filter(|e| !assoc_keys.contains(e))
+                        .all(|&e| immutable(e))
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    seen
 }
 
 /// A range literal endpoint's static value (`static_range_endpoint`'s literal
