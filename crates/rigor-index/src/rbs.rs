@@ -13020,7 +13020,22 @@ impl Builder {
         tracking: &DefinitionTracking,
         interface_memo: &mut InterfaceMemo,
     ) -> (HashSet<&'static str>, HashSet<&'static str>) {
-        if tracking.alias_decls.is_empty() {
+        // rigor-rs#1385: a project-declared class/module with an
+        // overloading-only instance method is a source of failures even with
+        // no project alias and no written self-type: an overload-only method
+        // on `Object` (whose original is only in `BasicObject`) fails every
+        // module's implicit `Object` self-type pre-import, and the same
+        // failure reaches an explicit `: Object` or a module alias include.
+        let project_overload_entries: Vec<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(q, e)| {
+                !e.overload_only_instance.is_empty()
+                    && tracking.decl_first_file.contains_key(*q)
+            })
+            .map(|(&q, _)| q)
+            .collect();
+        if tracking.alias_decls.is_empty() && project_overload_entries.is_empty() {
             // With no project alias, the only reason to run the self-type
             // pre-import simulation is a written self-type whose target
             // carries an alias or overloading-only method (`module A :
@@ -13111,6 +13126,7 @@ impl Builder {
             .filter(|&&(_, _, _, singleton)| !singleton)
             .map(|&(qual, _, _, _)| qual)
             .chain(tracking.selftype_clauses.keys().copied())
+            .chain(project_overload_entries.iter().copied())
             .collect();
         for &q in &queue {
             affected_instance.insert(q);
@@ -19112,6 +19128,12 @@ mod overloading_reopen_tests;
 /// type-application and unknown-alias definition-build failures.
 #[cfg(test)]
 mod structural_failure_tests;
+
+/// rigor-rs#1385: definition-build false positives (implicit `Object`
+/// overload-only methods, recursive module-alias ancestors, generic interface
+/// self-type arity, module superclasses, namespace leaf collisions).
+#[cfg(test)]
+mod definition_build_fp_tests;
 
 /// Issue #168: project `sig/` `use` directives, the `resolve-type-names`
 /// magic comment, and missing-referenced-type stubs — the acceptance rows a
