@@ -4679,6 +4679,7 @@ impl<'i> Typer<'i> {
     /// self spelling: the reference types `SelfNode` to `scope.self_type`, so
     /// both spellings dispatch on the enclosing class/module. The port keeps
     /// `self` untyped and shares the implicit-self answer here.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn type_explicit_self_call(
         &self,
         ast: &LoweredAst,
