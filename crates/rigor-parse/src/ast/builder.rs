@@ -173,6 +173,13 @@ pub(crate) struct Builder<'src> {
     /// [`LoweredAst::in_scanned_inert_carrier`]:
     ///     crate::ast::LoweredAst::in_scanned_inert_carrier
     pub(crate) scanned_inert_spans: Vec<Span>,
+    /// Spans of the `yield` carriers among the `Statements{Inert}` ones —
+    /// upstream #3347's `OpaqueMutation.yielded` floors the locals a `yield`
+    /// passes, which a `super` carrier of the same kind does not
+    /// ([`LoweredAst::yield_spans`]).
+    ///
+    /// [`LoweredAst::yield_spans`]: crate::ast::LoweredAst::yield_spans
+    pub(crate) yield_spans: Vec<Span>,
     /// The spans of recovered children the walk reached inside a position
     /// whose post-scope the reference DISCARDS or never evaluates
     /// ([`Recovered::blocked`]: a `when`/`in` condition or guard, an

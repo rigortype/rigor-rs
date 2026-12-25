@@ -189,6 +189,9 @@ struct CarrierSpans {
     /// content-writeback text scan covers — a subset of `inert`
     /// (rigor-rs#312; [`LoweredAst::in_scanned_inert_carrier`]).
     scanned_inert: Vec<Span>,
+    /// The spans of the inert carriers that are a `yield`
+    /// ([`LoweredAst::yield_spans`]).
+    yields: Vec<Span>,
     /// The spans of `__FILE__` (`SourceFileNode`) leaves, which lower to
     /// `Node::Other` like the rest of the unowned long tail (rigor-rs#1311).
     source_files: Vec<Span>,
@@ -537,6 +540,13 @@ impl LoweredAst {
         &self.carrier_spans.scanned_inert
     }
 
+    /// The spans of the `yield` carriers (a `Statements{Inert}` whose body is
+    /// the yield's recovered operands). Upstream #3347 floors the locals a
+    /// `yield` passes; `super` shares the carrier kind and does not.
+    pub fn yield_spans(&self) -> &[Span] {
+        &self.carrier_spans.yields
+    }
+
     /// Whether `span` is exactly a bare-regexp condition's (`if /re/`,
     /// `MatchLastLineNode` / `InterpolatedMatchLastLineNode`): a match
     /// against `$_` that rebinds the frame's match globals.
@@ -783,6 +793,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         dead_operand: 0,
         closure_depth: 0,
         scanned_inert_spans: Vec::new(),
+        yield_spans: Vec::new(),
         blocked_spans: Vec::new(),
         discarded_spans: Vec::new(),
         blocked_iterative_spans: Vec::new(),
@@ -837,6 +848,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         else_carrier_ids,
         inert: inert_spans,
         scanned_inert: builder.scanned_inert_spans,
+        yields: builder.yield_spans,
         source_files: collect_source_file_spans(&root_prism),
         blocked: builder.blocked_spans,
         iterative_blocked: builder.blocked_iterative_spans,

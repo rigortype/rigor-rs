@@ -245,6 +245,9 @@ impl<'src> Builder<'src> {
             if self.recovery_iterative > 0 {
                 self.scanned_inert_spans.push(span);
             }
+            if node.as_yield_node().is_some() {
+                self.yield_spans.push(span);
+            }
             return self.push(Node::Statements { body, span, kind: StatementsKind::Inert });
         }
 

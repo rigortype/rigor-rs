@@ -1569,6 +1569,195 @@ pub(crate) fn argument_floor_writes(
     out
 }
 
+/// One [`unspelled_mutation_writes`] entry: reads of `name` in
+/// `[span.0, until)` see a shape the reference has forgotten. `span` is the
+/// construct, and also what places the entry in its `def` scope.
+pub(crate) struct UnspelledMutation {
+    pub(crate) span: rigor_parse::Span,
+    pub(crate) until: usize,
+    pub(crate) name: String,
+}
+
+/// Upstream #3347 (v0.4.9) — the content mutations a call site does not
+/// spell as `local.<mutator>`, as an FP-safe over-approximation of
+/// `OpaqueMutation`, `ClauseWidening.content_entry` and the closure half of
+/// `MutationWidening`. Each entry names a local whose literal shape the
+/// reference forgets from the construct on. The port does not floor its own
+/// binding: the entries feed [`floor_tainted_reads`], so a value-dependent
+/// row reading the local in the entry's range declines (a coverage loss
+/// where the reference's floored binding would still fire a row, never a
+/// diagnostic):
+///
+/// - a `yield` that passes the local, positionally or as a keyword's value
+///   (`OpaqueMutation.yielded`): the method's block receives it as an opaque
+///   callee would. `super` shares the inert carrier and does NOT floor.
+/// - a lambda literal whose body stores into the local — a content adder
+///   or an index write (`-> { f << 2 }`, `-> { h[:b] = 2 }`) — or calls any
+///   mutator on a local the body assigned from a value that may be it
+///   (`-> { g = (f rescue nil); g << 2 }`, flow row 626-1). A remover
+///   spelled on the local itself (`-> { f.clear }`, `-> { h.delete(:a) }`)
+///   leaves the shape on the reference, and here. A literal block takes
+///   the in-body alias half only; the port reads a block's direct mutators
+///   itself.
+/// - the rescue clauses of a `begin` whose body mutates the local in place
+///   or yields it (`content_entry`): a clause runs after any prefix of the
+///   body. The range ends with the `begin`.
+///
+/// A local whose every write is an immutable literal is skipped, as in
+/// [`argument_floor_writes`].
+pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutation> {
+    let yields: HashSet<rigor_parse::Span> = ast.yield_spans().iter().copied().collect();
+    let is_mutator =
+        |method: &str| is_shape_mutator(method) || FLOOR_STORE_METHODS.contains(&method);
+    // The mutator receivers, content-store receivers, in-body alias writes
+    // and yielded locals under `roots`, outside a nested `def` / `class` /
+    // `module`.
+    struct BodyScan {
+        receivers: HashSet<String>,
+        stored: HashSet<String>,
+        alias_writes: Vec<(String, Vec<String>)>,
+        yielded: HashSet<String>,
+    }
+    let scan = |roots: &[NodeId]| -> BodyScan {
+        let mut out = BodyScan {
+            receivers: HashSet::new(),
+            stored: HashSet::new(),
+            alias_writes: Vec::new(),
+            yielded: HashSet::new(),
+        };
+        let mut stack: Vec<NodeId> = roots.to_vec();
+        while let Some(id) = stack.pop() {
+            let node = ast.get(id);
+            match node {
+                Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {
+                    continue;
+                }
+                Node::Call { receiver: Some(r), method, .. } if is_mutator(method) => {
+                    if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
+                        out.receivers.insert(name.clone());
+                        if is_content_mutator(method) {
+                            out.stored.insert(name.clone());
+                        }
+                    }
+                }
+                Node::IndexWrite { receiver: Some(r), .. } => {
+                    if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
+                        out.receivers.insert(name.clone());
+                        out.stored.insert(name.clone());
+                    }
+                }
+                Node::LocalVariableWrite { name, value, .. } => {
+                    let mut held = Vec::new();
+                    passed_locals(ast, *value, &mut held);
+                    if !held.is_empty() {
+                        out.alias_writes.push((name.clone(), held));
+                    }
+                }
+                Node::Statements { body, span, kind: StatementsKind::Inert }
+                    if yields.contains(span) =>
+                {
+                    let mut names = Vec::new();
+                    for &child in body {
+                        passed_locals(ast, child, &mut names);
+                    }
+                    out.yielded.extend(names);
+                }
+                _ => {}
+            }
+            stack.extend(crate::evaluator::children_of(node));
+        }
+        out
+    };
+    // What an in-body alias with a mutator receiver may hold, transitively.
+    let through_aliases = |found: &BodyScan| -> HashSet<String> {
+        let mut reached: HashSet<String> = found.receivers.clone();
+        let mut held_out: HashSet<String> = HashSet::new();
+        loop {
+            let before = held_out.len();
+            for (alias, held) in &found.alias_writes {
+                if reached.contains(alias) {
+                    held_out.extend(held.iter().cloned());
+                    reached.extend(held.iter().cloned());
+                }
+            }
+            if held_out.len() == before {
+                break;
+            }
+        }
+        held_out
+    };
+    let mut out: Vec<UnspelledMutation> = Vec::new();
+    let mut push = |span: rigor_parse::Span, until: usize, names: HashSet<String>| {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        out.extend(names.into_iter().map(|name| UnspelledMutation { span, until, name }));
+    };
+    for (_, n) in ast.iter() {
+        match n {
+            Node::Statements { body, span, kind: StatementsKind::Inert }
+                if yields.contains(span) =>
+            {
+                let mut names = Vec::new();
+                for &child in body {
+                    passed_locals(ast, child, &mut names);
+                }
+                push(*span, usize::MAX, names.into_iter().collect());
+            }
+            Node::Lambda { body, span, .. } => {
+                let found = scan(body);
+                let mut names = through_aliases(&found);
+                names.extend(found.stored.iter().cloned());
+                push(*span, usize::MAX, names);
+            }
+            Node::Call { block_body, block_span: Some(_), span, .. } if !block_body.is_empty() => {
+                let found = scan(block_body);
+                push(*span, usize::MAX, through_aliases(&found));
+            }
+            Node::BeginRescue { main_body, clauses, span, .. } if !clauses.is_empty() => {
+                let found = scan(main_body);
+                let mut names = through_aliases(&found);
+                names.extend(found.receivers.iter().cloned());
+                names.extend(found.yielded.iter().cloned());
+                let from = clauses.iter().map(|c| c.span.0).min().unwrap_or(span.0);
+                push((from, span.1), span.1, names);
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    // `argument_floor_writes`' immutable-literal rule.
+    let mut written: HashSet<&str> = HashSet::new();
+    let mut mutable_names: HashSet<&str> = HashSet::new();
+    for (_, n) in ast.iter() {
+        match n {
+            Node::LocalVariableWrite { name, value, .. } => {
+                written.insert(name.as_str());
+                if !matches!(
+                    ast.get(*value),
+                    Node::IntegerLit { .. }
+                        | Node::FloatLit { .. }
+                        | Node::SymbolLit { .. }
+                        | Node::NilLit { .. }
+                        | Node::TrueLit { .. }
+                        | Node::FalseLit { .. }
+                ) {
+                    mutable_names.insert(name.as_str());
+                }
+            }
+            Node::LocalVariableOpWrite { name, .. } => {
+                mutable_names.insert(name.as_str());
+            }
+            _ => {}
+        }
+    }
+    out.retain(|m| {
+        !(written.contains(m.name.as_str()) && !mutable_names.contains(m.name.as_str()))
+    });
+    out
+}
+
 /// [`argument_floor_writes`] for the TOP-LEVEL scope: a call inside a
 /// `def` / `class` / `module` body floors that scope's locals, not the
 /// top-level ones. A block's call still counts (it may name a captured
@@ -1607,7 +1796,11 @@ pub(crate) fn toplevel_argument_floor(
 /// tainted local.
 pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<NodeId> {
     let floors = argument_floor_writes(ast, source);
-    if floors.is_empty() {
+    // Upstream #3347: the mutations no call site spells. The port's env
+    // keeps the local's shape past these, so every read from the construct
+    // on is tainted itself (not only what a join derives from it).
+    let unspelled_writes = unspelled_mutation_writes(ast);
+    if floors.is_empty() && unspelled_writes.is_empty() {
         return HashSet::new();
     }
     // Proven floors: the old positional census.
@@ -1659,7 +1852,17 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         .map(|(s, name)| (scope_of(s), name))
         .filter(|k| carriers.contains(k))
         .collect();
-    if floored.is_empty() {
+    // The unspelled floors, by key: the ranges whose reads are tainted.
+    let mut unspelled: std::collections::HashMap<Key, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for m in unspelled_writes {
+        let key = (scope_of(m.span), m.name);
+        if !carriers.contains(&key) {
+            continue;
+        }
+        unspelled.entry(key).or_default().push((m.span.0, m.until));
+    }
+    if floored.is_empty() && unspelled.is_empty() {
         return HashSet::new();
     }
     let key_of = |id: NodeId| match ast.get(id) {
@@ -1717,6 +1920,9 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         writes.push(((scope_of(*span), name.clone()), around, keyed(roots)));
     }
     let mut tainted: HashSet<Key> = floored.clone();
+    tainted.extend(unspelled.keys().cloned());
+    // The keys a tainted join or value wrote (never a floored one).
+    let mut derived: HashSet<Key> = HashSet::new();
     let mut tainted_joins: HashSet<NodeId> = HashSet::new();
     loop {
         let mut grown = false;
@@ -1729,7 +1935,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             }
         }
         for (target, around, roots) in &writes {
-            if tainted.contains(target) {
+            if derived.contains(target) || floored.contains(target) {
                 continue;
             }
             let hit = around.iter().any(|c| tainted_joins.contains(c))
@@ -1738,6 +1944,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
                 });
             if hit {
                 tainted.insert(target.clone());
+                derived.insert(target.clone());
                 grown = true;
             }
         }
@@ -1751,7 +1958,13 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             // A floored local alone reads `Dynamic` and fires nothing; only
             // a local a tainted join wrote carries a wider-than-reference
             // value.
-            if tainted.contains(&k) && !floored.contains(&k) {
+            // An unspelled floor: the env still holds the shape, so the
+            // read itself is the wider-than-reference value, in its range.
+            let at = ast.get(id).span().0;
+            let in_range = unspelled
+                .get(&k)
+                .is_some_and(|ranges| ranges.iter().any(|&(from, until)| from <= at && at < until));
+            if in_range || derived.contains(&k) {
                 out.insert(id);
             }
         }
