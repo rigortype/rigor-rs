@@ -31,8 +31,9 @@ submodule rather than tracked against a drifting local checkout.
 > more families the sweep cannot see: #3477, #3384, #3256, #3446, #3264.
 > #3328, #3477, #3384, #3256 and the decided half of #3446 are ports;
 > **#3347, #3264 and the undecided half of #3446 are declines**, which skip
-> rows the reference still reports, and **false positives remain** where an
-> exhaustive `case` subject is typed by project `sig/`. The first cut of two
+> rows the reference still reports, and **false positives remain**: 13
+> #3347 shapes the decline is too narrow for, and an exhaustive `case` whose
+> subject is typed by project `sig/`. The first cut of two
 > declines was too wide and only the review's probes showed it: the sweep
 > loses no row to any of them. Fixtures 193–202 hold the controls. See the
 > [note](docs/notes/20261225-repin-v049.md).
