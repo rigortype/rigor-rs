@@ -1590,9 +1590,12 @@ pub(crate) struct UnspelledMutation {
 /// where the reference's floored binding would still fire a row, never a
 /// diagnostic):
 ///
-/// - a `yield` that passes the local, positionally or as a keyword's value
-///   (`OpaqueMutation.yielded`): the method's block receives it as an opaque
-///   callee would. `super` shares the inert carrier and does NOT floor.
+/// - a statement `yield` that passes the local as a bare read, positionally
+///   or as a keyword's value (`OpaqueMutation.yielded` /
+///   `local_arguments`): the method's block receives it as an opaque callee
+///   would. A splat, a literal holding it, a ternary, a copy, and a `yield`
+///   that is a call's operand, a `return` value or an `&&` / `||` operand
+///   do not floor; neither does `super`, which shares the inert carrier.
 /// - a lambda literal whose body stores into the local — a content adder
 ///   or an index write (`-> { f << 2 }`, `-> { h[:b] = 2 }`) — or calls any
 ///   mutator on a local the body assigned from a value that may be it
@@ -1608,7 +1611,43 @@ pub(crate) struct UnspelledMutation {
 /// A local whose every write is an immutable literal is skipped, as in
 /// [`argument_floor_writes`].
 pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutation> {
-    let yields: HashSet<rigor_parse::Span> = ast.yield_spans().iter().copied().collect();
+    let yields: std::collections::HashMap<rigor_parse::Span, &Vec<String>> =
+        ast.yield_spans().iter().map(|(span, locals)| (*span, locals)).collect();
+    // A `yield` floors only as a STATEMENT (`reset_ivars_past_unknown_code`
+    // returns early `@in_operand`): `foo(yield o)`, `return yield(o)` and
+    // `yield(o) && bar` leave `o` alone. The parent says which; any other
+    // parent counts as a statement (the decline).
+    let statement_yields: HashSet<rigor_parse::Span> = if yields.values().all(|l| l.is_empty()) {
+        HashSet::new()
+    } else {
+        let mut out: HashSet<rigor_parse::Span> = yields.keys().copied().collect();
+        for (_, parent) in ast.iter() {
+            for child in crate::evaluator::children_of(parent) {
+                let Node::Statements { span, kind: StatementsKind::Inert, .. } = ast.get(child)
+                else {
+                    continue;
+                };
+                if !yields.contains_key(span) {
+                    continue;
+                }
+                // Only the positions probed against v0.4.9: a call's
+                // receiver or argument, a `return` value, an `&&` / `||`
+                // operand. An assignment's value is evaluated as a
+                // statement there (`x = yield(f)` floors `f`).
+                let operand = match parent {
+                    Node::Return { .. } | Node::Logical { .. } => true,
+                    Node::Call { receiver, args, .. } => {
+                        *receiver == Some(child) || args.contains(&child)
+                    }
+                    _ => false,
+                };
+                if operand {
+                    out.remove(span);
+                }
+            }
+        }
+        out
+    };
     let is_mutator =
         |method: &str| is_shape_mutator(method) || FLOOR_STORE_METHODS.contains(&method);
     // The mutator receivers, content-store receivers, in-body alias writes
@@ -1655,14 +1694,12 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                         out.alias_writes.push((name.clone(), held));
                     }
                 }
-                Node::Statements { body, span, kind: StatementsKind::Inert }
-                    if yields.contains(span) =>
-                {
-                    let mut names = Vec::new();
-                    for &child in body {
-                        passed_locals(ast, child, &mut names);
+                // `reached_reads`: any `yield` under the body, operand or
+                // not, with its direct local arguments.
+                Node::Statements { span, kind: StatementsKind::Inert, .. } => {
+                    if let Some(locals) = yields.get(span) {
+                        out.yielded.extend(locals.iter().cloned());
                     }
-                    out.yielded.extend(names);
                 }
                 _ => {}
             }
@@ -1699,14 +1736,11 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
         };
     for (_, n) in ast.iter() {
         match n {
-            Node::Statements { body, span, kind: StatementsKind::Inert }
-                if yields.contains(span) =>
+            Node::Statements { span, kind: StatementsKind::Inert, .. }
+                if statement_yields.contains(span) =>
             {
-                let mut names = Vec::new();
-                for &child in body {
-                    passed_locals(ast, child, &mut names);
-                }
-                push(*span, usize::MAX, false, names.into_iter().collect());
+                let names: HashSet<String> = yields[span].iter().cloned().collect();
+                push(*span, usize::MAX, false, names);
             }
             Node::Lambda { body, span, .. } => {
                 let found = scan(body);

@@ -245,8 +245,28 @@ impl<'src> Builder<'src> {
             if self.recovery_iterative > 0 {
                 self.scanned_inert_spans.push(span);
             }
-            if node.as_yield_node().is_some() {
-                self.yield_spans.push(span);
+            if let Some(yield_node) = node.as_yield_node() {
+                let mut locals = Vec::new();
+                if let Some(arguments) = yield_node.arguments() {
+                    for argument in arguments.arguments().iter() {
+                        if let Some(read) = argument.as_local_variable_read_node() {
+                            locals.push(constant_string(read.name().as_slice()));
+                        } else if let Some(keywords) = argument.as_keyword_hash_node() {
+                            for pair in keywords.elements().iter() {
+                                let Some(assoc) = pair.as_assoc_node() else { continue };
+                                let value = assoc.value();
+                                let value = match value.as_implicit_node() {
+                                    Some(implicit) => implicit.value(),
+                                    None => value,
+                                };
+                                if let Some(read) = value.as_local_variable_read_node() {
+                                    locals.push(constant_string(read.name().as_slice()));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.yield_spans.push((span, locals));
             }
             return self.push(Node::Statements { body, span, kind: StatementsKind::Inert });
         }

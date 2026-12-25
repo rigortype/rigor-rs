@@ -191,7 +191,7 @@ struct CarrierSpans {
     scanned_inert: Vec<Span>,
     /// The spans of the inert carriers that are a `yield`
     /// ([`LoweredAst::yield_spans`]).
-    yields: Vec<Span>,
+    yields: Vec<(Span, Vec<String>)>,
     /// The spans of `__FILE__` (`SourceFileNode`) leaves, which lower to
     /// `Node::Other` like the rest of the unowned long tail (rigor-rs#1311).
     source_files: Vec<Span>,
@@ -540,10 +540,12 @@ impl LoweredAst {
         &self.carrier_spans.scanned_inert
     }
 
-    /// The spans of the `yield` carriers (a `Statements{Inert}` whose body is
-    /// the yield's recovered operands). Upstream #3347 floors the locals a
-    /// `yield` passes; `super` shares the carrier kind and does not.
-    pub fn yield_spans(&self) -> &[Span] {
+    /// The `yield` carriers (a `Statements{Inert}` whose body is the yield's
+    /// recovered operands), each with the locals it passes directly — a
+    /// positional argument or a keyword's value that is a bare local read
+    /// (upstream #3347, `OpaqueMutation.local_arguments`). `super` shares
+    /// the carrier kind and is not listed.
+    pub fn yield_spans(&self) -> &[(Span, Vec<String>)] {
         &self.carrier_spans.yields
     }
 
