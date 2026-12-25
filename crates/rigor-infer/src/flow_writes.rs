@@ -1601,7 +1601,7 @@ pub(crate) struct UnspelledMutation {
 ///   itself.
 /// - the rescue clauses of a `begin` whose body mutates the local in place
 ///   or yields it (`content_entry`): a clause runs after any prefix of the
-///   body. The range ends with the `begin`.
+///   body. One range per clause, ending with it.
 ///
 /// A local whose every write is an immutable literal is skipped, as in
 /// [`argument_floor_writes`].
@@ -1713,13 +1713,16 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 let found = scan(block_body);
                 push(*span, usize::MAX, through_aliases(&found));
             }
-            Node::BeginRescue { main_body, clauses, span, .. } if !clauses.is_empty() => {
+            Node::BeginRescue { main_body, clauses, .. } if !clauses.is_empty() => {
                 let found = scan(main_body);
                 let mut names = through_aliases(&found);
                 names.extend(found.receivers.iter().cloned());
                 names.extend(found.yielded.iter().cloned());
-                let from = clauses.iter().map(|c| c.span.0).min().unwrap_or(span.0);
-                push((from, span.1), span.1, names);
+                // One range per clause: a rebind in one clause says nothing
+                // about its siblings.
+                for clause in clauses {
+                    push(clause.span, clause.span.1, names.clone());
+                }
             }
             _ => {}
         }
@@ -1919,6 +1922,69 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         value_roots(ast, *value, &mut roots);
         writes.push(((scope_of(*span), name.clone()), around, keyed(roots), *span));
     }
+    // Where an unspelled range ends (PR #1406 review, cause 1): at the end
+    // of the first later plain write of the local that runs whenever
+    // control passes it after the construct — every branching construct
+    // around the write also holds the range's start, in the same arm. The
+    // reference rebinds there, and the fresh binding is not floored.
+    let branching = branching_nodes(ast);
+    let plain_writes: Vec<(Key, rigor_parse::Span)> = ast
+        .iter()
+        .filter_map(|(_, n)| match n {
+            Node::LocalVariableWrite { name, span, .. } => {
+                Some(((scope_of(*span), name.clone()), *span))
+            }
+            _ => None,
+        })
+        .collect();
+    let range_end = |key: &Key, from: usize, until: usize| -> usize {
+        plain_writes
+            .iter()
+            .filter(|(k, w)| k == key && w.1 > from && w.0 < until)
+            .filter(|(_, w)| {
+                branching.iter().all(|&(span, node)| {
+                    if !(span.0 <= w.0 && w.1 <= span.1) {
+                        return true;
+                    }
+                    span.0 <= from
+                        && from < span.1
+                        && branch_group(ast, node, w.0) == branch_group(ast, node, from)
+                })
+            })
+            .map(|(_, w)| w.1)
+            .min()
+            .map_or(until, |end| end.min(until))
+    };
+    for (key, ranges) in unspelled.iter_mut() {
+        for range in ranges.iter_mut() {
+            range.1 = range_end(key, range.0, range.1);
+        }
+    }
+    // A read in the OTHER arm of an `if` / `case` that holds the range's
+    // start never runs after the construct, unless a loop, block or lambda
+    // around that `if` / `case` can bring control back.
+    let iterating: Vec<rigor_parse::Span> = branching
+        .iter()
+        .filter(|&&(_, node)| {
+            matches!(ast.get(node), Node::Loop { .. } | Node::Lambda { .. } | Node::Call { .. })
+        })
+        .map(|&(span, _)| span)
+        .collect();
+    let exclusive_arm = |from: usize, at: usize| -> bool {
+        branching.iter().any(|&(span, node)| {
+            if !matches!(ast.get(node), Node::If { .. } | Node::Case { .. }) {
+                return false;
+            }
+            if !(span.0 <= from && from < span.1 && span.0 <= at && at < span.1) {
+                return false;
+            }
+            let (a, b) = (branch_group(ast, node, from), branch_group(ast, node, at));
+            a != 0
+                && b != 0
+                && a != b
+                && !iterating.iter().any(|m| m.0 <= span.0 && span.1 <= m.1)
+        })
+    };
     // An unspelled floor is positional: a read is wider than the
     // reference's only inside one of its key's ranges. So the key never
     // enters `tainted` (which is whole-scope); each root is tested where it
@@ -1927,9 +1993,11 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     let in_unspelled =
         |unspelled: &std::collections::HashMap<Key, Vec<(usize, usize)>>, id: NodeId, k: &Key| {
             let at = ast.get(id).span().0;
-            unspelled
-                .get(k)
-                .is_some_and(|ranges| ranges.iter().any(|&(from, until)| from <= at && at < until))
+            unspelled.get(k).is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|&(from, until)| from <= at && at < until && !exclusive_arm(from, at))
+            })
         };
     let mut tainted: HashSet<Key> = floored.clone();
     // The keys a tainted join or value wrote (never a floored one).
@@ -1968,9 +2036,10 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
                 .iter()
                 .any(|(r, k)| k.as_ref().is_some_and(|k| in_unspelled(&unspelled, *r, k)));
             if copies {
+                let range = (wspan.1, range_end(target, wspan.1, usize::MAX));
                 let ranges = unspelled.entry(target.clone()).or_default();
-                if !ranges.contains(&(wspan.1, usize::MAX)) {
-                    ranges.push((wspan.1, usize::MAX));
+                if !ranges.contains(&range) {
+                    ranges.push(range);
                     grown = true;
                 }
             }
@@ -1993,6 +2062,79 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         }
     }
     out
+}
+
+/// The constructs under which a statement may not run, or may run more
+/// than once, for the range arithmetic of an unspelled floor
+/// ([`floor_tainted_reads`]): `(span, node)` of every `if` / `case` /
+/// `begin` with clauses / `&&` `||` / loop / block call / lambda.
+fn branching_nodes(ast: &LoweredAst) -> Vec<(rigor_parse::Span, NodeId)> {
+    ast.iter()
+        .filter_map(|(id, n)| {
+            let branching = match n {
+                Node::If { .. } | Node::Case { .. } | Node::Logical { .. } | Node::Loop { .. } => true,
+                Node::Lambda { .. } => true,
+                Node::Call { block_span, .. } => block_span.is_some(),
+                Node::BeginRescue { clauses, ensure_body, .. } => {
+                    !clauses.is_empty() || !ensure_body.is_empty()
+                }
+                _ => false,
+            };
+            branching.then(|| (n.span(), id))
+        })
+        .collect()
+}
+
+/// Which exclusive part of a branching node `pos` lies in: `1` / `2` for an
+/// `if`'s arms, `10 + i` for a `case` branch or a `rescue` clause, `1` /
+/// `2` for a `begin`'s body / `ensure`, `1` for the right operand of `&&`
+/// / `||`, `0` for anything else (a predicate, a loop or block body).
+fn branch_group(ast: &LoweredAst, node: NodeId, pos: usize) -> u32 {
+    let within = |ids: &[NodeId]| match (ids.first(), ids.last()) {
+        (Some(&first), Some(&last)) => {
+            ast.get(first).span().0 <= pos && pos < ast.get(last).span().1
+        }
+        _ => false,
+    };
+    match ast.get(node) {
+        Node::If { then_body, else_body, .. } => {
+            if within(then_body) {
+                1
+            } else if within(else_body) {
+                2
+            } else {
+                0
+            }
+        }
+        Node::Case { branches, else_body, .. } => {
+            for (i, &b) in branches.iter().enumerate() {
+                let span = ast.get(b).span();
+                if span.0 <= pos && pos < span.1 {
+                    return 10 + i as u32;
+                }
+            }
+            if within(else_body) { 2 } else { 0 }
+        }
+        Node::BeginRescue { main_body, clauses, ensure_body, .. } => {
+            for (i, clause) in clauses.iter().enumerate() {
+                if clause.span.0 <= pos && pos < clause.span.1 {
+                    return 10 + i as u32;
+                }
+            }
+            if within(ensure_body) {
+                2
+            } else if within(main_body) {
+                1
+            } else {
+                0
+            }
+        }
+        Node::Logical { right, .. } => {
+            let span = ast.get(*right).span();
+            u32::from(span.0 <= pos && pos < span.1)
+        }
+        _ => 0,
+    }
 }
 
 /// The nodes an expression's VALUE may come from: a local read, a join
