@@ -521,6 +521,15 @@ impl<'i> Typer<'i> {
                     // passes (no splat / keyword hash / `...`), which the
                     // block-overload arity fallback reads.
                     let plain_arg_count = args_plain_positional.then_some(args.len());
+                    let plain_args = args_plain_positional && !args_static_kwhash_tail;
+                    let arg_classes = plain_args
+                        .then(|| self.rbs_arg_classes(ast, &args, env, interner))
+                        .flatten();
+                    let arg_shapes = plain_args
+                        .then(|| self.rbs_arg_shapes(ast, &args, env, interner))
+                        .flatten();
+                    let arg_refs: Option<Vec<&str>> =
+                        arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
                     let ty = self.type_block_call(
                         ast,
                         r,
@@ -532,6 +541,8 @@ impl<'i> Typer<'i> {
                         &block_params,
                         explicit_arg_list,
                         plain_arg_count,
+                        arg_refs.as_deref(),
+                        arg_shapes.as_deref(),
                         safe_nav,
                         env,
                         interner,
@@ -4686,6 +4697,7 @@ impl<'i> Typer<'i> {
                 .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));
             let arg_count = plain_args.then_some(args.len());
             let arg_classes = self.rbs_arg_classes(ast, args, env, interner);
+            let arg_shapes = self.rbs_arg_shapes(ast, args, env, interner);
             let arg_refs: Option<Vec<&str>> =
                 arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
             let arg_binding_permitted = self.arg_binding_permitted(&qual, method, kind);
@@ -4697,6 +4709,7 @@ impl<'i> Typer<'i> {
                 arg_count,
                 has_block,
                 arg_refs.as_deref(),
+                arg_shapes.as_deref(),
                 arg_binding_permitted,
             ) {
                 return Some(match answer {

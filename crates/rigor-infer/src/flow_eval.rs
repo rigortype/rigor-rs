@@ -10282,6 +10282,7 @@ impl<'i> Typer<'i> {
                 );
                 if let Some(q) = self_qual {
                     let arg_classes = self.rbs_arg_classes(ast, &args, env, interner);
+                    let arg_shapes = self.rbs_arg_shapes(ast, &args, env, interner);
                     let arg_refs: Option<Vec<&str>> =
                         arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
                     let arg_binding_permitted =
@@ -10294,6 +10295,7 @@ impl<'i> Typer<'i> {
                         arg_count,
                         false,
                         arg_refs.as_deref(),
+                        arg_shapes.as_deref(),
                         arg_binding_permitted,
                     ) {
                         return match answer {

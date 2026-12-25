@@ -818,6 +818,7 @@ impl CoreIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         receiver_type_args: &[RbsConstantShape],
         arg_binding_permitted: bool,
     ) -> Option<RbsConcreteReturn> {
@@ -828,6 +829,7 @@ impl CoreIndex {
                 arg_count,
                 has_block,
                 arg_classes,
+                arg_shapes,
                 receiver_type_args,
                 arg_binding_permitted,
             )
@@ -842,6 +844,7 @@ impl CoreIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         receiver_type_args: &[RbsConstantShape],
         arg_binding_permitted: bool,
     ) -> Option<RbsConcreteReturn> {
@@ -852,6 +855,7 @@ impl CoreIndex {
                 arg_count,
                 has_block,
                 arg_classes,
+                arg_shapes,
                 receiver_type_args,
                 arg_binding_permitted,
             )
@@ -953,9 +957,16 @@ impl CoreIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
     ) -> Option<Vec<OverloadSignature>> {
-        self.data
-            .select_singleton_overloads_for_call(qname, method, arg_count, has_block, arg_classes)
+        self.data.select_singleton_overloads_for_call(
+            qname,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+            arg_shapes,
+        )
     }
 
     /// The declared type-parameter names of `class` in order (`Array` ⇒

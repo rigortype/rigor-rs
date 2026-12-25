@@ -1302,10 +1302,13 @@ impl<'i> Typer<'i> {
             // inferable return (`def yes = compute`), and before the
             // overridable degrade below — the reference dispatches to RBS
             // ahead of both.
-            let arg_shape = (args_plain_positional && !args_static_kwhash_tail)
-                .then_some(args.len());
-            let arg_classes = (args_plain_positional && !args_static_kwhash_tail)
+            let plain_args = args_plain_positional && !args_static_kwhash_tail;
+            let arg_shape = plain_args.then_some(args.len());
+            let arg_classes = plain_args
                 .then(|| self.rbs_arg_classes(ast, args, env, interner))
+                .flatten();
+            let arg_shapes = plain_args
+                .then(|| self.rbs_arg_shapes(ast, args, env, interner))
                 .flatten();
             let arg_refs: Option<Vec<&str>> =
                 arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
@@ -1329,6 +1332,7 @@ impl<'i> Typer<'i> {
                 arg_shape,
                 false,
                 arg_refs.as_deref(),
+                arg_shapes.as_deref(),
                 &receiver_type_args,
                 arg_binding_permitted,
             ) {
@@ -2267,6 +2271,9 @@ impl<'i> Typer<'i> {
             let arg_classes = (args.len() == n)
                 .then(|| self.rbs_arg_classes(ast, args, env, interner))
                 .flatten();
+            let arg_shapes = (args.len() == n)
+                .then(|| self.rbs_arg_shapes(ast, args, env, interner))
+                .flatten();
             let arg_refs: Option<Vec<&str>> = arg_classes
                 .as_ref()
                 .map(|v| v.iter().map(String::as_str).collect());
@@ -2276,6 +2283,7 @@ impl<'i> Typer<'i> {
                 arg_count,
                 false,
                 arg_refs.as_deref(),
+                arg_shapes.as_deref(),
             ) {
                 if selected.len() == 1 {
                     let ov = &selected[0];
@@ -2331,6 +2339,11 @@ impl<'i> Typer<'i> {
                 .then(|| self.rbs_arg_classes(ast, args, env, interner))
                 .flatten()
         });
+        let arg_shapes = arg_count.and_then(|n| {
+            (args.len() == n)
+                .then(|| self.rbs_arg_shapes(ast, args, env, interner))
+                .flatten()
+        });
         let arg_refs: Option<Vec<&str>> =
             arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
         let arg_binding_permitted =
@@ -2343,6 +2356,7 @@ impl<'i> Typer<'i> {
                 arg_count,
                 false,
                 arg_refs.as_deref(),
+                arg_shapes.as_deref(),
                 &[],
                 arg_binding_permitted,
             )
@@ -3064,6 +3078,31 @@ impl<'i> Typer<'i> {
                 _ => return None,
             };
             out.push(name);
+        }
+        Some(out)
+    }
+
+    /// The retained type shapes of a plain positional argument list when every
+    /// argument types to a scalar or nominal (rigor-rs#1361): literal ranges
+    /// keep their endpoints and nominal arguments keep their type arguments so
+    /// overload selection can check generic parameter type arguments instead of
+    /// treating every generic parameter as undecidable.
+    pub(crate) fn rbs_arg_shapes(
+        &self,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Vec<RbsConstantShape>> {
+        let mut out = Vec::with_capacity(args.len());
+        for &arg in args {
+            let ty = self.type_of(ast, arg, env, interner);
+            match interner.get(ty) {
+                Type::Constant(_) | Type::Nominal { .. } => {
+                    out.push(self.rbs_shape_for_type(ty, interner));
+                }
+                _ => return None,
+            }
         }
         Some(out)
     }

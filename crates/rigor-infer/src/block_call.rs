@@ -126,6 +126,8 @@ impl<'i> Typer<'i> {
         block_params: &[(String, BlockParamKind)],
         explicit_arg_list: bool,
         plain_arg_count: Option<usize>,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         safe_nav: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -180,6 +182,8 @@ impl<'i> Typer<'i> {
                     block_params,
                     explicit_arg_list,
                     plain_arg_count,
+                    arg_classes,
+                    arg_shapes,
                     non_nil,
                     env,
                     interner,
@@ -198,6 +202,8 @@ impl<'i> Typer<'i> {
             block_params,
             explicit_arg_list,
             plain_arg_count,
+            arg_classes,
+            arg_shapes,
             recv_ty,
             env,
             interner,
@@ -219,6 +225,8 @@ impl<'i> Typer<'i> {
         block_params: &[(String, BlockParamKind)],
         explicit_arg_list: bool,
         plain_arg_count: Option<usize>,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         recv_ty: TypeId,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -282,7 +290,11 @@ impl<'i> Typer<'i> {
                 let project_sig = self.index.is_qualified_project_sig_class(name)
                     || self.index.is_project_sig_class(name);
                 let empty: [&str; 0] = [];
-                let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+                let arg_classes = arg_classes
+                    .or_else(|| (plain_arg_count == Some(0)).then_some(&empty[..]));
+                let empty_shapes: [RbsConstantShape; 0] = [];
+                let arg_shapes = arg_shapes
+                    .or_else(|| (plain_arg_count == Some(0)).then_some(&empty_shapes[..]));
                 if project_sig {
                     // rigor-rs#1388: a block-level `break` can leave the call
                     // with an arbitrary value, so the declared singleton return
@@ -310,6 +322,7 @@ impl<'i> Typer<'i> {
                         plain_arg_count,
                         true,
                         arg_classes,
+                        arg_shapes,
                     ) {
                         if selected.len() == 1 {
                             if let Some(ty) = self.intern_method_return_shape(
@@ -324,8 +337,8 @@ impl<'i> Typer<'i> {
                         }
                     }
                 }
-                let arg_binding_permitted =
-                    self.arg_binding_permitted(name, method, DefKind::Singleton);
+                let arg_binding_permitted = plain_arg_count == Some(0)
+                    && self.arg_binding_permitted(name, method, DefKind::Singleton);
                 if let Some(ret) = self
                     .index
                     .concrete_singleton_return_for_call_with_receiver_args_and_binding(
@@ -334,6 +347,7 @@ impl<'i> Typer<'i> {
                         plain_arg_count,
                         true,
                         arg_classes,
+                        arg_shapes,
                         &[],
                         arg_binding_permitted,
                     )
@@ -362,7 +376,11 @@ impl<'i> Typer<'i> {
         // call-shape-aware RBS answer with `has_block = true` as a fallback.
         if result.is_none() {
             let empty: [&str; 0] = [];
-            let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+            let arg_classes =
+                arg_classes.or_else(|| (plain_arg_count == Some(0)).then_some(&empty[..]));
+            let empty_shapes: [RbsConstantShape; 0] = [];
+            let arg_shapes = arg_shapes
+                .or_else(|| (plain_arg_count == Some(0)).then_some(&empty_shapes[..]));
             let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
                 Type::Nominal { args, .. } if !args.is_empty() => args
                     .iter()
@@ -370,8 +388,8 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
-            let arg_binding_permitted =
-                self.arg_binding_permitted(class_name, method, DefKind::Instance);
+            let arg_binding_permitted = plain_arg_count == Some(0)
+                && self.arg_binding_permitted(class_name, method, DefKind::Instance);
             if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
                 .source
                 .rbs_instance_answer_for_call_with_receiver_args(
@@ -383,6 +401,7 @@ impl<'i> Typer<'i> {
                     plain_arg_count,
                     true,
                     arg_classes,
+                    arg_shapes,
                     &receiver_type_args,
                     arg_binding_permitted,
                 )

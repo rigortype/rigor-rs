@@ -221,7 +221,7 @@ impl SourceIndex {
         has_block: bool,
     ) -> Option<ImplicitSelfAnswer> {
         self.implicit_self_answer_for_call(
-            core, self_qual, self_kind, method, arg_count, has_block, None, true,
+            core, self_qual, self_kind, method, arg_count, has_block, None, None, true,
         )
     }
 
@@ -237,6 +237,7 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         arg_binding_permitted: bool,
     ) -> Option<ImplicitSelfAnswer> {
         // A patch on the receiver's walk BETWEEN `self_qual` and the
@@ -310,6 +311,7 @@ impl SourceIndex {
                         arg_count,
                         has_block,
                         arg_classes,
+                        arg_shapes,
                         arg_binding_permitted,
                     )
                     .is_some()
@@ -327,6 +329,7 @@ impl SourceIndex {
                 arg_count,
                 has_block,
                 arg_classes,
+                arg_shapes,
                 arg_binding_permitted,
             ) {
                 Some(RbsInstanceAnswer::Return(ret)) => {
@@ -342,6 +345,7 @@ impl SourceIndex {
                 arg_count,
                 has_block,
                 arg_classes,
+                arg_shapes,
                 &[],
                 arg_binding_permitted,
             )
@@ -402,7 +406,7 @@ impl SourceIndex {
         has_block: bool,
     ) -> Option<RbsInstanceAnswer> {
         self.rbs_instance_answer_for_call(
-            core, qual, method, self_receiver, own_def, arg_count, has_block, None, true,
+            core, qual, method, self_receiver, own_def, arg_count, has_block, None, None, true,
         )
     }
 
@@ -419,6 +423,7 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         arg_binding_permitted: bool,
     ) -> Option<RbsInstanceAnswer> {
         self.rbs_instance_answer_for_call_with_receiver_args(
@@ -430,6 +435,7 @@ impl SourceIndex {
             arg_count,
             has_block,
             arg_classes,
+            arg_shapes,
             &[],
             arg_binding_permitted,
         )
@@ -450,6 +456,7 @@ impl SourceIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         receiver_type_args: &[RbsConstantShape],
         arg_binding_permitted: bool,
     ) -> Option<RbsInstanceAnswer> {
@@ -465,6 +472,7 @@ impl SourceIndex {
                 arg_count,
                 has_block,
                 arg_classes,
+                arg_shapes,
                 receiver_type_args,
                 arg_binding_permitted,
             ) {

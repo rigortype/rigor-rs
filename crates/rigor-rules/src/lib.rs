@@ -98,3 +98,6 @@ mod void_value_use_tests;
 
 #[cfg(test)]
 mod rbs_tuple_witness_tests;
+
+#[cfg(test)]
+mod overload_type_args_1361_tests;
