@@ -1836,14 +1836,14 @@ pub(crate) fn toplevel_argument_floor(
 /// join's region, or from a value reaching a tainted join or local; to a
 /// fixpoint. The result holds the tainted joins and every read of a
 /// tainted local.
-pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<NodeId> {
+pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint {
     let floors = argument_floor_writes(ast, source);
     // Upstream #3347: the mutations no call site spells. The port's env
     // keeps the local's shape past these, so every read from the construct
     // on is tainted itself (not only what a join derives from it).
     let unspelled_writes = unspelled_mutation_writes(ast);
     if floors.is_empty() && unspelled_writes.is_empty() {
-        return HashSet::new();
+        return FloorTaint::default();
     }
     // Proven floors: the old positional census.
     let mut proven: HashSet<(rigor_parse::Span, String)> = HashSet::new();
@@ -1984,7 +1984,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         unspelled.entry(key).or_default().push((m.span.0, m.until));
     }
     if floored.is_empty() && unspelled.is_empty() {
-        return HashSet::new();
+        return FloorTaint::default();
     }
     let key_of = |id: NodeId| match ast.get(id) {
         Node::LocalVariableRead { name, span } => Some(key_at(name, *span)),
@@ -2165,6 +2165,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         }
     }
     let mut out: HashSet<NodeId> = tainted_joins;
+    let mut shape_only: HashSet<NodeId> = HashSet::new();
     for (id, _) in ast.iter() {
         if let Some(k) = key_of(id) {
             // A floored local alone reads `Dynamic` and fires nothing; only
@@ -2172,12 +2173,20 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             // value.
             // An unspelled floor: the env still holds the shape, so the
             // read itself is the wider-than-reference value, in its range.
-            if in_unspelled(&unspelled, id, &k) || derived.contains(&k) {
+            let ranged = in_unspelled(&unspelled, id, &k);
+            let joined = derived.contains(&k);
+            if ranged || joined {
                 out.insert(id);
+            }
+            // The reference's floor keeps the class (`[1]` becomes
+            // `Array[Dynamic[Integer]]`, `"x"` `String`): only the shape
+            // is unknown at such a read.
+            if ranged && !joined {
+                shape_only.insert(id);
             }
         }
     }
-    out
+    FloorTaint { nodes: out, shape_only }
 }
 
 /// The constructs under which a statement may not run, or may run more
@@ -2321,11 +2330,32 @@ pub enum TaintAnchor {
     /// (`call.undefined-method`, `call.wrong-arity`,
     /// `call.possible-nil-receiver`).
     Receiver,
+    /// Its receiver, judged by CLASS only (`call.undefined-method`,
+    /// `call.wrong-arity`): a receiver that is itself a shape-only read
+    /// ([`FloorTaint`]) keeps the row — the reference reports `upcas` on
+    /// the floored `String` as it does on `"x"` (PR #1406 review, cause 5).
+    ReceiverClass,
     /// Its receiver and arguments (`call.argument-type-mismatch`,
     /// `call.raise-non-exception`).
     ReceiverAndArguments,
     /// Every node starting at the anchor (a flow rule's predicate).
     Expression,
+}
+
+/// [`floor_tainted_reads`]' answer: the nodes whose value may be less
+/// precise on the reference, and among them the local reads where only the
+/// SHAPE is — an unspelled floor (upstream #3347) keeps the binding's
+/// class, so a row that depends on the class alone still holds there.
+#[derive(Default)]
+pub struct FloorTaint {
+    nodes: HashSet<NodeId>,
+    shape_only: HashSet<NodeId>,
+}
+
+impl FloorTaint {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
 }
 
 /// Whether the value a diagnostic anchored at `start` judges may come from
@@ -2335,8 +2365,9 @@ pub fn diagnostic_reads_floor_taint(
     ast: &LoweredAst,
     start: usize,
     anchor: TaintAnchor,
-    tainted: &HashSet<NodeId>,
+    taint: &FloorTaint,
 ) -> bool {
+    let tainted = &taint.nodes;
     let mut roots: Vec<NodeId> = Vec::new();
     for (id, n) in ast.iter() {
         match anchor {
@@ -2355,6 +2386,10 @@ pub fn diagnostic_reads_floor_taint(
                 if let Node::Call { receiver, args, message_span, .. } = n {
                     if message_span.0 == start {
                         if let Some(r) = receiver {
+                            if anchor == TaintAnchor::ReceiverClass && taint.shape_only.contains(r)
+                            {
+                                continue;
+                            }
                             value_roots(ast, *r, &mut roots);
                         }
                         if anchor == TaintAnchor::ReceiverAndArguments {
