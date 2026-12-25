@@ -12116,6 +12116,30 @@ fn failed_build_truthiness_union_type_var_and_module_fallback_1378() {
     assert_eq!(diags.len(), 1, "got {diags:?}");
     assert_eq!(diags[0].message, "undefined method `nope' for 1");
 
+    // The remaining failure shapes: a class failing only through `extend` keeps
+    // its instance dispatch; `module Repo : Integer` and an Object alias fail
+    // the module and still answer nil? through Object.
+    for (label, rbs) in [
+        (
+            "class-extend",
+            "class Repo\n  extend NoSuchMod\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n".to_string(),
+        ),
+        (
+            "module-self",
+            "module Repo : Integer\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n".to_string(),
+        ),
+        (
+            "object-alias",
+            "class Object\n  alias my_id __id__\nend\nmodule Repo\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n".to_string(),
+        ),
+    ] {
+        let diags = call_diags(&format!("{label}-truthy"), &rbs, b"y = Q.new.find ? 1 : nil; y.succ\n");
+        assert!(diags.is_empty(), "{label} truthy: got {diags:?}");
+        let diags = call_diags(&format!("{label}-nilq"), &rbs, b"Q.new.find.nil?.nope\n");
+        assert_eq!(diags.len(), 1, "{label} nilq: got {diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for false");
+    }
+
     // FalseClass failed keeps falsey evidence: the ternary binds nil and the
     // receiver fires `for nil` (not a possible-nil receiver).
     let false_class = "class FalseClass\n  include NoSuchMod\nend\nclass Q\n  def falsy: () -> (NilClass | FalseClass)\nend\n";
@@ -12343,6 +12367,18 @@ fn kernel_intrinsics_and_math_sqrt_fold_before_failed_build_1378() {
         ("rand-arg", b"Kernel.rand(3).nope\n"),
     ] {
         let diags = call_diags(&format!("kernel-{label}"), module_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    // A Kernel INSTANCE failure fails the result classes too on the
+    // reference, so the chained call stays silent rather than firing.
+    let kernel_inc = "module Kernel\n  include NoSuchMod\nend\n";
+    for (label, src) in [
+        ("format", &b"Kernel.format(\"%d\", 1).nope\n"[..]),
+        ("integer", b"Kernel.Integer(\"1\").nope\n"),
+        ("array", b"Kernel.Array(1).nope\n"),
+        ("printer", b"Kernel.p(1).nope\n"),
+    ] {
+        let diags = call_diags(&format!("kernel-inc-{label}"), kernel_inc, src);
         assert!(diags.is_empty(), "{label}: got {diags:?}");
     }
     for (label, rbs) in [

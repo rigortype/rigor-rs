@@ -475,10 +475,13 @@ impl<'i> Typer<'i> {
             interner.get(recv_ty),
             Type::Singleton(class) if self.source.class_name_for_id(*class) == Some("Kernel")
         );
-        if kernel_module_receiver {
+        if kernel_module_receiver && !self.index.instance_receiver_failed("Kernel") {
             // rigor-rs#1378: `KernelDispatch` answers before RBS dispatch, so
             // a failed Kernel singleton build only declines when the intrinsic
-            // fold itself declines (then the RBS tier sees the failure).
+            // fold itself declines (then the RBS tier sees the failure). A
+            // failed Kernel INSTANCE definition also fails the classes its
+            // results belong to (String, Integer, Array, ...) on the reference,
+            // so the chained call stays silent and the fold declines.
             let intrinsic_only = self.index.singleton_receiver_failed("Kernel");
             if let Some(ty) = self.type_implicit_self_call(
                 ast,
@@ -3073,10 +3076,6 @@ impl<'i> Typer<'i> {
         Some(interner.intern(Type::Constant(scalar)))
     }
 
-    /// Kernel#nil? / NilClass#nil? inhabitance fold (rigor-rs#1207).
-    /// `Some(Constant[bool])` when every inhabitant is nil or none is;
-    /// `None` when the receiver may be either (or is an optimistic nil-free
-    /// read the reference would widen back to `bool`).
     /// Reference `MathFolding#try_dispatch` / `fold_unary` for `sqrt` on a
     /// numeric constant (rigor-rs#1378). Other Math functions are left as a
     /// coverage gap.
@@ -3103,6 +3102,10 @@ impl<'i> Typer<'i> {
         Some(interner.intern(Type::Constant(Scalar::Float(result))))
     }
 
+    /// Kernel#nil? / NilClass#nil? inhabitance fold (rigor-rs#1207).
+    /// `Some(Constant[bool])` when every inhabitant is nil or none is;
+    /// `None` when the receiver may be either (or is an optimistic nil-free
+    /// read the reference would widen back to `bool`).
     fn fold_nil_question(&self, ty: TypeId, interner: &mut Interner) -> Option<TypeId> {
         self.nil_question_answer(ty, interner)
             .map(|is_nil| interner.intern(Type::Constant(Scalar::Bool(is_nil))))
