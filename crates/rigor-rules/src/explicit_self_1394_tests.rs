@@ -117,3 +117,36 @@ c.succ
     let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
     assert_eq!(ids, vec![CALL_POSSIBLE_NIL_RECEIVER], "got {diags:?}");
 }
+
+/// A block whose call rebinds `self` (`define_method`) keeps the port's
+/// pre-existing decline: the syntax-only `call_self` cannot model its
+/// instance-side self, so explicit `self.one` must not borrow the class body's
+/// singleton self and invent a diagnostic the reference never emits.
+#[test]
+fn explicit_self_declines_inside_self_rebinding_blocks_1394() {
+    let rbs = "\
+class W
+  def self.one: () -> nil
+  def one: () -> Integer
+end
+";
+    let src = b"class W
+  define_method(:go) { c = nil; c = 1 if self.one; c.succ }
+end
+";
+    let diags = run_with_project_sig("define-method", rbs, src);
+    assert!(diags.is_empty(), "expected silent, got {diags:?}");
+
+    // An ordinary block preserves the enclosing method's self, so the
+    // instance answer still applies.
+    let ordinary = b"class W
+  def go
+    [1].each { self.one.zork }
+  end
+end
+";
+    let diags = run_with_project_sig("ordinary-block", rbs, ordinary);
+    let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
+    assert_eq!(ids, vec![CALL_UNDEFINED_METHOD], "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for Integer");
+}
