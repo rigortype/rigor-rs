@@ -1510,6 +1510,23 @@ impl<'i> Typer<'i> {
             return self.intern_rbs_truthiness(true, interner);
         }
 
+        // Explicit `self.method` shares the implicit-self route: the reference
+        // types `self` to the enclosing class/module's instance or singleton
+        // type, so its RBS/literal answer is the same as the receiverless
+        // spelling. Earlier tiers keep their explicit-self answers (`self.class`,
+        // `self.nil?`, `self.class.name`); this fills the untyped remainder.
+        if let Some(ty) = self.type_explicit_self_call(
+            ast,
+            receiver,
+            method,
+            args,
+            false,
+            env,
+            interner,
+        ) {
+            return ty;
+        }
+
         // Tier 5: unknown -> Dynamic[top].
         interner.untyped()
     }

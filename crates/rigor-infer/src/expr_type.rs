@@ -530,6 +530,17 @@ impl<'i> Typer<'i> {
                         .flatten();
                     let arg_refs: Option<Vec<&str>> =
                         arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    if let Some(ty) = self.type_explicit_self_call(
+                        ast,
+                        r,
+                        &method,
+                        &args,
+                        true,
+                        env,
+                        interner,
+                    ) {
+                        return self.attribute_write_value(ast, id, ty, env, interner);
+                    }
                     let ty = self.type_block_call(
                         ast,
                         r,
@@ -3546,6 +3557,17 @@ impl<'i> Typer<'i> {
             rigor_index::RbsConcreteReturn::FalseyWithFailedClass => {
                 self.intern_rbs_dispatchless_truthiness(false, interner)
             }
+            rigor_index::RbsConcreteReturn::Optimistic(inner) => {
+                let ty = self.intern_rbs_concrete_return(*inner, interner);
+                if matches!(interner.get(ty), Type::Nominal { .. }) {
+                    interner.intern(Type::Refined {
+                        base: ty,
+                        refinement: rigor_types::RefinementId::OPTIMISTIC_NIL_FREE,
+                    })
+                } else {
+                    ty
+                }
+            }
         }
     }
 
@@ -4669,6 +4691,34 @@ impl<'i> Typer<'i> {
     ///   (under-emit is safe; probe p07);
     /// - a splat / forwarding argument makes the positional arity (and thus
     ///   identity-vs-`Tuple`) statically unknown ⇒ decline (probe p08).
+    /// An explicit `self.method` call resolves the same way as the implicit-
+    /// self spelling: the reference types `SelfNode` to `scope.self_type`, so
+    /// both spellings dispatch on the enclosing class/module. The port keeps
+    /// `self` untyped and shares the implicit-self answer here. An unmodelled
+    /// `self` (file top level, an unmodelled receiver def) stays untyped: the
+    /// reference answers `Dynamic[top]` for `SelfNode` there, while an implicit
+    /// call falls back to `Object`.
+    pub(crate) fn type_explicit_self_call(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        args: &[NodeId],
+        has_block: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Node::SelfExpr { span } = ast.get(receiver) else {
+            return None;
+        };
+        if matches!(self.call_self(ast, *span), crate::dead::CallSelf::Unmodelled) {
+            return None;
+        }
+        self.type_implicit_self_call(
+            ast, method, args, has_block, Some(*span), env, interner, false,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn type_implicit_self_call(
         &self,
