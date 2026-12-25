@@ -651,6 +651,7 @@ impl<'i> Typer<'i> {
                     Some(span),
                     env,
                     interner,
+                    false,
                 )
                 .unwrap_or_else(|| interner.untyped())
             }
@@ -4667,6 +4668,7 @@ impl<'i> Typer<'i> {
         span: Option<rigor_parse::Span>,
         env: &TypeEnv,
         interner: &mut Interner,
+        intrinsic_only: bool,
     ) -> Option<TypeId> {
         // Implicit-self `nil?` (rigor-rs#1212): a modelled `self` whose `nil?`
         // is the core one folds here, ahead of `implicit_self_literal`, since
@@ -4822,6 +4824,9 @@ impl<'i> Typer<'i> {
             .iter()
             .any(|&a| matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }))
         {
+            if intrinsic_only {
+                return None;
+            }
             if matches!(method, "format" | "sprintf") && !args.is_empty() {
                 return Some(self.nominal_or_untyped("String", interner));
             }
@@ -4829,15 +4834,16 @@ impl<'i> Typer<'i> {
         }
 
         if is_printer {
-            return Some(match args {
-                [] => interner.intern(Type::Constant(Scalar::Nil)),
-                [only] => self.type_of(ast, *only, env, interner),
+            return match args {
+                [] if intrinsic_only => None,
+                [] => Some(interner.intern(Type::Constant(Scalar::Nil))),
+                [only] => Some(self.type_of(ast, *only, env, interner)),
                 many => {
                     let elems: Vec<TypeId> =
                         many.iter().map(|&a| self.type_of(ast, a, env, interner)).collect();
-                    interner.intern(Type::Tuple(elems))
+                    Some(interner.intern(Type::Tuple(elems)))
                 }
-            });
+            };
         }
 
         // #521 (upstream `3d5dddbb`, the `v0.3.4 → v0.3.8` re-pin): an UNTYPED
@@ -4949,12 +4955,14 @@ impl<'i> Typer<'i> {
                 return None; // 0-arg raises; 2+ has no overload.
             };
             let arg_ty = self.type_of(ast, *only, env, interner);
-            return Some(match self.kernel_array_element_type(arg_ty, interner) {
-                Some(element) => self
-                    .nominal_args(interner, "Array", vec![element])
-                    .unwrap_or_else(|| self.nominal_or_untyped("Array", interner)),
-                None => self.nominal_or_untyped("Array", interner),
-            });
+            return match self.kernel_array_element_type(arg_ty, interner) {
+                Some(element) => Some(
+                    self.nominal_args(interner, "Array", vec![element])
+                        .unwrap_or_else(|| self.nominal_or_untyped("Array", interner)),
+                ),
+                None if intrinsic_only => None,
+                None => Some(self.nominal_or_untyped("Array", interner)),
+            };
         }
 
         // `rand` (M2-GO slice 3), matching the reference's measured overload
@@ -4970,6 +4978,16 @@ impl<'i> Typer<'i> {
         // takes the scalar `Integer` answer (a pre-existing gap, rigor-rs#130
         // comment). Multi-arg raises -> decline.
         if method == "rand" {
+            if intrinsic_only {
+                // Reference `KernelDispatch` only folds a literal Range
+                // argument; the other forms decline to the failed definition.
+                return match args {
+                    [only] if matches!(ast.get(*only), Node::Range { .. }) => {
+                        self.random_draw_type(ast, *only, env, interner)
+                    }
+                    _ => None,
+                };
+            }
             return match args {
                 [] => Some(self.nominal_or_untyped("Float", interner)),
                 [only] => {
@@ -5037,6 +5055,9 @@ impl<'i> Typer<'i> {
             if let Some(folded) = folded {
                 return Some(interner.intern(Type::Constant(folded)));
             }
+        }
+        if intrinsic_only {
+            return None;
         }
 
         // NOMINAL fallback (ADR ivar-write-mismatch increment b; widened by the

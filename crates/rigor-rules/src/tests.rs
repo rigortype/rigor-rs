@@ -12296,6 +12296,109 @@ fn core_dot_new_runs_before_failed_build_dispatch_1378() {
     assert_eq!(diags[0].message, "undefined method `zork' for String");
 }
 
+/// rigor-rs#1378 finding 3, 10-A3 (Kernel) and 11 (`Math.sqrt`): Kernel
+/// intrinsics and the literal Math fold answer before RBS dispatch; the
+/// failed-build guard applies only when the fold itself declines.
+#[test]
+fn kernel_intrinsics_and_math_sqrt_fold_before_failed_build_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let module_failed = "class Module\n  include NoSuchMod\nend\n";
+    for (label, src, message) in [
+        ("format", &b"Kernel.format(\"%d\", 1).nope\n"[..], "undefined method `nope' for \"1\""),
+        ("integer", b"Kernel.Integer(\"1\").nope\n", "undefined method `nope' for 1"),
+        ("array", b"Kernel.Array(1).nope\n", "undefined method `nope' for Array[1]"),
+        ("sprintf", b"Kernel.sprintf(\"%d\", 1).nope\n", "undefined method `nope' for \"1\""),
+        ("float", b"Kernel.Float(\"1\").nope\n", "undefined method `nope' for 1.0"),
+        ("string", b"Kernel.String(1).nope\n", "undefined method `nope' for \"1\""),
+        ("hash", b"Kernel.Hash(nil).nope\n", "undefined method `nope' for {}"),
+        ("p", b"Kernel.p(1).nope\n", "undefined method `nope' for 1"),
+        ("pp", b"Kernel.pp(1).nope\n", "undefined method `nope' for 1"),
+        ("rooted", b"::Kernel.format(\"%d\", 1).nope\n", "undefined method `nope' for \"1\""),
+        ("safe-nav", b"Kernel&.format(\"%d\", 1).nope\n", "undefined method `nope' for \"1\""),
+    ] {
+        let diags = call_diags(&format!("kernel-{label}"), module_failed, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+    let diags = call_diags(
+        "kernel-ternary",
+        module_failed,
+        b"y = Kernel.format(\"%d\", 1).nil? ? nil : 1; y.succ\n",
+    );
+    assert!(diags.is_empty(), "got {diags:?}");
+    let diags = call_diags(
+        "kernel-rand-range",
+        module_failed,
+        b"Kernel.rand(1..3).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    for (label, src) in [
+        ("rand-zero", &b"Kernel.rand.nope\n"[..]),
+        ("rand-arg", b"Kernel.rand(3).nope\n"),
+    ] {
+        let diags = call_diags(&format!("kernel-{label}"), module_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    for (label, rbs) in [
+        ("kernel-extend", "module Kernel\n  extend NoSuchMod\nend\n"),
+        ("module-mx", "class U\n  alias a nope\nend\nclass U2 = U\nmodule MX : U2\nend\nclass Module\n  include MX\nend\n"),
+    ] {
+        let diags = call_diags(
+            &format!("kernel-format-{label}"),
+            rbs,
+            b"Kernel.format(\"%d\", 1).nope\n",
+        );
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for \"1\"");
+        let diags = call_diags(
+            &format!("kernel-rand-{label}"),
+            rbs,
+            b"Kernel.rand.nope\n",
+        );
+        assert!(diags.is_empty(), "{label} rand: got {diags:?}");
+    }
+    let diags = call_diags(
+        "kernel-clean-format",
+        "",
+        b"Kernel.format(\"%d\", 1).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for \"1\"");
+    let diags = call_diags("kernel-clean-rand", "", b"Kernel.rand.nope\n");
+    assert_eq!(diags.len(), 1, "clean rand control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for Float");
+
+    // Finding 11 / 6: Math.sqrt on a numeric literal folds before dispatch.
+    let math_failed = "module Math\n  include NoSuchMod\nend\n";
+    let diags = call_diags(
+        "math-sqrt-condition",
+        math_failed,
+        b"c = nil; c = 1 if Math.sqrt(4.0); c.succ\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
+    let diags = call_diags(
+        "math-sqrt-message",
+        "module Foo\n  class Object\n    include Missing\n  end\nend\n",
+        b"Math.sqrt(4).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 2.0");
+    let diags = call_diags(
+        "math-sqrt-unfoldable",
+        math_failed,
+        b"c = nil; c = 1 if Math.sqrt(rand); c.succ\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+}
+
 /// Analyze `src` against a project `sig/` made of several named files
 /// (for multi-file alias-duplication probes, rigor-rs#1381).
 fn run_with_project_sig_files(

@@ -474,11 +474,41 @@ impl<'i> Typer<'i> {
         let kernel_module_receiver = matches!(
             interner.get(recv_ty),
             Type::Singleton(class) if self.source.class_name_for_id(*class) == Some("Kernel")
-        ) && !self.index.singleton_receiver_failed("Kernel");
+        );
         if kernel_module_receiver {
-            if let Some(ty) =
-                self.type_implicit_self_call(ast, method, args, false, None, env, interner)
-            {
+            // rigor-rs#1378: `KernelDispatch` answers before RBS dispatch, so
+            // a failed Kernel singleton build only declines when the intrinsic
+            // fold itself declines (then the RBS tier sees the failure).
+            let intrinsic_only = self.index.singleton_receiver_failed("Kernel");
+            if let Some(ty) = self.type_implicit_self_call(
+                ast,
+                method,
+                args,
+                false,
+                None,
+                env,
+                interner,
+                intrinsic_only,
+            ) {
+                return ty;
+            }
+        }
+
+        // rigor-rs#1378: the reference `MathFolding` singleton folder runs
+        // before RBS dispatch. Fold `Math.sqrt` on a numeric constant so a
+        // failed `Math` definition does not silence the literal call (and the
+        // chained receiver keeps its constant message).
+        if method == "sqrt"
+            && args_plain_positional
+            && args.len() == 1
+            && matches!(
+                interner.get(recv_ty),
+                Type::Singleton(class)
+                    if self.source.class_name_for_id(*class) == Some("Math")
+                        || self.index.class_name_for_id(*class) == Some("Math")
+            )
+        {
+            if let Some(ty) = self.math_sqrt_fold(ast, args[0], env, interner) {
                 return ty;
             }
         }
@@ -3038,6 +3068,32 @@ impl<'i> Typer<'i> {
     /// `Some(Constant[bool])` when every inhabitant is nil or none is;
     /// `None` when the receiver may be either (or is an optimistic nil-free
     /// read the reference would widen back to `bool`).
+    /// Reference `MathFolding#try_dispatch` / `fold_unary` for `sqrt` on a
+    /// numeric constant (rigor-rs#1378). Other Math functions are left as a
+    /// coverage gap.
+    fn math_sqrt_fold(
+        &self,
+        ast: &LoweredAst,
+        arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let arg_ty = self.type_of(ast, arg, env, interner);
+        let value = match interner.get(arg_ty) {
+            Type::Constant(Scalar::Int(n)) => *n as f64,
+            Type::Constant(Scalar::Float(f)) if f.is_finite() => *f,
+            _ => return None,
+        };
+        if value < 0.0 {
+            return None;
+        }
+        let result = value.sqrt();
+        if !result.is_finite() {
+            return None;
+        }
+        Some(interner.intern(Type::Constant(Scalar::Float(result))))
+    }
+
     fn fold_nil_question(&self, ty: TypeId, interner: &mut Interner) -> Option<TypeId> {
         self.nil_question_answer(ty, interner)
             .map(|is_nil| interner.intern(Type::Constant(Scalar::Bool(is_nil))))
