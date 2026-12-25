@@ -1502,8 +1502,17 @@ impl<'i> Typer<'i> {
             // member class failed, dispatch on the resulting `Class` object
             // reads `Dynamic[top]` on the reference (`.class.to_s.nope` and
             // `.class.nil?.nope` stay silent) while the value stays truthy.
+            // A dispatchless truthiness marker (a failed-class return read
+            // through the implicit-self route) keeps that same silence.
+            let dispatchless_receiver = matches!(
+                interner.get(recv_ty),
+                Type::Refined { refinement, .. }
+                    if *refinement == rigor_types::RefinementId::STATIC_TRUTHY
+                        || *refinement == rigor_types::RefinementId::STATIC_FALSEY
+            );
             if self.index.instance_receiver_failed("Class")
                 || self.receiver_type_build_failed(recv_ty, interner)
+                || dispatchless_receiver
             {
                 return self.intern_rbs_dispatchless_truthiness(true, interner);
             }

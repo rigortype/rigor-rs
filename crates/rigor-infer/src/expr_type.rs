@@ -4650,6 +4650,51 @@ impl<'i> Typer<'i> {
             })
     }
 
+    /// The span of an explicit `self` receiver whose call may share the
+    /// implicit-self route. An unmodelled `self` (file top level, an
+    /// unmodelled receiver def) and a `self` inside a self-rebinding block
+    /// (`define_method`, `instance_eval`/`class_eval`/…, `refine`) decline:
+    /// the port's syntax-only `call_self` cannot model those selves.
+    pub(crate) fn explicit_self_modelled_span(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+    ) -> Option<rigor_parse::Span> {
+        let Node::SelfExpr { span } = ast.get(receiver) else {
+            return None;
+        };
+        if matches!(self.call_self(ast, *span), crate::dead::CallSelf::Unmodelled) {
+            return None;
+        }
+        if self
+            .reach_index(ast)
+            .inside_self_rebinding_block_span(*span)
+        {
+            return None;
+        }
+        Some(*span)
+    }
+
+    /// An explicit `self.method` call resolves the same way as the implicit-
+    /// self spelling: the reference types `SelfNode` to `scope.self_type`, so
+    /// both spellings dispatch on the enclosing class/module. The port keeps
+    /// `self` untyped and shares the implicit-self answer here.
+    pub(crate) fn type_explicit_self_call(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        args: &[NodeId],
+        has_block: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let span = self.explicit_self_modelled_span(ast, receiver)?;
+        self.type_implicit_self_call(
+            ast, method, args, has_block, Some(span), env, interner, false,
+        )
+    }
+
     /// Implicit-self (`receiver: None`) dispatch entry — the shared home for
     /// receiverless Kernel folds (ADR-0038 inference-cluster spec). Returns
     /// `Some(ty)` when a fold applies, `None` to decline (the caller falls to
@@ -4691,49 +4736,6 @@ impl<'i> Typer<'i> {
     ///   (under-emit is safe; probe p07);
     /// - a splat / forwarding argument makes the positional arity (and thus
     ///   identity-vs-`Tuple`) statically unknown ⇒ decline (probe p08).
-    /// An explicit `self.method` call resolves the same way as the implicit-
-    /// self spelling: the reference types `SelfNode` to `scope.self_type`, so
-    /// both spellings dispatch on the enclosing class/module. The port keeps
-    /// `self` untyped and shares the implicit-self answer here. An unmodelled
-    /// `self` (file top level, an unmodelled receiver def) stays untyped: the
-    /// reference answers `Dynamic[top]` for `SelfNode` there, while an implicit
-    /// call falls back to `Object`.
-    pub(crate) fn explicit_self_modelled_span(
-        &self,
-        ast: &LoweredAst,
-        receiver: NodeId,
-    ) -> Option<rigor_parse::Span> {
-        let Node::SelfExpr { span } = ast.get(receiver) else {
-            return None;
-        };
-        if matches!(self.call_self(ast, *span), crate::dead::CallSelf::Unmodelled) {
-            return None;
-        }
-        if self
-            .reach_index(ast)
-            .inside_self_rebinding_block_span(*span)
-        {
-            return None;
-        }
-        Some(*span)
-    }
-
-    pub(crate) fn type_explicit_self_call(
-        &self,
-        ast: &LoweredAst,
-        receiver: NodeId,
-        method: &str,
-        args: &[NodeId],
-        has_block: bool,
-        env: &TypeEnv,
-        interner: &mut Interner,
-    ) -> Option<TypeId> {
-        let span = self.explicit_self_modelled_span(ast, receiver)?;
-        self.type_implicit_self_call(
-            ast, method, args, has_block, Some(span), env, interner, false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn type_implicit_self_call(
         &self,
