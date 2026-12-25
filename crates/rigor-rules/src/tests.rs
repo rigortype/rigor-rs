@@ -12399,6 +12399,59 @@ fn kernel_intrinsics_and_math_sqrt_fold_before_failed_build_1378() {
     assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
 }
 
+/// rigor-rs#1378 finding 9 (#1376 rows) and finding 7: `.class` on a
+/// receiver whose `Class` definition or member class failed stays truthy but
+/// declines dispatch; a retained alias to a failed class does the same for
+/// `nil?`.
+#[test]
+fn failed_class_dot_class_and_retained_alias_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let class_failed = "class Class\n  include NoSuchMod\nend\nclass Q\n  def tt: [T] (T, T) -> T\nend\n";
+    for (label, src) in [
+        ("class-to-s", &b"Q.new.tt(\"a\", 1).class.to_s.nope\n"[..]),
+        ("class-nilq", b"Q.new.tt(\"a\", 1).class.nil?.nope\n"),
+    ] {
+        let diags = call_diags(&format!("class-failed-{label}"), class_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let me_failed = "class Repo\n  include NoSuchMod\nend\nclass Q\n  def self.me: () -> (self | Repo)\nend\n";
+    let diags = call_diags("me-failed", me_failed, b"Q.me.class.to_s.nope\n");
+    assert!(diags.is_empty(), "me failed: got {diags:?}");
+
+    let alias_failed = "class String\n  include NoSuchMod\nend\ntype al = String\nclass Q\n  def al: () -> al\nend\n";
+    let diags = call_diags("alias-failed", alias_failed, b"Q.new.al.nil?.nope\n");
+    assert!(diags.is_empty(), "alias failed: got {diags:?}");
+
+    // Clean controls keep firing.
+    let clean_tt = "class Q\n  def tt: [T] (T, T) -> T\nend\n";
+    let diags = call_diags(
+        "clean-class-to-s",
+        clean_tt,
+        b"Q.new.tt(\"a\", 1).class.to_s.nope\n",
+    );
+    assert_eq!(diags.len(), 1, "clean class to_s: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+    let diags = call_diags(
+        "clean-class-nilq",
+        clean_tt,
+        b"Q.new.tt(\"a\", 1).class.nil?.nope\n",
+    );
+    assert_eq!(diags.len(), 1, "clean class nil?: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let clean_me = "class Repo\nend\nclass Q\n  def self.me: () -> (self | Repo)\nend\n";
+    let diags = call_diags("clean-me", clean_me, b"Q.me.class.to_s.nope\n");
+    assert_eq!(diags.len(), 1, "clean me: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+    let clean_alias = "type al = String\nclass Q\n  def al: () -> al\nend\n";
+    let diags = call_diags("clean-alias", clean_alias, b"Q.new.al.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "clean alias: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+}
+
 /// Analyze `src` against a project `sig/` made of several named files
 /// (for multi-file alias-duplication probes, rigor-rs#1381).
 fn run_with_project_sig_files(

@@ -1491,6 +1491,15 @@ impl<'i> Typer<'i> {
                     Type::Dynamic(_) | Type::Top | Type::Bottom
                 ))
         {
+            // rigor-rs#1378: when `Class`'s instance definition or a receiver
+            // member class failed, dispatch on the resulting `Class` object
+            // reads `Dynamic[top]` on the reference (`.class.to_s.nope` and
+            // `.class.nil?.nope` stay silent) while the value stays truthy.
+            if self.index.instance_receiver_failed("Class")
+                || self.receiver_type_build_failed(recv_ty, interner)
+            {
+                return self.intern_rbs_dispatchless_truthiness(true, interner);
+            }
             return self.intern_rbs_truthiness(true, interner);
         }
 
