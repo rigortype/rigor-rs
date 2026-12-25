@@ -981,6 +981,52 @@ fn alias_cycles_fail_definition_build() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1265 + #1292: a module's singleton-only alias cycle
+/// (`alias self.yy self.zz` / `alias self.zz self.yy`) fails only the
+/// module's singleton build; `include`, `prepend`, `extend` and a nested
+/// `include` link all keep the linking class buildable, so `C.zork` fires.
+#[test]
+fn singleton_alias_cycle_in_module_does_not_leak_through_links() {
+    let cases = [
+        (
+            "include",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nclass C\n  include M\nend\n",
+        ),
+        (
+            "prepend",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nclass C\n  prepend M\nend\n",
+        ),
+        (
+            "extend",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nclass C\n  extend M\nend\n",
+        ),
+        (
+            "nested_include",
+            "module M\n  alias self.yy self.zz\n  alias self.zz self.yy\nend\nmodule N\n  include M\nend\nclass C\n  include N\nend\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let (idx, dir) = load(&format!("singleton_alias_cycle_module_{tag}"), src);
+        assert!(
+            !idx.class_has_singleton_method("C", "zork"),
+            "{tag}: C singleton witness must fire"
+        );
+        assert!(
+            !idx.class_has_method("C", "zork"),
+            "{tag}: C instance witness must fire"
+        );
+        assert!(
+            idx.class_has_singleton_method("M", "zork"),
+            "{tag}: M singleton cycle must decline"
+        );
+        let facts = idx.definition_build_facts();
+        assert!(facts.unclassified.contains("M"), "{tag}: {facts:?}");
+        assert!(!facts.unclassified.contains("C"), "{tag}: {facts:?}");
+        assert!(!facts.failures.contains_key("C"), "{tag}: {facts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// rigor-rs#1279: an interface alias cycle is detected over the interface's
 /// own alias edges before resolving originals, so a name supplied by an
 /// included interface does not break it (`RecursiveAliasDefinitionError`).
@@ -1498,6 +1544,199 @@ fn interface_self_type_shared_memo_is_order_independent() {
     );
     assert!(idx.class_has_singleton_method("CA", "zork"));
     assert!(idx.class_has_singleton_method("CA", "b0"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1265: a singleton-only build failure (an unresolved `extend`, a
+/// duplicated `def self.x`) on a linked class/module must not leak through an
+/// `include` or module self-type link. The reference recurses only
+/// `instance_ancestors` / `build_instance` across those links, so the linking
+/// class still builds both sides and its absence witness fires.
+#[test]
+fn singleton_only_failure_does_not_leak_through_include_or_self_type_links() {
+    // Row 1: self-type link (`Audited : Record`, `Log include Audited`).
+    let (idx, dir) = load(
+        "singleton_extend_selftype",
+        "class Record\n  extend Gem::Naming\n  def save: () -> bool\nend\nmodule Audited : Record\n  def audit: () -> String\nend\nclass Log\n  include Audited\nend\n",
+    );
+    for q in ["Audited", "Log"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance witness must fire");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton witness must fire"
+        );
+    }
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    assert!(!facts.failures.contains_key("Audited"), "{facts:?}");
+    assert!(!facts.failures.contains_key("Log"), "{facts:?}");
+    let record = facts.failures.get("Record").expect("Record singleton failure");
+    assert_eq!(record.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(record.member, Some("Gem::Naming"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Row 2: `include` link (`BM extend Missing`, `C include BM`,
+    // `D extend BM`). Neither C nor D demands BM's singleton build.
+    let (idx, dir) = load(
+        "singleton_extend_include",
+        "module BM\n  extend Missing\nend\nclass C\n  include BM\nend\nclass D\n  extend BM\nend\n",
+    );
+    for q in ["C", "D"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance witness must fire");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton witness must fire"
+        );
+    }
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    assert!(!facts.failures.contains_key("C"), "{facts:?}");
+    assert!(!facts.failures.contains_key("D"), "{facts:?}");
+    let bm = facts.failures.get("BM").expect("BM singleton failure");
+    assert_eq!(bm.error_class, "RBS::NoMixinFoundError");
+    assert_eq!(bm.member, Some("Missing"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A duplicated `def self.a` is singleton-only too: the self-type target's
+    // includer and its subclass stay buildable.
+    let (idx, dir) = load(
+        "singleton_duplicate_selftype",
+        "class Bad\n  def self.a: () -> Integer\n  def self.a: () -> String\nend\nmodule Audited : Bad\n  def audit: () -> String\nend\nclass Log\n  include Audited\nend\nclass Sub < Log\n  def sub: () -> void\nend\n",
+    );
+    for q in ["Audited", "Log", "Sub"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: instance witness must fire");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton witness must fire"
+        );
+    }
+    // The target itself keeps its instance side; only its singleton declines.
+    assert!(!idx.class_has_method("Bad", "zork"), "Bad instance witness must fire");
+    assert!(
+        idx.class_has_singleton_method("Bad", "zork"),
+        "Bad singleton build must decline"
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["Audited", "Log", "Sub"] {
+        assert!(!facts.failures.contains_key(q), "{q}: {facts:?}");
+    }
+    let bad = facts.failures.get("Bad").expect("Bad singleton failure");
+    assert_eq!(bad.error_class, "RBS::DuplicatedMethodDefinitionError");
+    assert_eq!(bad.member, Some("::Bad.a"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1265 controls: the singleton-only failure still carries along the
+/// singleton superclass chain, fails the direct extender's singleton side,
+/// and an instance-side mixin failure still reaches includers and extenders.
+#[test]
+fn singleton_failure_controls_still_carry() {
+    // Must not change: a superclass link carries the singleton failure.
+    let (idx, dir) = load(
+        "singleton_extend_superclass_control",
+        "class BM\n  extend Missing\nend\nclass C < BM\nend\n",
+    );
+    assert!(!idx.class_has_method("C", "zork"), "C instance side still fires");
+    assert!(
+        idx.class_has_singleton_method("C", "zork"),
+        "C singleton side must decline through the superclass link"
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["BM", "C"] {
+        let f = facts.failures.get(q).unwrap_or_else(|| panic!("{q} failure"));
+        assert_eq!(f.error_class, "RBS::NoMixinFoundError", "{q}");
+        assert_eq!(f.member, Some("Missing"), "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: the direct extender's own singleton side still declines while
+    // its instance side fires.
+    let (idx, dir) = load(
+        "singleton_extend_direct_control",
+        "class D\n  extend Missing\nend\n",
+    );
+    assert!(!idx.class_has_method("D", "zork"), "D instance side still fires");
+    assert!(
+        idx.class_has_singleton_method("D", "zork"),
+        "D singleton side must decline"
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    assert_eq!(
+        facts.failures.get("D").map(|f| (f.error_class, f.member)),
+        Some(("RBS::NoMixinFoundError", Some("Missing")))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: an instance-side mixin failure still propagates through the
+    // include link to C (both sides) and through the extend link to D's
+    // singleton side only.
+    let (idx, dir) = load(
+        "instance_include_failure_control",
+        "module BM\n  include Missing\nend\nclass C\n  include BM\nend\nclass D\n  extend BM\nend\n",
+    );
+    for q in ["BM", "C"] {
+        assert!(idx.class_has_method(q, "zork"), "{q}: instance side must decline");
+        assert!(
+            idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton side must decline"
+        );
+    }
+    assert!(!idx.class_has_method("D", "zork"), "D instance side still fires");
+    assert!(
+        idx.class_has_singleton_method("D", "zork"),
+        "D singleton side must decline through the extended module's instance failure"
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["BM", "C", "D"] {
+        assert_eq!(
+            facts.failures.get(q).map(|f| f.error_class),
+            Some("RBS::NoMixinFoundError"),
+            "{q}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1265 x rigor-rs#1320: a reopened core class whose instance build
+/// fails on an unresolved member type (`NoTypeFoundError`, raised while the
+/// definition is built) and whose singleton build fails on an unresolved
+/// `extend` reports the smaller of the two sides' tuples — the reference names
+/// `NoMixinFoundError on Aa`, for the class and for a subclass.
+#[test]
+fn unresolved_member_type_does_not_preempt_singleton_failure() {
+    let (idx, dir) = load(
+        "notype_instance_extend_singleton",
+        "class String\n  def shout: () -> Missing\n  extend Aa\nend\nclass Sub < String\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["String", "Sub"] {
+        assert_eq!(
+            facts.failures.get(q).map(|f| (f.error_class, f.member)),
+            Some(("RBS::NoMixinFoundError", Some("Aa"))),
+            "{q}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: with no singleton-side failure the instance tuple is reported.
+    let (idx, dir) = load(
+        "notype_instance_only",
+        "class String\n  def shout: () -> Missing\nend\nclass Sub < String\nend\n",
+    );
+    let facts = idx.definition_build_facts();
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    for q in ["String", "Sub"] {
+        assert_eq!(
+            facts.failures.get(q).map(|f| (f.error_class, f.member)),
+            Some(("RBS::NoTypeFoundError", Some("Missing"))),
+            "{q}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
