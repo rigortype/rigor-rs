@@ -28,10 +28,14 @@ submodule rather than tracked against a drifting local checkout.
 > FPs in 3 fixtures and **0 sweep FPs** (1925 / 2355 matched, 430 gaps): the
 > per-member shape read (#3328, which retracts the port's #770 / #863
 > envelope) and the unspelled mutation (#3347). The fragment probe found five
-> more families the sweep cannot see — #3477, #3384, #3256, #3446, #3264 —
-> all closed, three as ports and #3347 / #3264 (and the undecided half of
-> #3446) as declines. Each has a fixture with must-still-fire controls
-> (193–201). See the [note](docs/notes/20261225-repin-v049.md).
+> more families the sweep cannot see: #3477, #3384, #3256, #3446, #3264.
+> #3328, #3477, #3384, #3256 and the decided half of #3446 are ports;
+> **#3347, #3264 and the undecided half of #3446 are declines**, which skip
+> rows the reference still reports, and **false positives remain** where an
+> exhaustive `case` subject is typed by project `sig/`. The first cut of two
+> declines was too wide and only the review's probes showed it: the sweep
+> loses no row to any of them. Fixtures 193–202 hold the controls. See the
+> [note](docs/notes/20261225-repin-v049.md).
 
 > **`v0.4.7 → v0.4.8` (2026-11-15): 1,504 commits, the largest delta yet — WIP.**
 > `core_overlay/bigdecimal.rbs` is new (#2969), `resolv.rbs` gained `singleton(T)`
