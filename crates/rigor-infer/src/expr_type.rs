@@ -1307,8 +1307,15 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
+        let shape_read = self.shape_key_read("[]", &[arg], ast, env, interner);
         let mut parts = Vec::with_capacity(members.len());
         for &m in &members {
+            if shape_read {
+                if let Some(ty) = self.shape_member_read("[]", &[arg], m, ast, env, interner) {
+                    parts.push(ty);
+                    continue;
+                }
+            }
             parts.push(self.union_index_read_member(
                 ast,
                 arg,
@@ -1319,6 +1326,140 @@ impl<'i> Typer<'i> {
             )?);
         }
         Some(self.union_members(parts, interner))
+    }
+
+    /// `RbsDispatch.shape_key_read?` (upstream #3328 / #3320): the union
+    /// read whose `Tuple` / `HashShape` members are each offered to the
+    /// shape tier before their `Hash[K, V]` / `Array[E]` projection. The key
+    /// position — the first argument of `[]` / `fetch` — must be a
+    /// value-pinned `Constant` or a union of them; `first` / `last` always
+    /// qualify. Upstream's third arm, `dig` with every argument literal, is
+    /// asked as `[]` by `union_element_read`'s one-key `dig`.
+    fn shape_key_read(
+        &self,
+        method: &str,
+        args: &[NodeId],
+        ast: &LoweredAst,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> bool {
+        match method {
+            "first" | "last" => true,
+            "[]" | "fetch" => {
+                let Some(&first) = args.first() else {
+                    return false;
+                };
+                let arg_ty = self.type_of(ast, first, env, interner);
+                match interner.get(arg_ty) {
+                    Type::Constant(_) => true,
+                    Type::Union(members) => members
+                        .iter()
+                        .all(|&m| matches!(interner.get(m), Type::Constant(_))),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `RbsDispatch.shape_member_read` (upstream #3328): one union member's
+    /// own `ShapeDispatch` answer on a literal key read — what that member
+    /// answers as the lone receiver. `None` when the member is not a shape
+    /// carrier or the shape tier declines; the caller then keeps the
+    /// member's erased projection answer.
+    ///
+    /// - `Tuple`: `first` / `last` (no argument) read the end element
+    ///   (`Constant[nil]` when empty); `[]` / `fetch` with one in-bounds
+    ///   `Constant` Integer read that slot (`tuple_single_index`). An
+    ///   out-of-range or non-Integer key declines.
+    /// - `HashShape` (`[]` / `fetch` only — `first` / `last` are not key
+    ///   reads there): `hash_lookup` over `hash_dig_step`. Literal keys the
+    ///   shape all declares (or a single literal key) answer the union of
+    ///   their `static_key_step`s; any other key on a closed non-empty shape
+    ///   answers every value plus `nil`; an open or empty shape declines.
+    ///   `fetch` additionally declines unless every key is literal and none
+    ///   can miss.
+    fn shape_member_read(
+        &self,
+        method: &str,
+        args: &[NodeId],
+        member: TypeId,
+        ast: &LoweredAst,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match interner.get(member).clone() {
+            Type::Tuple(elems) => match (method, args.len()) {
+                ("first", 0) => Some(
+                    elems
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| interner.intern(Type::Constant(Scalar::Nil))),
+                ),
+                ("last", 0) => Some(
+                    elems
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| interner.intern(Type::Constant(Scalar::Nil))),
+                ),
+                ("[]" | "fetch", 1) => {
+                    let idx_ty = self.type_of(ast, args[0], env, interner);
+                    let Type::Constant(Scalar::Int(i)) = interner.get(idx_ty) else {
+                        return None;
+                    };
+                    let (i, len) = (*i, elems.len() as i64);
+                    let real = if i < 0 { len + i } else { i };
+                    (0..len).contains(&real).then(|| elems[real as usize])
+                }
+                _ => None,
+            },
+            Type::HashShape(members, open) if matches!(method, "[]" | "fetch") && args.len() == 1 => {
+                let arg_ty = self.type_of(ast, args[0], env, interner);
+                // `literal_keys`: one per `Constant`, one per member of a
+                // union of them — `None` when any is not a shape key.
+                let arg_members: Vec<TypeId> = match interner.get(arg_ty) {
+                    Type::Union(ms) => ms.clone(),
+                    _ => vec![arg_ty],
+                };
+                let keys: Option<Vec<ShapeKey>> = arg_members
+                    .iter()
+                    .map(|&m| match interner.get(m) {
+                        Type::Constant(s) => scalar_to_shape_key(s),
+                        _ => None,
+                    })
+                    .collect();
+                let declared = |key: &ShapeKey| members.iter().any(|m| &m.key == key);
+                let step = match &keys {
+                    Some(keys) if keys.len() == 1 || keys.iter().all(declared) => {
+                        let steps: Vec<TypeId> = keys
+                            .iter()
+                            .map(|key| self.hash_read_step(&members, open, key, interner))
+                            .collect();
+                        self.union_members(steps, interner)
+                    }
+                    _ if open || members.is_empty() => return None,
+                    _ => {
+                        let mut values: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                        values.push(interner.intern(Type::Constant(Scalar::Nil)));
+                        self.union_members(values, interner)
+                    }
+                };
+                if method == "fetch" {
+                    let keys = keys?;
+                    let can_miss = keys.iter().any(|key| {
+                        match members.iter().find(|m| &m.key == key) {
+                            Some(m) => m.optional,
+                            None => !open,
+                        }
+                    });
+                    if can_miss {
+                        return None;
+                    }
+                }
+                Some(step)
+            }
+            _ => None,
+        }
     }
 
     /// One union member's `[]` answer. A value-pinned String member keeps
@@ -1516,6 +1657,40 @@ impl<'i> Typer<'i> {
             return Some(rigor_types::Algebra::join(interner, t, f));
         }
 
+        // Upstream #3328 — `dig` with one literal key: every member must be
+        // a shape that answers the step itself (`tuple_dig_step` /
+        // `hash_dig_step`; an out-of-range Tuple index is `Constant[nil]`).
+        // A member left to the projection answers `Array#dig` / `Hash#dig`'s
+        // `untyped`, which makes the whole read `Dynamic` — the decline.
+        // Longer chains decline too (the port does not chain per member).
+        if method == "dig" && args.len() == 1 {
+            if !self.shape_key_read("[]", args, ast, env, interner) {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(members.len());
+            for &m in &members {
+                let part = match interner.get(m).clone() {
+                    Type::Tuple(elems) => {
+                        let idx_ty = self.type_of(ast, args[0], env, interner);
+                        let Type::Constant(Scalar::Int(i)) = interner.get(idx_ty) else {
+                            return None;
+                        };
+                        let (i, len) = (*i, elems.len() as i64);
+                        let real = if i < 0 { len + i } else { i };
+                        if (0..len).contains(&real) {
+                            elems[real as usize]
+                        } else {
+                            interner.intern(Type::Constant(Scalar::Nil))
+                        }
+                    }
+                    Type::HashShape(..) => self.shape_member_read("[]", args, m, ast, env, interner)?,
+                    _ => return None,
+                };
+                parts.push(part);
+            }
+            return Some(self.union_members(parts, interner));
+        }
+
         let array_only = match (method, args.len()) {
             ("first" | "last" | "sample" | "min" | "max", 0) | ("at" | "slice", 1) => true,
             ("fetch", 1 | 2) => false,
@@ -1534,8 +1709,17 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
+        // Upstream #3328: on a literal key read each shape member answers
+        // for itself first; the erased projection is the fallback.
+        let shape_read = self.shape_key_read(method, args, ast, env, interner);
         let mut parts = Vec::with_capacity(members.len() + 1);
         for &m in &members {
+            if shape_read {
+                if let Some(ty) = self.shape_member_read(method, args, m, ast, env, interner) {
+                    parts.push(ty);
+                    continue;
+                }
+            }
             parts.push(self.index_read_member_envelope(method, m, interner)?);
         }
         if method == "fetch" && args.len() == 2 {

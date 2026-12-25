@@ -6,8 +6,8 @@
 
 # Array-only reads: every member a Tuple / Array.
 a1 = c ? [1] : [2, 3]
-a1.first.zzz                 # for 1 | 2 | 3
-a1.last.zzz                  # for 1 | 2 | 3
+a1.first.zzz                 # for 1 | 2 — v0.4.9 (#3328): each Tuple reads its own end
+a1.last.zzz                  # for 1 | 3 — v0.4.9 (#3328)
 a1.at(0).zzz                 # for 1 | 2 | 3
 a1.sample.zzz                # for 1 | 2 | 3
 a1.min.zzz                   # for 1 | 2 | 3
@@ -39,7 +39,7 @@ h5.fetch(0, 2).zzz           # for 1 | 2
 a6 = c ? [[1]] : [[2]]
 a6.first.first.zzz           # for 1 | 2
 x6 = (c ? [1, "s"] : [2]).last
-x6.zzz                       # for "s" | 1 | 2
+x6.zzz                       # for "s" | 2 — v0.4.9 (#3328)
 a2&.first.zzz                # for 1 | 2 — nil-free receiver, plain dispatch
 
 a7 = c ? [1] : ARGV
@@ -48,7 +48,7 @@ a7.first.zzz                 # for 1 | String — Array nominal member
 # A non-scalar-literal hash key still contributes the generic Hash member's
 # value arm, and a scalar non-verbatim member dispatches its own RBS `[]`.
 r13 = c ? { (0..1) => 1 } : { b: 2 }
-r13[0..1].zzz                # for 1 | 2
+r13[0..1].zzz                # silent — v0.4.9: { b: 2 } reads 2 | nil for a key it cannot hold
 u14 = c ? [1] : 2
 u14[0].zzz                   # for 1 | Integer
 
@@ -64,7 +64,7 @@ a8.first(1).zzz              # silent both sides
 a8.min(2).zzz                # silent both sides
 a8.slice(0, 1).zzz           # silent both sides
 a8.slice(0..1).zzz           # silent both sides — Range overload, as `[]`
-a8.dig(0).zzz                # silent both sides — `dig` answers untyped
+a8.dig(0).zzz                # for 1 | 2 — v0.4.9 (#3328): each Tuple answers its own slot
 a8.fetch(*ARGV).zzz          # silent both sides — splat hides the arity
 a8.fetch(0, nil).zzz         # silent both sides — nil joins
 

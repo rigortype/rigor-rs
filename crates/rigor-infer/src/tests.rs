@@ -2925,9 +2925,7 @@ fn open_shape_declared_key_also_types_bool_and_union_shapes_answer_rbs_bool() {
     assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f));
 
     // Even when EVERY closed member declares the key, the union answer is the
-    // erased RBS `bool`, not memberwise `true | true`. `dig` has no union
-    // envelope in the port today and declines rather than unioning the exact
-    // member values (`1 | 2` was a port-only diagnostic carrier).
+    // erased RBS `bool`, not memberwise `true | true`.
     let two = i.intern(Type::Constant(Scalar::Int(2)));
     let other_member = ShapeMember {
         key: ShapeKey::Sym("a".into()),
@@ -2948,9 +2946,13 @@ fn open_shape_declared_key_also_types_bool_and_union_shapes_answer_rbs_bool() {
     let dig_ast = lower_src(b"h = nil\nv = h.dig(:a)\n");
     let dig_call = find_call(&dig_ast, "dig");
     let dig_ty = typer.type_of(&dig_ast, dig_call, &env, &mut i);
-    assert!(
-        matches!(i.get(dig_ty), Type::Dynamic(_)),
-        "union dig must decline, got {:?}",
+    // Upstream #3328 (v0.4.9): on a literal key each shape member answers
+    // `dig` for itself, so `({a: 1} | {a: 2}).dig(:a)` is `1 | 2`.
+    let one = i.intern(Type::Constant(Scalar::Int(1)));
+    assert_eq!(
+        dig_ty,
+        rigor_types::Algebra::union(&mut i, &[one, two]),
+        "union dig reads each shape member, got {:?}",
         i.get(dig_ty)
     );
 }
