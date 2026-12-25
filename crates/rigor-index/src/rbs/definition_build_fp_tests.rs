@@ -135,6 +135,107 @@ fn recursive_module_alias_include_declines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1385 section 3: a generic interface self-type with missing or
+/// surplus arguments fails the module and its includer on the reference
+/// (`InvalidTypeApplicationError`), including the singleton arity row.
+#[test]
+fn generic_interface_self_type_wrong_arity_declines() {
+    let (idx, dir) = load_one(
+        "s3_interface_self_type_arity",
+        "interface _G[T]\n  def q: () -> T\nend\n\
+         module A2 : _G\n  def self.y: () -> String\nend\n\
+         class C2\n  include A2\n  def i: () -> String\nend\n",
+    );
+    for q in ["A2", "C2"] {
+        assert!(idx.class_has_method(q, "zork"), "{q}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton must decline"
+        );
+    }
+    assert_eq!(idx.singleton_method_return("A2", "y"), None);
+    assert_eq!(idx.singleton_method_arity("A2", "y"), None);
+    assert_eq!(idx.method_return("C2", "i"), None);
+    assert_eq!(idx.method_arity("C2", "i"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Controls: the right argument count, and arguments filled in through
+    // type-parameter defaults, stay buildable and witness absence.
+    let (idx, dir) = load_one(
+        "s3_interface_self_type_controls",
+        "interface _G[T]\n  def q: () -> T\nend\n\
+         interface _D[T, U = String]\n  def d: () -> U\nend\n\
+         module A : _G[Integer]\n  def self.y: () -> String\nend\n\
+         module D1 : _D[Integer]\n  def self.y: () -> String\nend\n\
+         module D2 : _D[Integer, Symbol]\n  def self.y: () -> String\nend\n\
+         module D0 : _D\n  def self.y: () -> String\nend\n\
+         module D3 : _D[Integer, Symbol, String]\n  def self.y: () -> String\nend\n",
+    );
+    for q in ["A", "D1", "D2"] {
+        assert!(!idx.class_has_singleton_method(q, "zork"), "{q}");
+        assert_eq!(idx.singleton_method_return(q, "y"), Some("String"), "{q}");
+        assert_eq!(idx.singleton_method_arity(q, "y"), Some((0, Some(0))), "{q}");
+    }
+    for q in ["D0", "D3"] {
+        assert!(idx.class_has_singleton_method(q, "zork"), "{q}");
+        assert_eq!(idx.singleton_method_return(q, "y"), None, "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Nested namespace, module-alias path, and declarations split across two
+    // files in either order.
+    let (idx, dir) = load_one(
+        "s3_interface_self_type_nested",
+        "module N\n  interface _G[T]\n    def q: () -> T\n  end\n\
+         module A : _G\n    def self.y: () -> String\n  end\n\
+         module B : _G[Integer]\n    def self.y: () -> String\n  end\n\
+         module M = N\n\
+         module C : M::_G\n    def self.y: () -> String\n  end\nend\n",
+    );
+    for q in ["N::A", "N::C"] {
+        assert_eq!(idx.singleton_method_return(q, "y"), None, "{q}");
+        assert_eq!(idx.singleton_method_arity(q, "y"), None, "{q}");
+    }
+    assert_eq!(idx.singleton_method_return("N::B", "y"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (tag, files) in [
+        (
+            "s3_split_interface_first",
+            [
+                ("a.rbs", "interface _G[T]\n  def q: () -> T\nend\n"),
+                ("b.rbs", "module A : _G\n  def self.y: () -> String\nend\n"),
+            ],
+        ),
+        (
+            "s3_split_module_first",
+            [
+                ("a.rbs", "module A : _G\n  def self.y: () -> String\nend\n"),
+                ("b.rbs", "interface _G[T]\n  def q: () -> T\nend\n"),
+            ],
+        ),
+    ] {
+        let (idx, dir) = load(tag, &files);
+        assert_eq!(idx.singleton_method_return("A", "y"), None, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// rigor-rs#1385 section 3 control: an interface `include` with the wrong
+/// argument count is normalized by RBS without `InvalidTypeApplicationError`,
+/// so the class still builds and fires.
+#[test]
+fn interface_mixin_arity_controls_stay_buildable() {
+    let (idx, dir) = load_one(
+        "s3_interface_mixin_arity",
+        "interface _G[T]\n  def q: () -> T\nend\n\
+         class C\n  include _G\n  def i: () -> String\nend\n",
+    );
+    assert_eq!(idx.method_return("C", "i"), Some("String"));
+    assert!(!idx.class_has_method("C", "zork"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1385 section 2(a) controls: a direct self-include keeps its
 /// reconstructed `RecursiveAncestorError` row; repeated and diamond includes
 /// (including through an alias) are not cycles and stay buildable.

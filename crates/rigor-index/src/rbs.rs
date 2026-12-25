@@ -11842,6 +11842,10 @@ struct RawInterface {
     own_methods: Vec<&'static str>,
     includes: Vec<(&'static str, Vec<&'static str>)>,
     aliases: Vec<(&'static str, &'static str)>,
+    /// rigor-rs#1385: declared type-parameter count and required (no-default)
+    /// count, for `InvalidTypeApplicationError.check2!` on a module self-type.
+    decl_type_params: usize,
+    type_param_required: usize,
     /// Own method/alias signatures, merged over included interfaces during
     /// flattening.
     members: InterfaceMembers,
@@ -12880,9 +12884,23 @@ impl Builder {
             let Some(target) = self.resolve_header_ref(app.written, &app.ctx) else {
                 continue;
             };
-            let Some(entry) = self.qualified.get(target) else { continue };
-            let [max] = entry.decl_type_params[..] else { continue };
-            let min = entry.type_param_required.unwrap_or(max).min(max);
+            let (min, max) = if let Some(entry) = self.qualified.get(target) {
+                let [max] = entry.decl_type_params[..] else { continue };
+                (entry.type_param_required.unwrap_or(max).min(max), max)
+            } else if let Some(raw) = self.interface_raw.get(target) {
+                // rigor-rs#1385 section 3: `AncestorBuilder#one_instance_ancestors`
+                // validates every module self-type's argument count with
+                // `InvalidTypeApplicationError.check2!` (interfaces included).
+                // Interface `include`/`extend`/`prepend` clauses are normalized
+                // without that check, so only the self-type kind applies here.
+                if app.kind != TypeAppKind::SelfType {
+                    continue;
+                }
+                let max = raw.decl_type_params;
+                (raw.type_param_required.min(max), max)
+            } else {
+                continue;
+            };
             if app.argc < min || app.argc > max {
                 out.push((app.qual, app.kind == TypeAppKind::Extend));
                 unsupported.insert(app.qual);
@@ -14743,6 +14761,8 @@ impl Builder {
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
         let mut raw = RawInterface::default();
+        raw.decl_type_params = i.type_params().iter().count();
+        raw.type_param_required = required_type_params(i.type_params());
         raw.members.member_ctxs.push(child_enclosing.clone());
         raw.members.project = ctx.is_some();
         for member in i.members().iter() {
