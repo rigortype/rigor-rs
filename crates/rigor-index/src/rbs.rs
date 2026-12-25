@@ -12256,6 +12256,10 @@ struct RawInterface {
     own_methods: Vec<&'static str>,
     includes: Vec<(&'static str, Vec<&'static str>)>,
     aliases: Vec<(&'static str, &'static str)>,
+    /// rigor-rs#1385: declared type-parameter count and required (no-default)
+    /// count, for `InvalidTypeApplicationError.check2!` on a module self-type.
+    decl_type_params: usize,
+    type_param_required: usize,
     /// Own method/alias signatures, merged over included interfaces during
     /// flattening.
     members: InterfaceMembers,
@@ -13176,14 +13180,159 @@ impl Builder {
             }
         }
 
+        // rigor-rs#1385 section 4(a): a class whose superclass resolves to a
+        // module fails both builds (`AncestorBuilder#one_instance_ancestors`
+        // calls `InheritModuleError.check!`). The exact row is already
+        // reconstructed by `compute_definition_build_facts` for direct module
+        // superclasses, so only mark the entry unbuildable here; descendants
+        // and self-typed modules inherit through the health links.
+        for (&qual, entry) in &self.qualified {
+            if entry.is_module {
+                continue;
+            }
+            let Some((w, ctx)) = &entry.superclass_written else { continue };
+            let Some(t) = self.resolve_header_ref(w, ctx) else { continue };
+            if self.qualified.get(t).is_some_and(|e| e.is_module) {
+                out.push((qual, false));
+            }
+        }
+
+        // rigor-rs#1385 section 2(a): recursive instance ancestors written
+        // through a class/module alias (`module M1; include L0; end;
+        // module L0 = M1`, mutual includes, superclass cycles). RBS's
+        // `AncestorBuilder#instance_ancestors` normalizes each header name
+        // through the alias table and raises `RecursiveAncestorError` on a
+        // back edge. `compute_definition_build_facts` already reconstructs
+        // the direct form from the written links, but its CoreData walk does
+        // not carry the alias table, so mark alias-involving cycles here.
+        // Repeated/diamond links are not back edges and stay buildable; a
+        // cycle with no alias edge is left to the existing facts path (its
+        // exact warning row must not move).
+        {
+            let mut graph: HashMap<&'static str, Vec<(&'static str, bool)>> =
+                HashMap::with_capacity(self.qualified.len());
+            for (&qual, entry) in &self.qualified {
+                let mut edges: Vec<(&'static str, bool)> = Vec::new();
+                for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                    let Some(t) = self.resolve_header_ref(w, ctx) else { continue };
+                    if !self.qualified.get(t).is_some_and(|e| e.is_module) {
+                        continue;
+                    }
+                    let alias_used = self.resolve_type_name_rbs(w, ctx) != Some(t);
+                    edges.push((t, alias_used));
+                }
+                if !entry.is_module {
+                    if qual != "BasicObject" {
+                        if let Some((w, ctx)) = &entry.superclass_written {
+                            if let Some(t) = self.resolve_header_ref(w, ctx) {
+                                if self.qualified.get(t).is_some_and(|e| !e.is_module) {
+                                    let alias_used =
+                                        self.resolve_type_name_rbs(w, ctx) != Some(t);
+                                    edges.push((t, alias_used));
+                                }
+                            }
+                        } else if let Some((&object, _)) =
+                            self.qualified.get_key_value("Object")
+                        {
+                            edges.push((object, false));
+                        }
+                    }
+                } else if entry.self_types_written.is_empty() {
+                    if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                        edges.push((object, false));
+                    }
+                } else {
+                    for (w, ctx) in &entry.self_types_written {
+                        let leaf = w.rsplit("::").next().unwrap_or(w);
+                        if leaf.starts_with('_') {
+                            continue;
+                        }
+                        let Some(t) = self.resolve_header_ref(w, ctx) else { continue };
+                        if !self.qualified.contains_key(t) {
+                            continue;
+                        }
+                        let alias_used = self.resolve_type_name_rbs(w, ctx) != Some(t);
+                        edges.push((t, alias_used));
+                    }
+                }
+                graph.insert(qual, edges);
+            }
+            fn visit_cycle(
+                node: &'static str,
+                incoming_alias: bool,
+                graph: &HashMap<&'static str, Vec<(&'static str, bool)>>,
+                state: &mut HashMap<&'static str, u8>,
+                stack: &mut Vec<(&'static str, bool)>,
+                failed: &mut HashSet<&'static str>,
+            ) {
+                match state.get(node).copied().unwrap_or(0) {
+                    2 => return,
+                    1 => {
+                        if let Some(pos) = stack.iter().rposition(|&(n, _)| n == node) {
+                            let alias_in_cycle = incoming_alias
+                                || stack[pos + 1..].iter().any(|&(_, alias)| alias);
+                            if alias_in_cycle {
+                                for &(n, _) in &stack[pos..] {
+                                    failed.insert(n);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                state.insert(node, 1);
+                stack.push((node, incoming_alias));
+                if let Some(edges) = graph.get(node) {
+                    for &(to, alias_used) in edges {
+                        visit_cycle(to, alias_used, graph, state, stack, failed);
+                    }
+                }
+                stack.pop();
+                state.insert(node, 2);
+            }
+            let mut state: HashMap<&'static str, u8> = HashMap::new();
+            let mut stack: Vec<(&'static str, bool)> = Vec::new();
+            let mut cycle_failed: HashSet<&'static str> = HashSet::new();
+            let mut keys: Vec<&'static str> = graph.keys().copied().collect();
+            keys.sort_unstable();
+            for key in keys {
+                visit_cycle(
+                    key,
+                    false,
+                    &graph,
+                    &mut state,
+                    &mut stack,
+                    &mut cycle_failed,
+                );
+            }
+            for qual in cycle_failed {
+                out.push((qual, false));
+            }
+        }
+
         // Invalid type application.
         for app in &tracking.type_apps {
             let Some(target) = self.resolve_header_ref(app.written, &app.ctx) else {
                 continue;
             };
-            let Some(entry) = self.qualified.get(target) else { continue };
-            let [max] = entry.decl_type_params[..] else { continue };
-            let min = entry.type_param_required.unwrap_or(max).min(max);
+            let (min, max) = if let Some(entry) = self.qualified.get(target) {
+                let [max] = entry.decl_type_params[..] else { continue };
+                (entry.type_param_required.unwrap_or(max).min(max), max)
+            } else if let Some(raw) = self.interface_raw.get(target) {
+                // rigor-rs#1385 section 3: `AncestorBuilder#one_instance_ancestors`
+                // validates every module self-type's argument count with
+                // `InvalidTypeApplicationError.check2!` (interfaces included).
+                // Interface `include`/`extend`/`prepend` clauses are normalized
+                // without that check, so only the self-type kind applies here.
+                if app.kind != TypeAppKind::SelfType {
+                    continue;
+                }
+                let max = raw.decl_type_params;
+                (raw.type_param_required.min(max), max)
+            } else {
+                continue;
+            };
             if app.argc < min || app.argc > max {
                 let singleton = app.kind == TypeAppKind::Extend;
                 out.push((app.qual, singleton));
@@ -13242,6 +13391,45 @@ impl Builder {
         // own definition fails to build (unknown alias original, alias cycle,
         // unresolvable/cyclic include) fails the module too.
         let mut interface_memo = InterfaceMemo::default();
+        // rigor-rs#1385 section 4(b): a class/module that mixes in an interface
+        // whose own definition fails (`build_interface` raises on an unknown
+        // alias original, alias cycle or cyclic include) fails its definition
+        // build with it — an `include`/`prepend` takes the instance side,
+        // `extend` the singleton side. Resolve the written interface through
+        // the lexical/alias resolver (never a leaf fallback), so same-leaf
+        // interfaces in another namespace cannot supply an alias original.
+        let header_interface = |w: &str, ctx: &[&'static str]| -> Option<&'static str> {
+            let t = self.resolve_header_ref(w, ctx)?;
+            if self.qualified.contains_key(t) {
+                return None;
+            }
+            let leaf = t.rsplit("::").next().unwrap_or(t);
+            (leaf.starts_with('_') || self.interface_raw.contains_key(t)).then_some(t)
+        };
+        for (&qual, entry) in &self.qualified {
+            let mut instance_failed = false;
+            let mut singleton_failed = false;
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                if let Some(t) = header_interface(w, ctx) {
+                    if self.flatten_interface_methods(t, &mut interface_memo).is_none() {
+                        instance_failed = true;
+                    }
+                }
+            }
+            for (w, ctx) in &entry.extends_written {
+                if let Some(t) = header_interface(w, ctx) {
+                    if self.flatten_interface_methods(t, &mut interface_memo).is_none() {
+                        singleton_failed = true;
+                    }
+                }
+            }
+            if instance_failed {
+                out.push((qual, false));
+            }
+            if singleton_failed {
+                out.push((qual, true));
+            }
+        }
         for (&qual, entry) in &self.qualified {
             if !entry.is_module {
                 continue;
@@ -13436,7 +13624,28 @@ impl Builder {
         tracking: &DefinitionTracking,
         interface_memo: &mut InterfaceMemo,
     ) -> (HashSet<&'static str>, HashSet<&'static str>) {
-        if tracking.alias_decls.is_empty() {
+        // rigor-rs#1385: a project-declared class/module with an
+        // overloading-only instance method is a source of failures even with
+        // no project alias and no written self-type: an overload-only method
+        // on `Object` (whose original is only in `BasicObject`) fails every
+        // module's implicit `Object` self-type pre-import, and the same
+        // failure reaches an explicit `: Object` or a module alias include.
+        let unresolved_overload_owners: HashSet<&'static str> = tracking
+            .invalid_overload_keys
+            .iter()
+            .map(|&(qual, _, _)| qual)
+            .collect();
+        let project_overload_entries: Vec<&'static str> = self
+            .qualified
+            .iter()
+            .filter(|(q, e)| {
+                !e.overload_only_instance.is_empty()
+                    && tracking.decl_first_file.contains_key(*q)
+                    && !unresolved_overload_owners.contains(*q)
+            })
+            .map(|(&q, _)| q)
+            .collect();
+        if tracking.alias_decls.is_empty() && project_overload_entries.is_empty() {
             // With no project alias, the only reason to run the self-type
             // pre-import simulation is a written self-type whose target
             // carries an alias or overloading-only method (`module A :
@@ -13527,6 +13736,7 @@ impl Builder {
             .filter(|&&(_, _, _, singleton)| !singleton)
             .map(|&(qual, _, _, _)| qual)
             .chain(tracking.selftype_clauses.keys().copied())
+            .chain(project_overload_entries.iter().copied())
             .collect();
         for &q in &queue {
             affected_instance.insert(q);
@@ -15028,7 +15238,11 @@ impl Builder {
         let child_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
-        let mut raw = RawInterface::default();
+        let mut raw = RawInterface {
+            decl_type_params: i.type_params().iter().count(),
+            type_param_required: required_type_params(i.type_params()),
+            ..Default::default()
+        };
         raw.members.member_ctxs.push(child_enclosing.clone());
         raw.members.project = ctx.is_some();
         for member in i.members().iter() {
@@ -19528,6 +19742,12 @@ mod overloading_reopen_tests;
 /// type-application and unknown-alias definition-build failures.
 #[cfg(test)]
 mod structural_failure_tests;
+
+/// rigor-rs#1385: definition-build false positives (implicit `Object`
+/// overload-only methods, recursive module-alias ancestors, generic interface
+/// self-type arity, module superclasses, namespace leaf collisions).
+#[cfg(test)]
+mod definition_build_fp_tests;
 
 /// Issue #168: project `sig/` `use` directives, the `resolve-type-names`
 /// magic comment, and missing-referenced-type stubs — the acceptance rows a
