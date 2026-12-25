@@ -726,6 +726,11 @@ pub(crate) fn duplicate_hash_key_diagnostics(
 /// `FRAME_BARRIER_CALL_NAMES`.
 const FRAME_BARRIER_CALL_NAMES: &[&str] = &["lambda", "define_method"];
 
+/// The reflective spellings that reach `define_method` by a literal name
+/// (`send(:define_method, :w) { … }`), on any receiver (upstream #3477,
+/// reference `REFLECTIVE_SEND_CALL_NAMES`). A computed name is not read.
+const REFLECTIVE_SEND_CALL_NAMES: &[&str] = &["send", "__send__", "public_send"];
+
 /// Emit `flow.return-in-ensure` for every explicit `return` lexically inside an
 /// `ensure` clause body. Dispatches on every `BeginRescue` carrying a non-empty
 /// `ensure_body` and gathers returns from it with a frame-aware envelope.
@@ -796,9 +801,19 @@ fn gather_returns_in_ensure(
         // the block opens a new one. Every other call (incl. `proc`, plain blocks)
         // is fully descended.
         Node::Call { receiver, method, args, block_body, .. } => {
-            let is_barrier = receiver.is_none()
-                && FRAME_BARRIER_CALL_NAMES.contains(&method.as_str())
-                && !block_body.is_empty();
+            // `reflective_define_method_call?`: the first argument is a
+            // literal Symbol or String naming `define_method`.
+            let reflective = REFLECTIVE_SEND_CALL_NAMES.contains(&method.as_str())
+                && args.first().is_some_and(|&first| {
+                    matches!(
+                        ast.get(first),
+                        Node::SymbolLit { value, .. } | Node::StringLit { value, .. }
+                            if value == "define_method"
+                    )
+                });
+            let is_barrier = !block_body.is_empty()
+                && ((receiver.is_none() && FRAME_BARRIER_CALL_NAMES.contains(&method.as_str()))
+                    || reflective);
             if let Some(r) = receiver {
                 gather_returns_in_ensure(ast, *r, key_span, out);
             }

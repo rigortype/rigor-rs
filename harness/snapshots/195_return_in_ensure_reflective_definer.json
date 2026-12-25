@@ -1,0 +1,40 @@
+{
+  "fixture": "harness/corpus/195_return_in_ensure_reflective_definer.rb",
+  "diagnostics": [
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 20,
+      "column": 22,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    },
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 21,
+      "column": 23,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    },
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 22,
+      "column": 16,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    },
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 23,
+      "column": 12,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    },
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 25,
+      "column": 5,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    }
+  ]
+}
