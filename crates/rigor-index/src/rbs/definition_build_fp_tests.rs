@@ -344,6 +344,65 @@ fn module_superclass_self_type_alias_nested_and_split() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1385 section 4(b): a same-leaf interface in another namespace
+/// must not supply the alias original of the interface actually included;
+/// declaration order does not change the answer. A failing interface's
+/// include/prepend fails the instance side, extend the singleton side.
+#[test]
+fn same_leaf_interface_alias_original_fails_both_orders() {
+    for (tag, n1_first) in [("s4b_n1_first", true), ("s4b_n2_first", false)] {
+        let n1 = "module N1\n  interface _I\n    def m0: () -> String\n  end\nend\n";
+        let n2 = "module N2\n  interface _I\n    def m1: () -> String\n    alias m3 m0\n  end\n\
+                  module M1\n    include _I\n  end\n\
+                  class K3\n    extend M1\n    def self.y: () -> String\n  end\nend\n";
+        let src = if n1_first {
+            format!("{n1}{n2}")
+        } else {
+            format!("{n2}{n1}")
+        };
+        let (idx, dir) = load_one(tag, &src);
+        assert_eq!(idx.singleton_method_return("N2::K3", "y"), None, "{tag}");
+        assert_eq!(idx.singleton_method_arity("N2::K3", "y"), None, "{tag}");
+        assert!(
+            idx.qualified_class_has_method("N2::M1", "zork"),
+            "{tag}: M1 instance must decline"
+        );
+        assert!(
+            idx.class_has_singleton_method("N2::M1", "zork"),
+            "{tag}: M1 singleton must decline"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Controls: the same shape with the alias original declared on N2::_I
+    // builds and resolves; a failing interface include/extend splits sides.
+    let (idx, dir) = load_one(
+        "s4b_valid_same_leaf_control",
+        "module N1\n  interface _I\n    def m0: () -> String\n  end\nend\n\
+         module N2\n  interface _I\n    def m1: () -> String\n    def m0: () -> String\n    alias m3 m0\n  end\n\
+           module M1\n    include _I\n  end\n\
+           class K3\n    extend M1\n    def self.y: () -> String\n  end\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("N2::K3", "y"), Some("String"));
+    assert_eq!(idx.singleton_method_arity("N2::K3", "y"), Some((0, Some(0))));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load_one(
+        "s4b_failing_interface_mixins",
+        "interface _I\n  def m1: () -> String\n  alias m3 m0\nend\n\
+         class C\n  include _I\n  def i: () -> String\nend\n\
+         class E\n  extend _I\n  def self.y: () -> String\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("C", "zork"));
+    assert!(idx.class_has_singleton_method("C", "zork"));
+    assert_eq!(idx.method_return("C", "i"), None);
+    assert!(!idx.class_has_method("E", "zork"));
+    assert_eq!(idx.method_return("E", "i"), Some("String"));
+    assert!(idx.class_has_singleton_method("E", "zork"));
+    assert_eq!(idx.singleton_method_return("E", "y"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1385 section 2(a) controls: a direct self-include keeps its
 /// reconstructed `RecursiveAncestorError` row; repeated and diamond includes
 /// (including through an alias) are not cycles and stay buildable.

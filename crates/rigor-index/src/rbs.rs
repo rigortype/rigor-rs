@@ -12975,6 +12975,45 @@ impl Builder {
         // own definition fails to build (unknown alias original, alias cycle,
         // unresolvable/cyclic include) fails the module too.
         let mut interface_memo = InterfaceMemo::default();
+        // rigor-rs#1385 section 4(b): a class/module that mixes in an interface
+        // whose own definition fails (`build_interface` raises on an unknown
+        // alias original, alias cycle or cyclic include) fails its definition
+        // build with it — an `include`/`prepend` takes the instance side,
+        // `extend` the singleton side. Resolve the written interface through
+        // the lexical/alias resolver (never a leaf fallback), so same-leaf
+        // interfaces in another namespace cannot supply an alias original.
+        let header_interface = |w: &str, ctx: &[&'static str]| -> Option<&'static str> {
+            let t = self.resolve_header_ref(w, ctx)?;
+            if self.qualified.contains_key(t) {
+                return None;
+            }
+            let leaf = t.rsplit("::").next().unwrap_or(t);
+            (leaf.starts_with('_') || self.interface_raw.contains_key(t)).then_some(t)
+        };
+        for (&qual, entry) in &self.qualified {
+            let mut instance_failed = false;
+            let mut singleton_failed = false;
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                if let Some(t) = header_interface(w, ctx) {
+                    if self.flatten_interface_methods(t, &mut interface_memo).is_none() {
+                        instance_failed = true;
+                    }
+                }
+            }
+            for (w, ctx) in &entry.extends_written {
+                if let Some(t) = header_interface(w, ctx) {
+                    if self.flatten_interface_methods(t, &mut interface_memo).is_none() {
+                        singleton_failed = true;
+                    }
+                }
+            }
+            if instance_failed {
+                out.push((qual, false));
+            }
+            if singleton_failed {
+                out.push((qual, true));
+            }
+        }
         for (&qual, entry) in &self.qualified {
             if !entry.is_module {
                 continue;
