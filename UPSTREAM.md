@@ -31,7 +31,7 @@ submodule rather than tracked against a drifting local checkout.
 > more families the sweep cannot see — #3477, #3384, #3256, #3446, #3264 —
 > all closed, three as ports and #3347 / #3264 (and the undecided half of
 > #3446) as declines. Each has a fixture with must-still-fire controls
-> (193–199). See the [note](docs/notes/20261225-repin-v049.md).
+> (193–201). See the [note](docs/notes/20261225-repin-v049.md).
 
 > **`v0.4.7 → v0.4.8` (2026-11-15): 1,504 commits, the largest delta yet — WIP.**
 > `core_overlay/bigdecimal.rbs` is new (#2969), `resolv.rbs` gained `singleton(T)`
