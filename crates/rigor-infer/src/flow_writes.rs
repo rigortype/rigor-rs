@@ -1906,7 +1906,7 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
         }
     }
     out.retain(|m| {
-        !(written.contains(m.name.as_str()) && !mutable_names.contains(m.name.as_str()))
+        !written.contains(m.name.as_str()) || mutable_names.contains(m.name.as_str())
     });
     out
 }
@@ -2091,7 +2091,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                 .filter(|c| frame.is_none_or(|f| f.0 <= c.0 && c.1 <= f.1))
                 .min_by_key(|c| c.1 - c.0);
             let key: Key = (owner.or(frame), m.name.clone());
-            if !first_write.get(&key).is_some_and(|&first| first < m.span.0) {
+            if first_write.get(&key).is_none_or(|&first| first >= m.span.0) {
                 continue;
             }
             key
