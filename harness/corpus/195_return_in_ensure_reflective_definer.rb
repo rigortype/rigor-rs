@@ -25,3 +25,14 @@ def y195(name)
     return 7                                       # reported
   end
 end
+
+# A block-pass argument is no barrier: only a literal block is one
+# (`call_node.block.is_a?(Prism::BlockNode)`).
+class F195
+  begin
+  ensure
+    send(:define_method, :a, &(proc { return 1 }))   # reported
+    define_method(:b, &(proc { return 2 }))          # reported
+    define_method(:c) { return 3 }                   # silent
+  end
+end

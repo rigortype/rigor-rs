@@ -800,7 +800,7 @@ fn gather_returns_in_ensure(
         // its receiver + args stay in the current frame (and are descended), only
         // the block opens a new one. Every other call (incl. `proc`, plain blocks)
         // is fully descended.
-        Node::Call { receiver, method, args, block_body, .. } => {
+        Node::Call { receiver, method, args, block_body, block_span, .. } => {
             // `reflective_define_method_call?`: the first argument is a
             // literal Symbol or String naming `define_method`.
             let reflective = REFLECTIVE_SEND_CALL_NAMES.contains(&method.as_str())
@@ -811,7 +811,12 @@ fn gather_returns_in_ensure(
                             if value == "define_method"
                     )
                 });
-            let is_barrier = !block_body.is_empty()
+            // `frame_barrier_call?` wants a literal block
+            // (`call_node.block.is_a?(Prism::BlockNode)`): a block-pass
+            // argument (`&(proc { return 1 })`) is no barrier, and its
+            // `return` is reported (PR #1406 review, B3).
+            let is_barrier = block_span.is_some()
+                && !block_body.is_empty()
                 && ((receiver.is_none() && FRAME_BARRIER_CALL_NAMES.contains(&method.as_str()))
                     || reflective);
             if let Some(r) = receiver {

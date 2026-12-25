@@ -35,6 +35,20 @@
       "column": 5,
       "severity": "warning",
       "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    },
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 34,
+      "column": 39,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
+    },
+    {
+      "rule": "flow.return-in-ensure",
+      "line": 35,
+      "column": 32,
+      "severity": "warning",
+      "message": "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception"
     }
   ]
 }
