@@ -3957,6 +3957,18 @@ impl<'i> Typer<'i> {
                         }
                     })
             }
+            // `regexp_new_lift` (finding 8, rigor-rs#1378): a pinned String
+            // pattern (plus an optional pinned constant opts) folds to a
+            // Constant<Regexp>, which the port does not model; decline the
+            // mint so a chained call stays silent as on the reference.
+            "Regexp" => {
+                (1..=2).contains(&args.len())
+                    && self
+                        .pin_arg_scalars(ast, args, env, interner)
+                        .is_some_and(|scalars| {
+                            matches!(scalars.first(), Some(Scalar::Str(_)))
+                        })
+            }
             _ => false,
         };
         if pinned_lift {
@@ -3966,15 +3978,10 @@ impl<'i> Typer<'i> {
         // via the core path; else a source class or a registered RBS-only instance
         // class (e.g. Pathname) carries a registry id in the high range.
         if let Some(class_id) = self.index.class_id(name) {
-            // rigor-rs#1363: a CORE class constant's `.new` reads its singleton
-            // definition on the reference; when that build failed (its own, or
-            // the Class/Module base it builds on) the call reads `Dynamic[top]`.
-            // Project classes keep their `.new` mint (their own instance-side
-            // failure is caught by the later method witness; `Sub.new` still
-            // fires through an unresolved `extend` singleton failure).
-            if self.index.singleton_receiver_failed(name) {
-                return None;
-            }
+            // rigor-rs#1378: the reference's `meta_new` runs before RBS
+            // dispatch and mints `Nominal[X]` regardless of whether the class
+            // object's singleton build failed, so a failed build must not
+            // silence a core-class `.new`.
             return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
         }
         if let Some(class_id) = self.source.class_id(name) {

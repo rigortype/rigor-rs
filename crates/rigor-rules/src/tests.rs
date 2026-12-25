@@ -12230,6 +12230,72 @@ fn self_class_name_checks_module_class_not_singleton_base_1378() {
     assert_eq!(diags[0].message, "undefined method `nope' for String");
 }
 
+/// rigor-rs#1378 findings 2, 8 and 10-A3 (core `.new`): the reference's
+/// `meta_new` answers before RBS dispatch, so a failed build does not silence
+/// a core-class `.new`; a literal-pattern `Regexp.new` folds to a constant
+/// and stays silent.
+#[test]
+fn core_dot_new_runs_before_failed_build_dispatch_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let class_failed = "class Class\n  include NoSuchMod\nend\n";
+    for (label, src, message) in [
+        ("string", &b"String.new.zork\n"[..], "undefined method `zork' for String"),
+        ("standard-error", b"StandardError.new(\"a\").zork\n", "undefined method `zork' for StandardError"),
+    ] {
+        let diags = call_diags(&format!("class-failed-{label}"), class_failed, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, message);
+    }
+    for (label, src) in [
+        ("string-ternary", &b"y = String.new.nil? ? nil : 1; y.succ\n"[..]),
+        ("hash-ternary", b"y = Hash.new(0).nil? ? nil : 1; y.succ\n"),
+        ("regexp-literal", b"Regexp.new(\"a\").zork\n"),
+        ("regexp-literal-opts", b"Regexp.new(\"a\", 2).zork\n"),
+    ] {
+        let diags = call_diags(&format!("class-failed-{label}"), class_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags(
+        "module-failed-string",
+        "class Module\n  include NoSuchMod\nend\n",
+        b"String.new.zork\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+    let diags = call_diags(
+        "object-extend-failed",
+        "class Object\n  extend NoSuchMod\nend\n",
+        b"String.new.zork\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+    let diags = call_diags(
+        "string-extend-failed",
+        "class String\n  extend NoSuchMod\nend\n",
+        b"String.new(\"a\").zork\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+
+    // Finding 8 / clean controls: the literal lift is independent of failure.
+    for (label, rbs) in [("clean", ""), ("failed-class", class_failed)] {
+        let diags = call_diags(
+            &format!("regexp-{label}"),
+            rbs,
+            b"Regexp.new(\"a\").zork\n",
+        );
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags("clean-string-new", "", b"String.new.zork\n");
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+}
+
 /// Analyze `src` against a project `sig/` made of several named files
 /// (for multi-file alias-duplication probes, rigor-rs#1381).
 fn run_with_project_sig_files(
