@@ -12765,6 +12765,23 @@ impl Builder {
             }
         }
 
+        // rigor-rs#1385 section 4(a): a class whose superclass resolves to a
+        // module fails both builds (`AncestorBuilder#one_instance_ancestors`
+        // calls `InheritModuleError.check!`). The exact row is already
+        // reconstructed by `compute_definition_build_facts` for direct module
+        // superclasses, so only mark the entry unbuildable here; descendants
+        // and self-typed modules inherit through the health links.
+        for (&qual, entry) in &self.qualified {
+            if entry.is_module {
+                continue;
+            }
+            let Some((w, ctx)) = &entry.superclass_written else { continue };
+            let Some(t) = self.resolve_header_ref(w, ctx) else { continue };
+            if self.qualified.get(t).is_some_and(|e| e.is_module) {
+                out.push((qual, false));
+            }
+        }
+
         // rigor-rs#1385 section 2(a): recursive instance ancestors written
         // through a class/module alias (`module M1; include L0; end;
         // module L0 = M1`, mutual includes, superclass cycles). RBS's

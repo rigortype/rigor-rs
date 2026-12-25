@@ -236,6 +236,114 @@ fn interface_mixin_arity_controls_stay_buildable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rigor-rs#1385 section 4(a): a class whose superclass is a module fails with
+/// `InheritModuleError`; a module self-typed on it (and its includers /
+/// prependers / subclasses) must not build, while an `extend`er loses only
+/// its singleton side. The existing exact warning row stays.
+#[test]
+fn module_superclass_self_type_declines() {
+    let (idx, dir) = load_one(
+        "s4a_module_superclass",
+        "class U3 < Comparable\nend\n\
+         module A3 : U3\n  def self.y: () -> String\nend\n\
+         class C3\n  include A3\n  def i: () -> String\nend\n\
+         class P3\n  prepend A3\n  def i: () -> String\nend\n\
+         class E3\n  extend A3\n  def self.y: () -> String\n  def i: () -> String\nend\n\
+         class S3 < C3\n  def i: () -> String\nend\n",
+    );
+    for q in ["U3", "A3", "C3", "P3", "S3"] {
+        assert!(idx.class_has_method(q, "zork"), "{q}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton must decline"
+        );
+    }
+    assert_eq!(idx.singleton_method_return("A3", "y"), None);
+    assert_eq!(idx.singleton_method_arity("A3", "y"), None);
+    assert_eq!(idx.method_return("C3", "i"), None);
+    assert_eq!(idx.singleton_method_return("C3", "y"), None);
+    // `extend` fails only the singleton side.
+    assert!(!idx.class_has_method("E3", "zork"));
+    assert!(idx.class_has_singleton_method("E3", "zork"));
+    assert_eq!(idx.method_return("E3", "i"), Some("String"));
+    assert_eq!(idx.singleton_method_return("E3", "y"), None);
+    // The reconstructed InheritModuleError rows are unchanged.
+    for q in ["U3", "A3", "C3"] {
+        let f = idx
+            .definition_build_facts()
+            .failures
+            .get(q)
+            .unwrap_or_else(|| panic!("{q}: expected InheritModuleError row"));
+        assert_eq!(f.error_class, "RBS::InheritModuleError", "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1385 section 4(a) shapes: a module superclass through a class
+/// alias, nested namespace, other declaration order, and split across files;
+/// a class superclass (direct or aliased) stays buildable.
+#[test]
+fn module_superclass_self_type_alias_nested_and_split() {
+    let (idx, dir) = load_one(
+        "s4a_module_superclass_alias",
+        "module M\nend\n\
+         class M2 = M\n\
+         class U < M2\nend\n\
+         module A : U\n  def self.y: () -> String\nend\n\
+         module N\n  module M3\n  end\n\
+         class U4 < M3\n  end\n\
+         module A4 : U4\n    def self.y: () -> String\n  end\nend\n",
+    );
+    assert_eq!(idx.singleton_method_return("A", "y"), None);
+    assert_eq!(idx.singleton_method_arity("A", "y"), None);
+    assert_eq!(idx.singleton_method_return("N::A4", "y"), None);
+    assert_eq!(idx.singleton_method_arity("N::A4", "y"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (tag, files) in [
+        (
+            "s4a_split_module_first",
+            [
+                ("a.rbs", "module M\nend\n"),
+                (
+                    "b.rbs",
+                    "class U < M\nend\nmodule A : U\n  def self.y: () -> String\nend\n",
+                ),
+            ],
+        ),
+        (
+            "s4a_split_class_first",
+            [
+                (
+                    "a.rbs",
+                    "class U < M\nend\nmodule A : U\n  def self.y: () -> String\nend\n",
+                ),
+                ("b.rbs", "module M\nend\n"),
+            ],
+        ),
+    ] {
+        let (idx, dir) = load(tag, &files);
+        assert_eq!(idx.singleton_method_return("A", "y"), None, "{tag}");
+        assert_eq!(idx.singleton_method_arity("A", "y"), None, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let (idx, dir) = load_one(
+        "s4a_module_superclass_controls",
+        "class Good\n  def i: () -> String\nend\n\
+         class UGood < Good\n  def self.y: () -> String\nend\n\
+         module AGood : UGood\n  def self.y: () -> String\nend\n\
+         class GoodAlias = Good\n\
+         class UAlias < GoodAlias\n  def self.y: () -> String\nend\n\
+         module AAlias : UAlias\n  def self.y: () -> String\nend\n",
+    );
+    assert!(!idx.class_has_singleton_method("AGood", "zork"));
+    assert_eq!(idx.singleton_method_return("AGood", "y"), Some("String"));
+    assert_eq!(idx.singleton_method_arity("AGood", "y"), Some((0, Some(0))));
+    assert_eq!(idx.singleton_method_return("AAlias", "y"), Some("String"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// rigor-rs#1385 section 2(a) controls: a direct self-include keeps its
 /// reconstructed `RecursiveAncestorError` row; repeated and diamond includes
 /// (including through an alias) are not cycles and stay buildable.
