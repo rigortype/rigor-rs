@@ -14822,9 +14822,11 @@ impl Builder {
         let child_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
-        let mut raw = RawInterface::default();
-        raw.decl_type_params = i.type_params().iter().count();
-        raw.type_param_required = required_type_params(i.type_params());
+        let mut raw = RawInterface {
+            decl_type_params: i.type_params().iter().count(),
+            type_param_required: required_type_params(i.type_params()),
+            ..Default::default()
+        };
         raw.members.member_ctxs.push(child_enclosing.clone());
         raw.members.project = ctx.is_some();
         for member in i.members().iter() {
