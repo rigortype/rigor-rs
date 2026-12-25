@@ -10274,9 +10274,22 @@ impl CoreData {
                 return false;
             }
             let mut visits = HashSet::new();
-            return self
-                .resolve_singleton_in_prefix(&layers, layers.len(), "method_missing", &mut visits)
-                .is_some_and(|target| !UNIVERSAL.contains(&target.entry));
+            let base_key = if self.receiver_is_module(key) {
+                "Module"
+            } else {
+                "Class"
+            };
+            return matches!(
+                self.resolve_singleton_state_in_prefix(
+                    &layers,
+                    layers.len(),
+                    "method_missing",
+                    base_key,
+                    &mut visits,
+                ),
+                SingletonStateOutcome::Found(state)
+                    if !UNIVERSAL.contains(&state.target.entry)
+            );
         }
         let mut seen: HashSet<&str> = HashSet::new();
         let mut cur = Some(class_name);
@@ -10315,6 +10328,7 @@ impl CoreData {
     /// path uses, and their return shapes are joined. `self`/`instance` stay
     /// symbolic here; the caller substitutes the receiver's class object
     /// context (`intern_method_return_shape_for_receiver`).
+    #[allow(clippy::too_many_arguments)]
     pub fn singleton_base_method_return_shape(
         &self,
         class_name: &str,
@@ -10323,10 +10337,12 @@ impl CoreData {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
     ) -> Option<RbsConstantShape> {
         if self.singleton_receiver_failed(class_name) {
             return None;
         }
+        let base = if receiver_is_module { "Module" } else { "Class" };
         let key = class_name.strip_prefix("::").unwrap_or(class_name);
         let known = self.qualified.contains_key(key) || self.classes.contains_key(key);
         if known {
@@ -10336,10 +10352,18 @@ impl CoreData {
                     return None;
                 }
                 let mut visits = HashSet::new();
-                if self
-                    .resolve_singleton_in_prefix(&layers, layers.len(), method, &mut visits)
-                    .is_some()
-                {
+                // Anything except `Absent` (a found method, an overloading
+                // continuation, or an invalid build) stops the base fallback.
+                if !matches!(
+                    self.resolve_singleton_state_in_prefix(
+                        &layers,
+                        layers.len(),
+                        method,
+                        base,
+                        &mut visits,
+                    ),
+                    SingletonStateOutcome::Absent
+                ) {
                     return None;
                 }
             } else {
@@ -10349,7 +10373,6 @@ impl CoreData {
                 }
             }
         }
-        let base = if receiver_is_module { "Module" } else { "Class" };
         // A private base-instance method (`Kernel#select`, `puts`, `sleep`,
         // `format`, …) is not callable with an explicit receiver on a class
         // object: Ruby raises `NoMethodError: private method`, and the
@@ -10366,10 +10389,11 @@ impl CoreData {
         let overloads = self.method_overloads(base, method)?;
         let selected = self.select_overloads_for_shape(
             base,
-            overloads,
+            &overloads,
             arg_count,
             has_block,
             arg_classes,
+            arg_shapes,
         );
         if selected.is_empty() {
             return None;

@@ -244,6 +244,8 @@ impl<'i> Typer<'i> {
             block_params,
             explicit_arg_list,
             plain_arg_count,
+            arg_classes,
+            arg_shapes,
             recv_ty,
             env,
             interner,
@@ -259,6 +261,32 @@ impl<'i> Typer<'i> {
             interner,
         );
         if arms.is_empty() {
+            return result;
+        }
+        // A block call whose ordinary result is already `Dynamic` (an
+        // unmodelled block-overload selection, e.g. #1389's
+        // `only_nonblk(1) { break "z" }`) stays Dynamic: unioning the arm into
+        // the top facet would change the downstream ternary/condition
+        // answer that master's `Dynamic` already carries.
+        if matches!(interner.get(result), Type::Dynamic(_) | Type::Top) {
+            return result;
+        }
+        // A truthy-marker result (e.g. #1384's `RBS_TRUTHY` over a nominal)
+        // stays as-is when every break arm is also truthy: the reference's
+        // union is all-truthy, and the port's condition truthiness only reads
+        // the marker, not a union of truthy members.
+        if matches!(
+            interner.get(result),
+            Type::Refined { refinement, .. }
+                if *refinement == rigor_types::RefinementId::RBS_TRUTHY
+                    || *refinement == rigor_types::RefinementId::STATIC_TRUTHY
+        ) && arms.iter().all(|&arm| {
+            match interner.get(arm) {
+                Type::Constant(s) => !matches!(s, Scalar::Nil | Scalar::Bool(false)),
+                Type::Nominal { .. } | Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) => true,
+                _ => false,
+            }
+        }) {
             return result;
         }
         arms.into_iter().fold(result, |acc, arm| {
@@ -278,6 +306,8 @@ impl<'i> Typer<'i> {
         block_params: &[(String, BlockParamKind)],
         explicit_arg_list: bool,
         plain_arg_count: Option<usize>,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         recv_ty: TypeId,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -348,112 +378,101 @@ impl<'i> Typer<'i> {
         ) {
             return folded;
         }
-        // rigor-rs#1381: a singleton (class-object) block call on a project
-        // signature (`W.with_block { … }`) reads the singleton overloads, not
-        // the instance surface. The concrete/truthiness twin keeps an
-        // unrepresentable static return (`Comparable`, an intersection) truthy,
-        // and uses the merged overload list (rigor-rs#1368).
-        if let Type::Singleton(class) = interner.get(recv_ty).clone() {
-            if let Some(name) = self
-                .index
-                .class_name_for_id(class)
-                .or_else(|| self.source.class_name_for_id(class))
-            {
-                let project_sig = self.index.is_qualified_project_sig_class(name)
-                    || self.index.is_project_sig_class(name);
-                let empty: [&str; 0] = [];
-                let arg_classes = arg_classes
-                    .or_else(|| (plain_arg_count == Some(0)).then_some(&empty[..]));
-                let empty_shapes: [RbsConstantShape; 0] = [];
-                let arg_shapes = arg_shapes
-                    .or_else(|| (plain_arg_count == Some(0)).then_some(&empty_shapes[..]));
-                if project_sig {
-                    // rigor-rs#1388: a block-level `break` can leave the call
-                    // with an arbitrary value, so the declared singleton return
-                    // is not the whole answer. Decline to untyped (the same
-                    // #181/#929/#1027 family as instance receivers); nested
-                    // block/loop `break`, `next` and `return` do not count.
-                    if let Some(span) = block_span {
-                        if self
-                            .block_level_jumps(ast, span)
-                            .iter()
-                            .any(|j| matches!(j.kind, JumpKind::Break))
-                        {
-                            return interner.untyped();
-                        }
-                    }
-                    // Prefer the selected overload's exact shape (keeps type
-                    // arguments and `self` as `singleton(C)`); unrepresentable
-                    // shapes (`Comparable`, intersections) fall through to the
-                    // #1381 truthiness twin below, both reading the same merged
-                    // singleton overload list. Core class objects keep their
-                    // legacy block path below.
-                    if let Some(selected) = self.index.select_singleton_overloads_for_call(
-                        name,
-                        method,
-                        plain_arg_count,
-                        true,
-                        arg_classes,
-                        arg_shapes,
-                    ) {
-                        if selected.len() == 1 {
-                            if let Some(ty) = self.intern_method_return_shape(
-                                &selected[0].return_shape,
-                                interner,
-                                &[],
-                                name,
-                                true,
-                            ) {
-                                return ty;
-                            }
-                        }
-                    }
-                }
-                let arg_binding_permitted = plain_arg_count == Some(0)
-                    && self.arg_binding_permitted(name, method, DefKind::Singleton);
-                if let Some(ret) = self
-                    .index
-                    .concrete_singleton_return_for_call_with_receiver_args_and_binding(
-                        name,
-                        method,
-                        plain_arg_count,
-                        true,
-                        arg_classes,
-                        arg_shapes,
-                        &[],
-                        arg_binding_permitted,
-                    )
-                {
-                    return self.intern_rbs_concrete_return(ret, interner);
-                }
-            }
-        }
-        // A class/module object receiver: its block-bearing inherited base
-        // methods (`Kernel#tap` -> `self`, `then`/`yield_self`) resolve through
-        // the base instance overload tables with the class object as `self`.
+        // A class/module object receiver. A project-sig class's own singleton
+        // block overloads answer first (`W.with_block { … }`, rigor-rs#1381;
+        // merged overloads #1368; block-level `break` declines #1388/#1386);
+        // an inherited base-instance block method (`Kernel#tap` -> `self`,
+        // `then`/`yield_self`) then resolves through the base overload tables
+        // with the class object as `self`. One resolution of the receiver
+        // class, one fallback chain: the singleton answer is used when it has
+        // one, otherwise the base answer (or Dynamic) is returned.
         if let Type::Singleton(class_id) = interner.get(recv_ty).clone() {
-            let Some(class_name) = self
-                .source
+            let Some(name) = self
+                .index
                 .class_name_for_id(class_id)
-                .or_else(|| self.index.class_name_for_id(class_id))
-                .map(str::to_string)
+                .or_else(|| self.source.class_name_for_id(class_id))
             else {
                 return interner.untyped();
             };
+            let project_sig = self.index.is_qualified_project_sig_class(name)
+                || self.index.is_project_sig_class(name);
             let empty: [&str; 0] = [];
-            let arg_classes = (plain_arg_count == Some(0)).then_some(&empty[..]);
+            let arg_classes =
+                arg_classes.or_else(|| (plain_arg_count == Some(0)).then_some(&empty[..]));
+            let empty_shapes: [RbsConstantShape; 0] = [];
+            let arg_shapes =
+                arg_shapes.or_else(|| (plain_arg_count == Some(0)).then_some(&empty_shapes[..]));
+            if project_sig {
+                // rigor-rs#1388: a block-level `break` can leave the call
+                // with an arbitrary value, so the declared singleton return
+                // is not the whole answer. Decline to untyped (the same
+                // #181/#929/#1027 family as instance receivers); nested
+                // block/loop `break`, `next` and `return` do not count.
+                if let Some(span) = block_span {
+                    if self
+                        .block_level_jumps(ast, span)
+                        .iter()
+                        .any(|j| matches!(j.kind, JumpKind::Break))
+                    {
+                        return interner.untyped();
+                    }
+                }
+                // Prefer the selected overload's exact shape (keeps type
+                // arguments and `self` as `singleton(C)`); unrepresentable
+                // shapes (`Comparable`, intersections) fall through to the
+                // #1381 truthiness twin below, both reading the same merged
+                // singleton overload list.
+                if let Some(selected) = self.index.select_singleton_overloads_for_call(
+                    name,
+                    method,
+                    plain_arg_count,
+                    true,
+                    arg_classes,
+                    arg_shapes,
+                ) {
+                    if selected.len() == 1 {
+                        if let Some(ty) = self.intern_method_return_shape(
+                            &selected[0].return_shape,
+                            interner,
+                            &[],
+                            name,
+                            true,
+                        ) {
+                            return ty;
+                        }
+                    }
+                }
+            }
+            let arg_binding_permitted = plain_arg_count == Some(0)
+                && self.arg_binding_permitted(name, method, DefKind::Singleton);
+            if let Some(ret) = self
+                .index
+                .concrete_singleton_return_for_call_with_receiver_args_and_binding(
+                    name,
+                    method,
+                    plain_arg_count,
+                    true,
+                    arg_classes,
+                    arg_shapes,
+                    &[],
+                    arg_binding_permitted,
+                )
+            {
+                return self.intern_rbs_concrete_return(ret, interner);
+            }
             let result = self.singleton_base_method_answer(
-                &class_name,
+                name,
                 class_id,
                 method,
                 plain_arg_count,
                 true,
                 arg_classes,
+                arg_shapes,
                 interner,
             );
             if let Some(ty) = self.exactly_once_block_call(
                 ast,
-                &class_name,
+                name,
                 method,
                 block_body,
                 block_span,

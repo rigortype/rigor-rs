@@ -948,6 +948,7 @@ impl CoreIndex {
     /// The inherited base-instance method return shape for a class object
     /// (`Class` / `Module` -> `Object` -> `Kernel` -> `BasicObject`) — see
     /// [`rbs::CoreData::singleton_base_method_return_shape`].
+    #[allow(clippy::too_many_arguments)]
     pub fn singleton_base_method_return_shape(
         &self,
         class: &str,
@@ -956,6 +957,7 @@ impl CoreIndex {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
     ) -> Option<RbsConstantShape> {
         self.data.singleton_base_method_return_shape(
             class,
@@ -964,6 +966,7 @@ impl CoreIndex {
             arg_count,
             has_block,
             arg_classes,
+            arg_shapes,
         )
     }
 

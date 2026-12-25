@@ -340,6 +340,11 @@ impl<'i> Typer<'i> {
                     } else {
                         None
                     };
+                    let arg_shapes = if args_plain_positional && !args_static_kwhash_tail {
+                        self.rbs_arg_shapes(ast, args, env, interner)
+                    } else {
+                        None
+                    };
                     let arg_refs: Option<Vec<&str>> =
                         arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
                     if let Some(ty) = self.singleton_base_method_answer(
@@ -349,6 +354,7 @@ impl<'i> Typer<'i> {
                         arg_count,
                         false,
                         arg_refs.as_deref(),
+                        arg_shapes.as_deref(),
                         interner,
                     ) {
                         return ty;
@@ -729,6 +735,11 @@ impl<'i> Typer<'i> {
                 } else {
                     None
                 };
+                let arg_shapes = if args_plain_positional && !args_static_kwhash_tail {
+                    self.rbs_arg_shapes(ast, args, env, interner)
+                } else {
+                    None
+                };
                 let arg_refs: Option<Vec<&str>> =
                     arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
                 if let Some(ty) = self.singleton_base_method_answer(
@@ -738,6 +749,7 @@ impl<'i> Typer<'i> {
                     arg_count,
                     false,
                     arg_refs.as_deref(),
+                    arg_shapes.as_deref(),
                     interner,
                 ) {
                     return ty;
@@ -2637,6 +2649,7 @@ impl<'i> Typer<'i> {
         arg_count: Option<usize>,
         has_block: bool,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         if self.index.singleton_receiver_failed(class_name)
@@ -2658,6 +2671,7 @@ impl<'i> Typer<'i> {
             arg_count,
             has_block,
             arg_classes,
+            arg_shapes,
         )?;
         match self.intern_method_return_shape_for_receiver(
             &shape,
