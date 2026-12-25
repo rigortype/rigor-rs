@@ -1903,7 +1903,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
     let cond_spans = SpanForest::new(conds.iter().map(|(_, _, r)| *r).collect());
     // Each plain local write: its target, the joins around it, and its
     // value's roots.
-    let mut writes: Vec<(Key, Vec<NodeId>, Keyed)> = Vec::new();
+    let mut writes: Vec<(Key, Vec<NodeId>, Keyed, rigor_parse::Span)> = Vec::new();
     for (_, n) in ast.iter() {
         let (Node::LocalVariableWrite { name, value, span, .. }
         | Node::LocalVariableOpWrite { name, value, span, .. }) = n
@@ -1917,10 +1917,21 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             .collect();
         let mut roots = Vec::new();
         value_roots(ast, *value, &mut roots);
-        writes.push(((scope_of(*span), name.clone()), around, keyed(roots)));
+        writes.push(((scope_of(*span), name.clone()), around, keyed(roots), *span));
     }
+    // An unspelled floor is positional: a read is wider than the
+    // reference's only inside one of its key's ranges. So the key never
+    // enters `tainted` (which is whole-scope); each root is tested where it
+    // stands. `d = c` taken BEFORE the construct copies the shape the
+    // reference still has, and `d` stays clean (PR #1406 review, cause 4).
+    let in_unspelled =
+        |unspelled: &std::collections::HashMap<Key, Vec<(usize, usize)>>, id: NodeId, k: &Key| {
+            let at = ast.get(id).span().0;
+            unspelled
+                .get(k)
+                .is_some_and(|ranges| ranges.iter().any(|&(from, until)| from <= at && at < until))
+        };
     let mut tainted: HashSet<Key> = floored.clone();
-    tainted.extend(unspelled.keys().cloned());
     // The keys a tainted join or value wrote (never a floored one).
     let mut derived: HashSet<Key> = HashSet::new();
     let mut tainted_joins: HashSet<NodeId> = HashSet::new();
@@ -1928,13 +1939,16 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
         let mut grown = false;
         for (cid, roots, _) in &conds {
             if !tainted_joins.contains(cid)
-                && roots.iter().any(|(_, k)| k.as_ref().is_some_and(|k| tainted.contains(k)))
+                && roots.iter().any(|(r, k)| {
+                    k.as_ref()
+                        .is_some_and(|k| tainted.contains(k) || in_unspelled(&unspelled, *r, k))
+                })
             {
                 tainted_joins.insert(*cid);
                 grown = true;
             }
         }
-        for (target, around, roots) in &writes {
+        for (target, around, roots, wspan) in &writes {
             if derived.contains(target) || floored.contains(target) {
                 continue;
             }
@@ -1946,6 +1960,19 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
                 tainted.insert(target.clone());
                 derived.insert(target.clone());
                 grown = true;
+                continue;
+            }
+            // A copy of an in-range read holds the same object: the target
+            // is wider than the reference's from the end of this write on.
+            let copies = roots
+                .iter()
+                .any(|(r, k)| k.as_ref().is_some_and(|k| in_unspelled(&unspelled, *r, k)));
+            if copies {
+                let ranges = unspelled.entry(target.clone()).or_default();
+                if !ranges.contains(&(wspan.1, usize::MAX)) {
+                    ranges.push((wspan.1, usize::MAX));
+                    grown = true;
+                }
             }
         }
         if !grown {
@@ -1960,11 +1987,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> HashSet<No
             // value.
             // An unspelled floor: the env still holds the shape, so the
             // read itself is the wider-than-reference value, in its range.
-            let at = ast.get(id).span().0;
-            let in_range = unspelled
-                .get(&k)
-                .is_some_and(|ranges| ranges.iter().any(|&(from, until)| from <= at && at < until));
-            if in_range || derived.contains(&k) {
+            if in_unspelled(&unspelled, id, &k) || derived.contains(&k) {
                 out.insert(id);
             }
         }
