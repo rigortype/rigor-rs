@@ -7,7 +7,7 @@ use rigor_parse::{
     Compound, ConstWriteHashKey, ConstWriteLiteral, FileKey, LoweredAst, Node, NodeId,
     StatementsKind,
 };
-use rigor_types::{Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
+use rigor_types::{ClassId, Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 use crate::{kernel_fold, ConstLit, DefKind, TypeEnv, Typer};
 
@@ -2844,6 +2844,7 @@ impl<'i> Typer<'i> {
     ) -> Option<TypeId> {
         let ctx = ConstShapeContext {
             class_name: None,
+            class_id: None,
             singleton: false,
         };
         match self.walk_const_shape_at(shape, interner, false, &[], 0, ctx) {
@@ -2868,6 +2869,32 @@ impl<'i> Typer<'i> {
     ) -> Option<TypeId> {
         let ctx = ConstShapeContext {
             class_name: Some(class_name),
+            class_id: None,
+            singleton,
+        };
+        match self.walk_const_shape_at(shape, interner, true, type_vars, 0, ctx) {
+            ShapeWalk::Static(id) => Some(id),
+            ShapeWalk::Top => Some(interner.top()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::intern_method_return_shape`] with an explicit receiver class id
+    /// so a `self`/`instance` return keeps the exact `ClassId` carrier the
+    /// receiver was minted with (source-range vs core-range ids may name the
+    /// same class).
+    pub(crate) fn intern_method_return_shape_for_receiver(
+        &self,
+        shape: &rigor_index::RbsConstantShape,
+        interner: &mut Interner,
+        type_vars: &[(&'static str, rigor_index::RbsConstantShape)],
+        class_name: &str,
+        class_id: ClassId,
+        singleton: bool,
+    ) -> Option<TypeId> {
+        let ctx = ConstShapeContext {
+            class_name: Some(class_name),
+            class_id: Some(class_id),
             singleton,
         };
         match self.walk_const_shape_at(shape, interner, true, type_vars, 0, ctx) {
@@ -3094,11 +3121,11 @@ impl<'i> Typer<'i> {
                     return ShapeWalk::Dynamic;
                 };
                 let singleton_ctx = matches!(shape, S::SelfType) && ctx.singleton;
-                let Some(class) = self
-                    .index
-                    .class_id(class_name)
-                    .or_else(|| self.source.class_id(class_name))
-                else {
+                let Some(class) = ctx.class_id.or_else(|| {
+                    self.index
+                        .class_id(class_name)
+                        .or_else(|| self.source.class_id(class_name))
+                }) else {
                     return ShapeWalk::Static(self.intern_static_truthiness(
                         true,
                         Some(class_name),
@@ -3288,11 +3315,11 @@ impl<'i> Typer<'i> {
                             return ShapeWalk::Dynamic;
                         };
                         let singleton_ctx = s == "self" && ctx.singleton;
-                        let Some(class) = self
-                            .index
-                            .class_id(class_name)
-                            .or_else(|| self.source.class_id(class_name))
-                        else {
+                        let Some(class) = ctx.class_id.or_else(|| {
+                            self.index
+                                .class_id(class_name)
+                                .or_else(|| self.source.class_id(class_name))
+                        }) else {
                             return ShapeWalk::Static(self.intern_static_truthiness(
                                 true,
                                 Some(class_name),
@@ -3687,6 +3714,7 @@ impl<'i> Typer<'i> {
         ast: &LoweredAst,
         receiver: NodeId,
         recv_ty: TypeId,
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let ty = self.meta_class_type(recv_ty, interner)?;
@@ -3703,7 +3731,109 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
+        if self.meta_class_receiver_wider_than_reference(ast, receiver, recv_ty, env, interner) {
+            return None;
+        }
         Some(ty)
+    }
+
+    /// Whether the port's `Nominal` receiver is a projection of a carrier the
+    /// reference keeps narrower than a `Nominal` — so `meta_class` on the
+    /// reference declines and `.class` falls through to `Object#class` ->
+    /// plain `Class`. Covers the literal-container/string folds the reference
+    /// performs to a `Tuple` / `HashShape` / `Constant` (the port carries a
+    /// bare `Nominal[Array]`/`[Hash]`), `Array.new(constant)` / `Regexp.new`
+    /// constant lifts, and a refined `IntegerRange` method chain. Declining
+    /// keeps the later tiers' `Class` answer instead of minting a stale
+    /// singleton.
+    fn meta_class_receiver_wider_than_reference(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        recv_ty: TypeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> bool {
+        let Type::Nominal { class, .. } = interner.get(recv_ty).clone() else {
+            return false;
+        };
+        let Some(class_name) = self
+            .index
+            .class_name_for_id(class)
+            .or_else(|| self.source.class_name_for_id(class))
+        else {
+            return false;
+        };
+        // A `Struct.new` / `Data.define` member carrier on the reference is
+        // a StructInstance / DataInstance, not a Nominal, so its `.class` is
+        // plain `Class` (meta_class declines).
+        if self.source.is_meta_member_layout(class_name) {
+            return true;
+        }
+        let Node::Call {
+            receiver: Some(inner),
+            method,
+            args,
+            ..
+        } = ast.get(receiver)
+        else {
+            return false;
+        };
+        if matches!(class_name, "Array" | "Hash" | "Regexp") {
+            if matches!(
+                ast.get(*inner),
+                Node::ArrayLit { .. }
+                    | Node::HashLit { .. }
+                    | Node::StringLit { .. }
+                    | Node::InterpolatedString { .. }
+                    | Node::Range { .. }
+            ) {
+                return true;
+            }
+            if method == "new" {
+                if let Node::ConstantRead { name, dynamic_base: false, .. } = ast.get(*inner) {
+                    match name.as_str() {
+                        "Array" => {
+                            if args.is_empty() {
+                                return true;
+                            }
+                            if let Some(first) = args.first() {
+                                let t = self.type_of(ast, *first, env, interner);
+                                if matches!(interner.get(t), Type::Constant(Scalar::Int(n)) if *n >= 0 && *n <= 16)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        "Regexp" => {
+                            if let Some(first) = args.first() {
+                                let t = self.type_of(ast, *first, env, interner);
+                                if matches!(
+                                    interner.get(t),
+                                    Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_))
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // A refinement / bounded-integer receiver chain the port widened to
+        // its RBS nominal (`a.size.abs`): the reference keeps the refined
+        // carrier, so its `.class` is plain `Class`.
+        if matches!(class_name, "Integer" | "String") {
+            let inner_ty = self.type_of(ast, *inner, env, interner);
+            if matches!(
+                interner.get(inner_ty),
+                Type::IntegerRange { .. } | Type::Refined { .. } | Type::Difference { .. }
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Intern an RBS TUPLE return (`[Integer, Process::Status]`) as a
@@ -5447,5 +5577,6 @@ enum ShapeWalk {
 #[derive(Clone, Copy)]
 struct ConstShapeContext<'a> {
     class_name: Option<&'a str>,
+    class_id: Option<ClassId>,
     singleton: bool,
 }

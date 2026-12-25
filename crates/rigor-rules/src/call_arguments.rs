@@ -681,6 +681,14 @@ fn faithful_param_rejects_arg(
         if arg_is_dynamic_or_top(interner, m) {
             return false;
         }
+        // A `Singleton[C]` argument is a class object: the reference's
+        // `Acceptance.accepts_nominal_from_singleton` accepts it for the
+        // class-object nominals (`Class`/`Module`/`Object`/`Kernel`/
+        // `BasicObject`) and rejects every other nominal. Model it as the
+        // `Class` class for the single-overload acceptance walk.
+        if matches!(interner.get(m), Type::Singleton(_)) {
+            return !translated_param_accepts(index, param, "Class");
+        }
         match concrete_class_name(interner, index, source, m) {
             Some(class_name) => !translated_param_accepts(index, param, &class_name),
             None => false,

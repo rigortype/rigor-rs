@@ -932,6 +932,44 @@ impl CoreIndex {
         self.data.singleton_method_overloads(class, method)
     }
 
+    /// Whether RBS gives `class_name`'s class object a non-universal
+    /// `method_missing` — see
+    /// [`rbs::CoreData::singleton_missing_hook_declared`].
+    pub fn singleton_missing_hook_declared(&self, class_name: &str) -> bool {
+        self.data.singleton_missing_hook_declared(class_name)
+    }
+
+    /// The truthiness of a retained RBS return shape — see
+    /// [`rbs::CoreData::constant_shape_truthiness`].
+    pub fn constant_shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
+        self.data.constant_shape_truthiness(shape)
+    }
+
+    /// The inherited base-instance method return shape for a class object
+    /// (`Class` / `Module` -> `Object` -> `Kernel` -> `BasicObject`) — see
+    /// [`rbs::CoreData::singleton_base_method_return_shape`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn singleton_base_method_return_shape(
+        &self,
+        class: &str,
+        receiver_is_module: bool,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
+    ) -> Option<RbsConstantShape> {
+        self.data.singleton_base_method_return_shape(
+            class,
+            receiver_is_module,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+            arg_shapes,
+        )
+    }
+
     /// rigor-rs#817: [`Self::method_overloads`] over the QUALIFIED registry,
     /// for a namespaced receiver (`A::X`). See
     /// [`rbs::CoreData::qualified_method_overloads`].

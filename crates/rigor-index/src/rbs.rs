@@ -4077,20 +4077,32 @@ impl CoreData {
         if self.singleton_base_failed(receiver_is_module) {
             return (false, false);
         }
-        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
-        let mut loaded = true;
-        let mut found = false;
-        for base in BASES {
-            if !self.classes.contains_key(base) {
-                loaded = false;
-                continue;
-            }
-            let (chain, _) = self.ancestors(base);
-            if self.lookup_on_chain(&chain, method).is_some() {
-                found = true;
-            }
+        // A class object is an instance of `Class`; a module object of
+        // `Module`. Each base's own instance ancestor chain already carries
+        // the rest (`Class < Module < Object` and `Kernel`/`BasicObject`), so
+        // a module object never reaches `Class#new` / `Class#superclass`.
+        // Read the QUALIFIED registry: the short map merges a nested same-leaf
+        // twin (`Foo::Class`) into the top-level entry, which must not truncate
+        // the real base chain (#1363).
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        if !self.qualified.contains_key(base) {
+            return (false, false);
         }
-        (found, loaded)
+        let (chain, complete) = self.qualified_ancestors(base);
+        let found = self.lookup_on_qualified_chain(&chain, method).is_some();
+        (found, complete)
+    }
+
+    /// `lookup_on_chain` over the QUALIFIED method table (top-level core names
+    /// are in both maps; only the qualified walk is immune to same-leaf nested
+    /// twins merged into the short map).
+    fn lookup_on_qualified_chain(
+        &self,
+        chain: &[&'static str],
+        method: &str,
+    ) -> Option<(Option<&'static str>, ArityEnvelope, bool)> {
+        let target = self.resolve_method_on_chain(MethodTable::Qualified, chain, method)?;
+        self.resolved_slot(target)
     }
 
     /// Walk `class_name` and its superclass chain collecting OWN singleton
@@ -9763,10 +9775,17 @@ impl CoreData {
     /// Whether `class_name` is a module declaration (short or qualified).
     pub fn receiver_is_module(&self, class_name: &str) -> bool {
         let key = class_name.strip_prefix("::").unwrap_or(class_name);
-        self.classes
+        // Prefer the qualified entry: the short map merges every same-leaf
+        // nested twin (`AST::Processor::Mixin` into `Mixin`, `Digest::Instance`
+        // into `Instance`) and ORs `is_module`, so a top-level project CLASS
+        // colliding with a nested stdlib MODULE would otherwise be treated as
+        // a module object and lose `Class#new` (#1383). Fall back to the short
+        // map only for a name the qualified registry does not carry (a
+        // nested-only short key).
+        self.qualified
             .get(key)
             .map(|e| e.is_module)
-            .or_else(|| self.qualified.get(key).map(|e| e.is_module))
+            .or_else(|| self.classes.get(key).map(|e| e.is_module))
             .unwrap_or(false)
     }
 
@@ -10225,6 +10244,166 @@ impl CoreData {
     ) -> Option<Vec<OverloadSignature>> {
         let base = if receiver_is_module { "Module" } else { "Class" };
         self.method_overloads(base, method)
+    }
+
+    /// The truthiness of a retained RBS return shape, for a caller that
+    /// resolved a method but could not intern its shape as a carrier
+    /// (`Method` / `UnboundMethod` / `Refinement` have no `ClassId` in the
+    /// port's tiny core id table). `Some(true)`/`Some(false)` are the
+    /// reference translator's static-evidence truthiness; `None` is unknown.
+    pub fn constant_shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
+        self.shape_evidence(shape, &[]).truthiness()
+    }
+
+    /// Whether RBS gives the class object `class_name` a `method_missing`
+    /// from a non-universal owner (its own singleton, a superclass's singleton
+    /// or an extended module's instance surface). The reference's
+    /// `RbsReceiverSurface.rbs_missing_hook?` for `:singleton` ignores the
+    /// universal `Object` / `Kernel` / `BasicObject` / `Module` / `Class`
+    /// owners: only a project or gem signature declaring one elsewhere opens
+    /// the singleton surface.
+    pub fn singleton_missing_hook_declared(&self, class_name: &str) -> bool {
+        const UNIVERSAL: [&str; 5] = ["Object", "Kernel", "BasicObject", "Module", "Class"];
+        if self.singleton_receiver_failed(class_name) {
+            return false;
+        }
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.qualified.contains_key(key) {
+            let (layers, complete) = self.qualified_singleton_layers(key);
+            if !complete {
+                return false;
+            }
+            let mut visits = HashSet::new();
+            let base_key = if self.receiver_is_module(key) {
+                "Module"
+            } else {
+                "Class"
+            };
+            return matches!(
+                self.resolve_singleton_state_in_prefix(
+                    &layers,
+                    layers.len(),
+                    "method_missing",
+                    base_key,
+                    &mut visits,
+                ),
+                SingletonStateOutcome::Found(state)
+                    if !UNIVERSAL.contains(&state.target.entry)
+            );
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut cur = Some(class_name);
+        while let Some(name) = cur {
+            let Some((&k, entry)) = self.classes.get_key_value(name) else {
+                return false;
+            };
+            if !seen.insert(k) {
+                return false;
+            }
+            if entry.singleton_methods.contains_key("method_missing") {
+                return !UNIVERSAL.contains(&k);
+            }
+            for &module in &entry.extends {
+                if let Some(me) = self.classes.get(module) {
+                    if me.methods.contains_key("method_missing")
+                        || me.aliases.contains_key("method_missing")
+                    {
+                        return !UNIVERSAL.contains(&module);
+                    }
+                }
+            }
+            cur = entry.superclass;
+        }
+        false
+    }
+
+    /// The RBS return shape of an inherited base-instance method (`Class` ->
+    /// `Module` -> `Object` -> `Kernel` -> `BasicObject`, or `Module` ->
+    /// `Object` -> ... for a module object) called on the class object
+    /// `class_name`. The receiver's own singleton surface wins first: a
+    /// singleton method, extended module, alias or attribute on the class (or
+    /// its superclass chain) stops the fallback, and an incomplete own surface
+    /// declines. Overloads are selected by the call's arity/block/argument
+    /// classes with the same `select_overloads_for_shape` the instance return
+    /// path uses, and their return shapes are joined. `self`/`instance` stay
+    /// symbolic here; the caller substitutes the receiver's class object
+    /// context (`intern_method_return_shape_for_receiver`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn singleton_base_method_return_shape(
+        &self,
+        class_name: &str,
+        receiver_is_module: bool,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
+    ) -> Option<RbsConstantShape> {
+        if self.singleton_receiver_failed(class_name) {
+            return None;
+        }
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        let known = self.qualified.contains_key(key) || self.classes.contains_key(key);
+        if known {
+            if self.qualified.contains_key(key) {
+                let (layers, complete) = self.qualified_singleton_layers(key);
+                if !complete {
+                    return None;
+                }
+                let mut visits = HashSet::new();
+                // Anything except `Absent` (a found method, an overloading
+                // continuation, or an invalid build) stops the base fallback.
+                if !matches!(
+                    self.resolve_singleton_state_in_prefix(
+                        &layers,
+                        layers.len(),
+                        method,
+                        base,
+                        &mut visits,
+                    ),
+                    SingletonStateOutcome::Absent
+                ) {
+                    return None;
+                }
+            } else {
+                let (found, complete) = self.singleton_lookup(key, method);
+                if found || !complete {
+                    return None;
+                }
+            }
+        }
+        // A private base-instance method (`Kernel#select`, `puts`, `sleep`,
+        // `format`, …) is not callable with an explicit receiver on a class
+        // object: Ruby raises `NoMethodError: private method`, and the
+        // reference keeps the call `Dynamic[top]`. Resolving its RBS return
+        // here minted a bogus carrier (`Account.select(...)` typed
+        // `Array[String]` from `Kernel#select`) and witnessed the next chain
+        // call on real Rails code.
+        if self
+            .instance_declaration(base, method)
+            .is_some_and(|(_, private)| private)
+        {
+            return None;
+        }
+        let overloads = self.method_overloads(base, method)?;
+        let selected = self.select_overloads_for_shape(
+            base,
+            &overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+            arg_shapes,
+        );
+        if selected.is_empty() {
+            return None;
+        }
+        if selected.iter().any(|ov| ov.return_override) {
+            return None;
+        }
+        Some(RbsConstantShape::union_of(
+            selected.iter().map(|ov| ov.return_shape.clone()),
+        ))
     }
 
     /// The declared type-parameter names of `class_name` in order
@@ -10772,21 +10951,17 @@ impl CoreData {
         if self.singleton_base_failed(receiver_is_module) {
             return (None, false, false);
         }
-        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
-        let mut loaded = true;
-        for base in BASES {
-            if !self.classes.contains_key(base) {
-                loaded = false;
-                continue;
-            }
-            let (chain, _) = self.ancestors(base);
-            if let Some((ret, _, _)) = self.lookup_on_chain(&chain, method) {
-                // Same as the `extend` path: the receiver here is a class
-                // object, so a call-site `instance` return declines.
-                return (drop_call_site_return(ret), true, loaded);
-            }
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        if !self.qualified.contains_key(base) {
+            return (None, false, false);
         }
-        (None, false, loaded)
+        let (chain, complete) = self.qualified_ancestors(base);
+        if let Some((ret, _, _)) = self.lookup_on_qualified_chain(&chain, method) {
+            // Same as the `extend` path: the receiver here is a class
+            // object, so a call-site `instance` return declines.
+            return (drop_call_site_return(ret), true, complete);
+        }
+        (None, false, complete)
     }
 
     /// The first declarer of `method` on `class_name`'s SINGLETON surface,
@@ -10854,26 +11029,23 @@ impl CoreData {
                 }
             }
         }
-        // (3) the class object's own ancestry — the first base whose
-        //     ancestor chain declares `method` (`Kernel#exit` sits inside
-        //     `Class`'s chain already).
-        const BASES: [&str; 5] = ["Class", "Module", "Object", "Kernel", "BasicObject"];
-        for base in BASES {
-            if !self.classes.contains_key(base) {
-                return None;
-            }
-            let (chain, complete) = self.ancestors(base);
-            if !complete {
-                return None;
-            }
-            for anc in chain {
-                if let Some(entry) = self.classes.get(anc) {
-                    if entry.methods.contains_key(method) {
-                        return Some((anc, entry.bot_methods.contains(method)));
-                    }
-                    if entry.aliases.contains_key(method) {
-                        return Some((anc, false));
-                    }
+        // (3) the class object's own ancestry — the base chain a class
+        //     object (Class) or module object (Module) is an instance of.
+        let base = if self.receiver_is_module(class_name) { "Module" } else { "Class" };
+        if !self.qualified.contains_key(base) {
+            return None;
+        }
+        let (chain, complete) = self.qualified_ancestors(base);
+        if !complete {
+            return None;
+        }
+        for anc in chain {
+            if let Some(entry) = self.qualified.get(anc) {
+                if entry.methods.contains_key(method) {
+                    return Some((anc, entry.bot_methods.contains(method)));
+                }
+                if entry.aliases.contains_key(method) {
+                    return Some((anc, false));
                 }
             }
         }

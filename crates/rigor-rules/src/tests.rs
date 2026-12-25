@@ -11138,6 +11138,587 @@ fn meta_class_core_values_and_nominal_1353() {
     );
 }
 
+/// rigor-rs#1383 (slice 1): a `Singleton` receiver resolves the inherited
+/// `Class` -> `Module` -> `Object` -> `Kernel` -> `BasicObject` instance
+/// methods (and their `self`/`instance` returns) through the ordinary
+/// instance-method overload tables, with the class object as receiver.
+/// Covers findings 1 and 2 (first five rows), the plain-constant twin, module
+/// object controls, source-definition precedence, and #1363's failed-base
+/// guards.
+#[test]
+fn singleton_inherited_base_instance_methods_1383() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        let mut out: Vec<Row> = run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .filter(|d| d.rule_id != "rbs.coverage.definition-build-failed")
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect();
+        out.sort_by_key(|r| (r.1, r.2, r.0));
+        out
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+    let nilrecv = |line: usize, col: usize, method: &str| -> Row {
+        (
+            CALL_POSSIBLE_NIL_RECEIVER,
+            line,
+            col,
+            format!("possible nil receiver: `{method}' is undefined on NilClass"),
+        )
+    };
+    let class_sig = "class Class\n  def zork: () -> String\nend\n";
+
+    // Finding 1: a never-nil inherited base method on x.class used as a
+    // condition; the nil branch is dead / the possible-nil channel is silent.
+    for (label, src) in [
+        ("1383-f1a", "y = 1.class.inspect ? 1 : nil\ny.succ\n"),
+        ("1383-f1b", "y = StandardError.new.class.inspect ? 1 : nil\ny.succ\n"),
+        ("1383-f1d", "x = 1.class.inspect\ny = x.nil? ? nil : 1\ny.succ\n"),
+    ] {
+        assert_eq!(rows(label, "", src), vec![], "{label}");
+    }
+    assert_eq!(
+        rows("1383-f1c", "", "y = 1.class.inspect ? nil : 1\ny.succ\n"),
+        vec![undef(2, 3, "succ", "nil")]
+    );
+    for (label, src) in [
+        ("1383-f1e", "y = 1.class.zork ? 1 : nil\ny.succ\n"),
+        ("1383-f1f", "c = nil\nc = 1 if 1.class.zork\nc.succ\n"),
+    ] {
+        assert_eq!(rows(label, class_sig, src), vec![], "{label}");
+    }
+
+    // Finding 2, first five rows: inherited base returns feed chained calls.
+    assert_eq!(
+        rows("1383-f2a", class_sig, "1.class.zork.nope\n"),
+        vec![undef(1, 14, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-f2b", "", "1.class.inspect.nope\n"),
+        vec![undef(1, 17, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-f2c", "", "1.class.hash.nope\n"),
+        vec![undef(1, 14, "nope", "Integer")]
+    );
+    assert_eq!(
+        rows("1383-f2d", "", "1.class.superclass.name.nope\n"),
+        vec![undef(1, 25, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-f2e", "", "1.class.class.name.nope\n"),
+        vec![undef(1, 20, "nope", "String")]
+    );
+    // The plain-constant twin (already an FP before #1377).
+    assert_eq!(
+        rows(
+            "1383-const-inspect",
+            "",
+            "y = Integer.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+
+    // `self` returns on a class object stay the class object; block `tap`
+    // keeps it and still honours break arms.
+    for (src, line, col, recv) in [
+        ("1.class.dup.zork", 1, 13, "singleton(Integer)"),
+        ("1.class.itself.zork", 1, 16, "singleton(Integer)"),
+        ("1.class.freeze.zork", 1, 16, "singleton(Integer)"),
+        ("1.class.tap { |x| x }.zork", 1, 23, "singleton(Integer)"),
+    ] {
+        assert_eq!(
+            rows("1383-self-return", "", src),
+            vec![undef(line, col, "zork", recv)],
+            "{src}"
+        );
+    }
+    assert_eq!(
+        rows(
+            "1383-tap-break",
+            "",
+            "y = 1.class.tap { break 'a' }\ny.zork\n"
+        ),
+        vec![undef(2, 3, "zork", "\"a\"")]
+    );
+
+    // A module object is an instance of `Module`, not `Class`: `new` and
+    // `superclass` stay undefined, while Module/Object/Kernel methods resolve.
+    assert_eq!(
+        rows("1383-mod-new", "", "Comparable.new\n"),
+        vec![undef(1, 12, "new", "singleton(Comparable)")]
+    );
+    assert_eq!(
+        rows("1383-mod-superclass", "", "Comparable.superclass\n"),
+        vec![undef(1, 12, "superclass", "singleton(Comparable)")]
+    );
+    assert_eq!(
+        rows("1383-mod-inspect", "", "Comparable.inspect.nope\n"),
+        vec![undef(1, 20, "nope", "String")]
+    );
+    assert_eq!(
+        rows("1383-mod-hash", "", "Comparable.hash.nope\n"),
+        vec![undef(1, 17, "nope", "Integer")]
+    );
+    assert_eq!(
+        rows("1383-mod-dup", "", "Comparable.dup.zork\n"),
+        vec![undef(1, 16, "zork", "singleton(Comparable)")]
+    );
+    // A private base-instance method (`Kernel#select`, `puts`, `sleep`) is
+    // not callable with an explicit receiver on a class object: the reference
+    // keeps the chain Dynamic rather than minting `Kernel#select`'s
+    // `Array[String]` (the mastodon `Account.select(...).find_remote` FP).
+    assert_eq!(
+        rows(
+            "1383-private-base",
+            "",
+            "class Account\nend\nAccount.select([], [], []).find_remote('x')\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-private-base-rbs",
+            "",
+            "Integer.select([], [], []).find_remote('x')\n"
+        ),
+        vec![]
+    );
+    // A top-level project-sig CLASS whose leaf collides with a nested stdlib
+    // MODULE (`Digest::Instance`, `AST::Processor::Mixin`) must still read
+    // `Class#new`, not the module base chain (snapshot fixtures 70 and 177).
+    assert_eq!(
+        rows(
+            "1383-nested-module-leaf-instance",
+            "class Instance\n  def clusters: () -> Array[untyped]\nend\n",
+            "Instance.new\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-nested-module-leaf-mixin",
+            "class Mixin\n  def take: (Integer b) -> void\nend\n",
+            "Mixin.new.take(1)\n"
+        ),
+        vec![]
+    );
+
+    // Source definitions on a source-only class win over the base RBS answer;
+    // an RBS-known class keeps the reference's RBS dispatch answer.
+    assert_eq!(
+        rows(
+            "1383-src-only-def",
+            "",
+            "class Foo\n  def self.inspect = nil\nend\ny = Foo.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![
+            (
+                "flow.always-truthy-condition",
+                4,
+                5,
+                "condition is always falsey (the surrounding flow proves it folds to a constant)"
+                    .to_string()
+            ),
+            undef(5, 3, "succ", "nil"),
+        ]
+    );
+    assert_eq!(
+        rows(
+            "1383-src-only-control",
+            "",
+            "class Foo\nend\ny = Foo.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-core-source-def",
+            "",
+            "class Integer\n  def self.inspect = nil\nend\ny = 1.class.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+    assert_eq!(
+        rows(
+            "1383-class-reopen",
+            "",
+            "class Class\n  def inspect = nil\nend\ny = 1.class.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![]
+    );
+
+    // Failed `Class` base (#1363): the inherited base surface must decline.
+    let failed_class = "class Class\n  include NoSuchMod\nend\n";
+    assert_eq!(
+        rows(
+            "1383-failed-class",
+            failed_class,
+            "y = 1.class.inspect ? 1 : nil\ny.succ\n"
+        ),
+        vec![nilrecv(2, 3, "succ")]
+    );
+    assert_eq!(
+        rows(
+            "1383-failed-class-chain",
+            failed_class,
+            "1.class.inspect.nope\n1.class.zork\n"
+        ),
+        vec![]
+    );
+
+    // Must-still-fire controls from #1377 / #1342.
+    assert_eq!(
+        rows("1383-ctrl-zork", "", "1.class.zork\n"),
+        vec![undef(1, 9, "zork", "singleton(Integer)")]
+    );
+    assert_eq!(
+        rows("1383-ctrl-name", "", "1.class.name.nope\n"),
+        vec![undef(1, 14, "nope", "String")]
+    );
+}
+
+/// rigor-rs#1383 Round 1: a `break` inside an `if`/`unless`/ternary predicate
+/// must not re-enter the block call being typed (the `span_on_dead_branch`
+/// stack overflow), and a `break` operand/guard reading a local written by a
+/// nested statement or reached after control flow must not use the stale flat
+/// overlay (`w = nil` -> nil PNR).
+#[test]
+fn block_break_predicate_recursion_and_stale_locals_1383() {
+    let silent = |label: &str, rbs: &str, src: &str| {
+        let d = run_with_project_sig(label, rbs, src.as_bytes());
+        assert!(d.is_empty(), "{label}: expected silent, got {d:?}");
+    };
+    for (label, src) in [
+        ("1383-rec-mod-if", "y = 1 if ARGV.each { |v| break 1 if v }\n"),
+        ("1383-rec-ternary", "y = ARGV.each { |v| break 1 if v } ? 1 : nil\n"),
+        ("1383-rec-unless", "unless ARGV.each { |v| break 1 if v }; p 1; end\n"),
+        ("1383-rec-assign-if", "if (r = ARGV.each { |v| break 1 if v }); p 1; end\n"),
+        ("1383-rec-return-if", "return if ARGV.each { |v| break 1 if v }\n"),
+        ("1383-rec-any", "if ARGV.any? { |v| break true if v }; p 1; end\n"),
+        (
+            "1383-rec-prime",
+            "def f(n)\n  self_minus_1 = n - 1\n  r = 2\n  x = 1\n  return false if r.times do\n    x = x.pow(2, n)\n    break if x == self_minus_1\n  end\nend\n",
+        ),
+    ] {
+        silent(label, "", src);
+    }
+    silent(
+        "1383-rec-sig-repo",
+        "class Repo\nend\n",
+        "if Repo.tap { |r| break 1 if r }; p 1; end\n",
+    );
+    for (label, src) in [
+        (
+            "1383-stale-if",
+            "x = [1, 2].each { |v| w = nil; if v; w = 'a'; break w; end }\nx.first\n",
+        ),
+        (
+            "1383-stale-orwrite",
+            "x = [1, 2].each { |v| w = nil; w ||= 'a'; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-else",
+            "x = [1, 2].each { |v| w = nil; if rand > 1 then w = 'a' else w = 'b' end; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-begin",
+            "x = [1, 2].each { |v| w = nil; begin; w = 'a'; end; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-case",
+            "x = [1, 2].each { |v| w = nil; case v; when 1 then w = 'a'; break w; end }\nx.first\n",
+        ),
+        (
+            "1383-stale-while",
+            "x = [1, 2].each { |v| w = nil; while w.nil?; w = 'a'; end; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-next",
+            "x = [1, 2].each { |v| w = nil; next unless w; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-unless",
+            "x = [1, 2].each { |v| s = v.to_s; break unless s }\nx.first\n",
+        ),
+    ] {
+        silent(label, "", src);
+    }
+    // Controls: the #1383 / #1388 finding-1 break rows keep matching.
+    let undef = |label: &str, rbs: &str, src: &str, recv: &str| {
+        let d = run_with_project_sig(label, rbs, src.as_bytes());
+        assert_eq!(d.len(), 1, "{label}: {d:?}");
+        assert_eq!(d[0].rule_id, CALL_UNDEFINED_METHOD, "{label}");
+        assert!(
+            d[0].message.ends_with(&format!("for {recv}")),
+            "{label}: {}",
+            d[0].message
+        );
+    };
+    undef(
+        "1383-break-literal",
+        "",
+        "y = [1].each { |x| break 'a' }\ny.zork\n",
+        "\"a\" | Array",
+    );
+    undef(
+        "1383-break-class",
+        "",
+        "y = 1.class.tap { break 'a' }\ny.zork\n",
+        "\"a\"",
+    );
+    silent(
+        "1383-break-repo-size",
+        "class Repo\n  def self.open: () { (Repo) -> void } -> Repo\n  def size: () -> Integer\nend\n",
+        "x = Repo.open { |r| break r.size }; x.succ\n",
+    );
+}
+
+/// rigor-rs#1383 (step 2): `x.class` where the reference holds a wider carrier
+/// than the port (conditional/block constant writes, block `break` arms,
+/// literal-container/string folds to Tuple/Constant, `Array.new`/`Regexp.new`
+/// lifts, refined `IntegerRange#abs`) declines `meta_class`, so `.class` falls
+/// through to plain `Class`. Controls keep firing.
+#[test]
+fn meta_class_wider_receiver_declines_1383() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect()
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+    for (label, src) in [
+        ("1383-f3a", "X = 1\nX = 'a' if ARGV.empty?\nX.class.zork\n"),
+        ("1383-f3b", "X = 1\n[1].each { X = 'a' }\nX.class.zork\n"),
+        ("1383-f3c", "X = 1.class\nX = String if ARGV.empty?\nX.zork\n"),
+        ("1383-f3d", "x = 1.class { break 'a' }\nx.zork\n"),
+        ("1383-f3e", "y = [1].each { |x| break 'a' }\ny.class.zork\n"),
+        ("1383-f3f", "[1].uniq.class.zork\n"),
+        ("1383-f3g", "Array.new(3).class.zork\n"),
+        ("1383-f3h", "Regexp.new('a').class.zork\n"),
+        ("1383-f3-map", "[1].map(&:to_s).class.zork\n"),
+        ("1383-f3-dup", "[1].dup.class.zork\n"),
+        ("1383-f3-rev", "[1].reverse.class.zork\n"),
+        ("1383-f3-cmp", "[1].compact.class.zork\n"),
+        ("1383-f3-flat", "[[1]].flatten.class.zork\n"),
+        ("1383-f3-chars", "\"ab\".chars.class.zork\n"),
+        ("1383-f3-keys", "{a: 1}.keys.class.zork\n"),
+        ("1383-f3-toa", "{a: 1}.to_a.class.zork\n"),
+    ] {
+        assert_eq!(rows(label, "", src), vec![], "{label}");
+    }
+    // The #1383 comment row: `a.size.abs` is a refined non-negative-int on the
+    // reference, so `.class` is plain Class.
+    let ir_sig = "class IR\n  def self.a: () -> Array[Integer]\nend\n";
+    assert_eq!(
+        rows(
+            "1383-comment-row",
+            ir_sig,
+            "a = IR.a; a.size.abs.class.zork\n"
+        ),
+        vec![]
+    );
+    // Controls: carriers the reference keeps as Nominal (or a Constant in the
+    // eight metaclasses) still mint their singleton.
+    for (label, src, line, col, recv) in [
+        ("1383-ctrl-join", "[1].join.class.zork\n", 1, 16, "singleton(String)"),
+        ("1383-ctrl-upcase", "\"a\".upcase.class.zork\n", 1, 18, "singleton(String)"),
+        ("1383-ctrl-hashnew", "Hash.new(0).class.zork\n", 1, 19, "singleton(Hash)"),
+        ("1383-ctrl-first", "[1].first.class.zork\n", 1, 17, "singleton(Integer)"),
+        ("1383-ctrl-size", "[1].size.class.zork\n", 1, 16, "singleton(Integer)"),
+        ("1383-ctrl-err", "StandardError.new.class.zork\n", 1, 25, "singleton(StandardError)"),
+    ] {
+        assert_eq!(
+            rows(label, "", src),
+            vec![undef(line, col, "zork", recv)],
+            "{label}"
+        );
+    }
+}
+
+/// rigor-rs#1383 (step 3): singleton methods the port cannot see
+/// (`Struct.new` / `Data.define` member-layout superclasses, module-attr
+/// macros), an RBS `method_missing` on the singleton side, and refinements of
+/// `class`.
+#[test]
+fn singleton_surface_invisible_methods_and_refinements_1383() {
+    type Row = (&'static str, usize, usize, String);
+    let rows = |label: &str, rbs: &str, src: &str| -> Vec<Row> {
+        let bytes = src.as_bytes();
+        run_with_project_sig(label, rbs, bytes)
+            .into_iter()
+            .map(|d| {
+                let line = bytes[..d.start_offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let line_start = bytes[..d.start_offset]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                (
+                    d.rule_id,
+                    line,
+                    d.start_offset - line_start + 1,
+                    d.message,
+                )
+            })
+            .collect()
+    };
+    let undef = |line: usize, col: usize, method: &str, recv: &str| -> Row {
+        (
+            CALL_UNDEFINED_METHOD,
+            line,
+            col,
+            format!("undefined method `{method}' for {recv}"),
+        )
+    };
+    let foo_sig = "class Foo\n  def a: () -> Integer\nend\n";
+
+    // Finding 4: Struct.new / Data.define superclass instances are member
+    // carriers on the reference, so `.class` is plain Class.
+    for (label, src) in [
+        (
+            "1383-f4-struct",
+            "class Foo < Struct.new(:a); end\nFoo.new(1).class.members\n",
+        ),
+        (
+            "1383-f4-data",
+            "class Foo < Data.define(:a); end\nFoo.new(1).class.members\n",
+        ),
+    ] {
+        assert_eq!(rows(label, foo_sig, src), vec![], "{label}");
+    }
+    // `cattr_accessor` defines the name on both sides; `attr_reader` only on
+    // instances, and an unknown macro defines nothing visible to the table.
+    for (label, src) in [
+        (
+            "1383-f4-cattr-instance",
+            "class Foo\n  cattr_accessor :conf\nend\nFoo.new.class.conf\n",
+        ),
+        (
+            "1383-f4-cattr-singleton",
+            "class Foo\n  cattr_accessor :conf\nend\nFoo.conf\n",
+        ),
+    ] {
+        assert_eq!(rows(label, foo_sig, src), vec![], "{label}");
+    }
+    assert_eq!(
+        rows(
+            "1383-f4-attr-control",
+            foo_sig,
+            "class Foo\n  attr_reader :conf\nend\nFoo.conf\n"
+        ),
+        vec![undef(4, 5, "conf", "singleton(Foo)")]
+    );
+    assert_eq!(
+        rows(
+            "1383-f4-macro-control",
+            foo_sig,
+            "class Foo\n  some_dsl :conf\nend\nFoo.conf\n"
+        ),
+        vec![undef(4, 5, "conf", "singleton(Foo)")]
+    );
+
+    // Finding 5: a project `sig/` singleton-side `method_missing` answers any
+    // class-method name; the no-sig control still fires.
+    let mm_sig =
+        "class Integer\n  def self.method_missing: (Symbol, *untyped) -> untyped\nend\n";
+    assert_eq!(
+        rows("1383-f5-mm-sig", mm_sig, "1.class.nope\n"),
+        vec![]
+    );
+    assert_eq!(
+        rows("1383-f5-mm-control", "", "1.class.nope\n"),
+        vec![undef(1, 9, "nope", "singleton(Integer)")]
+    );
+
+    // Finding 5: an in-effect `refine(String) { def class ... }` wins ahead
+    // of meta_class; without `using` the refinement is not in effect.
+    let refine_src = "module Zz\n  refine String do\n    def class = 1\n  end\nend\nusing Zz\n'a'.class.succ\n";
+    assert_eq!(rows("1383-f5-refine", "", refine_src), vec![]);
+    assert_eq!(
+        rows(
+            "1383-f5-refine-control",
+            "",
+            "module Zz\n  refine String do\n    def class = 1\n  end\nend\n'a'.class.succ\n"
+        ),
+        vec![undef(6, 11, "succ", "singleton(String)")]
+    );
+}
+
+/// rigor-rs#1383 (step 4): a `Singleton` argument feeds the single-overload
+/// argument-type-mismatch channel as a class object (`Class` acceptance), so
+/// `Foo.new.t(1.class)` reports the reference's `got singleton(Integer)`.
+#[test]
+fn singleton_argument_atm_1383() {
+    let rbs = "class Foo\n  def t: (String x) -> String\nend\n";
+    let diags = run_with_project_sig("1383-singleton-atm", rbs, b"Foo.new.t(1.class)\n");
+    assert_eq!(diags.len(), 1, "expected one ATM, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_ARGUMENT_TYPE_MISMATCH);
+    assert_eq!(
+        diags[0].message,
+        "argument type mismatch at parameter `x' of `t' on Foo: expected String, got singleton(Integer)"
+    );
+    assert!(run_with_project_sig(
+        "1383-singleton-atm-ok",
+        "class Foo\n  def t: (Class x) -> String\nend\n",
+        b"Foo.new.t(1.class)\n"
+    )
+    .is_empty());
+}
+
 /// rigor-rs#1352: overloads that disagree on truthiness answer the reference's
 /// selected overload (its strict pass picks the first matching overload), not
 /// an all-overloads agreement. The first-truthy rows stay silent; the

@@ -389,6 +389,11 @@ pub(crate) fn check_call(
         if typer.source().core_singleton_hook(index, name) {
             return None;
         }
+        // Upstream #2792 — an RBS-declared `method_missing` on the singleton
+        // side (a project `sig/` `def self.method_missing`) answers any name.
+        if index.singleton_missing_hook_declared(name) {
+            return None;
+        }
         // Upstream v0.4.6 (#2269 / #2094) — `singleton_mixin_may_answer?`.
         if typer.source().core_singleton_mixin_may_answer(index, name, method) {
             return None;
