@@ -79,3 +79,109 @@ fn implicit_object_overload_only_reaches_module_alias_includer() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// rigor-rs#1385 section 2(a): a recursive include through a module alias
+/// raises `RecursiveAncestorError` on the reference, so the includer (with or
+/// without an overload-only member) must not answer signatures.
+#[test]
+fn recursive_module_alias_include_declines() {
+    for (tag, overload) in [
+        (
+            "s2a_with_overload",
+            "  def m1: (Integer) -> String | ...\n",
+        ),
+        ("s2a_plain", ""),
+    ] {
+        let src = format!(
+            "module M1\n  include L0\n  def m1: () -> String\nend\n\
+             module L0 = M1\n\
+             class K4\n  include L0\n{overload}  def i: () -> String\nend\n"
+        );
+        let (idx, dir) = load_one(tag, &src);
+        assert!(idx.class_has_method("K4", "zork"), "{tag}: instance must decline");
+        assert!(
+            idx.class_has_singleton_method("K4", "zork"),
+            "{tag}: singleton must decline"
+        );
+        assert_eq!(idx.method_return("K4", "i"), None, "{tag}");
+        assert_eq!(idx.method_arity("K4", "i"), None, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Mutual includes through aliases.
+    let (idx, dir) = load_one(
+        "s2a_mutual_alias",
+        "module M1\n  include L2\n  def m1: () -> String\nend\n\
+         module M2\n  include L1\n  def m2: () -> String\nend\n\
+         module L1 = M1\n\
+         module L2 = M2\n\
+         class K4\n  include L1\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("K4", "zork"));
+    assert!(idx.class_has_singleton_method("K4", "zork"));
+    assert_eq!(idx.method_return("K4", "i"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Superclass cycle written through an alias.
+    let (idx, dir) = load_one(
+        "s2a_super_alias",
+        "class A < BA\nend\nclass B < A\nend\nclass BA = B\n\
+         class K < A\n  def i: () -> String\n  def self.y: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("K", "zork"));
+    assert!(idx.class_has_singleton_method("K", "zork"));
+    assert_eq!(idx.method_return("K", "i"), None);
+    assert_eq!(idx.singleton_method_return("K", "y"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rigor-rs#1385 section 2(a) controls: a direct self-include keeps its
+/// reconstructed `RecursiveAncestorError` row; repeated and diamond includes
+/// (including through an alias) are not cycles and stay buildable.
+#[test]
+fn recursive_alias_include_controls_stay_buildable() {
+    let (idx, dir) = load_one(
+        "s2a_direct_self_include",
+        "module M1\n  include M1\n  def m1: () -> String\nend\n\
+         class K4\n  include M1\n  def m1: (Integer) -> String | ...\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("K4", "zork"));
+    assert!(idx.class_has_singleton_method("K4", "zork"));
+    let f = idx
+        .definition_build_facts()
+        .failures
+        .get("K4")
+        .expect("direct cycle keeps its exact failure");
+    assert_eq!(f.error_class, "RBS::RecursiveAncestorError");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load_one(
+        "s2a_repeated_diamond",
+        "module M\n  def m: () -> String\nend\n\
+         module P\n  include M\nend\n\
+         module Q\n  include M\nend\n\
+         class K\n  include M\n  include M\n  def i: () -> String\nend\n\
+         class D\n  include P\n  include Q\n  def i: () -> String\nend\n",
+    );
+    for q in ["K", "D"] {
+        assert!(!idx.class_has_method(q, "zork"), "{q}: must still witness absence");
+        assert!(
+            !idx.class_has_singleton_method(q, "zork"),
+            "{q}: singleton must still witness absence"
+        );
+        assert_eq!(idx.method_return(q, "i"), Some("String"), "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A valid module-alias include whose overload-only member continues a base
+    // in the included module stays buildable and witnesses absence.
+    let (idx, dir) = load_one(
+        "s2a_valid_alias_overload",
+        "module M\n  def m1: () -> String\nend\n\
+         module L = M\n\
+         class K\n  include L\n  def m1: (Integer) -> String | ...\nend\n",
+    );
+    assert_eq!(idx.method_return("K", "m1"), Some("String"));
+    assert_eq!(idx.method_arity("K", "m1"), Some((0, Some(1))));
+    let _ = std::fs::remove_dir_all(&dir);
+}

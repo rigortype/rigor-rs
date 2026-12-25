@@ -12761,6 +12761,120 @@ impl Builder {
             }
         }
 
+        // rigor-rs#1385 section 2(a): recursive instance ancestors written
+        // through a class/module alias (`module M1; include L0; end;
+        // module L0 = M1`, mutual includes, superclass cycles). RBS's
+        // `AncestorBuilder#instance_ancestors` normalizes each header name
+        // through the alias table and raises `RecursiveAncestorError` on a
+        // back edge. `compute_definition_build_facts` already reconstructs
+        // the direct form from the written links, but its CoreData walk does
+        // not carry the alias table, so mark alias-involving cycles here.
+        // Repeated/diamond links are not back edges and stay buildable; a
+        // cycle with no alias edge is left to the existing facts path (its
+        // exact warning row must not move).
+        {
+            let mut graph: HashMap<&'static str, Vec<(&'static str, bool)>> =
+                HashMap::with_capacity(self.qualified.len());
+            for (&qual, entry) in &self.qualified {
+                let mut edges: Vec<(&'static str, bool)> = Vec::new();
+                for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                    let Some(t) = self.resolve_header_ref(w, ctx) else { continue };
+                    if !self.qualified.get(t).is_some_and(|e| e.is_module) {
+                        continue;
+                    }
+                    let alias_used = self.resolve_type_name_rbs(w, ctx) != Some(t);
+                    edges.push((t, alias_used));
+                }
+                if !entry.is_module {
+                    if qual != "BasicObject" {
+                        if let Some((w, ctx)) = &entry.superclass_written {
+                            if let Some(t) = self.resolve_header_ref(w, ctx) {
+                                if self.qualified.get(t).is_some_and(|e| !e.is_module) {
+                                    let alias_used =
+                                        self.resolve_type_name_rbs(w, ctx) != Some(t);
+                                    edges.push((t, alias_used));
+                                }
+                            }
+                        } else if let Some((&object, _)) =
+                            self.qualified.get_key_value("Object")
+                        {
+                            edges.push((object, false));
+                        }
+                    }
+                } else if entry.self_types_written.is_empty() {
+                    if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                        edges.push((object, false));
+                    }
+                } else {
+                    for (w, ctx) in &entry.self_types_written {
+                        let leaf = w.rsplit("::").next().unwrap_or(w);
+                        if leaf.starts_with('_') {
+                            continue;
+                        }
+                        let Some(t) = self.resolve_header_ref(w, ctx) else { continue };
+                        if !self.qualified.contains_key(t) {
+                            continue;
+                        }
+                        let alias_used = self.resolve_type_name_rbs(w, ctx) != Some(t);
+                        edges.push((t, alias_used));
+                    }
+                }
+                graph.insert(qual, edges);
+            }
+            fn visit_cycle(
+                node: &'static str,
+                incoming_alias: bool,
+                graph: &HashMap<&'static str, Vec<(&'static str, bool)>>,
+                state: &mut HashMap<&'static str, u8>,
+                stack: &mut Vec<(&'static str, bool)>,
+                failed: &mut HashSet<&'static str>,
+            ) {
+                match state.get(node).copied().unwrap_or(0) {
+                    2 => return,
+                    1 => {
+                        if let Some(pos) = stack.iter().rposition(|&(n, _)| n == node) {
+                            let alias_in_cycle = incoming_alias
+                                || stack[pos + 1..].iter().any(|&(_, alias)| alias);
+                            if alias_in_cycle {
+                                for &(n, _) in &stack[pos..] {
+                                    failed.insert(n);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                state.insert(node, 1);
+                stack.push((node, incoming_alias));
+                if let Some(edges) = graph.get(node) {
+                    for &(to, alias_used) in edges {
+                        visit_cycle(to, alias_used, graph, state, stack, failed);
+                    }
+                }
+                stack.pop();
+                state.insert(node, 2);
+            }
+            let mut state: HashMap<&'static str, u8> = HashMap::new();
+            let mut stack: Vec<(&'static str, bool)> = Vec::new();
+            let mut cycle_failed: HashSet<&'static str> = HashSet::new();
+            let mut keys: Vec<&'static str> = graph.keys().copied().collect();
+            keys.sort_unstable();
+            for key in keys {
+                visit_cycle(
+                    key,
+                    false,
+                    &graph,
+                    &mut state,
+                    &mut stack,
+                    &mut cycle_failed,
+                );
+            }
+            for qual in cycle_failed {
+                out.push((qual, false));
+            }
+        }
+
         // Invalid type application.
         for app in &tracking.type_apps {
             let Some(target) = self.resolve_header_ref(app.written, &app.ctx) else {
