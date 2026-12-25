@@ -12047,6 +12047,447 @@ fn self_class_name_declines_on_failed_class_or_module_base() {
     assert_eq!(diags[0].message, "undefined method `nope' for String");
 }
 
+/// rigor-rs#1378 findings 1, 9, 10-A1 and 11 (first two rows): a failed
+/// definition keeps its union/type-variable truthiness; only a `nil?` dispatch
+/// on a failed CLASS member declines, while a failed module answers through
+/// the reference's `Object` fallback.
+#[test]
+fn failed_build_truthiness_union_type_var_and_module_fallback_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let failed_class = "class Repo\n  include NoSuchMod\nend\nclass Good\nend\nclass Q\n  def find: () -> (Repo | Integer)\n  def tt: [T] (T, T) -> T\n  def tut: [T] (T, T) -> (T | Good)\nend\n";
+    for (label, src) in [
+        ("truthy-ternary", &b"y = Q.new.find ? 1 : nil; y.succ\n"[..]),
+        ("truthy-if", b"y = nil; y = 1 if Q.new.find; y.succ\n"),
+        ("typevar-ternary", b"y = Q.new.tt(Repo.new, Good.new) ? 1 : nil; y.succ\n"),
+        ("typevar-if", b"y = nil; y = 1 if Q.new.tt(Repo.new, Good.new); y.succ\n"),
+        ("typevar-tut", b"y = Q.new.tut(Good.new, Repo.new) ? 1 : nil; y.succ\n"),
+        ("typevar-nilq", b"Q.new.tt(Repo.new, Good.new).nil?.nope\n"),
+        ("failed-class-nilq", b"Q.new.find.nil?.nope\n"),
+    ] {
+        let diags = call_diags(label, failed_class, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags(
+        "truthy-and",
+        failed_class,
+        b"(Q.new.find && 1).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 1");
+
+    let diags = call_diags(
+        "typevar-and",
+        failed_class,
+        b"(Q.new.tt(Repo.new, Good.new) && 1).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 1");
+
+    // Failed module: truthiness still narrows, and nil? answers false through
+    // the Object fallback.
+    let failed_module = "module Repo\n  include NoSuchMod\nend\nclass Q\n  def find: () -> (Repo | Integer)\n  def self.um: () -> (Repo | Integer)\nend\n";
+    for (label, src) in [
+        ("module-ternary", &b"y = Q.new.find ? 1 : nil; y.succ\n"[..]),
+        ("module-if", b"w = nil; w = 1 if Q.new.find; w.succ\n"),
+        ("module-singleton-ternary", b"z = Q.um.nil? ? nil : 1; z.succ\n"),
+    ] {
+        let diags = call_diags(label, failed_module, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    for (label, src, col) in [
+        ("module-nilq", &b"Q.new.find.nil?.nope\n"[..], 17usize),
+        ("module-singleton-nilq", b"Q.um.nil?.nope\n", 11),
+    ] {
+        let diags = call_diags(label, failed_module, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, "undefined method `nope' for false");
+        assert_eq!(diags[0].start_offset, col - 1, "{label}");
+    }
+    let diags = call_diags(
+        "module-and",
+        failed_module,
+        b"(Q.new.find && 1).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 1");
+
+    // The remaining failure shapes: a class failing only through `extend` keeps
+    // its instance dispatch; `module Repo : Integer` and an Object alias fail
+    // the module and still answer nil? through Object.
+    for (label, rbs) in [
+        (
+            "class-extend",
+            "class Repo\n  extend NoSuchMod\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n".to_string(),
+        ),
+        (
+            "module-self",
+            "module Repo : Integer\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n".to_string(),
+        ),
+        (
+            "object-alias",
+            "class Object\n  alias my_id __id__\nend\nmodule Repo\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n".to_string(),
+        ),
+    ] {
+        let diags = call_diags(&format!("{label}-truthy"), &rbs, b"y = Q.new.find ? 1 : nil; y.succ\n");
+        assert!(diags.is_empty(), "{label} truthy: got {diags:?}");
+        let diags = call_diags(&format!("{label}-nilq"), &rbs, b"Q.new.find.nil?.nope\n");
+        assert_eq!(diags.len(), 1, "{label} nilq: got {diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for false");
+    }
+
+    // FalseClass failed keeps falsey evidence: the ternary binds nil and the
+    // receiver fires `for nil` (not a possible-nil receiver).
+    let false_class = "class FalseClass\n  include NoSuchMod\nend\nclass Q\n  def falsy: () -> (NilClass | FalseClass)\nend\n";
+    for (label, src) in [
+        ("false-ternary", &b"y = Q.new.falsy ? 1 : nil; y.succ\n"[..]),
+        ("false-or", b"v = Q.new.falsy; y = (v || nil); y.succ\n"),
+    ] {
+        let diags = call_diags(label, false_class, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, "undefined method `succ' for nil");
+    }
+
+    // Intersection with a failed core module answers nil? through Object.
+    let comparable = "module Comparable\n  include NoSuchMod\nend\nclass Q\n  def interl: () -> (Comparable & String)\nend\n";
+    let diags = call_diags("intersection-nilq", comparable, b"Q.new.interl.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let diags = call_diags(
+        "intersection-ternary",
+        comparable,
+        b"y = Q.new.interl.nil? ? nil : 1; y.succ\n",
+    );
+    assert!(diags.is_empty(), "got {diags:?}");
+
+    // Controls: the same rows in a clean project keep their calls, and the
+    // failed-class `Q.new.os.nil?.nope` row from #1366 stays silent.
+    let clean = "class Q\n  def find: () -> (Integer | String)\n  def self.um: () -> (Integer | String)\nend\n";
+    let diags = call_diags("clean-union-nilq", clean, b"Q.new.find.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let diags = call_diags("clean-union-ternary", clean, b"y = Q.new.find ? 1 : nil; y.succ\n");
+    assert!(diags.is_empty(), "got {diags:?}");
+    let string_failed = "class String\n  include NoSuchMod\nend\nclass Q\n  def os: () -> (String | Integer)\nend\n";
+    let diags = call_diags("failed-class-string-nilq", string_failed, b"Q.new.os.nil?.nope\n");
+    assert!(diags.is_empty(), "got {diags:?}");
+}
+
+/// rigor-rs#1378 findings 4 and 10-A2: `self.class.name` / `.to_s` in a
+/// module is an instance call on `Class` (the module's own failure does not
+/// matter); in a class it is a singleton call on the enclosing class (a
+/// `Class`/`Module` extend failure does not reach it).
+#[test]
+fn self_class_name_checks_module_class_not_singleton_base_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let name_src = b"module Mo; def q; self.class.name.nope; end; end\n";
+    let to_s_src = b"module Mo; def q2; z = self.class.to_s ? 1 : nil; z.succ; end; end\n";
+    for (label, rbs) in [
+        ("mo-include", "module Mo\n  include NoSuchMod\n  def q: () -> void\nend\n".to_string()),
+        ("mo-extend", "module Mo\n  extend NoSuchMod\n  def q: () -> void\nend\n".to_string()),
+        ("mo-self-type", "module Mo : Integer\n  def q: () -> void\nend\n".to_string()),
+    ] {
+        let diags = call_diags(&format!("name-{label}"), &rbs, name_src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, "undefined method `nope' for String");
+        let diags = call_diags(&format!("tos-{label}"), &rbs, to_s_src);
+        assert!(diags.is_empty(), "{label} to_s: got {diags:?}");
+    }
+    let mo = "module Mo\n  def q: () -> void\nend\n";
+    for (label, prefix) in [
+        ("class-include", "class Class\n  include NoSuchMod\nend\n"),
+        ("module-include", "class Module\n  include NoSuchMod\nend\n"),
+    ] {
+        let diags = call_diags(
+            &format!("decline-{label}"),
+            &format!("{prefix}{mo}"),
+            name_src,
+        );
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags(
+        "decline-mo-class-extend",
+        "class Mo\n  extend NoSuchMod\nend\n",
+        name_src,
+    );
+    assert!(diags.is_empty(), "class Mo singleton failed: got {diags:?}");
+
+    let ko_src = b"class Ko; def q; self.class.name.nope; end; end\n";
+    let ko_tos = b"class Ko; def q; z = self.class.to_s ? 1 : nil; z.succ; end; end\n";
+    for (label, prefix) in [
+        ("class-extend", "class Class\n  extend NoSuchMod\nend\n"),
+        ("module-extend", "class Module\n  extend NoSuchMod\nend\n"),
+    ] {
+        let diags = call_diags(
+            &format!("ko-{label}"),
+            &format!("{prefix}{mo}class Ko\nend\n"),
+            ko_src,
+        );
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for String");
+        let diags = call_diags(
+            &format!("ko-tos-{label}"),
+            &format!("{prefix}{mo}class Ko\nend\n"),
+            ko_tos,
+        );
+        assert!(diags.is_empty(), "{label} to_s: got {diags:?}");
+    }
+    let diags = call_diags(
+        "ko-class-include",
+        "class Class\n  include NoSuchMod\nend\nclass Ko\nend\n",
+        ko_src,
+    );
+    assert!(diags.is_empty(), "failed Class base: got {diags:?}");
+
+    let diags = call_diags("clean", mo, name_src);
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+}
+
+/// rigor-rs#1378 findings 2, 8 and 10-A3 (core `.new`): the reference's
+/// `meta_new` answers before RBS dispatch, so a failed build does not silence
+/// a core-class `.new`; a literal-pattern `Regexp.new` folds to a constant
+/// and stays silent.
+#[test]
+fn core_dot_new_runs_before_failed_build_dispatch_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let class_failed = "class Class\n  include NoSuchMod\nend\n";
+    for (label, src, message) in [
+        ("string", &b"String.new.zork\n"[..], "undefined method `zork' for String"),
+        ("standard-error", b"StandardError.new(\"a\").zork\n", "undefined method `zork' for StandardError"),
+    ] {
+        let diags = call_diags(&format!("class-failed-{label}"), class_failed, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, message);
+    }
+    for (label, src) in [
+        ("string-ternary", &b"y = String.new.nil? ? nil : 1; y.succ\n"[..]),
+        ("hash-ternary", b"y = Hash.new(0).nil? ? nil : 1; y.succ\n"),
+        ("regexp-literal", b"Regexp.new(\"a\").zork\n"),
+        ("regexp-literal-opts", b"Regexp.new(\"a\", 2).zork\n"),
+    ] {
+        let diags = call_diags(&format!("class-failed-{label}"), class_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags(
+        "module-failed-string",
+        "class Module\n  include NoSuchMod\nend\n",
+        b"String.new.zork\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+    let diags = call_diags(
+        "object-extend-failed",
+        "class Object\n  extend NoSuchMod\nend\n",
+        b"String.new.zork\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+    let diags = call_diags(
+        "string-extend-failed",
+        "class String\n  extend NoSuchMod\nend\n",
+        b"String.new(\"a\").zork\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+
+    // Finding 8 / clean controls: the literal lift is independent of failure.
+    for (label, rbs) in [("clean", ""), ("failed-class", class_failed)] {
+        let diags = call_diags(
+            &format!("regexp-{label}"),
+            rbs,
+            b"Regexp.new(\"a\").zork\n",
+        );
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let diags = call_diags("clean-string-new", "", b"String.new.zork\n");
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `zork' for String");
+}
+
+/// rigor-rs#1378 finding 3, 10-A3 (Kernel) and 11 (`Math.sqrt`): Kernel
+/// intrinsics and the literal Math fold answer before RBS dispatch; the
+/// failed-build guard applies only when the fold itself declines.
+#[test]
+fn kernel_intrinsics_and_math_sqrt_fold_before_failed_build_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let module_failed = "class Module\n  include NoSuchMod\nend\n";
+    for (label, src, message) in [
+        ("format", &b"Kernel.format(\"%d\", 1).nope\n"[..], "undefined method `nope' for \"1\""),
+        ("integer", b"Kernel.Integer(\"1\").nope\n", "undefined method `nope' for 1"),
+        ("array", b"Kernel.Array(1).nope\n", "undefined method `nope' for Array[1]"),
+        ("sprintf", b"Kernel.sprintf(\"%d\", 1).nope\n", "undefined method `nope' for \"1\""),
+        ("float", b"Kernel.Float(\"1\").nope\n", "undefined method `nope' for 1.0"),
+        ("string", b"Kernel.String(1).nope\n", "undefined method `nope' for \"1\""),
+        ("hash", b"Kernel.Hash(nil).nope\n", "undefined method `nope' for {}"),
+        ("p", b"Kernel.p(1).nope\n", "undefined method `nope' for 1"),
+        ("pp", b"Kernel.pp(1).nope\n", "undefined method `nope' for 1"),
+        ("rooted", b"::Kernel.format(\"%d\", 1).nope\n", "undefined method `nope' for \"1\""),
+        ("safe-nav", b"Kernel&.format(\"%d\", 1).nope\n", "undefined method `nope' for \"1\""),
+    ] {
+        let diags = call_diags(&format!("kernel-{label}"), module_failed, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[0].message, message, "{label}");
+    }
+    let diags = call_diags(
+        "kernel-ternary",
+        module_failed,
+        b"y = Kernel.format(\"%d\", 1).nil? ? nil : 1; y.succ\n",
+    );
+    assert!(diags.is_empty(), "got {diags:?}");
+    let diags = call_diags(
+        "kernel-rand-range",
+        module_failed,
+        b"Kernel.rand(1..3).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    for (label, src) in [
+        ("rand-zero", &b"Kernel.rand.nope\n"[..]),
+        ("rand-arg", b"Kernel.rand(3).nope\n"),
+    ] {
+        let diags = call_diags(&format!("kernel-{label}"), module_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    // A Kernel INSTANCE failure fails the result classes too on the
+    // reference, so the chained call stays silent rather than firing.
+    let kernel_inc = "module Kernel\n  include NoSuchMod\nend\n";
+    for (label, src) in [
+        ("format", &b"Kernel.format(\"%d\", 1).nope\n"[..]),
+        ("integer", b"Kernel.Integer(\"1\").nope\n"),
+        ("array", b"Kernel.Array(1).nope\n"),
+        ("printer", b"Kernel.p(1).nope\n"),
+    ] {
+        let diags = call_diags(&format!("kernel-inc-{label}"), kernel_inc, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    for (label, rbs) in [
+        ("kernel-extend", "module Kernel\n  extend NoSuchMod\nend\n"),
+        ("module-mx", "class U\n  alias a nope\nend\nclass U2 = U\nmodule MX : U2\nend\nclass Module\n  include MX\nend\n"),
+    ] {
+        let diags = call_diags(
+            &format!("kernel-format-{label}"),
+            rbs,
+            b"Kernel.format(\"%d\", 1).nope\n",
+        );
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for \"1\"");
+        let diags = call_diags(
+            &format!("kernel-rand-{label}"),
+            rbs,
+            b"Kernel.rand.nope\n",
+        );
+        assert!(diags.is_empty(), "{label} rand: got {diags:?}");
+    }
+    let diags = call_diags(
+        "kernel-clean-format",
+        "",
+        b"Kernel.format(\"%d\", 1).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for \"1\"");
+    let diags = call_diags("kernel-clean-rand", "", b"Kernel.rand.nope\n");
+    assert_eq!(diags.len(), 1, "clean rand control: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for Float");
+
+    // Finding 11 / 6: Math.sqrt on a numeric literal folds before dispatch.
+    let math_failed = "module Math\n  include NoSuchMod\nend\n";
+    let diags = call_diags(
+        "math-sqrt-condition",
+        math_failed,
+        b"c = nil; c = 1 if Math.sqrt(4.0); c.succ\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
+    let diags = call_diags(
+        "math-sqrt-message",
+        "module Foo\n  class Object\n    include Missing\n  end\nend\n",
+        b"Math.sqrt(4).nope\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 2.0");
+    let diags = call_diags(
+        "math-sqrt-unfoldable",
+        math_failed,
+        b"c = nil; c = 1 if Math.sqrt(rand); c.succ\n",
+    );
+    assert_eq!(diags.len(), 1, "got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+}
+
+/// rigor-rs#1378 finding 9 (#1376 rows) and finding 7: `.class` on a
+/// receiver whose `Class` definition or member class failed stays truthy but
+/// declines dispatch; a retained alias to a failed class does the same for
+/// `nil?`.
+#[test]
+fn failed_class_dot_class_and_retained_alias_1378() {
+    let call_diags = |label: &str, rbs: &str, src: &[u8]| {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let class_failed = "class Class\n  include NoSuchMod\nend\nclass Q\n  def tt: [T] (T, T) -> T\nend\n";
+    for (label, src) in [
+        ("class-to-s", &b"Q.new.tt(\"a\", 1).class.to_s.nope\n"[..]),
+        ("class-nilq", b"Q.new.tt(\"a\", 1).class.nil?.nope\n"),
+    ] {
+        let diags = call_diags(&format!("class-failed-{label}"), class_failed, src);
+        assert!(diags.is_empty(), "{label}: got {diags:?}");
+    }
+    let me_failed = "class Repo\n  include NoSuchMod\nend\nclass Q\n  def self.me: () -> (self | Repo)\nend\n";
+    let diags = call_diags("me-failed", me_failed, b"Q.me.class.to_s.nope\n");
+    assert!(diags.is_empty(), "me failed: got {diags:?}");
+
+    let alias_failed = "class String\n  include NoSuchMod\nend\ntype al = String\nclass Q\n  def al: () -> al\nend\n";
+    let diags = call_diags("alias-failed", alias_failed, b"Q.new.al.nil?.nope\n");
+    assert!(diags.is_empty(), "alias failed: got {diags:?}");
+
+    // Clean controls keep firing.
+    let clean_tt = "class Q\n  def tt: [T] (T, T) -> T\nend\n";
+    let diags = call_diags(
+        "clean-class-to-s",
+        clean_tt,
+        b"Q.new.tt(\"a\", 1).class.to_s.nope\n",
+    );
+    assert_eq!(diags.len(), 1, "clean class to_s: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+    let diags = call_diags(
+        "clean-class-nilq",
+        clean_tt,
+        b"Q.new.tt(\"a\", 1).class.nil?.nope\n",
+    );
+    assert_eq!(diags.len(), 1, "clean class nil?: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let clean_me = "class Repo\nend\nclass Q\n  def self.me: () -> (self | Repo)\nend\n";
+    let diags = call_diags("clean-me", clean_me, b"Q.me.class.to_s.nope\n");
+    assert_eq!(diags.len(), 1, "clean me: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+    let clean_alias = "type al = String\nclass Q\n  def al: () -> al\nend\n";
+    let diags = call_diags("clean-alias", clean_alias, b"Q.new.al.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "clean alias: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+}
+
 /// Analyze `src` against a project `sig/` made of several named files
 /// (for multi-file alias-duplication probes, rigor-rs#1381).
 fn run_with_project_sig_files(

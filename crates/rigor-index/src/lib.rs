@@ -443,6 +443,12 @@ impl CoreIndex {
         self.data.is_module(class_name)
     }
 
+    /// Whether `class_name` is a module declaration, preferring its qualified
+    /// entry when one exists (rigor-rs#1378).
+    pub fn receiver_is_module(&self, class_name: &str) -> bool {
+        self.data.receiver_is_module(class_name)
+    }
+
     /// The first declarer of `method` on `class_name`'s singleton surface,
     /// and whether it returns `bot` on every overload — the
     /// `branch_terminates?` Bot half for a `<Const>.m` tail

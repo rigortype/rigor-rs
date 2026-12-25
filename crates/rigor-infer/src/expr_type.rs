@@ -662,6 +662,7 @@ impl<'i> Typer<'i> {
                     Some(span),
                     env,
                     interner,
+                    false,
                 )
                 .unwrap_or_else(|| interner.untyped())
             }
@@ -3536,6 +3537,15 @@ impl<'i> Typer<'i> {
             }
             rigor_index::RbsConcreteReturn::Truthy => self.intern_rbs_truthiness(true, interner),
             rigor_index::RbsConcreteReturn::Falsey => self.intern_rbs_truthiness(false, interner),
+            // A failed CLASS member still proves truthiness, but dispatch on
+            // it reads `Dynamic[top]` on the reference (rigor-rs#1378), so the
+            // dispatchless marker keeps `nil?` / `to_s` unknown.
+            rigor_index::RbsConcreteReturn::TruthyWithFailedClass => {
+                self.intern_rbs_dispatchless_truthiness(true, interner)
+            }
+            rigor_index::RbsConcreteReturn::FalseyWithFailedClass => {
+                self.intern_rbs_dispatchless_truthiness(false, interner)
+            }
         }
     }
 
@@ -3547,6 +3557,22 @@ impl<'i> Typer<'i> {
             rigor_types::RefinementId::RBS_TRUTHY
         } else {
             rigor_types::RefinementId::RBS_FALSEY
+        };
+        let base = interner.untyped();
+        interner.intern(Type::Refined { base, refinement })
+    }
+
+    /// A truthiness marker whose dispatch stays unknown (`nil?` / `to_s`
+    /// decline) while branch narrowing still reads its edge (rigor-rs#1378).
+    pub(crate) fn intern_rbs_dispatchless_truthiness(
+        &self,
+        truthy: bool,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let refinement = if truthy {
+            rigor_types::RefinementId::STATIC_TRUTHY
+        } else {
+            rigor_types::RefinementId::STATIC_FALSEY
         };
         let base = interner.untyped();
         interner.intern(Type::Refined { base, refinement })
@@ -3943,6 +3969,18 @@ impl<'i> Typer<'i> {
                         }
                     })
             }
+            // `regexp_new_lift` (finding 8, rigor-rs#1378): a pinned String
+            // pattern (plus an optional pinned constant opts) folds to a
+            // Constant<Regexp>, which the port does not model; decline the
+            // mint so a chained call stays silent as on the reference.
+            "Regexp" => {
+                (1..=2).contains(&args.len())
+                    && self
+                        .pin_arg_scalars(ast, args, env, interner)
+                        .is_some_and(|scalars| {
+                            matches!(scalars.first(), Some(Scalar::Str(_)))
+                        })
+            }
             _ => false,
         };
         if pinned_lift {
@@ -3952,15 +3990,10 @@ impl<'i> Typer<'i> {
         // via the core path; else a source class or a registered RBS-only instance
         // class (e.g. Pathname) carries a registry id in the high range.
         if let Some(class_id) = self.index.class_id(name) {
-            // rigor-rs#1363: a CORE class constant's `.new` reads its singleton
-            // definition on the reference; when that build failed (its own, or
-            // the Class/Module base it builds on) the call reads `Dynamic[top]`.
-            // Project classes keep their `.new` mint (their own instance-side
-            // failure is caught by the later method witness; `Sub.new` still
-            // fires through an unresolved `extend` singleton failure).
-            if self.index.singleton_receiver_failed(name) {
-                return None;
-            }
+            // rigor-rs#1378: the reference's `meta_new` runs before RBS
+            // dispatch and mints `Nominal[X]` regardless of whether the class
+            // object's singleton build failed, so a failed build must not
+            // silence a core-class `.new`.
             return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
         }
         if let Some(class_id) = self.source.class_id(name) {
@@ -4646,6 +4679,7 @@ impl<'i> Typer<'i> {
         span: Option<rigor_parse::Span>,
         env: &TypeEnv,
         interner: &mut Interner,
+        intrinsic_only: bool,
     ) -> Option<TypeId> {
         // Implicit-self `nil?` (rigor-rs#1212): a modelled `self` whose `nil?`
         // is the core one folds here, ahead of `implicit_self_literal`, since
@@ -4803,6 +4837,9 @@ impl<'i> Typer<'i> {
             .iter()
             .any(|&a| matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }))
         {
+            if intrinsic_only {
+                return None;
+            }
             if matches!(method, "format" | "sprintf") && !args.is_empty() {
                 return Some(self.nominal_or_untyped("String", interner));
             }
@@ -4810,15 +4847,16 @@ impl<'i> Typer<'i> {
         }
 
         if is_printer {
-            return Some(match args {
-                [] => interner.intern(Type::Constant(Scalar::Nil)),
-                [only] => self.type_of(ast, *only, env, interner),
+            return match args {
+                [] if intrinsic_only => None,
+                [] => Some(interner.intern(Type::Constant(Scalar::Nil))),
+                [only] => Some(self.type_of(ast, *only, env, interner)),
                 many => {
                     let elems: Vec<TypeId> =
                         many.iter().map(|&a| self.type_of(ast, a, env, interner)).collect();
-                    interner.intern(Type::Tuple(elems))
+                    Some(interner.intern(Type::Tuple(elems)))
                 }
-            });
+            };
         }
 
         // #521 (upstream `3d5dddbb`, the `v0.3.4 → v0.3.8` re-pin): an UNTYPED
@@ -4930,12 +4968,14 @@ impl<'i> Typer<'i> {
                 return None; // 0-arg raises; 2+ has no overload.
             };
             let arg_ty = self.type_of(ast, *only, env, interner);
-            return Some(match self.kernel_array_element_type(arg_ty, interner) {
-                Some(element) => self
-                    .nominal_args(interner, "Array", vec![element])
-                    .unwrap_or_else(|| self.nominal_or_untyped("Array", interner)),
-                None => self.nominal_or_untyped("Array", interner),
-            });
+            return match self.kernel_array_element_type(arg_ty, interner) {
+                Some(element) => Some(
+                    self.nominal_args(interner, "Array", vec![element])
+                        .unwrap_or_else(|| self.nominal_or_untyped("Array", interner)),
+                ),
+                None if intrinsic_only => None,
+                None => Some(self.nominal_or_untyped("Array", interner)),
+            };
         }
 
         // `rand` (M2-GO slice 3), matching the reference's measured overload
@@ -4951,6 +4991,16 @@ impl<'i> Typer<'i> {
         // takes the scalar `Integer` answer (a pre-existing gap, rigor-rs#130
         // comment). Multi-arg raises -> decline.
         if method == "rand" {
+            if intrinsic_only {
+                // Reference `KernelDispatch` only folds a literal Range
+                // argument; the other forms decline to the failed definition.
+                return match args {
+                    [only] if matches!(ast.get(*only), Node::Range { .. }) => {
+                        self.random_draw_type(ast, *only, env, interner)
+                    }
+                    _ => None,
+                };
+            }
             return match args {
                 [] => Some(self.nominal_or_untyped("Float", interner)),
                 [only] => {
@@ -5018,6 +5068,9 @@ impl<'i> Typer<'i> {
             if let Some(folded) = folded {
                 return Some(interner.intern(Type::Constant(folded)));
             }
+        }
+        if intrinsic_only {
+            return None;
         }
 
         // NOMINAL fallback (ADR ivar-write-mismatch increment b; widened by the

@@ -956,8 +956,10 @@ impl<'i> Typer<'i> {
                                 Some(!matches!(s, Scalar::Nil | Scalar::Bool(false)))
                             }
                             rigor_index::RbsConcreteReturn::Bool => None,
-                            rigor_index::RbsConcreteReturn::Truthy => Some(true),
-                            rigor_index::RbsConcreteReturn::Falsey => Some(false),
+                            rigor_index::RbsConcreteReturn::Truthy
+                            | rigor_index::RbsConcreteReturn::TruthyWithFailedClass => Some(true),
+                            rigor_index::RbsConcreteReturn::Falsey
+                            | rigor_index::RbsConcreteReturn::FalseyWithFailedClass => Some(false),
                         },
                     };
                 }

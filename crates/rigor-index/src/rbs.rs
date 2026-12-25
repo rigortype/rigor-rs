@@ -808,6 +808,13 @@ pub enum RbsConcreteReturn {
     /// agreeing `nil`/`false` overloads) without an internable literal
     /// (rigor-rs#1258).
     Falsey,
+    /// A truthy return whose RBS shape includes a member class whose
+    /// definition failed to build. Truthiness still narrows, but dispatch
+    /// (such as `nil?`) on the member reads `Dynamic[top]` on the reference
+    /// (rigor-rs#1378).
+    TruthyWithFailedClass,
+    /// The falsey twin of [`Self::TruthyWithFailedClass`].
+    FalseyWithFailedClass,
 }
 
 /// rigor-rs#878 — the retained declared type of an RBS **constant
@@ -915,6 +922,11 @@ enum RbsEvidence {
     /// Translates to a static carrier; `Some(b)` is known truthiness, `None`
     /// unknown (`bool`, a mixed union, ...).
     Static(Option<bool>),
+    /// A static carrier whose shape includes a failed CLASS member. The
+    /// reference still narrows its truthiness, but a method dispatch on that
+    /// member reads `Dynamic[top]`; a failed module instead answers through
+    /// its `Object` fallback (rigor-rs#1378).
+    StaticFailedClass(Option<bool>),
 }
 
 /// The reference translator's answer for one RBS shape when read for an
@@ -1002,17 +1014,34 @@ impl RbsEvidence {
         }
         let mut truth: Option<bool> = None;
         let mut unknown = false;
+        let mut failed_class = false;
         for member in members {
-            match member {
-                RbsEvidence::Untyped | RbsEvidence::Static(None) => unknown = true,
-                RbsEvidence::Static(Some(b)) => match truth {
+            let member_truth = match member {
+                RbsEvidence::Untyped => {
+                    unknown = true;
+                    continue;
+                }
+                RbsEvidence::Static(truth) => truth,
+                RbsEvidence::StaticFailedClass(truth) => {
+                    failed_class = true;
+                    truth
+                }
+                RbsEvidence::Top | RbsEvidence::Bot => unreachable!(),
+            };
+            match member_truth {
+                None => unknown = true,
+                Some(b) => match truth {
                     Some(prev) if prev != b => unknown = true,
                     _ => truth = Some(b),
                 },
-                RbsEvidence::Top | RbsEvidence::Bot => unreachable!(),
             }
         }
-        RbsEvidence::Static(if unknown { None } else { truth })
+        let truth = if unknown { None } else { truth };
+        if failed_class {
+            RbsEvidence::StaticFailedClass(truth)
+        } else {
+            RbsEvidence::Static(truth)
+        }
     }
 
     /// `RbsTypeTranslator.translate_intersection`: the first member that is
@@ -1027,9 +1056,13 @@ impl RbsEvidence {
 
     fn truthiness(self) -> Option<bool> {
         match self {
-            RbsEvidence::Static(truth) => truth,
+            RbsEvidence::Static(truth) | RbsEvidence::StaticFailedClass(truth) => truth,
             RbsEvidence::Top | RbsEvidence::Untyped | RbsEvidence::Bot => None,
         }
+    }
+
+    fn failed_class(self) -> bool {
+        matches!(self, RbsEvidence::StaticFailedClass(_))
     }
 }
 
@@ -4953,6 +4986,7 @@ impl CoreData {
             }
         }
         let mut truth: Option<bool> = None;
+        let mut failed_class = false;
         for ov in selected {
             let vars = self.shape_type_vars(
                 class_name,
@@ -4961,13 +4995,17 @@ impl CoreData {
                 arg_classes,
                 arg_binding_permitted,
             );
-            let t = self.shape_truthiness(&ov.return_shape, &vars)?;
+            let evidence = self.shape_evidence(&ov.return_shape, &vars);
+            let t = evidence.truthiness()?;
+            failed_class |= evidence.failed_class();
             match truth {
                 Some(prev) if prev != t => return None,
                 _ => truth = Some(t),
             }
         }
         match truth {
+            Some(true) if failed_class => Some(RbsConcreteReturn::TruthyWithFailedClass),
+            Some(false) if failed_class => Some(RbsConcreteReturn::FalseyWithFailedClass),
             Some(true) => Some(RbsConcreteReturn::Truthy),
             Some(false) => Some(RbsConcreteReturn::Falsey),
             None => None,
@@ -5068,6 +5106,7 @@ impl CoreData {
             arg_shapes,
         );
         let mut truth: Option<bool> = None;
+        let mut failed_class = false;
         for ov in selected {
             let vars = self.shape_type_vars(
                 class_name,
@@ -5076,13 +5115,17 @@ impl CoreData {
                 arg_classes,
                 arg_binding_permitted,
             );
-            let t = self.shape_truthiness(&ov.return_shape, &vars)?;
+            let evidence = self.shape_evidence(&ov.return_shape, &vars);
+            let t = evidence.truthiness()?;
+            failed_class |= evidence.failed_class();
             match truth {
                 Some(prev) if prev != t => return None,
                 _ => truth = Some(t),
             }
         }
         match truth {
+            Some(true) if failed_class => Some(RbsConcreteReturn::TruthyWithFailedClass),
+            Some(false) if failed_class => Some(RbsConcreteReturn::FalseyWithFailedClass),
             Some(true) => Some(RbsConcreteReturn::Truthy),
             Some(false) => Some(RbsConcreteReturn::Falsey),
             None => None,
@@ -5864,12 +5907,12 @@ impl CoreData {
 
     /// The truthiness of one retained RBS return shape: `Some(true)` always
     /// truthy, `Some(false)` always falsey, `None` unknown (rigor-rs#1258).
-    fn shape_truthiness(
+    fn shape_evidence(
         &self,
         shape: &RbsConstantShape,
         type_vars: &[(&'static str, RbsConstantShape)],
-    ) -> Option<bool> {
-        self.shape_evidence_depth(shape, 0, type_vars).truthiness()
+    ) -> RbsEvidence {
+        self.shape_evidence_depth(shape, 0, type_vars)
     }
 
     /// One unified walk over an RBS return shape, mirroring the reference
@@ -5886,17 +5929,18 @@ impl CoreData {
     ) -> RbsEvidence {
         match shape {
             RbsConstantShape::ClassInstance(name, _) => {
-                // rigor-rs#1363: a return whose class definition failed to
-                // build reads `Dynamic[top]` on the reference when dispatched
-                // (`String | Integer` with `String` failed must not collapse
-                // to an always-truthy marker that folds `nil?` to `false`).
-                if self.instance_receiver_failed(name) {
-                    RbsEvidence::Untyped
+                // rigor-rs#1378: a failed definition still has a static
+                // truthiness on the reference; only a dispatch on a failed
+                // CLASS member reads `Dynamic[top]` (a failed module answers
+                // through its `Object` fallback).
+                let truth = Some(!matches!(
+                    name.strip_prefix("::").unwrap_or(name),
+                    "NilClass" | "FalseClass"
+                ));
+                if self.instance_receiver_failed(name) && !self.receiver_is_module(name) {
+                    RbsEvidence::StaticFailedClass(truth)
                 } else {
-                    RbsEvidence::Static(Some(!matches!(
-                        name.strip_prefix("::").unwrap_or(name),
-                        "NilClass" | "FalseClass"
-                    )))
+                    RbsEvidence::Static(truth)
                 }
             }
             RbsConstantShape::ClassSingleton(_)
@@ -5963,10 +6007,17 @@ impl CoreData {
         type_vars: &[(&'static str, RbsConstantShape)],
     ) -> RbsEvidence {
         match t {
-            RetainedParamType::ClassInstance(name, _) => RbsEvidence::Static(Some(!matches!(
-                name.strip_prefix("::").unwrap_or(name),
-                "NilClass" | "FalseClass"
-            ))),
+            RetainedParamType::ClassInstance(name, _) => {
+                let truth = Some(!matches!(
+                    name.strip_prefix("::").unwrap_or(name),
+                    "NilClass" | "FalseClass"
+                ));
+                if self.instance_receiver_failed(name) && !self.receiver_is_module(name) {
+                    RbsEvidence::StaticFailedClass(truth)
+                } else {
+                    RbsEvidence::Static(truth)
+                }
+            }
             RetainedParamType::Alias(name, args) => {
                 if depth >= Self::ALIAS_EXPANSION_CAP {
                     return RbsEvidence::Untyped;
@@ -9710,7 +9761,7 @@ impl CoreData {
     }
 
     /// Whether `class_name` is a module declaration (short or qualified).
-    fn receiver_is_module(&self, class_name: &str) -> bool {
+    pub fn receiver_is_module(&self, class_name: &str) -> bool {
         let key = class_name.strip_prefix("::").unwrap_or(class_name);
         self.classes
             .get(key)

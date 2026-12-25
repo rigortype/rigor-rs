@@ -253,17 +253,19 @@ impl<'i> Typer<'i> {
                     if let Node::SelfExpr { span } = ast.get(*inner) {
                         let prefix = self.enclosing_prefix(*span);
                         if !prefix.is_empty() {
-                            // rigor-rs#1363: `self.class` is a class object; a
-                            // failed `Class`/`Module` base definition (or the
-                            // enclosing class's own failed singleton build) makes
-                            // its singleton dispatch read `Dynamic[top]` on the
-                            // reference, so the always-String `name` / `to_s`
-                            // answer must decline too.
+                            // rigor-rs#1378: in a module, `meta_class` answers
+                            // `Dynamic[Class]`, so the call is an INSTANCE call
+                            // on `Class` and the module's own build does not
+                            // matter. In a class it answers `Singleton[Enclosing]`,
+                            // so only that singleton build matters (a `Class` /
+                            // `Module` extend failure does not reach it).
                             let enclosing = prefix.join("::");
-                            if self.index.singleton_receiver_failed(&enclosing)
-                                || self.index.singleton_receiver_failed("Class")
-                                || self.index.singleton_receiver_failed("Module")
-                            {
+                            let failed = if self.index.receiver_is_module(&enclosing) {
+                                self.index.instance_receiver_failed("Class")
+                            } else {
+                                self.index.singleton_receiver_failed(&enclosing)
+                            };
+                            if failed {
                                 return interner.untyped();
                             }
                             return self.nominal_or_untyped("String", interner);
@@ -472,11 +474,44 @@ impl<'i> Typer<'i> {
         let kernel_module_receiver = matches!(
             interner.get(recv_ty),
             Type::Singleton(class) if self.source.class_name_for_id(*class) == Some("Kernel")
-        ) && !self.index.singleton_receiver_failed("Kernel");
-        if kernel_module_receiver {
-            if let Some(ty) =
-                self.type_implicit_self_call(ast, method, args, false, None, env, interner)
-            {
+        );
+        if kernel_module_receiver && !self.index.instance_receiver_failed("Kernel") {
+            // rigor-rs#1378: `KernelDispatch` answers before RBS dispatch, so
+            // a failed Kernel singleton build only declines when the intrinsic
+            // fold itself declines (then the RBS tier sees the failure). A
+            // failed Kernel INSTANCE definition also fails the classes its
+            // results belong to (String, Integer, Array, ...) on the reference,
+            // so the chained call stays silent and the fold declines.
+            let intrinsic_only = self.index.singleton_receiver_failed("Kernel");
+            if let Some(ty) = self.type_implicit_self_call(
+                ast,
+                method,
+                args,
+                false,
+                None,
+                env,
+                interner,
+                intrinsic_only,
+            ) {
+                return ty;
+            }
+        }
+
+        // rigor-rs#1378: the reference `MathFolding` singleton folder runs
+        // before RBS dispatch. Fold `Math.sqrt` on a numeric constant so a
+        // failed `Math` definition does not silence the literal call (and the
+        // chained receiver keeps its constant message).
+        if method == "sqrt"
+            && args_plain_positional
+            && args.len() == 1
+            && matches!(
+                interner.get(recv_ty),
+                Type::Singleton(class)
+                    if self.source.class_name_for_id(*class) == Some("Math")
+                        || self.index.class_name_for_id(*class) == Some("Math")
+            )
+        {
+            if let Some(ty) = self.math_sqrt_fold(ast, args[0], env, interner) {
                 return ty;
             }
         }
@@ -1463,6 +1498,15 @@ impl<'i> Typer<'i> {
                     Type::Dynamic(_) | Type::Top | Type::Bottom
                 ))
         {
+            // rigor-rs#1378: when `Class`'s instance definition or a receiver
+            // member class failed, dispatch on the resulting `Class` object
+            // reads `Dynamic[top]` on the reference (`.class.to_s.nope` and
+            // `.class.nil?.nope` stay silent) while the value stays truthy.
+            if self.index.instance_receiver_failed("Class")
+                || self.receiver_type_build_failed(recv_ty, interner)
+            {
+                return self.intern_rbs_dispatchless_truthiness(true, interner);
+            }
             return self.intern_rbs_truthiness(true, interner);
         }
 
@@ -3046,6 +3090,32 @@ impl<'i> Typer<'i> {
         Some(interner.intern(Type::Constant(scalar)))
     }
 
+    /// Reference `MathFolding#try_dispatch` / `fold_unary` for `sqrt` on a
+    /// numeric constant (rigor-rs#1378). Other Math functions are left as a
+    /// coverage gap.
+    fn math_sqrt_fold(
+        &self,
+        ast: &LoweredAst,
+        arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let arg_ty = self.type_of(ast, arg, env, interner);
+        let value = match interner.get(arg_ty) {
+            Type::Constant(Scalar::Int(n)) => *n as f64,
+            Type::Constant(Scalar::Float(f)) if f.is_finite() => *f,
+            _ => return None,
+        };
+        if value < 0.0 {
+            return None;
+        }
+        let result = value.sqrt();
+        if !result.is_finite() {
+            return None;
+        }
+        Some(interner.intern(Type::Constant(Scalar::Float(result))))
+    }
+
     /// Kernel#nil? / NilClass#nil? inhabitance fold (rigor-rs#1207).
     /// `Some(Constant[bool])` when every inhabitant is nil or none is;
     /// `None` when the receiver may be either (or is an optimistic nil-free
@@ -3177,7 +3247,14 @@ impl<'i> Typer<'i> {
                 .index
                 .class_name_for_id(*class)
                 .or_else(|| self.source.class_name_for_id(*class))
-                .is_some_and(|name| self.index.instance_receiver_failed(name)),
+                .is_some_and(|name| {
+                    // rigor-rs#1378: a failed MODULE still answers `nil?`
+                    // through the reference's `Object` fallback; only a failed
+                    // CLASS reads `Dynamic[top]`.
+                    self.index.instance_receiver_failed(name)
+                        && !self.index.is_module(name)
+                        && !self.index.is_qualified_module(name)
+                }),
             Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
             Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
             // rigor-rs#1363: an `IntegerRange` is an `Integer` value, not a
