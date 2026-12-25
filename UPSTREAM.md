@@ -15,8 +15,23 @@ submodule rather than tracked against a drifting local checkout.
 |---|---|
 | Upstream repo | `git@github.com:rigortype/rigor.git` |
 | Submodule path | `reference/rigor` |
-| **Pinned ref** | **`v0.4.8`** (2026-11-15) |
-| Commit | `bbea1bac4` |
+| **Pinned ref** | **`v0.4.9`** (2026-12-25) |
+| Commit | `d4a04a505` |
+
+> **`v0.4.8 → v0.4.9` (2026-12-25): 606 commits.** Nothing vendored moved and
+> every ritual check is a no-op; no check-rule message or rule ID changed.
+> Upstream's ADR-116 split `check_rules.rb`, `scope_indexer.rb`,
+> `method_dispatcher.rb`, `expression_typer.rb`, `configuration.rb`,
+> `narrowing.rb` and `statement_evaluator.rb` into per-concern files, so
+> **every `file.rb:NNN` cite into them is stale** (upstream's
+> `docs/agents/code-map.md` has the new homes). The raw bump left 5 fixture
+> FPs in 3 fixtures and **0 sweep FPs** (1925 / 2355 matched, 430 gaps): the
+> per-member shape read (#3328, which retracts the port's #770 / #863
+> envelope) and the unspelled mutation (#3347). The fragment probe found five
+> more families the sweep cannot see — #3477, #3384, #3256, #3446, #3264 —
+> all closed, three as ports and #3347 / #3264 (and the undecided half of
+> #3446) as declines. Each has a fixture with must-still-fire controls
+> (193–199). See the [note](docs/notes/20261225-repin-v049.md).
 
 > **`v0.4.7 → v0.4.8` (2026-11-15): 1,504 commits, the largest delta yet — WIP.**
 > `core_overlay/bigdecimal.rbs` is new (#2969), `resolv.rbs` gained `singleton(T)`
@@ -280,7 +295,7 @@ see step 3 below.
 ```sh
 git submodule update --init reference/rigor
 # The reference is plain Ruby run in place — no build step:
-ruby -I reference/rigor/lib reference/rigor/exe/rigor --version   # -> rigor 0.3.9
+ruby -I reference/rigor/lib reference/rigor/exe/rigor --version   # -> rigor 0.4.9
 ```
 
 ## Oracle invocation hazard: stale-gem plugin hijack (issue rigortype/rigor#194)
