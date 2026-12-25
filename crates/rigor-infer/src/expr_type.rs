@@ -984,6 +984,7 @@ impl<'i> Typer<'i> {
             Node::Case { branches, else_body, .. } => {
                 let branch_ids = branches.clone();
                 let else_ids = else_body.clone();
+                let may_exhaust = self.case_may_exhaust_subject(ast, id);
                 let mut acc: Option<TypeId> = None;
                 for br in branch_ids {
                     let v = self.stmt_value_type(ast, br, env, interner);
@@ -993,6 +994,14 @@ impl<'i> Typer<'i> {
                     });
                 }
                 let else_ty = if else_ids.is_empty() {
+                    if may_exhaust {
+                        // Upstream #3446: an exhaustive `case`/`when` has no
+                        // `nil` arm. This flat walk does not narrow the
+                        // subject, so it cannot tell; the whole value
+                        // declines (the Scope evaluator's `eval_case` is the
+                        // port of `exhausted_when_case?`).
+                        return interner.untyped();
+                    }
                     interner.intern(Type::Constant(Scalar::Nil))
                 } else {
                     self.branch_value_type(ast, &else_ids, env, interner)
@@ -1241,6 +1250,36 @@ impl<'i> Typer<'i> {
                 _ => false,
             },
         }
+    }
+
+    /// Whether a `case`/`when` with no `else` MAY have no "nothing matched"
+    /// path on the reference (upstream #3446, `exhausted_when_case?`): every
+    /// clause is a `when`, and the subject is one `case_subject_slot` reads
+    /// — a local, instance, class or global variable (or a write of one) or
+    /// a constant. Any other subject (`case obj.kind`) has no slot to read
+    /// `Bot` from and keeps its `nil` arm. The legacy flat walks do not
+    /// narrow the subject — and the port's subject type may be wider than
+    /// the reference's — so they decline the `nil` arm on this answer
+    /// instead of deciding it.
+    pub(crate) fn case_may_exhaust_subject(&self, ast: &LoweredAst, case: NodeId) -> bool {
+        let Node::Case { predicate: Some(subject), branches, else_body, .. } = ast.get(case) else {
+            return false;
+        };
+        if !else_body.is_empty()
+            || branches.is_empty()
+            || !branches.iter().all(|&b| matches!(ast.get(b), Node::When { .. }))
+        {
+            return false;
+        }
+        matches!(
+            ast.get(*subject),
+            Node::LocalVariableRead { .. }
+                | Node::LocalVariableWrite { .. }
+                | Node::VariableRead { .. }
+                | Node::VariableWrite { .. }
+                | Node::InstanceVariableWrite { .. }
+                | Node::ConstantRead { .. }
+        )
     }
 
     /// rigor-rs#770 — the `recv[k]` read on a verbatim-carrier UNION

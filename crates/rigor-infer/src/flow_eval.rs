@@ -9072,6 +9072,14 @@ impl<'i> Typer<'i> {
             arm_envs.push(e);
         }
         self.join_arm_envs(&seed, &arm_envs, &test_names, env, interner);
+        // Upstream #3446: an exhaustive `case`/`when` without `else` has no
+        // no-match arm, so a name its clauses write does not join the entry
+        // binding (or the injected `nil`). This walk does not narrow the
+        // subject; where it may be exhausted, what the clauses write
+        // declines.
+        if self.case_may_exhaust_subject(ast, id) {
+            Self::widen_names(env, &marks.changed_within(cspan), interner);
+        }
     }
 
     /// Apply the `local.<mutator>(…)` entries inside `span` to `env` — the
