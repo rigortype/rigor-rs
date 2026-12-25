@@ -1620,6 +1620,43 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Vec<TypeId> {
+        let block_span = block_body
+            .first()
+            .map(|&id| ast.get(id).span())
+            .and_then(|first| {
+                block_body
+                    .last()
+                    .map(|&last| (first.0, ast.get(last).span().1))
+            });
+        let nested_writes: HashSet<String> = block_span
+            .map(|span| {
+                let top_level: HashSet<NodeId> = block_body.iter().copied().collect();
+                let mut names = HashSet::new();
+                for (id, node) in ast.iter() {
+                    let ns = node.span();
+                    if ns.0 < span.0 || span.1 < ns.1 {
+                        continue;
+                    }
+                    match node {
+                        // Top-level plain writes before the jump are applied
+                        // by `block_entry_env`; every other write (nested in
+                        // an if/begin/case/while, an op-write, or an
+                        // unmodeled pattern bind) can leave a stale value in
+                        // that flat overlay.
+                        Node::LocalVariableWrite { .. } if top_level.contains(&id) => {}
+                        Node::LocalVariableWrite { name, .. }
+                        | Node::LocalVariableOpWrite { name, .. } => {
+                            names.insert(name.clone());
+                        }
+                        Node::UnmodeledWrite { names: bound, .. } => {
+                            names.extend(bound.iter().cloned());
+                        }
+                        _ => {}
+                    }
+                }
+                names
+            })
+            .unwrap_or_default();
         let mut arms = Vec::new();
         for jump in jumps {
             if !matches!(jump.kind, JumpKind::Break) {
@@ -1636,6 +1673,43 @@ impl<'i> Typer<'i> {
                 interner,
             );
             if self.span_on_dead_branch(ast, jump.span, &benv, interner) {
+                continue;
+            }
+            // A break operand that is a local the flat overlay cannot see
+            // (written by a nested statement, an op-write or a pattern bind),
+            // or a break reached after a control-flow statement that may have
+            // skipped it (`next unless w`), is typed `Dynamic` instead of the
+            // stale `nil` — the reference types it in the scope that reaches
+            // the break.
+            let stale_local = match jump.values.as_slice() {
+                [single] => match ast.get(*single) {
+                    Node::LocalVariableRead { name, .. } => {
+                        nested_writes.contains(name)
+                            || block_body.iter().any(|&id| {
+                                let stmt = ast.get(id);
+                                stmt.span().1 <= jump.span.0
+                                    && matches!(
+                                        stmt,
+                                        Node::If { .. }
+                                            | Node::Case { .. }
+                                            | Node::Loop { .. }
+                                            | Node::BeginRescue { .. }
+                                            | Node::Logical { .. }
+                                            | Node::Return { .. }
+                                            | Node::Statements {
+                                                kind: StatementsKind::Jump(_),
+                                                ..
+                                            }
+                                            | Node::Other { jump: Some(_), .. }
+                                    )
+                            })
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if stale_local {
+                arms.push(interner.untyped());
                 continue;
             }
             let arm = match jump.values.as_slice() {
@@ -2180,7 +2254,29 @@ impl<'i> Typer<'i> {
             let Node::If { predicate, then_body, else_body, is_unless, .. } = node else {
                 continue;
             };
+            // Check containment BEFORE typing the predicate: a predicate may
+            // itself hold the block call being typed (the review's stack
+            // overflow: `y = 1 if ARGV.each { |v| break 1 if v }`), and typing
+            // it would re-enter `block_call_result` → `block_break_arm_types`
+            // → this scan forever.
+            let in_body = |body: &[NodeId]| {
+                body.iter().any(|&s| {
+                    let ss = ast.get(s).span();
+                    ss.0 <= span.0 && span.1 <= ss.1
+                })
+            };
+            if !in_body(then_body) && !in_body(else_body) {
+                continue;
+            }
             let pred_ty = self.type_of(ast, *predicate, env, interner);
+            let nominal_truth = match interner.get(pred_ty) {
+                Type::Nominal { class, .. } => self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(|name| name != "NilClass" && name != "FalseClass"),
+                _ => None,
+            };
             let truthy = matches!(
                 ast.get(*predicate),
                 Node::TrueLit { .. }
@@ -2188,20 +2284,22 @@ impl<'i> Typer<'i> {
                     | Node::FloatLit { .. }
                     | Node::StringLit { .. }
                     | Node::SymbolLit { .. }
-            ) || matches!(
-                interner.get(pred_ty),
-                Type::Constant(
-                    Scalar::Int(_) | Scalar::Float(_) | Scalar::Str(_) | Scalar::BrokenStr(_)
-                        | Scalar::Sym(_) | Scalar::Bool(true)
-                )
-            );
+            ) || nominal_truth == Some(true)
+                || matches!(
+                    interner.get(pred_ty),
+                    Type::Constant(
+                        Scalar::Int(_) | Scalar::Float(_) | Scalar::Str(_) | Scalar::BrokenStr(_)
+                            | Scalar::Sym(_) | Scalar::Bool(true)
+                    )
+                );
             let falsey = matches!(
                 ast.get(*predicate),
                 Node::FalseLit { .. } | Node::NilLit { .. }
-            ) || matches!(
-                interner.get(pred_ty),
-                Type::Constant(Scalar::Nil | Scalar::Bool(false))
-            );
+            ) || nominal_truth == Some(false)
+                || matches!(
+                    interner.get(pred_ty),
+                    Type::Constant(Scalar::Nil | Scalar::Bool(false))
+                );
             let (then_dead, else_dead) = match (*is_unless, truthy, falsey) {
                 // `if P`: a truthy literal kills `else`, a falsey one kills `then`.
                 (false, true, false) => (false, true),
@@ -2214,12 +2312,6 @@ impl<'i> Typer<'i> {
             if !then_dead && !else_dead {
                 continue;
             }
-            let in_body = |body: &[NodeId]| {
-                body.iter().any(|&s| {
-                    let ss = ast.get(s).span();
-                    ss.0 <= span.0 && span.1 <= ss.1
-                })
-            };
             if (then_dead && in_body(then_body)) || (else_dead && in_body(else_body)) {
                 return true;
             }

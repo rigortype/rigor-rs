@@ -11402,6 +11402,102 @@ fn singleton_inherited_base_instance_methods_1383() {
     );
 }
 
+/// rigor-rs#1383 Round 1: a `break` inside an `if`/`unless`/ternary predicate
+/// must not re-enter the block call being typed (the `span_on_dead_branch`
+/// stack overflow), and a `break` operand/guard reading a local written by a
+/// nested statement or reached after control flow must not use the stale flat
+/// overlay (`w = nil` -> nil PNR).
+#[test]
+fn block_break_predicate_recursion_and_stale_locals_1383() {
+    let silent = |label: &str, rbs: &str, src: &str| {
+        let d = run_with_project_sig(label, rbs, src.as_bytes());
+        assert!(d.is_empty(), "{label}: expected silent, got {d:?}");
+    };
+    for (label, src) in [
+        ("1383-rec-mod-if", "y = 1 if ARGV.each { |v| break 1 if v }\n"),
+        ("1383-rec-ternary", "y = ARGV.each { |v| break 1 if v } ? 1 : nil\n"),
+        ("1383-rec-unless", "unless ARGV.each { |v| break 1 if v }; p 1; end\n"),
+        ("1383-rec-assign-if", "if (r = ARGV.each { |v| break 1 if v }); p 1; end\n"),
+        ("1383-rec-return-if", "return if ARGV.each { |v| break 1 if v }\n"),
+        ("1383-rec-any", "if ARGV.any? { |v| break true if v }; p 1; end\n"),
+        (
+            "1383-rec-prime",
+            "def f(n)\n  self_minus_1 = n - 1\n  r = 2\n  x = 1\n  return false if r.times do\n    x = x.pow(2, n)\n    break if x == self_minus_1\n  end\nend\n",
+        ),
+    ] {
+        silent(label, "", src);
+    }
+    silent(
+        "1383-rec-sig-repo",
+        "class Repo\nend\n",
+        "if Repo.tap { |r| break 1 if r }; p 1; end\n",
+    );
+    for (label, src) in [
+        (
+            "1383-stale-if",
+            "x = [1, 2].each { |v| w = nil; if v; w = 'a'; break w; end }\nx.first\n",
+        ),
+        (
+            "1383-stale-orwrite",
+            "x = [1, 2].each { |v| w = nil; w ||= 'a'; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-else",
+            "x = [1, 2].each { |v| w = nil; if rand > 1 then w = 'a' else w = 'b' end; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-begin",
+            "x = [1, 2].each { |v| w = nil; begin; w = 'a'; end; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-case",
+            "x = [1, 2].each { |v| w = nil; case v; when 1 then w = 'a'; break w; end }\nx.first\n",
+        ),
+        (
+            "1383-stale-while",
+            "x = [1, 2].each { |v| w = nil; while w.nil?; w = 'a'; end; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-next",
+            "x = [1, 2].each { |v| w = nil; next unless w; break w }\nx.first\n",
+        ),
+        (
+            "1383-stale-unless",
+            "x = [1, 2].each { |v| s = v.to_s; break unless s }\nx.first\n",
+        ),
+    ] {
+        silent(label, "", src);
+    }
+    // Controls: the #1383 / #1388 finding-1 break rows keep matching.
+    let undef = |label: &str, rbs: &str, src: &str, recv: &str| {
+        let d = run_with_project_sig(label, rbs, src.as_bytes());
+        assert_eq!(d.len(), 1, "{label}: {d:?}");
+        assert_eq!(d[0].rule_id, CALL_UNDEFINED_METHOD, "{label}");
+        assert!(
+            d[0].message.ends_with(&format!("for {recv}")),
+            "{label}: {}",
+            d[0].message
+        );
+    };
+    undef(
+        "1383-break-literal",
+        "",
+        "y = [1].each { |x| break 'a' }\ny.zork\n",
+        "\"a\" | Array",
+    );
+    undef(
+        "1383-break-class",
+        "",
+        "y = 1.class.tap { break 'a' }\ny.zork\n",
+        "\"a\"",
+    );
+    silent(
+        "1383-break-repo-size",
+        "class Repo\n  def self.open: () { (Repo) -> void } -> Repo\n  def size: () -> Integer\nend\n",
+        "x = Repo.open { |r| break r.size }; x.succ\n",
+    );
+}
+
 /// rigor-rs#1383 (step 2): `x.class` where the reference holds a wider carrier
 /// than the port (conditional/block constant writes, block `break` arms,
 /// literal-container/string folds to Tuple/Constant, `Array.new`/`Regexp.new`

@@ -2708,6 +2708,26 @@ impl<'i> Typer<'i> {
         })
     }
 
+    /// Whether `ast` mentions any `using` / `refine` call, memoized by AST
+    /// address (one Typer types many files in sig-gen / annotate).
+    fn file_has_using_or_refine(&self, ast: &LoweredAst) -> bool {
+        let key = ast.uid() as usize;
+        let mut memo = self.file_refinement_memo.borrow_mut();
+        if let Some((k, v)) = *memo {
+            if k == key {
+                return v;
+            }
+        }
+        let has = ast.iter().any(|(_, node)| {
+            matches!(
+                node,
+                Node::Call { method, .. } if method == "using" || method == "refine"
+            )
+        });
+        *memo = Some((key, has));
+        has
+    }
+
     pub(crate) fn refined_class_object_method(
         &self,
         ast: &LoweredAst,
@@ -2715,6 +2735,9 @@ impl<'i> Typer<'i> {
         receiver_class: &str,
         method: &str,
     ) -> bool {
+        if !self.file_has_using_or_refine(ast) {
+            return false;
+        }
         // Prefer the driver-populated scope table; recompute only when this
         // Typer was built without one (sig-gen / annotate paths).
         let owned_scopes;
