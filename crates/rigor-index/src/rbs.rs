@@ -10252,7 +10252,7 @@ impl CoreData {
     /// port's tiny core id table). `Some(true)`/`Some(false)` are the
     /// reference translator's static-evidence truthiness; `None` is unknown.
     pub fn constant_shape_truthiness(&self, shape: &RbsConstantShape) -> Option<bool> {
-        self.shape_truthiness(shape, &[])
+        self.shape_evidence(shape, &[]).truthiness()
     }
 
     /// Whether RBS gives the class object `class_name` a `method_missing`
