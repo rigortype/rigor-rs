@@ -1,0 +1,11 @@
+crates/rigor-infer/src/flow_eval.rs 130
+crates/rigor-infer/src/flow_writes.rs 52
+crates/rigor-infer/src/dead.rs 30
+crates/rigor-infer/src/def_local_marks.rs 30
+crates/rigor-infer/src/reach.rs 24
+crates/rigor-infer/src/class_narrowing.rs 15
+crates/rigor-infer/src/guard_suppression.rs 16
+crates/rigor-rules/src/scope.rs 8
+crates/rigor-infer/src/nilable.rs 5
+crates/rigor-infer/src/loop_edges.rs 6
+crates/rigor-infer/src/match_globals.rs 4
