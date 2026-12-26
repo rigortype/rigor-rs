@@ -1,0 +1,2 @@
+signature_paths: [sig]
+libraries: ["openssl"]

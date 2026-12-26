@@ -1,0 +1,3 @@
+class A
+  def self.id: [T] (T) -> T
+end

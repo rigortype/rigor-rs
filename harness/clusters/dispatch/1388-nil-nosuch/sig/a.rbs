@@ -1,0 +1,6 @@
+class Pj
+  include NoSuch
+end
+class W
+  def self.i: () -> singleton(Pj)
+end

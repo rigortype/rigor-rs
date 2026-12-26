@@ -1,0 +1,40 @@
+module M1
+  def x: (Integer) -> Integer
+end
+module M2
+  def x: (Integer, Integer) -> String | ...
+end
+class CC
+  include M1
+  include M2
+end
+
+interface _I
+  def x: (Integer) -> Integer
+end
+module IfM
+  include _I
+  def x: (String) -> String | ...
+end
+class IfMi
+  include IfM
+end
+
+module PrO
+  def x: (Symbol) -> Symbol | ...
+end
+class PrC
+  prepend PrO
+  def x: (Integer) -> Integer
+end
+
+module Orig
+  def n: (String) -> String
+end
+module SelfT : Orig
+  def n: (Symbol) -> Symbol | ...
+end
+class Host
+  include Orig
+  include SelfT
+end

@@ -1,0 +1,7 @@
+module M1
+  def self.b: (Integer) -> Integer | ...
+end
+module M0 : M1
+  def to_s: (Integer) -> String | ...
+  def self.ms0: () -> String
+end

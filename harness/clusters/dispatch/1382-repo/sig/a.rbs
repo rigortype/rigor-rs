@@ -1,0 +1,10 @@
+class Repo
+  def self.each_row: () { (Integer) -> void } -> Integer
+  def self.nilr: () { (Integer) -> void } -> nil
+  def self.arr: () { (Integer) -> void } -> Array[Integer]
+  def self.open: () { (Repo) -> void } -> Repo
+  def size: () -> Integer
+end
+class W
+  def self.with_block: () { () -> void } -> Comparable
+end

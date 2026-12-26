@@ -1,0 +1,4 @@
+class IR
+  def self.y: () { (Integer?) -> void } -> String
+  def self.o: () -> Integer?
+end

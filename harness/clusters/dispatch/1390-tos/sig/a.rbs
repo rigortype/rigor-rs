@@ -1,0 +1,6 @@
+module ToSOverload
+  def to_s: (Integer) -> Integer | ...
+end
+class Cz
+  extend ToSOverload
+end
