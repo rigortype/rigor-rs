@@ -526,7 +526,24 @@ impl<'i> Typer<'i> {
                 if failed {
                     return interner.untyped();
                 }
-                return self.nominal_or_untyped("String", interner);
+                // A zero-arg `name` / `to_s` on a class object is `String`.
+                // A project call with arguments may select an overload that
+                // continues that original (`def to_s: (Integer) -> Integer
+                // | ...`); forcing String there reports `abs` on String
+                // where the reference answered Integer (rigor-rs#1390).
+                // Core class objects keep the String answer. Only a project
+                // sig with arguments falls through to overload selection.
+                let project_sig = self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .is_some_and(|name| {
+                        self.index.is_qualified_project_sig_class(name)
+                            || self.index.is_project_sig_class(name)
+                    });
+                if args.is_empty() || !project_sig {
+                    return self.nominal_or_untyped("String", interner);
+                }
             }
         }
 
