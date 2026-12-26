@@ -123,3 +123,56 @@ fn closure_failure_marks_singleton_unbuildable() {
     assert_eq!(idx.singleton_method_return("Inc", "iok"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1390: an included, prepended or self-typed `| ...` answers
+/// arity and the selected return from the continued definition, not from
+/// the overloading member's own slot.
+#[test]
+fn included_overload_uses_continued_arity_and_return() {
+    let (idx, dir) = load(
+        "1390",
+        &[(
+            "a.rbs",
+            "module M1\n  def x: (Integer) -> Integer\nend\n\
+module M2\n  def x: (Integer, Integer) -> String | ...\nend\n\
+class CC\n  include M1\n  include M2\nend\n\
+module Orig\n  def n: (String) -> String\nend\n\
+module SelfT : Orig\n  def n: (Symbol) -> Symbol | ...\nend\n\
+class Host\n  include Orig\n  include SelfT\nend\n\
+module PrO\n  def x: (Symbol) -> Symbol | ...\nend\n\
+class PrC\n  prepend PrO\n  def x: (Integer) -> Integer\nend\n\
+interface _I\n  def x: (Integer) -> Integer\nend\n\
+module IfM\n  include _I\n  def x: (String) -> String | ...\nend\n\
+class IfMi\n  include IfM\nend\n",
+        )],
+    );
+    assert_eq!(idx.method_arity("CC", "x"), Some((1, Some(2))));
+    assert_eq!(idx.method_return("CC", "x"), None);
+    assert_eq!(
+        idx.concrete_instance_return_for_call("CC", "x", Some(1), false, Some(&["Integer"])),
+        Some(RbsConcreteReturn::Class("Integer"))
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call(
+            "CC",
+            "x",
+            Some(2),
+            false,
+            Some(&["Integer", "Integer"])
+        ),
+        Some(RbsConcreteReturn::Class("String"))
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call("Host", "n", Some(1), false, Some(&["Symbol"])),
+        Some(RbsConcreteReturn::Class("Symbol"))
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call("PrC", "x", Some(1), false, Some(&["Integer"])),
+        Some(RbsConcreteReturn::Class("Integer"))
+    );
+    assert_eq!(
+        idx.concrete_instance_return_for_call("IfMi", "x", Some(1), false, Some(&["Integer"])),
+        Some(RbsConcreteReturn::Class("Integer"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

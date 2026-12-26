@@ -750,6 +750,12 @@ impl CoreIndex {
         self.data.instance_declaration(class_name, method)
     }
 
+    /// See [`rbs::CoreData::has_project_overload_continuation`].
+    pub fn has_project_overload_continuation(&self, class_name: &str, method: &str) -> bool {
+        self.data
+            .has_project_overload_continuation(class_name, method)
+    }
+
     /// See [`rbs::CoreData::core_nil_answer`].
     pub fn core_nil_answer(&self, class_name: &str, singleton: bool) -> Option<bool> {
         self.data.core_nil_answer(class_name, singleton)

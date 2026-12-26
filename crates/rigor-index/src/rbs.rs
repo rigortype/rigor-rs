@@ -4870,7 +4870,7 @@ impl CoreData {
         }
         let (chain, _) = self.instance_chain(class_name);
         let (_definer, overloads, via_alias, merged) =
-            self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
+            self.instance_overloads_with_definer(class_name, &chain, method, qualified)?;
         for ov in &overloads {
             // The reference reads the `return:` override off the member's own
             // annotations; an alias does not carry its target's annotation.
@@ -6318,10 +6318,10 @@ impl CoreData {
 
     fn instance_overloads_with_definer(
         &self,
+        receiver: &str,
         chain: &[&'static str],
         method: &str,
         qualified: bool,
-        _depth: usize,
     ) -> Option<(&'static str, Vec<OverloadSignature>, bool, bool)> {
         let table = if qualified {
             MethodTable::Qualified
@@ -6329,13 +6329,20 @@ impl CoreData {
             MethodTable::Short
         };
         let target = self.resolve_method_on_chain(table, chain, method)?;
-        if qualified && self.target_is_overloading_only_method(target) {
-            if let Some(&receiver) = chain.first() {
-                if let InstanceStateOutcome::Found(state) =
-                    self.resolve_instance_state(receiver, method)
-                {
-                    return Some((target.owner, state.overloads, target.via_alias, true));
-                }
+        // The ancestor chain is first-definer order, so an earlier include's
+        // original hides a later `| ...` continuation, and a prepend sits
+        // ahead of the class so `chain.first()` is not the queried receiver.
+        // Merge when the hit itself is overloading-only, or when a project
+        // member on the chain is (rigor-rs#1390). Core chains stay on the
+        // single-layer slot.
+        if qualified
+            && (self.target_is_overloading_only_method(target)
+                || self.project_overload_continuation(chain, method))
+        {
+            if let InstanceStateOutcome::Found(state) =
+                self.resolve_instance_state(receiver, method)
+            {
+                return Some((target.owner, state.overloads, target.via_alias, true));
             }
         }
         let overloads = self.resolved_overloads(target)?.to_vec();
@@ -7536,6 +7543,28 @@ impl CoreData {
         }
     }
 
+    /// A project `| ...` member anywhere on `chain` continues an earlier
+    /// original. The ancestor walk's first hit can be that original, which
+    /// would hide the continuation (rigor-rs#1390). Core entries are excluded
+    /// so a bundled overloading member cannot change a core receiver's slot.
+    fn project_overload_continuation(&self, chain: &[&'static str], method: &str) -> bool {
+        chain.iter().any(|&k| {
+            self.qualified_project_sig_classes.contains(k)
+                && self
+                    .qualified
+                    .get(k)
+                    .is_some_and(|e| e.is_overloading_only_method(method))
+        })
+    }
+
+    /// Whether `class_name`'s instance definition continues `method` with a
+    /// project overloading-only member. Call typing must answer from the
+    /// receiver, not from the first-definer original (rigor-rs#1390).
+    pub fn has_project_overload_continuation(&self, class_name: &str, method: &str) -> bool {
+        let (chain, _) = self.instance_chain(class_name);
+        self.project_overload_continuation(&chain, method)
+    }
+
     fn resolve_singleton_state(&self, qname: &str, method: &str) -> SingletonStateOutcome {
         let (layers, ok) = self.qualified_singleton_layers(qname);
         if !ok || layers.is_empty() {
@@ -8366,6 +8395,17 @@ impl CoreData {
         }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        // rigor-rs#1390: an overloading-only member's flat slot is its own
+        // overloads. The reference's definition is those overloads prepended
+        // to whatever the receiver had already imported, so a disagreeing
+        // return declines here and the call-shape selector answers.
+        if self.target_is_overloading_only_method(target) {
+            if let InstanceStateOutcome::Found(state) =
+                self.resolve_instance_state(qname, method)
+            {
+                return self.overloads_flat_return(&state.overloads, &[]);
+            }
+        }
         let (ret, _, nilable) = self.resolved_slot(target)?;
         let ret = ret?;
         if ret == SELF_RETURN {
@@ -10094,6 +10134,16 @@ impl CoreData {
         if self.qualified.contains_key(qkey) {
             let (&key, _) = self.qualified.get_key_value(qkey)?;
             let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+            // rigor-rs#1390: same merged list `singleton_method_arity` uses.
+            // The declaring layer's own envelope (`expected 2`) is not the
+            // continued definition's (`expected 1..2`).
+            if self.target_is_overloading_only_method(target) {
+                if let InstanceStateOutcome::Found(state) =
+                    self.resolve_instance_state(key, method)
+                {
+                    return Self::overloads_arity(&state.overloads);
+                }
+            }
             return self.resolved_slot(target).and_then(|(_, arity, _)| arity);
         }
         let (chain, _) = self.ancestors(class_name);
