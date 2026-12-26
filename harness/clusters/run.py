@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a cluster repro-row corpus through harness/probe.py.
 
-Usage: python3 harness/clusters/run.py <cluster> [--json] [--issue N] [--jobs N]
+Usage: python3 harness/clusters/run.py <cluster> [--json] [--issue N] [--jobs N] [--repeat N]
 
 Row files live in harness/clusters/<cluster>/<N>.rb (one row for issue N) or
 <N>-<k>.rb (several). Every row is probed with harness/probe.py -f, so the
@@ -9,6 +9,10 @@ comparison is probe.py's full diagnostic tuple (rule, line, column, severity,
 message) plus the exit code. Divergence is data, not a harness failure: this
 script exits non-zero only when the harness itself cannot run or interpret a
 probe.
+
+`--repeat N` probes each row N times. A row whose tuples or exit code disagree
+across those runs is marked unstable and the process exits 2. Without the
+flag each row is probed once and the report is unchanged.
 """
 import argparse
 import concurrent.futures
@@ -154,6 +158,34 @@ def probe_row(cluster_dir, path):
     return result
 
 
+def diagnostic_signature(result):
+    """Identity of one probe's diagnostic tuples, for a --repeat comparison.
+
+    The rendered line is probe.py's full tuple (rule, line, column, severity,
+    message) plus the exit code. Two runs that both diverge still disagree
+    when the port message differs.
+    """
+    if result.get("status") in ("harness-error", "skipped"):
+        return f"{result.get('status')}: {result.get('error') or result.get('skip_reason')}"
+    ref = result.get("reference") or {}
+    port = result.get("port") or {}
+    return (
+        f"probe_exit={result.get('probe_exit')} "
+        f"ref exit={ref.get('exit')} {ref.get('rendered')} | "
+        f"port exit={port.get('exit')} {port.get('rendered')}"
+    )
+
+
+def probe_repeated(cluster_dir, path, repeat):
+    runs = [probe_row(cluster_dir, path) for _ in range(repeat)]
+    result = dict(runs[0])
+    signatures = [diagnostic_signature(run) for run in runs]
+    if len(set(signatures)) > 1:
+        result["unstable"] = True
+        result["run_signatures"] = signatures
+    return result
+
+
 def issue_status(row_results, manifest_skips):
     if not row_results:
         return "skipped" if manifest_skips else "no-row"
@@ -167,7 +199,9 @@ def issue_status(row_results, manifest_skips):
     return "all-match"
 
 
-def run_cluster(cluster, selected, jobs):
+def run_cluster(cluster, selected, jobs, repeat=None):
+    if repeat is not None and repeat < 1:
+        raise HarnessError("--repeat must be at least 1")
     cluster_dir = REPO_ROOT / "harness" / "clusters" / cluster
     if not cluster_dir.is_dir():
         raise HarnessError(f"unknown cluster directory: {cluster_dir}")
@@ -196,20 +230,27 @@ def run_cluster(cluster, selected, jobs):
         for p in by_issue[n]:
             work.append((n, p))
 
+    def measure(path):
+        # Default (repeat is None) is one probe_row call, same as before the flag.
+        if repeat is None:
+            return probe_row(cluster_dir, path)
+        return probe_repeated(cluster_dir, path, repeat)
+
     results = {}
     harness_errors = []
     if work:
         # probe.py auto-builds/resolves the port binary. Do the first row serially so
-        # parallel workers cannot race that one-time build.
+        # parallel workers cannot race that one-time build. With --repeat, that
+        # includes every repeat of the first row.
         first_n, first_path = work[0]
-        first = probe_row(cluster_dir, first_path)
+        first = measure(first_path)
         results[(first_n, first_path.name)] = first
         rest = work[1:]
         if rest:
             if jobs < 1:
                 raise HarnessError("--jobs must be at least 1")
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-                futs = {ex.submit(probe_row, cluster_dir, p): (n, p) for n, p in rest}
+                futs = {ex.submit(measure, p): (n, p) for n, p in rest}
                 for fut in concurrent.futures.as_completed(futs):
                     n, p = futs[fut]
                     try:
@@ -224,11 +265,15 @@ def run_cluster(cluster, selected, jobs):
 
     issue_reports = []
     counts = {"all-match": 0, "diverges": 0, "no-row": 0, "skipped": 0, "harness-error": 0}
+    if repeat is not None:
+        counts["unstable"] = 0
     for n in issue_numbers:
         rows = [results[(n, p.name)] for p in by_issue[n] if (n, p.name) in results]
         rows.sort(key=lambda r: r["file"])
         manifest_skips = skipped.get(str(n), skipped.get(n, []))
         status = issue_status(rows, manifest_skips)
+        if repeat is not None and any(r.get("unstable") for r in rows):
+            status = "unstable"
         counts[status] += 1
         if status == "harness-error":
             harness_errors.extend(r for r in rows if r["status"] == "harness-error")
@@ -247,13 +292,19 @@ def run_cluster(cluster, selected, jobs):
             "results": rows,
         })
 
-    return {
+    report = {
         "cluster": cluster,
         "issues": issue_reports,
         "summary": counts,
         "row_files": len(row_files),
         "harness_error": bool(harness_errors),
     }
+    if repeat is not None:
+        report["repeat"] = repeat
+        report["unstable"] = any(
+            r.get("unstable") for issue in issue_reports for r in issue["results"]
+        )
+    return report
 
 
 def print_table(report):
@@ -266,12 +317,23 @@ def print_table(report):
             f"{i['skipped_rows']:>7}  {i['status']}"
         )
     s = report["summary"]
-    print(
+    summary = (
         "summary: "
         f"all-match={s['all-match']} diverges={s['diverges']} "
         f"no-row={s['no-row']} skipped={s['skipped']} harness-error={s['harness-error']}"
     )
+    if "unstable" in s:
+        summary += f" unstable={s['unstable']}"
+    print(summary)
     print(f"row files: {report['row_files']}")
+    if report.get("repeat"):
+        unstable = [r for issue in report["issues"] for r in issue["results"] if r.get("unstable")]
+        print(f"repeat: {report['repeat']}")
+        print(f"unstable rows: {len(unstable)}")
+        for row in unstable:
+            print(f"  {row['path']}")
+            for index, sig in enumerate(row.get("run_signatures", []), 1):
+                print(f"    run {index}: {sig}")
 
 
 def main():
@@ -280,9 +342,16 @@ def main():
     ap.add_argument("--json", action="store_true", help="print the full machine-readable report")
     ap.add_argument("--issue", action="append", type=int, default=[], help="run only this issue (repeatable)")
     ap.add_argument("--jobs", type=int, default=4, help="parallel row probes after the first warm-up row")
+    ap.add_argument(
+        "--repeat",
+        type=int,
+        default=None,
+        metavar="N",
+        help="run each row N times and mark a row whose diagnostic tuples disagree",
+    )
     ns = ap.parse_args()
     try:
-        report = run_cluster(ns.cluster, ns.issue, ns.jobs)
+        report = run_cluster(ns.cluster, ns.issue, ns.jobs, ns.repeat)
     except HarnessError as e:
         print(f"cluster harness error: {e}", file=sys.stderr)
         return 2
@@ -290,7 +359,7 @@ def main():
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print_table(report)
-    return 2 if report["harness_error"] else 0
+    return 2 if report["harness_error"] or report.get("unstable") else 0
 
 
 if __name__ == "__main__":
