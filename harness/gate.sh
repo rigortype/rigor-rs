@@ -44,6 +44,7 @@ step() {
 }
 
 step "docs_check" python3 harness/docs_check.py
+step "flow_freeze" python3 harness/flow_freeze.py
 
 CRATES=$(grep -o '^crates/[^/]*' <<<"$CHANGED" | sort -u | sed 's|^crates/||' || true)
 for c in $CRATES; do
