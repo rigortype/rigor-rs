@@ -1,0 +1,25 @@
+class Box[T]
+  def initialize: (T) -> void
+end
+interface _Named
+  def name: () -> String
+end
+class Mk
+  def bs: () -> Box[String]
+  def bi: () -> Box[Integer]
+end
+class Foo
+  def fold: [A] (A) { (A, Integer) -> A } -> A
+  def fetch_or: [X] (Symbol, X) { () -> X } -> X
+  def idb: [X] (X) { () -> void } -> X
+  def u: (Range[Integer]) -> nil | (untyped) -> Integer
+  def ub: (Range[Integer]) { () -> void } -> nil | (untyped) { () -> void } -> Integer
+  def rb: (Range[Integer]) -> nil | (Range[Float]) { () -> void } -> Integer
+  def bx: (Box[Integer]) -> nil | (untyped) -> Integer
+  def b2: (Box[Integer]) -> nil | (Box[String]) -> Integer
+  def lit: (:a) { () -> void } -> nil | (String) { () -> void } -> Integer
+  def nam: (_Named) { () -> void } -> nil | (untyped) -> Integer
+  def rst: (Integer, *Integer) { () -> void } -> nil | (String, *Integer) { () -> void } -> Integer
+  def trl: (?Integer, String) { () -> void } -> nil | (?String, Integer) { () -> void } -> Integer
+  def nf: (Integer) { () -> void } -> Integer | (Float) { () -> void } -> nil
+end

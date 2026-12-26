@@ -1,0 +1,3 @@
+class Object
+  alias my_id __id__
+end

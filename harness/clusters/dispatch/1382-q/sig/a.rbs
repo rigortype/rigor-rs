@@ -1,0 +1,3 @@
+class Q
+  def tt: [T] (T, T) -> T
+end

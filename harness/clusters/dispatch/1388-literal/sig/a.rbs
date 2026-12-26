@@ -1,0 +1,4 @@
+class W
+  def self.x: () -> "x"
+  def self.n: () -> nil
+end

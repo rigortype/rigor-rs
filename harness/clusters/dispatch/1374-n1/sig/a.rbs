@@ -1,0 +1,21 @@
+module M
+end
+module M9 = M
+class U
+  def foo: () -> String
+  alias a foo
+end
+module A : U
+  include M9
+  def bar: () -> String
+end
+interface _I
+end
+module B : _I
+  alias b bar
+end
+class C
+  include A
+  include B
+  def i: () -> String
+end

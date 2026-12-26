@@ -1,0 +1,6 @@
+module Comparable
+  def to_s: () -> Integer
+end
+class W
+  def self.a: () -> Comparable
+end

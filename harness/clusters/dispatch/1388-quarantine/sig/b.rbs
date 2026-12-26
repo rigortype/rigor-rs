@@ -1,0 +1,5 @@
+LIMIT: Integer
+
+module App
+  type id = Integer
+end

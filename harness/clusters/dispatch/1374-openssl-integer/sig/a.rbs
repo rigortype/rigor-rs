@@ -1,0 +1,7 @@
+module A : OpenSSL::ASN1::Integer
+  def self.y: () -> String
+end
+class C
+  include A
+  def i: () -> String
+end
