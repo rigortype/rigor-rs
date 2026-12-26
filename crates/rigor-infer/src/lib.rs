@@ -92,7 +92,7 @@ use rigor_types::{Interner, TypeId};
 pub use flow_eval::CheckFlow;
 pub use flow_writes::{
     closure_shadow_scopes, closure_widened_scopes, collect_flow_writes, diagnostic_reads_floor_taint,
-    floor_tainted_reads, TaintAnchor,
+    floor_tainted_reads, FloorTaint, TaintAnchor,
 };
 pub use folding::RubyFolder;
 pub use source_index::{

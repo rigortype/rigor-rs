@@ -652,9 +652,10 @@ pub fn analyze_with_source_and_folder(
         out.retain(|d| {
             use rigor_infer::TaintAnchor;
             let anchor = match d.rule_id {
-                crate::CALL_UNDEFINED_METHOD
-                | crate::CALL_WRONG_ARITY
-                | crate::CALL_POSSIBLE_NIL_RECEIVER => TaintAnchor::Receiver,
+                crate::CALL_UNDEFINED_METHOD | crate::CALL_WRONG_ARITY => {
+                    TaintAnchor::ReceiverClass
+                }
+                crate::CALL_POSSIBLE_NIL_RECEIVER => TaintAnchor::Receiver,
                 crate::CALL_ARGUMENT_TYPE_MISMATCH | crate::CALL_RAISE_NON_EXCEPTION => {
                     TaintAnchor::ReceiverAndArguments
                 }

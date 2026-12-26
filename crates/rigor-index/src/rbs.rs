@@ -10785,6 +10785,23 @@ impl CoreData {
     /// name against the actual's canonical ancestor names, `no` when absent.
     fn host_ordering(a: &str, p: &str) -> Option<ClassOrdering> {
         let a_host = host_class(a)?;
+        // Upstream #3384 (`Acceptance#class_subtype_result`): a host `no`
+        // against an ancestor only RBS declares is withheld as `maybe` —
+        // `Tempfile < Delegator` in the analyzer process cannot refute the
+        // RBS `class Tempfile < File`.
+        if Self::rbs_only_ancestor(a, p) {
+            let p_bare = p.strip_prefix("::").unwrap_or(p);
+            let refuted = match host_class(p) {
+                Some(p_host) => {
+                    a_host.canonical != p_host.canonical
+                        && !a_host.ancestors.contains(&p_host.canonical)
+                }
+                None => !a_host.ancestors.contains(&p_bare),
+            };
+            if refuted {
+                return None;
+            }
+        }
         Some(match host_class(p) {
             Some(p_host) if a_host.canonical == p_host.canonical => ClassOrdering::Equal,
             Some(p_host) if a_host.ancestors.contains(&p_host.canonical) => {
@@ -10797,6 +10814,24 @@ impl CoreData {
             None if a_host.ancestors.contains(&p) => ClassOrdering::Subclass,
             None => ClassOrdering::Disjoint,
         })
+    }
+
+    /// `MemberConsistency::RbsProof::RBS_ONLY_ANCESTORS` (upstream #3384,
+    /// `member_consistency.rb`): for a class whose RBS chain disagrees with
+    /// Ruby's, the named ancestors RBS declares that Ruby's hierarchy lacks.
+    /// Transcribed from the pin; upstream's ancestry guard spec derives it.
+    const RBS_ONLY_ANCESTORS: &'static [(&'static str, &'static [&'static str])] = &[(
+        "Tempfile",
+        &["File", "IO", "Enumerable", "File::Constants", "Object", "Kernel", "PP::ObjectMixin"],
+    )];
+
+    /// `Acceptance#rbs_only_ancestor?`: both names without a `::` prefix.
+    fn rbs_only_ancestor(actual: &str, target: &str) -> bool {
+        let actual = actual.strip_prefix("::").unwrap_or(actual);
+        let target = target.strip_prefix("::").unwrap_or(target);
+        Self::RBS_ONLY_ANCESTORS
+            .iter()
+            .any(|(class, ancestors)| *class == actual && ancestors.contains(&target))
     }
 
     /// An interface parameter accepts `arg_class` iff that class implements every

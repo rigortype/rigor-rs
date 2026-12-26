@@ -18,23 +18,23 @@ h2[0].zzz                    # for 1 | 2 | 5
 
 h3 = c ? { a: 1 } : { b: 2 }
 h3[0] ||= 5
-h3[0].zzz                    # for 1 | 2 | 5
+h3[0].zzz                    # for 5 — v0.4.9: neither closed shape declares 0, so `current` is nil
 
 x4 = (c ? { a: 1 } : [1])[0]
-x4.zzz                       # for 1
+x4.zzz                       # silent — v0.4.9 reads nil | 1 (the shape member answers nil itself)
 
 h5 = c ? [1] : [2, 3]
 x5 = h5[1]
-x5.zzz                       # for 1 | 2 | 3 — envelope, not a memberwise slot lookup
+x5.zzz                       # for 1 | 3 — v0.4.9: [2, 3][1] is its slot; [1][1] keeps the projection
 
 h6 = c ? { a: 1 } : { a: 2, b: 3 }
 x6 = h6[:a]
-x6.zzz                       # for 1 | 2 | 3 — the :b value joins the envelope too
+x6.zzz                       # for 1 | 2 — v0.4.9: each shape reads its own :a
 
 # A non-literal index reads the same envelope.
 h7 = c ? { a: 1 } : [1]
 i7 = c ? 0 : 1
-h7[i7].zzz                   # for 1
+h7[i7].zzz                   # silent — v0.4.9: a closed shape reads every value plus nil for 0 | 1
 
 # --- declines ----------------------------------------------------------------
 
@@ -79,7 +79,7 @@ g17 = c ? { a: 1 } : { b: 2 }
 g17[eval("0")].zzz            # for 1 | 2
 
 g18 = c ? { a: 1 } : { b: 2 }
-g18[0..1].zzz                # for 1 | 2
+g18[0..1].zzz                # silent — v0.4.9: a non-key Constant reads every value plus nil
 
 # Non-Range concrete keys hit the `(int)` fallback on both engines.
 h19 = c ? [1] : [2]

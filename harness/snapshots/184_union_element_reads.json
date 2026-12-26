@@ -6,14 +6,14 @@
       "line": 9,
       "column": 10,
       "severity": "error",
-      "message": "undefined method `zzz' for 1 | 2 | 3"
+      "message": "undefined method `zzz' for 1 | 2"
     },
     {
       "rule": "call.undefined-method",
       "line": 10,
       "column": 9,
       "severity": "error",
-      "message": "undefined method `zzz' for 1 | 2 | 3"
+      "message": "undefined method `zzz' for 1 | 3"
     },
     {
       "rule": "call.undefined-method",
@@ -132,7 +132,7 @@
       "line": 42,
       "column": 4,
       "severity": "error",
-      "message": "undefined method `zzz' for \"s\" | 1 | 2"
+      "message": "undefined method `zzz' for \"s\" | 2"
     },
     {
       "rule": "call.undefined-method",
@@ -150,13 +150,6 @@
     },
     {
       "rule": "call.undefined-method",
-      "line": 51,
-      "column": 11,
-      "severity": "error",
-      "message": "undefined method `zzz' for 1 | 2"
-    },
-    {
-      "rule": "call.undefined-method",
       "line": 53,
       "column": 8,
       "severity": "error",
@@ -166,6 +159,13 @@
       "rule": "call.undefined-method",
       "line": 57,
       "column": 14,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1 | 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 67,
+      "column": 11,
       "severity": "error",
       "message": "undefined method `zzz' for 1 | 2"
     },

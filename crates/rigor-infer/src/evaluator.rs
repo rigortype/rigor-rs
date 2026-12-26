@@ -3452,9 +3452,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.defer(node, DeferredKind::NonLocalWrites);
         }
         let env = post_coll.type_env();
-        let element_type = self
-            .typer
-            .for_element_ty(self.ast, &env, collection, self.interner);
+        // `for_iteration_element_type`: a single target takes the
+        // `enumerator_floor` (upstream #3256).
+        let element_type = if matches!(index_target, Some(MultiTarget::Local { .. })) {
+            self.typer
+                .for_single_target_element_ty(self.ast, &env, collection, self.interner)
+        } else {
+            self.typer
+                .for_element_ty(self.ast, &env, collection, self.interner)
+        };
         let mut body_entry = self.bind_for_index(node, index_target, element_type, &post_coll);
         // `LastLine.forget_if_set` (statement_evaluator.rb:4226): a `for`
         // body runs again after it ran, so a `$_` narrowing from before the
@@ -4761,7 +4767,84 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // pattern case with no visible else the raising no-match path is Bot;
         // because the lowering cannot separate absent from empty else there,
         // the already-declined pattern arm determines the poison either way.
-        let include_no_match_path = !else_body.is_empty() || !saw_pattern;
+        // `Narrowing.exhausted_when_case?` (upstream #3446): a `case`/`when`
+        // with no `else` whose subject slot reads `Bot` in the falsey scope
+        // past the last clause has no "nothing matched" path, so neither the
+        // `nil` arm nor that scope joins.
+        //
+        // The port decides it only for a plain local whose every clause edge
+        // is the reference's (`subject_narrowing_complete`). Where it cannot
+        // decide — an uncovered clause; a local this walk reads as `Dynamic`
+        // but some write binds (the reference may type it and exhaust it:
+        // `x = [1, "a"].sample`); a non-local slot (ivar, global, constant,
+        // a subject write), which S5 does not narrow — the `nil` arm is not
+        // asserted: the value and what the clauses write read `Dynamic`.
+        // A local nothing writes (a parameter) is `Dynamic` on both sides
+        // and no falsey edge empties it, so it keeps the `nil` arm. The
+        // lowering cannot tell an empty `else` from an absent one, where the
+        // reference keeps the `nil` (a coverage loss).
+        // A `case` whose every condition is a String, a Regexp or a String
+        // range never exhausts its subject on the reference, so it is
+        // decided: the `nil` arm stays (`case_conditions_can_narrow`).
+        let no_else_when = else_body.is_empty()
+            && !saw_pattern
+            && branches
+                .iter()
+                .any(|&branch| matches!(self.ast.get(branch), Node::When { .. }))
+            && crate::expr_type::case_conditions_can_narrow(self.ast, node);
+        let mut exhausted_when_case = false;
+        let mut undecided_when_case = false;
+        if no_else_when {
+            match predicate.map(|subject| self.ast.get(subject)) {
+                Some(Node::LocalVariableRead { name, .. }) => {
+                    let wide = falsey_scope.local_declined(name)
+                        || falsey_scope.local(name).is_none_or(|ty| {
+                            matches!(self.interner.get(ty), Type::Dynamic(_) | Type::Top)
+                        });
+                    let entry_wide = post_pred.local(name).is_none_or(|ty| {
+                        matches!(self.interner.get(ty), Type::Dynamic(_) | Type::Top)
+                    });
+                    // A write of the name in the subject's own `def` (the
+                    // whole file at the top level).
+                    let case_span = self.ast.get(node).span();
+                    let frame = self
+                        .ast
+                        .iter()
+                        .filter_map(|(_, n)| match n {
+                            Node::Definition { span, .. }
+                                if span.0 <= case_span.0 && case_span.1 <= span.1 =>
+                            {
+                                Some(*span)
+                            }
+                            _ => None,
+                        })
+                        .min_by_key(|span| span.1 - span.0);
+                    let written = self.flow_writes.iter().any(|(at, written)| {
+                        written == name
+                            && frame.is_none_or(|frame| frame.0 <= at.0 && at.1 <= frame.1)
+                    });
+                    if subject_narrowing_complete && !wide {
+                        exhausted_when_case = falsey_scope
+                            .local(name)
+                            .is_some_and(|ty| matches!(self.interner.get(ty), Type::Bottom));
+                    } else if entry_wide {
+                        undecided_when_case = written;
+                    } else {
+                        undecided_when_case = true;
+                    }
+                }
+                Some(
+                    Node::LocalVariableWrite { .. }
+                    | Node::VariableRead { .. }
+                    | Node::VariableWrite { .. }
+                    | Node::InstanceVariableWrite { .. }
+                    | Node::ConstantRead { .. },
+                ) => undecided_when_case = true,
+                _ => {}
+            }
+        }
+        let include_no_match_path =
+            (!else_body.is_empty() || !saw_pattern) && !exhausted_when_case;
         if include_no_match_path {
             results.push(else_result);
         }
@@ -4773,7 +4856,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 Some(acc) => combinator_union(self.interner, acc, *ty),
             });
         }
-        let result_type = type_acc.unwrap_or_else(|| self.interner.nil());
+        let mut result_type = type_acc.unwrap_or_else(|| self.interner.nil());
+        if undecided_when_case {
+            result_type = self.interner.untyped();
+        }
 
         // `join_case_branch_scopes` (:2479). A When/In/Else node is not in the
         // syntactic exit predicate at the pin, so in practice this filter is
@@ -4800,6 +4886,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .collect();
         joined = self.untyped_rejoin(&joined, &post_pred, &arms);
         joined = joined.retain_class_facts_from(&post_pred);
+        if undecided_when_case {
+            // The no-match scope may not exist on the reference: a name a
+            // clause writes holds neither the entry binding nor the
+            // injected `nil` for certain.
+            let untyped = self.interner.untyped();
+            for &arm in &arms {
+                for name in written_variables(self.ast, arm) {
+                    if joined.local(&name).is_some() {
+                        joined = joined.with_local(&name, untyped);
+                    }
+                }
+            }
+        }
         if saw_pattern {
             joined = joined.with_declined();
             if else_body.is_empty()

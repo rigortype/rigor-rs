@@ -120,7 +120,7 @@ const EXIT_INTERNAL_ERROR: u8 = 70;
 
 /// The command thread's entry: claim the analysis stack, then the pool.
 fn run_command_with_pool() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = optparse::argv_text().into_iter().skip(1).collect();
     if needs_analysis_pool(&args) {
         if !threads::configure_global_pool() {
             return ExitCode::from(EXIT_INTERNAL_ERROR);

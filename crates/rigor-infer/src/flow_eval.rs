@@ -7020,7 +7020,11 @@ impl<'i> Typer<'i> {
                     .and_then(|c| self.node_scope_ty(ast, env, c, name, at, interner, jump_join))
                     .unwrap_or(at);
                 let index_ty = index_target.as_ref().and_then(|t| {
+                    let single = matches!(t, rigor_parse::MultiTarget::Local { .. });
                     let element = match predicate {
+                        Some(c) if single => {
+                            self.for_single_target_element_ty(ast, env, *c, interner)
+                        }
                         Some(c) => self.for_element_ty(ast, env, *c, interner),
                         None => interner.untyped(),
                     };
@@ -7111,6 +7115,60 @@ impl<'i> Typer<'i> {
             return interner.untyped();
         }
         structural
+    }
+
+    /// [`Self::for_element_ty`] for a SINGLE-target index (`for v in coll`),
+    /// with the reference's `enumerator_floor` (upstream #3256): an
+    /// `Enumerator[[A, B]]` does not say whether its `each` yields the two
+    /// values (`each_with_index`: a single target binds `A`) or one array
+    /// (`Hash#each`: it binds `[A, B]`), so a single target over an
+    /// enumerator — `Enumerator::Lazy` and the other descendants included —
+    /// whose element has a tuple member of two or more slots binds
+    /// `Dynamic[top]`. A multi-target or splat index keeps the element.
+    pub(crate) fn for_single_target_element_ty(
+        &self,
+        ast: &LoweredAst,
+        env: &TypeEnv,
+        coll: NodeId,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let element = self.for_element_ty(ast, env, coll, interner);
+        let pair = |ty: TypeId, interner: &Interner| {
+            matches!(interner.get(ty), Type::Tuple(elements) if elements.len() >= 2)
+        };
+        let has_pair = match interner.get(element) {
+            Type::Union(members) => members.iter().any(|&m| pair(m, interner)),
+            _ => pair(element, interner),
+        };
+        if !has_pair || matches!(ast.get(coll), Node::Range { .. }) {
+            return element;
+        }
+        let ty = self.type_of(ast, coll, env, interner);
+        if let Type::Nominal { class, .. } = interner.get(ty) {
+            let name = self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class));
+            if name.is_some_and(|name| {
+                matches!(
+                    self.index.class_ordering(name, "Enumerator"),
+                    rigor_index::ClassOrdering::Equal | rigor_index::ClassOrdering::Subclass
+                )
+            }) {
+                return interner.untyped();
+            }
+        }
+        // The element a precise structure answers is the structure's own
+        // (an Array of pairs, a Hash): no enumerator stands in between.
+        let structural = self.collection_element_ty(ty, interner);
+        if self.for_element_precise(structural, interner) {
+            return element;
+        }
+        let mut force_untyped = false;
+        match self.for_collection_chain(ast, env, coll, interner, &mut force_untyped, true) {
+            Some(chain) if chain.kind == ForChainKind::Enumerator => interner.untyped(),
+            _ => element,
+        }
     }
 
     /// Whether the structural element answer carries any precise
@@ -9014,6 +9072,14 @@ impl<'i> Typer<'i> {
             arm_envs.push(e);
         }
         self.join_arm_envs(&seed, &arm_envs, &test_names, env, interner);
+        // Upstream #3446: an exhaustive `case`/`when` without `else` has no
+        // no-match arm, so a name its clauses write does not join the entry
+        // binding (or the injected `nil`). This walk does not narrow the
+        // subject; where it may be exhausted, what the clauses write
+        // declines.
+        if self.case_may_exhaust_subject(ast, id) {
+            Self::widen_names(env, &marks.changed_within(cspan), interner);
+        }
     }
 
     /// Apply the `local.<mutator>(…)` entries inside `span` to `env` — the
