@@ -4977,7 +4977,10 @@ impl<'i> Typer<'i> {
             || self
                 .index
                 .ancestor_names(owner)
-                .is_some_and(|names| names.iter().any(|name| *name == ret))
+                .is_some_and(|names| {
+                    let names: &[&str] = names.as_slice();
+                    names.contains(&ret)
+                })
     }
 
     /// Project RBS and macro definers outrank the #1405 Object fallback.
