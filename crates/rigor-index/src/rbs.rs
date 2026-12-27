@@ -4956,6 +4956,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            self.project_sig_owns_instance_method(class_name, method),
         );
         if merged {
             let mut selected_ret: Option<RbsConcreteReturn> = None;
@@ -5017,6 +5018,27 @@ impl CoreData {
         }
         let optimistic_selected = !selected.is_empty()
             && selected.iter().all(|ov| ov.implicitly_returns_nil);
+        // rigor-rs#1391: a project-sig overload the selector proved returns
+        // `nil` is the nil constant, not a falsey marker over untyped. The
+        // marker takes the false branch of a ternary but does not fold the
+        // condition, and a later call on the value stays silent where the
+        // reference reports `for nil`. Only a proven strict accept, a generic
+        // type-argument `maybe`, or a bare-class pass hit qualifies — a
+        // literal/interface `maybe` the reference does not fold must stay a
+        // marker (finding 5).
+        if self.project_sig_owns_instance_method(class_name, method)
+            && selected.len() == 1
+            && arg_count.is_some_and(|n| {
+                arg_classes.is_some_and(|classes| {
+                    self.nil_constant_selection(selected[0], classes, arg_shapes, n)
+                })
+            })
+        {
+            return Some(
+                RbsConcreteReturn::Literal(rigor_types::Scalar::Nil)
+                    .optimistic(optimistic_selected),
+            );
+        }
         let mut truth: Option<bool> = None;
         let mut failed_class = false;
         for ov in selected {
@@ -5142,6 +5164,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            self.project_sig_owns_singleton_method(class_name, method),
         );
         let optimistic_selected = !selected.is_empty()
             && selected.iter().all(|ov| ov.implicitly_returns_nil);
@@ -5315,12 +5338,27 @@ impl CoreData {
     /// picks the first non-block-required overload (else the first).
     ///
     /// rigor-rs#1352 review: a single overload is returned ONLY when the pick
-    /// is proven. Passes 0 (`find_proven_overload`) and 1.5 (alias strict arms)
-    /// are not ported, and rest/trailing param types are not retained, so an
-    /// unproven pick (undecidable param shape, engaged rest/trailing param,
-    /// declared-order vs affinity-order disagreement, or multiple gradual
-    /// matches with no strict match) returns every match and lets the caller
-    /// require agreement as master did.
+    /// is proven, except the project-sig arms below. Pass 0
+    /// (`find_proven_overload`) and the alias half of pass 1.5 are not ported,
+    /// and rest/trailing param types are not retained, so an unproven pick
+    /// (undecidable param shape, engaged rest/trailing param, declared-order
+    /// vs affinity-order disagreement, or multiple gradual matches with no
+    /// strict match) returns every match and lets the caller require agreement
+    /// as master did.
+    ///
+    /// rigor-rs#1391: on a method the project `sig/` owns, two oracle passes
+    /// the review measured are ported and nothing else.
+    /// - A strictly typed overload whose only doubt is its generic type
+    ///   arguments (`Box` against `(Box[Integer])`, a `maybe`) still wins over
+    ///   an `untyped` sibling, as the reference strict pass does.
+    /// - When no strictly typed overload accepts even as `maybe`, pass 1.5
+    ///   (`alias_param_accepts?`) compares the bare class name, so
+    ///   `Range[Float]` still selects `(Range[Integer])` over `(untyped)`.
+    ///   Alias arms (`int`, `string`, …) stay unported. The pass runs after
+    ///   the strict pass, and only inside the block-declaring set on a block
+    ///   call, so a precise overload is not lost to a wider bare name and a
+    ///   block overload is not lost to a block-less fallback.
+    #[allow(clippy::too_many_arguments)]
     fn select_overloads_for_shape<'a>(
         &self,
         class_name: &str,
@@ -5329,6 +5367,7 @@ impl CoreData {
         has_block: bool,
         arg_classes: Option<&[&str]>,
         arg_shapes: Option<&[RbsConstantShape]>,
+        project_owned: bool,
     ) -> Vec<&'a OverloadSignature> {
         if arg_count.is_none() {
             return overloads.iter().collect();
@@ -5361,79 +5400,376 @@ impl CoreData {
                 })
                 .collect()
         };
-        let matches = if has_block {
-            // A block-bearing call engages block-declaring overloads first
-            // (required OR optional); only when none matches does it retry
-            // treating the block as ignorable.
-            let block_matches = matches_for(&ordered, &|ov| ov.has_block);
-            if block_matches.is_empty() {
-                matches_for(&ordered, &|ov| !ov.block_required)
-            } else {
-                block_matches
+        // A block-bearing call engages block-declaring overloads first
+        // (required OR optional), including pass 1.5; only when that set
+        // admits nothing does it retry treating the block as ignorable.
+        if has_block {
+            let block_pool: Vec<&OverloadSignature> =
+                ordered.iter().copied().filter(|ov| ov.has_block).collect();
+            let block_gradual = matches_for(&ordered, &|ov| ov.has_block);
+            if let Some(picked) = self.finish_shape_pool(
+                overloads,
+                &block_pool,
+                block_gradual,
+                n,
+                precise,
+                concrete_classes,
+                concrete_shapes,
+                project_owned,
+            ) {
+                return picked;
             }
-        } else {
-            matches_for(&ordered, &|ov| !ov.block_required)
-        };
-        if matches.is_empty() {
-            if has_block && ordered.iter().any(|ov| ov.has_block) {
-                // The reference's `block_call_fallback` (#2429): a block call
-                // nothing admits answers by arity among the block-declaring
-                // overloads when they agree on the return; otherwise no
-                // overload is selected.
-                let admitted: Vec<&'a OverloadSignature> = ordered
-                    .iter()
-                    .copied()
-                    .filter(|ov| ov.has_block && Self::overload_arity_admits(ov, n))
-                    .collect();
-                return match admitted.first() {
-                    Some(first)
-                        if admitted
-                            .iter()
-                            .all(|ov| ov.return_form == first.return_form) =>
-                    {
-                        vec![*first]
-                    }
-                    _ => Vec::new(),
-                };
-            }
-            return ordered
+            let ignorable_pool: Vec<&OverloadSignature> = ordered
                 .iter()
                 .copied()
-                .find(|ov| !ov.block_required)
-                .or_else(|| ordered.first().copied())
-                .into_iter()
+                .filter(|ov| !ov.block_required)
                 .collect();
+            let ignorable_gradual = matches_for(&ordered, &|ov| !ov.block_required);
+            if let Some(picked) = self.finish_shape_pool(
+                overloads,
+                &ignorable_pool,
+                ignorable_gradual,
+                n,
+                precise,
+                concrete_classes,
+                concrete_shapes,
+                project_owned,
+            ) {
+                return picked;
+            }
+            return self.shape_no_match_fallback(&ordered, true, n);
         }
-        // Zero arguments carry no imprecision, and `arg_classes` names every
-        // precise positional argument; both let the reference's strict pass
-        // pick one overload. Without concrete argument classes the call is
-        // imprecise, so every match stays live and callers require agreement.
-        if !precise {
-            return matches;
-        }
-        let Some(classes) = concrete_classes else {
-            return matches;
-        };
-        let affinity_strict = matches
+        let pool: Vec<&OverloadSignature> = ordered
             .iter()
             .copied()
-            .find(|ov| self.overload_params_strict(ov, n));
-        let declared_strict = overloads.iter().find(|ov| {
-            matches.iter().any(|m| std::ptr::eq(*m, *ov))
-                && self.overload_params_strict(ov, n)
-        });
-        let (Some(pick), Some(declared)) = (affinity_strict, declared_strict) else {
-            // No strict match: multiple gradual matches are not proven without
-            // pass 1.5; one match is already the only candidate.
-            return matches;
-        };
-        if !std::ptr::eq(pick, declared)
-            || self.overload_acceptance(pick, classes, concrete_shapes)
-                != SelectorAcceptance::Yes
-        {
-            return matches;
+            .filter(|ov| !ov.block_required)
+            .collect();
+        let gradual = matches_for(&ordered, &|ov| !ov.block_required);
+        if let Some(picked) = self.finish_shape_pool(
+            overloads,
+            &pool,
+            gradual,
+            n,
+            precise,
+            concrete_classes,
+            concrete_shapes,
+            project_owned,
+        ) {
+            return picked;
         }
-        vec![pick]
+        self.shape_no_match_fallback(&ordered, false, n)
+    }
+
+    /// The reference strict pass, then (project-sig only) the generic-maybe
+    /// single pick and pass 1.5. `None` means this pool admits nothing, so a
+    /// block call can retry with the block ignored.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_shape_pool<'a>(
+        &self,
+        declared: &'a [OverloadSignature],
+        pool: &[&'a OverloadSignature],
+        gradual: Vec<&'a OverloadSignature>,
+        n: usize,
+        precise: bool,
+        classes: Option<&[&str]>,
+        shapes: Option<&[RbsConstantShape]>,
+        project_owned: bool,
+    ) -> Option<Vec<&'a OverloadSignature>> {
+        if !precise {
+            return (!gradual.is_empty()).then_some(gradual);
+        }
+        let Some(classes) = classes else {
+            return (!gradual.is_empty()).then_some(gradual);
+        };
+        if let Some(pick) = self.proven_strict_yes(&gradual, n, classes, shapes) {
+            // Declared order and affinity order must name the same overload.
+            // A disagreement is not proven; keep every gradual match.
+            let declared_strict = declared.iter().find(|ov| {
+                gradual.iter().any(|m| std::ptr::eq(*m, *ov))
+                    && self.overload_params_strict(ov, n)
+            });
+            if declared_strict.is_some_and(|ov| std::ptr::eq(ov, pick)) {
+                return Some(vec![pick]);
+            }
+        }
+        if project_owned {
+            let strict_live: Vec<&OverloadSignature> = gradual
+                .iter()
+                .copied()
+                .filter(|ov| {
+                    self.overload_params_strict(ov, n)
+                        && !Self::rest_or_trailing_engaged(ov, n)
+                })
+                .collect();
+            // The reference strict pass takes a `maybe`. One generic whose
+            // class matches and whose type arguments are the only doubt beats
+            // an `untyped` sibling (`Box` against `(Box[Integer]) |
+            // (untyped)`). Two such generics stay joined (`Box[Integer] |
+            // Box[String]` against a raw `Box`): the reference's contested
+            // join, and a single pick would fold a condition it does not.
+            if strict_live.len() == 1
+                && self.generic_type_arg_maybe(strict_live[0], classes, shapes)
+            {
+                return Some(vec![strict_live[0]]);
+            }
+            let any_strict = gradual
+                .iter()
+                .any(|ov| self.overload_params_strict(ov, n));
+            if !any_strict {
+                if let Some(hit) = self.bare_class_overload(pool, classes, n) {
+                    return Some(vec![hit]);
+                }
+            }
+        }
+        if gradual.is_empty() {
+            None
+        } else {
+            Some(gradual)
+        }
+    }
+
+    /// First affinity-order overload whose engaged params are strictly typed
+    /// and accept every argument with `Yes`, or `None`.
+    fn proven_strict_yes<'a>(
+        &self,
+        matches: &[&'a OverloadSignature],
+        n: usize,
+        classes: &[&str],
+        shapes: Option<&[RbsConstantShape]>,
+    ) -> Option<&'a OverloadSignature> {
+        matches.iter().copied().find(|ov| {
+            self.overload_params_strict(ov, n)
+                && self.overload_acceptance(ov, classes, shapes) == SelectorAcceptance::Yes
+        })
+    }
+
+    /// The reference `block_call_fallback` / first-overload fallback when no
+    /// pool admitted the call.
+    fn shape_no_match_fallback<'a>(
+        &self,
+        ordered: &[&'a OverloadSignature],
+        has_block: bool,
+        n: usize,
+    ) -> Vec<&'a OverloadSignature> {
+        if has_block && ordered.iter().any(|ov| ov.has_block) {
+            let admitted: Vec<&OverloadSignature> = ordered
+                .iter()
+                .copied()
+                .filter(|ov| ov.has_block && Self::overload_arity_admits(ov, n))
+                .collect();
+            return match admitted.first() {
+                Some(first)
+                    if admitted
+                        .iter()
+                        .all(|ov| ov.return_form == first.return_form) =>
+                {
+                    vec![*first]
+                }
+                _ => Vec::new(),
+            };
+        }
+        ordered
+            .iter()
+            .copied()
+            .find(|ov| !ov.block_required)
+            .or_else(|| ordered.first().copied())
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether `method` is declared on a project-`sig/` class (not inherited
+    /// from a core ancestor). The #1391 passes must not retune core overloads
+    /// reached through a project receiver.
+    fn project_sig_owns_instance_method(&self, class_name: &str, method: &str) -> bool {
+        self.instance_declaration(class_name, method)
+            .is_some_and(|(definer, _)| {
+                self.is_project_sig_class(definer)
+                    || self.is_qualified_project_sig_class(definer)
+            })
+    }
+
+    fn project_sig_owns_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        (self.is_project_sig_class(class_name)
+            || self.is_qualified_project_sig_class(class_name))
+            && self.singleton_declared_own(class_name, method)
+    }
+
+    /// Whether a single selected overload is the reference's nil answer:
+    /// a strict `yes`, a generic type-argument `maybe`, or a type-argument
+    /// `no` that pass 1.5 still accepts by bare class name.
+    fn nil_constant_selection(
+        &self,
+        ov: &OverloadSignature,
+        classes: &[&str],
+        shapes: Option<&[RbsConstantShape]>,
+        n: usize,
+    ) -> bool {
+        if !matches!(
+            ov.return_shape,
+            RbsConstantShape::Nil | RbsConstantShape::Literal(rigor_types::Scalar::Nil)
+        ) {
+            return false;
+        }
+        if self.overload_params_strict(ov, n)
+            && self.overload_acceptance(ov, classes, shapes) == SelectorAcceptance::Yes
+        {
+            return true;
+        }
+        if self.generic_type_arg_maybe(ov, classes, shapes) {
+            return true;
+        }
+        self.overload_acceptance(ov, classes, shapes) == SelectorAcceptance::No
+            && self.overload_bare_class_accepts(ov, classes, n)
+    }
+
+    fn rest_or_trailing_engaged(ov: &OverloadSignature, n: usize) -> bool {
+        if n < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = n - ov.required_positionals.len();
+        ov.has_trailing_positionals
+            || (ov.has_rest_positionals && needed > ov.optional_positionals.len())
+    }
+
+    /// `Maybe` solely because a class-matching generic's type arguments are
+    /// not proven (`Box` against `Box[Integer]`, a range literal whose
+    /// endpoints were not supplied). A literal, interface, alias, or unknown
+    /// class ordering is not this shape.
+    fn generic_type_arg_maybe(
+        &self,
+        ov: &OverloadSignature,
+        classes: &[&str],
+        shapes: Option<&[RbsConstantShape]>,
+    ) -> bool {
+        if self.overload_acceptance(ov, classes, shapes) != SelectorAcceptance::Maybe {
+            return false;
+        }
+        if classes.len() < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = classes.len() - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        let engaged: Vec<&RetainedParamType> = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .collect();
+        engaged.len() == classes.len()
+            && engaged.iter().zip(classes.iter()).all(|(param, arg)| {
+                self.param_class_matches_with_type_args(param, arg)
+            })
+    }
+
+    /// The param reduces to class instances that match `arg_class`, and at
+    /// least one of them carries type arguments (the doubt pass 1 would not
+    /// have if the instantiation were raw on the parameter side).
+    fn param_class_matches_with_type_args(
+        &self,
+        param: &RetainedParamType,
+        arg_class: &str,
+    ) -> bool {
+        match param {
+            RetainedParamType::ClassInstance(name, type_args) => {
+                !type_args.is_empty()
+                    && matches!(
+                        self.param_accepts_ordering(arg_class, name),
+                        ClassOrdering::Equal | ClassOrdering::Subclass
+                    )
+            }
+            RetainedParamType::Optional(inner) => {
+                self.param_class_matches_with_type_args(inner, arg_class)
+            }
+            RetainedParamType::Union(members) => members.iter().any(|member| {
+                self.param_class_matches_with_type_args(member, arg_class)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Pass 1.5 over `pool` (affinity order): the first overload whose every
+    /// engaged positional param reduces to a bare class name that gradually
+    /// accepts the argument. Type arguments are ignored. `untyped`, aliases,
+    /// interfaces and literals do not reduce, so they cannot win this pass.
+    fn bare_class_overload<'a>(
+        &self,
+        pool: &[&'a OverloadSignature],
+        classes: &[&str],
+        n: usize,
+    ) -> Option<&'a OverloadSignature> {
+        pool.iter()
+            .copied()
+            .find(|ov| self.overload_bare_class_accepts(ov, classes, n))
+    }
+
+    fn overload_bare_class_accepts(
+        &self,
+        ov: &OverloadSignature,
+        classes: &[&str],
+        n: usize,
+    ) -> bool {
+        if ov.has_required_keywords || !Self::overload_arity_admits(ov, n) {
+            return false;
+        }
+        if Self::rest_or_trailing_engaged(ov, n) {
+            return false;
+        }
+        if classes.len() < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = classes.len() - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        let engaged: Vec<&RetainedParamType> = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .collect();
+        engaged.len() == classes.len()
+            && engaged
+                .iter()
+                .zip(classes.iter())
+                .all(|(param, arg)| self.param_bare_nominal_accepts(param, arg))
+    }
+
+    /// The reference `strict_nominal_names_for` + `alias_param_accepts?` for a
+    /// class instance, optional, or union. An alias does not reduce (that arm
+    /// of the pass is not ported).
+    fn param_bare_nominal_accepts(&self, param: &RetainedParamType, arg_class: &str) -> bool {
+        match Self::bare_nominal_names(param) {
+            Some(names) if !names.is_empty() => names
+                .iter()
+                .any(|name| self.bare_name_accepts(name, arg_class)),
+            _ => false,
+        }
+    }
+
+    fn bare_nominal_names(param: &RetainedParamType) -> Option<Vec<&str>> {
+        match param {
+            RetainedParamType::ClassInstance(name, _) => {
+                Some(vec![name.strip_prefix("::").unwrap_or(name)])
+            }
+            RetainedParamType::Optional(inner) => Self::bare_nominal_names(inner),
+            RetainedParamType::Union(members) => {
+                let mut names = Vec::new();
+                for member in members {
+                    names.extend(Self::bare_nominal_names(member)?);
+                }
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+
+    /// Gradual acceptance of a bare nominal against the argument class:
+    /// `yes` or `maybe`, never a proven `no`. Mirrors
+    /// `nominal_of(name).accepts(arg, mode: :gradual)` with the param's type
+    /// arguments dropped.
+    fn bare_name_accepts(&self, name: &str, arg_class: &str) -> bool {
+        match self.param_accepts_ordering(arg_class, name) {
+            ClassOrdering::Equal | ClassOrdering::Subclass | ClassOrdering::Unknown => true,
+            ClassOrdering::Disjoint | ClassOrdering::Superclass => {
+                !host_resolvable_class(arg_class)
+            }
+        }
     }
 
     fn overload_arity_admits(ov: &OverloadSignature, n: usize) -> bool {
@@ -8744,6 +9080,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            self.project_sig_owns_singleton_method(qname, method),
         );
         Some(selected.into_iter().cloned().collect())
     }
@@ -10481,6 +10818,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            false,
         );
         if selected.is_empty() {
             return None;
