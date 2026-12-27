@@ -17822,6 +17822,13 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
     // `add_project_parsed_decls`). Track the accepted alias names so a later
     // file is skipped whole — its other declarations (a class, a method) must
     // not survive either, matching the reference in both file orders.
+    //
+    // rigor-rs#1388 finding 3: this skip is alias-only. `insert_rbs_decl`
+    // (rbs 4.2.0) also raises on a duplicate constant, interface, global,
+    // class/module alias, or class-vs-module kind. Oracle on the pin: `a.rbs`
+    // `LIMIT: Integer` then `b.rbs` the same plus `module App; type id =
+    // Integer` drops `b.rbs` whole, so `c.rbs`'s `App::id = String` is the
+    // alias that loads. The port keeps `b.rbs` and skips `c.rbs`.
     let mut seen_aliases: HashSet<&'static str> =
         builder.type_alias_defs.keys().copied().collect();
     for (abs, phase) in files {
