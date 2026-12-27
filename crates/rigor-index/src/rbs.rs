@@ -17835,9 +17835,11 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
     // (`RbsLoader#add_project_parsed_decls`). Four separate tables, same as
     // RBS — a type alias does not collide with a class, an interface does not
     // collide with a class. A same-kind class or module is a reopen (the file
-    // loads; inner decls still collide). A skipped file contributes nothing:
-    // the `continue` is before the tables grow and before
-    // `collect_project_decl_names`. Method redeclarations are
+    // loads; inner decls still collide). `add_source` inserts every decl
+    // before the raise; those names do not survive `resolve_type_names`, but
+    // a later file still collides with them. On a hit, keep `pending` (names
+    // inserted before the raise only) and skip the file: no
+    // `collect_project_decl_names`, no ingest. Method redeclarations are
     // `DuplicatedMethodDefinitionError` at definition build, not this gate.
     //
     // Oracle on the pin: `a.rbs` `LIMIT: Integer` then `b.rbs` the same plus
@@ -17865,13 +17867,18 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         match parse(code) {
             Ok(sig) => {
                 let mut pending = DeclTables::default();
-                if file_insert_collides(sig.declarations().iter(), &[], &seen, &mut pending) {
-                    continue;
-                }
+                let collides =
+                    file_insert_collides(sig.declarations().iter(), &[], &seen, &mut pending);
+                // Names inserted before the raise stay in the pre-resolve
+                // tables. The colliding decl and everything after it are not
+                // in `pending` (`file_insert_collides` returns at the raise).
                 seen.constants.extend(pending.constants);
                 seen.type_aliases.extend(pending.type_aliases);
                 seen.interfaces.extend(pending.interfaces);
                 seen.globals.extend(pending.globals);
+                if collides {
+                    continue;
+                }
                 // Every declaration name contributes to `known_type_names`
                 // — the set `use Foo::*` expands against (and the missing-type
                 // scan's declared set). `ingest_sig` re-records them on the
