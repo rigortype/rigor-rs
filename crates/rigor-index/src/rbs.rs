@@ -20009,9 +20009,13 @@ fn resolve_lexical_name_in(
 /// The non-class arm of `TypeNameResolver#resolve` — for `type`/`interface`
 /// leaf names (`foo`, `_Foo`): an EMPTY namespace tries
 /// `has_type_name?(scope::name)` innermost→root WITHOUT the alias hit the
-/// class arm takes (a `type`/`interface` name never lands on a class alias);
-/// a NON-empty namespace resolves through `resolve_namespace0` (aliases
-/// chase there), and the leaf must then be declared directly beneath it.
+/// class arm takes (a `type`/`interface` name never lands on a class alias).
+/// `namespace.empty?` ignores a leading `::`, so an absolute miss at the
+/// root still takes that walk — but an absolute hit returns the root
+/// spelling first and does not walk (`absolute? && has_type_name?`).
+/// Class names never reach this arm. A NON-empty namespace resolves through
+/// `resolve_namespace0` (aliases chase there), and the leaf must then be
+/// declared directly beneath it.
 fn resolve_lexical_type_name(
     written: &str,
     enclosing: &[&'static str],
@@ -20022,13 +20026,23 @@ fn resolve_lexical_type_name(
     let body = written.strip_prefix("::").unwrap_or(written);
     match body.rsplit_once("::") {
         None => {
-            // `resolve_type_name`: innermost scope outward, then root.
-            if !written.starts_with("::") {
-                for scope in enclosing.iter().rev() {
-                    let cand = format!("{scope}::{body}");
-                    if known.contains(cand.as_str()) {
-                        return Some(intern(&cand));
-                    }
+            // `absolute? && has_type_name?` returns the root spelling before
+            // any walk. A miss falls through: `namespace.empty?` ignores the
+            // leading `::`, so `resolve_type_name` still walks innermost→root
+            // (`::id` missing at the root finds `App::id`; `::_Id` finds
+            // `App::_Id`). Do not walk before the root hit. Class names do
+            // not take this arm — `resolve_namespace0` keeps the
+            // absolute-only root lookup, so `::Id` with only `App::Id` stays
+            // unresolved.
+            if written.starts_with("::") {
+                if let Some(hit) = known.get(body).copied() {
+                    return Some(hit);
+                }
+            }
+            for scope in enclosing.iter().rev() {
+                let cand = format!("{scope}::{body}");
+                if known.contains(cand.as_str()) {
+                    return Some(intern(&cand));
                 }
             }
             known.get(body).copied()
