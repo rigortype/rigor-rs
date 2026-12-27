@@ -1150,6 +1150,13 @@ impl<'i> Typer<'i> {
     /// outside the indexed span and keep the enclosing `self`.
     pub(crate) fn call_self_uncached(&self, ast: &LoweredAst, site: Span) -> CallSelf {
         let index = self.reach_index(ast);
+        // A symbol member of an unnamed `Struct.new` / `Data.define` shadows
+        // the same name on `Object`. A non-empty unknown qual declines the
+        // Object fallback without looking like file-top-level `self`
+        // (`Unmodelled`), so `Class.new` (no members) still answers `to_s`.
+        if index.struct_member_shadows_object(site) {
+            return CallSelf::Instance("#<struct-member>".to_string());
+        }
         let meta = index.meta_new_body(site);
         let chain: Vec<&Node> = if let Some(ids) = index.scope_chain(site) {
             // The parent table yields innermost-to-outermost, the same order

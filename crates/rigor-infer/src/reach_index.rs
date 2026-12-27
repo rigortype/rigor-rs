@@ -192,6 +192,10 @@ pub(crate) struct ReachIndex {
     /// not. These calls are deliberately absent from
     /// `self_rebinding_block_spans` — that list only declines explicit `self`.
     meta_new_bodies: Vec<(Span, String)>,
+    /// Spans `call_self` is queried with for a self call whose method is a
+    /// symbol member of the innermost unnamed `Struct.new` / `Data.define`.
+    /// Those sites must not answer `Object` (a member shadows `Object#to_s`).
+    struct_member_sites: HashSet<Span>,
     /// [`Typer::call_self`] per call site.
     call_selves: RefCell<HashMap<Span, CallSelf>>,
     /// [`LoweredAst::in_blocked_carrier`] per span.
@@ -379,38 +383,127 @@ fn meta_write_owner(
     (!owner.is_empty()).then_some(owner)
 }
 
-/// One entry per recognised factory block. A constant write names the
-/// class `walk_defs` files (`W::K`, not the enclosing class and not leaf
-/// `K`). Every other block dispatches on `Object`.
+/// One entry per recognised factory block, plus the symbol-member lists of
+/// unnamed `Struct.new` / `Data.define` calls.
+///
+/// A constant write names the class `walk_defs` files (`W::K`, not the
+/// enclosing class and not leaf `K`). Every other block dispatches on
+/// `Object`, except a self call whose name is a symbol member of that
+/// unnamed `Struct` / `Data` (see [`struct_member_decline_sites`]).
 ///
 /// A per-call-site name `rbs_known` rejects does not reach
 /// `rbs_instance_answer_for_call`: `implicit_self_answer_for_call` returns
 /// `None` for an unknown qual before that fallback, so `self.to_s` inside
 /// `Class.new(StandardError)` would go silent. `Object` is the class that
-/// fallback answers, it is not the enclosing class, and defs are not filed
-/// on it (they stay on `<anonymous-meta>`), so one block's `def one` does
-/// not answer `self.one` in another.
+/// fallback answers. `Class.new` / `Module.new` have no symbol members, so
+/// they stay on `Object`. Defs stay filed on `<anonymous-meta>`.
 fn resolve_meta_new_bodies(
     ast: &LoweredAst,
     containers: &[ScopeContainer],
     calls: &[(NodeId, Span, usize)],
     writes: &[(NodeId, String, Span)],
-) -> Vec<(Span, String)> {
+) -> (Vec<(Span, String)>, Vec<(Span, Vec<String>)>) {
     let mut named: HashMap<NodeId, String> = HashMap::new();
     for (call_id, write_name, write_span) in writes {
         if let Some(owner) = meta_write_owner(ast, containers, *write_span, write_name) {
             named.insert(*call_id, owner);
         }
     }
-    let mut bodies: Vec<(Span, String)> = calls
-        .iter()
-        .map(|(call_id, body, _start)| {
-            let owner = named.remove(call_id).unwrap_or_else(|| "Object".to_string());
-            (*body, owner)
-        })
-        .collect();
+    let mut bodies: Vec<(Span, String)> = Vec::new();
+    let mut member_blocks: Vec<(Span, Vec<String>)> = Vec::new();
+    for (call_id, body, _start) in calls {
+        let unnamed = !named.contains_key(call_id);
+        let owner = named.remove(call_id).unwrap_or_else(|| "Object".to_string());
+        if unnamed {
+            let members = struct_data_symbol_members(ast, *call_id);
+            if !members.is_empty() {
+                member_blocks.push((*body, members));
+            }
+        }
+        bodies.push((*body, owner));
+    }
     bodies.sort_by_key(|(span, _)| (span.0, span.1 - span.0));
-    bodies
+    (bodies, member_blocks)
+}
+
+/// Symbol arguments of an unnamed `Struct.new` / `Data.define`. A keyword
+/// hash (`keyword_init: true`) is not a symbol argument, so it is not a
+/// member. `Class.new` / `Module.new` return empty.
+fn struct_data_symbol_members(ast: &LoweredAst, call_id: NodeId) -> Vec<String> {
+    let Node::Call {
+        receiver: Some(recv),
+        method,
+        args,
+        ..
+    } = ast.get(call_id)
+    else {
+        return Vec::new();
+    };
+    let Node::ConstantRead {
+        name,
+        dynamic_base: false,
+        self_anchored: false,
+        ..
+    } = ast.get(*recv)
+    else {
+        return Vec::new();
+    };
+    let factory = (name == "Struct" && method == "new") || (name == "Data" && method == "define");
+    if !factory {
+        return Vec::new();
+    }
+    let mut members = Vec::new();
+    for &arg in args {
+        if let Node::SymbolLit { value, .. } = ast.get(arg) {
+            if !members.iter().any(|m| m == value) {
+                members.push(value.clone());
+            }
+        }
+    }
+    members
+}
+
+/// Query spans whose method is a symbol member of the innermost unnamed
+/// `Struct.new` / `Data.define` that owns the site. A nested class/module,
+/// or a narrower factory (`Class.new`, a named write), owns `self` instead.
+fn struct_member_decline_sites(
+    class_spans: &[Span],
+    bodies: &[(Span, String)],
+    member_blocks: &[(Span, Vec<String>)],
+    queries: &[(Span, String)],
+) -> HashSet<Span> {
+    let mut out = HashSet::new();
+    for (site, method) in queries {
+        let mut best: Option<&(Span, String)> = None;
+        for body in bodies {
+            if !contains(body.0, *site) {
+                continue;
+            }
+            let narrower = best.is_none_or(|prev| {
+                let width = body.0.1 - body.0.0;
+                let prev_width = prev.0.1 - prev.0.0;
+                width < prev_width || (width == prev_width && body.0.0 > prev.0.0)
+            });
+            if narrower {
+                best = Some(body);
+            }
+        }
+        let Some(owner_body) = best else {
+            continue;
+        };
+        if class_spans.iter().any(|span| {
+            contains(owner_body.0, *span) && *span != owner_body.0 && contains(*span, *site)
+        }) {
+            continue;
+        }
+        let Some((_, members)) = member_blocks.iter().find(|(span, _)| *span == owner_body.0) else {
+            continue;
+        };
+        if members.iter().any(|member| member == method) {
+            out.insert(*site);
+        }
+    }
+    out
 }
 
 impl ReachIndex {
@@ -453,6 +546,9 @@ impl ReachIndex {
         // resolved from the scope parent table after this pass.
         let mut meta_calls: Vec<(NodeId, Span, usize)> = Vec::new();
         let mut meta_writes: Vec<(NodeId, String, Span)> = Vec::new();
+        // `(query span, method)` for implicit-self calls and explicit `self.`
+        // receivers. The query span is the one `call_self` is asked with.
+        let mut self_queries: Vec<(Span, String)> = Vec::new();
         let mut note = |name: &str, id: NodeId| {
             let ids = by_name.entry(name.to_string()).or_default();
             if ids.last() != Some(&id) {
@@ -607,6 +703,13 @@ impl ReachIndex {
                 {
                     defines_case_equality = true;
                 }
+                if let Some(recv) = *receiver {
+                    if let Node::SelfExpr { span } = ast.get(recv) {
+                        self_queries.push((*span, method.clone()));
+                    }
+                } else {
+                    self_queries.push((n.span(), method.clone()));
+                }
                 if is_guard_method(method) {
                     for name in receiver.iter().chain(args.iter()).filter_map(|&i| local_read(i)) {
                         note(name, id);
@@ -692,8 +795,14 @@ impl ReachIndex {
                 (span.0, max_end)
             })
             .collect();
-        let meta_new_bodies =
+        let (meta_new_bodies, struct_member_blocks) =
             resolve_meta_new_bodies(ast, &scope_containers, &meta_calls, &meta_writes);
+        let struct_member_sites = struct_member_decline_sites(
+            &class_spans,
+            &meta_new_bodies,
+            &struct_member_blocks,
+            &self_queries,
+        );
         let mut scope_forest_spans: Vec<Span> = Vec::new();
         let mut scope_forest_owner: Vec<u32> = Vec::new();
         for (i, s) in scopes.iter().enumerate() {
@@ -734,6 +843,7 @@ impl ReachIndex {
             block_spans,
             self_rebinding_block_spans,
             meta_new_bodies,
+            struct_member_sites,
             call_selves: RefCell::new(HashMap::new()),
             blocked: RefCell::new(HashMap::new()),
             ivar_scopes: RefCell::new(HashMap::new()),
@@ -845,6 +955,13 @@ impl ReachIndex {
     pub(crate) fn inside_block_span(&self, site: Span) -> bool {
         let end = self.block_spans.partition_point(|&(start, _)| start <= site.0);
         end > 0 && self.block_spans[end - 1].1 >= site.1
+    }
+
+    /// Whether `site` is a self call whose method is a symbol member of the
+    /// unnamed `Struct.new` / `Data.define` that owns that `self`. `Object`
+    /// must not answer the name (`:to_s` shadows `Object#to_s`).
+    pub(crate) fn struct_member_shadows_object(&self, site: Span) -> bool {
+        self.struct_member_sites.contains(&site)
     }
 
     /// The innermost meta-new block containing `site`, and the class that

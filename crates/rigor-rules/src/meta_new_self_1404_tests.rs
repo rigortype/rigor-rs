@@ -106,6 +106,42 @@ end
 }
 
 #[test]
+fn unnamed_struct_member_does_not_answer_as_object() {
+    for src in [
+        b"Struct.new(:to_s) do; def go; self.to_s.bit_length; end; end".as_slice(),
+        b"Struct.new(:to_s) do; def go; to_s.bit_length; end; end".as_slice(),
+        b"Data.define(:to_s) do; def go; self.to_s.bit_length; end; end".as_slice(),
+        b"class W; Struct.new(:to_s) do; def go; self.to_s.bit_length; end; end; end".as_slice(),
+        b"class W; Data.define(:to_s) do; def go; self.to_s.bit_length; end; end; end".as_slice(),
+        b"Struct.new(:inspect) do; def go; self.inspect.bit_length; end; end".as_slice(),
+        b"Data.define(:inspect) do; def go = inspect.bit_length; end".as_slice(),
+        b"Struct.new(:to_s, keyword_init: true) do; def go; self.to_s.bit_length; end; end"
+            .as_slice(),
+        b"class W; K = Struct.new(:to_s) do; def go; self.to_s.bit_length; end; end; end"
+            .as_slice(),
+    ] {
+        silent_of(&run(src));
+    }
+}
+
+#[test]
+fn non_member_object_method_still_answers_on_struct() {
+    for src in [
+        b"Struct.new(:name) do; def go; self.to_s.bit_length; end; end".as_slice(),
+        b"class W; Struct.new(:name) do; def go; self.to_s.bit_length; end; end; end".as_slice(),
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.iter().any(|d| {
+                d.rule_id == CALL_UNDEFINED_METHOD
+                    && d.message.contains("undefined method `bit_length' for String")
+            }),
+            "non-member to_s must still answer String, got {diags:?}"
+        );
+    }
+}
+
+#[test]
 fn anonymous_meta_new_to_s_still_fires() {
     let src = b"Class.new(StandardError) do; def go; self.to_s.zork; end; end";
     let diags = run(src);
