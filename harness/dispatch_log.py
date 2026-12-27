@@ -306,6 +306,10 @@ def self_test() -> int:
     if "missing required key" not in missing.stderr:
         failures.append(f"missing-key error was not reported: {missing.stderr!r}")
 
+    anchor = call_operator_anchor_failure()
+    if anchor:
+        failures.append(anchor)
+
     if failures:
         for failure in failures:
             sys.stderr.write(f"dispatch_log self-test: {failure}\n")
@@ -315,6 +319,38 @@ def self_test() -> int:
         "identical exit 0, missing key exit 2)"
     )
     return 0
+
+
+def call_operator_anchor_failure() -> str | None:
+    """Check call-operator anchors when a binary newer than the emitter exists.
+
+    Missing or stale binary: skip, so the recorded diff self-test still exits 0
+    without a build. A fresh binary that anchors `o.()` on the receiver fails.
+    """
+    binary = ROOT / "target" / "debug" / "dispatch_log"
+    source = ROOT / "crates" / "rigor-infer" / "src" / "bin" / "dispatch_log.rs"
+    fixture = SELFTEST_DIR / "call_operator.rb"
+    expected_path = SELFTEST_DIR / "call_operator.expect.json"
+    if not binary.is_file() or not source.is_file() or not fixture.is_file():
+        return None
+    if binary.stat().st_mtime < source.stat().st_mtime:
+        return None
+    expected = json.loads(expected_path.read_text())
+    want = [tuple(pair) for pair in expected["anchors"]]
+    result = run([str(binary), str(fixture)])
+    if result.returncode != 0:
+        return f"call_operator fixture emitter exited {result.returncode}: {result.stderr.strip()}"
+    try:
+        rows = parse_jsonl(result.stdout, fixture.name)
+    except UsageError as error:
+        return f"call_operator fixture: {error}"
+    got = [(row["line"], row["col"]) for row in rows]
+    if got != want:
+        return (
+            "call_operator anchors "
+            f"{got} != {want} (a call-operator row on the receiver is the review bug)"
+        )
+    return None
 
 
 def main() -> int:

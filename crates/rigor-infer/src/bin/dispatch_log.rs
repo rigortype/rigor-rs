@@ -1,9 +1,11 @@
 //! Dev-only RFC §4.2 dispatch answer log.
 //!
 //! For every lowered [`Node::Call`] in each input file this prints one JSON
-//! line: the call's anchor position (`line`/`col` on the method-name token, the
-//! diagnostic anchor where `type-of` locates the `Call` node), the end of the
-//! call's span, the receiver's rendered type (`null` for an implicit-self call),
+//! line: the call's anchor position (`line`/`col` on a byte where reference
+//! `type-of` locates the `Call` node — the method-name token, or, when Prism
+//! omits `message_loc`, the first byte of the call span no child covers), the
+//! end of the call's span, the receiver's rendered type (`null` for an
+//! implicit-self call),
 //! and the typer's rendered answer at that call site. The answer is typed in the
 //! same per-site environment `check` uses (top-level replay, entered closures,
 //! `def` bodies) and rendered with the same `describe_named` spelling
@@ -74,7 +76,13 @@ fn emit_file(path: &str, out: &mut impl Write) -> Result<(), String> {
     calls.sort_by_key(|&(_, span, message_span, _)| (span.0, span.1, message_span.0));
 
     for (id, span, message_span, receiver) in calls {
+        // Env lookup keys on the span range (`site.0` and `site.1`), not on
+        // one byte. Keep `message_span` for that — for a call operator it is
+        // the whole call, which is the span `check` already uses. Only the
+        // printed `line`/`col` moves, so `type-of` at the logged position
+        // finds the call.
         let site = message_span;
+        let anchor = log_column_offset(&ast, id, span, message_span);
         let env = site_env(
             &ast,
             &typer,
@@ -92,7 +100,7 @@ fn emit_file(path: &str, out: &mut impl Write) -> Result<(), String> {
             let receiver_ty = typer.type_of(&ast, recv, &env, &mut interner);
             describe(&index, &source_index, &interner, receiver_ty)
         });
-        let (line, col) = lines.line_col(message_span.0);
+        let (line, col) = lines.line_col(anchor);
         let (end_line, end_col) = lines.line_col(span.1);
         let receiver_json = match receiver_text {
             Some(text) => json_string(&text),
@@ -150,6 +158,41 @@ fn site_env(
     let mut env = typer.check_env_at(ast, flow, site, interner).into_owned();
     apply_closure_shadow(id, &mut env, closures, untyped);
     env
+}
+
+/// Byte the log reports as `line`/`col`.
+///
+/// Named calls keep `message_span.0` (the method-name token `type-of` already
+/// locates: `"hi".upcase`, `puts`, `1 + 2`, `xs[0]`, `Object.new`,
+/// `foo(\n  1\n)`). A call-operator form (`o.()`, `self.()`, `foo::()`,
+/// `o&.()`, `(o).()`) has no `message_loc`. The parser copies the whole call
+/// span into `message_span` (ADR-0002/0030 — that fallback is the diagnostic
+/// anchor and must not move). Its start sits inside the receiver, so
+/// reference `type-of` there returns the receiver, not the call.
+///
+/// Report the first byte of the call span that no lowered child covers. A
+/// single-statement `(e)` is unwrapped, so the cover is the syntactic
+/// `paren_span` when one was recorded — otherwise `(o).()` would anchor on
+/// `(`, which `type-of` reads as a parentheses node.
+fn log_column_offset(ast: &LoweredAst, id: NodeId, span: Span, message_span: Span) -> usize {
+    let Node::Call { receiver, args, block_body, block_span, .. } = ast.get(id) else {
+        return message_span.0;
+    };
+    let covers = |node: NodeId, byte: usize| {
+        let (start, end) = ast.get(node).span();
+        (start <= byte && byte < end)
+            || ast.paren_span(node).is_some_and(|(start, end)| start <= byte && byte < end)
+    };
+    let covered = |byte: usize| {
+        receiver.is_some_and(|node| covers(node, byte))
+            || args.iter().any(|node| covers(*node, byte))
+            || block_body.iter().any(|node| covers(*node, byte))
+            || block_span.is_some_and(|(start, end)| start <= byte && byte < end)
+    };
+    if !covered(message_span.0) {
+        return message_span.0;
+    }
+    (span.0..span.1).find(|&byte| !covered(byte)).unwrap_or(message_span.0)
 }
 
 fn span_within(inner: Span, outer: Span) -> bool {
