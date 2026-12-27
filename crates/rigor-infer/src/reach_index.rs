@@ -383,6 +383,8 @@ fn meta_write_owner(
     (!owner.is_empty()).then_some(owner)
 }
 
+type MetaNewBodies = (Vec<(Span, String)>, Vec<(Span, Vec<String>)>);
+
 /// One entry per recognised factory block, plus the symbol-member lists of
 /// unnamed `Struct.new` / `Data.define` calls.
 ///
@@ -402,7 +404,7 @@ fn resolve_meta_new_bodies(
     containers: &[ScopeContainer],
     calls: &[(NodeId, Span, usize)],
     writes: &[(NodeId, String, Span)],
-) -> (Vec<(Span, String)>, Vec<(Span, Vec<String>)>) {
+) -> MetaNewBodies {
     let mut named: HashMap<NodeId, String> = HashMap::new();
     for (call_id, write_name, write_span) in writes {
         if let Some(owner) = meta_write_owner(ast, containers, *write_span, write_name) {
