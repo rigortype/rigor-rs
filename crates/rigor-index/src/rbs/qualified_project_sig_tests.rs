@@ -418,3 +418,180 @@ fn qualified_overload_lookup_walks_mro_order() {
     assert!(ov.iter().any(|o| o.block_required));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1391: a rejected type argument does not reject the overload the
+/// reference's bare-class pass still picks, and a precise overload still wins
+/// when the type argument distinguishes.
+#[test]
+fn bare_class_overload_pass_1391() {
+    let dir = std::env::temp_dir().join(format!(
+        "rigor-index-bare-class-1391-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("f.rbs"),
+        "class Box[T]\n  def initialize: (T) -> void\nend\n\
+class Foo\n\
+  def u: (Range[Integer]) -> nil | (untyped) -> Integer\n\
+  def rb: (Range[Integer]) -> nil | (Range[Float]) { () -> void } -> Integer\n\
+  def bx: (Box[Integer]) -> nil | (untyped) -> Integer\n\
+  def b2: (Box[Integer]) -> nil | (Box[String]) -> Integer\n\
+  def dist: (Range[Integer]) -> Integer | (Range[Float]) -> String\n\
+  def self.dist: (Range[Integer]) -> Integer | (Range[Float]) -> String\n\
+  def self.no: (String) -> nil | (Range[Integer]) -> Integer\n\
+  def self.u: (Range[Integer]) -> nil | (untyped) -> Integer\n\
+end\n",
+    )
+    .unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    let float_range = RbsConstantShape::Literal(rigor_types::Scalar::Range(
+        rigor_types::RangeScalar::new(
+            Some(rigor_types::Scalar::Float(1.0)),
+            Some(rigor_types::Scalar::Float(2.0)),
+            false,
+        )
+        .expect("float range"),
+    ));
+    let int_range = RbsConstantShape::Literal(rigor_types::Scalar::Range(
+        rigor_types::RangeScalar::new(
+            Some(rigor_types::Scalar::Int(1)),
+            Some(rigor_types::Scalar::Int(2)),
+            false,
+        )
+        .expect("int range"),
+    ));
+    let raw_box = RbsConstantShape::ClassInstance("Box", Vec::new());
+    let selected = |method: &str, has_block: bool, class: &str, shape: &RbsConstantShape| {
+        idx.select_singleton_overloads_for_call(
+            "Foo",
+            method,
+            Some(1),
+            has_block,
+            Some(std::slice::from_ref(&class)),
+            Some(std::slice::from_ref(shape)),
+        )
+        .unwrap_or_default()
+    };
+    let returns_of = |ovs: &[OverloadSignature]| -> Vec<String> {
+        ovs.iter()
+            .map(|ov| format!("{:?}", ov.return_shape))
+            .collect()
+    };
+    // Type arguments distinguish: the strict pass picks Range[Float], not the
+    // bare-class first overload.
+    let dist_float = selected("dist", false, "Range", &float_range);
+    assert_eq!(
+        dist_float.len(),
+        1,
+        "dist(1.0..2.0) must pick one overload, got {}",
+        returns_of(&dist_float).join(" | ")
+    );
+    assert!(
+        matches!(&dist_float[0].return_shape, RbsConstantShape::ClassInstance(name, _) if *name == "String"),
+        "dist(1.0..2.0) must keep the precise overload, got {:?}",
+        dist_float[0].return_shape
+    );
+    let dist_int = selected("dist", false, "Range", &int_range);
+    assert_eq!(dist_int.len(), 1, "dist(1..2) must pick one overload");
+    assert!(
+        matches!(&dist_int[0].return_shape, RbsConstantShape::ClassInstance(name, _) if *name == "Integer"),
+        "dist(1..2) must keep the precise overload, got {:?}",
+        dist_int[0].return_shape
+    );
+    // No strict match: bare class still selects (Range[Integer]) -> nil.
+    let u = idx.concrete_instance_return_for_call_with_receiver_args_and_binding(
+        "Foo",
+        "u",
+        Some(1),
+        false,
+        Some(&["Range"]),
+        Some(std::slice::from_ref(&float_range)),
+        &[],
+        true,
+    );
+    assert!(
+        matches!(
+            u,
+            Some(RbsConcreteReturn::Falsey)
+                | Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))
+        ),
+        "u(1.0..2.0) bare-class pick, got {u:?}"
+    );
+    // Block call: bare class selects the block overload, not the block-less fallback.
+    let rb = idx.concrete_instance_return_for_call_with_receiver_args_and_binding(
+        "Foo",
+        "rb",
+        Some(1),
+        true,
+        Some(&["Range"]),
+        Some(std::slice::from_ref(&int_range)),
+        &[],
+        true,
+    );
+    assert!(
+        matches!(rb, Some(RbsConcreteReturn::Class("Integer")) | Some(RbsConcreteReturn::Truthy)),
+        "rb(1..2) {{ }} bare-class block pick, got {rb:?}"
+    );
+    // Raw Box is a strict maybe against (Box[Integer]), which beats untyped.
+    let bx = idx.concrete_instance_return_for_call_with_receiver_args_and_binding(
+        "Foo",
+        "bx",
+        Some(1),
+        false,
+        Some(&["Box"]),
+        Some(std::slice::from_ref(&raw_box)),
+        &[],
+        true,
+    );
+    assert!(
+        matches!(
+            bx,
+            Some(RbsConcreteReturn::Falsey)
+                | Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))
+        ),
+        "bx(Box) strict-maybe pick, got {bx:?}"
+    );
+    // Two generics against a raw Box stay joined: not a single nil.
+    let b2 = idx.concrete_instance_return_for_call_with_receiver_args_and_binding(
+        "Foo",
+        "b2",
+        Some(1),
+        false,
+        Some(&["Box"]),
+        Some(std::slice::from_ref(&raw_box)),
+        &[],
+        true,
+    );
+    assert!(
+        !matches!(
+            b2,
+            Some(RbsConcreteReturn::Falsey)
+                | Some(RbsConcreteReturn::Literal(rigor_types::Scalar::Nil))
+                | Some(RbsConcreteReturn::Class("Integer"))
+        ),
+        "b2(Box) must not single-pick, got {b2:?}"
+    );
+    // No overload fits strictly; bare class still selects Range[Integer] -> Integer.
+    let no = selected("no", false, "Range", &float_range);
+    assert_eq!(
+        no.len(),
+        1,
+        "no(1.0..2.0) must pick one overload, got {}",
+        returns_of(&no).join(" | ")
+    );
+    assert!(
+        matches!(&no[0].return_shape, RbsConstantShape::ClassInstance(name, _) if *name == "Integer"),
+        "no(1.0..2.0) bare-class pick, got {:?}",
+        no[0].return_shape
+    );
+    let u_self = selected("u", false, "Range", &float_range);
+    assert_eq!(u_self.len(), 1, "self.u must pick one overload");
+    assert!(
+        matches!(&u_self[0].return_shape, RbsConstantShape::Nil | RbsConstantShape::Literal(rigor_types::Scalar::Nil)),
+        "self.u(1.0..2.0) bare-class pick, got {:?}",
+        u_self[0].return_shape
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
