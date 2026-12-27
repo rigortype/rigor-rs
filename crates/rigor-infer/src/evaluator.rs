@@ -5556,7 +5556,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return untyped;
         };
         if object_non_escaping_method(method) {
-            return recv_ty;
+            return self.typer.block_self_type(recv_ty, self.interner);
         }
         let class = receiver_class_name(self.interner, self.typer, recv_ty);
         if block_yields_collection_element(class.as_deref(), method) {
