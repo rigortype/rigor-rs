@@ -2506,6 +2506,7 @@ impl<'i> Typer<'i> {
     /// the call site is the tier-4b project-sig return. The same gates keep a
     /// core `String` / `Array` / `Integer` call, and a method the file also
     /// `def`s, off the overload walk.
+    #[allow(clippy::too_many_arguments)]
     fn project_sig_generic_instance_return(
         &self,
         class_name: &str,
