@@ -1,0 +1,10 @@
+module GN[A, B]
+  def x: (A) -> B
+end
+module GNM[A, B]
+  include GN[B, A]
+  def x: (Float) -> Float | ...
+end
+class G7
+  extend GNM[Float, String]
+end

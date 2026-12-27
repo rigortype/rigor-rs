@@ -1,0 +1,4 @@
+class Base
+  def self.s: () -> self
+  def self.nil?: () -> bool
+end

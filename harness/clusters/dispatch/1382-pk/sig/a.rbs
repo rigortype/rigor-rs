@@ -1,0 +1,3 @@
+class G
+  def self.pk: [X] (X, X) -> X
+end

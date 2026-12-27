@@ -1,0 +1,3 @@
+class W
+  def self.t: () -> true
+end

@@ -1,0 +1,12 @@
+module Orig
+  def n: (String) -> String
+end
+module SelfT : Orig
+  def n: (Symbol) -> Symbol | ...
+end
+class SelfIncBad
+  include SelfT
+end
+class SelfExtBad
+  extend SelfT
+end

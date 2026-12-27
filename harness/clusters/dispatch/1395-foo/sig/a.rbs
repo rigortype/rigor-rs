@@ -1,0 +1,3 @@
+class Foo
+  def t: (String x) -> String
+end

@@ -1,0 +1,12 @@
+class U
+  alias a nope
+end
+class U2 = U
+module MX : U2
+end
+class Class
+  include MX
+end
+module Mo
+  def q: () -> void
+end

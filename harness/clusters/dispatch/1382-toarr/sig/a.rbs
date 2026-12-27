@@ -1,0 +1,9 @@
+class G
+  def self.m: [X] (X) -> (X? & String)
+  def self.two: [X] (X, X) -> (X? & String)
+  def self.o2: [X] (X, X) -> (X | nil)
+  def pick: [X] (X, X) -> X
+  def m: [X] (X) -> (X? & String)
+  def self.lst: [X] (X) -> Array[X]
+  def self.toarr: [X] (X, X) -> Array[X]
+end

@@ -1,0 +1,8 @@
+# Issue: rigor-rs#1395 (https://github.com/rigortype/rigor-rs/issues/1395)
+# Subcluster: ladder
+# probe-project: 1395-foo
+# Row provenance: finding 8, parenthesised Integer.
+# Recorded reference/port tuples from the issue:
+#   reference argument-type-mismatch at column 11; head column 12
+
+Foo.new.t((Integer))

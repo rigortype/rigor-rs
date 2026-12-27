@@ -1,0 +1,112 @@
+{
+  "cluster": "dispatch",
+  "source": "D0a rigor-rs#1414. Still-open findings transcribed from the issue bodies and comments of #1372 (finding 9 only), #1374, #1382, #1388, #1390, #1391 and #1395. Frozen against those texts at pin v0.4.8 (bbea1bac4). Subcluster names are the RFC section 4.2 set; the issue-to-subcluster mapping is in the D0a PR body.",
+  "issues": [
+    {
+      "number": 1372,
+      "subcluster": "model"
+    },
+    {
+      "number": 1374,
+      "subcluster": "builder"
+    },
+    {
+      "number": 1382,
+      "subcluster": "model"
+    },
+    {
+      "number": 1388,
+      "subcluster": "ladder"
+    },
+    {
+      "number": 1390,
+      "subcluster": "builder"
+    },
+    {
+      "number": 1391,
+      "subcluster": "selection"
+    },
+    {
+      "number": 1395,
+      "subcluster": "ladder"
+    }
+  ],
+  "skipped": {
+    "1374": [
+      {
+        "row": "N2 stacked include diamonds, the single module chain, comment section 3 core-self-type timings, and the PR #1393 finding 3 diamond",
+        "reason": "time measurements. The issues give depths and seconds, not a check input with a diagnostic tuple. A generated sig large enough to show the growth can exceed probe.py's 120s timeout, so it would be a harness error rather than a transcribed row."
+      },
+      {
+        "row": "comment section 4 definition-build-failed first-failure mismatch",
+        "reason": "the comment describes 242 generated projects and one unnamed hand-written project. It does not spell the source or the full reference/port tuple for a row file."
+      },
+      {
+        "row": "Net::HTTPResponse::_Dest and Ripper::_Gets self-types",
+        "reason": "the comment says they behave the same as the spelled OpenSSL::ASN1::_ToDer rows, which are measured. No separate tuple is given."
+      }
+    ],
+    "1382": [
+      {
+        "row": "an alias of gid, and type gin[T] = T & String",
+        "reason": "the issue says the string-literal loss occurs for those shapes too, without a separate input or tuple. The spelled gid[\"x\"] and gid[1_000] rows are measured."
+      }
+    ],
+    "1388": [
+      {
+        "row": "finding 1 original four rows (Repo.open break r.size, break a string, break nil, bare break)",
+        "reason": "the 2026-12-24 comment says #1386 fixes those four rows and leaves finding 1 open for the later cost and lost-coverage rows, which are the measured files."
+      },
+      {
+        "row": "finding 9 Oth superclass-name drift (::Oth vs Oth) and the unchanged-from-base duplicate-only file",
+        "reason": "the issue names the drift and says Oth.g.nope fires while the reference is silent, but does not spell the files. The false Sub warning is the measured Sub.g.nope row."
+      },
+      {
+        "row": "finding 10 three gitlab message-only rows",
+        "reason": "the issue says they differ only in the message and does not give the source."
+      },
+      {
+        "row": "tap abort/throw/fail/exit!/return and module Md; each_row and arr break-as-guard",
+        "reason": "the comments say these do the same as the spelled tap and break rows. No separate tuple is given."
+      }
+    ],
+    "1390": [
+      {
+        "row": "superclass class CS < P include M2, a module alias, and an untyped argument",
+        "reason": "the issue says the same arity/return FP happens on those shapes and does not spell P, the alias, or the untyped call. CC.new.x is measured; the .nope that names the wrong class is not given as a call."
+      }
+    ],
+    "1391": [
+      {
+        "row": "findings 1 and 2",
+        "reason": "the issue says both are fixed in PR #1389. No open row is spelled for them."
+      },
+      {
+        "row": "finding 7 String, Symbol, Float, Range and Array literal variants",
+        "reason": "the issue says they behave the same way as the spelled idb(1) row. No separate input is given."
+      },
+      {
+        "row": "PR #1401 comment, a call with the wrong number of arguments",
+        "reason": "the comment names the exception and does not spell the call."
+      }
+    ],
+    "1395": [
+      {
+        "row": "findings 1 to 3",
+        "reason": "the issue says they are fixed in PR #1387. The open sections start at finding 4; findings 1 to 3 are not spelled as open rows."
+      },
+      {
+        "row": "finding 9 time table and the nested ARGV.any? break",
+        "reason": "time measurements. No diagnostic tuple, and the nested shape is the one the comment says exceeds 25s."
+      },
+      {
+        "row": "refine Foo.singleton_class",
+        "reason": "the issue names it as an alternate header of the refine Class row and does not give a separate tuple."
+      },
+      {
+        "row": "a constant written once still fires",
+        "reason": "the issue names the control and does not spell the constant. The three spelled still-fire controls (1.class, \"a\".class, StandardError.new.class) are measured."
+      }
+    ]
+  }
+}

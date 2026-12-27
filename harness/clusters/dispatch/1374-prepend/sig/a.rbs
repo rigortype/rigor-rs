@@ -1,0 +1,9 @@
+module M1
+  def m2: (Integer) -> String | ...
+end
+module L0 = M1
+class K0
+  prepend L0
+  def m2: () -> String
+  def i: () -> String
+end

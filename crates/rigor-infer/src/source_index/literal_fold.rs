@@ -498,7 +498,16 @@ impl SourceIndex {
                 let project_sig = core.is_project_sig_class(definer)
                     || core.is_qualified_project_sig_class(definer);
                 if definer == qual || !(own_def && project_sig) {
-                    return Some(answer_for(definer));
+                    // rigor-rs#1390: a project `| ...` continues an original
+                    // declared on a sibling include or the class itself. The
+                    // first definer's own definition does not contain that
+                    // continuation, so select from the receiver's merged list.
+                    let answered = if core.has_project_overload_continuation(qual, method) {
+                        qual
+                    } else {
+                        definer
+                    };
+                    return Some(answer_for(answered));
                 }
                 return None;
             }
