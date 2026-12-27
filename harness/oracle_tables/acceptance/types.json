@@ -1,0 +1,31 @@
+{
+  "description": "Fixed tiny carrier set for the acceptance oracle table (rigor-rs#1417). Each rbs string is parsed with RBS::Parser.parse_type (with the listed variables) and translated with Rigor::Inference::RbsTypeTranslator.",
+  "variables": ["T"],
+  "types": [
+    {"label": "top", "rbs": "top"},
+    {"label": "bot", "rbs": "bot"},
+    {"label": "untyped", "rbs": "untyped"},
+    {"label": "nil", "rbs": "nil"},
+    {"label": "bool", "rbs": "bool"},
+    {"label": "Integer", "rbs": "Integer"},
+    {"label": "Numeric", "rbs": "Numeric"},
+    {"label": "String", "rbs": "String"},
+    {"label": "Integer | String", "rbs": "Integer | String"},
+    {"label": "Integer?", "rbs": "Integer?"},
+    {"label": "singleton(Integer)", "rbs": "singleton(Integer)"},
+    {"label": "Array[Integer]", "rbs": "Array[Integer]"},
+    {"label": "Array[untyped]", "rbs": "Array[untyped]"},
+    {"label": "Array[Integer] | String", "rbs": "Array[Integer] | String"},
+    {"label": "[Integer, String]", "rbs": "[Integer, String]"},
+    {"label": "[Array[Integer], String]", "rbs": "[Array[Integer], String]"},
+    {"label": "{ a: Integer, ?b: String }", "rbs": "{ a: Integer, ?b: String }"},
+    {"label": "{ a: Array[Integer] }", "rbs": "{ a: Array[Integer] }"},
+    {"label": "1", "rbs": "1"},
+    {"label": ":sym", "rbs": ":sym"},
+    {"label": "Integer & Numeric", "rbs": "Integer & Numeric"},
+    {"label": "self", "rbs": "self"},
+    {"label": "T", "rbs": "T"},
+    {"label": "^() -> Integer", "rbs": "^() -> Integer"},
+    {"label": "_ToStr", "rbs": "_ToStr"}
+  ]
+}
