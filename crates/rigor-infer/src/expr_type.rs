@@ -4780,6 +4780,119 @@ impl<'i> Typer<'i> {
             })
     }
 
+    /// Kernel/Object answers for a modelled `self` whose class is not in RBS
+    /// (rigor-rs#1405). `call_receiver_type_for` adopts `scope.self_type` and
+    /// the user-class fallback then reads Object/Kernel. An undeclared class
+    /// never reaches that read: `implicit_self_answer_for_call` returns
+    /// `None` before the Object surface. These are the names the reference
+    /// still types on that `self`.
+    ///
+    /// `self`-returning methods use [`Self::intern_rbs_truthiness`], not
+    /// `Nominal[Object]` or `Nominal[Q]`: either nominal fires
+    /// `undefined-method` on `.zork`, and the reference stays silent. The
+    /// marker already answers `.to_s` as String and `.nil?` as false.
+    /// `singleton_class` uses the same marker, so `.name` stays silent rather
+    /// than becoming `undefined-method` for `Class`.
+    ///
+    /// Sits after the project-sig answer, `file_def_literal`,
+    /// `toplevel_def_literal`, and the toplevel-def shadow. A plain instance
+    /// `def freeze = nil` is not a veto (the reference still answers Kernel).
+    /// A project RBS declaration and a macro definer (`attr_*`,
+    /// `define_method`) are: the reference answers the sig, or `Dynamic`, and
+    /// a Kernel `.to_s` would be a false positive.
+    fn undeclared_self_object_method(
+        &self,
+        ast: &LoweredAst,
+        method: &str,
+        args: &[NodeId],
+        has_block: bool,
+        span: Option<rigor_parse::Span>,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !matches!(
+            method,
+            "freeze"
+                | "dup"
+                | "itself"
+                | "tap"
+                | "singleton_class"
+                | "inspect"
+                | "hash"
+                | "object_id"
+                | "methods"
+        ) {
+            return None;
+        }
+        // Empty args only. A block is the `tap` contract; every other name
+        // declines, as does `freeze(1)` / `methods(false)`.
+        if !args.is_empty() || (has_block && method != "tap") {
+            return None;
+        }
+        let site = span?;
+        if self
+            .reach_index(ast)
+            .inside_self_rebinding_block_span(site)
+        {
+            return None;
+        }
+        let (qual, singleton) = match self.call_self(ast, site) {
+            crate::dead::CallSelf::Instance(q) if !q.is_empty() => (q, false),
+            crate::dead::CallSelf::Singleton(q) if !q.is_empty() => (q, true),
+            _ => return None,
+        };
+        if self.object_surface_vetoed(&qual, method, singleton) {
+            return None;
+        }
+        Some(match method {
+            "inspect" => self.nominal_or_untyped("String", interner),
+            "hash" | "object_id" => self.nominal_or_untyped("Integer", interner),
+            "methods" => self.array_of_symbol(interner),
+            _ => self.intern_rbs_truthiness(true, interner),
+        })
+    }
+
+    /// Project RBS and macro definers outrank the #1405 Object fallback.
+    /// A plain instance `def` does not.
+    fn object_surface_vetoed(&self, qual: &str, method: &str, singleton: bool) -> bool {
+        if singleton {
+            return self.index.singleton_declared_own(qual, method)
+                || self
+                    .source
+                    .project_declares_singleton_method(qual, method);
+        }
+        if self.index.instance_declared_own(qual, method) {
+            return true;
+        }
+        // `project_declares_method` is true for a plain `def` and for a
+        // macro. `owner_defines` is the fold walk's `def` nodes only, so the
+        // conjunction is the macro (`attr_*`, `define_method`) the reference
+        // answers as `Dynamic` ahead of Object.
+        self.source
+            .project_declares_method(self.file_key(), qual, method)
+            && !self
+                .source
+                .owner_defines(qual, method, DefKind::Instance)
+    }
+
+    /// `Kernel#methods: (?boolish) -> Array[Symbol]`. A missing class id
+    /// declines to the truthy marker rather than rendering `for Array`.
+    fn array_of_symbol(&self, interner: &mut Interner) -> TypeId {
+        let (Some(array), Some(symbol)) = (
+            self.index.class_id("Array"),
+            self.index.class_id("Symbol"),
+        ) else {
+            return self.intern_rbs_truthiness(true, interner);
+        };
+        let sym = interner.intern(Type::Nominal {
+            class: symbol,
+            args: vec![],
+        });
+        interner.intern(Type::Nominal {
+            class: array,
+            args: vec![sym],
+        })
+    }
+
     /// The span of an explicit `self` receiver whose call may share the
     /// implicit-self route. An unmodelled `self` (file top level, an
     /// unmodelled receiver def) and a `self` inside a self-rebinding block
@@ -4994,6 +5107,15 @@ impl<'i> Typer<'i> {
             {
                 return None;
             }
+        }
+        // rigor-rs#1405. After the project-sig answer, `file_def_literal`,
+        // `toplevel_def_literal`, and the toplevel-def shadow above, so a
+        // project `def freeze: () -> nil` and a toplevel `def freeze = nil`
+        // keep today's answers (#1403).
+        if let Some(ty) =
+            self.undeclared_self_object_method(ast, method, args, has_block, span, interner)
+        {
+            return Some(ty);
         }
         // An unmodelled implicit self (file top level, a toplevel `def`, a
         // receiver-bearing `def Foo.m`) falls back to `implicit_top_level_self`
