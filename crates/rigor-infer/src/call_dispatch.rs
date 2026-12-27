@@ -2756,13 +2756,21 @@ impl<'i> Typer<'i> {
 
     /// Bind a lone method-level type variable from the call's argument shapes
     /// (`[T] (T) -> Array[T]` with `1` → `T = 1`). Declines unless exactly one
-    /// block-free overload declares the variable as a positional parameter.
+    /// block-free overload declares the variable as a positional parameter,
+    /// and unless [`Self::class_object_arg_binding_permitted`] — the
+    /// reference's `arg_binding_permitted?`. A source-only class object is
+    /// dispatched with a nil scope, so `Foo.const_set(:A, 1)` stays unbound
+    /// while `Integer.const_set` still binds.
     fn class_object_method_type_vars(
         &self,
+        class_name: &str,
         method: &str,
         receiver_is_module: bool,
         arg_shapes: Option<&[RbsConstantShape]>,
     ) -> Vec<(&'static str, RbsConstantShape)> {
+        if !self.class_object_arg_binding_permitted(class_name, method) {
+            return Vec::new();
+        }
         let Some(shapes) = arg_shapes else {
             return Vec::new();
         };
@@ -2791,6 +2799,28 @@ impl<'i> Typer<'i> {
             }
         }
         vars
+    }
+
+    /// The reference's `arg_binding_permitted?` for an inherited class-object
+    /// method (`rbs_dispatch.rb`).
+    ///
+    /// A class the RBS environment does not know — including `class Foo <
+    /// String` — is retried through `try_user_class_fallback` with `scope:
+    /// nil, call_node: nil`, so the presence gate declines binding before the
+    /// discovery probes. An RBS-known receiver (bundled or project `sig/`)
+    /// keeps the direct dispatch; binding then declines for a top-level def
+    /// or a discovered singleton method on that class. `discovered_method?`
+    /// is a direct-owner read and the call-site kind is `:singleton` (the
+    /// receiver is a class object), so an instance `def` or a def on a
+    /// different class does not decline.
+    fn class_object_arg_binding_permitted(&self, class_name: &str, method: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        // `rbs_class_known?`: qualified registry, or a genuine top-level decl.
+        // `knows_class` would treat a short-key collision (`class Status` vs
+        // `Process::Status`) as known and bind.
+        let known = self.index.knows_qualified_class(key)
+            || (!key.contains("::") && self.index.knows_toplevel_class(key));
+        known && self.arg_binding_permitted(key, method, DefKind::Singleton)
     }
 
     /// Resolve an inherited base-instance method on a class/module object
@@ -2840,11 +2870,16 @@ impl<'i> Typer<'i> {
             arg_shapes,
         )?;
         // A single method-level type variable (`[T] (T) -> Array[T]`) binds
-        // to the argument's shape, so `Integer.zlist(1)` is `Array[1]` rather
-        // than `Array[Dynamic[top]]` (rigor-rs#1395). Multi-overload returns
-        // are not rewritten.
-        let type_vars =
-            self.class_object_method_type_vars(method, receiver_is_module, arg_shapes);
+        // to the argument's shape when `arg_binding_permitted?` allows it, so
+        // `Integer.zlist(1)` is `Array[1]` rather than `Array[Dynamic[top]]`
+        // (rigor-rs#1395). A source-only receiver does not bind. Multi-overload
+        // returns are not rewritten.
+        let type_vars = self.class_object_method_type_vars(
+            class_name,
+            method,
+            receiver_is_module,
+            arg_shapes,
+        );
         match self.intern_method_return_shape_for_receiver(
             &shape,
             interner,
