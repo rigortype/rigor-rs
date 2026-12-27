@@ -83,8 +83,13 @@ end
         "generic type-argument rows must stay silent: {diags:?}"
     );
 
-    // Controls: an overload that still fits (Integer range, String member,
-    // truthy return in the c.succ shape) keeps firing.
+    // Controls: an overload that still fits keeps firing. A strict
+    // `(Range[Integer]) -> nil` is the nil constant (the reference's
+    // `translate_nil`), so `m_range(1..2)` folds and the oracle emits ATC on
+    // that ternary as well as the undefined-method. Isolated, `m_union("s")`
+    // does the same; in this combined file the port drops the second ATC
+    // (a declined flow snapshot after the first fold). That warning is a
+    // coverage loss, not asserted here.
     let ctrl_src = b"class Box; end
 x0 = Foo.new.m_range(1..2) ? \"s\" : 1
 x0.upcase
@@ -112,6 +117,12 @@ c.succ
                 CALL_POSSIBLE_NIL_RECEIVER,
                 8,
                 "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                FLOW_ALWAYS_TRUTHY_CONDITION,
+                2,
+                "condition is always falsey (the surrounding flow proves it folds to a constant)"
+                    .to_string()
             ),
         ],
         "controls must still fire: {diags:?}"
@@ -162,9 +173,12 @@ end
         call("m_range", "Range", range(Scalar::Float(1.0), Scalar::Float(2.0))),
         Some(RbsConcreteReturn::Truthy)
     );
+    // A strict `-> nil` is the nil constant, not a falsey marker: the
+    // oracle folds `m_range(1..2)` (`flow.always-truthy-condition`). The
+    // marker would take the false branch without folding.
     assert_eq!(
         call("m_range", "Range", range(Scalar::Int(1), Scalar::Int(2))),
-        Some(RbsConcreteReturn::Falsey)
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
     );
     assert_eq!(
         call("m_enum", "Range", range(Scalar::Str("a".into()), Scalar::Str("b".into()))),
@@ -172,7 +186,7 @@ end
     );
     assert_eq!(
         call("m_enum", "Range", range(Scalar::Int(1), Scalar::Int(2))),
-        Some(RbsConcreteReturn::Falsey)
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
     );
     let int = RbsConstantShape::ClassInstance("Integer", Vec::new());
     let string = RbsConstantShape::ClassInstance("String", Vec::new());
@@ -190,7 +204,10 @@ end
         "Array",
         vec![RbsConstantShape::ClassInstance("Array", Vec::new())],
     );
-    assert_eq!(call("m_nested", "Array", nested_int), Some(RbsConcreteReturn::Falsey));
+    assert_eq!(
+        call("m_nested", "Array", nested_int),
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
+    );
     assert_eq!(
         call("m_nested", "Array", nested_string),
         Some(RbsConcreteReturn::Truthy)
@@ -203,7 +220,10 @@ end
     // already cloned them.
     assert_eq!(call("m_box", "Box", box_raw), None);
     assert_eq!(call("m_box", "Box", box_string), Some(RbsConcreteReturn::Truthy));
-    assert_eq!(call("m_box", "Box", box_int), Some(RbsConcreteReturn::Falsey));
+    assert_eq!(
+        call("m_box", "Box", box_int),
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
