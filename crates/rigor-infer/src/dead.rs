@@ -1141,8 +1141,16 @@ impl<'i> Typer<'i> {
     }
 
     /// [`Typer::call_self`]'s scan.
+    ///
+    /// A site inside a `Class.new` / `Module.new` / `Struct.new` /
+    /// `Data.define` block body dispatches on that block's class
+    /// (`enter_call_block` / `enter_meta_class_body`), not the enclosing
+    /// class. The block is a class frame; class / module / `class <<`
+    /// nodes inside it still apply on top. Receiver and arguments sit
+    /// outside the indexed span and keep the enclosing `self`.
     pub(crate) fn call_self_uncached(&self, ast: &LoweredAst, site: Span) -> CallSelf {
         let index = self.reach_index(ast);
+        let meta = index.meta_new_body(site);
         let chain: Vec<&Node> = if let Some(ids) = index.scope_chain(site) {
             // The parent table yields innermost-to-outermost, the same order
             // the legacy scan's stable width sort produced. This is the hot
@@ -1176,8 +1184,25 @@ impl<'i> Typer<'i> {
         // The class-context frames, outermost-first — each `(frame name,
         // singleton-marked)`; a frame name keeps its written `A::B` path,
         // so `path` joins the same way `current_class_path` does.
+        //
+        // A meta-new block replaces the class context (`enter_meta_class_body`
+        // pushes a fresh frame). Frames opened outside the block are dropped;
+        // the block itself is `(owner, singleton=false)`.
         let mut frames: Vec<(String, bool)> = Vec::new();
+        let meta_body = meta.map(|(span, _)| span);
+        let mut meta_pushed = meta.is_none();
         for n in chain.iter().rev() {
+            if let Some(body) = meta_body {
+                if !contains(body, n.span()) {
+                    continue;
+                }
+                if !meta_pushed {
+                    if let Some((_, owner)) = meta {
+                        frames.push((owner.to_string(), false));
+                    }
+                    meta_pushed = true;
+                }
+            }
             match n {
                 Node::ClassDef { name, rooted, .. } | Node::ModuleDef { name, rooted, .. }
                     if !name.is_empty() =>
@@ -1215,6 +1240,11 @@ impl<'i> Typer<'i> {
                 _ => {}
             }
         }
+        if !meta_pushed {
+            if let Some((_, owner)) = meta {
+                frames.push((owner.to_string(), false));
+            }
+        }
         let path = frames
             .iter()
             .map(|(n, _)| n.as_str())
@@ -1222,7 +1252,20 @@ impl<'i> Typer<'i> {
             .join("::");
         let inner_singleton = frames.last().is_some_and(|(_, s)| *s);
 
-        let Some(inner) = chain.first() else {
+        // A node outside the meta-new body is the enclosing scope, not
+        // the block's own `def` / class. A statement in the block that is
+        // not inside one is the class body: singleton-side of the new class.
+        let inner = if let Some(body) = meta_body {
+            chain.iter().find(|n| contains(body, n.span())).copied()
+        } else {
+            chain.first().copied()
+        };
+        let Some(inner) = inner else {
+            if let Some((_, owner)) = meta {
+                if !owner.is_empty() {
+                    return CallSelf::Singleton(owner.to_string());
+                }
+            }
             // File top level — `self_type` is nil.
             return CallSelf::Unmodelled;
         };

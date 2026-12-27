@@ -186,6 +186,12 @@ pub(crate) struct ReachIndex {
     /// model those block selves, so an explicit `self.` call inside one must
     /// not borrow the enclosing lexical self.
     self_rebinding_block_spans: Vec<(usize, usize)>,
+    /// Meta-new block nodes (`BlockNode` span, owner). `call_self` dispatches
+    /// a site inside the span on `owner`, not the enclosing class. The span is
+    /// Prism's block location: parameters included, receiver and arguments
+    /// not. These calls are deliberately absent from
+    /// `self_rebinding_block_spans` — that list only declines explicit `self`.
+    meta_new_bodies: Vec<(Span, String)>,
     /// [`Typer::call_self`] per call site.
     call_selves: RefCell<HashMap<Span, CallSelf>>,
     /// [`LoweredAst::in_blocked_carrier`] per span.
@@ -249,6 +255,164 @@ fn build_scope_containers(
     (out, ids, duplicates)
 }
 
+/// `meta_new_rvalue`'s recognition, local so def filing stays untouched.
+/// Direct `K = Class.new`, `K = K || Class.new`, and a `.freeze` tail.
+fn meta_new_factory_call(ast: &LoweredAst, write_name: &str, mut value: NodeId) -> Option<NodeId> {
+    if let Node::Logical {
+        left,
+        right,
+        is_and: false,
+        ..
+    } = ast.get(value)
+    {
+        if let Node::ConstantRead {
+            name,
+            dynamic_base: false,
+            self_anchored: false,
+            ..
+        } = ast.get(*left)
+        {
+            if name == write_name {
+                value = *right;
+            }
+        }
+    }
+    loop {
+        match ast.get(value) {
+            Node::Call {
+                receiver: Some(recv),
+                method,
+                args,
+                block_body,
+                ..
+            } if method == "freeze" && args.is_empty() && block_body.is_empty() => {
+                value = *recv;
+            }
+            _ => break,
+        }
+    }
+    let Node::Call {
+        receiver,
+        method,
+        block_span,
+        ..
+    } = ast.get(value)
+    else {
+        return None;
+    };
+    if block_span.is_some() && crate::source_index::is_meta_new_call(ast, *receiver, method) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// `qualify_vec(&lexical, name)` joined with `::` — the string `walk_defs`
+/// files a constant-write meta-new under. `None` when that owner is empty
+/// (`class <<`, a `self::` header): an empty qual never takes the Object
+/// fallback, so the caller uses a per-call-site name instead.
+fn meta_write_owner(
+    ast: &LoweredAst,
+    containers: &[ScopeContainer],
+    write_span: Span,
+    write_name: &str,
+) -> Option<String> {
+    let mut containing: Vec<&ScopeContainer> = containers
+        .iter()
+        .filter(|c| contains(c.span, write_span) && c.span != write_span)
+        .collect();
+    containing.sort_by_key(|c| (c.span.0, Reverse(c.span.1)));
+    let mut lexical: Vec<String> = Vec::new();
+    let mut singleton_cref = false;
+    for c in containing {
+        match ast.get(c.id) {
+            Node::ClassDef {
+                name,
+                rooted,
+                self_anchored,
+                ..
+            }
+            | Node::ModuleDef {
+                name,
+                rooted,
+                self_anchored,
+                ..
+            } => {
+                if name.is_empty() {
+                    continue;
+                }
+                // A `self::` header rides the rebound self. Guessing the
+                // enclosing class here is the FP this index exists to avoid.
+                if *self_anchored {
+                    return None;
+                }
+                let nameable = *rooted || name.contains("::");
+                if singleton_cref && !nameable {
+                    continue;
+                }
+                if *rooted {
+                    lexical = vec![name.trim_start_matches("::").to_string()];
+                } else {
+                    lexical.push(name.clone());
+                }
+                singleton_cref = false;
+            }
+            Node::Definition {
+                is_singleton_class: true,
+                singleton_operand,
+                ..
+            } => {
+                if singleton_operand.is_some_and(|op| contains(ast.get(op).span(), write_span)) {
+                    continue;
+                }
+                singleton_cref = true;
+            }
+            _ => {}
+        }
+    }
+    if singleton_cref {
+        return None;
+    }
+    let mut parts = lexical;
+    parts.extend(write_name.split("::").map(str::to_string));
+    let owner = parts.join("::");
+    (!owner.is_empty()).then_some(owner)
+}
+
+/// One entry per recognised factory block. A constant write names the
+/// class `walk_defs` files (`W::K`, not the enclosing class and not leaf
+/// `K`). Every other block dispatches on `Object`.
+///
+/// A per-call-site name `rbs_known` rejects does not reach
+/// `rbs_instance_answer_for_call`: `implicit_self_answer_for_call` returns
+/// `None` for an unknown qual before that fallback, so `self.to_s` inside
+/// `Class.new(StandardError)` would go silent. `Object` is the class that
+/// fallback answers, it is not the enclosing class, and defs are not filed
+/// on it (they stay on `<anonymous-meta>`), so one block's `def one` does
+/// not answer `self.one` in another.
+fn resolve_meta_new_bodies(
+    ast: &LoweredAst,
+    containers: &[ScopeContainer],
+    calls: &[(NodeId, Span, usize)],
+    writes: &[(NodeId, String, Span)],
+) -> Vec<(Span, String)> {
+    let mut named: HashMap<NodeId, String> = HashMap::new();
+    for (call_id, write_name, write_span) in writes {
+        if let Some(owner) = meta_write_owner(ast, containers, *write_span, write_name) {
+            named.insert(*call_id, owner);
+        }
+    }
+    let mut bodies: Vec<(Span, String)> = calls
+        .iter()
+        .map(|(call_id, body, _start)| {
+            let owner = named.remove(call_id).unwrap_or_else(|| "Object".to_string());
+            (*body, owner)
+        })
+        .collect();
+    bodies.sort_by_key(|(span, _)| (span.0, span.1 - span.0));
+    bodies
+}
+
 impl ReachIndex {
     /// The `scopes` indices, ascending, of the entries one of whose tested
     /// spans (see `scope_forest`) contains `use_span`. Every other entry's
@@ -285,6 +449,10 @@ impl ReachIndex {
         let mut defines_case_equality = false;
         let mut env_sensitive_starts = Vec::new();
         let mut self_rebinding_blocks: Vec<Span> = Vec::new();
+        // Factory calls and the constant writes that name one. Owners are
+        // resolved from the scope parent table after this pass.
+        let mut meta_calls: Vec<(NodeId, Span, usize)> = Vec::new();
+        let mut meta_writes: Vec<(NodeId, String, Span)> = Vec::new();
         let mut note = |name: &str, id: NodeId| {
             let ids = by_name.entry(name.to_string()).or_default();
             if ids.last() != Some(&id) {
@@ -377,6 +545,11 @@ impl ReachIndex {
                         note(name, id);
                     }
                 }
+                Node::ConstantWrite { name, value, span, .. } => {
+                    if let Some(call_id) = meta_new_factory_call(ast, name, *value) {
+                        meta_writes.push((call_id, name.clone(), *span));
+                    }
+                }
                 _ => {}
             }
             if let Node::Call {
@@ -416,6 +589,11 @@ impl ReachIndex {
                             | "refine"
                     ) {
                         self_rebinding_blocks.push(*b);
+                    }
+                    // Not added to `self_rebinding_blocks`. Same matcher as
+                    // `walk_defs`; the block node excludes receiver and args.
+                    if crate::source_index::is_meta_new_call(ast, *receiver, method) {
+                        meta_calls.push((id, *b, n.span().0));
                     }
                     for l in block_locals {
                         closures.entry(l.clone()).or_default().push(*b);
@@ -514,6 +692,8 @@ impl ReachIndex {
                 (span.0, max_end)
             })
             .collect();
+        let meta_new_bodies =
+            resolve_meta_new_bodies(ast, &scope_containers, &meta_calls, &meta_writes);
         let mut scope_forest_spans: Vec<Span> = Vec::new();
         let mut scope_forest_owner: Vec<u32> = Vec::new();
         for (i, s) in scopes.iter().enumerate() {
@@ -553,6 +733,7 @@ impl ReachIndex {
             defines_case_equality,
             block_spans,
             self_rebinding_block_spans,
+            meta_new_bodies,
             call_selves: RefCell::new(HashMap::new()),
             blocked: RefCell::new(HashMap::new()),
             ivar_scopes: RefCell::new(HashMap::new()),
@@ -664,6 +845,31 @@ impl ReachIndex {
     pub(crate) fn inside_block_span(&self, site: Span) -> bool {
         let end = self.block_spans.partition_point(|&(start, _)| start <= site.0);
         end > 0 && self.block_spans[end - 1].1 >= site.1
+    }
+
+    /// The innermost meta-new block containing `site`, and the class that
+    /// block's `self` dispatches on. `None` outside every such block,
+    /// including the factory call's receiver and arguments.
+    pub(crate) fn meta_new_body(&self, site: Span) -> Option<(Span, &str)> {
+        let mut best: Option<usize> = None;
+        for (i, (span, _)) in self.meta_new_bodies.iter().enumerate() {
+            if !contains(*span, site) {
+                continue;
+            }
+            let narrower = best.is_none_or(|b| {
+                let other = self.meta_new_bodies[b].0;
+                let width = span.1 - span.0;
+                let owidth = other.1 - other.0;
+                width < owidth || (width == owidth && span.0 > other.0)
+            });
+            if narrower {
+                best = Some(i);
+            }
+        }
+        best.map(|i| {
+            let (span, owner) = &self.meta_new_bodies[i];
+            (*span, owner.as_str())
+        })
     }
 
     /// Whether `site` lies in a block whose call rebinds `self`
