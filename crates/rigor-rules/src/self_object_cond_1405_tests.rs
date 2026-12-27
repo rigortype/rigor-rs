@@ -281,3 +281,104 @@ end
         "toplevel literal must still answer receiverless freeze, got {diags:?}"
     );
 }
+
+fn in_class(header: &str, body: &str) -> Vec<Diagnostic> {
+    let src = format!("{header}\n  def go\n    {body}\n  end\nend\n");
+    run(src.as_bytes())
+}
+
+/// A core ancestor that declares the name with a return naming itself
+/// (`String#inspect: () -> String`) declines. A self-return stays truthy
+/// but must not answer `.to_s` as String. `Array` and `StandardError` do
+/// not mention themselves in those returns, so the Kernel answer stands.
+#[test]
+fn core_ancestor_declines_a_return_that_names_itself() {
+    for expr in ["self.inspect.nope", "inspect.nope"] {
+        let diags = in_class("class Q < String", expr);
+        assert!(diags.is_empty(), "{expr}: expected silent, got {diags:?}");
+    }
+    for expr in [
+        "self.dup.to_s.nope",
+        "dup.to_s.nope",
+        "self.itself.to_s.nope",
+        "itself.to_s.nope",
+        "self.tap { }.to_s.nope",
+        "tap { }.to_s.nope",
+        "self.freeze.to_s.nope",
+        "freeze.to_s.nope",
+    ] {
+        let diags = in_class("class Q < String", expr);
+        assert!(diags.is_empty(), "{expr}: expected silent, got {diags:?}");
+    }
+
+    for expr in ["self.inspect", "inspect"] {
+        let diags = in_class(
+            "class Q < String",
+            &format!("c = nil\n    c = 1 if {expr}\n    c.succ"),
+        );
+        assert_eq!(
+            ids(&diags),
+            vec![CALL_POSSIBLE_NIL_RECEIVER],
+            "{expr}: {diags:?}"
+        );
+    }
+
+    // Not a decline: the return does not name the ancestor.
+    let hash = in_class("class Q < String", "self.hash.nope");
+    assert_eq!(ids(&hash), vec![CALL_UNDEFINED_METHOD], "{hash:?}");
+    assert_eq!(hash[0].message, "undefined method `nope' for Integer");
+
+    let array_inspect = in_class("class Q < Array", "self.inspect.nope");
+    assert_eq!(
+        ids(&array_inspect),
+        vec![CALL_UNDEFINED_METHOD],
+        "{array_inspect:?}"
+    );
+    assert_eq!(
+        array_inspect[0].message,
+        "undefined method `nope' for String"
+    );
+
+    let error = in_class("class Q < StandardError", "self.dup.to_s.nope");
+    assert_eq!(ids(&error), vec![CALL_UNDEFINED_METHOD], "{error:?}");
+    assert_eq!(error[0].message, "undefined method `nope' for String");
+}
+
+/// A project superclass's own RBS declaration outranks the Kernel fallback.
+#[test]
+fn project_ancestor_rbs_outranks_object_fallback() {
+    let src = b"class P
+end
+class Q < P
+  def go
+    self.freeze.to_s.nope
+    c = nil
+    c = 1 if self.freeze
+    c.succ
+  end
+end
+";
+    let diags = run_with_sig("anc", "class P\n  def freeze: () -> Integer\nend\n", src);
+    assert!(
+        diags.iter().all(|d| d.message != "undefined method `nope' for String"),
+        "ancestor sig must not become Kernel to_s, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER),
+        "ancestor sig condition must stay a possible nil, got {diags:?}"
+    );
+
+    let nil = b"class P
+end
+class Q < P
+  def go
+    self.freeze.to_s.nope
+  end
+end
+";
+    let diags = run_with_sig("anc-nil", "class P\n  def freeze: () -> nil\nend\n", nil);
+    assert!(
+        diags.is_empty() || diags.iter().all(|d| !d.message.contains("for String")),
+        "nil ancestor must not answer Kernel to_s, got {diags:?}"
+    );
+}

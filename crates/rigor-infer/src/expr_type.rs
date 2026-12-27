@@ -4843,12 +4843,141 @@ impl<'i> Typer<'i> {
         if self.object_surface_vetoed(&qual, method, singleton) {
             return None;
         }
+        // Instance ancestry only. A singleton `self` is the class object;
+        // its chain is not the instance superclass the rows below walk.
+        let dispatchless = !singleton
+            && match self.instance_ancestor_gate(&qual, method) {
+                AncestorGate::Decline => return None,
+                AncestorGate::Dispatchless => true,
+                AncestorGate::Answer => false,
+            };
         Some(match method {
             "inspect" => self.nominal_or_untyped("String", interner),
             "hash" | "object_id" => self.nominal_or_untyped("Integer", interner),
             "methods" => self.array_of_symbol(interner),
+            // A self-return keeps the original receiver (`self_type_override`).
+            // `RBS_TRUTHY`'s `.to_s` is always String, which is a false
+            // positive when an ancestor's `to_s` names that ancestor
+            // (`String#to_s`) and the reference declines the hop. The
+            // dispatchless marker stays truthy and leaves `.to_s` untyped.
+            _ if dispatchless => self.intern_rbs_dispatchless_truthiness(true, interner),
             _ => self.intern_rbs_truthiness(true, interner),
         })
+    }
+
+    /// How an instance `self`'s written ancestry changes the #1405 answer.
+    ///
+    /// `try_user_class_fallback` declines a name a core ancestor declares
+    /// before `Object` when that declaration's return mentions the walked
+    /// ancestry (`returns_the_walked_ancestry?`): `String#inspect: () ->
+    /// String` stays untyped on `class Q < String`, while `Array#inspect`
+    /// and `String#hash` do not mention their owner and still answer. A
+    /// project `sig/` ancestor's own declaration outranks the fallback the
+    /// same way. A plain source `def` is not a declaration.
+    fn instance_ancestor_gate(&self, qual: &str, method: &str) -> AncestorGate {
+        let mut queue = vec![qual.to_string()];
+        let mut seen = Vec::new();
+        let mut dispatchless = false;
+        while let Some(current) = queue.pop() {
+            if seen.len() > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
+                // Uncertainty: do not invent a Kernel answer.
+                return AncestorGate::Decline;
+            }
+            if seen.iter().any(|name| name == &current) {
+                continue;
+            }
+            seen.push(current.clone());
+            for raw in self.source.written_ancestor_names(&current) {
+                let raw = raw.trim_start_matches("::");
+                if let Some(project) = self.source.resolve_override_ancestor(&current, raw) {
+                    if self.project_rbs_declares(&project, method)
+                        || self.project_rbs_declares(raw, method)
+                    {
+                        return AncestorGate::Decline;
+                    }
+                    queue.push(project);
+                    continue;
+                }
+                if self.project_rbs_declares(raw, method) {
+                    return AncestorGate::Decline;
+                }
+                if !self.core_class_known(raw) {
+                    continue;
+                }
+                if !matches!(
+                    method,
+                    "freeze" | "dup" | "itself" | "tap" | "singleton_class"
+                ) && self.core_return_mentions_ancestor(raw, method)
+                {
+                    return AncestorGate::Decline;
+                }
+                if self.ancestor_to_s_mentions_owner(raw) {
+                    dispatchless = true;
+                }
+            }
+        }
+        if dispatchless {
+            AncestorGate::Dispatchless
+        } else {
+            AncestorGate::Answer
+        }
+    }
+
+    /// A project `sig/` class or module's own instance declaration. Source
+    /// `def`s are not in this table.
+    fn project_rbs_declares(&self, name: &str, method: &str) -> bool {
+        (self.index.is_project_sig_class(name)
+            || self.index.is_qualified_project_sig_class(name))
+            && self.index.instance_declared_own(name, method)
+    }
+
+    fn core_class_known(&self, name: &str) -> bool {
+        self.index.knows_toplevel_class(name) || self.index.knows_qualified_class(name)
+    }
+
+    /// `returns_the_walked_ancestry?` for one written core ancestor: some
+    /// class before `Object` declares `method`, and `method_return` names
+    /// that class or one of its ancestors. `Object` / `Kernel` /
+    /// `BasicObject` are the surface this fallback exists to answer, so the
+    /// walk stops there.
+    fn core_return_mentions_ancestor(&self, ancestor: &str, method: &str) -> bool {
+        self.core_chain_before_object(ancestor).iter().any(|owner| {
+            self.index.instance_declared_own(owner, method)
+                && self.return_mentions_owner(owner, method)
+        })
+    }
+
+    fn ancestor_to_s_mentions_owner(&self, ancestor: &str) -> bool {
+        self.core_chain_before_object(ancestor).iter().any(|owner| {
+            self.index.instance_declared_own(owner, "to_s")
+                && self.return_mentions_owner(owner, "to_s")
+        })
+    }
+
+    fn core_chain_before_object(&self, ancestor: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let chained = self.index.ancestor_names(ancestor).unwrap_or_default();
+        for name in std::iter::once(ancestor).chain(chained.iter().copied()) {
+            if matches!(name, "Object" | "Kernel" | "BasicObject") {
+                break;
+            }
+            if !out.iter().any(|seen| seen == name) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    fn return_mentions_owner(&self, owner: &str, method: &str) -> bool {
+        let Some(ret) = self.index.method_return(owner, method) else {
+            return false;
+        };
+        let ret = ret.strip_prefix("::").unwrap_or(ret);
+        ret == owner
+            || self
+                .index
+                .ancestor_names(owner)
+                .is_some_and(|names| names.iter().any(|name| *name == ret))
     }
 
     /// Project RBS and macro definers outrank the #1405 Object fallback.
@@ -5541,6 +5670,19 @@ impl<'i> Typer<'i> {
 /// a predefined value the path write shadows. `Miss` includes the soft stops
 /// (a class/RBS/predefined binding, or a bare write the #910/C5 rungs own),
 /// which end this walk but leave the ordinary constant typer to answer.
+/// How a written ancestor changes the #1405 Object fallback.
+enum AncestorGate {
+    /// No ancestor outranks Kernel/Object.
+    Answer,
+    /// The call stays untyped. Answering would emit a diagnostic the
+    /// reference does not.
+    Decline,
+    /// Truthy, but `.to_s` / `.nil?` stay untyped. The reference's
+    /// self-return keeps the original receiver, whose `to_s` the ancestor
+    /// decline leaves untyped.
+    Dispatchless,
+}
+
 enum ScalarConstantRead {
     Answer(TypeId),
     Stop,
