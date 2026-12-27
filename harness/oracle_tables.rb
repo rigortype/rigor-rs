@@ -160,7 +160,7 @@ def full_method_defs(definition)
     {
       "name" => method_name.to_s,
       "accessibility" => method.accessibility.to_s,
-      "alias_of" => method.alias_of&.to_s,
+      "alias_of" => !method.alias_of.nil?,
       "defs" => method.defs.map do |method_def|
         {
           "defined_in" => method_def.defined_in.to_s,
@@ -243,7 +243,7 @@ def detail_definitions(inputs, wanted)
       puts "status: built"
       puts "ancestors: #{render_ancestors(definition).join(', ')}"
       full_method_defs(definition).each do |method|
-        alias_part = method["alias_of"] ? " alias_of=#{method["alias_of"]}" : ""
+        alias_part = method["alias_of"] ? " alias_of=true" : ""
         puts "  method: #{method["name"]} (#{method["accessibility"]})#{alias_part}"
         method["defs"].each do |method_def|
           puts "    defined_in=#{method_def["defined_in"]} implemented_in=#{method_def["implemented_in"]}"
