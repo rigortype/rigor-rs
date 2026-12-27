@@ -263,6 +263,28 @@ impl<'i> Typer<'i> {
         if arms.is_empty() {
             return result;
         }
+        // rigor-rs#1395: a `break` of a local whose every write is a truthy
+        // literal, but which a nested write keeps out of the flat overlay, is
+        // certainly truthy on the reference (`"a" | Array`). Joining that arm
+        // as `Dynamic` makes `x ? 1 : nil` keep the nil arm and fires
+        // `call.possible-nil-receiver`. A truthy marker elides the condition
+        // without pinning a class the overlay cannot see. A literal `break`
+        // (the coverage-loss rows) is not this marker and stays a union.
+        let stale_truthy = arms.iter().any(|&arm| {
+            matches!(
+                interner.get(arm),
+                Type::Refined { base, refinement }
+                    if *refinement == rigor_types::RefinementId::STATIC_TRUTHY
+                        && matches!(interner.get(*base), Type::Dynamic(_))
+            )
+        });
+        if stale_truthy {
+            let base = interner.untyped();
+            return interner.intern(Type::Refined {
+                base,
+                refinement: rigor_types::RefinementId::STATIC_TRUTHY,
+            });
+        }
         // A block call whose ordinary result is already `Dynamic` (an
         // unmodelled block-overload selection, e.g. #1389's
         // `only_nonblk(1) { break "z" }`) stays Dynamic: unioning the arm into
@@ -333,7 +355,7 @@ impl<'i> Typer<'i> {
             };
             if recv_class
                 .as_deref()
-                .is_some_and(|rc| self.refined_class_object_method(ast, site, rc, method))
+                .is_some_and(|rc| self.refined_class_object_method(ast, site, rc, method, false))
             {
                 return interner.untyped();
             }
@@ -1691,6 +1713,15 @@ impl<'i> Typer<'i> {
                 env,
                 interner,
             );
+            // A predicate that reads a nested-written local is not the stale
+            // `nil` the flat overlay still holds (`break w.size if w` after
+            // `w = 'a' if v`). Skipping the arm as dead leaves only a later
+            // `break nil` and fires `call.possible-nil-receiver`
+            // (rigor-rs#1395). Keep the arm as `Dynamic` instead.
+            if self.enclosing_predicate_reads_stale(ast, jump.span, &nested_writes) {
+                arms.push(interner.untyped());
+                continue;
+            }
             if self.span_on_dead_branch(ast, jump.span, &benv, interner) {
                 continue;
             }
@@ -1700,35 +1731,15 @@ impl<'i> Typer<'i> {
             // skipped it (`next unless w`), is typed `Dynamic` instead of the
             // stale `nil` — the reference types it in the scope that reaches
             // the break.
-            let stale_local = match jump.values.as_slice() {
-                [single] => match ast.get(*single) {
-                    Node::LocalVariableRead { name, .. } => {
-                        nested_writes.contains(name)
-                            || block_body.iter().any(|&id| {
-                                let stmt = ast.get(id);
-                                stmt.span().1 <= jump.span.0
-                                    && matches!(
-                                        stmt,
-                                        Node::If { .. }
-                                            | Node::Case { .. }
-                                            | Node::Loop { .. }
-                                            | Node::BeginRescue { .. }
-                                            | Node::Logical { .. }
-                                            | Node::Return { .. }
-                                            | Node::Statements {
-                                                kind: StatementsKind::Jump(_),
-                                                ..
-                                            }
-                                            | Node::Other { jump: Some(_), .. }
-                                    )
-                            })
-                    }
-                    _ => false,
-                },
-                _ => false,
-            };
-            if stale_local {
-                arms.push(interner.untyped());
+            if let Some(replacement) = self.stale_break_replacement(
+                ast,
+                jump,
+                block_body,
+                block_span,
+                &nested_writes,
+                interner,
+            ) {
+                arms.push(replacement);
                 continue;
             }
             let arm = match jump.values.as_slice() {
@@ -2262,6 +2273,159 @@ impl<'i> Typer<'i> {
     ///   not the `Array[Integer] | "s"` a kept arm would union).
     ///
     /// `unless` swaps the branches: `unless false`'s `then` RUNS.
+    /// The replacement type for a `break` the flat overlay would type from a
+    /// stale `nil`, or `None` when the operand can be typed normally.
+    ///
+    /// A bare local read of a nested-written name, a local read inside a
+    /// larger operand (`break w ? 1 : nil`), or a local read in a predicate
+    /// that guards the arm (`if w then break 1 else break nil end`) all read
+    /// the old `nil` (rigor-rs#1395). Those arms are `Dynamic`. When every
+    /// write of that bare local is a truthy literal, the arm is a truthy
+    /// marker instead: the reference's join is truthy, and `Dynamic` would
+    /// make a later condition keep a nil arm.
+    fn stale_break_replacement(
+        &self,
+        ast: &LoweredAst,
+        jump: &BlockJump,
+        block_body: &[NodeId],
+        block_span: Option<rigor_parse::Span>,
+        nested_writes: &HashSet<String>,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let bare = match jump.values.as_slice() {
+            [single] => match ast.get(*single) {
+                Node::LocalVariableRead { name, .. } => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let bare_stale = bare.as_ref().is_some_and(|name| {
+            nested_writes.contains(name)
+                || block_body.iter().any(|&id| {
+                    let stmt = ast.get(id);
+                    stmt.span().1 <= jump.span.0
+                        && matches!(
+                            stmt,
+                            Node::If { .. }
+                                | Node::Case { .. }
+                                | Node::Loop { .. }
+                                | Node::BeginRescue { .. }
+                                | Node::Logical { .. }
+                                | Node::Return { .. }
+                                | Node::Statements {
+                                    kind: StatementsKind::Jump(_),
+                                    ..
+                                }
+                                | Node::Other { jump: Some(_), .. }
+                        )
+                })
+        });
+        let operand_stale = jump.values.iter().any(|&value| {
+            self.span_reads_nested_local(ast, ast.get(value).span(), nested_writes)
+        });
+        let predicate_stale = self.enclosing_predicate_reads_stale(ast, jump.span, nested_writes);
+        if !bare_stale && !operand_stale && !predicate_stale {
+            return None;
+        }
+        if let Some(name) = bare.as_deref() {
+            if block_span.is_some_and(|span| {
+                self.local_writes_all_truthy_literals(ast, span, name)
+            }) {
+                let base = interner.untyped();
+                return Some(interner.intern(Type::Refined {
+                    base,
+                    refinement: rigor_types::RefinementId::STATIC_TRUTHY,
+                }));
+            }
+        }
+        Some(interner.untyped())
+    }
+
+    fn span_reads_nested_local(
+        &self,
+        ast: &LoweredAst,
+        span: rigor_parse::Span,
+        nested_writes: &HashSet<String>,
+    ) -> bool {
+        ast.iter().any(|(_, node)| {
+            let ns = node.span();
+            ns.0 >= span.0
+                && ns.1 <= span.1
+                && matches!(
+                    node,
+                    Node::LocalVariableRead { name, .. } if nested_writes.contains(name)
+                )
+        })
+    }
+
+    fn enclosing_predicate_reads_stale(
+        &self,
+        ast: &LoweredAst,
+        jump_span: rigor_parse::Span,
+        nested_writes: &HashSet<String>,
+    ) -> bool {
+        ast.iter().any(|(_, node)| {
+            let Node::If {
+                predicate,
+                then_body,
+                else_body,
+                ..
+            } = node
+            else {
+                return false;
+            };
+            let in_body = |body: &[NodeId]| {
+                body.iter().any(|&stmt| {
+                    let ss = ast.get(stmt).span();
+                    ss.0 <= jump_span.0 && jump_span.1 <= ss.1
+                })
+            };
+            if !in_body(then_body) && !in_body(else_body) {
+                return false;
+            }
+            self.span_reads_nested_local(ast, ast.get(*predicate).span(), nested_writes)
+        })
+    }
+
+    /// Every write of `name` inside `span` is a truthy literal (`'a'`, `1`,
+    /// `:s`, `true`). An op-write, a non-literal, or `nil`/`false`/`0` is not.
+    fn local_writes_all_truthy_literals(
+        &self,
+        ast: &LoweredAst,
+        span: rigor_parse::Span,
+        name: &str,
+    ) -> bool {
+        let mut saw = false;
+        for (_, node) in ast.iter() {
+            let ns = node.span();
+            if ns.0 < span.0 || span.1 < ns.1 {
+                continue;
+            }
+            match node {
+                Node::LocalVariableWrite { name: written, value, .. } if written == name => {
+                    saw = true;
+                    if !Self::truthy_literal(ast.get(*value)) {
+                        return false;
+                    }
+                }
+                Node::LocalVariableOpWrite { name: written, .. } if written == name => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        saw
+    }
+
+    fn truthy_literal(node: &Node) -> bool {
+        match node {
+            Node::StringLit { .. } | Node::SymbolLit { .. } | Node::TrueLit { .. } => true,
+            Node::IntegerLit { value, .. } => value.is_none_or(|n| n != 0),
+            Node::FloatLit { value, .. } => *value != 0.0,
+            _ => false,
+        }
+    }
+
     fn span_on_dead_branch(
         &self,
         ast: &LoweredAst,
@@ -2304,6 +2468,8 @@ impl<'i> Typer<'i> {
                     | Node::StringLit { .. }
                     | Node::SymbolLit { .. }
             ) || nominal_truth == Some(true)
+                // A class/module object is always truthy (`unless Integer`).
+                || matches!(interner.get(pred_ty), Type::Singleton(_))
                 || matches!(
                     interner.get(pred_ty),
                     Type::Constant(

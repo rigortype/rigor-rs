@@ -10469,8 +10469,13 @@ impl CoreData {
             return None;
         }
         let overloads = self.method_overloads(base, method)?;
+        // Receiver affinity reads the class object's own class (`Integer`),
+        // not the base the method was declared on (`Class`). The reference's
+        // `self_type` for this dispatch is `Singleton[class_name]`, so a
+        // no-match fallback prefers `(Integer) -> Integer` over `() -> String`
+        // (rigor-rs#1395).
         let selected = self.select_overloads_for_shape(
-            base,
+            class_name,
             &overloads,
             arg_count,
             has_block,
