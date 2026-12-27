@@ -311,9 +311,56 @@ impl<'i> Typer<'i> {
         }) {
             return result;
         }
-        arms.into_iter().fold(result, |acc, arm| {
+        let joined = arms.iter().fold(result, |acc, &arm| {
             rigor_types::Algebra::join(interner, acc, arm)
-        })
+        });
+        // rigor-rs#1395 comment B row 2: `break v.size if v` joins
+        // `Array | non-negative-int`. Every integer is truthy in Ruby, so the
+        // reference elides `x ? 1 : nil`. The port's `predicate_polarity`
+        // does not, and a general all-truthy-union elision would also make
+        // the string-literal `break 'a'` coverage-loss row fire. Mark only an
+        // all-integer break join.
+        if self.break_arms_are_truthy_integers(&arms, interner)
+            && self.carrier_is_certainly_truthy(result, interner)
+        {
+            return interner.intern(Type::Refined {
+                base: joined,
+                refinement: rigor_types::RefinementId::STATIC_TRUTHY,
+            });
+        }
+        joined
+    }
+
+    /// Every break arm is an integer carrier (`Integer`, an integer range, or
+    /// an integer constant, including `0`). Strings and nil are not.
+    fn break_arms_are_truthy_integers(&self, arms: &[TypeId], interner: &Interner) -> bool {
+        !arms.is_empty()
+            && arms.iter().all(|&arm| self.truthy_integer_carrier(arm, interner))
+    }
+
+    fn truthy_integer_carrier(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::IntegerRange { .. } => true,
+            Type::Constant(Scalar::Int(_) | Scalar::BigInt(_)) => true,
+            Type::Nominal { class, .. } => {
+                self.index.class_name_for_id(*class) == Some("Integer")
+            }
+            Type::Refined { base, .. } => self.truthy_integer_carrier(*base, interner),
+            _ => false,
+        }
+    }
+
+    fn carrier_is_certainly_truthy(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Nominal { class, .. } => {
+                let name = self.index.class_name_for_id(*class);
+                !matches!(name, Some("NilClass" | "FalseClass"))
+            }
+            Type::Tuple(_) | Type::HashShape(_, _) | Type::Singleton(_) => true,
+            Type::Constant(s) => !matches!(s, Scalar::Nil | Scalar::Bool(false)),
+            Type::IntegerRange { .. } => true,
+            _ => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
