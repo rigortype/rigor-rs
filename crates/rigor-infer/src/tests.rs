@@ -737,6 +737,54 @@ fn local_read_resolves_from_env() {
     );
 }
 
+/// #1209: a local written inside a compound-write RHS is a Scope binder the
+/// check env must publish at a later use. The sigilled operator target stays
+/// on the legacy widen — `@x += 1` must not become the folded `2`.
+#[test]
+fn check_env_publishes_compound_rhs_locals_not_sigilled_targets() {
+    let ast = lower_src(b"x = 1\ny = nil\ny ||= (x = \"s\")\nx.upto(1)\n");
+    let mut i = Interner::new();
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let flow = typer.build_toplevel_check_flow(&ast, &mut i);
+    let site = ast
+        .iter()
+        .find_map(|(_, node)| match node {
+            Node::Call { method, span, .. } if method == "upto" => Some(*span),
+            _ => None,
+        })
+        .expect("upto call");
+    let env = typer.check_env_at(&ast, &flow, site, &mut i);
+    assert_eq!(
+        env.get("x").copied().map(|t| i.get(t).clone()),
+        Some(Type::Constant(Scalar::Str("s".into()))),
+        "site env x = {:?}",
+        env.get("x").copied().map(|t| i.get(t).clone())
+    );
+
+    let ast = lower_src(b"@x = 1\n@x += 1\n@x.zork\n");
+    let mut i = Interner::new();
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let flow = typer.build_toplevel_check_flow(&ast, &mut i);
+    let site = ast
+        .iter()
+        .find_map(|(_, node)| match node {
+            Node::Call { method, span, .. } if method == "zork" => Some(*span),
+            _ => None,
+        })
+        .expect("zork call");
+    let env = typer.check_env_at(&ast, &flow, site, &mut i);
+    assert!(
+        !matches!(
+            env.get("@x").copied().map(|t| i.get(t).clone()),
+            Some(Type::Constant(Scalar::Int(_)))
+        ),
+        "sigilled op-write target must stay off the Scope splice, got {:?}",
+        env.get("@x").copied().map(|t| i.get(t).clone())
+    );
+}
+
 /// rigor-rs#133: the check env widens a local a nested construct rebinds (a
 /// loop's or a block's `next` path included), keeps one nothing rebinds, and
 /// lets a later straight-line write re-establish the type.

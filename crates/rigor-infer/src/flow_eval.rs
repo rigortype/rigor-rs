@@ -11121,8 +11121,18 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
     let mut names = HashSet::new();
     for (id, node) in ast.iter() {
         match node {
-            Node::LocalVariableOpWrite { name, .. } => {
+            Node::LocalVariableOpWrite { name, value, .. } => {
                 names.insert(name.clone());
+                // `y ||= (x = v)` threads `x` on Scope. The target itself is
+                // already a binder; the RHS write is not, unless collected here.
+                names.extend(crate::narrowing::check_env_operand_locals(ast, *value));
+            }
+            Node::IndexWrite { indices, value, .. } => {
+                // Operand writes (`h[(x = …)] ||= (x = …)`), not the receiver.
+                // The receiver root stays on the indexed-flow splice above.
+                for operand in indices.iter().copied().chain(std::iter::once(*value)) {
+                    names.extend(crate::narrowing::check_env_operand_locals(ast, operand));
+                }
             }
             Node::MultiWrite { targets, .. } => {
                 for target in &targets.lefts {
@@ -11152,6 +11162,16 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
                         })
                         .cloned(),
                 );
+                // `@y ||= (x = v)` / `@y ||= begin; x = v; end` bind `x` on
+                // Scope. The value is not a structural child `written_variables`
+                // descends, so collect it explicitly. The sigilled target is
+                // still excluded above.
+                if let Some(write) = ivar_write {
+                    names.extend(crate::narrowing::check_env_operand_locals(
+                        ast,
+                        write.value,
+                    ));
+                }
             }
             Node::AttrWrite { receiver: Some(receiver), .. } => {
                 local_receiver(ast, *receiver, &mut names);
@@ -12194,6 +12214,25 @@ impl CheckFlow {
                 }
             }
             env.insert(std::rc::Rc::from(name.as_str()), ty);
+        }
+        // S13: an ivar multi-target (`@a, b = 1, 2` inside `def`) binds on
+        // Scope, but the local loop above never reads ivar slots. Publish
+        // only binder-owned precise constants — the same bar as def-body
+        // locals — so a conditional write the join drops stays absent.
+        if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
+            for (name, ty) in scope.ivar_entries() {
+                if !scopes.binder_names.contains(&name) {
+                    continue;
+                }
+                match interner.get(ty) {
+                    rigor_types::Type::Constant(
+                        rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
+                    ) => continue,
+                    rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
+                    _ => continue,
+                }
+                env.insert(std::rc::Rc::from(name.as_str()), ty);
+            }
         }
         (!env.is_empty()).then_some(env)
     }
