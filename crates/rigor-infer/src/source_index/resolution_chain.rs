@@ -147,6 +147,10 @@ pub(crate) struct AncestryIndex {
     /// rigor-rs#813 — `(owner, mark)` open-names envelope facts
     /// ([`AncestryFacts::open_names`]).
     open_names: HashSet<(String, OpenNamesMark)>,
+    /// rigor-rs#976 — `(owner, method)` instance parameter envelopes a
+    /// possible contribution contested. A later certain `def` does not
+    /// clear the row (`contest_envelope` only adds).
+    contested_envelopes: HashSet<(String, String)>,
     /// Per owner, the singleton-side `extend`/`module_function` calls in
     /// write order, each call's names as one group (the reference's
     /// `discovered_extends` search order: later statements first, one call's
@@ -202,6 +206,8 @@ impl AncestryIndex {
             }
         }
         self.open_names.extend(facts.open_names.iter().cloned());
+        self.contested_envelopes
+            .extend(facts.contested_envelopes.iter().cloned());
         self.possible.extend(facts.possible_methods.iter().cloned());
         self.contested.extend(facts.contested_visibilities.iter().cloned());
         self.dirty.extend(facts.dirty_owners.iter().cloned());
@@ -1300,14 +1306,21 @@ impl SourceIndex {
     }
 
     /// Whether `owner`'s `method` rests on a fact the port cannot vouch for:
-    /// a `possible` def, a contested visibility slot, or — when the reader
-    /// consults visibility — a def-node slot a non-`def` definer superseded
-    /// (`supersede_def_nodes`) or a name a `define_method` / `alias` left
-    /// replaced without a later certain visibility write
-    /// (`replaced_visibility_mark`, upstream #2013).
+    /// a `possible` def, a contested parameter envelope, a contested
+    /// visibility slot, or — when the reader consults visibility — a def-node
+    /// slot a non-`def` definer superseded (`supersede_def_nodes`) or a name
+    /// a `define_method` / `alias` left replaced without a later certain
+    /// visibility write (`replaced_visibility_mark`, upstream #2013).
+    ///
+    /// The envelope arm is unconditional, matching `DefinerResolution.possible?`:
+    /// a possible `class_eval` `define_method` contests the envelope, and a
+    /// later certain `def` does not clear it (rigor-rs#976).
     fn uncertain_definer(&self, owner: &str, method: &str, reads_visibility: bool) -> bool {
         let key = (owner.to_string(), method.to_string());
-        if self.ancestry.possible.contains(&key) || self.contested_slot(owner, method) {
+        if self.ancestry.possible.contains(&key)
+            || self.ancestry.contested_envelopes.contains(&key)
+            || self.contested_slot(owner, method)
+        {
             return true;
         }
         let seg = owner.rsplit("::").next().unwrap_or(owner);
