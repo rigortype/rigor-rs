@@ -476,6 +476,7 @@ fn walk(
             | RefineOnlyKind::InterpolatedString { .. }
             | RefineOnlyKind::Constant { .. }
             | RefineOnlyKind::SelfExpr
+            | RefineOnlyKind::Undef { .. }
             | RefineOnlyKind::Other => {}
         },
         Node::HashLit {
@@ -1343,6 +1344,19 @@ fn refine_body_names(ast: &LoweredAst, body: &[NodeId]) -> (Vec<String>, bool) {
                     },
                 ..
             } => {}
+            Node::RefineOnly {
+                kind:
+                    RefineOnlyKind::Undef {
+                        names: undef_names,
+                        non_literal,
+                    },
+                ..
+            } => {
+                names.extend(undef_names.iter().cloned());
+                if *non_literal {
+                    incomplete = true;
+                }
+            }
             other => {
                 let Some(p) = call_parts(ast, id) else {
                     let mut kids = Vec::new();
@@ -1409,12 +1423,8 @@ fn refine_body_names(ast: &LoweredAst, body: &[NodeId]) -> (Vec<String>, bool) {
                                 names.push(name);
                             }
                         }
-                        "undef" | "undef_method" | "remove_method" => {
-                            for arg in p.args {
-                                if let Some(name) = literal_name(ast.get(*arg)) {
-                                    names.push(name);
-                                }
-                            }
+                        "undef_method" | "remove_method" => {
+                            incomplete = true;
                         }
                         "private" | "public" | "protected" | "module_function"
                         | "target" | "using" | "namespace" => {}
@@ -1433,8 +1443,10 @@ fn refine_body_names(ast: &LoweredAst, body: &[NodeId]) -> (Vec<String>, bool) {
                 }
                 stack.extend_from_slice(p.args);
                 match p.method {
-                    "define_method" | "define_singleton_method" | "class_eval"
-                    | "module_eval" | "class_exec" | "module_exec" => {}
+                    "define_method" | "define_singleton_method" => {
+                        scan_undefs_only(ast, p.block_body, &mut names, &mut incomplete);
+                    }
+                    "class_eval" | "module_eval" | "class_exec" | "module_exec" => {}
                     _ => {
                         stack.extend_from_slice(p.block_body);
                     }
@@ -1443,6 +1455,55 @@ fn refine_body_names(ast: &LoweredAst, body: &[NodeId]) -> (Vec<String>, bool) {
         }
     }
     (names, incomplete)
+}
+
+/// Visit only keyword `undef` nodes in a `define_method` /
+/// `define_singleton_method` block body. The census records their names
+/// (`scan_body` handles `UndefNode` with no `classify` gate), while calls in
+/// that body run on an instance of the refined class and never classify.
+/// `def` / `class` / `module` / `class <<` return without reading inside.
+fn scan_undefs_only(
+    ast: &LoweredAst,
+    roots: &[NodeId],
+    names: &mut Vec<String>,
+    incomplete: &mut bool,
+) {
+    let mut stack: Vec<NodeId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        match ast.get(id) {
+            Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+            Node::RefineOnly {
+                kind:
+                    RefineOnlyKind::Scope {
+                        scope:
+                            RefineOnlyScope::Def { .. }
+                            | RefineOnlyScope::Class { .. }
+                            | RefineOnlyScope::Module { .. }
+                            | RefineOnlyScope::SingletonClass { .. },
+                        ..
+                    },
+                ..
+            } => {}
+            Node::RefineOnly {
+                kind:
+                    RefineOnlyKind::Undef {
+                        names: undef_names,
+                        non_literal,
+                    },
+                ..
+            } => {
+                names.extend(undef_names.iter().cloned());
+                if *non_literal {
+                    *incomplete = true;
+                }
+            }
+            other => {
+                let mut kids = Vec::new();
+                child_ids(other, &mut kids);
+                stack.extend_from_slice(&kids);
+            }
+        }
+    }
 }
 
 /// The literal name a `SymbolLit`/`StringLit` arg spells, like the
@@ -1543,6 +1604,7 @@ pub(super) fn child_ids(n: &Node, out: &mut Vec<NodeId>) {
             | RefineOnlyKind::StringLit { .. }
             | RefineOnlyKind::Constant { .. }
             | RefineOnlyKind::SelfExpr
+            | RefineOnlyKind::Undef { .. }
             | RefineOnlyKind::Other => {}
         },
         Node::MultiWrite {
@@ -1639,5 +1701,101 @@ pub(super) fn child_ids(n: &Node, out: &mut Vec<NodeId>) {
             out.push(*old_name);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rigor_parse::{lower, parse};
+
+    fn refine_row(src: &str) -> Refinement {
+        let ast = lower(&parse(src.as_bytes()));
+        let scan = scan_refinements(&ast);
+        scan.rows
+            .into_iter()
+            .find(|(owner, row)| owner == "M" && row.target.as_deref() == Some("String"))
+            .map(|(_, row)| row)
+            .expect("refine row for M -> String")
+    }
+
+    #[test]
+    fn keyword_undef_records_literal_name_without_wildcard() {
+        let row = refine_row("module M\n  refine(String) { undef :nope10 }\nend\n");
+        assert_eq!(row.names, vec!["nope10".to_string()]);
+        assert!(!row.names_wildcard);
+    }
+
+    #[test]
+    fn keyword_undef_multiple_literal_names_stay_complete() {
+        let row = refine_row("module M\n  refine(String) { undef :a10, :b10 }\nend\n");
+        assert_eq!(row.names, vec!["a10".to_string(), "b10".to_string()]);
+        assert!(!row.names_wildcard);
+    }
+
+    #[test]
+    fn keyword_undef_non_literal_wildcards() {
+        let row = refine_row("module M\n  refine(String) { undef :\"n#{1}\" }\nend\n");
+        assert!(row.names_wildcard);
+    }
+
+    #[test]
+    fn class_visibility_self_calls_wildcard() {
+        for call in [
+            "private_class_method :xyz",
+            "public_class_method :xyz",
+            "private_class_method",
+        ] {
+            let row = refine_row(&format!(
+                "module M\n  refine(String) {{ {call} }}\nend\n"
+            ));
+            assert!(row.names_wildcard, "{call}");
+            assert!(!row.names.iter().any(|n| n == "xyz"), "{call}");
+        }
+    }
+
+    #[test]
+    fn readable_def_stays_complete() {
+        let row = refine_row("module M\n  refine(String) { def foo; end }\nend\n");
+        assert_eq!(row.names, vec!["foo".to_string()]);
+        assert!(!row.names_wildcard);
+    }
+
+    #[test]
+    fn undef_method_and_remove_method_wildcard() {
+        for call in ["undef_method :nope10", "remove_method :nope10"] {
+            let row = refine_row(&format!(
+                "module M\n  refine(String) {{ {call} }}\nend\n"
+            ));
+            assert!(row.names_wildcard, "{call}");
+        }
+    }
+
+    #[test]
+    fn keyword_undef_inside_define_method_is_recorded() {
+        let row = refine_row(
+            "module M\n  refine(String) { define_method(:foo) { undef :nope10 } }\nend\n",
+        );
+        assert!(row.names.iter().any(|n| n == "nope10"));
+        assert!(row.names.iter().any(|n| n == "foo"));
+        assert!(!row.names_wildcard);
+    }
+
+    #[test]
+    fn keyword_undef_inside_def_is_not_recorded() {
+        let row = refine_row(
+            "module M\n  refine(String) { def foo; undef :nope10; end }\nend\n",
+        );
+        assert_eq!(row.names, vec!["foo".to_string()]);
+        assert!(!row.names_wildcard);
+    }
+
+    #[test]
+    fn calls_inside_define_method_do_not_classify() {
+        let row = refine_row(
+            "module M\n  refine(String) { define_method(:foo) { private_class_method :xyz } }\nend\n",
+        );
+        assert_eq!(row.names, vec!["foo".to_string()]);
+        assert!(!row.names_wildcard);
     }
 }
