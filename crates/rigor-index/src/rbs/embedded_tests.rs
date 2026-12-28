@@ -984,3 +984,102 @@ fn nilable_core_singleton_return_declines_flat_slot() {
     assert_eq!(idx.receiver_singleton_method_return("Time", "now"), Some("Time"));
     assert_eq!(idx.singleton_method_return("Integer", "sqrt"), Some("Integer"));
 }
+
+/// rigor-rs#1388 finding 2: an absolute type/interface name missing at the
+/// root falls back to the lexical walk (`namespace.empty?` ignores `::`).
+/// A root hit returns before the walk. Class names do not take the fallback.
+#[test]
+fn absolute_type_name_falls_back_after_root_miss() {
+    fn load(sig: &str) -> CoreData {
+        let base = std::env::temp_dir().join(format!(
+            "rigor-abs-name-{}-{}",
+            std::process::id(),
+            sig.len()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("temp sig dir");
+        std::fs::write(base.join("app.rbs"), sig).expect("write sig");
+        let idx = CoreData::load_for_project(&[], std::slice::from_ref(&base));
+        let _ = std::fs::remove_dir_all(&base);
+        idx
+    }
+    fn ret(idx: &CoreData, method: &str) -> RetainedParamType {
+        idx.singleton_method_overloads("App::V", method)
+            .expect("overload retained")
+            .into_iter()
+            .next()
+            .expect("one overload")
+            .return_type
+    }
+
+    let missing = load(
+        "module App\n\
+         type id = Integer\n\
+         interface _Id\n\
+         end\n\
+         class Id\n\
+         end\n\
+         class V\n\
+           def self.f: () -> ::id\n\
+           def self.i: () -> ::_Id\n\
+           def self.c: () -> ::Id\n\
+         end\n\
+         end\n",
+    );
+    assert_eq!(
+        ret(&missing, "f"),
+        RetainedParamType::Alias("App::id", vec![]),
+        "::id missing at the root finds App::id"
+    );
+    assert_eq!(
+        missing.resolve_type_alias("App::id"),
+        Some(&RetainedParamType::ClassInstance("Integer", vec![])),
+        "the fallback key is the qualified alias, not the bare leaf"
+    );
+    assert!(missing.resolve_type_alias("id").is_none());
+    assert_eq!(
+        ret(&missing, "i"),
+        RetainedParamType::Interface("App::_Id", vec![]),
+        "::_Id missing at the root finds App::_Id"
+    );
+    assert_eq!(
+        ret(&missing, "c"),
+        RetainedParamType::ClassInstance("Id", vec![]),
+        "::Id does not fall back to App::Id"
+    );
+
+    let rooted = load(
+        "type id = String\n\
+         class Id\n\
+         end\n\
+         module App\n\
+         type id = Integer\n\
+         class Id\n\
+         end\n\
+         class V\n\
+           def self.f: () -> ::id\n\
+           def self.g: () -> id\n\
+           def self.c: () -> ::Id\n\
+         end\n\
+         end\n",
+    );
+    assert_eq!(
+        ret(&rooted, "f"),
+        RetainedParamType::Alias("id", vec![]),
+        "a real top-level id wins over App::id; the walk does not run first"
+    );
+    assert_eq!(
+        rooted.resolve_type_alias("id"),
+        Some(&RetainedParamType::ClassInstance("String", vec![]))
+    );
+    assert_eq!(
+        ret(&rooted, "g"),
+        RetainedParamType::Alias("App::id", vec![]),
+        "a relative id still resolves innermost"
+    );
+    assert_eq!(
+        ret(&rooted, "c"),
+        RetainedParamType::ClassInstance("Id", vec![]),
+        "::Id with a root class Id stays the root class"
+    );
+}

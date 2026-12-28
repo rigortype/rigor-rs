@@ -308,7 +308,7 @@ impl<'i> Typer<'i> {
             };
             if recv_class
                 .as_deref()
-                .is_some_and(|rc| self.refined_class_object_method(ast, site, rc, method))
+                .is_some_and(|rc| self.refined_class_object_method(ast, site, rc, method, false))
             {
                 return interner.untyped();
             }
@@ -347,6 +347,14 @@ impl<'i> Typer<'i> {
                     };
                     let arg_refs: Option<Vec<&str>> =
                         arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    // rigor-rs#1395: a source-only constant stays `Dynamic`, so
+                    // the Singleton-receiver refinement check below never sees
+                    // `Foo.inspect` under `refine Class` / `refine Foo.singleton_class`.
+                    // The refinement wins ahead of the inherited base answer.
+                    let site = ast.get(receiver).span();
+                    if self.refined_class_object_method(ast, site, name, method, true) {
+                        return interner.untyped();
+                    }
                     if let Some(ty) = self.singleton_base_method_answer(
                         name,
                         class_id,
@@ -376,7 +384,7 @@ impl<'i> Typer<'i> {
                 .or_else(|| self.source.class_name_for_id(*class));
             if let Some(recv_name) = recv_name {
                 let site = ast.get(receiver).span();
-                if self.refined_class_object_method(ast, site, recv_name, method) {
+                if self.refined_class_object_method(ast, site, recv_name, method, false) {
                     return interner.untyped();
                 }
             }
@@ -759,6 +767,37 @@ impl<'i> Typer<'i> {
                 };
                 let arg_refs: Option<Vec<&str>> =
                     arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                // rigor-rs#1395: a splat or keyword call whose inherited
+                // overloads disagree. A pure splat is `Dynamic` on the
+                // reference (the imprecise join erases). A keyword, or a
+                // splat beside a definite positional, falls back to the
+                // receiver-affinity overload rather than joining every
+                // return. Agreeing overloads (`name(*[])`) keep the ordinary
+                // answer, including a splat the reference resolves.
+                if !args_plain_positional
+                    && self.class_object_block_free_returns_disagree(class_name, method)
+                {
+                    if let Some((definite, unknown)) =
+                        self.call_positional_flags(ast, receiver, method)
+                    {
+                        if unknown && !definite {
+                            return interner.untyped();
+                        }
+                        if let Some(ty) = self.singleton_base_method_answer(
+                            class_name,
+                            class,
+                            method,
+                            Some(usize::MAX),
+                            false,
+                            None,
+                            None,
+                            interner,
+                        ) {
+                            return ty;
+                        }
+                        return interner.untyped();
+                    }
+                }
                 if let Some(ty) = self.singleton_base_method_answer(
                     class_name,
                     class,
@@ -2398,7 +2437,7 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
-        if self.refined_class_object_method(ast, site, &qualified, method) {
+        if self.refined_class_object_method(ast, site, &qualified, method, false) {
             return None;
         }
         let arg_count = (args_plain_positional && !args_static_kwhash_tail)
@@ -2670,6 +2709,120 @@ impl<'i> Typer<'i> {
     /// control), or a module the object may extend (an unreadable term
     /// answers `true` — the decline side). Mirrors the rules driver's
     /// `refinement_reaches` / `refined_using_regions` scan.
+    /// Whether the block-free overloads of an inherited class-object method
+    /// disagree on their return form. A single overload (or an agreeing set)
+    /// is not this case: `Integer.name(*[])` still answers `String`.
+    fn class_object_block_free_returns_disagree(&self, class_name: &str, method: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        let receiver_is_module = self.index.is_module(key)
+            || self.index.is_qualified_module(key)
+            || self.source.project_declares_module(key) == Some(true);
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        let Some(overloads) = self.index.method_overloads(base, method) else {
+            return false;
+        };
+        let mut forms = overloads
+            .iter()
+            .filter(|ov| !ov.block_required)
+            .map(|ov| ov.return_form.as_str());
+        let Some(first) = forms.next() else {
+            return false;
+        };
+        forms.any(|form| form != first)
+    }
+
+    /// `(definite positional, unknown correspondence)` of the call whose
+    /// receiver node is `receiver`. Only consulted for a non-plain class-object
+    /// call, so the scan is not on the plain-positional hot path.
+    fn call_positional_flags(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+    ) -> Option<(bool, bool)> {
+        ast.iter().find_map(|(_, node)| match node {
+            Node::Call {
+                receiver: Some(r),
+                method: m,
+                args_have_definite_positional,
+                args_unknown_correspondence,
+                ..
+            } if *r == receiver && m == method => {
+                Some((*args_have_definite_positional, *args_unknown_correspondence))
+            }
+            _ => None,
+        })
+    }
+
+    /// Bind a lone method-level type variable from the call's argument shapes
+    /// (`[T] (T) -> Array[T]` with `1` → `T = 1`). Declines unless exactly one
+    /// block-free overload declares the variable as a positional parameter,
+    /// and unless [`Self::class_object_arg_binding_permitted`] — the
+    /// reference's `arg_binding_permitted?`. A source-only class object is
+    /// dispatched with a nil scope, so `Foo.const_set(:A, 1)` stays unbound
+    /// while `Integer.const_set` still binds.
+    fn class_object_method_type_vars(
+        &self,
+        class_name: &str,
+        method: &str,
+        receiver_is_module: bool,
+        arg_shapes: Option<&[RbsConstantShape]>,
+    ) -> Vec<(&'static str, RbsConstantShape)> {
+        if !self.class_object_arg_binding_permitted(class_name, method) {
+            return Vec::new();
+        }
+        let Some(shapes) = arg_shapes else {
+            return Vec::new();
+        };
+        let base = if receiver_is_module { "Module" } else { "Class" };
+        let Some(overloads) = self.index.method_overloads(base, method) else {
+            return Vec::new();
+        };
+        let block_free: Vec<&OverloadSignature> = overloads
+            .iter()
+            .filter(|ov| !ov.block_required)
+            .collect();
+        let [ov] = block_free.as_slice() else {
+            return Vec::new();
+        };
+        let mut vars = Vec::new();
+        for (param, shape) in ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter())
+            .zip(shapes.iter())
+        {
+            if let RetainedParamType::Variable(name) = param {
+                if ov.type_param_names.contains(name) {
+                    vars.push((*name, shape.clone()));
+                }
+            }
+        }
+        vars
+    }
+
+    /// The reference's `arg_binding_permitted?` for an inherited class-object
+    /// method (`rbs_dispatch.rb`).
+    ///
+    /// A class the RBS environment does not know — including `class Foo <
+    /// String` — is retried through `try_user_class_fallback` with `scope:
+    /// nil, call_node: nil`, so the presence gate declines binding before the
+    /// discovery probes. An RBS-known receiver (bundled or project `sig/`)
+    /// keeps the direct dispatch; binding then declines for a top-level def
+    /// or a discovered singleton method on that class. `discovered_method?`
+    /// is a direct-owner read and the call-site kind is `:singleton` (the
+    /// receiver is a class object), so an instance `def` or a def on a
+    /// different class does not decline.
+    fn class_object_arg_binding_permitted(&self, class_name: &str, method: &str) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        // `rbs_class_known?`: qualified registry, or a genuine top-level decl.
+        // `knows_class` would treat a short-key collision (`class Status` vs
+        // `Process::Status`) as known and bind.
+        let known = self.index.knows_qualified_class(key)
+            || (!key.contains("::") && self.index.knows_toplevel_class(key));
+        known && self.arg_binding_permitted(key, method, DefKind::Singleton)
+    }
+
     /// Resolve an inherited base-instance method on a class/module object
     /// (`Class` -> `Module` -> `Object` -> `Kernel` -> `BasicObject`, or
     /// `Module` -> `Object` -> ... for a module object) through the ordinary
@@ -2716,10 +2869,21 @@ impl<'i> Typer<'i> {
             arg_classes,
             arg_shapes,
         )?;
+        // A single method-level type variable (`[T] (T) -> Array[T]`) binds
+        // to the argument's shape when `arg_binding_permitted?` allows it, so
+        // `Integer.zlist(1)` is `Array[1]` rather than `Array[Dynamic[top]]`
+        // (rigor-rs#1395). A source-only receiver does not bind. Multi-overload
+        // returns are not rewritten.
+        let type_vars = self.class_object_method_type_vars(
+            class_name,
+            method,
+            receiver_is_module,
+            arg_shapes,
+        );
         match self.intern_method_return_shape_for_receiver(
             &shape,
             interner,
-            &[],
+            &type_vars,
             class_name,
             class_id,
             true,
@@ -2791,6 +2955,7 @@ impl<'i> Typer<'i> {
         site: rigor_parse::Span,
         receiver_class: &str,
         method: &str,
+        source_only: bool,
     ) -> bool {
         if !self.file_has_using_or_refine(ast) {
             return false;
@@ -2809,7 +2974,8 @@ impl<'i> Typer<'i> {
         // `refine(Class)` must not silence a module object's `name`
         // (rigor-rs#467 review).
         let recv_is_module: bool = self.index.is_module(receiver_class)
-            || self.index.is_qualified_module(receiver_class);
+            || self.index.is_qualified_module(receiver_class)
+            || self.source.project_declares_module(receiver_class) == Some(true);
         for (_, n) in ast.iter() {
             let Node::Call {
                 receiver: None,
@@ -2855,14 +3021,25 @@ impl<'i> Typer<'i> {
                 }
                 match row.target.as_deref() {
                     None => return true,
+                    // A source-only class object's own name is not on its
+                    // singleton lookup (`refine Foo` does not replace
+                    // `Class#inspect`). Known singletons keep the exact match.
                     Some(t)
-                        if t.strip_prefix("::").unwrap_or(t)
-                            == receiver_class.strip_prefix("::").unwrap_or(receiver_class) =>
+                        if !source_only
+                            && t.strip_prefix("::").unwrap_or(t)
+                                == receiver_class
+                                    .strip_prefix("::")
+                                    .unwrap_or(receiver_class) =>
                     {
                         return true
                     }
+                    // `Module#inspect` sits on the class-object walk, so a
+                    // refinement of it wins. `Object` / `Kernel` /
+                    // `BasicObject` do not win over `Class#inspect` on a
+                    // source-only class (the reference keeps `String`).
                     Some(t)
-                        if ["Object", "Module", "Kernel", "BasicObject"].contains(&t) =>
+                        if ["Object", "Module", "Kernel", "BasicObject"].contains(&t)
+                            && !(source_only && t != "Module") =>
                     {
                         return true
                     }
