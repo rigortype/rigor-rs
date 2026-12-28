@@ -193,5 +193,8 @@ fn resolvable_aliases_and_singleton_only_mention_stay_buildable() {
     // so the parameter-side undefined-class gate does not decline it.
     assert!(idx.knows_class("MissingAlias"));
     assert!(idx.knows_qualified_class("MissingAlias"));
+    assert!(!idx.knows_declared_class("MissingAlias"));
+    assert!(!idx.knows_declared_qualified_class("MissingAlias"));
+    assert!(idx.knows_declared_class("Good"));
     let _ = std::fs::remove_dir_all(&dir);
 }

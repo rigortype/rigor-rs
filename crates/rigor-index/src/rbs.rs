@@ -2843,6 +2843,15 @@ impl CoreData {
             || self.failed_class_aliases.contains(class_name)
     }
 
+    /// Whether `class_name` has a declared class/module entry in the index.
+    /// Unlike [`Self::knows_class`], this excludes class/module-alias names
+    /// whose normalisation failed: such a name counts as RBS class-known for
+    /// the parameter-side gate (`env.class_decls ∪ env.class_alias_decls`), but
+    /// it is not a declared refinement module/class.
+    pub fn knows_declared_class(&self, class_name: &str) -> bool {
+        class_name.len() <= self.max_class_key_len && self.classes.contains_key(class_name)
+    }
+
 
     /// Whether `class_name` was declared at GENUINE top level (empty namespace)
     /// in at least one RBS declaration. Conservative companion to
@@ -2865,6 +2874,12 @@ impl CoreData {
     pub fn knows_qualified_class(&self, qname: &str) -> bool {
         (qname.len() <= self.max_qualified_key_len && self.qualified.contains_key(qname))
             || self.failed_class_aliases.contains(qname)
+    }
+
+    /// The qualified twin of [`Self::knows_declared_class`]: declared
+    /// class/module entries only, excluding unnormalisable alias names.
+    pub fn knows_declared_qualified_class(&self, qname: &str) -> bool {
+        qname.len() <= self.max_qualified_key_len && self.qualified.contains_key(qname)
     }
 
     /// ADR-0042 Slice 1: resolve a bare short name to its qualified key, but
