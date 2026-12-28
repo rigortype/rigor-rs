@@ -65,7 +65,7 @@ fn alias_cycle_stands_down_class_both_sides_and_keeps_sibling() {
         None
     );
     assert!(
-        idx.definition_build_facts().failures.get("Multi").is_none(),
+        !idx.definition_build_facts().failures.contains_key("Multi"),
         "the coverage warning row stays out of this slice"
     );
     // Same-file sibling stays buildable and witnesses absence.
