@@ -9,6 +9,13 @@ use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
 use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
 
+/// The index's private `overload_arity_admits`, copied so finding 4 can
+/// admit a call without a new public API on the owned RBS module.
+fn overload_arity_admits(ov: &OverloadSignature, n: usize) -> bool {
+    let min = ov.required_positionals.len() + usize::from(ov.has_trailing_positionals);
+    n >= min && (ov.has_rest_positionals || n <= min + ov.optional_positionals.len())
+}
+
 impl<'i> Typer<'i> {
     /// Type a method call with a receiver, running the conservative head of the
     /// dispatch cascade (ADR-0023):
@@ -1440,12 +1447,46 @@ impl<'i> Typer<'i> {
                             return rigor_types::Algebra::join(interner, nominal, interner.nil());
                         }
                         if !nilable {
+                            // rigor-rs#1391 finding 4. Project-sig instances
+                            // are source-range ids, so `dispatch_class_name`
+                            // never enters tier 3. The flat slot here erased
+                            // `Box[String]` to `Box`. A single admitting
+                            // overload keeps the arguments. A nilable return
+                            // already declined above.
+                            if let Some(ty) = self.project_sig_generic_instance_return(
+                                &src_name,
+                                method,
+                                args,
+                                args_plain_positional,
+                                args_static_kwhash_tail,
+                                args_unknown_correspondence,
+                                interner,
+                            ) {
+                                return ty;
+                            }
                             return nominal;
                         }
                     }
                     if nilable {
                         return interner.untyped();
                     }
+                } else if let Some(ty) = self.project_sig_disagreeing_instance_return(
+                    &src_name,
+                    method,
+                    ast,
+                    args,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    args_unknown_correspondence,
+                    env,
+                    interner,
+                    recv_ty,
+                ) {
+                    // Flat slot missed (heads disagree). Select from argument
+                    // shapes. Does not run when the generic-return arm above
+                    // answered: `RbsConcreteReturn::Class` cannot carry type
+                    // arguments.
+                    return ty;
                 }
             }
             // Upstream v0.4.1 (#1594): a call reached through an ancestry the
@@ -2453,6 +2494,157 @@ impl<'i> Typer<'i> {
         )
     }
 
+    /// rigor-rs#1391 finding 4, hole 1. A project-`sig/` instance method
+    /// the receiver's class itself declares, with exactly one overload that
+    /// admits this block-free plain-positional call, whose return is a
+    /// non-nilable `ClassInstance` with type arguments (`Mk#bs: () ->
+    /// Box[String]`). The flat slot already collapsed that to the bare head.
+    /// Intern the shape. `None` leaves the bare nominal in place.
+    ///
+    /// Gates run before [`CoreIndex::qualified_method_overloads`]. These
+    /// receivers are source-range ids (`Mk.new`), so they never enter tier 3;
+    /// the call site is the tier-4b project-sig return. The same gates keep a
+    /// core `String` / `Array` / `Integer` call, and a method the file also
+    /// `def`s, off the overload walk.
+    #[allow(clippy::too_many_arguments)]
+    fn project_sig_generic_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let ov = self.project_sig_single_admitting_overload(
+            class_name,
+            method,
+            args.len(),
+            args_plain_positional,
+            args_static_kwhash_tail,
+            args_unknown_correspondence,
+        )?;
+        match &ov.return_shape {
+            RbsConstantShape::ClassInstance(_, type_args) if !type_args.is_empty() => self
+                .intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false),
+            _ => None,
+        }
+    }
+
+    /// rigor-rs#1391 finding 4, hole 2. The flat return slot missed because
+    /// the overloads disagree (`Foo#b2: (Box[Integer]) -> nil |
+    /// (Box[String]) -> Integer`). Feed the call's argument shapes to the
+    /// concrete-return selector the source-named and singleton arms already
+    /// use. `None` leaves the existing decline (`Dynamic`).
+    #[allow(clippy::too_many_arguments)]
+    fn project_sig_disagreeing_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+        recv_ty: TypeId,
+    ) -> Option<TypeId> {
+        if !self.project_sig_instance_return_args_gated(
+            class_name,
+            method,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            args_unknown_correspondence,
+        ) {
+            return None;
+        }
+        let arg_classes = self.rbs_arg_classes(ast, args, env, interner);
+        let arg_shapes = self.rbs_arg_shapes(ast, args, env, interner);
+        let arg_refs: Option<Vec<&str>> = arg_classes
+            .as_ref()
+            .map(|v| v.iter().map(String::as_str).collect());
+        let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
+            Type::Nominal { args, .. } if !args.is_empty() => args
+                .iter()
+                .map(|&a| self.rbs_shape_for_type(a, interner))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let arg_binding_permitted =
+            self.arg_binding_permitted(class_name, method, DefKind::Instance);
+        let ret = self
+            .index
+            .concrete_instance_return_for_call_with_receiver_args_and_binding(
+                class_name,
+                method,
+                Some(args.len()),
+                false,
+                arg_refs.as_deref(),
+                arg_shapes.as_deref(),
+                &receiver_type_args,
+                arg_binding_permitted,
+            )?;
+        Some(self.intern_rbs_concrete_return(ret, interner))
+    }
+
+    /// The one overload that admits a block-free plain-positional call, when
+    /// the method is an own project-`sig/` instance declaration and no other
+    /// overload admits. A multi-overload method (`b2`) is `None` so it goes
+    /// through the concrete-return selector instead of the first overload's
+    /// shape.
+    fn project_sig_single_admitting_overload(
+        &self,
+        class_name: &str,
+        method: &str,
+        argc: usize,
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+    ) -> Option<OverloadSignature> {
+        if !self.project_sig_instance_return_args_gated(
+            class_name,
+            method,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            args_unknown_correspondence,
+        ) {
+            return None;
+        }
+        let overloads = self.index.qualified_method_overloads(class_name, method)?;
+        let mut admitted = overloads.into_iter().filter(|ov| {
+            !ov.block_required
+                && !ov.has_required_keywords
+                && overload_arity_admits(ov, argc)
+        });
+        let ov = admitted.next()?;
+        if admitted.next().is_some() {
+            return None;
+        }
+        Some(ov)
+    }
+
+    /// Shared fence for finding 4. Both index checks run before any overload
+    /// walk. A method the project also `def`s in Ruby is left to tier 4b.
+    fn project_sig_instance_return_args_gated(
+        &self,
+        class_name: &str,
+        method: &str,
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+    ) -> bool {
+        args_plain_positional
+            && !args_static_kwhash_tail
+            && !args_unknown_correspondence
+            && self.index.is_qualified_project_sig_class(class_name)
+            && self.index.instance_declared_own(class_name, method)
+            && !self
+                .source
+                .project_declares_method(self.file_key, class_name, method)
+    }
+
     /// The reference's `arg_binding_permitted?` gate (rigor-rs#1372): binding
     /// method type variables from argument positions is declined when a
     /// project top-level def or a project definition of the method on the
@@ -2651,6 +2843,22 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// The `'static` spelling of a project-`sig/` class the source registry
+    /// named. Source-range ids are not in [`CoreIndex::class_name_for_id`],
+    /// and [`RbsConstantShape::ClassInstance`] needs the index's interned key
+    /// so overload selection can see `Box[String]` rather than `Unknown`.
+    fn static_project_class_name(&self, name: &str) -> Option<&'static str> {
+        if !self.index.is_qualified_project_sig_class(name)
+            && !self.index.is_project_sig_class(name)
+        {
+            return None;
+        }
+        self.index
+            .project_sig_declared_names()
+            .into_iter()
+            .find(|n| *n == name)
+    }
+
     /// Convert an interned receiver type argument into the retained shape the
     /// index's RBS translator reads (`Box[top]` ⇒ `T = top`).
     pub(crate) fn rbs_shape_for_type(
@@ -2663,15 +2871,22 @@ impl<'i> Typer<'i> {
             Type::Bottom => RbsConstantShape::Bot,
             Type::Constant(Scalar::Nil) => RbsConstantShape::Nil,
             Type::Constant(scalar) => RbsConstantShape::Literal(scalar.clone()),
-            Type::Nominal { class, args } => match self.index.class_name_for_id(*class) {
-                Some(name) => RbsConstantShape::ClassInstance(
-                    name,
-                    args.iter()
-                        .map(|&a| self.rbs_shape_for_type(a, interner))
-                        .collect(),
-                ),
-                None => RbsConstantShape::Unknown,
-            },
+            Type::Nominal { class, args } => {
+                let name = self.index.class_name_for_id(*class).or_else(|| {
+                    self.source
+                        .class_name_for_id(*class)
+                        .and_then(|n| self.static_project_class_name(n))
+                });
+                match name {
+                    Some(name) => RbsConstantShape::ClassInstance(
+                        name,
+                        args.iter()
+                            .map(|&a| self.rbs_shape_for_type(a, interner))
+                            .collect(),
+                    ),
+                    None => RbsConstantShape::Unknown,
+                }
+            }
             Type::Singleton(class) => self
                 .index
                 .class_name_for_id(*class)
