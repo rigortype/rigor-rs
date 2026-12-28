@@ -20535,6 +20535,11 @@ mod structural_failure_tests;
 #[cfg(test)]
 mod definition_build_fp_tests;
 
+/// rigor-rs#854: a project class whose instance member names a class/module
+/// alias that cannot normalise fails its RBS definition build.
+#[cfg(test)]
+mod class_alias_cycle_tests;
+
 /// Issue #168: project `sig/` `use` directives, the `resolve-type-names`
 /// magic comment, and missing-referenced-type stubs — the acceptance rows a
 /// hand-built project probes.
