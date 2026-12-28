@@ -1417,8 +1417,7 @@ fn refine_body_names(ast: &LoweredAst, body: &[NodeId]) -> (Vec<String>, bool) {
                             }
                         }
                         "private" | "public" | "protected" | "module_function"
-                        | "private_class_method" | "public_class_method" | "target"
-                        | "using" | "namespace" => {}
+                        | "target" | "using" | "namespace" => {}
                         "main" | "refinement" => {
                             incomplete = true;
                         }
