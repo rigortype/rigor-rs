@@ -249,17 +249,30 @@ impl SourceIndex {
         // receiver has no project chain (`instance_chain` answers None),
         // so the core side falls back to the RBS declaration's own owner
         // (`declaring_ancestor`, the `declared_on_class?` arm of the
-        // reference's `RefinedDispatch.defines?`) — the walk below then
-        // sees a refined level at or before it (`refine(Comparable){
-        // def clamp}` + `1.clamp` declines; `refine(String){def center}`
-        // + `"x".center` declines at the definer itself).
-        let definer = self
-            .settled_definer(core, class, method, false, false, |n| {
-                self.override_classes.get(n).is_some_and(|e| {
-                    e.methods.contains(method) || e.method_visibilities.contains_key(method)
-                })
+        // reference's `RefinedDispatch.defines?`). Core RBS is not proof:
+        // the owner is the first definer only when the offline CRuby
+        // catalogue proves the method on it (`CRubyDefiners.defines?`), and
+        // an unproven owner declines without walking on to a later
+        // ancestor (`Integer#quo`, `File#to_path`). The walk below then
+        // sees a refined level at or before the proven definer
+        // (`refine(Comparable){def clamp}` + `1.clamp` declines;
+        // `refine(Object){def center}` + `"x".center` still fires).
+        let definer = match self.settled_definer(core, class, method, false, false, |n| {
+            self.override_classes.get(n).is_some_and(|e| {
+                e.methods.contains(method) || e.method_visibilities.contains_key(method)
             })
-            .or_else(|| core.declaring_ancestor(class, method).map(str::to_string));
+        }) {
+            Some(d) => Some(d),
+            None => match core.declaring_ancestor(class, method) {
+                Some(owner) => {
+                    if !super::cruby_definers::defines(owner, method) {
+                        return false;
+                    }
+                    Some(owner.to_string())
+                }
+                None => None,
+            },
+        };
         match &definer {
             Some(d) => {
                 let Some(pos) = levels.iter().position(|l| l == d) else {
