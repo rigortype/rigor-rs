@@ -51,6 +51,8 @@
 use std::collections::VecDeque;
 use std::process::ExitCode;
 
+use crate::cli_text::{CliText, RawText};
+
 // ---------------------------------------------------------------------------
 // Switch tables
 // ---------------------------------------------------------------------------
@@ -149,7 +151,7 @@ impl Switch {
 /// A converted option argument.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    Str(String),
+    Str(CliText),
     Int(i64),
     Float(f64),
 }
@@ -159,8 +161,15 @@ impl Value {
     /// the raw token otherwise).
     pub fn as_str(&self) -> &str {
         match self {
-            Value::Str(s) => s,
+            Value::Str(s) => s.as_str(),
             _ => "",
+        }
+    }
+    /// The raw argument text (bytes preserved) for the `Str` arm.
+    pub fn as_cli_text(&self) -> Option<&CliText> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
         }
     }
     pub fn as_int(&self) -> i64 {
@@ -192,7 +201,7 @@ pub enum Item {
     Opt { key: &'static str, negated: bool, value: Option<Value> },
     /// A non-option argument — or everything after `--` / after the first
     /// non-option under `POSIXLY_CORRECT`.
-    Positional(String),
+    Positional(CliText),
 }
 
 /// The parse outcome: either the classified argv, or an immediate exit — a
@@ -202,7 +211,7 @@ pub enum Parsed {
     Items(Vec<Item>),
     /// Print `stdout` to stdout and `stderr` to stderr, exit `code` — the
     /// `puts`/`warn`/`abort` result the upstream command never returns from.
-    Exit { stdout: String, stderr: String, code: u8 },
+    Exit { stdout: RawText, stderr: RawText, code: u8 },
 }
 
 impl Parsed {
@@ -212,10 +221,10 @@ impl Parsed {
             Parsed::Items(items) => Ok(items),
             Parsed::Exit { stdout, stderr, code } => {
                 if !stdout.is_empty() {
-                    print!("{stdout}");
+                    stdout.write_stdout();
                 }
                 if !stderr.is_empty() {
-                    eprint!("{stderr}");
+                    stderr.write_stderr();
                 }
                 Err(ExitCode::from(code))
             }
@@ -229,10 +238,10 @@ impl Parsed {
             Parsed::Items(items) => Ok(items),
             Parsed::Exit { stdout, stderr, code } => {
                 if !stdout.is_empty() {
-                    print!("{stdout}");
+                    stdout.write_stdout();
                 }
                 if !stderr.is_empty() {
-                    eprint!("{stderr}");
+                    stderr.write_stderr();
                 }
                 if code == 64 {
                     // `puts`: no second newline after a heredoc USAGE.
@@ -259,16 +268,11 @@ const OFFICIOUS: &[&str] = &["help", "*-completion-bash", "*-completion-zsh", "v
 /// The process arguments as text, `$0` first — never a panic (ADR-0016).
 /// `std::env::args()` panics on an argument that is not valid Unicode
 /// (`rigor check $'\xff.rb'` exited 101). Upstream #3483's `CLI#argv_text`
-/// reads a UTF-8-valid argument as UTF-8 and keeps any other as bytes; the
-/// port's option parser and path handling are `String`-typed, so an invalid
-/// argument is read lossily here (each bad sequence is U+FFFD). The exit
-/// codes then follow the reference (a missing file, `invalid argument:`);
-/// the echoed name differs by those bytes, and a file whose name is not
-/// UTF-8 is not found (rigor-rs follow-up to #3483).
-pub fn argv_text() -> Vec<String> {
-    std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
+/// reads a UTF-8-valid argument as UTF-8 and keeps any other as bytes;
+/// [`CliText`] keeps the original `OsString` bytes alongside a lossy view, so
+/// the byte-echoing writers see the raw name.
+pub fn argv_text() -> Vec<CliText> {
+    std::env::args_os().map(CliText::from_os).collect()
 }
 
 /// `program_name` — `File.basename($0)` without an extension.
@@ -277,7 +281,9 @@ fn program_name() -> String {
         .into_iter()
         .next()
         .and_then(|a| {
-            std::path::Path::new(&a).file_stem().map(|s| s.to_string_lossy().into_owned())
+            std::path::Path::new(a.as_os_str())
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "rigor".to_string())
@@ -400,12 +406,19 @@ impl OptParser {
     /// `parser.parse!(argv)` — `order!` when `POSIXLY_CORRECT` is present
     /// (even empty), `permute!` otherwise.
     pub fn parse(&self, argv: &[String]) -> Parsed {
+        let args: Vec<CliText> = argv.iter().map(|s| CliText::from_string(s.clone())).collect();
+        self.parse_cli(&args)
+    }
+
+    /// `parser.parse!(argv)` over byte-preserving arguments (the `check`
+    /// path; upstream #3483).
+    pub fn parse_cli(&self, argv: &[CliText]) -> Parsed {
         self.parse_mode(argv, std::env::var_os("POSIXLY_CORRECT").is_some())
     }
 
     /// `parser.order!(argv)` — stops at the first positional regardless of
     /// `POSIXLY_CORRECT` (reference `rigor help`'s `parse_help_options`).
-    pub fn parse_order(&self, argv: &[String]) -> Parsed {
+    pub fn parse_order_cli(&self, argv: &[CliText]) -> Parsed {
         self.parse_mode(argv, true)
     }
 
@@ -414,27 +427,27 @@ impl OptParser {
         self.help_text()
     }
 
-    fn parse_mode(&self, argv: &[String], posix: bool) -> Parsed {
-        let mut rest: VecDeque<String> = argv.iter().cloned().collect();
+    fn parse_mode(&self, argv: &[CliText], posix: bool) -> Parsed {
+        let mut rest: VecDeque<CliText> = argv.iter().cloned().collect();
         let mut items: Vec<Item> = Vec::new();
-        let mut nonopts: Vec<String> = Vec::new();
+        let mut nonopts: Vec<CliText> = Vec::new();
 
         while let Some(tok) = rest.pop_front() {
-            if let Some(stripped) = tok.strip_prefix("--") {
+            if let Some(stripped) = tok.strip_prefix_bytes(b"--") {
                 // Long option: /\A--([^=]*)(?:=(.*))?/m
-                let (name_raw, eq) = match stripped.find('=') {
-                    Some(p) => (&stripped[..p], Some(stripped[p + 1..].to_string())),
+                let (name_raw, eq) = match stripped.split_once_byte(b'=') {
+                    Some((n, v)) => (n, Some(v)),
                     None => (stripped, None),
                 };
                 // `opt.tr!('_', '-')` — underscores in the NAME become dashes.
-                let name = name_raw.replace('_', "-");
+                let name = name_raw.as_str().replace('_', "-");
                 let resolved = match self.complete(&name, true) {
                     Lookup::Found(r) => r,
                     Lookup::Invalid => {
-                        return self.err(&format!("invalid option: {tok}"), Some(&name))
+                        return self.err_token("invalid option: ", &tok, Some(&name))
                     }
                     Lookup::Ambiguous => {
-                        return self.err(&format!("ambiguous option: {tok}"), Some(&name))
+                        return self.err_token("ambiguous option: ", &tok, Some(&name))
                     }
                 };
                 match resolved {
@@ -442,17 +455,17 @@ impl OptParser {
                         // `--` (a `=x` tail is a NoArgument's needless-argument
                         // error first).
                         if eq.is_some() {
-                            return self.err(&format!("needless argument: {tok}"), None);
+                            return self.err_token("needless argument: ", &tok, None);
                         }
                         break;
                     }
                     Resolved::Help => {
                         if eq.is_some() {
-                            return self.err(&format!("needless argument: {tok}"), None);
+                            return self.err_token("needless argument: ", &tok, None);
                         }
                         return Parsed::Exit {
-                            stdout: self.help_text(),
-                            stderr: String::new(),
+                            stdout: RawText::from(self.help_text()),
+                            stderr: RawText::new(),
                             code: 0,
                         };
                     }
@@ -460,13 +473,20 @@ impl OptParser {
                         // OptionalArgument — a `=PKG` value names the package.
                         let msg = match eq {
                             Some(pkg) => {
-                                format!("{}: no version found in package {pkg}", program_name())
+                                let mut m = RawText::from(format!(
+                                    "{}: no version found in package ",
+                                    program_name()
+                                ));
+                                m.push_cli(&pkg);
+                                m
                             }
-                            None => format!("{}: version unknown", program_name()),
+                            None => RawText::from(format!("{}: version unknown", program_name())),
                         };
+                        let mut stderr = msg;
+                        stderr.push_str("\n");
                         return Parsed::Exit {
-                            stdout: String::new(),
-                            stderr: msg + "\n",
+                            stdout: RawText::new(),
+                            stderr,
                             code: 1,
                         };
                     }
@@ -477,33 +497,39 @@ impl OptParser {
                             None => match rest.pop_front() {
                                 Some(w) => w,
                                 None => {
-                                    return self
-                                        .err(&format!("missing argument: {tok}"), None)
+                                    return self.err_token("missing argument: ", &tok, None)
                                 }
                             },
                         };
-                        let mut out = String::new();
-                        for c in self.candidates(&word) {
+                        let mut out = RawText::new();
+                        for c in self.candidates(word.as_str()) {
                             out.push_str(&c);
-                            out.push('\n');
+                            out.push_str("\n");
                         }
                         if out.is_empty() {
                             // `puts []` emits a lone newline.
-                            out.push('\n');
+                            out.push_str("\n");
                         }
-                        return Parsed::Exit { stdout: out, stderr: String::new(), code: 0 };
+                        return Parsed::Exit {
+                            stdout: out,
+                            stderr: RawText::new(),
+                            code: 0,
+                        };
                     }
                     Resolved::CompletionZsh => {
-                        let out = self.compsys_text(eq.as_deref());
-                        return Parsed::Exit { stdout: out, stderr: String::new(), code: 0 };
+                        let out = self.compsys_text(eq.as_ref().map(CliText::as_str));
+                        return Parsed::Exit {
+                            stdout: RawText::from(out),
+                            stderr: RawText::new(),
+                            code: 0,
+                        };
                     }
                     Resolved::Switch(idx, negated) => {
                         let sw = &self.switches[idx];
                         match sw.style {
                             ArgStyle::Flag => {
                                 if eq.is_some() {
-                                    return self
-                                        .err(&format!("needless argument: {tok}"), None);
+                                    return self.err_token("needless argument: ", &tok, None);
                                 }
                                 items.push(Item::Opt { key: sw.key, negated, value: None });
                             }
@@ -513,10 +539,8 @@ impl OptParser {
                                     None => match rest.pop_front() {
                                         Some(v) => (v, false),
                                         None => {
-                                            return self.err(
-                                                &format!("missing argument: {tok}"),
-                                                None,
-                                            )
+                                            return self
+                                                .err_token("missing argument: ", &tok, None)
                                         }
                                     },
                                 };
@@ -527,7 +551,8 @@ impl OptParser {
                                         value: Some(val),
                                     }),
                                     Err(e) => {
-                                        return self.err(&value_error(e, &tok, via_eq, &v), None)
+                                        return self
+                                            .err_raw(value_error(e, &tok, via_eq, &v), None)
                                     }
                                 }
                             }
@@ -539,7 +564,8 @@ impl OptParser {
                                         value: Some(val),
                                     }),
                                     Err(e) => {
-                                        return self.err(&value_error(e, &tok, true, &v), None)
+                                        return self
+                                            .err_raw(value_error(e, &tok, true, &v), None)
                                     }
                                 },
                                 None => items.push(Item::Opt {
@@ -551,7 +577,7 @@ impl OptParser {
                         }
                     }
                 }
-            } else if tok.starts_with('-') && tok.len() > 1 {
+            } else if tok.as_str().starts_with('-') && tok.as_str().len() > 1 {
                 // Short option: /\A-(.)((=).*|.+)?/m — no command declares
                 // short options, so `search`/`complete(:short)` always miss
                 // and the fall-through `complete(:long, opt)` (icase FALSE)
@@ -561,17 +587,18 @@ impl OptParser {
                 // token — and on `-x` alone `eq ||= !rest` makes the error
                 // block raise (so `-h` is needless-argument-fatal under `=`,
                 // and a bare `-f` fires `--format` consuming the next token).
-                let opt = tok[1..].chars().next().unwrap().to_string();
-                let rest_str = &tok[1 + opt.len()..];
+                let tok_s = tok.as_str();
+                let opt = tok_s[1..].chars().next().unwrap().to_string();
+                let rest_str = &tok_s[1 + opt.len()..];
                 let has_rest = !rest_str.is_empty();
                 let eq = !has_rest || rest_str.starts_with('=');
                 let resolved = match self.complete(&opt, false) {
                     Lookup::Found(r) => r,
                     Lookup::Invalid => {
-                        return self.err(&format!("invalid option: {tok}"), Some(&opt))
+                        return self.err_token("invalid option: ", &tok, Some(&opt))
                     }
                     Lookup::Ambiguous => {
-                        return self.err(&format!("ambiguous option: {tok}"), Some(&opt))
+                        return self.err_token("ambiguous option: ", &tok, Some(&opt))
                     }
                 };
                 let (key, negated, style, kind) = match resolved {
@@ -595,8 +622,12 @@ impl OptParser {
                 // `sw.parse(val, argv)` where `val` is the raw remainder
                 // (INCLUDING the '=' for `-f=x` — the CompletingHash lookup
                 // then misses, producing `invalid argument:`).
-                let val: Option<&str> = if has_rest { Some(rest_str) } else { None };
-                let mut leftover: Option<String> = None;
+                let val: Option<CliText> = if has_rest {
+                    Some(CliText::from_bytes(&tok.bytes()[1 + opt.len()..]))
+                } else {
+                    None
+                };
+                let mut leftover: Option<CliText> = None;
                 let fired: Option<Option<Value>>;
                 match style {
                     ArgStyle::Flag => {
@@ -605,10 +636,9 @@ impl OptParser {
                         // a parse leftover re-queued below.
                         if let Some(v) = val {
                             if eq {
-                                return self
-                                    .err(&format!("needless argument: {tok}"), None);
+                                return self.err_token("needless argument: ", &tok, None);
                             }
-                            leftover = Some(v.to_string());
+                            leftover = Some(v);
                         }
                         fired = Some(None);
                     }
@@ -616,78 +646,89 @@ impl OptParser {
                         // `unless arg` → shift argv; empty argv →
                         // MissingArgument (`set_option(arg, len>2)` — the
                         // one-token message either way).
-                        let v: String = match val {
-                            Some(v) => v.to_string(),
+                        let shifted = val.is_none();
+                        let v: CliText = match val {
+                            Some(v) => v,
                             None => match rest.pop_front() {
                                 Some(v) => v,
                                 None => {
-                                    return self
-                                        .err(&format!("missing argument: {tok}"), None)
+                                    return self.err_token("missing argument: ", &tok, None)
                                 }
                             },
                         };
                         match convert(kind, &v) {
                             Ok(cv) => fired = Some(Some(cv)),
                             Err(e) => {
-                                return self.err(
-                                    &short_value_error(e, &tok, val.is_none(), &v),
+                                return self.err_raw(
+                                    short_value_error(e, &tok, shifted, &v),
                                     None,
                                 )
                             }
                         }
                     }
-                    ArgStyle::Optional => {
-                        match val {
-                            Some(v) => match convert(kind, v) {
+                    ArgStyle::Optional => match val {
+                        Some(v) => {
+                            let shifted = false;
+                            match convert(kind, &v) {
                                 Ok(cv) => fired = Some(Some(cv)),
                                 Err(e) => {
-                                    return self
-                                        .err(&short_value_error(e, &tok, false, v), None)
+                                    return self.err_raw(
+                                        short_value_error(e, &tok, shifted, &v),
+                                        None,
+                                    )
                                 }
-                            },
-                            None => fired = Some(None),
+                            }
                         }
-                    }
+                        None => fired = Some(None),
+                    },
                 }
                 // Fire the switch — officious ones exit like the long branch.
                 match key {
                     "@help" => {
                         return Parsed::Exit {
-                            stdout: self.help_text(),
-                            stderr: String::new(),
+                            stdout: RawText::from(self.help_text()),
+                            stderr: RawText::new(),
                             code: 0,
                         }
                     }
                     "@version" => {
-                        let msg = match &fired {
-                            Some(Some(Value::Str(pkg))) => format!(
-                                "{}: no version found in package {pkg}",
+                        let stderr = match &fired {
+                            Some(Some(Value::Str(pkg))) => {
+                                let mut m = RawText::from(format!(
+                                    "{}: no version found in package ",
+                                    program_name()
+                                ));
+                                m.push_cli(pkg);
+                                m.push_str("\n");
+                                m
+                            }
+                            _ => RawText::from(format!(
+                                "{}: version unknown\n",
                                 program_name()
-                            ),
-                            _ => format!("{}: version unknown", program_name()),
+                            )),
                         };
                         return Parsed::Exit {
-                            stdout: String::new(),
-                            stderr: msg + "\n",
+                            stdout: RawText::new(),
+                            stderr,
                             code: 1,
                         };
                     }
                     "@comp-bash" => {
                         let word = match &fired {
-                            Some(Some(Value::Str(s))) => s.clone(),
+                            Some(Some(Value::Str(s))) => s.as_str().to_string(),
                             _ => String::new(),
                         };
-                        let mut out = String::new();
+                        let mut out = RawText::new();
                         for c in self.candidates(&word) {
                             out.push_str(&c);
-                            out.push('\n');
+                            out.push_str("\n");
                         }
                         if out.is_empty() {
-                            out.push('\n');
+                            out.push_str("\n");
                         }
                         return Parsed::Exit {
                             stdout: out,
-                            stderr: String::new(),
+                            stderr: RawText::new(),
                             code: 0,
                         };
                     }
@@ -698,8 +739,8 @@ impl OptParser {
                         };
                         let out = self.compsys_text(name);
                         return Parsed::Exit {
-                            stdout: out,
-                            stderr: String::new(),
+                            stdout: RawText::from(out),
+                            stderr: RawText::new(),
                             code: 0,
                         };
                     }
@@ -716,9 +757,12 @@ impl OptParser {
                     if !has_rest {
                         rest.push_front(lo);
                     } else {
-                        let pushed = format!("-{}", lo.trim_start_matches('-'));
-                        if pushed != "-" {
-                            rest.push_front(pushed);
+                        let trimmed = lo.as_str().trim_start_matches('-');
+                        if trimmed != "-" {
+                            let pushed = format!("-{trimmed}");
+                            if pushed != "-" {
+                                rest.push_front(CliText::from_string(pushed));
+                            }
                         }
                     }
                 }
@@ -742,17 +786,27 @@ impl OptParser {
 
     /// A `ParseError` surface: `reason: {args}` on stderr + the
     /// `did_you_mean` suggestion block for invalid/ambiguous OPTION lookups.
-    fn err(&self, msg: &str, suggest_for: Option<&str>) -> Parsed {
-        let mut stderr = format!("{msg}\n");
+    fn err_raw(&self, msg: RawText, suggest_for: Option<&str>) -> Parsed {
+        let mut stderr = msg;
+        stderr.push_str("\n");
         if let Some(opt) = suggest_for {
             let dict = self.dictionary();
             let corrections = spell_correct(&dict, opt);
             if !corrections.is_empty() {
-                stderr.push_str(&format!("Did you mean?  {}", corrections.join("\n               ")));
-                stderr.push('\n');
+                stderr.push_str(&format!(
+                    "Did you mean?  {}",
+                    corrections.join("\n               ")
+                ));
+                stderr.push_str("\n");
             }
         }
-        Parsed::Exit { stdout: String::new(), stderr, code: 64 }
+        Parsed::Exit { stdout: RawText::new(), stderr, code: 64 }
+    }
+
+    fn err_token(&self, prefix: &str, tok: &CliText, suggest_for: Option<&str>) -> Parsed {
+        let mut msg = RawText::from_str(prefix);
+        msg.push_cli(tok);
+        self.err_raw(msg, suggest_for)
     }
 
     // ---- rendering --------------------------------------------------
@@ -987,25 +1041,26 @@ pub enum ValueError {
 }
 
 /// Convert a switch value per its `accept` type.
-fn convert(kind: ValueKind, v: &str) -> Result<Value, ValueError> {
+fn convert(kind: ValueKind, v: &CliText) -> Result<Value, ValueError> {
+    let text = v.as_str();
     match kind {
-        ValueKind::Raw => Ok(Value::Str(v.to_string())),
+        ValueKind::Raw => Ok(Value::Str(v.clone())),
         ValueKind::Int => {
-            if !int_pattern(v) {
+            if !int_pattern(text) {
                 return Err(ValueError::Invalid);
             }
-            Ok(Value::Int(parse_ruby_int(v).unwrap_or(i64::MAX)))
+            Ok(Value::Int(parse_ruby_int(text).unwrap_or(i64::MAX)))
         }
         ValueKind::Float => {
-            if !float_pattern(v) {
+            if !float_pattern(text) {
                 return Err(ValueError::Invalid);
             }
-            let cleaned: String = v.chars().filter(|&c| c != '_').collect();
+            let cleaned: String = text.chars().filter(|&c| c != '_').collect();
             Ok(Value::Float(cleaned.parse::<f64>().unwrap_or(0.0)))
         }
         ValueKind::Exact(list) => {
-            if list.contains(&v) {
-                Ok(Value::Str(v.to_string()))
+            if list.contains(&text) {
+                Ok(Value::Str(v.clone()))
             } else {
                 Err(ValueError::Invalid)
             }
@@ -1013,15 +1068,15 @@ fn convert(kind: ValueKind, v: &str) -> Result<Value, ValueError> {
         ValueKind::Choice(list) => {
             // `CompletingHash#match`: exact fetch, else unique-prefix
             // completion (same subsumption rule as option names).
-            if list.contains(&v) {
-                return Ok(Value::Str(v.to_string()));
+            if list.contains(&text) {
+                return Ok(Value::Str(v.clone()));
             }
             let mut cands: Vec<&'static str> =
-                list.iter().copied().filter(|c| completion_match(v, c, false)).collect();
+                list.iter().copied().filter(|c| completion_match(text, c, false)).collect();
             cands.sort_by_key(|c| c.len());
             match cands.len() {
                 0 => Err(ValueError::Invalid),
-                1 => Ok(Value::Str(cands[0].to_string())),
+                1 => Ok(Value::Str(CliText::from_str(cands[0]))),
                 _ => {
                     let mut canon = cands[0];
                     for &c in &cands[1..] {
@@ -1031,7 +1086,7 @@ fn convert(kind: ValueKind, v: &str) -> Result<Value, ValueError> {
                             return Err(ValueError::Ambiguous);
                         }
                     }
-                    Ok(Value::Str(canon.to_string()))
+                    Ok(Value::Str(CliText::from_str(canon)))
                 }
             }
         }
@@ -1042,31 +1097,42 @@ fn convert(kind: ValueKind, v: &str) -> Result<Value, ValueError> {
 /// the whole token back for the `=` form and unshifts the option token for
 /// the separate form, so the printed argument list is `--flag=v` vs
 /// `--flag v` respectively.
-fn value_error(kind: ValueError, token: &str, via_eq: bool, value: &str) -> String {
+fn value_error(kind: ValueError, token: &CliText, via_eq: bool, value: &CliText) -> RawText {
     let reason = match kind {
         ValueError::Invalid => "invalid argument",
         ValueError::Ambiguous => "ambiguous argument",
     };
-    if via_eq {
-        format!("{reason}: {token}")
-    } else {
-        format!("{reason}: {token} {value}")
+    let mut out = RawText::from_str(reason);
+    out.push_str(": ");
+    out.push_cli(token);
+    if !via_eq {
+        out.push_str(" ");
+        out.push_cli(value);
     }
+    out
 }
 
 /// Same for the short branch, where `set_option(arg, arg.length > 2)`:
 /// a multi-char token (`-fx`, `-f=x`, `-top`) shows whole; a bare `-f` whose
 /// value came from argv renders `-f <value>`.
-fn short_value_error(kind: ValueError, token: &str, shifted: bool, value: &str) -> String {
+fn short_value_error(
+    kind: ValueError,
+    token: &CliText,
+    shifted: bool,
+    value: &CliText,
+) -> RawText {
     let reason = match kind {
         ValueError::Invalid => "invalid argument",
         ValueError::Ambiguous => "ambiguous argument",
     };
+    let mut out = RawText::from_str(reason);
+    out.push_str(": ");
+    out.push_cli(token);
     if shifted {
-        format!("{reason}: {token} {value}")
-    } else {
-        format!("{reason}: {token}")
+        out.push_str(" ");
+        out.push_cli(value);
     }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,7 +1498,7 @@ mod tests {
         match P.parse(&argv("--stats=x")) {
             Parsed::Exit { stderr, code, .. } => {
                 assert_eq!(code, 64);
-                assert!(stderr.starts_with("needless argument: --stats=x"));
+                assert!(stderr.as_str_lossy().starts_with("needless argument: --stats=x"));
             }
             _ => panic!(),
         }
@@ -1443,7 +1509,7 @@ mod tests {
         match P.parse(&argv("--config")) {
             Parsed::Exit { stderr, code, .. } => {
                 assert_eq!(code, 64);
-                assert!(stderr.starts_with("missing argument: --config"));
+                assert!(stderr.as_str_lossy().starts_with("missing argument: --config"));
             }
             _ => panic!(),
         }

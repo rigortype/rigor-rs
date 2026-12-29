@@ -35,6 +35,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::cli_text::{CliText, RawText};
 use rigor_rules::SuppressSet;
 use serde::Deserialize;
 
@@ -422,7 +423,7 @@ fn ruby_inspect(v: &serde_yaml::Value) -> String {
         Value::Null => "nil".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => ruby_number_to_s(n),
-        Value::String(s) => format!("{s:?}"),
+        Value::String(s) => ruby_string_inspect(s),
         Value::Sequence(items) => {
             let inner: Vec<String> = items.iter().map(ruby_inspect).collect();
             format!("[{}]", inner.join(", "))
@@ -444,6 +445,38 @@ fn ruby_inspect(v: &serde_yaml::Value) -> String {
             }
         }
     }
+}
+
+/// Ruby `String#inspect` for the printable-ASCII config values this surfaces:
+/// Rust's `{:?}` is identical except that Ruby spells a NUL byte `\u0000`
+/// while Rust spells it `\0` (and a literal backslash-zero is `\\0` in both).
+fn ruby_string_inspect(s: &str) -> String {
+    let debug = format!("{s:?}");
+    let mut out = String::with_capacity(debug.len());
+    let mut chars = debug.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('\\') => {
+                out.push('\\');
+                out.push(chars.next().unwrap());
+            }
+            Some('0') => {
+                chars.next();
+                out.push_str("\\u0000");
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+                chars.next();
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// The shared serde adapter for every list-valued key: [`ruby_array`].
@@ -620,9 +653,11 @@ const DISCOVERY_ORDER: [&str; 2] = [".rigor.yml", ".rigor.dist.yml"];
 /// A `.rigor.yml` load failure the reference dies on (`Configuration.load`
 /// raising inside a CLI command): `code` is the exit status — `64`
 /// (`EXIT_USAGE`, the `rescue ConfigurationError` surface — bad YAML, a
-/// non-mapping document, an `includes:` miss or a cycle) or `1` (an
-/// uncaught `Errno`/`ArgumentError` upstream — a file that exists but
-/// cannot be read, an unknown `~user`). `message` is the `rigor:` line body.
+/// non-mapping document, an `includes:` miss/directory/unreadable, a YAML
+/// alias or disallowed class, a NUL key, a config path that is a directory or
+/// unreadable, a cycle) or `1` (an uncaught `ArgumentError`/`NoMethodError`/
+/// `TypeError` upstream, e.g. an unknown `~user` or a non-mapping coercion
+/// crash). `message` is the `rigor:` line body.
 #[derive(Debug)]
 pub struct LoadFailure {
     pub message: String,
@@ -688,6 +723,12 @@ impl Config {
             return ConfigRead::Absent(format!("no such file or directory — {}", path.display()));
         }
         let absolute = crate::conformance_gate::expand_path(path);
+        if path.is_dir() {
+            return ConfigRead::Fatal(usage_failure(format!(
+                "config path is a directory: {}",
+                absolute.display()
+            )));
+        }
         let mut includes_seen = false;
         let merged = match load_with_includes(
             &absolute,
@@ -771,6 +812,12 @@ impl Config {
         let path = match explicit {
             Some(p) => p.to_path_buf(),
             None => match Config::discover() {
+                Some(p) if p.is_dir() => {
+                    return Err(usage_failure(format!(
+                        "config path is a directory: {}",
+                        p.display()
+                    )))
+                }
                 Some(p) => p,
                 None => return Ok(Config::default()),
             },
@@ -2069,40 +2116,68 @@ fn prism_accepts_target(version: &str) -> bool {
 const PATH_KEYS: [&str; 3] = ["paths", "signature_paths", "pre_eval"];
 
 /// Read + parse `absolute` (already `File.absolute_path`'d) as a YAML document,
-/// or the [`LoadFailure`] the reference dies with: a read error is an uncaught
-/// `Errno` upstream (exit 1); a `Psych::SyntaxError` is re-rendered upstream
-/// as `<abs>:<line>:<col>: not valid YAML: <detail>` (exit 64); a document
-/// that is not a mapping — an empty file parses as `nil` which IS a mapping
-/// (`|| {}`) — is `config file must be a YAML mapping: <abs>` (exit 64).
+/// or the [`LoadFailure`] the reference dies with: `File.open`'s `EISDIR` /
+/// `EACCES` are the loader's `config path is a directory:` / `config file not
+/// readable:` usage errors (exit 64); a `Psych::SyntaxError` is re-rendered
+/// upstream as `<abs>:<line>:<col>: not valid YAML: <detail>` (exit 64); a
+/// document that is not a mapping — an empty file parses as `nil` which IS a
+/// mapping (`|| {}`) — is `config file must be a YAML mapping: <abs>` (exit 64).
 fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
-    let bytes = std::fs::read(absolute).map_err(|e| LoadFailure {
-        message: format!("cannot read config {}: {e}", absolute.display()),
-        code: 1,
+    let bytes = std::fs::read(absolute).map_err(|e| match e.kind() {
+        std::io::ErrorKind::IsADirectory => usage_failure(format!(
+            "config path is a directory: {}",
+            absolute.display()
+        )),
+        std::io::ErrorKind::PermissionDenied => usage_failure(format!(
+            "config file not readable: {}",
+            absolute.display()
+        )),
+        _ => LoadFailure {
+            message: format!("cannot read config {}: {e}", absolute.display()),
+            code: 1,
+        },
     })?;
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(e) => {
-            let bytes = e.as_bytes();
-            // A UTF-16 BOM makes the reference's `File.open(path, 'r:bom|utf-8')`
-            // raise `ASCII incompatible encoding needs binmode` — an uncaught
-            // ArgumentError (exit 1 + backtrace), not the SyntaxError surface.
-            if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+    // libyaml detects a UTF-16 BOM itself (`read_config_yaml` opens binmode
+    // and hands the raw IO to `YAML.safe_load`, #3473); the port decodes it
+    // to UTF-8 before its libyaml event pass. A BOM-less UTF-16 file stays
+    // on the UTF-8 path (its NUL bytes are a control-character YAML error).
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        match decode_utf16_bom(&bytes[2..], false) {
+            Ok(t) => t,
+            Err(detail) => {
                 return Err(LoadFailure {
-                    message: "ASCII incompatible encoding needs binmode".to_string(),
-                    code: 1,
+                    message: format!("{}:1:1: not valid YAML: {detail}", absolute.display()),
+                    code: 64,
+                })
+            }
+        }
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        match decode_utf16_bom(&bytes[2..], true) {
+            Ok(t) => t,
+            Err(detail) => {
+                return Err(LoadFailure {
+                    message: format!("{}:1:1: not valid YAML: {detail}", absolute.display()),
+                    code: 64,
+                })
+            }
+        }
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                let bytes = e.as_bytes();
+                // libyaml fails the whole read before the parser runs, so the mark
+                // never advances: Psych reports these at 1:1 regardless of where
+                // the bad byte sits (oracle: a `\xff` on line 3 prints `1:1`).
+                return Err(LoadFailure {
+                    message: format!(
+                        "{}:1:1: not valid YAML: {}",
+                        absolute.display(),
+                        utf8_error_detail(bytes, e.utf8_error().valid_up_to())
+                    ),
+                    code: 64,
                 });
             }
-            // libyaml fails the whole read before the parser runs, so the mark
-            // never advances: Psych reports these at 1:1 regardless of where
-            // the bad byte sits (oracle: a `\xff` on line 3 prints `1:1`).
-            return Err(LoadFailure {
-                message: format!(
-                    "{}:1:1: not valid YAML: {}",
-                    absolute.display(),
-                    utf8_error_detail(bytes, e.utf8_error().valid_up_to())
-                ),
-                code: 64,
-            });
         }
     };
     // `File.open(path, 'r:bom|utf-8')` drops a leading UTF-8 BOM before
@@ -2131,7 +2206,17 @@ fn read_yaml(absolute: &Path) -> Result<serde_yaml::Value, LoadFailure> {
         code: 64,
     })?;
     let loaded = crate::psych_doc::visit_config(&raw).map_err(|e| {
-        if e.starts_with("SystemStackError:") {
+        if let Some(detail) = e.strip_prefix("Psych::DisallowedClass: ") {
+            usage_failure(format!(
+                "{}: YAML value not allowed in a Rigor configuration: {detail}",
+                absolute.display()
+            ))
+        } else if e.starts_with("Psych::AliasesNotEnabled:") {
+            usage_failure(format!(
+                "{}: YAML aliases are not allowed in a Rigor configuration",
+                absolute.display()
+            ))
+        } else if e.starts_with("SystemStackError:") {
             LoadFailure {
                 message: format!("analysis aborted: {e}"),
                 code: 70,
@@ -2206,6 +2291,47 @@ fn loaded_to_value(loaded: crate::psych_doc::Loaded) -> Result<serde_yaml::Value
             Value::Mapping(map)
         }
     })
+}
+
+/// libyaml's UTF-16 reader (reader.c `utf16`): a BOM-selected UTF-16 byte
+/// stream decoded to the UTF-8 text the event pass parses. The error
+/// wordings are libyaml's own (`incomplete UTF-16 character`, `expected low
+/// surrogate area`, `unexpected low surrogate area`).
+fn decode_utf16_bom(bytes: &[u8], big_endian: bool) -> Result<String, &'static str> {
+    if bytes.len() % 2 != 0 {
+        return Err("incomplete UTF-16 character");
+    }
+    let unit = |i: usize| -> u16 {
+        if big_endian {
+            u16::from_be_bytes([bytes[i], bytes[i + 1]])
+        } else {
+            u16::from_le_bytes([bytes[i], bytes[i + 1]])
+        }
+    };
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let u = unit(i);
+        i += 2;
+        match u {
+            0xD800..=0xDBFF => {
+                if i >= bytes.len() {
+                    return Err("incomplete UTF-16 character");
+                }
+                let low = unit(i);
+                i += 2;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err("expected low surrogate area");
+                }
+                let cp = 0x10000
+                    + (((u32::from(u) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                out.push(char::from_u32(cp).expect("valid surrogate pair"));
+            }
+            0xDC00..=0xDFFF => return Err("unexpected low surrogate area"),
+            _ => out.push(char::from_u32(u32::from(u)).expect("valid BMP scalar")),
+        }
+    }
+    Ok(out)
 }
 
 /// libyaml's UTF-8 reader wording (reader.c `utf8` check): the byte at
@@ -3106,15 +3232,105 @@ fn load_with_includes(
         }
         None => Vec::new(),
     };
+    reject_nul_mapping(&raw, absolute)?;
     resolve_paths_in(&mut raw, base_dir)?;
     let mut next_visited = visited.clone();
     next_visited.insert(absolute.to_path_buf());
     merge_includes(raw, &includes, base_dir, &next_visited, includes_seen)
 }
 
-/// `Configuration::merge_includes`: each `includes:` entry is
-/// `ConfigPath.absolute(inc.to_s, base_dir)` — `base_dir` is the INCLUDING file's
-/// directory — then loaded recursively; a missing one is the load-time
+/// `Configuration::reject_nul!` (#3471): a NUL byte is never legitimate in a
+/// Rigor configuration; every string in the file's mapping, key or value at
+/// any depth, is rejected here, once per file read, before path resolution.
+/// `includes:` was removed before this walk and is checked by
+/// [`merge_includes`], which names the referencing file's directory.
+fn reject_nul_mapping(
+    raw: &serde_yaml::Mapping,
+    absolute: &Path,
+) -> Result<(), LoadFailure> {
+    for (key, value) in raw {
+        let key_text = ruby_to_s(key);
+        reject_nul_string(&key_text, &key_text, absolute)?;
+        reject_nul_value(value, absolute, Some(&key_text))?;
+    }
+    Ok(())
+}
+
+fn reject_nul_value(
+    node: &serde_yaml::Value,
+    absolute: &Path,
+    path: Option<&str>,
+) -> Result<(), LoadFailure> {
+    use serde_yaml::Value;
+    match node {
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                let key_text = ruby_to_s(key);
+                let key_path = match path {
+                    Some(parent) => format!("{parent}.{key_text}"),
+                    None => key_text.clone(),
+                };
+                reject_nul_string(&key_text, &key_path, absolute)?;
+                reject_nul_value(value, absolute, Some(&key_path))?;
+            }
+            Ok(())
+        }
+        Value::Sequence(items) => {
+            let parent = path.unwrap_or("");
+            for (index, item) in items.iter().enumerate() {
+                let key_path = format!("{parent}[{index}]");
+                reject_nul_value(item, absolute, Some(&key_path))?;
+            }
+            Ok(())
+        }
+        Value::String(text) => reject_nul_string(text, path.unwrap_or(""), absolute),
+        _ => Ok(()),
+    }
+}
+
+fn reject_nul_string(
+    text: &str,
+    key_path: &str,
+    absolute: &Path,
+) -> Result<(), LoadFailure> {
+    if !text.contains('\0') {
+        return Ok(());
+    }
+    let rendered = key_path.replace('\0', "\\0");
+    Err(usage_failure(format!(
+        "config key `{rendered}` contains a NUL byte: {}",
+        absolute.display()
+    )))
+}
+
+/// `Configuration::check_include` (#3432): the `--config` checks made for an
+/// include, naming the referencing directory. A NUL is rejected before the
+/// path is made absolute; then existence, directory and readability in that
+/// order. Answers the include's absolute path.
+fn check_include(
+    inc: &serde_yaml::Value,
+    base_dir: &Path,
+) -> Result<std::path::PathBuf, LoadFailure> {
+    let inc_text = ruby_to_s(inc);
+    let where_ = format!("{} (referenced from {})", ruby_inspect(inc), base_dir.display());
+    if inc_text.contains('\0') {
+        return Err(usage_failure(format!("include not found: {where_}")));
+    }
+    let inc_path = expand_config_entry(&inc_text, base_dir);
+    if !inc_path.exists() {
+        return Err(usage_failure(format!("include not found: {where_}")));
+    }
+    if inc_path.is_dir() {
+        return Err(usage_failure(format!("include is a directory: {where_}")));
+    }
+    if std::fs::File::open(&inc_path).is_err() {
+        return Err(usage_failure(format!("include not readable: {where_}")));
+    }
+    Ok(inc_path)
+}
+
+/// `Configuration::merge_includes`: each `includes:` entry is checked by
+/// [`check_include`], then loaded recursively; a missing one is the load-time
 /// `include not found: <inc> (referenced from <base_dir>)` error (exit 64).
 /// Included files merge left-to-right (a later include wins over an earlier),
 /// then the current file's own keys merge over the lot.
@@ -3127,17 +3343,7 @@ fn merge_includes(
 ) -> Result<serde_yaml::Mapping, LoadFailure> {
     let mut accumulated = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     for inc in includes {
-        let inc_path = expand_config_entry(&ruby_to_s(inc), base_dir);
-        if !inc_path.exists() {
-            return Err(LoadFailure {
-                message: format!(
-                    "include not found: {} (referenced from {})",
-                    ruby_inspect(inc),
-                    base_dir.display()
-                ),
-                code: 64,
-            });
-        }
+        let inc_path = check_include(inc, base_dir)?;
         let sub = load_with_includes(&inc_path, visited, includes_seen)?;
         accumulated = deep_merge(
             &accumulated,
@@ -3500,12 +3706,12 @@ impl ExcludeSet {
     }
 
     /// Drop the excluded paths, keeping order (`reject_excluded`).
-    pub fn retain_unexcluded(&self, files: &mut Vec<String>) {
+    pub fn retain_unexcluded<Q: AsRef<str>>(&self, files: &mut Vec<Q>) {
         if self.absolute.is_empty() && self.relative.is_empty() {
             return;
         }
         let mut real_dirs = HashMap::new();
-        files.retain(|f| !self.excludes_cached(f, &mut real_dirs));
+        files.retain(|f| !self.excludes_cached(f.as_ref(), &mut real_dirs));
     }
 
     fn excludes_cached(
@@ -3852,14 +4058,18 @@ mod tests {
         }
 
         // A DIRECTORY at the config path is neither absent nor malformed: it is
-        // there but cannot be read — upstream the `Errno::EISDIR` escapes
-        // `rescue ConfigurationError` and dies (exit 1) — and the LSP treats it
-        // like broken (keep the last good config) rather than like a delete.
+        // a `config path is a directory:` usage error (exit 64) upstream
+        // (`read_yaml` rescues `Errno::EISDIR` into a ConfigurationError) — and
+        // the LSP treats it like broken (keep the last good config) rather than
+        // like a delete.
         let as_dir = dir.join("dir.yml");
         std::fs::create_dir_all(&as_dir).unwrap();
         assert!(matches!(
             Config::read(&as_dir),
-            ConfigRead::Fatal(ref f) if f.code == 1
+            ConfigRead::Fatal(ref f)
+                if f.code == 64
+                    && f.message
+                        == format!("config path is a directory: {}", as_dir.display())
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4952,8 +5162,8 @@ mod severity_config_tests {
 
     /// An unrecognized tag (`!foo`) is DROPPED upstream — the bare value
     /// loads, the key warns unknown. `!ruby/object:Foo` is
-    /// `Psych::DisallowedClass` (uncaught, exit 1) upstream. `!!str`
-    /// resolves natively.
+    /// `Psych::DisallowedClass`, which v0.4.9's loader rescues as a usage
+    /// error (exit 64). `!!str` resolves natively.
     #[test]
     fn unknown_tags_drop_like_psych() {
         let dir = cfg_dir("tags");
@@ -4965,8 +5175,15 @@ mod severity_config_tests {
         std::fs::write(dir.join("r.yml"), "x: !ruby/object:Foo {}\n").unwrap();
         match Config::read(&dir.join("r.yml")) {
             ConfigRead::Fatal(f) => {
-                assert_eq!(f.code, 1);
-                assert!(f.message.contains("unspecified class: Foo"), "{:?}", f.message);
+                assert_eq!(f.code, 64);
+                assert_eq!(
+                    f.message,
+                    format!(
+                        "{}: YAML value not allowed in a Rigor configuration: \
+                         Tried to load unspecified class: Foo",
+                        dir.join("r.yml").display()
+                    )
+                );
             }
             _ => panic!("!ruby/object must stay fatal"),
         }
@@ -4975,14 +5192,14 @@ mod severity_config_tests {
 
     /// Issue #347 — `YAML.safe_load_file(absolute, aliases: false)`'s
     /// VISITOR deaths: an alias USE (`*a`, resolved or not) is
-    /// `Psych::AliasesNotEnabled`, and a scalar `ScalarScanner#tokenize` /
-    /// `ToRuby#deserialize` resolves through the restricted `ClassLoader`
-    /// (empty `permitted_classes`) is `Psych::DisallowedClass` — both
-    /// UNCAUGHT upstream (exit 1), so they are `Fatal(code 1)` here, not
-    /// serde_yaml's own resolutions. A bare `&a` anchor is legal YAML, a
-    /// QUOTED scalar never tokenizes, and a `Psych::SyntaxError` anywhere in
-    /// the first document still outranks every visitor death (upstream
-    /// parses, then walks).
+    /// `Psych::AliasesNotEnabled` (a `Psych::BadAlias`), and a scalar
+    /// `ScalarScanner#tokenize` / `ToRuby#deserialize` resolving through the
+    /// restricted `ClassLoader` (empty `permitted_classes`) is
+    /// `Psych::DisallowedClass` — v0.4.9's loader rescues both as `rigor:`
+    /// usage errors (exit 64), not serde_yaml's own resolutions. A bare `&a`
+    /// anchor is legal YAML, a QUOTED scalar never tokenizes, and a
+    /// `Psych::SyntaxError` anywhere in the first document still outranks
+    /// every visitor death (upstream parses, then walks).
     #[test]
     fn safe_load_visitor_deaths_match_the_reference() {
         let dir = cfg_dir("safe");
@@ -5060,8 +5277,27 @@ mod severity_config_tests {
             std::fs::write(dir.join("s.yml"), yaml).unwrap();
             match Config::read(&dir.join("s.yml")) {
                 ConfigRead::Fatal(f) => {
-                    assert_eq!(f.code, 1, "{yaml:?}");
-                    assert!(f.message.contains(want), "{yaml:?} → {:?}", f.message);
+                    assert_eq!(f.code, 64, "{yaml:?}");
+                    if want == "Psych::AliasesNotEnabled" {
+                        assert_eq!(
+                            f.message,
+                            format!(
+                                "{}: YAML aliases are not allowed in a Rigor configuration",
+                                dir.join("s.yml").display()
+                            ),
+                            "{yaml:?}"
+                        );
+                    } else {
+                        assert!(
+                            f.message.starts_with(&format!(
+                                "{}: YAML value not allowed in a Rigor configuration: ",
+                                dir.join("s.yml").display()
+                            )),
+                            "{yaml:?} → {:?}",
+                            f.message
+                        );
+                        assert!(f.message.contains(want), "{yaml:?} → {:?}", f.message);
+                    }
                 }
                 _ => panic!("{yaml:?} must be fatal"),
             }
@@ -5137,7 +5373,12 @@ mod severity_config_tests {
             std::fs::write(dir.join("d.yml"), yaml).unwrap();
             match Config::read(&dir.join("d.yml")) {
                 ConfigRead::Fatal(f) => {
-                    assert_eq!(f.code, 1, "{yaml:?}");
+                    let expected_code = if want.starts_with("unspecified class: ") {
+                        64
+                    } else {
+                        1
+                    };
+                    assert_eq!(f.code, expected_code, "{yaml:?}");
                     assert!(f.message.contains(want), "{yaml:?} → {:?}", f.message);
                 }
                 _ => panic!("{yaml:?} must be fatal"),
@@ -5177,8 +5418,8 @@ mod severity_config_tests {
 
     /// Invalid UTF-8 is libyaml's reader error, re-rendered upstream as
     /// `<abs>:1:1: not valid YAML: <detail>` (exit 64) — the mark never
-    /// advances so position is always 1:1. A UTF-16 BOM is a different
-    /// upstream surface (uncaught ArgumentError → exit 1).
+    /// advances so position is always 1:1. A UTF-16 BOM is decoded by
+    /// libyaml (`read_config_yaml` opens binmode, #3473) and loads.
     #[test]
     fn invalid_utf8_renders_like_psych() {
         let dir = cfg_dir("utf8");
@@ -5200,11 +5441,26 @@ mod severity_config_tests {
                 _ => panic!("{bytes:?} must be a fatal parse error"),
             }
         }
-        // UTF-16 BOM → the `r:bom|utf-8` ArgumentError surface, exit 1.
-        std::fs::write(dir.join("u16.yml"), b"\xff\xfe a\x00:\x00 \x001\x00\n\x00").unwrap();
-        match Config::read(&dir.join("u16.yml")) {
-            ConfigRead::Fatal(f) => assert_eq!(f.code, 1, "{:?}", f.message),
-            _ => panic!("UTF-16 BOM must be fatal"),
+        // UTF-16 BOM loads: libyaml detects the encoding and decodes it.
+        std::fs::write(
+            dir.join("u16.yml"),
+            b"\xff\xfe\x20\x00\x61\x00\x3a\x00\x20\x00\x31\x00\x0a\x00",
+        )
+        .unwrap();
+        let cfg = parsed(&dir.join("u16.yml"));
+        assert!(cfg.unknown_keys().contains(&"a"));
+        // An odd trailing UTF-16 byte is libyaml's reader error at 1:1.
+        std::fs::write(dir.join("u16odd.yml"), b"\xff\xfe\x61\x00\x62").unwrap();
+        match Config::read(&dir.join("u16odd.yml")) {
+            ConfigRead::Fatal(f) => {
+                assert_eq!(f.code, 64);
+                assert!(
+                    f.message.ends_with(":1:1: not valid YAML: incomplete UTF-16 character"),
+                    "{:?}",
+                    f.message
+                );
+            }
+            _ => panic!("odd UTF-16 must be a fatal parse error"),
         }
         // A valid UTF-8 BOM still loads.
         std::fs::write(dir.join("bom.yml"), b"\xef\xbb\xbfpaths: [src]\n").unwrap();
@@ -5365,4 +5621,41 @@ pub(crate) fn checked_config_path(value: &str) -> Result<String, std::process::E
         return fail(format!("config file not readable: {value}"));
     }
     Ok(value.to_string())
+}
+
+/// [`checked_config_path`] for a byte-preserving argv value (upstream #3483):
+/// the path bytes reach `File.directory?`/`File.exist?`, and the error line
+/// echoes the raw bytes (`config file not found: \xffx`), never U+FFFD. The
+/// validated value is returned with its raw bytes intact, so an existing
+/// non-UTF-8 config file is actually read by [`Config::load`].
+pub(crate) fn checked_config_path_cli(
+    value: &CliText,
+) -> Result<CliText, std::process::ExitCode> {
+    let fail = |prefix: &str| {
+        let mut msg = RawText::from_str("rigor: ");
+        msg.push_str(prefix);
+        msg.push_cli(value);
+        msg.push_str("\n");
+        msg.write_stderr();
+        Err(std::process::ExitCode::from(64))
+    };
+    let path = value.as_path();
+    if value
+        .as_str()
+        .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
+        .is_empty()
+    {
+        RawText::from_str("rigor: empty config path\n").write_stderr();
+        return Err(std::process::ExitCode::from(64));
+    }
+    if path.is_dir() {
+        return fail("config path is a directory: ");
+    }
+    if !path.exists() {
+        return fail("config file not found: ");
+    }
+    if std::fs::File::open(path).is_err() {
+        return fail("config file not readable: ");
+    }
+    Ok(value.clone())
 }

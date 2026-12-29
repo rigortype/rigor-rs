@@ -119,6 +119,23 @@ pub fn gh_escape_prop(s: &str) -> String {
     gh_escape_data(s).replace(',', "%2C").replace(':', "%3A")
 }
 
+/// [`gh_escape_prop`] over raw path bytes (upstream #3483: a non-UTF-8 path is
+/// echoed byte-for-byte, with only GitHub's documented escapes applied).
+pub fn gh_escape_prop_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'%' => out.extend_from_slice(b"%25"),
+            b'\r' => out.extend_from_slice(b"%0D"),
+            b'\n' => out.extend_from_slice(b"%0A"),
+            b',' => out.extend_from_slice(b"%2C"),
+            b':' => out.extend_from_slice(b"%3A"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
 /// The tool version the SARIF driver reports. The reference writes its own
 /// `Rigor::VERSION`; the port reports its own release version, the same one
 /// `rigor --version` prints, so this one field differs from the oracle's bytes
@@ -471,7 +488,7 @@ fn teamcity_message(name: &str, attrs: &[(&str, &str)]) -> String {
 
 /// TeamCity's documented service-message escaping: `|` doubles, then `'`, `\n`,
 /// `\r`, `[`, `]` each gain a leading `|`.
-fn teamcity_escape(value: &str) -> String {
+pub fn teamcity_escape(value: &str) -> String {
     value
         .replace('|', "||")
         .replace('\'', "|'")
@@ -479,6 +496,23 @@ fn teamcity_escape(value: &str) -> String {
         .replace('\r', "|r")
         .replace('[', "|[")
         .replace(']', "|]")
+}
+
+/// [`teamcity_escape`] over raw path bytes.
+pub fn teamcity_escape_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'|' => out.extend_from_slice(b"||"),
+            b'\'' => out.extend_from_slice(b"|'"),
+            b'\n' => out.extend_from_slice(b"|n"),
+            b'\r' => out.extend_from_slice(b"|r"),
+            b'[' => out.extend_from_slice(b"|["),
+            b']' => out.extend_from_slice(b"|]"),
+            _ => out.push(b),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +538,7 @@ fn group_by_path<'a, 'b>(rows: &'b [Rendered<'a>]) -> Vec<(&'a str, Vec<&'b Rend
 /// Escape the five predefined XML entities so a diagnostic message carrying
 /// `<`, `&`, or a quote cannot break the document (matches the reference's
 /// `XmlEscaping`).
-fn xml_escape(value: &str) -> String {
+pub fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -514,6 +548,22 @@ fn xml_escape(value: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             c => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`xml_escape`] over raw path bytes.
+pub fn xml_escape_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&apos;"),
+            _ => out.push(b),
         }
     }
     out

@@ -1176,6 +1176,21 @@ pub struct OverloadSignature {
     /// The declared name of each optional positional, parallel to
     /// `optional_positionals`; `None` for an unnamed param.
     pub optional_positional_names: Vec<Option<&'static str>>,
+    /// Required keyword parameters `(name, type)` in declaration order. The
+    /// reference's `MethodParameterBinder` binds a `def`'s keyword slots from
+    /// these; `None`-less because an RBS keyword always names its key.
+    pub required_keywords: Vec<(&'static str, RetainedParamType)>,
+    /// Optional keyword parameters `(?name: T)` in declaration order.
+    pub optional_keywords: Vec<(&'static str, RetainedParamType)>,
+    /// The declared `**T` rest-keyword type, when present.
+    pub rest_keyword: Option<RetainedParamType>,
+    /// `true` when the method declares any `(?)` untyped-function overload
+    /// (`UntypedFunctionType`, upstream #1430) alongside the typed overloads
+    /// this signature represents. The reference
+    /// `MethodParameterBinder#apply_rbs_overloads` declines all parameter
+    /// binding for such a method; consumers that bind parameters must check
+    /// this bit.
+    pub has_untyped_overload: bool,
     /// `true` iff the overload declares a rest positional (`*T`).
     pub has_rest_positionals: bool,
     /// `true` iff the overload declares any required keyword.
@@ -8554,6 +8569,17 @@ impl CoreData {
             .iter()
             .map(|p| p.substitute_vars(&subst))
             .collect();
+        out.required_keywords = out
+            .required_keywords
+            .iter()
+            .map(|(name, p)| (*name, p.substitute_vars(&subst)))
+            .collect();
+        out.optional_keywords = out
+            .optional_keywords
+            .iter()
+            .map(|(name, p)| (*name, p.substitute_vars(&subst)))
+            .collect();
+        out.rest_keyword = out.rest_keyword.as_ref().map(|p| p.substitute_vars(&subst));
         out.return_type = out.return_type.substitute_vars(&subst);
         out.return_shape = substitute_const_shape(&out.return_shape, &subst);
         if let Some((_, RetainedParamType::ClassInstance(name, _))) =
@@ -16196,6 +16222,10 @@ impl Builder {
             optional_positionals: Vec::new(),
             required_positional_names: if writer_half { vec![Some(name)] } else { Vec::new() },
             optional_positional_names: Vec::new(),
+            required_keywords: Vec::new(),
+            optional_keywords: Vec::new(),
+            rest_keyword: None,
+            has_untyped_overload: false,
             has_rest_positionals: false,
             has_required_keywords: false,
             has_optional_keywords: false,
@@ -19723,6 +19753,18 @@ fn method_overloads(
             Node::Annotation(a) if a.string().as_str().trim() == "rigor:v1:inferred-signature"
         )
     });
+    // Upstream #1430: `MethodParameterBinder#apply_rbs_overloads` returns early
+    // unless every overload exposes `required_positionals`; `(?) -> untyped`
+    // is an `UntypedFunctionType` with no parameter list.
+    let has_untyped_overload = md.overloads().iter().any(|overload| {
+        let Node::MethodDefinitionOverload(ov) = overload else {
+            return false;
+        };
+        let Node::MethodType(mt) = ov.method_type() else {
+            return false;
+        };
+        !matches!(mt.type_(), Node::FunctionType(_))
+    });
     let mut out: Vec<OverloadSignature> = Vec::new();
     for overload in md.overloads().iter() {
         let Node::MethodDefinitionOverload(ov) = overload else {
@@ -19765,11 +19807,43 @@ fn method_overloads(
             .iter()
             .map(|p| param_node_name(&p))
             .collect();
+        let keyword_entry = |key: &Node, value: &Node| -> Option<(&'static str, RetainedParamType)> {
+            let Node::Symbol(sym) = key else {
+                return None;
+            };
+            let ty = match value {
+                Node::FunctionParam(fp) => {
+                    retained_param_type(&fp.type_(), code, ctx, enclosing, b)
+                }
+                other => RetainedParamType::Other(node_written_form(other, code)),
+            };
+            Some((intern(sym.as_str()), ty))
+        };
+        let required_keywords = ft
+            .required_keywords()
+            .iter()
+            .filter_map(|(key, value)| keyword_entry(&key, &value))
+            .collect();
+        let optional_keywords = ft
+            .optional_keywords()
+            .iter()
+            .filter_map(|(key, value)| keyword_entry(&key, &value))
+            .collect();
+        let rest_keyword = ft.rest_keywords().map(|p| match p {
+            Node::FunctionParam(fp) => {
+                retained_param_type(&fp.type_(), code, ctx, enclosing, b)
+            }
+            other => RetainedParamType::Other(node_written_form(&other, code)),
+        });
         out.push(OverloadSignature {
             required_positionals,
             optional_positionals,
             required_positional_names,
             optional_positional_names,
+            required_keywords,
+            optional_keywords,
+            rest_keyword,
+            has_untyped_overload,
             has_rest_positionals: ft.rest_positionals().is_some(),
             has_required_keywords: ft.required_keywords().iter().next().is_some(),
             has_optional_keywords: ft.optional_keywords().iter().next().is_some(),

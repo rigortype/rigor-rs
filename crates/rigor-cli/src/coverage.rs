@@ -144,6 +144,8 @@ impl Tier {
 struct FileResult {
     total: u64,
     counts: [u64; 8],
+    call_sites: u64,
+    dynamic_call_sites: u64,
 }
 
 impl FileResult {
@@ -185,11 +187,22 @@ impl FileResult {
         }
     }
 
+    /// `dynamic_call_sites / call_sites`, or `0.0` when there are no call sites.
+    fn dynamic_call_ratio(&self) -> f64 {
+        if self.call_sites == 0 {
+            0.0
+        } else {
+            self.dynamic_call_sites as f64 / self.call_sites as f64
+        }
+    }
+
     fn add(&mut self, other: &FileResult) {
         self.total += other.total;
         for i in 0..8 {
             self.counts[i] += other.counts[i];
         }
+        self.call_sites += other.call_sites;
+        self.dynamic_call_sites += other.dynamic_call_sites;
     }
 }
 
@@ -220,6 +233,15 @@ impl Report {
     }
     fn opaque_ratio(&self) -> f64 {
         self.total.opaque_ratio()
+    }
+    fn call_sites(&self) -> u64 {
+        self.total.call_sites
+    }
+    fn dynamic_call_sites(&self) -> u64 {
+        self.total.dynamic_call_sites
+    }
+    fn dynamic_call_ratio(&self) -> f64 {
+        self.total.dynamic_call_ratio()
     }
     fn tier_count(&self, t: Tier) -> u64 {
         self.total.tier(t)
@@ -378,7 +400,7 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), ExitCode> {
     let mut positional: Vec<String> = Vec::new();
     for item in items {
         match item {
-            crate::optparse::Item::Positional(p) => positional.push(p),
+            crate::optparse::Item::Positional(p) => positional.push(p.as_str().to_string()),
             crate::optparse::Item::Opt { key, value, .. } => match key {
                 "format" => options.format = value.unwrap().as_str().to_string(),
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
@@ -1120,6 +1142,12 @@ impl<'a> FileScanner<'a> {
             let tier = self.node_tier(node);
             result.counts[tier.idx()] += 1;
             result.total += 1;
+            if matches!(node, Node::CallNode { .. }) {
+                result.call_sites += 1;
+                if matches!(tier, Tier::DynamicSpecific | Tier::DynamicTop) {
+                    result.dynamic_call_sites += 1;
+                }
+            }
             if dump {
                 let (s, e) = span_of(node);
                 dump_lines.push_str(&format!("{s} {e} {}\n", tier.json_key()));
@@ -2179,6 +2207,13 @@ fn render_text(report: &Report) -> String {
         "  precision ratio:      {}%\n",
         round_to_s(report.precision_ratio() * 100.0, 2)
     ));
+    let calls = report.call_sites();
+    let dynamic_calls = report.dynamic_call_sites();
+    out.push_str(&format!("  call sites:           {calls}\n"));
+    out.push_str(&format!(
+        "  dynamic call sites:   {dynamic_calls}{}\n",
+        pct(dynamic_calls, calls)
+    ));
     out.push('\n');
 
     // Tier breakdown (only non-zero tiers).
@@ -2285,6 +2320,9 @@ fn render_json(report: &Report) -> String {
         "dynamic_specific_ratio",
         &ratio_f(ratio_over(dsc, g)),
     );
+    j.int_field("call_sites", report.call_sites());
+    j.int_field("dynamic_call_count", report.dynamic_call_sites());
+    j.raw_field("dynamic_call_ratio", &ratio_f(report.dynamic_call_ratio()));
     j.end_object();
 
     // by_tier
@@ -2311,6 +2349,8 @@ fn render_json(report: &Report) -> String {
         j.raw_field("precise_ratio", &ratio_f(r.precision_ratio()));
         j.int_field("dynamic_opaque_count", r.opaque_count());
         j.raw_field("dynamic_opaque_ratio", &ratio_f(r.opaque_ratio()));
+        j.int_field("call_sites", r.call_sites);
+        j.int_field("dynamic_call_count", r.dynamic_call_sites);
         j.key("by_tier");
         j.begin_object();
         for tier in TIERS {
