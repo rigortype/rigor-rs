@@ -5434,6 +5434,11 @@ impl<'i> Typer<'i> {
                 crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
                 crate::dead::CallSelf::Unmodelled => (String::new(), DefKind::Instance),
             };
+            if let Some(ty) = self.project_sig_union_implicit_self_return(
+                &qual, kind, method, args, has_block, interner,
+            ) {
+                return Some(ty);
+            }
             let plain_args = args
                 .iter()
                 .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));

@@ -1470,6 +1470,15 @@ impl<'i> Typer<'i> {
                     if nilable {
                         return interner.untyped();
                     }
+                } else if let Some(ty) = self.project_sig_union_instance_return(
+                    &src_name,
+                    method,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    args_unknown_correspondence,
+                    interner,
+                ) {
+                    return ty;
                 } else if let Some(ty) = self.project_sig_disagreeing_instance_return(
                     &src_name,
                     method,
@@ -2530,6 +2539,86 @@ impl<'i> Typer<'i> {
                 .intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false),
             _ => None,
         }
+    }
+
+    /// A project-`sig/` instance method whose one admitting overload returns a
+    /// union (`def k: () -> (Integer | String)`): the flat return slot drops a
+    /// union to `None`, and the concrete-return selector keeps only its
+    /// truthiness marker. Translate the retained return shape so a local bound
+    /// from the call carries the union the reference sees — the exhaustive
+    /// `case`/`when` subject needs both members to drop its `nil` arm
+    /// (issue #1412). Gated like the generic return arm and restricted to
+    /// `Union` shapes without type variables.
+    fn project_sig_union_instance_return(
+        &self,
+        class_name: &str,
+        method: &str,
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let ov = self.project_sig_single_admitting_overload(
+            class_name,
+            method,
+            0,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            args_unknown_correspondence,
+        )?;
+        if !matches!(ov.return_shape, RbsConstantShape::Union(_))
+            || const_shape_has_variable(&ov.return_shape)
+        {
+            return None;
+        }
+        self.intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false)
+    }
+
+    /// The implicit-self twin of [`Self::project_sig_union_instance_return`]:
+    /// a bare `value` / `k` call inside a project-`sig/` class whose own RBS
+    /// method returns a union. Without it the implicit-self path answers only
+    /// the union's truthiness marker, and an exhaustive `case`/`when` on the
+    /// bound local keeps its `nil` arm (issue #1412).
+    pub(crate) fn project_sig_union_implicit_self_return(
+        &self,
+        qual: &str,
+        kind: DefKind,
+        method: &str,
+        args: &[NodeId],
+        has_block: bool,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !args.is_empty() || has_block {
+            return None;
+        }
+        if !self.index.is_qualified_project_sig_class(qual)
+            && !self.index.is_project_sig_class(qual)
+        {
+            return None;
+        }
+        let overloads = match kind {
+            DefKind::Instance => self.index.qualified_method_overloads(qual, method),
+            DefKind::Singleton => self.index.qualified_singleton_method_overloads(qual, method),
+        }?;
+        let mut admitted = overloads
+            .into_iter()
+            .filter(|ov| !ov.block_required && !ov.has_required_keywords && overload_arity_admits(ov, 0));
+        let ov = admitted.next()?;
+        if admitted.next().is_some() {
+            return None;
+        }
+        if !matches!(ov.return_shape, RbsConstantShape::Union(_))
+            || const_shape_has_variable(&ov.return_shape)
+        {
+            return None;
+        }
+        self.intern_method_return_shape(
+            &ov.return_shape,
+            interner,
+            &[],
+            qual,
+            kind == DefKind::Singleton,
+        )
     }
 
     /// rigor-rs#1391 finding 4, hole 2. The flat return slot missed because
@@ -4284,7 +4373,7 @@ impl crate::Typer<'_> {
     /// [`Self::block_free_enumerator_return`]: class instances keep their type
     /// arguments, an unbound type variable erases to `Dynamic[top]`, `self`
     /// resolves to `receiver_class`, and unions/optionals/tuples recurse.
-    fn translate_retained_return(
+    pub(crate) fn translate_retained_return(
         &self,
         ty: &RetainedParamType,
         receiver_class: &str,
@@ -4390,6 +4479,23 @@ impl crate::Typer<'_> {
             }
         }
         false
+    }
+}
+
+/// Whether a retained RBS constant shape mentions a type variable anywhere.
+fn const_shape_has_variable(shape: &RbsConstantShape) -> bool {
+    match shape {
+        RbsConstantShape::Variable(_) => true,
+        RbsConstantShape::ClassInstance(_, args)
+        | RbsConstantShape::Alias(_, args)
+        | RbsConstantShape::Union(args)
+        | RbsConstantShape::Intersection(args)
+        | RbsConstantShape::Tuple(args) => args.iter().any(const_shape_has_variable),
+        RbsConstantShape::Optional(inner) => const_shape_has_variable(inner),
+        RbsConstantShape::Record(fields) => {
+            fields.iter().any(|(_, ty, _)| const_shape_has_variable(ty))
+        }
+        _ => false,
     }
 }
 
