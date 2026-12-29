@@ -1569,8 +1569,10 @@ pub(crate) fn argument_floor_writes(
     out
 }
 
-/// `OpaqueMutation.opaque_receiver`, for a bare local receiver: the local a
-/// call hands to code that may mutate it without spelling a mutator —
+/// `OpaqueMutation.opaque_receiver`, for a receiver expression the alias walk
+/// can resolve to locals: a bare local, a copy write, a ternary or `if`
+/// selection, or a short-circuit operand (`ReceiverAlias.candidates`). The
+/// local a call hands to code that may mutate it without spelling a mutator —
 /// `xs.send(name)` with a computed name (or a literal mutator's name and a
 /// block), `xs.instance_eval` / `instance_exec` whose literal block calls a
 /// mutator on `self` (or whose code the call does not show), and
@@ -1578,13 +1580,14 @@ pub(crate) fn argument_floor_writes(
 /// computed name. Also the receiver of a LITERAL `send` of a mutator, which
 /// the straight-line walk reads at the call but a `rescue` entry must be
 /// told about (`call_reads`).
-fn opaque_receiver_local(ast: &LoweredAst, call: &Node) -> Option<String> {
+fn opaque_receiver_locals(ast: &LoweredAst, call: &Node) -> Vec<String> {
     let Node::Call { receiver: Some(r), method, args, block_body, block_span, .. } = call else {
-        return None;
+        return Vec::new();
     };
-    let local = |id: NodeId| match ast.get(id) {
-        Node::LocalVariableRead { name, .. } => Some(name.clone()),
-        _ => None,
+    let locals_of = |id: NodeId| -> Vec<String> {
+        let mut out = Vec::new();
+        let _ = receiver_alias_locals(ast, id, &mut out);
+        out
     };
     let literal_name = |id: NodeId| match ast.get(id) {
         Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => Some(value.clone()),
@@ -1595,16 +1598,18 @@ fn opaque_receiver_local(ast: &LoweredAst, call: &Node) -> Option<String> {
     };
     match method.as_str() {
         "send" | "public_send" | "__send__" => {
-            let first = *args.first()?;
+            let Some(&first) = args.first() else {
+                return Vec::new();
+            };
             match literal_name(first) {
-                None => local(*r),
-                Some(name) if mutator(&name) => local(*r),
-                Some(_) => None,
+                None => locals_of(*r),
+                Some(name) if mutator(&name) => locals_of(*r),
+                Some(_) => Vec::new(),
             }
         }
         "instance_eval" | "instance_exec" => {
             if block_span.is_none() {
-                return local(*r);
+                return locals_of(*r);
             }
             // A literal block: a mutator called on `self`, at any depth
             // outside a nested `def`.
@@ -1619,32 +1624,63 @@ fn opaque_receiver_local(ast: &LoweredAst, call: &Node) -> Option<String> {
                             Some(recv) => matches!(ast.get(*recv), Node::SelfExpr { .. }),
                         };
                         if on_self {
-                            return local(*r);
+                            return locals_of(*r);
                         }
                     }
                     _ => {}
                 }
                 stack.extend(crate::evaluator::children_of(node));
             }
-            None
+            Vec::new()
         }
         "call" | "[]" | "===" => {
             // `recv.method(name).call`: the taker is this call's receiver.
             let Node::Call { receiver: Some(inner), method: taker, args: taker_args, block_span: None, .. } =
                 ast.get(*r)
             else {
-                return None;
+                return Vec::new();
             };
             if !matches!(taker.as_str(), "method" | "public_method") || taker_args.len() != 1 {
-                return None;
+                return Vec::new();
             }
             match literal_name(taker_args[0]) {
-                None => local(*inner),
-                Some(name) if mutator(&name) => local(*inner),
-                Some(_) => None,
+                None => locals_of(*inner),
+                Some(name) if mutator(&name) => locals_of(*inner),
+                Some(_) => Vec::new(),
             }
         }
+        _ => Vec::new(),
+    }
+}
+
+/// `DeepErasure.symbol_proc_mutation?` for the lowered AST: a `&:mutator`
+/// block-pass whose symbol is a shape mutator. The lowered expression rides
+/// `block_body`; a literal block has `block_span`, a bare `&` lowers empty.
+fn symbol_proc_mutator(ast: &LoweredAst, call: &Node) -> Option<String> {
+    let Node::Call { block_body, block_span: None, has_block: true, .. } = call else {
+        return None;
+    };
+    let [only] = block_body.as_slice() else {
+        return None;
+    };
+    match ast.get(*only) {
+        Node::SymbolLit { value, .. } if is_shape_mutator(value) => Some(value.clone()),
         _ => None,
+    }
+}
+
+/// The local reads a keyword-hash value hands over (`OpaqueMutation.local_arguments`):
+/// a bare local value, not a positional Array literal or a call result.
+fn keyword_local_values(ast: &LoweredAst, id: NodeId, out: &mut HashSet<String>) {
+    let Node::HashLit { elements, all_assoc: false, assoc_keys, .. } = ast.get(id) else {
+        return;
+    };
+    for &e in elements {
+        if !assoc_keys.contains(&e) {
+            if let Node::LocalVariableRead { name, .. } = ast.get(e) {
+                out.insert(name.clone());
+            }
+        }
     }
 }
 
@@ -1657,6 +1693,13 @@ pub(crate) struct UnspelledMutation {
     pub(crate) name: String,
     /// The construct is a lambda or a literal block (its own scope).
     pub(crate) closure: bool,
+    /// The construct sits in a conditional arm or a loop body, so the floor
+    /// may not run on every path (a class-level row on a shape local loses
+    /// its class on the join there).
+    pub(crate) conditional: bool,
+    /// A `default=` in a lambda: only a read of a missing hash key sees the
+    /// opened default (a present key keeps its shape).
+    pub(crate) missing_keys: bool,
 }
 
 /// Upstream #3347 (v0.4.9) — the content mutations a call site does not
@@ -1685,7 +1728,11 @@ pub(crate) struct UnspelledMutation {
 ///   itself.
 /// - the rescue clauses of a `begin` whose body mutates the local in place
 ///   or yields it (`content_entry`): a clause runs after any prefix of the
-///   body. One range per clause, ending with it.
+///   body, and the clause entry's floor joins the post-`begin` scope. One
+///   range per clause, reaching past the construct until the next plain
+///   write. A symbol block over a literal Array (`[xs].each(&:clear)`) is
+///   one of the body mutations (`OpaqueMutation.call_reads` /
+///   `DeepErasure.symbol_proc_mutation?`).
 ///
 /// A local whose every write is an immutable literal is skipped, as in
 /// [`argument_floor_writes`].
@@ -1729,6 +1776,53 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
     };
     let is_mutator =
         |method: &str| is_shape_mutator(method) || FLOOR_STORE_METHODS.contains(&method);
+    let alias_links = toplevel_alias_links(ast);
+    let iterated = ast.iterated_body_spans();
+    let expand_aliases = |name: &str, at: rigor_parse::Span| -> Vec<String> {
+        let mut out = vec![name.to_string()];
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        let mut queue = vec![name.to_string()];
+        let mut i = 0;
+        while i < queue.len() {
+            let cur = queue[i].clone();
+            i += 1;
+            for (lspan, bound, source) in &alias_links {
+                let other = if bound == &cur {
+                    source
+                } else if source == &cur {
+                    bound
+                } else {
+                    continue;
+                };
+                let reaches = lspan.1 <= at.0
+                    || iterated.iter().any(|ib| {
+                        ib.0 <= lspan.0
+                            && lspan.1 <= ib.1
+                            && ib.0 <= at.0
+                            && at.1 <= ib.1
+                    });
+                if reaches && seen.insert(other.clone()) {
+                    out.push(other.clone());
+                    queue.push(other.clone());
+                }
+            }
+        }
+        out
+    };
+    let branches = branching_nodes(ast);
+    let conditional_at = |span: rigor_parse::Span| -> bool {
+        branches.iter().any(|&(bs, node)| {
+            bs.0 <= span.0
+                && span.1 <= bs.1
+                && match ast.get(node) {
+                    Node::If { .. } | Node::Case { .. } | Node::Logical { .. } => {
+                        branch_group(ast, node, span.0) != 0
+                    }
+                    Node::Loop { .. } => true,
+                    _ => false,
+                }
+        })
+    };
     // The mutator receivers, content-store receivers, in-body alias writes
     // and yielded locals under `roots`, outside a nested `def` / `class` /
     // `module`.
@@ -1737,13 +1831,15 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
         stored: HashSet<String>,
         alias_writes: Vec<(String, Vec<String>)>,
         yielded: HashSet<String>,
+        default_opened: HashSet<String>,
     }
-    let scan = |roots: &[NodeId]| -> BodyScan {
+    let scan = |roots: &[NodeId], symbol_proc: bool| -> BodyScan {
         let mut out = BodyScan {
             receivers: HashSet::new(),
             stored: HashSet::new(),
             alias_writes: Vec::new(),
             yielded: HashSet::new(),
+            default_opened: HashSet::new(),
         };
         let mut stack: Vec<NodeId> = roots.to_vec();
         while let Some(id) = stack.pop() {
@@ -1755,21 +1851,37 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 Node::Call { receiver: Some(r), method, .. } if is_mutator(method) => {
                     if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
                         out.receivers.insert(name.clone());
-                        // Everything but a remover or reorderer may store
-                        // (`merge!`, `map!`, `flatten!`, …); `default=`
-                        // leaves the shape on the reference.
-                        if !crate::mutation_content::VALUE_PRESERVING_MUTATORS
+                        if method == "default=" {
+                            out.default_opened.insert(name.clone());
+                        } else if !crate::mutation_content::VALUE_PRESERVING_MUTATORS
                             .contains(&method.as_str())
-                            && method != "default="
                         {
+                            // Everything but a remover or reorderer may store
+                            // (`merge!`, `map!`, `flatten!`, …); `default=`
+                            // leaves the shape on the reference, but opens a
+                            // missing key's default.
                             out.stored.insert(name.clone());
                         }
                     }
                 }
-                Node::Call { .. } if opaque_receiver_local(ast, node).is_some() => {
-                    if let Some(name) = opaque_receiver_local(ast, node) {
+                Node::Call { .. } if !opaque_receiver_locals(ast, node).is_empty() => {
+                    for name in opaque_receiver_locals(ast, node) {
                         out.receivers.insert(name.clone());
                         out.stored.insert(name);
+                    }
+                }
+                Node::Call { receiver: Some(r), .. }
+                    if symbol_proc && symbol_proc_mutator(ast, node).is_some() =>
+                {
+                    if let Node::ArrayLit { elements, .. } = ast.get(*r) {
+                        for &e in elements {
+                            let mut names = Vec::new();
+                            let _ = receiver_alias_locals(ast, e, &mut names);
+                            for name in names {
+                                out.receivers.insert(name.clone());
+                                out.stored.insert(name);
+                            }
+                        }
                     }
                 }
                 Node::IndexWrite { receiver: Some(r), .. } => {
@@ -1817,61 +1929,81 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
         held_out
     };
     let mut out: Vec<UnspelledMutation> = Vec::new();
-    let mut push =
-        |span: rigor_parse::Span, until: usize, closure: bool, names: HashSet<String>| {
-            let mut names: Vec<String> = names.into_iter().collect();
-            names.sort();
-            out.extend(
-                names.into_iter().map(|name| UnspelledMutation { span, until, name, closure }),
-            );
-        };
+    let mut push = |span: rigor_parse::Span,
+                    until: usize,
+                    closure: bool,
+                    missing_keys: bool,
+                    names: HashSet<String>| {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        let conditional = conditional_at(span);
+        out.extend(names.into_iter().map(|name| UnspelledMutation {
+            span,
+            until,
+            name,
+            closure,
+            conditional,
+            missing_keys,
+        }));
+    };
     for (_, n) in ast.iter() {
         match n {
             Node::Statements { span, kind: StatementsKind::Inert, .. }
                 if statement_yields.contains(span) =>
             {
                 let names: HashSet<String> = yields[span].iter().cloned().collect();
-                push(*span, usize::MAX, false, names);
+                push(*span, usize::MAX, false, false, names);
             }
             // `OpaqueMutation.floor`: the receiver handed to unread code.
-            Node::Call { span, .. } if opaque_receiver_local(ast, n).is_some() => {
-                let names: HashSet<String> = opaque_receiver_local(ast, n).into_iter().collect();
-                push(*span, usize::MAX, false, names);
+            // The reference's `floor_after_written_local` also floors every
+            // local that may hold the same object through a copy link
+            // (`d = xs; d.send(name)` floors `xs` too).
+            Node::Call { span, .. } if !opaque_receiver_locals(ast, n).is_empty() => {
+                let names: HashSet<String> = opaque_receiver_locals(ast, n)
+                    .into_iter()
+                    .flat_map(|name| expand_aliases(&name, *span))
+                    .collect();
+                push(*span, usize::MAX, false, false, names);
             }
             // An opaque proc called with the local (`blk.call(xs)`,
-            // `blk.(xs)`): ADR-127's `OPAQUE_CALLEES`, which the reference
-            // already floored at v0.4.8.
+            // `blk.(xs)`, `blk.call(k: xs)`): ADR-127's `OPAQUE_CALLEES`,
+            // which the reference already floored at v0.4.8.
             Node::Call { receiver: Some(_), method, args, span, .. }
                 if method == "call" && !args.is_empty() =>
             {
-                let names: HashSet<String> = args
-                    .iter()
-                    .filter_map(|&a| match ast.get(a) {
-                        Node::LocalVariableRead { name, .. } => Some(name.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                push(*span, usize::MAX, false, names);
+                let mut names: HashSet<String> = HashSet::new();
+                for &a in args {
+                    match ast.get(a) {
+                        Node::LocalVariableRead { name, .. } => {
+                            names.insert(name.clone());
+                        }
+                        _ => keyword_local_values(ast, a, &mut names),
+                    }
+                }
+                push(*span, usize::MAX, false, false, names);
             }
             Node::Lambda { body, span, .. } => {
-                let found = scan(body);
+                let found = scan(body, false);
                 let mut names = through_aliases(&found);
                 names.extend(found.stored.iter().cloned());
-                push(*span, usize::MAX, true, names);
+                push(*span, usize::MAX, true, false, names);
+                push(*span, usize::MAX, true, true, found.default_opened.clone());
             }
             Node::Call { block_body, block_span: Some(_), span, .. } if !block_body.is_empty() => {
-                let found = scan(block_body);
-                push(*span, usize::MAX, true, through_aliases(&found));
+                let found = scan(block_body, false);
+                push(*span, usize::MAX, true, false, through_aliases(&found));
             }
             Node::BeginRescue { main_body, clauses, .. } if !clauses.is_empty() => {
-                let found = scan(main_body);
+                let found = scan(main_body, true);
                 let mut names = through_aliases(&found);
                 names.extend(found.receivers.iter().cloned());
                 names.extend(found.yielded.iter().cloned());
                 // One range per clause: a rebind in one clause says nothing
-                // about its siblings.
+                // about its siblings. The floor also reaches the code after
+                // the `begin`: the rescue entry's floor joins the body's
+                // post-scope, so a read after the construct sees it too.
                 for clause in clauses {
-                    push(clause.span, clause.span.1, false, names.clone());
+                    push(clause.span, usize::MAX, false, false, names.clone());
                 }
             }
             _ => {}
@@ -1879,6 +2011,52 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
     }
     if out.is_empty() {
         return out;
+    }
+    // A floor in one arm of an `if` whose other arm also floors the same
+    // local runs on every path, so the reference's join keeps the class
+    // (`if c; yield o; else; yield o; end; o.zork` still reports).
+    let mut flags = Vec::with_capacity(out.len());
+    for m in &out {
+        if !m.conditional {
+            flags.push(false);
+            continue;
+        }
+        let mut still_conditional = false;
+        for &(bs, node) in &branches {
+            if !(bs.0 <= m.span.0 && m.span.1 <= bs.1) {
+                continue;
+            }
+            match ast.get(node) {
+                Node::If { then_body, else_body, .. } => {
+                    let g = branch_group(ast, node, m.span.0);
+                    if g == 0 {
+                        continue;
+                    }
+                    let other = if g == 1 { else_body } else { then_body };
+                    let other_floors = span_hull(ast, other).is_some_and(|os| {
+                        out.iter().any(|x| {
+                            x.name == m.name
+                                && os.0 <= x.span.0
+                                && x.span.1 <= os.1
+                        })
+                    });
+                    if !other_floors {
+                        still_conditional = true;
+                    }
+                }
+                Node::Case { .. } | Node::Logical { .. } => {
+                    if branch_group(ast, node, m.span.0) != 0 {
+                        still_conditional = true;
+                    }
+                }
+                Node::Loop { .. } => still_conditional = true,
+                _ => {}
+            }
+        }
+        flags.push(still_conditional);
+    }
+    for (m, flag) in out.iter_mut().zip(flags) {
+        m.conditional = flag;
     }
     // `argument_floor_writes`' immutable-literal rule.
     let mut written: HashSet<&str> = HashSet::new();
@@ -2023,6 +2201,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
     type Keyed = Vec<(NodeId, Option<Key>)>;
     // Locals with a literal / constant carrier write.
     let mut carriers: HashSet<Key> = HashSet::new();
+    let mut string_carriers: HashSet<Key> = HashSet::new();
     for (_, n) in ast.iter() {
         if let Node::LocalVariableWrite { name, value, span, .. } = n {
             let mut root = *value;
@@ -2036,7 +2215,11 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                     | Node::StringLit { .. }
                     | Node::ConstantRead { .. }
             ) {
-                carriers.insert(key_at(name, *span));
+                let key = key_at(name, *span);
+                if matches!(ast.get(root), Node::StringLit { .. }) {
+                    string_carriers.insert(key.clone());
+                }
+                carriers.insert(key);
             }
         }
     }
@@ -2055,8 +2238,13 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
         .map(|(s, name)| key_at(&name, s))
         .filter(|k| carriers.contains(k))
         .collect();
-    // The unspelled floors, by key: the ranges whose reads are tainted.
-    let mut unspelled: std::collections::HashMap<Key, Vec<(usize, usize)>> =
+    // The unspelled floors, by key: the ranges whose reads are tainted,
+    // each with whether the reference keeps the binding's class there.
+    let mut unspelled: std::collections::HashMap<Key, Vec<(usize, usize, bool)>> =
+        std::collections::HashMap::new();
+    // `default=` in a lambda: ranges where a missing hash key reads the
+    // opened default rather than `nil`.
+    let mut default_opened: std::collections::HashMap<Key, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
     // The earliest write of each key, for the closure rule below.
     let mut first_write: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
@@ -2101,9 +2289,24 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
         if !carriers.contains(&key) {
             continue;
         }
-        unspelled.entry(key).or_default().push((m.span.0, m.until));
+        if m.missing_keys {
+            default_opened
+                .entry(key)
+                .or_default()
+                .push((m.span.0, m.until));
+        } else {
+            // A conditional floor loses a shape's class on the reference's
+            // join with the unfloored arm (`if c; yield o; end; o.zork` is
+            // silent there); a literal String keeps its class (`"x" | String`
+            // still reports).
+            let keep_shape = !m.conditional || string_carriers.contains(&key);
+            unspelled
+                .entry(key)
+                .or_default()
+                .push((m.span.0, m.until, keep_shape));
+        }
     }
-    if floored.is_empty() && unspelled.is_empty() {
+    if floored.is_empty() && unspelled.is_empty() && default_opened.is_empty() {
         return FloorTaint::default();
     }
     let key_of = |id: NodeId| match ast.get(id) {
@@ -2142,9 +2345,9 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
         }
     }
     let cond_spans = SpanForest::new(conds.iter().map(|(_, _, r)| *r).collect());
-    // Each plain local write: its target, the joins around it, and its
-    // value's roots.
-    let mut writes: Vec<(Key, Vec<NodeId>, Keyed, rigor_parse::Span)> = Vec::new();
+    // Each plain local write: its target, the joins around it, its value's
+    // roots, and the value node.
+    let mut writes: Vec<(Key, Vec<NodeId>, Keyed, rigor_parse::Span, NodeId)> = Vec::new();
     for (_, n) in ast.iter() {
         let (Node::LocalVariableWrite { name, value, span, .. }
         | Node::LocalVariableOpWrite { name, value, span, .. }) = n
@@ -2158,7 +2361,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
             .collect();
         let mut roots = Vec::new();
         value_roots(ast, *value, &mut roots);
-        writes.push((key_at(name, *span), around, keyed(roots), *span));
+        writes.push((key_at(name, *span), around, keyed(roots), *span, *value));
     }
     // Where an unspelled range ends (PR #1406 review, cause 1): at the end
     // of the first later plain write of the local that runs whenever
@@ -2171,6 +2374,43 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
         .filter_map(|(_, n)| match n {
             Node::LocalVariableWrite { name, span, .. } => Some((key_at(name, *span), *span)),
             _ => None,
+        })
+        .collect();
+    // Jump targets for `break` / `next`: the innermost loop or block call
+    // around the jump. A write inside that same target after the jump can be
+    // skipped, so it does not end the floor range. (`redo` restarts the body,
+    // so the rebind after it is reached before the loop can exit.)
+    let jump_targets: Vec<(rigor_parse::Span, rigor_parse::Span)> = ast
+        .iter()
+        .filter_map(|(_, n)| {
+            let (jspan, kind) = match n {
+                Node::Statements {
+                    span,
+                    kind: StatementsKind::Jump(kind),
+                    ..
+                }
+                | Node::Other {
+                    span,
+                    jump: Some(kind),
+                } => (*span, *kind),
+                _ => return None,
+            };
+            if !matches!(
+                kind,
+                rigor_parse::JumpKind::Break | rigor_parse::JumpKind::Next
+            ) {
+                return None;
+            }
+            let target = branching
+                .iter()
+                .filter(|&&(ts, node)| {
+                    matches!(ast.get(node), Node::Loop { .. } | Node::Call { .. })
+                        && ts.0 <= jspan.0
+                        && jspan.1 <= ts.1
+                })
+                .min_by_key(|&&(ts, _)| ts.1 - ts.0)
+                .map(|&(ts, _)| ts)?;
+            Some((jspan, target))
         })
         .collect();
     let range_end = |key: &Key, from: usize, until: usize| -> usize {
@@ -2187,6 +2427,14 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                         && branch_group(ast, node, w.0) == branch_group(ast, node, from)
                 })
             })
+            .filter(|(_, w)| {
+                !jump_targets.iter().any(|&(jspan, target)| {
+                    from <= jspan.0
+                        && jspan.1 <= w.0
+                        && target.0 <= w.0
+                        && w.1 <= target.1
+                })
+            })
             .map(|(_, w)| w.1)
             .min()
             .map_or(until, |end| end.min(until))
@@ -2194,6 +2442,38 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
     for (key, ranges) in unspelled.iter_mut() {
         for range in ranges.iter_mut() {
             range.1 = range_end(key, range.0, range.1);
+        }
+    }
+    for (key, ranges) in default_opened.iter_mut() {
+        for range in ranges.iter_mut() {
+            range.1 = range_end(key, range.0, range.1);
+        }
+    }
+    // A construct inside a loop whose floor survives to the loop's back edge
+    // also floors the loop's earlier reads on the next iteration (row 5:
+    // `while c; o[0].zork; o = [1]; yield o; end`).
+    let loop_spans: Vec<rigor_parse::Span> = ast
+        .iter()
+        .filter_map(|(_, n)| matches!(n, Node::Loop { .. }).then(|| n.span()))
+        .collect();
+    let wraps: Vec<(Key, (usize, usize, bool))> = unspelled
+        .iter()
+        .flat_map(|(key, ranges)| {
+            ranges.iter().filter_map(|&(from, until, keep)| {
+                loop_spans.iter().find_map(|&lspan| {
+                    if lspan.0 <= from && from < lspan.1 && until >= lspan.1 {
+                        Some((key.clone(), (lspan.0, from, keep)))
+                    } else {
+                        None
+                    }
+                })
+            })
+        })
+        .collect();
+    for (key, range) in wraps {
+        let ranges = unspelled.entry(key).or_default();
+        if !ranges.contains(&range) {
+            ranges.push(range);
         }
     }
     // A read in the OTHER arm of an `if` / `case` that holds the range's
@@ -2227,14 +2507,32 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
     // stands. `d = c` taken BEFORE the construct copies the shape the
     // reference still has, and `d` stays clean (PR #1406 review, cause 4).
     let in_unspelled =
-        |unspelled: &std::collections::HashMap<Key, Vec<(usize, usize)>>, id: NodeId, k: &Key| {
+        |unspelled: &std::collections::HashMap<Key, Vec<(usize, usize, bool)>>, id: NodeId, k: &Key| {
             let at = ast.get(id).span().0;
             unspelled.get(k).is_some_and(|ranges| {
-                ranges
-                    .iter()
-                    .any(|&(from, until)| from <= at && at < until && !exclusive_arm(from, at))
+                ranges.iter().any(|&(from, until, _)| {
+                    from <= at && at < until && !exclusive_arm(from, at)
+                })
             })
         };
+    let keep_shape_at = |unspelled: &std::collections::HashMap<Key, Vec<(usize, usize, bool)>>,
+                         id: NodeId,
+                         k: &Key|
+     -> bool {
+        let at = ast.get(id).span().0;
+        unspelled.get(k).is_some_and(|ranges| {
+            let mut any = false;
+            for &(from, until, keep) in ranges {
+                if from <= at && at < until && !exclusive_arm(from, at) {
+                    any = true;
+                    if !keep {
+                        return false;
+                    }
+                }
+            }
+            any
+        })
+    };
     let mut tainted: HashSet<Key> = floored.clone();
     // The keys a tainted join or value wrote (never a floored one).
     let mut derived: HashSet<Key> = HashSet::new();
@@ -2252,7 +2550,7 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                 grown = true;
             }
         }
-        for (target, around, roots, wspan) in &writes {
+        for (target, around, roots, wspan, value) in &writes {
             if derived.contains(target) || floored.contains(target) {
                 continue;
             }
@@ -2272,7 +2570,31 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                 .iter()
                 .any(|(r, k)| k.as_ref().is_some_and(|k| in_unspelled(&unspelled, *r, k)));
             if copies {
-                let range = (wspan.1, range_end(target, wspan.1, usize::MAX));
+                // A call on an in-range read hands back a value typed
+                // through the floored binding (`o.first` is `Dynamic` on
+                // the reference's `Array[Dynamic[Integer]]`), so its class
+                // is unknown too; a plain copy keeps the class.
+                let element_call = matches!(
+                    ast.get(*value),
+                    Node::Call { receiver: Some(_), method, .. }
+                        if ELEMENT_READ_METHODS.contains(&method.as_str())
+                );
+                if element_call {
+                    if !derived.contains(target) {
+                        tainted.insert(target.clone());
+                        derived.insert(target.clone());
+                        grown = true;
+                    }
+                    continue;
+                }
+                let keep_shape = roots.iter().all(|(r, k)| {
+                    let Some(k) = k else { return true };
+                    if !in_unspelled(&unspelled, *r, k) {
+                        return true;
+                    }
+                    keep_shape_at(&unspelled, *r, k)
+                });
+                let range = (wspan.1, range_end(target, wspan.1, usize::MAX), keep_shape);
                 let ranges = unspelled.entry(target.clone()).or_default();
                 if !ranges.contains(&range) {
                     ranges.push(range);
@@ -2300,14 +2622,81 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
             }
             // The reference's floor keeps the class (`[1]` becomes
             // `Array[Dynamic[Integer]]`, `"x"` `String`): only the shape
-            // is unknown at such a read.
-            if ranged && !joined {
+            // is unknown at such a read. A conditional floor of a shape
+            // loses the class on the reference's join.
+            if ranged && !joined && keep_shape_at(&unspelled, id, &k) {
                 shape_only.insert(id);
+            }
+        }
+    }
+    // `default=` in a lambda opens the hash's missing keys: a read of a
+    // key that is not in the literal shape's known keys sees the default
+    // (a known key keeps its value and still reports).
+    if !default_opened.is_empty() {
+        let mut known_keys: HashMap<Key, HashSet<String>> = HashMap::new();
+        for (_, n) in ast.iter() {
+            if let Node::LocalVariableWrite { name, value, span, .. } = n {
+                if let Node::HashLit { elements, assoc_keys, .. } = ast.get(*value) {
+                    let entry = known_keys.entry(key_at(name, *span)).or_default();
+                    for &e in elements {
+                        if !assoc_keys.contains(&e) {
+                            continue;
+                        }
+                        match ast.get(e) {
+                            Node::SymbolLit { value, .. } => {
+                                entry.insert(format!("s:{value}"));
+                            }
+                            Node::StringLit { value, .. } => {
+                                entry.insert(format!("t:{value}"));
+                            }
+                            Node::IntegerLit { value: Some(i), .. } => {
+                                entry.insert(format!("i:{i}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for (_, n) in ast.iter() {
+            let Node::Call { receiver: Some(r), method, args, .. } = n else {
+                continue;
+            };
+            if !matches!(method.as_str(), "[]" | "fetch" | "dig") {
+                continue;
+            }
+            let Node::LocalVariableRead { name, span } = ast.get(*r) else {
+                continue;
+            };
+            let key = key_at(name, *span);
+            let Some(ranges) = default_opened.get(&key) else {
+                continue;
+            };
+            let at = ast.get(*r).span().0;
+            if !ranges.iter().any(|&(from, until)| from <= at && at < until) {
+                continue;
+            }
+            let known = args.first().and_then(|&a| match ast.get(a) {
+                Node::SymbolLit { value, .. } => Some(format!("s:{value}")),
+                Node::StringLit { value, .. } => Some(format!("t:{value}")),
+                Node::IntegerLit { value: Some(i), .. } => Some(format!("i:{i}")),
+                _ => None,
+            });
+            if !known.is_some_and(|k| known_keys.get(&key).is_some_and(|ks| ks.contains(&k))) {
+                out.insert(*r);
             }
         }
     }
     FloorTaint { nodes: out, shape_only }
 }
+
+/// Methods whose result is one of the receiver's elements (`Array#first`,
+/// `Hash#[]`, …): on a floored binding that element's class is unknown, so a
+/// copy of the call result is fully tainted, not merely shape-only.
+const ELEMENT_READ_METHODS: &[&str] = &[
+    "first", "last", "[]", "at", "fetch", "dig", "pop", "shift", "sample", "min", "max", "find",
+    "detect",
+];
 
 /// The constructs under which a statement may not run, or may run more
 /// than once, for the range arithmetic of an unspelled floor
