@@ -13824,3 +13824,77 @@ def f; Repo.nilr { return 1 }; end; f.succ
         ]
     );
 }
+
+/// rigor-rs#1388 finding 7: `tap` / `then` / `yield_self` bind the block
+/// parameter to the receiver's `self` projection. A disagreeing union (`bool`,
+/// `String | Integer`, `Array[Integer] | Array[String]`) declines to untyped;
+/// an agreeing union or a single class keeps firing.
+#[test]
+fn project_sig_tap_block_self_type_1388() {
+    let rbs = r#"
+class W
+  def self.b: () -> bool
+  def self.t: () -> true
+  def self.s: () -> String
+  def self.u: () -> (String | Integer)
+  def self.ss: () -> ("a" | "b")
+  def self.arrs: () -> (Array[Integer] | Array[String])
+  def self.one: () -> Array[Integer]
+end
+"#;
+    let src = b"\
+W.b.tap { |v| v.nope }
+W.b.then { |v| v.nope }
+W.b.yield_self { |v| v.nope }
+W.u.tap { |v| v.nope }
+W.u.then { |v| v.nope }
+W.arrs.tap { |v| v.nope }
+W.s.tap { |v| v.nope }
+W.t.tap { |v| v.nope }
+W.ss.tap { |v| v.nope }
+W.one.tap { |v| v.nope }
+\"s\".tap { |v| v.nope }
+1.tap { |v| v.upcase }
+";
+    let line_of = |off: usize| src[..off].iter().filter(|&&b| b == b'\n').count() + 1;
+    let rows: Vec<(&str, usize, String)> =
+        run_with_project_sig("issue1388-tap-bool", rbs, src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_of(d.start_offset), d.message))
+            .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                7,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                8,
+                "undefined method `nope' for TrueClass".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                9,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                10,
+                "undefined method `nope' for Array[Integer]".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                11,
+                "undefined method `nope' for String".to_string()
+            ),
+            (
+                CALL_UNDEFINED_METHOD,
+                12,
+                "undefined method `upcase' for Integer".to_string()
+            ),
+        ]
+    );
+}
