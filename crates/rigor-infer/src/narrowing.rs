@@ -172,6 +172,14 @@ enum SlotKind {
     Constant,
 }
 
+#[derive(Clone, Copy)]
+enum IntCmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 /// `match_receiver_edges`' answer (narrowing.rb:1860): which of a match
 /// operator's edges the receiver lets the analysis narrow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3175,6 +3183,15 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         }
     }
 
+    /// `Narrowing.case_when_types` (`narrowing.rb`): the truthy union and
+    /// falsey edge of one clause's conditions over the subject type. The
+    /// catalogue follows the reference: integer literal / integer range on an
+    /// integer-rooted subject, a Symbol literal on a finite trusted-literal
+    /// domain, Regexp (falsey unchanged), then class / nil / true / false /
+    /// range conditions. A range that missed the integer rule keeps the
+    /// running falsey edge and is not fully narrowable (`CaseLiterals.class_fallback`).
+    /// A condition with no rule is unread: it keeps the entry type on both
+    /// edges and makes the falsey edge incomplete.
     fn case_when_types(
         &mut self,
         current: TypeId,
@@ -3186,16 +3203,40 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let mut unread = false;
 
         for &condition in conditions {
-            // Integer literal/range refinement is the numeric predicate
-            // family S5 explicitly does not port. For an integer-rooted
-            // subject the reference does not use the broad `Numeric` class
-            // answer (its falsey edge is deliberately not `not-Numeric`), so
-            // treating the condition as a class test here would be wrong
-            // rather than merely imprecise. Leave it unread and deferred.
-            if self.integer_refinement_condition(condition) && self.integer_rooted_type(current) {
-                unread = true;
-                fully_narrowable = false;
-                continue;
+            if let Some((low, high)) = self.case_equality_integer_range(condition) {
+                if self.integer_rooted_type(current) {
+                    let truthy = match low {
+                        Some(low) => self.narrow_integer_comparison(current, IntCmp::Ge, low),
+                        None => current,
+                    };
+                    let truthy = match high {
+                        Some(high) => self.narrow_integer_comparison(truthy, IntCmp::Le, high),
+                        None => truthy,
+                    };
+                    let falsey = self.integer_outside_range(falsey_type, low, high);
+                    truthy_members.push(truthy);
+                    falsey_type = falsey;
+                    continue;
+                }
+            }
+            if let Some(literal) = self.integer_literal_condition(condition) {
+                if self.integer_rooted_type(current) {
+                    let truthy = self.narrow_integer_equal(current, &literal);
+                    let falsey = self.narrow_integer_not_equal(falsey_type, &literal);
+                    truthy_members.push(truthy);
+                    falsey_type = falsey;
+                    continue;
+                }
+            }
+            if let Node::SymbolLit { raw, .. } = self.ast.get(condition).clone() {
+                if self.finite_trusted_literal_domain(current) {
+                    let symbol = Scalar::Sym(raw);
+                    let truthy = self.narrow_finite_equal(current, &symbol, true);
+                    let falsey = self.narrow_finite_equal(falsey_type, &symbol, false);
+                    truthy_members.push(truthy);
+                    falsey_type = falsey;
+                    continue;
+                }
             }
             if self.regexp_literal(condition) {
                 let truthy = self.regexp_case_equality_type(current);
@@ -3204,9 +3245,17 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             }
             if let Some(target) = self.when_condition_class(condition) {
                 let truthy = self.narrow_class(current, &target, false);
-                let falsey = self.narrow_not_class(falsey_type, &target, false);
+                if matches!(self.ast.get(condition), Node::Range { .. }) {
+                    // `CaseLiterals.class_fallback`: a failed Range#=== proves
+                    // only that the value lies outside the endpoints, not that
+                    // it is not a String / Numeric, so the falsey edge stays
+                    // the running accumulator and the clause is not fully
+                    // narrowable.
+                    fully_narrowable = false;
+                } else {
+                    falsey_type = self.narrow_not_class(falsey_type, &target, false);
+                }
                 truthy_members.push(truthy);
-                falsey_type = falsey;
                 continue;
             }
             unread = true;
@@ -3225,7 +3274,334 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         } else {
             current
         };
-        (body, next, !unread)
+        // The port now follows the reference's whole condition catalogue:
+        // an unread condition (or a Range's `class_fallback`) keeps the entry
+        // type on the falsey edge exactly as the reference does, so the two
+        // scopes are the reference's and no dependent reader needs the
+        // decline poison.
+        (body, next, true)
+    }
+
+    /// `exhausted_when_case?` (`narrowing.rb:548`): whether the falsey scope
+    /// after the last clause reads the case subject as `Bot`. The subject
+    /// slot is the reference's `case_subject_slot` — a local, instance,
+    /// global or constant read, or a local/ivar write, through single
+    /// parentheses. An inferred parameter's `Bot` proves nothing (ADR-67).
+    pub(crate) fn case_exhausted_when(&mut self, subject: NodeId, scope: &Scope) -> bool {
+        let Some(slot) = self.case_subject_slot(subject, scope) else {
+            return false;
+        };
+        if !matches!(self.interner.get(slot.current), Type::Bottom) {
+            return false;
+        }
+        if matches!(slot.kind, SlotKind::Local | SlotKind::Ivar)
+            && scope.inferred_param(&slot.name)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// The subject slot's current type in `scope`, for the evaluator's
+    /// wide-subject check (a missing slot reads as `None`).
+    pub(crate) fn case_subject_current(
+        &mut self,
+        subject: NodeId,
+        scope: &Scope,
+    ) -> Option<TypeId> {
+        self.case_subject_slot(subject, scope).map(|slot| slot.current)
+    }
+
+    /// `case_equality_integer_range` (`narrowing.rb:2405`): `(low, high)` for
+    /// a Range whose endpoints are both absent or Integer literals, with
+    /// `...` decrementing a finite high. `None` for any other shape. `None`
+    /// inside a present endpoint is the reference's symbolic infinity.
+    fn case_equality_integer_range(&self, condition: NodeId) -> Option<(Option<i128>, Option<i128>)> {
+        let Node::Range { left, right, exclude_end, .. } = self.ast.get(condition) else {
+            return None;
+        };
+        let endpoint = |node: Option<&NodeId>| -> Option<Option<i128>> {
+            match node {
+                None => Some(None),
+                Some(&id) => match self.ast.get(id) {
+                    Node::IntegerLit { value: Some(v), .. } => Some(Some(*v as i128)),
+                    Node::IntegerLit { digits: Some(d), .. } => {
+                        d.parse::<i128>().ok().map(Some)
+                    }
+                    _ => None,
+                },
+            }
+        };
+        let low = endpoint(left.as_ref())?;
+        let mut high = endpoint(right.as_ref())?;
+        if *exclude_end {
+            if let Some(h) = high {
+                high = Some(h.checked_sub(1)?);
+            }
+        }
+        Some((low, high))
+    }
+
+    /// `case_equality_integer_literal`: the Scalar of an Integer literal
+    /// condition, or `None` for any other node.
+    fn integer_literal_condition(&self, condition: NodeId) -> Option<Scalar> {
+        match self.ast.get(condition) {
+            Node::IntegerLit { value: Some(v), .. } => Some(Scalar::Int(*v)),
+            Node::IntegerLit { digits: Some(d), .. } => Some(Scalar::BigInt(d.clone())),
+            _ => None,
+        }
+    }
+
+    fn integer_literal_i128(literal: &Scalar) -> Option<i128> {
+        match literal {
+            Scalar::Int(v) => Some(*v as i128),
+            Scalar::BigInt(d) => d.parse::<i128>().ok(),
+            _ => None,
+        }
+    }
+
+    /// `narrow_integer_equal` (`narrowing.rb:302`): equality with an Integer
+    /// literal on an integer-rooted carrier.
+    fn narrow_integer_equal(&mut self, ty: TypeId, literal: &Scalar) -> TypeId {
+        let Some(value) = Self::integer_literal_i128(literal) else {
+            return match self.interner.get(ty).clone() {
+                Type::Constant(scalar) => {
+                    if scalar == *literal {
+                        ty
+                    } else {
+                        self.interner.bottom()
+                    }
+                }
+                Type::Union(members) => {
+                    let narrowed = members
+                        .iter()
+                        .map(|&member| self.narrow_integer_equal(member, literal))
+                        .collect();
+                    self.union_members(narrowed)
+                }
+                Type::Nominal { .. } => {
+                    if self.nominal_class_name(ty).as_deref() == Some("Integer") {
+                        self.interner.intern(Type::Constant(literal.clone()))
+                    } else {
+                        ty
+                    }
+                }
+                _ => ty,
+            };
+        };
+        match self.interner.get(ty).clone() {
+            Type::Constant(scalar) => {
+                if Self::integer_literal_i128(&scalar) == Some(value) || scalar == *literal {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::IntegerRange { min, max } => {
+                let covers = min.is_none_or(|m| (m as i128) <= value)
+                    && max.is_none_or(|m| value <= (m as i128));
+                if covers {
+                    self.interner.intern(Type::Constant(literal.clone()))
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::Nominal { .. } => {
+                if self.nominal_class_name(ty).as_deref() == Some("Integer")
+                    && matches!(self.interner.get(ty), Type::Nominal { args, .. } if args.is_empty())
+                {
+                    self.interner.intern(Type::Constant(literal.clone()))
+                } else {
+                    ty
+                }
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_integer_equal(member, literal))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            _ => ty,
+        }
+    }
+
+    /// `narrow_integer_not_equal` (`narrowing.rb:313`): remove an Integer
+    /// literal from a constant / contiguous range / union.
+    fn narrow_integer_not_equal(&mut self, ty: TypeId, literal: &Scalar) -> TypeId {
+        let Some(value) = Self::integer_literal_i128(literal) else {
+            return ty;
+        };
+        match self.interner.get(ty).clone() {
+            Type::Constant(scalar) => {
+                if Self::integer_literal_i128(&scalar) == Some(value) || scalar == *literal {
+                    self.interner.bottom()
+                } else {
+                    ty
+                }
+            }
+            Type::IntegerRange { min, max } => {
+                if min.is_some_and(|m| (m as i128) > value)
+                    || max.is_some_and(|m| (m as i128) < value)
+                {
+                    return ty;
+                }
+                let min_eq = min.is_some_and(|m| (m as i128) == value);
+                let max_eq = max.is_some_and(|m| (m as i128) == value);
+                if min_eq && max_eq {
+                    return self.interner.bottom();
+                }
+                if min_eq {
+                    let Some(next) = value.checked_add(1) else {
+                        return ty;
+                    };
+                    if next > i64::MAX as i128 {
+                        return ty;
+                    }
+                    return self.build_narrowing_integer_range(Some(next as i64), max);
+                }
+                if max_eq {
+                    let Some(prev) = value.checked_sub(1) else {
+                        return ty;
+                    };
+                    if prev < i64::MIN as i128 {
+                        return ty;
+                    }
+                    return self.build_narrowing_integer_range(min, Some(prev as i64));
+                }
+                ty
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_integer_not_equal(member, literal))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            _ => ty,
+        }
+    }
+
+    /// `narrow_integer_comparison` (`narrowing.rb:250`): intersect an
+    /// integer-rooted carrier with `x <cmp> bound`.
+    fn narrow_integer_comparison(&mut self, ty: TypeId, cmp: IntCmp, bound: i128) -> TypeId {
+        match self.interner.get(ty).clone() {
+            Type::Constant(scalar) => {
+                let Some(value) = Self::integer_literal_i128(&scalar) else {
+                    return self.interner.bottom();
+                };
+                let ok = match cmp {
+                    IntCmp::Lt => value < bound,
+                    IntCmp::Le => value <= bound,
+                    IntCmp::Gt => value > bound,
+                    IntCmp::Ge => value >= bound,
+                };
+                if ok {
+                    ty
+                } else {
+                    self.interner.bottom()
+                }
+            }
+            Type::IntegerRange { min, max } => {
+                let lower = min.map(|m| m as i128);
+                let upper = max.map(|m| m as i128);
+                let (new_lower, new_upper) = match cmp {
+                    IntCmp::Lt => (lower, Self::min_bound(upper, bound.checked_sub(1))),
+                    IntCmp::Le => (lower, Self::min_bound(upper, Some(bound))),
+                    IntCmp::Gt => (Self::max_bound(lower, bound.checked_add(1)), upper),
+                    IntCmp::Ge => (Self::max_bound(lower, Some(bound)), upper),
+                };
+                if let (Some(lo), Some(hi)) = (new_lower, new_upper) {
+                    if lo > hi {
+                        return self.interner.bottom();
+                    }
+                }
+                let min_out = new_lower.and_then(|v| i64::try_from(v).ok());
+                let max_out = new_upper.and_then(|v| i64::try_from(v).ok());
+                if new_lower.is_some() && min_out.is_none() {
+                    return ty;
+                }
+                if new_upper.is_some() && max_out.is_none() {
+                    return ty;
+                }
+                self.build_narrowing_integer_range(min_out, max_out)
+            }
+            Type::Nominal { .. } => {
+                if self.nominal_class_name(ty).as_deref() == Some("Integer")
+                    && matches!(self.interner.get(ty), Type::Nominal { args, .. } if args.is_empty())
+                {
+                    let universal =
+                        self.interner.intern(Type::IntegerRange { min: None, max: None });
+                    self.narrow_integer_comparison(universal, cmp, bound)
+                } else {
+                    ty
+                }
+            }
+            Type::Union(members) => {
+                let narrowed = members
+                    .iter()
+                    .map(|&member| self.narrow_integer_comparison(member, cmp, bound))
+                    .collect();
+                self.union_members(narrowed)
+            }
+            _ => ty,
+        }
+    }
+
+    fn min_bound(a: Option<i128>, b: Option<i128>) -> Option<i128> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    }
+
+    fn max_bound(a: Option<i128>, b: Option<i128>) -> Option<i128> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    }
+
+    fn build_narrowing_integer_range(
+        &mut self,
+        min: Option<i64>,
+        max: Option<i64>,
+    ) -> TypeId {
+        match (min, max) {
+            (Some(lo), Some(hi)) if lo == hi => {
+                self.interner.intern(Type::Constant(Scalar::Int(lo)))
+            }
+            (min, max) => self.interner.intern(Type::IntegerRange { min, max }),
+        }
+    }
+
+    /// `CaseLiterals.integer_outside_range`: the falsey edge of a failed
+    /// Integer range test, keeping the part below the low bound and above the
+    /// high bound.
+    fn integer_outside_range(
+        &mut self,
+        ty: TypeId,
+        low: Option<i128>,
+        high: Option<i128>,
+    ) -> TypeId {
+        if let Type::Union(members) = self.interner.get(ty).clone() {
+            let narrowed = members
+                .iter()
+                .map(|&member| self.integer_outside_range(member, low, high))
+                .collect();
+            return self.union_members(narrowed);
+        }
+        let below = match low {
+            Some(low) => self.narrow_integer_comparison(ty, IntCmp::Lt, low),
+            None => self.interner.bottom(),
+        };
+        let above = match high {
+            Some(high) => self.narrow_integer_comparison(ty, IntCmp::Gt, high),
+            None => self.interner.bottom(),
+        };
+        self.union_members(vec![below, above])
     }
 
     /// The class list `record_bot_guard` receives. The reference builds it
@@ -3428,21 +3804,6 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
 
     fn regexp_literal(&self, node: NodeId) -> bool {
         matches!(self.ast.get(node), Node::RegexpLit { .. })
-    }
-
-    fn integer_refinement_condition(&self, node: NodeId) -> bool {
-        match self.ast.get(node) {
-            Node::IntegerLit { .. } => true,
-            Node::Range { left, right, .. } => {
-                let integer_endpoint = |endpoint: Option<&NodeId>| {
-                    endpoint.is_none_or(|&bound| {
-                        matches!(self.ast.get(bound), Node::IntegerLit { .. })
-                    })
-                };
-                integer_endpoint(left.as_ref()) && integer_endpoint(right.as_ref())
-            }
-            _ => false,
-        }
     }
 
     fn integer_rooted_type(&self, ty: TypeId) -> bool {

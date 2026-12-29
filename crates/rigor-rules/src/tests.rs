@@ -14036,3 +14036,218 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
         assert_eq!(&got, expected, "control: {}", String::from_utf8_lossy(src));
     }
 }
+
+/// Issue #1455 — the #3446 exhaustive-case decline's non-local and
+/// dynamic-subject rows, measured against the `v0.4.9` oracle. Every row
+/// below is a full `(rule, line, col, severity, message)` tuple plus exit
+/// code (1 when an error diagnostic is emitted, 0 otherwise). Controls are
+/// the exhaustive class / integer / range / Symbol / ivar / global / constant
+/// cases, `else` present, multiple `when` values, `case`/`in`, and the
+/// reference-silent `Array#sample` / `bool` subject declines.
+type Issue1455Diag = (String, (usize, usize), Severity, String);
+type Issue1455Row = (&'static [u8], Vec<Issue1455Diag>);
+
+const PNR_1455: &str = "possible nil receiver: `upcase' is undefined on NilClass";
+
+fn issue1455_diags(src: &[u8], diags: &[Diagnostic]) -> Vec<Issue1455Diag> {
+    diags
+        .iter()
+        .map(|d| {
+            let (line, col) = line_col(src, d.start_offset);
+            (
+                d.rule_id.to_string(),
+                (line, col),
+                d.severity,
+                d.message.clone(),
+            )
+        })
+        .collect()
+}
+
+fn issue1455_exit(diags: &[Diagnostic]) -> i32 {
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        1
+    } else {
+        0
+    }
+}
+
+#[test]
+fn issue1455_exhaustive_case_residuals_match_the_oracle() {
+    let pnr = |line, col| {
+        vec![(
+            CALL_POSSIBLE_NIL_RECEIVER.to_string(),
+            (line, col),
+            Severity::Error,
+            PNR_1455.to_string(),
+        )]
+    };
+    let rows: Vec<Issue1455Row> = vec![
+        // Confirmed row 1: a local the port reads Dynamic under class conditions.
+        (
+            b"def m(o)\n  x = o.kind\n  r = case x when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Confirmed row 2: a def-local union with a clause missing.
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  case x when 1 then z = \"i\" end\n  z.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Dynamic local under Integer conditions.
+        (
+            b"def m(o)\n  x = o.kind\n  r = case x when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Dynamic local under Symbol conditions.
+        (
+            b"def m(o)\n  x = o.kind\n  r = case x when :a then \"i\" when :b then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Ivar subject under Symbol conditions (untyped ctor write).
+        (
+            b"class C\n  def initialize(k)\n    @k = k\n  end\n  def m\n    r = case @k when :a then \"i\" when :b then \"s\" end\n    r.upcase\n  end\nend\n",
+            pnr(7, 7),
+        ),
+        // Ivar union left uncovered.
+        (
+            b"class C\n  def initialize(s)\n    @k = s ? 1 : \"a\"\n  end\n  def m\n    r = case @k when Integer then \"i\" end\n    r.upcase\n  end\nend\n",
+            pnr(7, 7),
+        ),
+        // An unwritten ivar has no slot on the reference: the nil arm stays.
+        (
+            b"class C\n  def m\n    r = case @k when Integer then \"i\" when String then \"s\" end\n    r.upcase\n  end\nend\n",
+            pnr(4, 7),
+        ),
+        // Class and String conditions mixed.
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when \"s\" then \"x\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Frozen/String mix (a non-class condition).
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when \"s\".freeze then \"x\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A constant that is not a class as a condition.
+        (
+            b"C = 1\ndef m(o)\n  x = o.kind\n  r = case x when C then \"i\" end\n  r.upcase\nend\n",
+            pnr(5, 5),
+        ),
+        // An empty else is a present nil arm.
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when String then \"s\" else end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  r = case x when 1 then \"i\" when 2 then \"s\" else end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A Symbol union with a missing clause.
+        (
+            b"def m(s)\n  x = s ? :a : :c\n  r = case x when :a then \"i\" when :b then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A global union with a missing clause.
+        (
+            b"$g = rand(1..3)\ndef m\n  r = case $g when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Regexp / String-range conditions never exhaust and keep the nil arm.
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when /x/ then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        (
+            b"def m(s)\n  x = s ? \"a\" : \"b\"\n  r = case x when \"a\"..\"m\" then \"low\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A call subject and an untyped parameter are never exhausted.
+        (
+            b"def m(o)\n  r = case o.kind when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            pnr(3, 5),
+        ),
+        (
+            b"def m(x)\n  r = case x when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            pnr(3, 5),
+        ),
+    ];
+    for (src, expected) in &rows {
+        let diags = run(src);
+        let got = issue1455_diags(src, &diags);
+        let expected_exit = if expected.is_empty() { 0 } else { 1 };
+        assert_eq!(
+            issue1455_exit(&diags),
+            expected_exit,
+            "exit: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(&got, expected, "source: {}", String::from_utf8_lossy(src));
+    }
+
+    let controls: Vec<Issue1455Row> = vec![
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  r = case x when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  r = case x when 1..1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? :a : :b\n  r = case x when :a then \"i\" when :b then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"class C\n  def initialize(s)\n    @k = s ? 1 : \"a\"\n  end\n  def m\n    r = case @k when Integer then \"i\" when String then \"s\" end\n    r.upcase\n  end\nend\n",
+            vec![],
+        ),
+        (
+            b"$g = rand(1..2)\ndef m\n  r = case $g when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"C = rand(1..2)\ndef m\n  r = case C when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" else \"o\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer, String then \"i\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x\n  in Integer then \"i\"\n  in String then \"s\"\n  end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  case x when 1 then z = \"i\" when 2 then z = \"s\" end\n  z.upcase\nend\n",
+            vec![],
+        ),
+        // Reference-silent subjects the port declines (kept silent, no FP).
+        (
+            b"t1 = [1, \"a\"].sample\nr = case t1 when Integer then \"i\" when String then \"s\" end\nr.upcase\n",
+            vec![],
+        ),
+        (
+            b"t2 = ARGV.empty?\nr = case t2 when true then \"a\" when false then \"b\" end\nr.upcase\n",
+            vec![],
+        ),
+    ];
+    for (src, expected) in &controls {
+        let diags = run(src);
+        let got = issue1455_diags(src, &diags);
+        assert_eq!(
+            issue1455_exit(&diags),
+            0,
+            "control exit: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(&got, expected, "control: {}", String::from_utf8_lossy(src));
+    }
+}

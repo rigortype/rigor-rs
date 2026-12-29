@@ -1294,10 +1294,18 @@ impl<'i> Typer<'i> {
     /// the reference's — so they decline the `nil` arm on this answer
     /// instead of deciding it.
     pub(crate) fn case_may_exhaust_subject(&self, ast: &LoweredAst, case: NodeId) -> bool {
-        let Node::Case { predicate: Some(subject), branches, else_body, .. } = ast.get(case) else {
+        let Node::Case {
+            predicate: Some(subject),
+            branches,
+            else_body,
+            has_else,
+            ..
+        } = ast.get(case)
+        else {
             return false;
         };
-        if !else_body.is_empty()
+        if *has_else
+            || !else_body.is_empty()
             || branches.is_empty()
             || !branches.iter().all(|&b| matches!(ast.get(b), Node::When { .. }))
             || !case_conditions_can_narrow(ast, case)

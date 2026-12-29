@@ -331,6 +331,12 @@ impl Scope {
         }
     }
 
+    /// `Scope#inferred_param?` (scope.rb:1036): whether `name` carries the
+    /// ADR-67 WD6b inferred-parameter mark.
+    pub(crate) fn inferred_param(&self, name: &str) -> bool {
+        self.fields.declaration_sourced.inferred_params.contains(name)
+    }
+
     /// `Scope#local` (scope.rb:566): the local binding, absent when the name
     /// was never bound. TypeId identity is valid only inside this scope's
     /// evaluation unit.
