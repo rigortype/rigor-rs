@@ -51,6 +51,11 @@ struct Run {
 
 fn run(dir: &Path, args: &[&OsStr], envs: &[(&str, &str)]) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rigor"));
+    // Keep the run independent of the runner environment: on GitHub Actions
+    // `GITHUB_ACTIONS=true` makes `check` append a workflow-annotation line to
+    // stderr (ADR-51 WD7). `RIGOR_CI_DETECT=0` is the same seam the other CLI
+    // integration tests use.
+    cmd.env("RIGOR_CI_DETECT", "0");
     cmd.args(args).current_dir(dir);
     for (k, v) in envs {
         cmd.env(k, v);
