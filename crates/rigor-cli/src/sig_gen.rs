@@ -223,7 +223,7 @@ pub fn cmd_sig_gen(args: &[String]) -> ExitCode {
     };
     for item in items {
         match item {
-            Item::Positional(p) => positional.push(p),
+            Item::Positional(p) => positional.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "print" | "diff" | "write" | "check" => {
                     // `select_mode`: a second, different mode flag is a usage

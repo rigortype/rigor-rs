@@ -804,7 +804,7 @@ fn root_has_ruby_file(root: &str, excludes: &crate::config::ExcludeSet) -> bool 
         if has_glob_meta(root) {
             return false;
         }
-        let mut files = Vec::new();
+        let mut files: Vec<String> = Vec::new();
         crate::collect_rb_files(path, &mut files);
         // `reject_excluded` against the exclude base (v0.4.3, #1576).
         files.iter().any(|f| !excludes.excludes(f))
@@ -1021,8 +1021,8 @@ mod tests {
             negated: false,
             value: v,
         };
-        let s = |v: &str| Some(Value::Str(v.to_string()));
-        let pos = |v: &str| Item::Positional(v.to_string());
+        let s = |v: &str| Some(Value::Str(crate::cli_text::CliText::from_str(v)));
+        let pos = |v: &str| Item::Positional(crate::cli_text::CliText::from_str(v));
         assert!(check_args_ok(&[pos("app.rb"), opt("format", s("json"))]));
         // Output/exit-code-only and provably-identical flags keep the gate up.
         assert!(check_args_ok(&[
