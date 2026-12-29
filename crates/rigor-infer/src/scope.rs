@@ -1611,6 +1611,21 @@ impl Scope {
 
     /// Mark several locals unsupported in one transition. Sigilled non-local
     /// names are ignored: this metadata answers only for bare locals.
+    /// Clear the per-local poison bit for a name the evaluator has now
+    /// modelled exactly (the loop content join replaces the S11c placeholder
+    /// that poisoned a content-mutated local's binding).
+    pub(crate) fn without_declined_local(&self, name: &str) -> Self {
+        if !self.fields.declined_locals.contains(name) {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.declined_locals.remove(name);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
     pub(crate) fn with_declined_locals<I, S>(&self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,

@@ -5323,4 +5323,62 @@ fn s11b_fold_last_match_reads_the_tracked_globals() {
     assert!(nil_union(&i, ty), "an unproven `$~` reads the RBS `MatchData?`");
     let ty = fold_at(&unproven, b"Regexp.last_match(1)\n", &mut i);
     assert!(nil_union(&i, ty), "an unproven `$~` reads the RBS `String?`");
+
 }
+
+/// Issue #1457 / upstream #3341 (`LoopStoreSites`) — the loop content join
+/// types each store's arguments in the scope the rebind fixpoint reached the
+/// store with. The continuation binding carries the zero-iteration `nil` seed
+/// and any post-store rebind; the store-site binding replaces it only where
+/// the store follows an assignment in the same iteration.
+#[test]
+fn loop_store_site_scopes_type_the_collected_content() {
+    let index = CoreIndex::new();
+    let show = |src: &str| -> String {
+        let ast = lower_src(src.as_bytes());
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let mut i = Interner::new();
+        let evaluation = evaluate_program(&ast, &typer, &mut i);
+        let ty = evaluation
+            .exit
+            .local("out")
+            .or_else(|| evaluation.exit.local("h"))
+            .expect("local bound");
+        rigor_types::describe_named(&i, ty, &|c| {
+            index
+                .class_name_for_id(c)
+                .map(str::to_string)
+                .or_else(|| source.class_name_for_id(c).map(str::to_string))
+        })
+    };
+    for (src, want) in [
+        (
+            "out = []\ni = 0\nwhile i < 3\n  s = \"a\"\n  out << s\n  i += 1\nend\n",
+            "Array[String]",
+        ),
+        (
+            "out = []\ni = 0\nwhile i < 3\n  s = \"a\"\n  out << s\n  s = nil\n  i += 1\nend\n",
+            "Array[String]",
+        ),
+        (
+            "first = nil\nout = []\ni = 0\nwhile i < 2\n  out << first\n  first = \"a\"\n  i += 1\nend\n",
+            "Array[String?]",
+        ),
+        (
+            "out = []\ni = 0\nwhile i < 3\n  n = i\n  out << n\n  i += 1\nend\n",
+            "Array[Integer]",
+        ),
+        (
+            "h = {}\ni = 0\nwhile i < 3\n  s = \"a\"\n  h[i] = s\n  i += 1\nend\n",
+            "Hash[Integer, String]",
+        ),
+        (
+            "out = []\ni = 0\nwhile i < 3\n  j = 0\n  while j < 2\n    inner = \"a\"\n    out << inner\n    j += 1\n  end\n  i += 1\nend\n",
+            "Array[String]",
+        ),
+    ] {
+        assert_eq!(show(src), want, "source: {src}");
+    }
+}
+

@@ -21,7 +21,7 @@
 //! the call's arguments (`widen_mutated_slot`, the nilable replay) asks
 //! for.
 
-use rigor_types::{Algebra, Interner, ShapeKey, ShapeMember, Type, TypeId};
+use rigor_types::{Algebra, Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 use crate::folding::scalar_class;
 use crate::Typer;
@@ -302,7 +302,7 @@ impl Typer<'_> {
 
     /// `ContentJoin.array_added_elements` (`content_join.rb:60`): the
     /// element types `method`'s `arg_types` introduce into an Array.
-    fn array_added_elements(
+    pub(crate) fn array_added_elements(
         &self,
         interner: &mut Interner,
         method: &str,
@@ -584,9 +584,8 @@ impl Typer<'_> {
 
     /// `ContentJoin.join_array_content` (`content_join.rb:116`): the
     /// continuation `Array` carrier from the widened pre-state and the
-    /// appended element types. The `with_residue` half is elided — every
-    /// caller here passes a `Nominal[Array]` pre-state, whose residue is
-    /// empty by construction.
+    /// appended element types, keeping every seed member the rederived
+    /// carrier does not stand for (`array_residue`).
     fn join_array_content(
         &self,
         interner: &mut Interner,
@@ -600,13 +599,16 @@ impl Typer<'_> {
         } else {
             self.content_union(interner, &elements)
         };
-        self.nominal_args(interner, "Array", vec![element_t])
-            .unwrap_or(pre_state)
+        let carrier = self
+            .nominal_args(interner, "Array", vec![element_t])
+            .unwrap_or(pre_state);
+        self.with_residue(interner, carrier, &self.array_residue(interner, pre_state))
     }
 
     /// `ContentJoin.join_hash_content` (`content_join.rb:127`): the
     /// continuation `Hash[K, V]` carrier — the seed's key and value arms
-    /// survive beside the stored pairs'.
+    /// survive beside the stored pairs', and a non-Hash seed member
+    /// survives whole (`hash_residue`).
     fn join_hash_content(
         &self,
         interner: &mut Interner,
@@ -626,8 +628,119 @@ impl Typer<'_> {
         } else {
             self.content_union(interner, &values)
         };
-        self.nominal_args(interner, "Hash", vec![key_t, value_t])
-            .unwrap_or(pre_state)
+        let carrier = self
+            .nominal_args(interner, "Hash", vec![key_t, value_t])
+            .unwrap_or(pre_state);
+        self.with_residue(interner, carrier, &self.hash_residue(interner, pre_state))
+    }
+
+    /// `ContentJoin.join_mixed_content` (`content_join.rb:146`): a pre-state
+    /// carrying both an Array and a Hash member joins each side with its own
+    /// class's evidence.
+    pub(crate) fn join_mixed_content(
+        &self,
+        interner: &mut Interner,
+        pre_state: TypeId,
+        added_pairs: &[(TypeId, TypeId)],
+        added_elements: &[TypeId],
+    ) -> TypeId {
+        let members: Vec<TypeId> = match interner.get(pre_state) {
+            Type::Union(members) => members.clone(),
+            _ => vec![pre_state],
+        };
+        let (arrays, rest): (Vec<TypeId>, Vec<TypeId>) = members
+            .iter()
+            .copied()
+            .partition(|&m| self.array_residue(interner, m).is_empty());
+        let array = if arrays.is_empty() {
+            self.join_array_content(interner, pre_state, added_elements)
+        } else {
+            let arrays_t = self.content_union(interner, &arrays);
+            self.join_array_content(interner, arrays_t, added_elements)
+        };
+        let hash = if rest.is_empty() {
+            self.join_hash_content(interner, pre_state, added_pairs)
+        } else {
+            let rest_t = self.content_union(interner, &rest);
+            self.join_hash_content(interner, rest_t, added_pairs)
+        };
+        self.content_union(interner, &[array, hash])
+    }
+
+    /// `ContentJoin.array_residue` (`content_join.rb:196`).
+    fn array_residue(&self, interner: &Interner, ty: TypeId) -> Vec<TypeId> {
+        match interner.get(ty) {
+            Type::Union(members) => members
+                .clone()
+                .iter()
+                .flat_map(|&m| self.array_residue(interner, m))
+                .collect(),
+            Type::Tuple(_) => Vec::new(),
+            Type::Nominal { class, .. } => {
+                if self.index.class_name_for_id(*class) == Some("Array") {
+                    Vec::new()
+                } else {
+                    self.keep_member(interner, ty)
+                }
+            }
+            Type::Difference { base, .. } => {
+                let base = *base;
+                if self.array_residue(interner, base).is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ty]
+                }
+            }
+            _ => self.keep_member(interner, ty),
+        }
+    }
+
+    /// `ContentJoin.hash_residue` (`content_join.rb:209`).
+    fn hash_residue(&self, interner: &Interner, ty: TypeId) -> Vec<TypeId> {
+        match interner.get(ty) {
+            Type::Union(members) => members
+                .clone()
+                .iter()
+                .flat_map(|&m| self.hash_residue(interner, m))
+                .collect(),
+            Type::HashShape(_, _) => Vec::new(),
+            Type::Nominal { class, .. } => {
+                if self.index.class_name_for_id(*class) == Some("Hash") {
+                    Vec::new()
+                } else {
+                    self.keep_member(interner, ty)
+                }
+            }
+            Type::Difference { base, .. } => {
+                let base = *base;
+                if self.hash_residue(interner, base).is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ty]
+                }
+            }
+            _ => self.keep_member(interner, ty),
+        }
+    }
+
+    /// `ContentJoin.keep_member` (`content_join.rb:220`): `[type]` unless the
+    /// mutation refutes the member outright (`NON_SURVIVING_CLASSES`).
+    fn keep_member(&self, interner: &Interner, ty: TypeId) -> Vec<TypeId> {
+        if self.evidence_class(interner, ty) == Some("NilClass") {
+            Vec::new()
+        } else {
+            vec![ty]
+        }
+    }
+
+    fn with_residue(&self, interner: &mut Interner, carrier: TypeId, residue: &[TypeId]) -> TypeId {
+        if residue.is_empty() {
+            carrier
+        } else {
+            let mut members = residue.to_vec();
+            members.push(carrier);
+            self.content_union(interner, &members)
+        }
     }
 
     /// `RewriteMutation.arm` (`rewrite_mutation.rb:54`): `carrier` with
@@ -1300,6 +1413,218 @@ impl Typer<'_> {
         match interner.get(ty) {
             Type::Tuple(_) | Type::HashShape(_, _) => true,
             Type::Union(members) => members.iter().any(|&m| Self::literal_carrier(interner, m)),
+            _ => false,
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // The loop seam's content join (`StatementEvaluator#join_content_for_param`).
+    // ----------------------------------------------------------------
+
+    pub(crate) fn is_arrayish(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) => true,
+            Type::Nominal { class, .. } => self.index.class_name_for_id(*class) == Some("Array"),
+            Type::Union(members) => {
+                members.clone().iter().any(|&m| self.is_arrayish(interner, m))
+            }
+            Type::Difference { base, .. } => {
+                let base = *base;
+                self.is_arrayish(interner, base)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_hashish(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::HashShape(_, _) => true,
+            Type::Nominal { class, .. } => self.index.class_name_for_id(*class) == Some("Hash"),
+            Type::Union(members) => {
+                members.clone().iter().any(|&m| self.is_hashish(interner, m))
+            }
+            Type::Difference { base, .. } => {
+                let base = *base;
+                self.is_hashish(interner, base)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_stringish(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => true,
+            Type::Nominal { class, .. } => self.index.class_name_for_id(*class) == Some("String"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_string_union(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Union(members) => members
+                .clone()
+                .iter()
+                .any(|&m| self.is_stringish(interner, m)),
+            _ => false,
+        }
+    }
+
+    /// `UnknownStoreWidening.carrier_class(type) == "String"` — the string
+    /// member test of `join_string_union`.
+    pub(crate) fn string_member(&self, interner: &Interner, ty: TypeId) -> bool {
+        self.is_stringish(interner, ty)
+    }
+
+    pub(crate) fn join_array_param(
+        &self,
+        interner: &mut Interner,
+        pre_state: TypeId,
+        added_elements: &[TypeId],
+    ) -> Option<TypeId> {
+        if !self.is_arrayish(interner, pre_state) {
+            return None;
+        }
+        Some(self.join_array_content(interner, pre_state, added_elements))
+    }
+
+    pub(crate) fn join_hash_param(
+        &self,
+        interner: &mut Interner,
+        pre_state: TypeId,
+        added_pairs: &[(TypeId, TypeId)],
+    ) -> Option<TypeId> {
+        if added_pairs.is_empty() && !self.is_hashish(interner, pre_state) {
+            return None;
+        }
+        Some(self.join_hash_content(interner, pre_state, added_pairs))
+    }
+
+    /// `StatementEvaluator#rewritten_capture` (`statement_evaluator.rb:7390`):
+    /// re-apply each rewrite the loop body makes on the local to the joined
+    /// carrier.
+    pub(crate) fn rewritten_capture(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        seed: TypeId,
+        methods: &[String],
+    ) -> TypeId {
+        if methods.is_empty() || !self.shape_carrier(interner, seed) {
+            return ty;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut acc = ty;
+        for method in methods {
+            if seen.contains(&method.as_str()) {
+                continue;
+            }
+            seen.push(method);
+            acc = self.arm_through(interner, acc, method);
+        }
+        acc
+    }
+
+    /// `MutationWidening.shape_carrier?` (`mutation_widening.rb:231`), in the
+    /// subset the loop seam needs: a literal shape, a String constant, an
+    /// Array/Hash carrier with arguments, or an empty-witness refinement.
+    fn shape_carrier(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => true,
+            Type::Nominal { class, args } => {
+                matches!(self.index.class_name_for_id(*class), Some("Array" | "Hash" | "Set"))
+                    && !args.is_empty()
+            }
+            Type::Difference { base, removed } => {
+                self.loop_empty_witness_base_class(interner, *base, *removed).is_some()
+            }
+            Type::Union(members) | Type::Intersection(members) => members
+                .clone()
+                .iter()
+                .any(|&m| self.shape_carrier(interner, m)),
+            _ => false,
+        }
+    }
+
+    fn loop_empty_witness_base_class(
+        &self,
+        interner: &Interner,
+        base: TypeId,
+        removed: TypeId,
+    ) -> Option<&'static str> {
+        let Type::Nominal { class, .. } = interner.get(base) else {
+            return None;
+        };
+        let name = self.index.class_name_for_id(*class)?;
+        let is_empty_witness = match name {
+            "String" => {
+                matches!(interner.get(removed), Type::Constant(Scalar::Str(s)) if s.is_empty())
+            }
+            "Integer" => matches!(interner.get(removed), Type::Constant(Scalar::Int(0))),
+            "Array" => matches!(interner.get(removed), Type::Tuple(elems) if elems.is_empty()),
+            "Hash" => {
+                matches!(interner.get(removed), Type::HashShape(members, false) if members.is_empty())
+            }
+            _ => return None,
+        };
+        is_empty_witness.then_some(name)
+    }
+
+    /// `RewriteMutation.arm_through` (`rewrite_mutation.rb`): through a union
+    /// member by member and an empty-witness refinement (its base, keeping the
+    /// witness only when the mutator cannot empty the receiver).
+    fn arm_through(&self, interner: &mut Interner, ty: TypeId, method: &str) -> TypeId {
+        match interner.get(ty).clone() {
+            Type::Union(members) => {
+                let mapped: Vec<TypeId> = members
+                    .iter()
+                    .map(|&m| self.arm_through(interner, m, method))
+                    .collect();
+                self.content_union(interner, &mapped)
+            }
+            Type::Difference { base, removed } => {
+                if self.loop_empty_witness_base_class(interner, base, removed).is_none() {
+                    return ty;
+                }
+                let armed = self.arm_through(interner, base, method);
+                if armed == base {
+                    return ty;
+                }
+                if self.preserves_witness(interner, base, method) {
+                    interner.intern(Type::Difference { base: armed, removed })
+                } else {
+                    armed
+                }
+            }
+            _ => self.rewrite_arm(interner, ty, method),
+        }
+    }
+
+    fn preserves_witness(&self, interner: &Interner, base: TypeId, method: &str) -> bool {
+        let Type::Nominal { class, .. } = interner.get(base) else {
+            return false;
+        };
+        match self.index.class_name_for_id(*class) {
+            Some("Array") => matches!(
+                method,
+                "<<" | "push"
+                    | "append"
+                    | "prepend"
+                    | "unshift"
+                    | "concat"
+                    | "insert"
+                    | "map!"
+                    | "collect!"
+                    | "sort!"
+                    | "sort_by!"
+                    | "reverse!"
+                    | "rotate!"
+                    | "shuffle!"
+            ),
+            Some("Hash") => matches!(
+                method,
+                "[]=" | "store" | "merge!" | "update" | "transform_keys!" | "transform_values!"
+            ),
             _ => false,
         }
     }
