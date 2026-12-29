@@ -14051,7 +14051,9 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
             .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
             .collect()
     };
-    let rows: &[(&[u8], &[(&'static str, (usize, usize), Severity, &str)])] = &[
+    type Row = (&'static str, (usize, usize), Severity, &'static str);
+    type Case = (&'static [u8], &'static [Row]);
+    let rows: &[Case] = &[
         // The issue's confirmed row: the store reads the loop-carried `i` at
         // its settled `Integer`, so the collected element is `Integer`.
         (

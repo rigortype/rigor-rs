@@ -316,9 +316,9 @@ fn visit_node<'a>(
         }
         Node::Loop {
             index_writes,
-            kind,
+            kind: LoopKind::For,
             ..
-        } if matches!(kind, LoopKind::For) => {
+        } => {
             if !index_writes.is_empty() {
                 ancestors.push(Anc::Node(id));
                 for (name, span, _) in index_writes {
