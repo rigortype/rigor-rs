@@ -5245,7 +5245,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let Some(overloads) = overloads else {
             return Vec::new();
         };
-        if overloads.is_empty() {
+        if overloads.is_empty() || overloads.iter().any(|ov| ov.has_untyped_overload) {
             return Vec::new();
         }
         let accepts_keywords = !param_shape.keywords.is_empty();
@@ -5323,15 +5323,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 rigor_types::Algebra::union(self.interner, &translated)
             })
         };
-        for i in 0..param_shape.required {
-            if let Some(ty) =
-                slot_type(DefSlotKind::RequiredPositional, &param_names[i], i)
-            {
-                bindings.push((param_names[i].clone(), ty));
+        for (i, name) in param_names.iter().take(param_shape.required).enumerate() {
+            if let Some(ty) = slot_type(DefSlotKind::RequiredPositional, name, i) {
+                bindings.push((name.clone(), ty));
             }
         }
-        for i in 0..param_shape.optional {
-            let name = &param_names[param_shape.required + i];
+        for (i, name) in param_names
+            .iter()
+            .skip(param_shape.required)
+            .take(param_shape.optional)
+            .enumerate()
+        {
             if let Some(ty) = slot_type(DefSlotKind::OptionalPositional, name, i) {
                 bindings.push((name.clone(), ty));
             }

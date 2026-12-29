@@ -1184,6 +1184,13 @@ pub struct OverloadSignature {
     pub optional_keywords: Vec<(&'static str, RetainedParamType)>,
     /// The declared `**T` rest-keyword type, when present.
     pub rest_keyword: Option<RetainedParamType>,
+    /// `true` when the method declares any `(?)` untyped-function overload
+    /// (`UntypedFunctionType`, upstream #1430) alongside the typed overloads
+    /// this signature represents. The reference
+    /// `MethodParameterBinder#apply_rbs_overloads` declines all parameter
+    /// binding for such a method; consumers that bind parameters must check
+    /// this bit.
+    pub has_untyped_overload: bool,
     /// `true` iff the overload declares a rest positional (`*T`).
     pub has_rest_positionals: bool,
     /// `true` iff the overload declares any required keyword.
@@ -16218,6 +16225,7 @@ impl Builder {
             required_keywords: Vec::new(),
             optional_keywords: Vec::new(),
             rest_keyword: None,
+            has_untyped_overload: false,
             has_rest_positionals: false,
             has_required_keywords: false,
             has_optional_keywords: false,
@@ -19745,6 +19753,18 @@ fn method_overloads(
             Node::Annotation(a) if a.string().as_str().trim() == "rigor:v1:inferred-signature"
         )
     });
+    // Upstream #1430: `MethodParameterBinder#apply_rbs_overloads` returns early
+    // unless every overload exposes `required_positionals`; `(?) -> untyped`
+    // is an `UntypedFunctionType` with no parameter list.
+    let has_untyped_overload = md.overloads().iter().any(|overload| {
+        let Node::MethodDefinitionOverload(ov) = overload else {
+            return false;
+        };
+        let Node::MethodType(mt) = ov.method_type() else {
+            return false;
+        };
+        !matches!(mt.type_(), Node::FunctionType(_))
+    });
     let mut out: Vec<OverloadSignature> = Vec::new();
     for overload in md.overloads().iter() {
         let Node::MethodDefinitionOverload(ov) = overload else {
@@ -19823,6 +19843,7 @@ fn method_overloads(
             required_keywords,
             optional_keywords,
             rest_keyword,
+            has_untyped_overload,
             has_rest_positionals: ft.rest_positionals().is_some(),
             has_required_keywords: ft.required_keywords().iter().next().is_some(),
             has_optional_keywords: ft.optional_keywords().iter().next().is_some(),

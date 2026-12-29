@@ -1473,6 +1473,7 @@ impl<'i> Typer<'i> {
                 } else if let Some(ty) = self.project_sig_union_instance_return(
                     &src_name,
                     method,
+                    args.len(),
                     args_plain_positional,
                     args_static_kwhash_tail,
                     args_unknown_correspondence,
@@ -2549,10 +2550,12 @@ impl<'i> Typer<'i> {
     /// `case`/`when` subject needs both members to drop its `nil` arm
     /// (issue #1412). Gated like the generic return arm and restricted to
     /// `Union` shapes without type variables.
+    #[allow(clippy::too_many_arguments)]
     fn project_sig_union_instance_return(
         &self,
         class_name: &str,
         method: &str,
+        argc: usize,
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
         args_unknown_correspondence: bool,
@@ -2561,7 +2564,7 @@ impl<'i> Typer<'i> {
         let ov = self.project_sig_single_admitting_overload(
             class_name,
             method,
-            0,
+            argc,
             args_plain_positional,
             args_static_kwhash_tail,
             args_unknown_correspondence,
