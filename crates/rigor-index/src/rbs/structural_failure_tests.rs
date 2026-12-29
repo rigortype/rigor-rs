@@ -3964,3 +3964,174 @@ end
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// rigor-rs#1402: RBS resolves an interface alias against the class/module
+/// being built, so a class including `_Named` (`alias describe inspect`) builds
+/// when the original is inherited (superclass or an earlier included module),
+/// and its own methods keep answering. Subclasses inherit the build. The
+/// reverse direction — an interface whose alias original lives in an included
+/// interface — fails the including class/module in `all_interfaces` order
+/// (`UnknownMethodAliasError` on the class), while a module self-type
+/// (`module MS : _I`, `define_interface`) still builds. Broken aliases still
+/// stand down the mixin as before, with the exact warning tuple.
+#[test]
+fn interface_alias_in_class_build_resolves_against_receiver() {
+    let named = "interface _Named\n  def label: () -> String\n  alias describe inspect\nend\n\
+                 class User\n  include _Named\n  def i: () -> String\nend\n\
+                 class Admin < User\nend\n";
+    let (idx, dir) = load("iface_alias_named", named);
+    for q in ["User", "Admin"] {
+        assert_eq!(idx.method_return(q, "i"), Some("String"), "{q}");
+        assert_eq!(idx.method_arity(q, "i"), Some((0, Some(0))), "{q}");
+    }
+    assert!(
+        idx.definition_build_facts().failures.is_empty(),
+        "{:?}",
+        idx.definition_build_facts()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let cases = [
+        (
+            "superclass",
+            "interface _Named\n  alias describe label\nend\n\
+             class Base\n  def label: () -> String\nend\n\
+             class User < Base\n  include _Named\n  def i: () -> String\nend\n",
+            "User",
+        ),
+        (
+            "earlier_module",
+            "module M\n  def label: () -> String\nend\n\
+             interface _Named\n  alias describe label\nend\n\
+             class User\n  include M\n  include _Named\n  def i: () -> String\nend\n",
+            "User",
+        ),
+        (
+            "two_interfaces",
+            "interface _A\n  def m0: () -> String\nend\n\
+             interface _B\n  alias m3 m0\nend\n\
+             class C\n  include _A\n  include _B\n  def i: () -> String\nend\n",
+            "C",
+        ),
+    ];
+    for (tag, src, q) in cases {
+        let (idx, dir) = load(&format!("iface_alias_buildable_{tag}"), src);
+        assert_eq!(idx.method_return(q, "i"), Some("String"), "{tag}: {q} builds");
+        assert_eq!(idx.method_arity(q, "i"), Some((0, Some(0))), "{tag}: {q}");
+        assert!(
+            idx.definition_build_facts().failures.is_empty(),
+            "{tag}: {:?}",
+            idx.definition_build_facts()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let included = "interface _J\n  def m0: () -> String\nend\n\
+                    interface _I\n  include _J\n  alias m3 m0\nend\n\
+                    class C\n  include _I\n  def i: () -> String\nend\n";
+    let (idx, dir) = load("iface_alias_included_class", included);
+    assert!(idx.class_has_method("C", "zork"), "C instance must decline");
+    assert!(idx.class_has_singleton_method("C", "zork"), "C singleton must decline");
+    let facts = idx.definition_build_facts();
+    let c = facts.failures.get("C").expect("C exact failure");
+    assert_eq!(c.error_class, "RBS::UnknownMethodAliasError");
+    assert_eq!(c.member, Some("::C"));
+    assert_eq!(c.files.len(), 1);
+    assert!(c.files[0].ends_with("/s.rbs"), "{:?}", c.files);
+    assert!(facts.unclassified.is_empty(), "{facts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Control: a module self-type (`define_interface`) imports `_J` before
+    // `_I`'s own methods, so it builds on the reference.
+    let (idx, dir) = load(
+        "iface_alias_included_selftype",
+        "interface _J\n  def m0: () -> String\nend\n\
+         interface _I\n  include _J\n  alias m3 m0\nend\n\
+         module MS : _I\n  def i: () -> String\nend\n",
+    );
+    assert_eq!(idx.method_return("MS", "i"), Some("String"));
+    assert!(
+        idx.definition_build_facts().failures.is_empty(),
+        "{:?}",
+        idx.definition_build_facts()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A module `include` follows the class path (`all_interfaces` order), so
+    // it fails like `class C include _I`.
+    let (idx, dir) = load(
+        "iface_alias_included_module",
+        "interface _J\n  def m0: () -> String\nend\n\
+         interface _I\n  include _J\n  alias m3 m0\nend\n\
+         module MI\n  include _I\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("MI", "zork"), "MI must decline");
+    let mi = idx.definition_build_facts().failures.get("MI").expect("MI failure");
+    assert_eq!(mi.error_class, "RBS::UnknownMethodAliasError");
+    assert_eq!(mi.member, Some("::MI"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Nested include: `_J`'s own alias runs before `_K`'s own methods on a
+    // class/mixin, and also inside `module MS : _I`'s `define_interface`.
+    for (tag, src, q, member) in [
+        (
+            "nested_class",
+            "interface _K\n  def m0: () -> String\nend\n\
+             interface _J\n  include _K\n  alias m3 m0\nend\n\
+             interface _I\n  include _J\nend\n\
+             class C\n  include _I\n  def i: () -> String\nend\n",
+            "C",
+            "::C",
+        ),
+        (
+            "nested_selftype",
+            "interface _K\n  def m0: () -> String\nend\n\
+             interface _J\n  include _K\n  alias m3 m0\nend\n\
+             interface _I\n  include _J\nend\n\
+             module MS : _I\n  def i: () -> String\nend\n",
+            "MS",
+            "::MS",
+        ),
+    ] {
+        let (idx, dir) = load(&format!("iface_alias_{tag}"), src);
+        assert!(idx.class_has_method(q, "zork"), "{tag}: {q} must decline");
+        let f = idx
+            .definition_build_facts()
+            .failures
+            .get(q)
+            .unwrap_or_else(|| panic!("{tag}: {q} exact failure"));
+        assert_eq!(f.error_class, "RBS::UnknownMethodAliasError", "{tag}");
+        assert_eq!(f.member, Some(member), "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Must-still-fire controls: a genuinely broken alias still stands down
+    // the including/extending class with the exact reference warning tuple.
+    let (idx, dir) = load(
+        "iface_alias_broken_include",
+        "interface _Bad\n  def label: () -> String\n  alias describe nope\nend\n\
+         class B\n  include _Bad\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("B", "zork"));
+    assert!(idx.class_has_singleton_method("B", "zork"));
+    let b = idx.definition_build_facts().failures.get("B").expect("B failure");
+    assert_eq!(b.error_class, "RBS::UnknownMethodAliasError");
+    assert_eq!(b.member, Some("::B"));
+    assert_eq!(b.files.len(), 1);
+    assert!(b.files[0].ends_with("/s.rbs"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (idx, dir) = load(
+        "iface_alias_broken_extend",
+        "interface _Bad\n  def label: () -> String\n  alias describe nope\nend\n\
+         class E\n  extend _Bad\n  def self.y: () -> String\n  def i: () -> String\nend\n",
+    );
+    assert_eq!(idx.method_return("E", "i"), Some("String"));
+    assert!(idx.class_has_singleton_method("E", "zork"), "E singleton declines");
+    let e = idx.definition_build_facts().failures.get("E").expect("E failure");
+    assert_eq!(e.error_class, "RBS::UnknownMethodAliasError");
+    assert_eq!(e.member, Some("::E"));
+    assert_eq!(e.files.len(), 1);
+    assert!(e.files[0].ends_with("/s.rbs"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
