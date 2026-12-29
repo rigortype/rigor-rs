@@ -5096,6 +5096,13 @@ impl<'i> Typer<'i> {
             crate::dead::CallSelf::Singleton(q) if !q.is_empty() => (q, true),
             _ => return None,
         };
+        // `ReachIndex` marks a symbol member of an unnamed `Struct.new` /
+        // `Data.define` with this sentinel so the member shadows `Object`.
+        // Answering `inspect` as String here is the #1430/#1431 interaction:
+        // the reference stays silent on `.bit_length`.
+        if qual == "#<struct-member>" {
+            return None;
+        }
         if self.object_surface_vetoed(&qual, method, singleton) {
             return None;
         }
