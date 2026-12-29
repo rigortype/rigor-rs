@@ -98,7 +98,7 @@ pub fn cmd_annotate(args: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for item in items {
         match item {
-            crate::optparse::Item::Positional(p) => positional.push(p),
+            crate::optparse::Item::Positional(p) => positional.push(p.as_str().to_string()),
             crate::optparse::Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),

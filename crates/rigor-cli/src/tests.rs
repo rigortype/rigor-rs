@@ -313,7 +313,8 @@ fn expand_check_paths_dir_recursion_and_errors() {
     std::fs::write(root.join("n.txt"), b"nope\n").unwrap();
 
     let root_s = root.to_string_lossy().into_owned();
-    let (files, errs) = expand_check_paths_excluding(&[root_s.as_str()], &no_excludes());
+    let (files, errs): (Vec<String>, Vec<PathError>) =
+        expand_check_paths_excluding(&[root_s.as_str()], &no_excludes());
     let names: Vec<String> = files
         .iter()
         .map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned())
@@ -327,7 +328,8 @@ fn expand_check_paths_dir_recursion_and_errors() {
     // A missing path and an existing non-.rb file → the two PathError kinds.
     let txt = root.join("n.txt").to_string_lossy().into_owned();
     let missing = root.join("gone.rb").to_string_lossy().into_owned();
-    let (f2, e2) = expand_check_paths_excluding(&[missing.as_str(), txt.as_str()], &no_excludes());
+    let (f2, e2): (Vec<String>, Vec<PathError>) =
+        expand_check_paths_excluding(&[missing.as_str(), txt.as_str()], &no_excludes());
     assert!(f2.is_empty());
     assert_eq!(e2.len(), 2);
     assert!(e2[0].not_found, "missing path is not_found");
@@ -368,7 +370,8 @@ fn expand_check_paths_dir_glob_order() {
     }
 
     let root_s = root.to_string_lossy().into_owned();
-    let (files, errs) = expand_check_paths_excluding(&[root_s.as_str()], &no_excludes());
+    let (files, errs): (Vec<String>, Vec<PathError>) =
+        expand_check_paths_excluding(&[root_s.as_str()], &no_excludes());
     assert!(errs.is_empty(), "a valid dir yields no path errors");
     let rels: Vec<String> = files
         .iter()
@@ -437,7 +440,8 @@ fn expand_check_paths_excluding_dir_filtered_file_verbatim() {
     let excludes = cwd_excludes(&excludes);
 
     // Directory roots: builtin + user patterns prune the expanded hits.
-    let (files, errs) = expand_check_paths_excluding(&[lib.as_str()], &excludes);
+    let (files, errs): (Vec<String>, Vec<PathError>) =
+        expand_check_paths_excluding(&[lib.as_str()], &excludes);
     assert!(errs.is_empty(), "a valid dir yields no path errors");
     assert_eq!(
         files,
@@ -446,7 +450,8 @@ fn expand_check_paths_excluding_dir_filtered_file_verbatim() {
     );
     // `a/**/b` collapsed to `a/*/b`: `a/x/b.rb` excluded, `a/b.rb` kept —
     // where `glob::Pattern` would have dropped both.
-    let (files_a, _) = expand_check_paths_excluding(&[a.as_str()], &excludes);
+    let (files_a, _): (Vec<String>, Vec<PathError>) =
+        expand_check_paths_excluding(&[a.as_str()], &excludes);
     assert_eq!(
         files_a,
         vec![root.join("a/b.rb").to_string_lossy().into_owned()],
@@ -454,7 +459,7 @@ fn expand_check_paths_excluding_dir_filtered_file_verbatim() {
     );
 
     // The very same paths as explicit `.rb` roots are kept verbatim.
-    let (files2, errs2) =
+    let (files2, errs2): (Vec<String>, Vec<PathError>) =
         expand_check_paths_excluding(&[ext.as_str(), xrb.as_str()], &excludes);
     assert!(errs2.is_empty(), "existing .rb files yield no path errors");
     assert_eq!(files2, vec![ext.clone(), xrb.clone()]);
@@ -488,7 +493,7 @@ fn collect_rb_files_symlink_semantics() {
     std::os::unix::fs::symlink(root.join("real.rb"), root.join("link.rb")).unwrap();
     std::os::unix::fs::symlink(root.join("real_dir"), root.join("link_dir")).unwrap();
 
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     collect_rb_files(&root, &mut out);
     let names: Vec<String> = out
         .iter()
@@ -528,7 +533,7 @@ fn collect_rb_files_includes_non_regular_rb_entries() {
     std::os::unix::fs::symlink("a.rb", root.join("lib/link.rb")).unwrap();
     std::os::unix::fs::symlink("foo", root.join("lib/dir_noext")).unwrap();
 
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     collect_rb_files(&root.join("lib"), &mut out);
     let rels: Vec<String> = out
         .iter()
@@ -572,7 +577,7 @@ fn collect_rb_files_case_matching_follows_the_volume() {
     std::fs::write(root.join("ok.rb"), b"x = 3\n").unwrap();
     let case_insensitive = root.join("U.rb").exists();
 
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     collect_rb_files(&root, &mut out);
     let names: Vec<String> = out
         .iter()
@@ -1282,7 +1287,8 @@ fn exclude_set_relative_patterns_see_the_base_relative_path() {
 
     // The absolute configured root is excluded like the relative argument.
     let set = crate::config::ExcludeSet::new(&pats(&["lib/gen/**"]), &proj, &proj);
-    let (files, _) = expand_check_paths_excluding(&[lib.as_str()], &set);
+    let (files, _): (Vec<String>, Vec<PathError>) =
+        expand_check_paths_excluding(&[lib.as_str()], &set);
     assert_eq!(files, vec![s("lib/ok.rb")], "lib/gen/x.rb excluded; lib/ok.rb kept");
     assert!(set.excludes("lib/gen/x.rb"));
     assert!(set.excludes("./lib/gen/x.rb"), "a leading ./ of the path is folded");
@@ -1484,8 +1490,8 @@ fn bundled_name_tables_match_the_pinned_reference() {
 // rigor-rs#678: a failed pool build is EXIT_INTERNAL_ERROR, and commands
 // that only print static text never build the pool at all.
 
-fn argv(args: &[&str]) -> Vec<String> {
-    args.iter().map(|s| s.to_string()).collect()
+fn argv(args: &[&str]) -> Vec<CliText> {
+    args.iter().map(|s| CliText::from_str(s)).collect()
 }
 
 #[test]
@@ -1575,7 +1581,7 @@ fn pre_eval_glob_directory_match_earns_not_found_row() {
         .filter(|f| f.diag.rule_id == "pre-eval.file-not-found")
         .collect();
     assert_eq!(rows.len(), 1, "one row for the directory match; got {findings:?}");
-    assert_eq!(rows[0].path, ".rigor.yml");
+    assert_eq!(rows[0].path.as_str(), ".rigor.yml");
     assert_eq!((rows[0].line, rows[0].column), (1, 1));
     assert_eq!(rows[0].diag.severity, Severity::Error);
     assert_eq!(
