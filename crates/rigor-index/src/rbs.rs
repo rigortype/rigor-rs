@@ -14202,6 +14202,26 @@ impl Builder {
                             }
                             break;
                         }
+                        // `define_instance` also builds `self_type_methods`
+                        // with standalone `build_interface(target)`, so an
+                        // alias that only resolves against an earlier self-type
+                        // still fails the module on the interface's own build.
+                        let mut empty_base = |_old: &'static str| false;
+                        if let Some(failure) = self.interface_definition_import_fails(
+                            target,
+                            &mut empty_base,
+                        ) {
+                            out.push((qual, false));
+                            match self.interface_import_failure_exact(target, failure) {
+                                Some(exact) => {
+                                    interface_alias_failures.insert((qual, false), exact);
+                                }
+                                None => {
+                                    unsupported.insert((qual, false));
+                                }
+                            }
+                            break;
+                        }
                     }
                     Some(target) if self.known_type_names.contains(target) => {
                         // A declared non-class/module/interface name (type
@@ -17615,7 +17635,7 @@ impl Builder {
             return Err(InterfaceImportFailure::AliasCycle);
         }
         let own_contains = |name: &str| {
-            raw.own_methods.iter().any(|&n| n == name)
+            raw.own_methods.contains(&name)
                 || raw.aliases.iter().any(|&(new_name, _)| new_name == name)
         };
         for &(new_name, old_name) in &raw.aliases {

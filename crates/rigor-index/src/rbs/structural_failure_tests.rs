@@ -4105,6 +4105,27 @@ fn interface_alias_in_class_build_resolves_against_receiver() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // `define_instance` also builds the module's `self_type_methods` via
+    // standalone `build_interface`, so an alias supplied only by an earlier
+    // self-type still fails the module — on the interface's own definition.
+    let (idx, dir) = load(
+        "iface_alias_selftype_earlier_base",
+        "interface _I\n  alias m3 m0\nend\n\
+         class K\n  def m0: () -> String\nend\n\
+         module MS : K, _I\n  def i: () -> String\nend\n",
+    );
+    assert!(idx.class_has_method("MS", "zork"), "MS must decline");
+    let ms = idx
+        .definition_build_facts()
+        .failures
+        .get("MS")
+        .expect("MS exact failure");
+    assert_eq!(ms.error_class, "RBS::UnknownMethodAliasError");
+    assert_eq!(ms.member, Some("::_I"));
+    assert_eq!(ms.files.len(), 1);
+    assert!(ms.files[0].ends_with("/s.rbs"));
+    let _ = std::fs::remove_dir_all(&dir);
+
     // Must-still-fire controls: a genuinely broken alias still stands down
     // the including/extending class with the exact reference warning tuple.
     let (idx, dir) = load(
