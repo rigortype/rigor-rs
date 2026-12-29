@@ -13898,3 +13898,109 @@ W.one.tap { |v| v.nope }
         ]
     );
 }
+
+/// rigor-rs#1410: a literal `send` / `__send__` / `public_send` with a
+/// Symbol selector dispatches to the named method; when the receiver's
+/// project defines `send` (own or inherited from an included module) the
+/// call is that project `send` body instead (`GenuineSend` / `own_send_type`).
+/// Every tuple below is oracle-measured at pin `v0.4.9`.
+#[test]
+fn literal_send_project_definition_inherited_from_module_1410() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect()
+    };
+    let always_truthy = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let possible_nil = |line, col| {
+        (
+            CALL_POSSIBLE_NIL_RECEIVER,
+            (line, col),
+            Severity::Error,
+            "possible nil receiver: `succ' is undefined on NilClass".to_string(),
+        )
+    };
+    let undefined = |line, col, name: &str, recv: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            (line, col),
+            Severity::Error,
+            format!("undefined method `{name}' for {recv}"),
+        )
+    };
+
+    // The issue row: `send` inherited from an included module returns its
+    // second argument (`0`), so the ternary condition folds truthy.
+    let issue = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(issue), vec![always_truthy(3, 5)]);
+
+    // The issue's coverage-gap mention and the same result used directly.
+    let upcase = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+Ml.new.send(:hello, 0).upcase\n";
+    assert_eq!(rows(upcase), vec![undefined(3, 24, "upcase", "0")]);
+
+    // Upstream #3254's neighbouring rule: a class's own `send` is not read
+    // as a literal send.
+    let own_send = b"class Mailer\n  def send(name, n) = n\n  def hello(n) = \"s\"\nend\n\
+Mailer.new.send(:hello, 0).upcase\n";
+    assert_eq!(rows(own_send), vec![undefined(5, 28, "upcase", "0")]);
+    let own_send_cond = b"class Mailer\n  def send(name, n) = n\nend\n\
+y = Mailer.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(own_send_cond), vec![always_truthy(4, 5)]);
+
+    // `__send__` / `public_send` keep the reflective literal reading even
+    // when the receiver's module defines `send`.
+    let reflective = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+Ml.new.__send__(:hello, 0).upcase\n\
+Ml.new.public_send(:hello, 0).upcase\n";
+    assert!(rows(reflective).is_empty());
+    for method in ["__send__", "public_send"] {
+        let src = format!(
+            "module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+y = Ml.new.{method}(:hello, 0) ? 1 : nil\n\
+y.succ\n"
+        );
+        assert_eq!(rows(src.as_bytes()), vec![always_truthy(3, 5)], "{method}");
+    }
+
+    // A non-literal first argument does not take the literal-send reading.
+    let nonliteral = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+def n = :hello\n\
+y = Ml.new.send(n, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(nonliteral), vec![possible_nil(5, 3)]);
+
+    // A receiver whose class has no project `send` still dispatches the
+    // literal selector to `:hello` (`"s"` is truthy).
+    let no_send = b"class Ml; def hello(n) = \"s\"; end\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(no_send), vec![always_truthy(2, 5)]);
+
+    // Must-still-fire: a real undefined method on the result still fires.
+    let must_fire = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.nope\n";
+    assert_eq!(rows(must_fire), vec![undefined(4, 3, "nope", "1"), always_truthy(3, 5)]);
+    let missing_target = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+Ml.new.send(:nope, 0).upcase\n";
+    assert_eq!(rows(missing_target), vec![undefined(3, 23, "upcase", "0")]);
+}
