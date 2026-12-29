@@ -5096,6 +5096,15 @@ impl<'i> Typer<'i> {
             crate::dead::CallSelf::Singleton(q) if !q.is_empty() => (q, true),
             _ => return None,
         };
+        // Instance `self` inside an unnamed `Struct.new` / `Data.define`
+        // whose symbol member is this name. The member shadows `Object`;
+        // answering `inspect` as String is the #1430/#1431 interaction
+        // (the reference stays silent on `.bit_length`). Class-body and
+        // `def self.` do not take this sentinel — the member does not
+        // shadow the class object.
+        if qual == "#<struct-member>" {
+            return None;
+        }
         if self.object_surface_vetoed(&qual, method, singleton) {
             return None;
         }
