@@ -14004,3 +14004,131 @@ class Ml; include SendM; def hello(n) = \"s\"; end\n\
 Ml.new.send(:nope, 0).upcase\n";
     assert_eq!(rows(missing_target), vec![undefined(3, 23, "upcase", "0")]);
 }
+
+/// rigor-rs#1410 review round 1: `GenuineSend.project_definer` is an
+/// existence read over project ancestors in Ruby MRO (`prepend` ahead of the
+/// class, include order, extended modules and singleton prepends), and a
+/// project class/module constant receiver is a `Singleton` carrier. Every
+/// tuple below is oracle-measured at pin `v0.4.9`.
+#[test]
+fn literal_send_project_definer_mro_and_singleton_1410() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect()
+    };
+    let always_truthy = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let always_falsey = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always falsey (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let possible_nil = |line, col| {
+        (
+            CALL_POSSIBLE_NIL_RECEIVER,
+            (line, col),
+            Severity::Error,
+            "possible nil receiver: `succ' is undefined on NilClass".to_string(),
+        )
+    };
+    let undefined = |line, col, name: &str, recv: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            (line, col),
+            Severity::Error,
+            format!("undefined method `{name}' for {recv}"),
+        )
+    };
+
+    // `prepend` wins over the class's own `send`; the typing read declines
+    // (prepend wedge) and the ordinary path stays possible-nil like master.
+    let prepend_over_own = b"module P; def send(n, x) = nil; end\n\
+class C; prepend P; def send(n, x) = \"s\"; def hello(n) = \"s\"; end\n\
+y = C.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(prepend_over_own), vec![possible_nil(4, 3)]);
+
+    // Last `include` wins: the ordering is ambiguous to the typing read, so
+    // the literal-send rung falls back to master's silent path.
+    let include_order = b"module M1; def send(n, x) = nil; end\n\
+module M2; def send(n, x) = \"s\"; end\n\
+class C; include M1; include M2; def hello(n) = nil; end\n\
+C.new.send(:hello, 0).upcase\n";
+    assert!(rows(include_order).is_empty());
+
+    // Class's own `def self.send`, an extended module's `send`, and a
+    // module's own `def self.send` are all non-genuine on the class object.
+    let own_self_send = b"class C\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\nend\n\
+C.send(:hello, 0).upcase\n";
+    assert!(rows(own_self_send).is_empty());
+    let extend_send = b"module E; def send(n, x) = \"s\"; end\n\
+class C; extend E; def self.hello(n) = nil; end\n\
+C.send(:hello, 0).upcase\n";
+    assert!(rows(extend_send).is_empty());
+    let module_self_send = b"module M\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\nend\n\
+M.send(:hello, 0).upcase\n";
+    assert!(rows(module_self_send).is_empty());
+
+    let own_self_send_ternary = b"class C\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\nend\n\
+y = C.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(own_self_send_ternary), vec![always_truthy(5, 5)]);
+
+    // The nil-returning singleton bodies now resolve and fire like the
+    // reference, including the always-falsey ternary.
+    let own_self_send_nil = b"class C\n  def self.send(n, x) = nil\n  def self.hello(n) = \"s\"\nend\n\
+C.send(:hello, 0).upcase\n";
+    assert_eq!(rows(own_self_send_nil), vec![undefined(5, 19, "upcase", "nil")]);
+    let extend_send_nil = b"module E; def send(n, x) = nil; end\n\
+class C; extend E; def self.hello(n) = \"s\"; end\n\
+C.send(:hello, 0).upcase\n";
+    assert_eq!(rows(extend_send_nil), vec![undefined(3, 19, "upcase", "nil")]);
+    let extend_send_nil_ternary = b"module E; def send(n, x) = nil; end\n\
+class C; extend E; def self.hello(n) = \"s\"; end\n\
+y = C.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(
+        rows(extend_send_nil_ternary),
+        vec![undefined(4, 3, "succ", "nil"), always_falsey(3, 5)]
+    );
+
+    // `prepend P` (nil) ahead of `include I` ("s"): P wins, falsey ternary.
+    let prepend_include = b"module P; def send(n, x) = nil; end\n\
+module I; def send(n, x) = \"s\"; end\n\
+class C; prepend P; include I; def hello(n) = \"s\"; end\n\
+y = C.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(
+        rows(prepend_include),
+        vec![undefined(5, 3, "succ", "nil"), always_falsey(4, 5)]
+    );
+
+    // Singleton-side prepend and `extend` on a module, plus the
+    // `define_method(:send)` macro control (not a project `def`).
+    let singleton_prepend = b"module P; def send(n, x) = nil; end\n\
+class C\n  class << self\n    prepend P\n  end\n  def self.hello(n) = \"s\"\nend\n\
+C.send(:hello, 0).upcase\n";
+    assert_eq!(
+        rows(singleton_prepend),
+        vec![undefined(8, 19, "upcase", "nil")]
+    );
+    let module_extend = b"module E; def send(n, x) = nil; end\n\
+module M; extend E; def self.hello(n) = \"s\"; end\n\
+M.send(:hello, 0).upcase\n";
+    assert_eq!(rows(module_extend), vec![undefined(3, 19, "upcase", "nil")]);
+    let define_method = b"class Ml\n  define_method(:send) { |n, x| x }\n  def hello(n) = \"s\"\nend\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(define_method), vec![always_truthy(5, 5)]);
+}

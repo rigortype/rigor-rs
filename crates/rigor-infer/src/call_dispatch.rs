@@ -168,16 +168,31 @@ impl<'i> Typer<'i> {
         };
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
-        if method == "send" && !self.genuine_send_type(recv_ty, interner) {
-            return self.own_send_type(
-                ast,
-                recv_ty,
-                args,
-                args_plain_positional,
-                args_static_kwhash_tail,
-                env,
-                interner,
-            );
+        if method == "send" {
+            if let Some(name) = self.project_constant_receiver(ast, receiver) {
+                if !self.genuine_send_class_side(&name, true) {
+                    return self.own_send_singleton_type(
+                        ast,
+                        &name,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        args_literal_empty_double_splat_tail,
+                        env,
+                        interner,
+                    );
+                }
+            } else if !self.genuine_send_type(recv_ty, interner) {
+                return self.own_send_type(
+                    ast,
+                    recv_ty,
+                    args,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    env,
+                    interner,
+                );
+            }
         }
         let rest = &args[1..];
         let ty = self.type_call_impl(
@@ -224,7 +239,81 @@ impl<'i> Typer<'i> {
             return None;
         }
         let owner = self.source.resolve_instance_owner(self.index, &class_name, "send")?;
-        let params = self.source.instance_def_params(&owner, "send");
+        self.instance_method_body_type(
+            ast,
+            &owner,
+            "send",
+            args,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            env,
+            interner,
+        )
+    }
+
+    /// The project singleton `send` body for a project class/module constant
+    /// receiver (`C.send(...)` / `M.send(...)`): `resolve_singleton_definer`
+    /// follows own `def self.send`, extended modules' instance defs, singleton
+    /// prepends and the superclass chain. An instance-kind owner (an extended
+    /// module) is typed through its instance tables; a singleton-kind owner
+    /// through the folded singleton literal table.
+    #[allow(clippy::too_many_arguments)]
+    fn own_send_singleton_type(
+        &self,
+        ast: &LoweredAst,
+        class_name: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let (owner, kind) = self.source.resolve_singleton_definer(self.index, class_name, "send")?;
+        match kind {
+            DefKind::Instance => self.instance_method_body_type(
+                ast,
+                &owner,
+                "send",
+                args,
+                args_plain_positional,
+                args_static_kwhash_tail,
+                env,
+                interner,
+            ),
+            DefKind::Singleton => {
+                let arg_count = crate::source_index::positional_arg_count(
+                    args_literal_empty_double_splat_tail,
+                    false,
+                    args.len(),
+                );
+                if let Some(scalar) =
+                    self.source.const_singleton_literal_for_call(&owner, "send", arg_count)
+                {
+                    return Some(interner.intern(Type::Constant(scalar)));
+                }
+                Some(interner.untyped())
+            }
+        }
+    }
+
+    /// The reference `UserMethod.infer` return for a project instance body
+    /// `owner#method`: binds the call's arguments to the harvested parameter
+    /// shapes, then reads the literal / nominal return tables and the
+    /// param-bound descriptor. `None` when the body cannot bind the call.
+    #[allow(clippy::too_many_arguments)]
+    fn instance_method_body_type(
+        &self,
+        ast: &LoweredAst,
+        owner: &str,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let params = self.source.instance_def_params(owner, method);
         if !params.iter().all(|p| {
             crate::dead::explicit_call_binds_params(
                 ast,
@@ -236,11 +325,11 @@ impl<'i> Typer<'i> {
         }) {
             return None;
         }
-        if self.source.instance_return_overridden(&owner, "send") {
+        if self.source.instance_return_overridden(owner, method) {
             return Some(interner.untyped());
         }
-        if let Some(ret_core) = self.source.method_return(&owner, "send") {
-            if let Some(scalar) = self.source.instance_literal_return(&owner, "send") {
+        if let Some(ret_core) = self.source.method_return(owner, method) {
+            if let Some(scalar) = self.source.instance_literal_return(owner, method) {
                 if scalar_class_name(&scalar) == ret_core {
                     return Some(interner.intern(Type::Constant(scalar)));
                 }
@@ -249,7 +338,7 @@ impl<'i> Typer<'i> {
                 return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
             }
         }
-        if let Some(pb) = self.source.param_bound_return(&owner, "send") {
+        if let Some(pb) = self.source.param_bound_return(owner, method) {
             if let Some(ty) = self.resolve_param_bound_type(ast, pb, args, env, interner) {
                 return Some(ty);
             }
@@ -311,7 +400,7 @@ impl<'i> Typer<'i> {
     /// declaration Ruby reaches must be `Kernel`'s or `BasicObject`'s (or none).
     fn genuine_send_class_side(&self, class_name: &str, singleton: bool) -> bool {
         if singleton {
-            if self.project_singleton_definer_exists(class_name, "send") {
+            if self.source.project_singleton_definer_exists(class_name, "send") {
                 return false;
             }
             if self.index.singleton_declared_own(class_name, "send") {
@@ -322,28 +411,29 @@ impl<'i> Typer<'i> {
             }
             return true;
         }
-        if self.source.resolve_instance_owner(self.index, class_name, "send").is_some() {
+        if self.source.project_instance_definer_exists(class_name, "send") {
             return false;
         }
         self.rbs_genuine_instance_send(class_name)
     }
 
-    /// Whether a project `def self.send` reaches `class_name` through its
-    /// singleton chain (own, extended module folded into the extender, or a
-    /// project superclass).
-    fn project_singleton_definer_exists(&self, class_name: &str, method: &str) -> bool {
-        let mut current = Some(class_name.trim_start_matches("::").to_string());
-        let mut seen = std::collections::HashSet::new();
-        while let Some(name) = current {
-            if !seen.insert(name.clone()) {
-                break;
-            }
-            if self.source.project_declares_singleton_method(&name, method) {
-                return true;
-            }
-            current = self.source.project_superclass(&name);
+    /// A project class/module constant receiver's qualified name, resolved
+    /// lexically like `project_sig_singleton_return`: the port's
+    /// `ConstantRead` for a project declaration types `Dynamic`, so the
+    /// reference `Singleton[C]` carrier must be recovered from the syntax to
+    /// ask the singleton side of `GenuineSend.class_side?`.
+    fn project_constant_receiver(&self, ast: &LoweredAst, receiver: NodeId) -> Option<String> {
+        let Node::ConstantRead { name, dynamic_base, self_anchored, rooted, span } =
+            ast.get(receiver)
+        else {
+            return None;
+        };
+        if *dynamic_base || *self_anchored {
+            return None;
         }
-        false
+        let prefix = self.enclosing_prefix_in(ast, *span);
+        let raw = if *rooted { format!("::{name}") } else { name.to_string() };
+        self.source.resolve_declared_constant_at(&prefix, &raw)
     }
 
     /// The reference `GenuineSend.rbs_genuine?` on the instance side: the RBS
