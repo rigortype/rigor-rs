@@ -1833,7 +1833,7 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
         yielded: HashSet<String>,
         default_opened: HashSet<String>,
     }
-    let scan = |roots: &[NodeId]| -> BodyScan {
+    let scan = |roots: &[NodeId], symbol_proc: bool| -> BodyScan {
         let mut out = BodyScan {
             receivers: HashSet::new(),
             stored: HashSet::new(),
@@ -1870,7 +1870,9 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                         out.stored.insert(name);
                     }
                 }
-                Node::Call { receiver: Some(r), .. } if symbol_proc_mutator(ast, node).is_some() => {
+                Node::Call { receiver: Some(r), .. }
+                    if symbol_proc && symbol_proc_mutator(ast, node).is_some() =>
+                {
                     if let Node::ArrayLit { elements, .. } = ast.get(*r) {
                         for &e in elements {
                             let mut names = Vec::new();
@@ -1981,18 +1983,18 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                 push(*span, usize::MAX, false, false, names);
             }
             Node::Lambda { body, span, .. } => {
-                let found = scan(body);
+                let found = scan(body, false);
                 let mut names = through_aliases(&found);
                 names.extend(found.stored.iter().cloned());
                 push(*span, usize::MAX, true, false, names);
                 push(*span, usize::MAX, true, true, found.default_opened.clone());
             }
             Node::Call { block_body, block_span: Some(_), span, .. } if !block_body.is_empty() => {
-                let found = scan(block_body);
+                let found = scan(block_body, false);
                 push(*span, usize::MAX, true, false, through_aliases(&found));
             }
             Node::BeginRescue { main_body, clauses, .. } if !clauses.is_empty() => {
-                let found = scan(main_body);
+                let found = scan(main_body, true);
                 let mut names = through_aliases(&found);
                 names.extend(found.receivers.iter().cloned());
                 names.extend(found.yielded.iter().cloned());
@@ -2374,9 +2376,10 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
             _ => None,
         })
         .collect();
-    // Jump targets for `break` / `next` / `redo`: the innermost loop or
-    // block call around the jump. A write inside that same target after the
-    // jump can be skipped, so it does not end the floor range.
+    // Jump targets for `break` / `next`: the innermost loop or block call
+    // around the jump. A write inside that same target after the jump can be
+    // skipped, so it does not end the floor range. (`redo` restarts the body,
+    // so the rebind after it is reached before the loop can exit.)
     let jump_targets: Vec<(rigor_parse::Span, rigor_parse::Span)> = ast
         .iter()
         .filter_map(|(_, n)| {
@@ -2392,7 +2395,10 @@ pub fn floor_tainted_reads(ast: &LoweredAst, source: &SourceIndex) -> FloorTaint
                 } => (*span, *kind),
                 _ => return None,
             };
-            if !matches!(kind, rigor_parse::JumpKind::Break | rigor_parse::JumpKind::Next | rigor_parse::JumpKind::Redo) {
+            if !matches!(
+                kind,
+                rigor_parse::JumpKind::Break | rigor_parse::JumpKind::Next
+            ) {
                 return None;
             }
             let target = branching

@@ -13900,12 +13900,15 @@ W.one.tap { |v| v.nope }
 }
 
 /// Issue #1413 — the 13 rows the upstream #3347 decline still reported on
-/// v0.4.9, measured on the pin (reference silent, exit 0) and now silent on
-/// the port. Row 7 keeps the reference's one diagnostic on the unfloored
-/// `else` arm (`zork for 1` at 2:55).
+/// v0.4.9, measured on the pin. Twelve are silent on both engines (exit 0);
+/// row 7 reports the reference's one diagnostic on the unfloored `else` arm
+/// (`zork for 1` at 2:55) with the extra port row gone.
+type Issue1413Diag = (&'static str, (usize, usize));
+type Issue1413Row = (&'static [u8], &'static [Issue1413Diag]);
+
 #[test]
 fn issue1413_opaque_mutation_residuals_match_the_oracle() {
-    let rows: &[(&[u8], &[( &str, (usize, usize))])] = &[
+    let rows: &[Issue1413Row] = &[
         (
             b"def m(c)\n  o = {a: 1}; while c; yield o; break if c; o = {a: 1}; end; puts 1 if o[:a] == 1\nend\n",
             &[],
@@ -13956,7 +13959,7 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
         ),
     ];
     for (src, expected) in rows {
-        let got: Vec<(&str, (usize, usize))> = run(src)
+        let got: Vec<Issue1413Diag> = run(src)
             .into_iter()
             .map(|d| (d.rule_id, line_col(src, d.start_offset)))
             .collect();
@@ -13965,11 +13968,13 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
 
     // Must-still-fire controls: the value-dependent rows the reference
     // keeps (a class-level row on the floored local itself, a plain local,
-    // a known default key, a non-mutating block, and an after-rebind read).
-    let controls: &[(&[u8], Vec<(&str, (usize, usize))>)] = &[
+    // a known default key, a non-mutating block, an after-rebind read, both
+    // arms floored, a class-preserving derived read), plus the round-2
+    // `redo` and lambda-symbol-proc coverage-loss regressions.
+    let controls: &[Issue1413Row] = &[
         (
             b"def j200\n  s = \"x\"; yield s; s.upcas\n  t = \"x\"; yield t; t.upcase(1, 2, 3, 4)\n  u = [1]; yield u; u.zork; u[0].zork\nend\n",
-            vec![
+            &[
                 (CALL_UNDEFINED_METHOD, (2, 23)),
                 (CALL_WRONG_ARITY, (3, 23)),
                 (CALL_UNDEFINED_METHOD, (4, 23)),
@@ -13977,27 +13982,54 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
         ),
         (
             b"def f\n  xs = [1]; xs[0].zork\nend\n",
-            vec![(CALL_UNDEFINED_METHOD, (2, 19))],
+            &[(CALL_UNDEFINED_METHOD, (2, 19))],
         ),
         (
             b"k = {a: 1}; f = -> { k.default = 3 }; k[:a].zork\n",
-            vec![(CALL_UNDEFINED_METHOD, (1, 45))],
+            &[(CALL_UNDEFINED_METHOD, (1, 45))],
         ),
         (
             b"def m(blk)\n  xs = [1]; blk.call([xs]); xs[0].zork\nend\n",
-            vec![(CALL_UNDEFINED_METHOD, (2, 35))],
+            &[(CALL_UNDEFINED_METHOD, (2, 35))],
         ),
         (
             b"def f(c)\n  o = [1]; while c; o[0].zork; yield o; o = [1]; end\nend\n",
-            vec![(CALL_UNDEFINED_METHOD, (2, 26))],
+            &[(CALL_UNDEFINED_METHOD, (2, 26))],
         ),
         (
             b"def f(c)\n  o = 'x'; if c; yield o; end; o.upcas\nend\n",
-            vec![(CALL_UNDEFINED_METHOD, (2, 34))],
+            &[(CALL_UNDEFINED_METHOD, (2, 34))],
+        ),
+        (
+            b"def f(c)\n  o = [1, 2]; if c; yield o; else; yield o; end; o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (2, 52))],
+        ),
+        (
+            b"def f\n  o = [1, 2]; yield o; v = o.size; v.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (2, 38))],
+        ),
+        (
+            b"def m(c)\n  o = [1]\n  while c\n    yield o\n    redo if c\n    o = [1]\n  end\n  o[0].zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (8, 8))],
+        ),
+        (
+            b"def m(c)\n  o = {a: 1}\n  while c\n    yield o\n    redo if c\n    o = {a: 1}\n  end\n  puts 1 if o[:a] == 1\nend\n",
+            &[(FLOW_ALWAYS_TRUTHY_CONDITION, (8, 13))],
+        ),
+        (
+            b"def m\n  xs = [1]\n  f = -> { [xs].each(&:clear) }\n  xs[0].zork\nend\n",
+            &[
+                (CALL_UNDEFINED_METHOD, (4, 9)),
+                (FLOW_DEAD_ASSIGNMENT, (3, 3)),
+            ],
+        ),
+        (
+            b"def m\n  xs = [1]\n  f = -> { [xs].each(&:clear) }\n  f.call\n  xs[0].zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (5, 9))],
         ),
     ];
     for (src, expected) in controls {
-        let got: Vec<(&str, (usize, usize))> = run(src)
+        let got: Vec<Issue1413Diag> = run(src)
             .into_iter()
             .map(|d| (d.rule_id, line_col(src, d.start_offset)))
             .collect();
