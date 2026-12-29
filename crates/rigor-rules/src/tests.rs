@@ -14132,3 +14132,82 @@ y = Ml.new.send(:hello, 0) ? 1 : nil\n\
 y.succ\n";
     assert_eq!(rows(define_method), vec![always_truthy(5, 5)]);
 }
+
+/// rigor-rs#1444: an explicit `self.send` receiver is `SelfNode` in the
+/// reference, typed to `scope.self_type` (`Nominal[enclosing]` in an instance
+/// method), so `GenuineSend.type?` sees the project `send` and the call is
+/// that body instead of the inner selector. Every tuple below is
+/// oracle-measured at pin `v0.4.9`.
+#[test]
+fn literal_send_explicit_self_receiver_1444() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect()
+    };
+    let always_truthy = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let undefined = |line, col, name: &str, recv: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            (line, col),
+            Severity::Error,
+            format!("undefined method `{name}' for {recv}"),
+        )
+    };
+
+    // Blocking rows: the class's own `send` and a superclass `send` return
+    // `"s"`, so the chained `upcase` stays silent rather than dispatching the
+    // inner `:hello` (which returns nil).
+    let own_send = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = nil\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert!(rows(own_send).is_empty());
+    let superclass_send = b"class P; def send(n, x) = \"s\"; end\n\
+class C < P\n  def hello(n) = nil\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert!(rows(superclass_send).is_empty());
+
+    // Convergence rows: the own `send` body's nil return now fires on the
+    // chain, and the ternary condition takes the project `send`'s truthiness.
+    let own_send_nil = b"class C\n  def send(n, x) = nil\n  def hello(n) = \"s\"\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(rows(own_send_nil), vec![undefined(5, 26, "upcase", "nil")]);
+    let own_send_ternary = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = nil\n  def run\n    y = self.send(:hello, 0) ? 1 : nil\n    y.succ\n  end\nend\n";
+    assert_eq!(rows(own_send_ternary), vec![always_truthy(5, 9)]);
+    let include_send_ternary = b"module M; def send(n, x) = \"s\"; end\n\
+class C\n  include M\n  def hello(n) = nil\n  def run\n    y = self.send(:hello, 0) ? 1 : nil\n    y.succ\n  end\nend\n";
+    assert_eq!(rows(include_send_ternary), vec![always_truthy(6, 9)]);
+
+    // Singleton `self` resolves to `Singleton[enclosing]`: the reference's
+    // `own_send_type` declines the non-Nominal carrier and falls to ordinary
+    // dispatch, which still sees the project singleton `send`.
+    let singleton_send = b"class C\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\n  def self.run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert!(rows(singleton_send).is_empty());
+    let singleton_send_nil = b"class C\n  def self.send(n, x) = nil\n  def self.hello(n) = \"s\"\n  def self.run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(
+        rows(singleton_send_nil),
+        vec![undefined(5, 26, "upcase", "nil")]
+    );
+
+    // Must-still-fire controls: the project `send` result is still checked,
+    // a genuine `Kernel#send` still dispatches the inner selector, and
+    // `__send__` / `public_send` keep the reflective reading.
+    let must_fire = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = \"s\"\n  def run\n    self.send(:hello, 0).nope\n  end\nend\n";
+    assert_eq!(rows(must_fire), vec![undefined(5, 26, "nope", "\"s\"")]);
+    let param_bound = b"class C\n  def send(n, x) = x\n  def hello(n) = \"s\"\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(rows(param_bound), vec![undefined(5, 26, "upcase", "0")]);
+    let genuine = b"class C\n  def hello(n) = nil\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(rows(genuine), vec![undefined(4, 26, "upcase", "nil")]);
+    let reflective = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = nil\n  def run\n    self.__send__(:hello, 0).upcase\n    self.public_send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(
+        rows(reflective),
+        vec![
+            undefined(5, 30, "upcase", "nil"),
+            undefined(6, 33, "upcase", "nil")
+        ]
+    );
+}

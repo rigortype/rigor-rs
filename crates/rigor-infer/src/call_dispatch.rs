@@ -166,8 +166,10 @@ impl<'i> Typer<'i> {
             Node::SymbolLit { value, .. } => value.clone(),
             _ => return None,
         };
-        let recv_ty =
-            receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
+        let recv_ty = receiver_override.unwrap_or_else(|| {
+            self.self_receiver_type(ast, receiver, interner)
+                .unwrap_or_else(|| self.type_of(ast, receiver, env, interner))
+        });
         if method == "send" {
             if let Some(name) = self.project_constant_receiver(ast, receiver) {
                 if !self.genuine_send_class_side(&name, true) {
@@ -211,6 +213,48 @@ impl<'i> Typer<'i> {
             false,
         );
         Some(ty)
+    }
+
+    /// The type of an explicit `self` receiver for the literal-send
+    /// classification. The reference types `SelfNode` to `scope.self_type`
+    /// (`Nominal[enclosing]` in an instance method, `Singleton[enclosing]` in
+    /// a singleton method or class body), so `GenuineSend.type?` sees a
+    /// project `send` on the enclosing class; the port keeps `SelfExpr`
+    /// untyped. Recover that carrier from `call_self`. Declines an unmodelled
+    /// self and a self-rebinding block, where the syntax-only answer cannot
+    /// prove the type.
+    fn self_receiver_type(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Node::SelfExpr { span } = ast.get(receiver) else {
+            return None;
+        };
+        if self
+            .reach_index(ast)
+            .inside_self_rebinding_block_span(*span)
+        {
+            return None;
+        }
+        let (qual, singleton) = match self.call_self(ast, *span) {
+            crate::dead::CallSelf::Instance(q) if !q.is_empty() => (q, false),
+            crate::dead::CallSelf::Singleton(q) if !q.is_empty() => (q, true),
+            _ => return None,
+        };
+        let class_id = self
+            .index
+            .class_id(&qual)
+            .or_else(|| self.source.class_id(&qual))?;
+        Some(if singleton {
+            interner.intern(Type::Singleton(class_id))
+        } else {
+            interner.intern(Type::Nominal {
+                class: class_id,
+                args: vec![],
+            })
+        })
     }
 
     /// The reference `LiteralSend.own_send_type` + `UserMethod.infer`: a
