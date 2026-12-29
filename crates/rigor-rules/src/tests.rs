@@ -14121,6 +14121,63 @@ fn issue1449_case_all_arms_floor_keeps_class() {
             b"def m(c)\n  o = [1, 2]\n  if c\n    yield o\n  end\n  o.zork\nend\n",
             &[],
         ),
+        // Round-1 review: a closure floor in one arm is not the yield
+        // arm's floor state -> conditional (silent).
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then -> { o.send(x) }\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then -> { o << 3 }\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else -> { o.send(x) }\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else -> { o << 3 }\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Round-1 review: an opaque-callee argument floor is the top floor
+        // state, not the yield arm's -> conditional (silent).
+        (
+            b"def m(c, pr)\n  o = [1, 2]\n  case c\n  when 1 then pr.call(o)\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, obj)\n  o = [1, 2]\n  case c\n  when 1 then obj.method(:poke).call(o)\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  in Integer then -> { o.send(x) }\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, d, x)\n  o = [1, 2]\n  case c\n  when 1\n    case d\n    when 1 then -> { o.send(x) }\n    else yield o\n    end\n  else\n    yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Controls: same floor state in both arms still keeps the class.
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then -> { o.send(x) }\n  else -> { o.send(x) }\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then -> { o << 3 }\n  else -> { o << 3 }\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c, pr)\n  o = [1, 2]\n  case c\n  when 1 then pr.call(o)\n  else pr.call(o)\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c, obj)\n  o = [1, 2]\n  case c\n  when 1 then obj.method(:poke).call(o)\n  else obj.method(:poke).call(o)\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then o.send(x)\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
     ];
     for (src, expected) in rows {
         let got: Vec<Issue1413Diag> = run(src)
