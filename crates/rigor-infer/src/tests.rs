@@ -1701,7 +1701,9 @@ fn arm_scope_join_reads_operands_index_and_post_pred() {
         // Receiver-call element path: `.each` / `.lazy` yield the receiver's
         // element when the collection itself types untyped.
         ("x = \"a\"; if rand > 0; for x in [1].each; end; end; x.w", r#""a" | 1"#),
-        ("x = \"a\"; if rand > 0; for x in { k: 1 }.each; end; end; x.w", r#""a" | Tuple[:k, 1"#),
+        // Upstream #3256 (v0.4.9): a single target over an Enumerator whose
+        // element is a pair binds `Dynamic[top]` (`enumerator_floor`).
+        ("x = \"a\"; if rand > 0; for x in { k: 1 }.each; end; end; x.w", "Dynamic[top"),
         ("x = \"a\"; if rand > 0; for x in [1].lazy; end; end; x.w", r#""a" | 1"#),
         // `describe` spells the `[k, v]` pair `Tuple[:k, 1]` (the probe's
         // `]` strip leaves `Tuple[:k, 1`).
@@ -2097,7 +2099,8 @@ fn for_element_mixed_ranges_and_receiver_call_chains() {
         // Hash iteration yields its pair. `each_pair` is hash-only, and a
         // second enumerator `each` deep-widens the pair type argument to an
         // Array, exactly as `SelfSubstitute.deep_widen` does.
-        ("x=\"a\"; if rand > 0; for x in {k:1}.each_pair; end; end; x.w", "\"a\" | [:k, 1]"),
+        // Upstream #3256 (v0.4.9): the pair element floors for a single target.
+        ("x=\"a\"; if rand > 0; for x in {k:1}.each_pair; end; end; x.w", "Dynamic[top]"),
         (
             "x=\"a\"; if rand > 0; for x in {k:1}.each_pair.each; end; end; x.w",
             "\"a\" | Array[Integer | Symbol]",
@@ -2122,12 +2125,10 @@ fn for_element_mixed_ranges_and_receiver_call_chains() {
             "x=\"a\"; if rand > 0; for x in {k:1}.each { |y| y }; end; end; x.w",
             "\"a\" | [Symbol, Integer]",
         ),
-        // An empty Hash still has its `[untyped, untyped]` pair shell;
-        // a second enumerator `each` deep-widens that pair as one element.
-        (
-            "x=\"a\"; if rand > 0; for x in {}.each_pair; end; end; x.w",
-            "\"a\" | [Dynamic[top], Dynamic[top]]",
-        ),
+        // An empty Hash still has its `[untyped, untyped]` pair shell, which
+        // floors a single target over the enumerator (upstream #3256); a
+        // second enumerator `each` deep-widens that pair as one element.
+        ("x=\"a\"; if rand > 0; for x in {}.each_pair; end; end; x.w", "Dynamic[top]"),
         (
             "x=\"a\"; if rand > 0; for x in {}.each.each; end; end; x.w",
             "\"a\" | Array[Dynamic[top]]",
@@ -2925,9 +2926,7 @@ fn open_shape_declared_key_also_types_bool_and_union_shapes_answer_rbs_bool() {
     assert_eq!(ty, rigor_types::Algebra::join(&mut i, t, f));
 
     // Even when EVERY closed member declares the key, the union answer is the
-    // erased RBS `bool`, not memberwise `true | true`. `dig` has no union
-    // envelope in the port today and declines rather than unioning the exact
-    // member values (`1 | 2` was a port-only diagnostic carrier).
+    // erased RBS `bool`, not memberwise `true | true`.
     let two = i.intern(Type::Constant(Scalar::Int(2)));
     let other_member = ShapeMember {
         key: ShapeKey::Sym("a".into()),
@@ -2948,9 +2947,13 @@ fn open_shape_declared_key_also_types_bool_and_union_shapes_answer_rbs_bool() {
     let dig_ast = lower_src(b"h = nil\nv = h.dig(:a)\n");
     let dig_call = find_call(&dig_ast, "dig");
     let dig_ty = typer.type_of(&dig_ast, dig_call, &env, &mut i);
-    assert!(
-        matches!(i.get(dig_ty), Type::Dynamic(_)),
-        "union dig must decline, got {:?}",
+    // Upstream #3328 (v0.4.9): on a literal key each shape member answers
+    // `dig` for itself, so `({a: 1} | {a: 2}).dig(:a)` is `1 | 2`.
+    let one = i.intern(Type::Constant(Scalar::Int(1)));
+    assert_eq!(
+        dig_ty,
+        rigor_types::Algebra::union(&mut i, &[one, two]),
+        "union dig reads each shape member, got {:?}",
         i.get(dig_ty)
     );
 }

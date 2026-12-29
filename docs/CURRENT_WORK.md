@@ -31,10 +31,10 @@ re-time). Do not pull F1a/F1g issues piecemeal — the epic names the slices.
   and the retry-edge/break-arg rebinds (#393). Flag-on evidence: +5
   all-match issues (#406 #507 #511 #595 #596), #1032 0/3→2/3
   ([note](notes/20261206-s11a-indexed-narrowing-switch-off.md)).
-- **Pin `v0.4.8`**. Both exception tables EMPTY — new entries are real findings (`UPSTREAM.md`; overlay/`sig/shims` trap).
+- **Pin `v0.4.9`** ([note](notes/20261225-repin-v049.md)). Both exception tables EMPTY — new entries are real findings (`UPSTREAM.md`; overlay/`sig/shims` trap). Reference cites `file.rb:NNN` into the ADR-116-split files are stale.
 
-State (2026-11-22, `v0.4.8`): **174 fixtures / 0 unregistered**; sweep
-**0 FP / 437**; effects gate 0 OVER. Clippy `-D warnings`, fresh
+State (2026-12-25, `v0.4.9`): **203 fixtures / 0 unregistered**; sweep
+**0 FP / 430**; effects gate 0 OVER. Clippy `-D warnings`, fresh
 `CARGO_TARGET_DIR`.
 
 ## Standing conclusions (do not re-litigate without new evidence)
