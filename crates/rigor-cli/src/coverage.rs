@@ -1358,7 +1358,11 @@ impl<'a> FileScanner<'a> {
         }
         let rty = self.typer.type_of(self.ast, r, env, self.interner);
         if let Type::Singleton(cid) = self.interner.get(rty) {
-            if let Some(cn) = self.index.class_name_for_id(*cid) {
+            if let Some(cn) = self
+                .index
+                .class_name_for_id(*cid)
+                .or_else(|| self.typer.source().class_name_for_id(*cid))
+            {
                 return self.index.class_has_singleton_method(cn, "new");
             }
         }
@@ -1792,6 +1796,9 @@ impl<'a> FileScanner<'a> {
                                         let has_new = self
                                             .index
                                             .class_name_for_id(*cid)
+                                            .or_else(|| {
+                                                self.typer.source().class_name_for_id(*cid)
+                                            })
                                             .is_some_and(|cn| {
                                                 self.index.class_has_singleton_method(cn, "new")
                                             });

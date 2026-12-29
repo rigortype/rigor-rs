@@ -774,6 +774,15 @@ impl<'i> Typer<'i> {
                 };
                 let arg_refs: Option<Vec<&str>> =
                     arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                // Reference `RbsDispatch.translate_return_type` for a literal
+                // RBS return on a class/module object (`Kernel.puts -> nil`,
+                // `Dir.chdir -> 0`, `File.link -> 0`): the flat slot above
+                // carries only class names, so translate the selected
+                // overloads' literal/nil/bool shapes here.
+                if let Some(ty) = self.rbs_literal_return(class_name, method, true, false, interner)
+                {
+                    return ty;
+                }
                 // rigor-rs#1395: a splat or keyword call whose inherited
                 // overloads disagree. A pure splat is `Dynamic` on the
                 // reference (the imprecise join erases). A keyword, or a
@@ -1345,6 +1354,14 @@ impl<'i> Typer<'i> {
                 let (t, f) = (interner.true_(), interner.false_());
                 return rigor_types::Algebra::join(interner, t, f);
             }
+            // Reference `RbsDispatch.translate_return_type` for literal RBS
+            // returns (`Integer#denominator -> 1`, `NilClass#to_i -> 0`,
+            // `Kernel#<=> -> 0?`, `String#empty? -> bool`, …): the flat
+            // `method_return` slot carries class names only, so translate the
+            // unanimous overload return shape here.
+            if let Some(ty) = self.rbs_literal_return(class_name, method, false, false, interner) {
+                return ty;
+            }
             if args_plain_positional {
                 if let Some(overloads) = self.index.method_overloads(class_name, method) {
                     if let Some(ty) = self.proven_overload_return(
@@ -1591,9 +1608,9 @@ impl<'i> Typer<'i> {
                 arg_binding_permitted,
             ) {
                 return match answer {
-                    crate::source_index::RbsInstanceAnswer::Dynamic => {
-                        interner.untyped()
-                    }
+                    crate::source_index::RbsInstanceAnswer::Dynamic => self
+                        .rbs_literal_return(&src_name, method, false, false, interner)
+                        .unwrap_or_else(|| interner.untyped()),
                     crate::source_index::RbsInstanceAnswer::Return(ret) => {
                         self.intern_rbs_concrete_return(ret, interner)
                     }
@@ -2350,6 +2367,98 @@ impl<'i> Typer<'i> {
                 !overloads.is_empty()
                     && overloads.iter().all(|o| o.return_form == "bool")
             })
+    }
+
+    /// Translate a core RBS return through the literal arms of the reference
+    /// `RbsDispatch.translate_return_type` -> `RbsTypeTranslator`
+    /// (`rbs_type_translator.rb`). The flat `method_return` slot names a class
+    /// only, so literal returns (`nil`, `bool`, `0`, `"s"`, `:sym`, `true`,
+    /// `false`) and optional/union spellings of them (`0?`, `true | false`)
+    /// collapsed to `None` and fell through to `Dynamic[top]`. Every retained
+    /// overload's return shape is translated with
+    /// [`Self::intern_method_return_shape`]; when they all agree on a
+    /// constant-valued carrier, that carrier answers. Nominal returns stay on
+    /// the existing flat-slot path, and a disagreement or non-constant shape
+    /// declines (`None`) so no caller gains a guessed type. `Kernel#<=>`
+    /// inherited by another class is the reference's `SPACESHIP_ENVELOPE`
+    /// (`Integer | nil`), not the owner's `0?`.
+    pub(crate) fn rbs_literal_return(
+        &self,
+        class_name: &str,
+        method: &str,
+        singleton: bool,
+        has_block: bool,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let bare = class_name.strip_prefix("::").unwrap_or(class_name);
+        if method == "<=>"
+            && !singleton
+            && !matches!(bare, "Kernel" | "Object" | "BasicObject")
+            && self
+                .index
+                .declaring_ancestor(class_name, method)
+                .is_some_and(|owner| {
+                    matches!(
+                        owner.strip_prefix("::").unwrap_or(owner),
+                        "Kernel" | "Object" | "BasicObject"
+                    )
+                })
+        {
+            let integer = self.nominal_or_untyped("Integer", interner);
+            let nil = interner.nil();
+            return Some(rigor_types::Algebra::join(interner, integer, nil));
+        }
+        let overloads = if singleton {
+            self.index.singleton_method_overloads(class_name, method)?
+        } else {
+            self.index.method_overloads(class_name, method)?
+        };
+        if overloads.is_empty() || overloads.iter().any(|ov| ov.return_override) {
+            return None;
+        }
+        let applicable: Vec<&OverloadSignature> = overloads
+            .iter()
+            .filter(|ov| has_block || !ov.block_required)
+            .collect();
+        if applicable.is_empty() {
+            return None;
+        }
+        let mut agreed: Option<TypeId> = None;
+        for ov in applicable {
+            if const_shape_has_variable(&ov.return_shape) {
+                return None;
+            }
+            let ty = self.intern_method_return_shape(
+                &ov.return_shape,
+                interner,
+                &[],
+                class_name,
+                singleton,
+            )?;
+            if !Self::is_constant_shaped(interner, ty) {
+                return None;
+            }
+            match agreed {
+                Some(prev) if prev != ty => return None,
+                _ => agreed = Some(ty),
+            }
+        }
+        agreed
+    }
+
+    /// Whether a translated return is a literal/constant carrier (or a union of
+    /// them): the narrow surface [`Self::rbs_literal_return`] owns.
+    fn is_constant_shaped(interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Constant(_) => true,
+            Type::Union(members) => {
+                !members.is_empty()
+                    && members
+                        .iter()
+                        .all(|&m| matches!(interner.get(m), Type::Constant(_)))
+            }
+            _ => false,
+        }
     }
 
     /// `true` (keep the flat answer) when the return is non-nilable AND every
