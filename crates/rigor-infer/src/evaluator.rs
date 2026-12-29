@@ -395,6 +395,7 @@ fn evaluate_program_with_shadow(
         in_singleton_class: false,
         global_seeds,
         class_ivar_seeds,
+        active_ivar_seeds: Vec::new(),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -680,6 +681,10 @@ struct Evaluator<'a, 'i> {
     /// local bindings. Method bodies seed their `ivars` map from it so a
     /// sibling method reads the type a ctor wrote (`seed_instance_ivars`).
     class_ivar_seeds: HashMap<String, Vec<(String, TypeId)>>,
+    /// The ivar seed entries of the class whose method body is being
+    /// evaluated, exposed to `case` subject resolution only (not seeded into
+    /// the method's general `Scope`).
+    active_ivar_seeds: Vec<(String, TypeId)>,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -753,7 +758,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         conditions: &[NodeId],
         scope: &Scope,
     ) -> (Scope, Scope, bool) {
-        let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner);
+        let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner)
+            .with_case_types(Some(&self.active_ivar_seeds), Some(&self.global_seeds));
         narrowing.case_when_scopes(subject, conditions, scope)
     }
 
@@ -4939,8 +4945,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut undecided_when_case = false;
         if let Some(subject) = predicate.filter(|_| no_else_when) {
             let slot_current = {
-                let mut narrowing =
-                    Narrowing::new(self.ast, self.typer, &mut *self.interner);
+                let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner)
+                    .with_case_types(Some(&self.active_ivar_seeds), Some(&self.global_seeds));
                 narrowing.case_subject_current(subject, &falsey_scope)
             };
             if let Some(current) = slot_current {
@@ -4952,8 +4958,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     .case_subject_local_name(subject)
                     .is_some_and(|name| falsey_scope.local_declined(&name));
                 if subject_narrowing_complete && !port_declined && !port_wide {
-                    let mut narrowing =
-                        Narrowing::new(self.ast, self.typer, &mut *self.interner);
+                    let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner)
+                        .with_case_types(Some(&self.active_ivar_seeds), Some(&self.global_seeds));
                     exhausted_when_case =
                         narrowing.case_exhausted_when(subject, &falsey_scope);
                 } else {
@@ -5266,23 +5272,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         for (name, ty) in bindings {
             seed = seed.with_local(name, *ty);
         }
-        // `seed_program_globals` (statement_evaluator.rb:8992): a method body
-        // starts from the file's global write union.
-        for (name, ty) in &self.global_seeds {
-            seed = seed.with_global(name, *ty);
-        }
-        // `seed_instance_ivars` (statement_evaluator.rb:9057): an instance
-        // method body starts from the class's flow-insensitive ivar union.
-        if seed_instance_ivars {
-            if let Some(span) = span {
+        // The class-ivar and program-global unions are used only to type a
+        // `case` subject slot, not seeded into the general method scope:
+        // seeding them there changes every ivar/global predicate snapshot,
+        // while the reference's full `ClassIvarIndex` also widens mutated,
+        // compound and multi-written ivars. A case subject keeps the
+        // reference's `seed_instance_ivars` / `seed_program_globals` answer
+        // without the flow-rule blast radius.
+        let ivar_seed = if seed_instance_ivars {
+            span.and_then(|span| {
                 let prefix = self.typer.enclosing_prefix_in(self.ast, span).join("::");
-                if let Some(entries) = self.class_ivar_seeds.get(&prefix) {
-                    for (name, ty) in entries {
-                        seed = seed.with_ivar(name, *ty);
-                    }
-                }
-            }
-        }
+                self.class_ivar_seeds.get(&prefix).cloned()
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // `Scope#with_match_frame` (scope.rb:1359, stamped by `eval_def`
         // :9272 and `eval_class_or_module` :9232): the body runs in a frame
         // of its own, whose closure and fallback answers the frame-local
@@ -5294,7 +5299,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if MATCH_FRAME_SWITCH_DEFAULT {
             seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.to_vec()));
         }
+        let previous_ivars =
+            std::mem::replace(&mut self.active_ivar_seeds, ivar_seed);
         let _ = self.eval_statements(body, &seed);
+        self.active_ivar_seeds = previous_ivars;
     }
 
     /// The RBS-declared parameter types of a project-`sig/` method, the
@@ -8154,6 +8162,7 @@ mod tests {
             in_singleton_class: false,
             global_seeds: Vec::new(),
             class_ivar_seeds: HashMap::new(),
+            active_ivar_seeds: Vec::new(),
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);

@@ -253,6 +253,10 @@ pub(crate) struct Narrowing<'a, 'i, 'm> {
     ast: &'a LoweredAst,
     typer: &'a Typer<'i>,
     interner: &'m mut Interner,
+    /// The class-ivar and program-global seed tables used only to resolve a
+    /// `case` subject slot when the method-local scope has no binding yet.
+    case_ivar_types: Option<&'m [(String, TypeId)]>,
+    case_global_types: Option<&'m [(String, TypeId)]>,
 }
 
 impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
@@ -265,7 +269,29 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             ast,
             typer,
             interner,
+            case_ivar_types: None,
+            case_global_types: None,
         }
+    }
+
+    pub(crate) fn with_case_types(
+        mut self,
+        ivars: Option<&'m [(String, TypeId)]>,
+        globals: Option<&'m [(String, TypeId)]>,
+    ) -> Self {
+        self.case_ivar_types = ivars;
+        self.case_global_types = globals;
+        self
+    }
+
+    fn case_ivar_type(&self, name: &str) -> Option<TypeId> {
+        self.case_ivar_types
+            .and_then(|entries| entries.iter().find(|(n, _)| n == name).map(|(_, ty)| *ty))
+    }
+
+    fn case_global_type(&self, name: &str) -> Option<TypeId> {
+        self.case_global_types
+            .and_then(|entries| entries.iter().find(|(n, _)| n == name).map(|(_, ty)| *ty))
     }
 
     /// `Narrowing.predicate_scopes` (`narrowing.rb:438`).
@@ -3172,10 +3198,35 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                     current,
                 })
             }
-            Node::InstanceVariableWrite { name, .. } => {
-                scope.ivar(name).map(|current| ReceiverSlot {
+            Node::InstanceVariableWrite { name, .. } => scope
+                .ivar(name)
+                .or_else(|| self.case_ivar_type(name))
+                .map(|current| ReceiverSlot {
                     kind: SlotKind::Ivar,
                     name: name.clone(),
+                    current,
+                }),
+            Node::VariableRead { name, .. }
+                if name.starts_with('@') && !name.starts_with("@@") =>
+            {
+                scope
+                    .ivar(name)
+                    .or_else(|| self.case_ivar_type(name))
+                    .map(|current| ReceiverSlot {
+                        kind: SlotKind::Ivar,
+                        name: name.clone(),
+                        current,
+                    })
+            }
+            Node::VariableRead { name, .. } if name.starts_with('$') => {
+                let name = name.clone();
+                let current = scope
+                    .global(&name)
+                    .or_else(|| self.case_global_type(&name))
+                    .unwrap_or_else(|| self.type_of_node(subject, scope));
+                Some(ReceiverSlot {
+                    kind: SlotKind::Global,
+                    name,
                     current,
                 })
             }

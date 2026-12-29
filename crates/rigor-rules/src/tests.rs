@@ -14238,6 +14238,18 @@ fn issue1455_exhaustive_case_residuals_match_the_oracle() {
             b"t2 = ARGV.empty?\nr = case t2 when true then \"a\" when false then \"b\" end\nr.upcase\n",
             vec![],
         ),
+        // The CI-subset regressions (#1455 follow-up): a seeded class ivar
+        // must not fold a method-body predicate. `@flag ||= 1` leaves the
+        // reference's seed `false | 1`, and a read-before-write ivar gets the
+        // census's `nil` member; both conditions stay non-constant.
+        (
+            b"class C\n  def initialize\n    @flag = false\n  end\n  def m\n    if @flag\n      1\n    end\n  end\n  def set\n    @flag ||= 1\n  end\nend\n",
+            vec![],
+        ),
+        (
+            b"class C\n  def m\n    return if @warned\n    @warned = true\n  end\nend\n",
+            vec![],
+        ),
     ];
     for (src, expected) in &controls {
         let diags = run(src);
