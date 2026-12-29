@@ -1,0 +1,26 @@
+{
+  "fixture": "harness/corpus/203_sig_typed_exhaustive_case.rb",
+  "diagnostics": [
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 67,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 88,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 98,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    }
+  ]
+}

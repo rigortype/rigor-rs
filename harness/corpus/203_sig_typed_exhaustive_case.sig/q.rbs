@@ -1,0 +1,25 @@
+class Q
+  def f: (Integer | String x) -> void
+  def f_locals: (Integer | String x) -> void
+  def g: (?x: Integer | String) -> void
+  def h: (bool b) -> void
+  attr_reader value: Integer | String
+  def k: () -> (Integer | String)
+  def self.s: (Integer | String x) -> void
+  def n: () -> void
+  def m: () -> void
+  def other_new: () -> void
+  def other_arg: (Other o) -> void
+  def r: (Integer | String x) -> void
+  def missing: (Integer | String x) -> void
+  def with_else: (Integer | String x) -> void
+  def one: (Integer x) -> void
+  def three: (Integer | String | Symbol x) -> void
+  def three_missing: (Integer | String | Symbol x) -> void
+  def opt: (String? x) -> void
+  def opt_missing: (String? x) -> void
+end
+
+class Other
+  def k: () -> (Integer | String)
+end

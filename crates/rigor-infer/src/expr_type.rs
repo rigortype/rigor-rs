@@ -2303,30 +2303,12 @@ impl<'i> Typer<'i> {
         self.predicate_polarity(interner, ty)
     }
 
-    pub(crate) fn predicate_polarity(&self, interner: &Interner, ty: TypeId) -> Option<bool> {
-        match interner.get(ty) {
-            Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => Some(false),
-            Type::Constant(_)
-            | Type::Nominal { .. }
-            | Type::Tuple(_)
-            | Type::HashShape(_, _)
-            | Type::IntegerRange { .. }
-            | Type::Singleton(_)
-            | Type::DataInstance { .. } => Some(true),
-            Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_TRUTHY
-                    || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
-            {
-                Some(true)
-            }
-            Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_FALSEY
-                    || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
-            {
-                Some(false)
-            }
-            _ => None,
-        }
+    /// `Narrowing.predicate_certainty` is the single owner of branch
+    /// certainty: a union whose members are all falsey (e.g. a failed
+    /// `FalseClass` joined with `NilClass`) is falsey on the reference, and
+    /// `NilClass` / `FalseClass` nominals are falsey rather than truthy.
+    pub(crate) fn predicate_polarity(&self, interner: &mut Interner, ty: TypeId) -> Option<bool> {
+        self.predicate_certainty(ty, interner)
     }
 
     /// Intern a bare `Nominal { class }` for a registered core class name, or
@@ -5434,6 +5416,11 @@ impl<'i> Typer<'i> {
                 crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
                 crate::dead::CallSelf::Unmodelled => (String::new(), DefKind::Instance),
             };
+            if let Some(ty) = self.project_sig_union_implicit_self_return(
+                &qual, kind, method, args, has_block, interner,
+            ) {
+                return Some(ty);
+            }
             let plain_args = args
                 .iter()
                 .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));
