@@ -129,8 +129,29 @@ pub(crate) fn check_wrong_arity(
 
     // Only check arity for a method the class actually defines — otherwise the
     // undefined-method rule owns this call site (no double-emit).
+    // A class object with no own singleton method still reaches the inherited
+    // `Class` / `Module` instance method (`Integer.zork(1, 2)`, rigor-rs#1395).
+    let inherited_base = if singleton_receiver
+        && !index.class_has_singleton_method(&class_name, method)
+    {
+        let base = if index.is_module(&class_name)
+            || index.is_qualified_module(&class_name)
+            || source.project_declares_module(&class_name) == Some(true)
+        {
+            "Module"
+        } else {
+            "Class"
+        };
+        if index.class_has_method(base, method) {
+            Some(base)
+        } else {
+            return None;
+        }
+    } else {
+        None
+    };
     if singleton_receiver {
-        if !index.class_has_singleton_method(&class_name, method) {
+        if inherited_base.is_none() && !index.class_has_singleton_method(&class_name, method) {
             return None;
         }
     } else if !index.qualified_class_has_method(bare, method) {
@@ -138,8 +159,25 @@ pub(crate) fn check_wrong_arity(
     }
 
     // A known arity envelope is required — never guess on an unmodeled method.
-    let (min, max) = if singleton_receiver {
-        index.singleton_method_arity(&class_name, method)?
+    // The singleton arity slot does not carry inherited `Class` / `Module`
+    // instance envelopes (`Integer.inspect(1)`), so fall back to that base
+    // when the own slot is empty (rigor-rs#1395).
+    let (min, max) = if let Some(base) = inherited_base {
+        index.method_arity(base, method)?
+    } else if singleton_receiver {
+        index
+            .singleton_method_arity(&class_name, method)
+            .or_else(|| {
+                let base = if index.is_module(&class_name)
+                    || index.is_qualified_module(&class_name)
+                    || source.project_declares_module(&class_name) == Some(true)
+                {
+                    "Module"
+                } else {
+                    "Class"
+                };
+                index.method_arity(base, method)
+            })?
     } else {
         index.method_arity(&class_name, method)?
     };
@@ -1028,7 +1066,12 @@ pub(crate) fn check_argument_type_mismatch(
         )
     }?;
 
-    let (start, end) = ast.get(mismatch.arg).span();
+    // A parenthesised argument lowers to its inner node. The reference's
+    // `ParenthesesNode` anchors on the `(`, so the harness column is the
+    // recorded parens span, not the inner expression (rigor-rs#1395).
+    let (start, end) = ast
+        .paren_span(mismatch.arg)
+        .unwrap_or_else(|| ast.get(mismatch.arg).span());
     let actual = render_receiver(interner, index, source, mismatch.actual);
     // Reference `build_argument_type_diagnostic` (`check_rules.rb:2322`): a
     // single-overload mismatch names the parameter (``parameter `str' of `m' on

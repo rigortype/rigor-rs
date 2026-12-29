@@ -1,0 +1,26 @@
+{
+  "fixture": "harness/corpus/196_rbs_only_ancestor_acceptance.rb",
+  "diagnostics": [
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 14,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at parameter `x' of `int' on Sink196: expected Integer, got Tempfile"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 15,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at parameter `x' of `str' on Sink196: expected String, got Tempfile"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 16,
+      "column": 16,
+      "severity": "error",
+      "message": "argument type mismatch at parameter `x' of `io' on Sink196: expected IO, got 1"
+    }
+  ]
+}

@@ -10806,8 +10806,13 @@ impl CoreData {
             return None;
         }
         let overloads = self.method_overloads(base, method)?;
+        // Receiver affinity reads the class object's own class (`Integer`),
+        // not the base the method was declared on (`Class`). The reference's
+        // `self_type` for this dispatch is `Singleton[class_name]`, so a
+        // no-match fallback prefers `(Integer) -> Integer` over `() -> String`
+        // (rigor-rs#1395).
         let selected = self.select_overloads_for_shape(
-            base,
+            class_name,
             &overloads,
             arg_count,
             has_block,
@@ -11173,6 +11178,23 @@ impl CoreData {
     /// name against the actual's canonical ancestor names, `no` when absent.
     fn host_ordering(a: &str, p: &str) -> Option<ClassOrdering> {
         let a_host = host_class(a)?;
+        // Upstream #3384 (`Acceptance#class_subtype_result`): a host `no`
+        // against an ancestor only RBS declares is withheld as `maybe` —
+        // `Tempfile < Delegator` in the analyzer process cannot refute the
+        // RBS `class Tempfile < File`.
+        if Self::rbs_only_ancestor(a, p) {
+            let p_bare = p.strip_prefix("::").unwrap_or(p);
+            let refuted = match host_class(p) {
+                Some(p_host) => {
+                    a_host.canonical != p_host.canonical
+                        && !a_host.ancestors.contains(&p_host.canonical)
+                }
+                None => !a_host.ancestors.contains(&p_bare),
+            };
+            if refuted {
+                return None;
+            }
+        }
         Some(match host_class(p) {
             Some(p_host) if a_host.canonical == p_host.canonical => ClassOrdering::Equal,
             Some(p_host) if a_host.ancestors.contains(&p_host.canonical) => {
@@ -11185,6 +11207,24 @@ impl CoreData {
             None if a_host.ancestors.contains(&p) => ClassOrdering::Subclass,
             None => ClassOrdering::Disjoint,
         })
+    }
+
+    /// `MemberConsistency::RbsProof::RBS_ONLY_ANCESTORS` (upstream #3384,
+    /// `member_consistency.rb`): for a class whose RBS chain disagrees with
+    /// Ruby's, the named ancestors RBS declares that Ruby's hierarchy lacks.
+    /// Transcribed from the pin; upstream's ancestry guard spec derives it.
+    const RBS_ONLY_ANCESTORS: &'static [(&'static str, &'static [&'static str])] = &[(
+        "Tempfile",
+        &["File", "IO", "Enumerable", "File::Constants", "Object", "Kernel", "PP::ObjectMixin"],
+    )];
+
+    /// `Acceptance#rbs_only_ancestor?`: both names without a `::` prefix.
+    fn rbs_only_ancestor(actual: &str, target: &str) -> bool {
+        let actual = actual.strip_prefix("::").unwrap_or(actual);
+        let target = target.strip_prefix("::").unwrap_or(target);
+        Self::RBS_ONLY_ANCESTORS
+            .iter()
+            .any(|(class, ancestors)| *class == actual && ancestors.contains(&target))
     }
 
     /// An interface parameter accepts `arg_class` iff that class implements every
@@ -13041,6 +13081,13 @@ struct Builder {
     /// ("Thread::Mutex", [])`). Populated by the decl-name pre-pass and
     /// re-recorded at ingest, so a single-phase ingest path keeps working.
     class_alias_targets: HashMap<&'static str, (&'static str, Vec<&'static str>)>,
+    /// rigor-rs#1388 finding 3: global names (`$stdout`) inserted by
+    /// bundled/plugin ingest. `Environment#insert_rbs_decl` keys
+    /// `global_decls` on the global's own name and raises
+    /// `DuplicatedDeclarationError` on a second `$name`, which drops the
+    /// whole project file. The project pre-pass is the only reader — this is
+    /// not a resolver.
+    global_names: HashSet<&'static str>,
     /// Which load phase the members being ingested belong to — the
     /// duplicate-member and plugin stand-down bookkeeping below keys on it.
     member_phase: MemberPhase,
@@ -15695,6 +15742,9 @@ impl Builder {
                     &ma.old_name(),
                     &[],
                 ),
+                Node::Global(g) => {
+                    self.global_names.insert(intern(g.name().as_str()));
+                }
                 _ => {}
             }
         }
@@ -16902,6 +16952,9 @@ impl Builder {
                     &ma.old_name(),
                     enclosing,
                 ),
+                Node::Global(g) => {
+                    self.global_names.insert(intern(g.name().as_str()));
+                }
                 _ => {}
             }
         }
@@ -17816,14 +17869,23 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         &'static str,
         SignatureNode<'static>,
     )> = Vec::new();
-    // rigor-rs#1381: the reference adds project signatures file-by-file in
-    // sorted order and drops a whole file whose `type` alias duplicates an
-    // already-loaded declaration (`RBS::DuplicatedDeclarationError` in
-    // `add_project_parsed_decls`). Track the accepted alias names so a later
-    // file is skipped whole — its other declarations (a class, a method) must
-    // not survive either, matching the reference in both file orders.
-    let mut seen_aliases: HashSet<&'static str> =
-        builder.type_alias_defs.keys().copied().collect();
+    // rigor-rs#1381 / #1388 finding 3: the reference adds project signatures
+    // file-by-file in sorted order and, on `RBS::DuplicatedDeclarationError`
+    // from `Environment#insert_rbs_decl`, drops that whole file
+    // (`RbsLoader#add_project_parsed_decls`). Four separate tables, same as
+    // RBS — a type alias does not collide with a class, an interface does not
+    // collide with a class. A same-kind class or module is a reopen (the file
+    // loads; inner decls still collide). `add_source` inserts every decl
+    // before the raise; those names do not survive `resolve_type_names`, but
+    // a later file still collides with them. On a hit, keep `pending` (names
+    // inserted before the raise only) and skip the file: no
+    // `collect_project_decl_names`, no ingest. Method redeclarations are
+    // `DuplicatedMethodDefinitionError` at definition build, not this gate.
+    //
+    // Oracle on the pin: `a.rbs` `LIMIT: Integer` then `b.rbs` the same plus
+    // `module App; type id = Integer` drops `b.rbs`, so `c.rbs`'s
+    // `App::id = String` is the alias that loads.
+    let mut seen = seed_decl_tables(builder);
     for (abs, phase) in files {
         let Ok(code) = std::fs::read_to_string(&abs) else {
             // A directory named `*.rbs` or a dangling link is skipped upstream
@@ -17844,16 +17906,19 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         let code: &'static str = intern(&code);
         match parse(code) {
             Ok(sig) => {
-                let mut file_aliases: Vec<&'static str> = Vec::new();
-                collect_type_alias_names(sig.declarations(), &[], &mut file_aliases);
-                let mut local: HashSet<&'static str> = HashSet::new();
-                if file_aliases
-                    .iter()
-                    .any(|a| seen_aliases.contains(a) || !local.insert(*a))
-                {
+                let mut pending = DeclTables::default();
+                let collides =
+                    file_insert_collides(sig.declarations().iter(), &[], &seen, &mut pending);
+                // Names inserted before the raise stay in the pre-resolve
+                // tables. The colliding decl and everything after it are not
+                // in `pending` (`file_insert_collides` returns at the raise).
+                seen.constants.extend(pending.constants);
+                seen.type_aliases.extend(pending.type_aliases);
+                seen.interfaces.extend(pending.interfaces);
+                seen.globals.extend(pending.globals);
+                if collides {
                     continue;
                 }
-                seen_aliases.extend(file_aliases);
                 // Every declaration name contributes to `known_type_names`
                 // — the set `use Foo::*` expands against (and the missing-type
                 // scan's declared set). `ingest_sig` re-records them on the
@@ -17914,57 +17979,207 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
     }
 }
 
-/// Every qualified `type` alias name `decls` declares (nested members
-/// included), in source order. Feeds the project-sig duplicate-alias gate
-/// (rigor-rs#1381).
-fn collect_type_alias_names<'a>(
-    decls: ruby_rbs::node::NodeList<'a>,
-    enclosing: &[&'static str],
-    out: &mut Vec<&'static str>,
-) {
-    for decl in decls.iter() {
-        match decl {
-            Node::Class(c) => {
-                let qual = qualified_name(enclosing, &c.name());
-                let mut inner = enclosing.to_vec();
-                inner.push(qual);
-                collect_type_alias_names_inner(c.members().iter(), &inner, out);
-            }
-            Node::Module(m) => {
-                let qual = qualified_name(enclosing, &m.name());
-                let mut inner = enclosing.to_vec();
-                inner.push(qual);
-                collect_type_alias_names_inner(m.members().iter(), &inner, out);
-            }
-            Node::TypeAlias(ta) => out.push(qualified_name(enclosing, &ta.name())),
-            _ => {}
-        }
+/// Constant-namespace kind for the project-sig quarantine pre-pass.
+/// Class alias and module alias share one kind: `insert_rbs_decl` treats
+/// both as a `constant_entry` hit for every incoming constant-namespace decl.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstNsKind {
+    Class,
+    Module,
+    Constant,
+    Alias,
+}
+
+/// The four `Environment#insert_rbs_decl` tables. Not merged: a type alias
+/// does not collide with a class of the same spelling, and an interface does
+/// not collide with a class.
+#[derive(Default)]
+struct DeclTables {
+    constants: HashMap<&'static str, ConstNsKind>,
+    type_aliases: HashSet<&'static str>,
+    interfaces: HashSet<&'static str>,
+    globals: HashSet<&'static str>,
+}
+
+/// Seed from what bundled + plugin ingest already wrote. Class/module entries
+/// overwrite a constant or alias of the same name, matching `constant_entry`
+/// (class_decls, then aliases, then constants). `interface_raw` also stores
+/// the leaf of a nested interface (`Hash::_Pair` → `_Pair`); that leaf is not
+/// an `interface_decls` key, and `known_type_names` holds the qualified decl
+/// name only.
+fn seed_decl_tables(builder: &Builder) -> DeclTables {
+    let mut constants = HashMap::new();
+    for &name in builder.constant_types.keys() {
+        constants.insert(name, ConstNsKind::Constant);
+    }
+    for &name in builder.class_alias_targets.keys() {
+        constants.insert(name, ConstNsKind::Alias);
+    }
+    for (&name, entry) in &builder.qualified {
+        constants.insert(
+            name,
+            if entry.is_module {
+                ConstNsKind::Module
+            } else {
+                ConstNsKind::Class
+            },
+        );
+    }
+    let interfaces = builder
+        .interface_raw
+        .keys()
+        .copied()
+        .filter(|name| builder.known_type_names.contains(name))
+        .collect();
+    DeclTables {
+        constants,
+        type_aliases: builder.type_alias_defs.keys().copied().collect(),
+        interfaces,
+        globals: builder.global_names.iter().copied().collect(),
     }
 }
 
-fn collect_type_alias_names_inner<'a>(
+/// `true` when `incoming` would raise `DuplicatedDeclarationError` against
+/// `existing`. A same-kind class or module is a reopen, not a collision.
+fn const_namespace_collision(existing: Option<ConstNsKind>, incoming: ConstNsKind) -> bool {
+    let Some(existing) = existing else {
+        return false;
+    };
+    !matches!(
+        (existing, incoming),
+        (ConstNsKind::Class, ConstNsKind::Class) | (ConstNsKind::Module, ConstNsKind::Module)
+    )
+}
+
+/// Record `name` as `kind` in the constant namespace, or report a collision
+/// (already accepted, or a second declaration in this file). A reopen does
+/// not rewrite the stored kind.
+fn observe_const(
+    seeded: &DeclTables,
+    pending: &mut DeclTables,
+    name: &'static str,
+    kind: ConstNsKind,
+) -> bool {
+    let existing = pending
+        .constants
+        .get(name)
+        .copied()
+        .or_else(|| seeded.constants.get(name).copied());
+    if const_namespace_collision(existing, kind) {
+        return true;
+    }
+    if existing.is_none() {
+        pending.constants.insert(name, kind);
+    }
+    false
+}
+
+/// Record `name` in a non-constant table, or report a collision. Intra-file
+/// duplicates drop the file, same as the alias gate's `local` set.
+fn observe_unique(
+    seeded: &HashSet<&'static str>,
+    pending: &mut HashSet<&'static str>,
+    name: &'static str,
+) -> bool {
+    seeded.contains(name) || !pending.insert(name)
+}
+
+/// Whether inserting `decls` would raise `DuplicatedDeclarationError`.
+/// A collision anywhere drops the whole file; names already noted in
+/// `pending` are discarded by the caller. Keys are [`qualified_name`]
+/// (an absolute decl name is rooted). Globals are keyed by their own name,
+/// not the enclosing class. Methods are not declarations of this error.
+fn file_insert_collides<'a>(
     decls: impl Iterator<Item = Node<'a>>,
     enclosing: &[&'static str],
-    out: &mut Vec<&'static str>,
-) {
+    seeded: &DeclTables,
+    pending: &mut DeclTables,
+) -> bool {
     for decl in decls {
         match decl {
             Node::Class(c) => {
                 let qual = qualified_name(enclosing, &c.name());
+                if observe_const(seeded, pending, qual, ConstNsKind::Class) {
+                    return true;
+                }
                 let mut inner = enclosing.to_vec();
                 inner.push(qual);
-                collect_type_alias_names_inner(c.members().iter(), &inner, out);
+                if file_insert_collides(c.members().iter(), &inner, seeded, pending) {
+                    return true;
+                }
             }
             Node::Module(m) => {
                 let qual = qualified_name(enclosing, &m.name());
+                if observe_const(seeded, pending, qual, ConstNsKind::Module) {
+                    return true;
+                }
                 let mut inner = enclosing.to_vec();
                 inner.push(qual);
-                collect_type_alias_names_inner(m.members().iter(), &inner, out);
+                if file_insert_collides(m.members().iter(), &inner, seeded, pending) {
+                    return true;
+                }
             }
-            Node::TypeAlias(ta) => out.push(qualified_name(enclosing, &ta.name())),
+            Node::Constant(c) => {
+                if observe_const(
+                    seeded,
+                    pending,
+                    qualified_name(enclosing, &c.name()),
+                    ConstNsKind::Constant,
+                ) {
+                    return true;
+                }
+            }
+            Node::ClassAlias(ca) => {
+                if observe_const(
+                    seeded,
+                    pending,
+                    qualified_name(enclosing, &ca.new_name()),
+                    ConstNsKind::Alias,
+                ) {
+                    return true;
+                }
+            }
+            Node::ModuleAlias(ma) => {
+                if observe_const(
+                    seeded,
+                    pending,
+                    qualified_name(enclosing, &ma.new_name()),
+                    ConstNsKind::Alias,
+                ) {
+                    return true;
+                }
+            }
+            Node::TypeAlias(ta) => {
+                if observe_unique(
+                    &seeded.type_aliases,
+                    &mut pending.type_aliases,
+                    qualified_name(enclosing, &ta.name()),
+                ) {
+                    return true;
+                }
+            }
+            Node::Interface(i) => {
+                if observe_unique(
+                    &seeded.interfaces,
+                    &mut pending.interfaces,
+                    qualified_name(enclosing, &i.name()),
+                ) {
+                    return true;
+                }
+            }
+            Node::Global(g) => {
+                if observe_unique(
+                    &seeded.globals,
+                    &mut pending.globals,
+                    intern(g.name().as_str()),
+                ) {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
+    false
 }
 
 /// Record the qualified name of every declaration in `decls` (nested members
@@ -20009,9 +20224,13 @@ fn resolve_lexical_name_in(
 /// The non-class arm of `TypeNameResolver#resolve` — for `type`/`interface`
 /// leaf names (`foo`, `_Foo`): an EMPTY namespace tries
 /// `has_type_name?(scope::name)` innermost→root WITHOUT the alias hit the
-/// class arm takes (a `type`/`interface` name never lands on a class alias);
-/// a NON-empty namespace resolves through `resolve_namespace0` (aliases
-/// chase there), and the leaf must then be declared directly beneath it.
+/// class arm takes (a `type`/`interface` name never lands on a class alias).
+/// `namespace.empty?` ignores a leading `::`, so an absolute miss at the
+/// root still takes that walk — but an absolute hit returns the root
+/// spelling first and does not walk (`absolute? && has_type_name?`).
+/// Class names never reach this arm. A NON-empty namespace resolves through
+/// `resolve_namespace0` (aliases chase there), and the leaf must then be
+/// declared directly beneath it.
 fn resolve_lexical_type_name(
     written: &str,
     enclosing: &[&'static str],
@@ -20022,13 +20241,23 @@ fn resolve_lexical_type_name(
     let body = written.strip_prefix("::").unwrap_or(written);
     match body.rsplit_once("::") {
         None => {
-            // `resolve_type_name`: innermost scope outward, then root.
-            if !written.starts_with("::") {
-                for scope in enclosing.iter().rev() {
-                    let cand = format!("{scope}::{body}");
-                    if known.contains(cand.as_str()) {
-                        return Some(intern(&cand));
-                    }
+            // `absolute? && has_type_name?` returns the root spelling before
+            // any walk. A miss falls through: `namespace.empty?` ignores the
+            // leading `::`, so `resolve_type_name` still walks innermost→root
+            // (`::id` missing at the root finds `App::id`; `::_Id` finds
+            // `App::_Id`). Do not walk before the root hit. Class names do
+            // not take this arm — `resolve_namespace0` keeps the
+            // absolute-only root lookup, so `::Id` with only `App::Id` stays
+            // unresolved.
+            if written.starts_with("::") {
+                if let Some(hit) = known.get(body).copied() {
+                    return Some(hit);
+                }
+            }
+            for scope in enclosing.iter().rev() {
+                let cand = format!("{scope}::{body}");
+                if known.contains(cand.as_str()) {
+                    return Some(intern(&cand));
                 }
             }
             known.get(body).copied()
