@@ -48,6 +48,7 @@ mod literal_fold;
 mod def_attribution;
 mod override_index;
 mod refinement_reach;
+mod cruby_definers;
 mod refine_walk;
 mod resolution_chain;
 mod ruby_library_roots;
