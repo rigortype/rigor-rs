@@ -1,0 +1,96 @@
+{
+  "fixture": "harness/corpus/201_opaque_mutation_receivers.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 10,
+      "column": 39,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 11,
+      "column": 37,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 12,
+      "column": 42,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 13,
+      "column": 39,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 14,
+      "column": 48,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 15,
+      "column": 49,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 19,
+      "column": 32,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 20,
+      "column": 43,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 21,
+      "column": 39,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 22,
+      "column": 30,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 23,
+      "column": 40,
+      "severity": "error",
+      "message": "undefined method `zork' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 40,
+      "column": 28,
+      "severity": "error",
+      "message": "undefined method `zork' for Array[Dynamic[Integer]]"
+    },
+    {
+      "rule": "call.unresolved-toplevel",
+      "line": 47,
+      "column": 5,
+      "severity": "warning",
+      "message": "unresolved toplevel call to `foo201`. If a project file defines `foo201` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it."
+    }
+  ]
+}

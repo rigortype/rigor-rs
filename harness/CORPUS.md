@@ -90,6 +90,28 @@ reference's own trees (`reference/rigor/examples`, `reference/rigor/lib/rigor/ty
 are not in the set; they move with the pin, so pass them by path when a change
 touches what the examples exercise.
 
+## Standing sweep-set baseline (2026-12-25, `v0.4.9`)
+
+Reference at `v0.4.9` (`d4a04a505`), release binary at PR #1406's head.
+**9,036 files, 0 FP candidates, 430 coverage gaps, 1925 / 2355 matched.**
+MATCHED equals the raw bump on every corpus: the bump's seven retraction
+families (`docs/notes/20261225-repin-v049.md`) are all outside what these
+corpora exercise, and none of the declines that closed them cost a row here.
+Gaps by rule: `call.undefined-method` 192, `call.possible-nil-receiver` 142,
+`call.argument-type-mismatch` 59, `flow.always-truthy-condition` 30,
+`call.wrong-arity` 5, `flow.dead-assignment` 2.
+
+| corpus | files | reference | matched | coverage gaps |
+|---|---|---|---|---|
+| mastodon/app | 1293 | 454 | 410 | 44 |
+| gitlab-foss/lib | 4892 | 1503 | 1298 | 205 |
+| survey/mail | 196 | 28 | 16 | 12 |
+| survey/Ruby | 192 | 30 | 21 | 9 |
+| survey/dependabot-core | 1864 | 217 | 134 | 83 |
+| survey/concurrent-ruby | 345 | 64 | 10 | 54 |
+| survey/net-ssh | 202 | 53 | 32 | 21 |
+| survey/haml/lib | 52 | 6 | 4 | 2 |
+
 ## Standing sweep-set baseline (2026-11-05, `v0.4.7`)
 
 Reference at `v0.4.7` (`f7595e28`), release binary at PR #481's head. **9,441
