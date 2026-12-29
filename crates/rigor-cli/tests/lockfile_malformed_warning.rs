@@ -282,19 +282,182 @@ fn bundle_gemfile_tilde_expands_in_the_lockfile_label() {
         &[("BUNDLE_GEMFILE", "~/gems.rb")],
     );
     assert_eq!(code, 0, "stderr:\n{stderr}");
-    let target = home.path().join("gems.locked");
-    let from: Vec<_> = dir.path().components().collect();
-    let to: Vec<_> = target.components().collect();
+    let label = relative_label(dir.path(), &home.path().join("gems.locked"));
+    let want = format!(
+        "rigor: ignoring malformed {} ({})",
+        dir.path().join("Gemfile.lock").display(),
+        unreadable(&label, ":3:1")
+    );
+    assert_eq!(warning_lines(&stderr), [want.as_str(), want.as_str()], "stderr:\n{stderr}");
+}
+
+/// `Pathname#relative_path_from` as the `~/` label test computes it.
+fn relative_label(from: &Path, to: &Path) -> String {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let mut parts: Vec<String> =
         std::iter::repeat_n("..".to_string(), from.len() - common).collect();
     parts.extend(to[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
-    let label = parts.join("/");
+    parts.join("/")
+}
+
+/// `~root` on this pin: `/var/root` (macOS) and `/root` (Linux). The unit
+/// test asserts `getpwnam("root")` agrees.
+fn root_home() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/var/root"
+    } else {
+        "/root"
+    }
+}
+
+fn unreadable(label: &str, pos: &str) -> String {
+    format!(
+        "Bundler::LockfileError: Your lockfile is unreadable. Run `rm {label}` and then \
+         `bundle install` to generate a new lockfile. The error occurred while evaluating \
+         {label}{pos}"
+    )
+}
+
+/// Issue #1229: `BUNDLE_GEMFILE=~root/gems.rb` expands through `getpwnam`
+/// before the label is relativized. Probed: the version-error lockfile's
+/// message carries `…/var/root/gems.locked:3:1`, not `~root/gems.locked:3:1`.
+#[test]
+fn bundle_gemfile_tilde_user_expands_in_the_lockfile_label() {
+    let (dir, home) = project("tilde_user", Some(b"GEM\n  specs:\n    foo (1..0)\n"));
+    let (_stdout, stderr, code) = run(
+        dir.path(),
+        home.path(),
+        &["check", "--no-stats", "x.rb"],
+        &[("BUNDLE_GEMFILE", "~root/gems.rb")],
+    );
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    let label = relative_label(dir.path(), Path::new(&format!("{}/gems.locked", root_home())));
     let want = format!(
-        "rigor: ignoring malformed {} (Bundler::LockfileError: Your lockfile is unreadable. \
-         Run `rm {label}` and then `bundle install` to generate a new lockfile. The error \
-         occurred while evaluating {label}:3:1)",
-        dir.path().join("Gemfile.lock").display()
+        "rigor: ignoring malformed {} ({})",
+        dir.path().join("Gemfile.lock").display(),
+        unreadable(&label, ":3:1")
     );
     assert_eq!(warning_lines(&stderr), [want.as_str(), want.as_str()], "stderr:\n{stderr}");
+    assert!(!stderr.contains("~root"), "stderr:\n{stderr}");
+}
+
+/// Issue #1229: `~nosuchuserx` raises inside `relative_lockfile_path`, so the
+/// label and the position are empty (`while evaluating :)`), and the body is
+/// never parsed — a URI error and a valid lockfile both report that.
+#[test]
+fn bundle_gemfile_unknown_tilde_user_empties_the_label() {
+    let detail = unreadable("", ":");
+    for (tag, body) in [
+        ("uri", &b"GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n"[..]),
+        ("ok", &b"GEM\n  remote: https://rubygems.org/\n  specs:\n    a (1.0)\n"[..]),
+    ] {
+        let (dir, home) = project(tag, Some(body));
+        let (_stdout, stderr, code) = run(
+            dir.path(),
+            home.path(),
+            &["check", "--no-stats", "x.rb"],
+            &[("BUNDLE_GEMFILE", "~nosuchuserx/Gemfile")],
+        );
+        assert_eq!(code, 0, "{tag}: stderr:\n{stderr}");
+        let want = format!(
+            "rigor: ignoring malformed {} ({detail})",
+            dir.path().join("Gemfile.lock").display()
+        );
+        assert_eq!(stderr, format!("{want}\n{want}\n"), "{tag}: stderr:\n{stderr}");
+    }
+}
+
+const ANNOTATE_PARSE_ERRORS: &str = "\
+expected a receiver for the method definition\n\
+unexpected end-of-input, assuming it is closing the parent top level context\n\
+expected a matching `)`\n\
+expected a `.` or `::` after the receiver in a method definition\n\
+unexpected end-of-input; expected a method name\n\
+expected a delimiter to close the parameters\n\
+unexpected end-of-input, assuming it is closing the parent top level context\n\
+expected an `end` to close the `def` statement\n";
+
+fn annotate_parse_stderr(file: &str, line: usize) -> String {
+    ANNOTATE_PARSE_ERRORS
+        .lines()
+        .map(|message| format!("{file}:{line}: {message}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// Issue #1229: a syntax error is reported and the command exits 1 before
+/// the lockfile read. A well-formed file still annotates and still warns.
+#[test]
+fn annotate_syntax_error_exits_before_the_lockfile_read() {
+    let (dir, home) = project(
+        "annotate_syn",
+        Some(b"GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n"),
+    );
+    fs::write(dir.path().join("syn.rb"), "def (").unwrap();
+    let (stdout, stderr, code) = run(dir.path(), home.path(), &["annotate", "syn.rb"], &[]);
+    assert_eq!(code, 1, "stderr:\n{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, annotate_parse_stderr("syn.rb", 1), "stderr:\n{stderr}");
+    assert!(warning_lines(&stderr).is_empty(), "stderr:\n{stderr}");
+
+    fs::write(dir.path().join("syn.rb"), "x = 1\ndef (\n").unwrap();
+    let (stdout, stderr, code) = run(dir.path(), home.path(), &["annotate", "syn.rb"], &[]);
+    assert_eq!(code, 1, "stderr:\n{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, annotate_parse_stderr("syn.rb", 2), "stderr:\n{stderr}");
+
+    let (stdout, stderr, code) =
+        run(dir.path(), home.path(), &["annotate", "--no-color", "x.rb"], &[]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(stdout, "x = 1  #=> 1\n");
+    let lock = dir.path().join("Gemfile.lock");
+    let want = format!(
+        "rigor: ignoring malformed {} (Gem::URI::InvalidURIError: bad Gem::URI (is not \
+         Gem::URI?): \"https://a[b]/\")",
+        lock.display()
+    );
+    assert_eq!(warning_lines(&stderr), [want.as_str()], "stderr:\n{stderr}");
+}
+
+/// Issue #1229: lens early failures exit 64 with the reference's message and
+/// do not read the lockfile. A well-formed stub invocation still warns.
+#[test]
+fn lens_early_failures_skip_the_lockfile_read() {
+    let (dir, home) = project(
+        "lens_early",
+        Some(b"GEM\n  remote: https://a[b]/\n  specs:\n    v (1.0)\n"),
+    );
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("lib/a.rb"), "x = 1\n").unwrap();
+
+    let (stdout, stderr, code) =
+        run(dir.path(), home.path(), &["lens", "--config", "nonexist.yml", "lib/a.rb"], &[]);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (64, "", "rigor: config file not found: nonexist.yml\n")
+    );
+    assert!(warning_lines(&stderr).is_empty());
+
+    let (stdout, stderr, code) = run(
+        dir.path(),
+        home.path(),
+        &["lens", "--format", "json", "--claims", "c", "lib/a.rb"],
+        &[],
+    );
+    assert_eq!(code, 64, "stderr:\n{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "rigor lens: cannot read claims request: No such file or directory @ rb_sysopen - c\n\
+Usage: rigor lens [--format=text|json] [--claims=REQUEST] [--config=PATH] [--workers=N] FILE...\n"
+    );
+    assert!(warning_lines(&stderr).is_empty(), "stderr:\n{stderr}");
+
+    let (_stdout, stderr, code) = run(dir.path(), home.path(), &["lens", "lib/a.rb"], &[]);
+    assert_eq!(code, 2, "stderr:\n{stderr}");
+    assert_eq!(warning_lines(&stderr).len(), 4, "stderr:\n{stderr}");
+    assert!(stderr.contains("rigor-rs: `lens` is recognized but not yet implemented in this phase"));
 }

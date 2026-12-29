@@ -140,11 +140,19 @@ fn locked_gems_inner(cfg: &BundlerConfig, root: &Path, warn: bool) -> Lock {
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
+            // `relative_lockfile_path` runs before the body is examined, so a
+            // `~user` expansion failure wins over the invalid-byte wrap.
+            if let Some(error) = unexpanded_label_error(&env) {
+                if warn {
+                    warn_malformed(&path, &error);
+                }
+                return Lock::Parsed(BTreeMap::new());
+            }
             // Bundler's parser raises `ArgumentError` (invalid byte sequence)
             // on the first regex match, which its constructor wraps as an
             // unreadable lockfile at 1:1.
             if warn {
-                let label = lockfile_label(&env);
+                let label = lockfile_label(&env).unwrap_or_default();
                 warn_malformed(&path, &LockError::lockfile_unreadable(&label, 1));
             }
             return Lock::Parsed(BTreeMap::new());
@@ -267,6 +275,18 @@ impl LockError {
         )
     }
 
+    /// `LockfileParser#initialize`'s `rescue ArgumentError` when
+    /// `relative_lockfile_path` raises before `@lockfile_path` and `@pos`
+    /// are assigned. Both interpolations are nil, so the label and the
+    /// position are empty (`while evaluating :`).
+    fn unreadable_unexpanded() -> Self {
+        LockError::new(
+            "Bundler::LockfileError",
+            "Your lockfile is unreadable. Run `rm ` and then `bundle install` to \
+             generate a new lockfile. The error occurred while evaluating :",
+        )
+    }
+
     fn merge_conflicts(label: &str) -> Self {
         LockError::new(
             "Bundler::LockfileError",
@@ -317,16 +337,20 @@ fn read_error(path: &Path, err: &std::io::Error) -> Option<LockError> {
 
 /// `SharedHelpers.relative_lockfile_path`: `Bundler.default_lockfile` relative
 /// to the cwd, or `"Gemfile.lock"` when no gemfile is found.
-fn lockfile_label(env: &BundlerEnv) -> String {
+///
+/// `Err` when `Pathname#expand_path` on `BUNDLE_GEMFILE` raises (`~user`
+/// whose passwd entry is missing). `BUNDLE_LOCKFILE`, when set, is returned
+/// before that expansion, as `default_lockfile` does.
+fn lockfile_label(env: &BundlerEnv) -> Result<String, ()> {
     if let Some(given) = env.bundle_lockfile.as_ref().filter(|v| !v.is_empty()) {
-        return crate::relative_path(&given.to_string_lossy(), Some(&env.cwd));
+        return Ok(crate::relative_path(&given.to_string_lossy(), Some(&env.cwd)));
     }
     let gemfile = if let Some(given) = env.bundle_gemfile.as_ref().filter(|v| !v.is_empty()) {
-        expand_bundle_gemfile(&given.to_string_lossy(), &env.cwd, env.home.as_deref())
+        expand_bundle_gemfile(&given.to_string_lossy(), &env.cwd, env.home.as_deref())?
     } else {
         match search_up(&env.cwd, &["gems.rb", "Gemfile"], Path::is_file) {
             Some(path) => path,
-            None => return "Gemfile.lock".to_string(),
+            None => return Ok("Gemfile.lock".to_string()),
         }
     };
     let is_gems_rb = gemfile.file_name().is_some_and(|name| name == "gems.rb");
@@ -335,24 +359,52 @@ fn lockfile_label(env: &BundlerEnv) -> String {
     } else {
         PathBuf::from(format!("{}.lock", gemfile.to_string_lossy()))
     };
-    crate::relative_path(&lockfile.to_string_lossy(), Some(&env.cwd))
+    Ok(crate::relative_path(&lockfile.to_string_lossy(), Some(&env.cwd)))
 }
 
-/// `Bundler.default_gemfile`: `Pathname.new(ENV["BUNDLE_GEMFILE"]).expand_path`,
-/// which expands a leading `~`/`~/` with `Dir.home` and folds a relative
-/// spelling against the process cwd.
-fn expand_bundle_gemfile(given: &str, cwd: &Path, home: Option<&str>) -> PathBuf {
+/// The `LockfileError` an unexpanded `~user` label becomes, or `None` when
+/// the label resolves.
+fn unexpanded_label_error(env: &BundlerEnv) -> Option<LockError> {
+    lockfile_label(env).err().map(|()| LockError::unreadable_unexpanded())
+}
+
+/// `Bundler.default_gemfile`: `Pathname.new(ENV["BUNDLE_GEMFILE"]).expand_path`.
+/// A leading `~`/`~/` substitutes `Dir.home` (a missing home stays literal —
+/// the rescued `ConfigPath` spelling, which already matches). A leading
+/// `~user` substitutes that user's passwd home, the way `File.expand_path`
+/// does, and raises when the user does not exist. This is only the lockfile
+/// label: `ConfigPath` still leaves `~name` literal (#631).
+fn expand_bundle_gemfile(given: &str, cwd: &Path, home: Option<&str>) -> Result<PathBuf, ()> {
     let text = if given == "~" || given.starts_with("~/") {
         match home {
             Some(home) => format!("{home}{}", &given[1..]),
             None => given.to_string(),
         }
+    } else if let Some((user, tail)) = tilde_user(given) {
+        let user_home = crate::config::passwd_home_named(user).ok_or(())?;
+        format!("{user_home}{tail}")
     } else {
         given.to_string()
     };
     let path = Path::new(&text);
     let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
-    crate::conformance_gate::expand_path(&joined)
+    Ok(crate::conformance_gate::expand_path(&joined))
+}
+
+/// `~user` / `~user/…` as `File.expand_path` reads it. The name runs from
+/// after `~` to the first `/`; the tail keeps that slash so `home + tail`
+/// is the join. Bare `~` and `~/` are `Dir.home`, not a user lookup.
+fn tilde_user(given: &str) -> Option<(&str, &str)> {
+    let rest = given.strip_prefix('~')?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    let user_len = rest.find('/').unwrap_or(rest.len());
+    let user = &rest[..user_len];
+    if user.is_empty() {
+        return None;
+    }
+    Some((user, &rest[user_len..]))
 }
 
 /// `Bundler::LockfileParser.new(text)` followed by the reference's
@@ -363,6 +415,16 @@ pub(crate) fn parse_lockfile(text: &str, lockfile_path: &Path, env: &BundlerEnv)
 }
 
 fn parse_lockfile_with(text: &str, lockfile_path: &Path, env: &BundlerEnv, warn: bool) -> Lock {
+    // `LockfileParser#initialize` resolves the label before it reads the
+    // body. A raising `~user` expansion is an unreadable lockfile with an
+    // empty label, whatever the bytes say — including a lockfile Bundler
+    // would otherwise accept.
+    if let Some(error) = unexpanded_label_error(env) {
+        if warn {
+            warn_malformed(lockfile_path, &error);
+        }
+        return Lock::Parsed(BTreeMap::new());
+    }
     match parse_specs(text, lockfile_path, env) {
         Err(Stop::Raise(error)) => {
             if warn {
@@ -405,7 +467,7 @@ fn parse_lockfile_with(text: &str, lockfile_path: &Path, env: &BundlerEnv, warn:
 }
 
 fn parse_specs(text: &str, lockfile_path: &Path, env: &BundlerEnv) -> Result<BTreeMap<String, Spec>, Stop> {
-    let label = lockfile_label(env);
+    let label = lockfile_label(env).unwrap_or_default();
     if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"].iter().any(|m| text.contains(m)) {
         return Err(Stop::Raise(LockError::merge_conflicts(&label)));
     }

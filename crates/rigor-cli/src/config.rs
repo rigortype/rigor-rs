@@ -3343,6 +3343,26 @@ fn current_uid_home() -> Option<String> {
     })
 }
 
+/// `getpwnam(name)`'s home — `Pathname#expand_path`'s `~user` lookup
+/// (`File.expand_path` on `BUNDLE_GEMFILE`). `None` where that raises
+/// `ArgumentError` (`user … doesn't exist`), including a name `CString`
+/// cannot hold. Not used by `ConfigPath`: the reference leaves `~name`
+/// literal on config paths (#631).
+#[cfg(unix)]
+pub(crate) fn passwd_home_named(name: &str) -> Option<String> {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return None;
+    };
+    passwd_home_of(&name)
+}
+
+/// See [`passwd_home_named`]. No passwd database: the caller treats `~user`
+/// as the reference's raising expansion.
+#[cfg(not(unix))]
+pub(crate) fn passwd_home_named(_name: &str) -> Option<String> {
+    None
+}
+
 /// `getpwnam_r(name)`: `name`'s passwd home — the reentrant form, so a
 /// config load racing another thread's NSS use cannot tear a `getpwnam`
 /// static buffer.
