@@ -5381,4 +5381,3 @@ fn loop_store_site_scopes_type_the_collected_content() {
         assert_eq!(show(src), want, "source: {src}");
     }
 }
-

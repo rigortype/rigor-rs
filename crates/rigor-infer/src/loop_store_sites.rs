@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use rigor_parse::ast::RefineOnlyKind;
 use rigor_parse::{LoweredAst, LoopKind, Node, NodeId, Span};
 use rigor_types::TypeId;
 
@@ -412,6 +413,7 @@ fn visit_node<'a>(
         Node::Call {
             receiver,
             args,
+            block_param_defaults,
             block_body,
             block_span,
             ..
@@ -425,6 +427,11 @@ fn visit_node<'a>(
             }
             if block_span.is_some() {
                 ancestors.push(Anc::Block);
+            }
+            for &default in block_param_defaults {
+                visit_expr(ast, default, ancestors, sites);
+            }
+            if block_span.is_some() {
                 visit_list(ast, block_body, ancestors, sites);
                 ancestors.pop();
             } else {
@@ -571,7 +578,7 @@ fn visit_node<'a>(
             ancestors.pop();
         }
         shaped => {
-            let children = crate::evaluator::children_of(shaped);
+            let children = node_children(shaped);
             if !children.is_empty() {
                 ancestors.push(Anc::Node(id));
                 for child in children {
@@ -581,6 +588,202 @@ fn visit_node<'a>(
             }
         }
     }
+}
+
+/// `Source::NodeWalker`'s child traversal over the lowered arena: every
+/// child-bearing field Prism's `compact_child_nodes` exposes, including the
+/// parameter defaults and class/singleton headers `evaluator::children_of`
+/// omits. `scan` keeps its structured ancestor walk; the flat walkers
+/// (`closure_written`, `lookup_mutated_methods`, `local_rewrites`) use this.
+fn node_children(node: &Node) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    match node {
+        Node::Program { body, .. } | Node::Statements { body, .. } => {
+            out.extend(body.iter().copied());
+        }
+        Node::LocalVariableWrite { value, .. }
+        | Node::LocalVariableOpWrite { value, .. }
+        | Node::VariableWrite { value, .. }
+        | Node::InstanceVariableWrite { value, .. }
+        | Node::ConstantWrite { value, .. } => out.push(*value),
+        Node::UnmodeledWrite {
+            ivar_write: Some(write),
+            ..
+        } => out.push(write.value),
+        Node::MultiWrite {
+            value,
+            target_exprs,
+            ..
+        } => {
+            out.push(*value);
+            out.extend(target_exprs.iter().copied());
+        }
+        Node::IndexWrite {
+            receiver,
+            indices,
+            value,
+            ..
+        } => {
+            if let Some(receiver) = receiver {
+                out.push(*receiver);
+            }
+            out.extend(indices.iter().copied());
+            out.push(*value);
+        }
+        Node::AttrWrite {
+            receiver, value, ..
+        } => {
+            if let Some(receiver) = receiver {
+                out.push(*receiver);
+            }
+            out.push(*value);
+        }
+        Node::InterpolatedString { parts, .. } | Node::InterpolatedSymbol { parts, .. } => {
+            out.extend(parts.iter().copied());
+        }
+        Node::Call {
+            receiver,
+            args,
+            block_param_defaults,
+            block_body,
+            ..
+        } => {
+            if let Some(receiver) = receiver {
+                out.push(*receiver);
+            }
+            out.extend(args.iter().copied());
+            out.extend(block_param_defaults.iter().copied());
+            out.extend(block_body.iter().copied());
+        }
+        Node::Definition {
+            singleton_operand,
+            param_defaults,
+            body,
+            ..
+        } => {
+            if let Some(operand) = singleton_operand {
+                out.push(*operand);
+            }
+            out.extend(param_defaults.iter().copied());
+            out.extend(body.iter().copied());
+        }
+        Node::ClassDef {
+            superclass_expr,
+            body,
+            ..
+        } => {
+            if let Some(expr) = superclass_expr {
+                out.push(*expr);
+            }
+            out.extend(body.iter().copied());
+        }
+        Node::ModuleDef { body, .. } => out.extend(body.iter().copied()),
+        Node::If {
+            predicate,
+            then_body,
+            else_body,
+            ..
+        } => {
+            out.push(*predicate);
+            out.extend(then_body.iter().copied());
+            out.extend(else_body.iter().copied());
+        }
+        Node::Case {
+            predicate,
+            branches,
+            else_body,
+            ..
+        } => {
+            if let Some(predicate) = predicate {
+                out.push(*predicate);
+            }
+            out.extend(branches.iter().copied());
+            out.extend(else_body.iter().copied());
+        }
+        Node::When {
+            conditions, body, ..
+        } => {
+            out.extend(conditions.iter().copied());
+            out.extend(body.iter().copied());
+        }
+        Node::Loop {
+            predicate, body, ..
+        } => {
+            if let Some(predicate) = predicate {
+                out.push(*predicate);
+            }
+            out.extend(body.iter().copied());
+        }
+        Node::BeginRescue { body, .. } => out.extend(body.iter().copied()),
+        Node::Lambda {
+            param_defaults,
+            body,
+            ..
+        } => {
+            out.extend(param_defaults.iter().copied());
+            out.extend(body.iter().copied());
+        }
+        Node::Logical { left, right, .. } => {
+            out.push(*left);
+            out.push(*right);
+        }
+        Node::ArrayLit { elements, .. } | Node::HashLit { elements, .. } => {
+            out.extend(elements.iter().copied());
+        }
+        Node::Range { left, right, .. } => {
+            if let Some(left) = left {
+                out.push(*left);
+            }
+            if let Some(right) = right {
+                out.push(*right);
+            }
+        }
+        Node::Return { values, .. } => out.extend(values.iter().copied()),
+        Node::Alias {
+            new_name, old_name, ..
+        } => {
+            out.push(*new_name);
+            out.push(*old_name);
+        }
+        Node::RefineOnly { kind, .. } => match kind {
+            RefineOnlyKind::InterpolatedString { parts } => out.extend(parts.iter().copied()),
+            RefineOnlyKind::Children { body } => out.extend(body.iter().copied()),
+            RefineOnlyKind::Hash { elements, .. } => out.extend(elements.iter().copied()),
+            RefineOnlyKind::Call {
+                receiver,
+                args,
+                block_param_defaults,
+                block_body,
+                ..
+            } => {
+                if let Some(receiver) = receiver {
+                    out.push(*receiver);
+                }
+                out.extend(args.iter().copied());
+                out.extend(block_param_defaults.iter().copied());
+                out.extend(block_body.iter().copied());
+            }
+            RefineOnlyKind::Scope {
+                operand,
+                body,
+                param_defaults,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    out.push(*operand);
+                }
+                out.extend(param_defaults.iter().copied());
+                out.extend(body.iter().copied());
+            }
+            RefineOnlyKind::Symbol { .. }
+            | RefineOnlyKind::StringLit { .. }
+            | RefineOnlyKind::Constant { .. }
+            | RefineOnlyKind::SelfExpr
+            | RefineOnlyKind::Other => {}
+        },
+        _ => {}
+    }
+    out
 }
 
 /// The locals a block or lambda writes anywhere in the frame `scope` runs in
@@ -597,57 +800,45 @@ pub(crate) fn closure_written<'a>(
     frame_parameters: &'a [NodeId],
 ) -> Option<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
-    let mut walk = |body: &'a [NodeId]| -> Option<()> {
-        let mut scopes: Vec<&'a [String]> = Vec::new();
-        let mut in_def = false;
-        visit_closure_writes(ast, body, &mut scopes, &mut in_def, &mut names)
-    };
-    walk(frame_body)?;
+    let mut scopes: Vec<&'a [String]> = Vec::new();
+    for &stmt in frame_body {
+        visit_closure_write_node(ast, stmt, &mut scopes, &mut names)?;
+    }
     if !frame_parameters.is_empty() {
         let mut scopes: Vec<&'a [String]> = Vec::new();
-        let mut in_def = false;
         for &param in frame_parameters {
-            visit_closure_write_node(
-                ast,
-                param,
-                &mut scopes,
-                &mut in_def,
-                &mut names,
-            )?;
+            visit_closure_write_node(ast, param, &mut scopes, &mut names)?;
         }
     }
     Some(names)
 }
 
 fn reflective_write(node: &Node) -> bool {
-    let Node::Call { method, .. } = node else {
-        return false;
+    let method = match node {
+        Node::Call { method, .. } => method.as_str(),
+        Node::RefineOnly {
+            kind: RefineOnlyKind::Call { method, .. },
+            ..
+        } => method.as_str(),
+        _ => return false,
     };
-    matches!(method.as_str(), "binding" | "eval" | "local_variable_set")
-        || matches!(
-            method.as_str(),
-            "instance_eval" | "class_eval" | "module_eval"
-        )
+    matches!(method, "binding" | "eval" | "local_variable_set")
+        || matches!(method, "instance_eval" | "class_eval" | "module_eval")
 }
 
-fn visit_closure_writes<'a>(
-    ast: &'a LoweredAst,
-    body: &'a [NodeId],
-    scopes: &mut Vec<&'a [String]>,
-    in_def: &mut bool,
-    names: &mut Vec<String>,
-) -> Option<()> {
-    for &stmt in body {
-        visit_closure_write_node(ast, stmt, scopes, in_def, names)?;
+fn record_closure_name(scopes: &[&[String]], names: &mut Vec<String>, name: &str) {
+    let Some(top) = scopes.last() else {
+        return;
+    };
+    if !top.iter().any(|n| n == name) && !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
     }
-    Some(())
 }
 
 fn visit_closure_write_node<'a>(
     ast: &'a LoweredAst,
     id: NodeId,
     scopes: &mut Vec<&'a [String]>,
-    in_def: &mut bool,
     names: &mut Vec<String>,
 ) -> Option<()> {
     let shaped = ast.get(id);
@@ -655,49 +846,32 @@ fn visit_closure_write_node<'a>(
         return None;
     }
     match shaped {
-        Node::Definition {
-            body,
-            param_defaults,
-            ..
-        } => {
-            let previous = *in_def;
-            *in_def = true;
-            for &default in param_defaults {
-                visit_closure_write_node(ast, default, scopes, in_def, names)?;
-            }
-            visit_closure_writes(ast, body, scopes, in_def, names)?;
-            *in_def = previous;
-            return Some(());
-        }
-        Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => {
-            let previous = *in_def;
-            *in_def = true;
-            visit_closure_writes(ast, body, scopes, in_def, names)?;
-            *in_def = previous;
-            return Some(());
-        }
         Node::Call {
             receiver,
             args,
+            block_param_defaults,
             block_body,
             block_span,
             block_locals,
             ..
         } => {
             if let Some(receiver) = receiver {
-                visit_closure_write_node(ast, *receiver, scopes, in_def, names)?;
+                visit_closure_write_node(ast, *receiver, scopes, names)?;
             }
             for &arg in args {
-                visit_closure_write_node(ast, arg, scopes, in_def, names)?;
+                visit_closure_write_node(ast, arg, scopes, names)?;
             }
             if block_span.is_some() {
                 scopes.push(block_locals.as_slice());
-                visit_closure_writes(ast, block_body, scopes, in_def, names)?;
+            }
+            for &default in block_param_defaults {
+                visit_closure_write_node(ast, default, scopes, names)?;
+            }
+            for &stmt in block_body {
+                visit_closure_write_node(ast, stmt, scopes, names)?;
+            }
+            if block_span.is_some() {
                 scopes.pop();
-            } else {
-                for &expr in block_body {
-                    visit_closure_write_node(ast, expr, scopes, in_def, names)?;
-                }
             }
             return Some(());
         }
@@ -709,22 +883,18 @@ fn visit_closure_write_node<'a>(
         } => {
             scopes.push(locals.as_slice());
             for &default in param_defaults {
-                visit_closure_write_node(ast, default, scopes, in_def, names)?;
+                visit_closure_write_node(ast, default, scopes, names)?;
             }
-            visit_closure_writes(ast, body, scopes, in_def, names)?;
+            for &stmt in body {
+                visit_closure_write_node(ast, stmt, scopes, names)?;
+            }
             scopes.pop();
             return Some(());
         }
         Node::LocalVariableWrite { name, value, .. }
         | Node::LocalVariableOpWrite { name, value, .. } => {
-            if let Some(top) = scopes.last()
-                && !*in_def
-                && !top.contains(name)
-                && !names.contains(name)
-            {
-                names.push(name.clone());
-            }
-            visit_closure_write_node(ast, *value, scopes, in_def, names)?;
+            record_closure_name(scopes, names, name);
+            visit_closure_write_node(ast, *value, scopes, names)?;
             return Some(());
         }
         Node::MultiWrite {
@@ -733,103 +903,41 @@ fn visit_closure_write_node<'a>(
             target_exprs,
             ..
         } => {
-            if !scopes.is_empty() && !*in_def {
-                let top = scopes.last().copied().unwrap_or(&[]);
-                for (name, _) in targets.bound_names() {
-                    if !top.contains(&name) && !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
+            for (name, _) in targets.bound_names() {
+                record_closure_name(scopes, names, &name);
             }
-            visit_closure_write_node(ast, *value, scopes, in_def, names)?;
+            visit_closure_write_node(ast, *value, scopes, names)?;
             for &expr in target_exprs {
-                visit_closure_write_node(ast, expr, scopes, in_def, names)?;
+                visit_closure_write_node(ast, expr, scopes, names)?;
             }
             return Some(());
         }
         Node::UnmodeledWrite { names: written, .. } => {
-            if let Some(top) = scopes.last()
-                && !*in_def
-            {
-                for name in written {
-                    if !name.starts_with('@')
-                        && !name.starts_with('$')
-                        && !top.contains(name)
-                        && !names.contains(name)
-                    {
-                        names.push(name.clone());
-                    }
+            for name in written {
+                if !name.starts_with('@') && !name.starts_with('$') {
+                    record_closure_name(scopes, names, name);
                 }
             }
         }
-        Node::Loop {
-            index, predicate, body, ..
-        } => {
-            if let Some(top) = scopes.last()
-                && !*in_def
-            {
-                for (name, _) in index {
-                    if !top.contains(name) && !names.contains(name) {
-                        names.push(name.clone());
-                    }
-                }
+        Node::Loop { index, .. } => {
+            for (name, _) in index {
+                record_closure_name(scopes, names, name);
             }
-            if let Some(predicate) = predicate {
-                visit_closure_write_node(ast, *predicate, scopes, in_def, names)?;
-            }
-            visit_closure_writes(ast, body, scopes, in_def, names)?;
-            return Some(());
         }
-        Node::BeginRescue {
-            body,
-            main_body,
-            ensure_body,
-            clauses,
-            ..
-        } => {
-            visit_closure_writes(ast, main_body, scopes, in_def, names)?;
+        Node::BeginRescue { clauses, .. } => {
             for clause in clauses {
-                if let Some(name) = &clause.bound_name
-                    && let Some(top) = scopes.last()
-                    && !*in_def
-                    && !top.contains(name)
-                    && !names.contains(name)
-                {
-                    names.push(name.clone());
+                if let Some(name) = &clause.bound_name {
+                    record_closure_name(scopes, names, name);
                 }
-                for &exception in &clause.exceptions {
-                    visit_closure_write_node(ast, exception, scopes, in_def, names)?;
-                }
-                visit_closure_writes(ast, &clause.body, scopes, in_def, names)?;
             }
-            let clause_len: usize = clauses
-                .iter()
-                .map(|clause| clause.exceptions.len() + clause.body.len())
-                .sum();
-            let else_start = main_body.len() + clause_len;
-            let else_end = body.len().saturating_sub(ensure_body.len());
-            if else_start < else_end && else_end <= body.len() {
-                visit_closure_writes(
-                    ast,
-                    &body[else_start..else_end],
-                    scopes,
-                    in_def,
-                    names,
-                )?;
-            }
-            if !ensure_body.is_empty() {
-                visit_closure_writes(ast, ensure_body, scopes, in_def, names)?;
-            }
-            return Some(());
         }
         _ => {}
     }
-    for child in crate::evaluator::children_of(shaped) {
-        visit_closure_write_node(ast, child, scopes, in_def, names)?;
+    for child in node_children(shaped) {
+        visit_closure_write_node(ast, child, scopes, names)?;
     }
     Some(())
 }
-
 
 /// `StatementEvaluator#lookup_mutated_seed`'s loop half: the seed widened
 /// through every `HashLookupMutation` call the body makes on `name` at the
@@ -850,62 +958,86 @@ pub(crate) fn lookup_mutated_methods(
     ) {
         let shaped = ast.get(id);
         match shaped {
-            Node::Definition { body, .. } => {
-                for &stmt in body {
-                    visit(ast, stmt, name, bound, true, out);
-                }
-                return;
-            }
-            Node::ClassDef { body, .. } | Node::ModuleDef { body, .. } => {
-                for &stmt in body {
-                    visit(ast, stmt, name, bound, true, out);
-                }
-                return;
-            }
             Node::Call {
-                receiver: Some(receiver),
+                receiver,
                 method,
                 args,
+                block_param_defaults,
                 block_body,
                 block_span,
                 block_locals,
                 ..
             } => {
-                if !in_def
-                    && crate::HASH_LOOKUP_MUTATORS.contains(&method.as_str())
-                    && !bound.iter().any(|scope| scope.iter().any(|n| n == name))
-                    && matches!(ast.get(*receiver), Node::LocalVariableRead { name: n, .. } if n == name)
-                {
-                    out.push(method.clone());
+                if let Some(receiver) = receiver {
+                    if !in_def
+                        && crate::HASH_LOOKUP_MUTATORS.contains(&method.as_str())
+                        && !bound
+                            .iter()
+                            .any(|scope| scope.iter().any(|n| n == name))
+                        && matches!(
+                            ast.get(*receiver),
+                            Node::LocalVariableRead { name: n, .. } if n == name
+                        )
+                    {
+                        out.push(method.clone());
+                    }
+                    visit(ast, *receiver, name, bound, in_def, out);
                 }
-                visit(ast, *receiver, name, bound, in_def, out);
                 for &arg in args {
                     visit(ast, arg, name, bound, in_def, out);
                 }
                 if block_span.is_some() {
                     bound.push(block_locals.as_slice());
-                    for &stmt in block_body {
-                        visit(ast, stmt, name, bound, in_def, out);
-                    }
+                }
+                for &default in block_param_defaults {
+                    visit(ast, default, name, bound, in_def, out);
+                }
+                for &stmt in block_body {
+                    visit(ast, stmt, name, bound, in_def, out);
+                }
+                if block_span.is_some() {
                     bound.pop();
-                } else {
-                    for &expr in block_body {
-                        visit(ast, expr, name, bound, in_def, out);
-                    }
                 }
                 return;
             }
-            Node::Lambda { body, locals, .. } => {
+            Node::Lambda {
+                body,
+                param_defaults,
+                locals,
+                ..
+            } => {
                 bound.push(locals.as_slice());
+                for &default in param_defaults {
+                    visit(ast, default, name, bound, in_def, out);
+                }
                 for &stmt in body {
                     visit(ast, stmt, name, bound, in_def, out);
                 }
                 bound.pop();
                 return;
             }
+            Node::Definition {
+                singleton_operand,
+                param_defaults,
+                body,
+                is_singleton_class,
+                ..
+            } => {
+                if let Some(operand) = singleton_operand {
+                    visit(ast, *operand, name, bound, in_def, out);
+                }
+                let inner_def = in_def || !*is_singleton_class;
+                for &default in param_defaults {
+                    visit(ast, default, name, bound, inner_def, out);
+                }
+                for &stmt in body {
+                    visit(ast, stmt, name, bound, inner_def, out);
+                }
+                return;
+            }
             _ => {}
         }
-        for child in crate::evaluator::children_of(shaped) {
+        for child in node_children(shaped) {
             visit(ast, child, name, bound, in_def, out);
         }
     }
@@ -936,7 +1068,7 @@ pub(crate) fn local_rewrites(ast: &LoweredAst, body: &[NodeId]) -> Vec<(String, 
                 out.push((name.clone(), vec![method.clone()]));
             }
         }
-        for child in crate::evaluator::children_of(shaped) {
+        for child in node_children(shaped) {
             visit(ast, child, out);
         }
     }
@@ -961,4 +1093,3 @@ fn is_rewriter(method: &str) -> bool {
             | "update"
     )
 }
-

@@ -14045,11 +14045,19 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
 /// including message and exit code: an error row exits 1, a silent control 0.
 #[test]
 fn issue_1457_loop_store_site_scopes_match_the_oracle() {
-    let full = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
-        run(src)
+    type DiagRow = (&'static str, (usize, usize), Severity, String);
+    let run_full = |src: &[u8]| -> (Vec<DiagRow>, i32) {
+        let diags = run(src);
+        let exit = if diags.iter().any(|d| d.severity == Severity::Error) {
+            1
+        } else {
+            0
+        };
+        let rows = diags
             .into_iter()
             .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
-            .collect()
+            .collect();
+        (rows, exit)
     };
     type Row = (&'static str, (usize, usize), Severity, &'static str);
     type Case = (&'static [u8], &'static [Row]);
@@ -14190,13 +14198,26 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
                 "undefined method `nope' for Array[String] | String",
             )],
         ),
+        // A store in a block parameter default is non-overlaid and typed at
+        // `post_loop` (review round 1, `scan` traversal fix).
+        (
+            b"out = [\"a\"]\ni = 0\nwhile i < 2\n  [1].each { |x = (out << 1)| x }\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (7, 8),
+                Severity::Error,
+                "undefined method `nope' for \"a\" | 1",
+            )],
+        ),
     ];
     for (src, expected) in rows {
         let want: Vec<_> = expected
             .iter()
             .map(|&(rule, loc, severity, message)| (rule, loc, severity, message.to_string()))
             .collect();
-        assert_eq!(full(src), want, "row: {}", String::from_utf8_lossy(src));
+        let (got, exit) = run_full(src);
+        assert_eq!(got, want, "row: {}", String::from_utf8_lossy(src));
+        assert_eq!(exit, 1, "expected exit 1 for {}", String::from_utf8_lossy(src));
     }
 
     // Controls: stores in bodies that run later/again keep the continuation
@@ -14213,22 +14234,40 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
         &b"out = []\ni = 0\ns = nil\nf = -> { s = :sym }\nwhile i < 2\n  s = \"a\"\n  f.call\n  out << s\n  i += 1\nend\nout[0].upcase\n"[..],
         // A conditional store argument stays nilable.
         &b"out = []\ni = 0\nwhile i < 3\n  s = \"a\" if rand > 0.5\n  out << s\n  i += 1\nend\nout[0].nope\n"[..],
+        // Round-1 review counterexample 1a: a lambda parameter-default
+        // rewrite (`map!`) is re-applied by `local_rewrites`.
+        &b"out = [1]\ni = 0\nwhile i < 2\n  f = ->(x = out.map!(&:to_s)) { x }\n  out << 1\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Counterexample 1b: the same rewrite in a block parameter default.
+        &b"out = [1]\ni = 0\nwhile i < 2\n  [1].each { |x = out.map!(&:to_s)| x }\n  out << 1\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Counterexample 2a: `closure_written` sees a write in a block
+        // parameter default (the proc runs in the frame).
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\n[1].each { |x = (proc { s = :sym }.call)| x }\nout[0].nope\n"[..],
+        // Counterexample 2b: a class superclass expression reflective write
+        // (`binding`) joins every store in the frame.
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (binding)\nend\nout[0].nope\n"[..],
+        // Counterexample 2c (g8): the reflective write in a block parameter
+        // default inside a method frame.
+        &b"def f\n  out = []\n  i = 0\n  s = nil\n  while i < 2\n    s = \"a\"\n    out << s\n    s = 5\n    i += 1\n  end\n  [1].each { |x = binding.local_variable_set(:s, :sym)| x }\n  out[0].nope\nend\n"[..],
+        // Counterexample 3: a store in a block parameter default is scanned
+        // as a non-overlaid store typed at `post_loop`.
+        &b"out = [1]\ni = 0\nwhile i < 2\n  [1].each { |x = (out << gets)| x }\n  i += 1\nend\nout[0].upcase\n"[..],
     ] {
-        let diags = run(src);
+        let (rows, exit) = run_full(src);
         assert!(
-            diags.is_empty(),
-            "expected silence (exit 0), got {diags:?} for {}",
+            rows.is_empty(),
+            "expected silence (exit 0), got {rows:?} for {}",
             String::from_utf8_lossy(src)
         );
+        assert_eq!(exit, 0, "expected exit 0 for {}", String::from_utf8_lossy(src));
     }
 
     // Must-still-fire control: a loop with no content store keeps its own
     // fixpoint answer.
     let src = b"x = 1\nc = gets\nwhile c\n  x = 2\nend\nx.nope\n";
-    let diags = run(src);
-    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
-    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
-    assert_eq!(diags[0].severity, Severity::Error);
-    assert_eq!(diags[0].message, "undefined method `nope' for 1 | 2");
+    let (rows, exit) = run_full(src);
+    assert_eq!(exit, 1, "expected exit 1");
+    assert_eq!(rows.len(), 1, "expected one diagnostic, got {rows:?}");
+    assert_eq!(rows[0].0, CALL_UNDEFINED_METHOD);
+    assert_eq!(rows[0].2, Severity::Error);
+    assert_eq!(rows[0].3, "undefined method `nope' for 1 | 2");
 }
-
