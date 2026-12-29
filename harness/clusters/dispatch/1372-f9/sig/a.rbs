@@ -1,0 +1,14 @@
+class Nd
+end
+class Box[T]
+  def v1: () -> (T? & String)
+end
+class TopBox < Box[top]
+end
+class NilBox < Box[nil]
+end
+class Mk
+  def self.t: () -> Box[top]
+  def self.tb: () -> TopBox
+  def self.nb: () -> NilBox
+end

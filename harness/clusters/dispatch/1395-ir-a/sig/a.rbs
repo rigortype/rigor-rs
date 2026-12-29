@@ -1,0 +1,3 @@
+class IR
+  def self.a: () -> Array[Integer]
+end

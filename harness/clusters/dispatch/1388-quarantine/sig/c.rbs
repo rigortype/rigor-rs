@@ -1,0 +1,7 @@
+module App
+  type id = String
+end
+
+class Pth
+  def self.g: () -> Integer
+end

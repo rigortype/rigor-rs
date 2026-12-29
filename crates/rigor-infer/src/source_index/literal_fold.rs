@@ -498,7 +498,16 @@ impl SourceIndex {
                 let project_sig = core.is_project_sig_class(definer)
                     || core.is_qualified_project_sig_class(definer);
                 if definer == qual || !(own_def && project_sig) {
-                    return Some(answer_for(definer));
+                    // rigor-rs#1390: a project `| ...` continues an original
+                    // declared on a sibling include or the class itself. The
+                    // first definer's own definition does not contain that
+                    // continuation, so select from the receiver's merged list.
+                    let answered = if core.has_project_overload_continuation(qual, method) {
+                        qual
+                    } else {
+                        definer
+                    };
+                    return Some(answer_for(answered));
                 }
                 return None;
             }
@@ -2112,11 +2121,12 @@ fn singleton_naming(ast: &LoweredAst, method: &str, args: &[NodeId]) -> Option<O
 
 /// The `def` ids of `class_id`'s body the harvest captures as singleton
 /// sites ([`walk_fold_defs`] / [`walk_singleton_fold_defs`]): a direct
-/// `def self.x`, and EVERY `def` of a direct `class << self` body — inside
-/// `class <<` the reference's `in_singleton_class` files a receiver def on
-/// the owner whatever the receiver names (`def W.x`, `def obj.x` — #490
-/// review). These are the reference's certain slot writes; every other
-/// singleton write is possible or not folded.
+/// `def self.x`, and every `def` of a direct `class << self` body except
+/// `def self.x`. Inside `class <<` a non-self receiver still files on the
+/// owner whatever it names (`def W.x`, `def obj.x` — #490 review); a
+/// SelfNode receiver does not (`def_side` returns nil, rigor-rs #975).
+/// These are the reference's certain slot writes; every other singleton
+/// write is possible or not folded.
 fn certain_singleton_defs(
     ast: &LoweredAst,
     body: &[NodeId],
@@ -2134,10 +2144,12 @@ fn certain_singleton_defs(
             Node::Definition { name: Some(_), .. } if in_sc => {
                 out.insert(child);
             }
-            // Issue #490 — `def self.x` inside a `class <<` body is a certain
-            // write of the OWNER's slot on the reference
-            // (`def_singleton?` reads only the SelfNode receiver).
-            Node::Definition { singleton_name: Some(_), .. } => {
+            // A direct-body `def self.x` (`in_sc == false`) is a certain write.
+            // Inside `class <<` it is not: `def_side` returns nil for a
+            // SelfNode when `in_singleton_class == true` (rigor-rs #975).
+            // The #490 reading that this arm is unconditional is stale
+            // against pin v0.4.8.
+            Node::Definition { singleton_name: Some(_), .. } if !in_sc => {
                 out.insert(child);
             }
             // `def <recv>.x`: inside `class <<` it is certain whatever the
@@ -2284,7 +2296,13 @@ fn singleton_events(
             false
         });
         match n {
-            Node::Definition { singleton_name: Some(m), .. } if !(in_sc && in_singleton_self_eval) => {
+            // A direct-body `def self.x` writes the slot. Inside `class <<`
+            // (`in_sc`) it is not an event: not `Ok` (that resurrects an
+            // outer literal across `define_singleton_method`) and not `Err`
+            // (that contests an outer `def self.x` the reference keeps).
+            // `def_side` returns nil here (rigor-rs #975). An `instance_eval`
+            // body is not this skip — `in_sc` is only `class << self`.
+            Node::Definition { singleton_name: Some(m), .. } if !in_sc => {
                 events.push(write(m))
             }
             // `def <recv>.x` — the eval context outranks the `class <<`
@@ -2655,17 +2673,18 @@ fn foreign_singleton_events(ast: &LoweredAst) -> Vec<(String, SingletonEvent)> {
     out
 }
 
-/// The `def` children of a `class << <operand>` body — each files on the
-/// resolved singleton owner ([`walk_fold_defs`]'s sclass arm) as
-/// `DefKind::Singleton`. A `def self.x` directly inside files on the owner
-/// too — the reference's `def_singleton?` reads only the SelfNode receiver,
-/// so its slot write lands on the owner's singleton table even though MRI
-/// would bind it on the singleton's singleton (issue #490). Nested
-/// `class <<` bodies re-resolve their operand the same way, except
-/// `class << self`: `self` in a `class <<` body is the singleton class
-/// itself, so a nested `class << self` opens the singleton's own singleton,
-/// which no `Const.x` call reaches (issue #476; the reference walks that
-/// body as unnameable).
+/// The `def` children of a `class << <operand>` body. A receiverless `def`
+/// and a non-self receiver def file on the resolved singleton owner
+/// ([`walk_fold_defs`]'s sclass arm) as `DefKind::Singleton`. A `def self.x`
+/// does not: `def_side` returns nil for a SelfNode when
+/// `in_singleton_class == true`, so the method is on the singleton's
+/// singleton, which no `Const.x` call reaches (rigor-rs #975). The #490
+/// reading that `def_singleton?` files that def here is stale against pin
+/// v0.4.8. Nested `class <<` bodies re-resolve their operand the same way,
+/// except `class << self`: `self` in a `class <<` body is the singleton
+/// class itself, so a nested `class << self` opens the singleton's own
+/// singleton, which no `Const.x` call reaches (issue #476; the reference
+/// walks that body as unnameable).
 fn walk_singleton_fold_defs(
     ast: &LoweredAst,
     body: &[NodeId],
@@ -2692,24 +2711,20 @@ fn walk_singleton_fold_defs(
             }
             Node::Definition {
                 name,
-                singleton_name,
                 receiver_def_name,
                 body: def_body,
                 has_explicit_return,
                 param_shape,
                 ..
             } => {
-                // Issue #490 — inside a `class <<` body the reference's
-                // `def_singleton?` short-circuits on `in_singleton_class`:
-                // EVERY `def` there files on the body's owner — `def self.x`,
-                // `def V.x`, `def W.x`, even `def obj.x` — so each is a
-                // singleton site on the owner regardless of its receiver
-                // (review findings w1/w13).
-                let method = name
-                    .as_ref()
-                    .or(singleton_name.as_ref())
-                    .or(receiver_def_name.as_ref())
-                    .cloned();
+                // `def self.x` (`singleton_name`) is not filed. `def_side`
+                // returns nil for a SelfNode when `in_singleton_class == true`
+                // (rigor-rs #975; the #490 reading that every `def` here files
+                // on the owner is stale against pin v0.4.8). A receiverless
+                // `def x` (`name`) and a non-self receiver
+                // (`receiver_def_name`, including `def V.x`) still file on
+                // the owner.
+                let method = name.as_ref().or(receiver_def_name.as_ref()).cloned();
                 if let Some(method) = method {
                     let tail = def_body
                         .last()

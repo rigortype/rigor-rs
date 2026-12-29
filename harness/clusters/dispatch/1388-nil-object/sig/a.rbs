@@ -1,0 +1,6 @@
+class Object
+  def nil?: () -> bool
+end
+class W
+  def self.a: () -> Comparable
+end

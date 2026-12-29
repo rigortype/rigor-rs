@@ -1,0 +1,6 @@
+module App
+  type id = Integer
+  class V
+    def self.f: () -> ::id
+  end
+end

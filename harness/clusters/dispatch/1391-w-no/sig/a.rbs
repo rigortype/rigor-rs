@@ -1,0 +1,3 @@
+class W
+  def self.no: (String) -> nil | (Range[Integer]) -> Integer
+end

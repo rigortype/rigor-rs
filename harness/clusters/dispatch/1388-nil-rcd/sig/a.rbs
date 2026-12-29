@@ -1,0 +1,7 @@
+type rcd = { a: Integer }
+class Pj
+  def nil?: () -> bool
+end
+class W
+  def self.e: () -> (rcd | Pj)
+end

@@ -1,0 +1,3 @@
+class Foo
+  def u: (Range[Integer]) -> nil | (untyped) -> Integer
+end

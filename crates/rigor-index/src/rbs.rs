@@ -4870,7 +4870,7 @@ impl CoreData {
         }
         let (chain, _) = self.instance_chain(class_name);
         let (_definer, overloads, via_alias, merged) =
-            self.instance_overloads_with_definer(&chain, method, qualified, 0)?;
+            self.instance_overloads_with_definer(class_name, &chain, method, qualified)?;
         for ov in &overloads {
             // The reference reads the `return:` override off the member's own
             // annotations; an alias does not carry its target's annotation.
@@ -4956,6 +4956,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            self.project_sig_owns_instance_method(class_name, method),
         );
         if merged {
             let mut selected_ret: Option<RbsConcreteReturn> = None;
@@ -5017,6 +5018,27 @@ impl CoreData {
         }
         let optimistic_selected = !selected.is_empty()
             && selected.iter().all(|ov| ov.implicitly_returns_nil);
+        // rigor-rs#1391: a project-sig overload the selector proved returns
+        // `nil` is the nil constant, not a falsey marker over untyped. The
+        // marker takes the false branch of a ternary but does not fold the
+        // condition, and a later call on the value stays silent where the
+        // reference reports `for nil`. Only a proven strict accept, a generic
+        // type-argument `maybe`, or a bare-class pass hit qualifies — a
+        // literal/interface `maybe` the reference does not fold must stay a
+        // marker (finding 5).
+        if self.project_sig_owns_instance_method(class_name, method)
+            && selected.len() == 1
+            && arg_count.is_some_and(|n| {
+                arg_classes.is_some_and(|classes| {
+                    self.nil_constant_selection(selected[0], classes, arg_shapes, n)
+                })
+            })
+        {
+            return Some(
+                RbsConcreteReturn::Literal(rigor_types::Scalar::Nil)
+                    .optimistic(optimistic_selected),
+            );
+        }
         let mut truth: Option<bool> = None;
         let mut failed_class = false;
         for ov in selected {
@@ -5142,6 +5164,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            self.project_sig_owns_singleton_method(class_name, method),
         );
         let optimistic_selected = !selected.is_empty()
             && selected.iter().all(|ov| ov.implicitly_returns_nil);
@@ -5315,12 +5338,27 @@ impl CoreData {
     /// picks the first non-block-required overload (else the first).
     ///
     /// rigor-rs#1352 review: a single overload is returned ONLY when the pick
-    /// is proven. Passes 0 (`find_proven_overload`) and 1.5 (alias strict arms)
-    /// are not ported, and rest/trailing param types are not retained, so an
-    /// unproven pick (undecidable param shape, engaged rest/trailing param,
-    /// declared-order vs affinity-order disagreement, or multiple gradual
-    /// matches with no strict match) returns every match and lets the caller
-    /// require agreement as master did.
+    /// is proven, except the project-sig arms below. Pass 0
+    /// (`find_proven_overload`) and the alias half of pass 1.5 are not ported,
+    /// and rest/trailing param types are not retained, so an unproven pick
+    /// (undecidable param shape, engaged rest/trailing param, declared-order
+    /// vs affinity-order disagreement, or multiple gradual matches with no
+    /// strict match) returns every match and lets the caller require agreement
+    /// as master did.
+    ///
+    /// rigor-rs#1391: on a method the project `sig/` owns, two oracle passes
+    /// the review measured are ported and nothing else.
+    /// - A strictly typed overload whose only doubt is its generic type
+    ///   arguments (`Box` against `(Box[Integer])`, a `maybe`) still wins over
+    ///   an `untyped` sibling, as the reference strict pass does.
+    /// - When no strictly typed overload accepts even as `maybe`, pass 1.5
+    ///   (`alias_param_accepts?`) compares the bare class name, so
+    ///   `Range[Float]` still selects `(Range[Integer])` over `(untyped)`.
+    ///   Alias arms (`int`, `string`, …) stay unported. The pass runs after
+    ///   the strict pass, and only inside the block-declaring set on a block
+    ///   call, so a precise overload is not lost to a wider bare name and a
+    ///   block overload is not lost to a block-less fallback.
+    #[allow(clippy::too_many_arguments)]
     fn select_overloads_for_shape<'a>(
         &self,
         class_name: &str,
@@ -5329,6 +5367,7 @@ impl CoreData {
         has_block: bool,
         arg_classes: Option<&[&str]>,
         arg_shapes: Option<&[RbsConstantShape]>,
+        project_owned: bool,
     ) -> Vec<&'a OverloadSignature> {
         if arg_count.is_none() {
             return overloads.iter().collect();
@@ -5361,79 +5400,376 @@ impl CoreData {
                 })
                 .collect()
         };
-        let matches = if has_block {
-            // A block-bearing call engages block-declaring overloads first
-            // (required OR optional); only when none matches does it retry
-            // treating the block as ignorable.
-            let block_matches = matches_for(&ordered, &|ov| ov.has_block);
-            if block_matches.is_empty() {
-                matches_for(&ordered, &|ov| !ov.block_required)
-            } else {
-                block_matches
+        // A block-bearing call engages block-declaring overloads first
+        // (required OR optional), including pass 1.5; only when that set
+        // admits nothing does it retry treating the block as ignorable.
+        if has_block {
+            let block_pool: Vec<&OverloadSignature> =
+                ordered.iter().copied().filter(|ov| ov.has_block).collect();
+            let block_gradual = matches_for(&ordered, &|ov| ov.has_block);
+            if let Some(picked) = self.finish_shape_pool(
+                overloads,
+                &block_pool,
+                block_gradual,
+                n,
+                precise,
+                concrete_classes,
+                concrete_shapes,
+                project_owned,
+            ) {
+                return picked;
             }
-        } else {
-            matches_for(&ordered, &|ov| !ov.block_required)
-        };
-        if matches.is_empty() {
-            if has_block && ordered.iter().any(|ov| ov.has_block) {
-                // The reference's `block_call_fallback` (#2429): a block call
-                // nothing admits answers by arity among the block-declaring
-                // overloads when they agree on the return; otherwise no
-                // overload is selected.
-                let admitted: Vec<&'a OverloadSignature> = ordered
-                    .iter()
-                    .copied()
-                    .filter(|ov| ov.has_block && Self::overload_arity_admits(ov, n))
-                    .collect();
-                return match admitted.first() {
-                    Some(first)
-                        if admitted
-                            .iter()
-                            .all(|ov| ov.return_form == first.return_form) =>
-                    {
-                        vec![*first]
-                    }
-                    _ => Vec::new(),
-                };
-            }
-            return ordered
+            let ignorable_pool: Vec<&OverloadSignature> = ordered
                 .iter()
                 .copied()
-                .find(|ov| !ov.block_required)
-                .or_else(|| ordered.first().copied())
-                .into_iter()
+                .filter(|ov| !ov.block_required)
                 .collect();
+            let ignorable_gradual = matches_for(&ordered, &|ov| !ov.block_required);
+            if let Some(picked) = self.finish_shape_pool(
+                overloads,
+                &ignorable_pool,
+                ignorable_gradual,
+                n,
+                precise,
+                concrete_classes,
+                concrete_shapes,
+                project_owned,
+            ) {
+                return picked;
+            }
+            return self.shape_no_match_fallback(&ordered, true, n);
         }
-        // Zero arguments carry no imprecision, and `arg_classes` names every
-        // precise positional argument; both let the reference's strict pass
-        // pick one overload. Without concrete argument classes the call is
-        // imprecise, so every match stays live and callers require agreement.
-        if !precise {
-            return matches;
-        }
-        let Some(classes) = concrete_classes else {
-            return matches;
-        };
-        let affinity_strict = matches
+        let pool: Vec<&OverloadSignature> = ordered
             .iter()
             .copied()
-            .find(|ov| self.overload_params_strict(ov, n));
-        let declared_strict = overloads.iter().find(|ov| {
-            matches.iter().any(|m| std::ptr::eq(*m, *ov))
-                && self.overload_params_strict(ov, n)
-        });
-        let (Some(pick), Some(declared)) = (affinity_strict, declared_strict) else {
-            // No strict match: multiple gradual matches are not proven without
-            // pass 1.5; one match is already the only candidate.
-            return matches;
-        };
-        if !std::ptr::eq(pick, declared)
-            || self.overload_acceptance(pick, classes, concrete_shapes)
-                != SelectorAcceptance::Yes
-        {
-            return matches;
+            .filter(|ov| !ov.block_required)
+            .collect();
+        let gradual = matches_for(&ordered, &|ov| !ov.block_required);
+        if let Some(picked) = self.finish_shape_pool(
+            overloads,
+            &pool,
+            gradual,
+            n,
+            precise,
+            concrete_classes,
+            concrete_shapes,
+            project_owned,
+        ) {
+            return picked;
         }
-        vec![pick]
+        self.shape_no_match_fallback(&ordered, false, n)
+    }
+
+    /// The reference strict pass, then (project-sig only) the generic-maybe
+    /// single pick and pass 1.5. `None` means this pool admits nothing, so a
+    /// block call can retry with the block ignored.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_shape_pool<'a>(
+        &self,
+        declared: &'a [OverloadSignature],
+        pool: &[&'a OverloadSignature],
+        gradual: Vec<&'a OverloadSignature>,
+        n: usize,
+        precise: bool,
+        classes: Option<&[&str]>,
+        shapes: Option<&[RbsConstantShape]>,
+        project_owned: bool,
+    ) -> Option<Vec<&'a OverloadSignature>> {
+        if !precise {
+            return (!gradual.is_empty()).then_some(gradual);
+        }
+        let Some(classes) = classes else {
+            return (!gradual.is_empty()).then_some(gradual);
+        };
+        if let Some(pick) = self.proven_strict_yes(&gradual, n, classes, shapes) {
+            // Declared order and affinity order must name the same overload.
+            // A disagreement is not proven; keep every gradual match.
+            let declared_strict = declared.iter().find(|ov| {
+                gradual.iter().any(|m| std::ptr::eq(*m, *ov))
+                    && self.overload_params_strict(ov, n)
+            });
+            if declared_strict.is_some_and(|ov| std::ptr::eq(ov, pick)) {
+                return Some(vec![pick]);
+            }
+        }
+        if project_owned {
+            let strict_live: Vec<&OverloadSignature> = gradual
+                .iter()
+                .copied()
+                .filter(|ov| {
+                    self.overload_params_strict(ov, n)
+                        && !Self::rest_or_trailing_engaged(ov, n)
+                })
+                .collect();
+            // The reference strict pass takes a `maybe`. One generic whose
+            // class matches and whose type arguments are the only doubt beats
+            // an `untyped` sibling (`Box` against `(Box[Integer]) |
+            // (untyped)`). Two such generics stay joined (`Box[Integer] |
+            // Box[String]` against a raw `Box`): the reference's contested
+            // join, and a single pick would fold a condition it does not.
+            if strict_live.len() == 1
+                && self.generic_type_arg_maybe(strict_live[0], classes, shapes)
+            {
+                return Some(vec![strict_live[0]]);
+            }
+            let any_strict = gradual
+                .iter()
+                .any(|ov| self.overload_params_strict(ov, n));
+            if !any_strict {
+                if let Some(hit) = self.bare_class_overload(pool, classes, n) {
+                    return Some(vec![hit]);
+                }
+            }
+        }
+        if gradual.is_empty() {
+            None
+        } else {
+            Some(gradual)
+        }
+    }
+
+    /// First affinity-order overload whose engaged params are strictly typed
+    /// and accept every argument with `Yes`, or `None`.
+    fn proven_strict_yes<'a>(
+        &self,
+        matches: &[&'a OverloadSignature],
+        n: usize,
+        classes: &[&str],
+        shapes: Option<&[RbsConstantShape]>,
+    ) -> Option<&'a OverloadSignature> {
+        matches.iter().copied().find(|ov| {
+            self.overload_params_strict(ov, n)
+                && self.overload_acceptance(ov, classes, shapes) == SelectorAcceptance::Yes
+        })
+    }
+
+    /// The reference `block_call_fallback` / first-overload fallback when no
+    /// pool admitted the call.
+    fn shape_no_match_fallback<'a>(
+        &self,
+        ordered: &[&'a OverloadSignature],
+        has_block: bool,
+        n: usize,
+    ) -> Vec<&'a OverloadSignature> {
+        if has_block && ordered.iter().any(|ov| ov.has_block) {
+            let admitted: Vec<&OverloadSignature> = ordered
+                .iter()
+                .copied()
+                .filter(|ov| ov.has_block && Self::overload_arity_admits(ov, n))
+                .collect();
+            return match admitted.first() {
+                Some(first)
+                    if admitted
+                        .iter()
+                        .all(|ov| ov.return_form == first.return_form) =>
+                {
+                    vec![*first]
+                }
+                _ => Vec::new(),
+            };
+        }
+        ordered
+            .iter()
+            .copied()
+            .find(|ov| !ov.block_required)
+            .or_else(|| ordered.first().copied())
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether `method` is declared on a project-`sig/` class (not inherited
+    /// from a core ancestor). The #1391 passes must not retune core overloads
+    /// reached through a project receiver.
+    fn project_sig_owns_instance_method(&self, class_name: &str, method: &str) -> bool {
+        self.instance_declaration(class_name, method)
+            .is_some_and(|(definer, _)| {
+                self.is_project_sig_class(definer)
+                    || self.is_qualified_project_sig_class(definer)
+            })
+    }
+
+    fn project_sig_owns_singleton_method(&self, class_name: &str, method: &str) -> bool {
+        (self.is_project_sig_class(class_name)
+            || self.is_qualified_project_sig_class(class_name))
+            && self.singleton_declared_own(class_name, method)
+    }
+
+    /// Whether a single selected overload is the reference's nil answer:
+    /// a strict `yes`, a generic type-argument `maybe`, or a type-argument
+    /// `no` that pass 1.5 still accepts by bare class name.
+    fn nil_constant_selection(
+        &self,
+        ov: &OverloadSignature,
+        classes: &[&str],
+        shapes: Option<&[RbsConstantShape]>,
+        n: usize,
+    ) -> bool {
+        if !matches!(
+            ov.return_shape,
+            RbsConstantShape::Nil | RbsConstantShape::Literal(rigor_types::Scalar::Nil)
+        ) {
+            return false;
+        }
+        if self.overload_params_strict(ov, n)
+            && self.overload_acceptance(ov, classes, shapes) == SelectorAcceptance::Yes
+        {
+            return true;
+        }
+        if self.generic_type_arg_maybe(ov, classes, shapes) {
+            return true;
+        }
+        self.overload_acceptance(ov, classes, shapes) == SelectorAcceptance::No
+            && self.overload_bare_class_accepts(ov, classes, n)
+    }
+
+    fn rest_or_trailing_engaged(ov: &OverloadSignature, n: usize) -> bool {
+        if n < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = n - ov.required_positionals.len();
+        ov.has_trailing_positionals
+            || (ov.has_rest_positionals && needed > ov.optional_positionals.len())
+    }
+
+    /// `Maybe` solely because a class-matching generic's type arguments are
+    /// not proven (`Box` against `Box[Integer]`, a range literal whose
+    /// endpoints were not supplied). A literal, interface, alias, or unknown
+    /// class ordering is not this shape.
+    fn generic_type_arg_maybe(
+        &self,
+        ov: &OverloadSignature,
+        classes: &[&str],
+        shapes: Option<&[RbsConstantShape]>,
+    ) -> bool {
+        if self.overload_acceptance(ov, classes, shapes) != SelectorAcceptance::Maybe {
+            return false;
+        }
+        if classes.len() < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = classes.len() - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        let engaged: Vec<&RetainedParamType> = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .collect();
+        engaged.len() == classes.len()
+            && engaged.iter().zip(classes.iter()).all(|(param, arg)| {
+                self.param_class_matches_with_type_args(param, arg)
+            })
+    }
+
+    /// The param reduces to class instances that match `arg_class`, and at
+    /// least one of them carries type arguments (the doubt pass 1 would not
+    /// have if the instantiation were raw on the parameter side).
+    fn param_class_matches_with_type_args(
+        &self,
+        param: &RetainedParamType,
+        arg_class: &str,
+    ) -> bool {
+        match param {
+            RetainedParamType::ClassInstance(name, type_args) => {
+                !type_args.is_empty()
+                    && matches!(
+                        self.param_accepts_ordering(arg_class, name),
+                        ClassOrdering::Equal | ClassOrdering::Subclass
+                    )
+            }
+            RetainedParamType::Optional(inner) => {
+                self.param_class_matches_with_type_args(inner, arg_class)
+            }
+            RetainedParamType::Union(members) => members.iter().any(|member| {
+                self.param_class_matches_with_type_args(member, arg_class)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Pass 1.5 over `pool` (affinity order): the first overload whose every
+    /// engaged positional param reduces to a bare class name that gradually
+    /// accepts the argument. Type arguments are ignored. `untyped`, aliases,
+    /// interfaces and literals do not reduce, so they cannot win this pass.
+    fn bare_class_overload<'a>(
+        &self,
+        pool: &[&'a OverloadSignature],
+        classes: &[&str],
+        n: usize,
+    ) -> Option<&'a OverloadSignature> {
+        pool.iter()
+            .copied()
+            .find(|ov| self.overload_bare_class_accepts(ov, classes, n))
+    }
+
+    fn overload_bare_class_accepts(
+        &self,
+        ov: &OverloadSignature,
+        classes: &[&str],
+        n: usize,
+    ) -> bool {
+        if ov.has_required_keywords || !Self::overload_arity_admits(ov, n) {
+            return false;
+        }
+        if Self::rest_or_trailing_engaged(ov, n) {
+            return false;
+        }
+        if classes.len() < ov.required_positionals.len() {
+            return false;
+        }
+        let needed = classes.len() - ov.required_positionals.len();
+        let optional_taken = needed.min(ov.optional_positionals.len());
+        let engaged: Vec<&RetainedParamType> = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(optional_taken))
+            .collect();
+        engaged.len() == classes.len()
+            && engaged
+                .iter()
+                .zip(classes.iter())
+                .all(|(param, arg)| self.param_bare_nominal_accepts(param, arg))
+    }
+
+    /// The reference `strict_nominal_names_for` + `alias_param_accepts?` for a
+    /// class instance, optional, or union. An alias does not reduce (that arm
+    /// of the pass is not ported).
+    fn param_bare_nominal_accepts(&self, param: &RetainedParamType, arg_class: &str) -> bool {
+        match Self::bare_nominal_names(param) {
+            Some(names) if !names.is_empty() => names
+                .iter()
+                .any(|name| self.bare_name_accepts(name, arg_class)),
+            _ => false,
+        }
+    }
+
+    fn bare_nominal_names(param: &RetainedParamType) -> Option<Vec<&str>> {
+        match param {
+            RetainedParamType::ClassInstance(name, _) => {
+                Some(vec![name.strip_prefix("::").unwrap_or(name)])
+            }
+            RetainedParamType::Optional(inner) => Self::bare_nominal_names(inner),
+            RetainedParamType::Union(members) => {
+                let mut names = Vec::new();
+                for member in members {
+                    names.extend(Self::bare_nominal_names(member)?);
+                }
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+
+    /// Gradual acceptance of a bare nominal against the argument class:
+    /// `yes` or `maybe`, never a proven `no`. Mirrors
+    /// `nominal_of(name).accepts(arg, mode: :gradual)` with the param's type
+    /// arguments dropped.
+    fn bare_name_accepts(&self, name: &str, arg_class: &str) -> bool {
+        match self.param_accepts_ordering(arg_class, name) {
+            ClassOrdering::Equal | ClassOrdering::Subclass | ClassOrdering::Unknown => true,
+            ClassOrdering::Disjoint | ClassOrdering::Superclass => {
+                !host_resolvable_class(arg_class)
+            }
+        }
     }
 
     fn overload_arity_admits(ov: &OverloadSignature, n: usize) -> bool {
@@ -6318,10 +6654,10 @@ impl CoreData {
 
     fn instance_overloads_with_definer(
         &self,
+        receiver: &str,
         chain: &[&'static str],
         method: &str,
         qualified: bool,
-        _depth: usize,
     ) -> Option<(&'static str, Vec<OverloadSignature>, bool, bool)> {
         let table = if qualified {
             MethodTable::Qualified
@@ -6329,13 +6665,20 @@ impl CoreData {
             MethodTable::Short
         };
         let target = self.resolve_method_on_chain(table, chain, method)?;
-        if qualified && self.target_is_overloading_only_method(target) {
-            if let Some(&receiver) = chain.first() {
-                if let InstanceStateOutcome::Found(state) =
-                    self.resolve_instance_state(receiver, method)
-                {
-                    return Some((target.owner, state.overloads, target.via_alias, true));
-                }
+        // The ancestor chain is first-definer order, so an earlier include's
+        // original hides a later `| ...` continuation, and a prepend sits
+        // ahead of the class so `chain.first()` is not the queried receiver.
+        // Merge when the hit itself is overloading-only, or when a project
+        // member on the chain is (rigor-rs#1390). Core chains stay on the
+        // single-layer slot.
+        if qualified
+            && (self.target_is_overloading_only_method(target)
+                || self.project_overload_continuation(chain, method))
+        {
+            if let InstanceStateOutcome::Found(state) =
+                self.resolve_instance_state(receiver, method)
+            {
+                return Some((target.owner, state.overloads, target.via_alias, true));
             }
         }
         let overloads = self.resolved_overloads(target)?.to_vec();
@@ -7536,6 +7879,28 @@ impl CoreData {
         }
     }
 
+    /// A project `| ...` member anywhere on `chain` continues an earlier
+    /// original. The ancestor walk's first hit can be that original, which
+    /// would hide the continuation (rigor-rs#1390). Core entries are excluded
+    /// so a bundled overloading member cannot change a core receiver's slot.
+    fn project_overload_continuation(&self, chain: &[&'static str], method: &str) -> bool {
+        chain.iter().any(|&k| {
+            self.qualified_project_sig_classes.contains(k)
+                && self
+                    .qualified
+                    .get(k)
+                    .is_some_and(|e| e.is_overloading_only_method(method))
+        })
+    }
+
+    /// Whether `class_name`'s instance definition continues `method` with a
+    /// project overloading-only member. Call typing must answer from the
+    /// receiver, not from the first-definer original (rigor-rs#1390).
+    pub fn has_project_overload_continuation(&self, class_name: &str, method: &str) -> bool {
+        let (chain, _) = self.instance_chain(class_name);
+        self.project_overload_continuation(&chain, method)
+    }
+
     fn resolve_singleton_state(&self, qname: &str, method: &str) -> SingletonStateOutcome {
         let (layers, ok) = self.qualified_singleton_layers(qname);
         if !ok || layers.is_empty() {
@@ -8366,6 +8731,17 @@ impl CoreData {
         }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+        // rigor-rs#1390: an overloading-only member's flat slot is its own
+        // overloads. The reference's definition is those overloads prepended
+        // to whatever the receiver had already imported, so a disagreeing
+        // return declines here and the call-shape selector answers.
+        if self.target_is_overloading_only_method(target) {
+            if let InstanceStateOutcome::Found(state) =
+                self.resolve_instance_state(qname, method)
+            {
+                return self.overloads_flat_return(&state.overloads, &[]);
+            }
+        }
         let (ret, _, nilable) = self.resolved_slot(target)?;
         let ret = ret?;
         if ret == SELF_RETURN {
@@ -8704,6 +9080,7 @@ impl CoreData {
             has_block,
             arg_classes,
             arg_shapes,
+            self.project_sig_owns_singleton_method(qname, method),
         );
         Some(selected.into_iter().cloned().collect())
     }
@@ -10094,6 +10471,16 @@ impl CoreData {
         if self.qualified.contains_key(qkey) {
             let (&key, _) = self.qualified.get_key_value(qkey)?;
             let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
+            // rigor-rs#1390: same merged list `singleton_method_arity` uses.
+            // The declaring layer's own envelope (`expected 2`) is not the
+            // continued definition's (`expected 1..2`).
+            if self.target_is_overloading_only_method(target) {
+                if let InstanceStateOutcome::Found(state) =
+                    self.resolve_instance_state(key, method)
+                {
+                    return Self::overloads_arity(&state.overloads);
+                }
+            }
             return self.resolved_slot(target).and_then(|(_, arity, _)| arity);
         }
         let (chain, _) = self.ancestors(class_name);
@@ -10419,13 +10806,19 @@ impl CoreData {
             return None;
         }
         let overloads = self.method_overloads(base, method)?;
+        // Receiver affinity reads the class object's own class (`Integer`),
+        // not the base the method was declared on (`Class`). The reference's
+        // `self_type` for this dispatch is `Singleton[class_name]`, so a
+        // no-match fallback prefers `(Integer) -> Integer` over `() -> String`
+        // (rigor-rs#1395).
         let selected = self.select_overloads_for_shape(
-            base,
+            class_name,
             &overloads,
             arg_count,
             has_block,
             arg_classes,
             arg_shapes,
+            false,
         );
         if selected.is_empty() {
             return None;
@@ -10785,6 +11178,23 @@ impl CoreData {
     /// name against the actual's canonical ancestor names, `no` when absent.
     fn host_ordering(a: &str, p: &str) -> Option<ClassOrdering> {
         let a_host = host_class(a)?;
+        // Upstream #3384 (`Acceptance#class_subtype_result`): a host `no`
+        // against an ancestor only RBS declares is withheld as `maybe` —
+        // `Tempfile < Delegator` in the analyzer process cannot refute the
+        // RBS `class Tempfile < File`.
+        if Self::rbs_only_ancestor(a, p) {
+            let p_bare = p.strip_prefix("::").unwrap_or(p);
+            let refuted = match host_class(p) {
+                Some(p_host) => {
+                    a_host.canonical != p_host.canonical
+                        && !a_host.ancestors.contains(&p_host.canonical)
+                }
+                None => !a_host.ancestors.contains(&p_bare),
+            };
+            if refuted {
+                return None;
+            }
+        }
         Some(match host_class(p) {
             Some(p_host) if a_host.canonical == p_host.canonical => ClassOrdering::Equal,
             Some(p_host) if a_host.ancestors.contains(&p_host.canonical) => {
@@ -10797,6 +11207,24 @@ impl CoreData {
             None if a_host.ancestors.contains(&p) => ClassOrdering::Subclass,
             None => ClassOrdering::Disjoint,
         })
+    }
+
+    /// `MemberConsistency::RbsProof::RBS_ONLY_ANCESTORS` (upstream #3384,
+    /// `member_consistency.rb`): for a class whose RBS chain disagrees with
+    /// Ruby's, the named ancestors RBS declares that Ruby's hierarchy lacks.
+    /// Transcribed from the pin; upstream's ancestry guard spec derives it.
+    const RBS_ONLY_ANCESTORS: &'static [(&'static str, &'static [&'static str])] = &[(
+        "Tempfile",
+        &["File", "IO", "Enumerable", "File::Constants", "Object", "Kernel", "PP::ObjectMixin"],
+    )];
+
+    /// `Acceptance#rbs_only_ancestor?`: both names without a `::` prefix.
+    fn rbs_only_ancestor(actual: &str, target: &str) -> bool {
+        let actual = actual.strip_prefix("::").unwrap_or(actual);
+        let target = target.strip_prefix("::").unwrap_or(target);
+        Self::RBS_ONLY_ANCESTORS
+            .iter()
+            .any(|(class, ancestors)| *class == actual && ancestors.contains(&target))
     }
 
     /// An interface parameter accepts `arg_class` iff that class implements every
@@ -12653,6 +13081,13 @@ struct Builder {
     /// ("Thread::Mutex", [])`). Populated by the decl-name pre-pass and
     /// re-recorded at ingest, so a single-phase ingest path keeps working.
     class_alias_targets: HashMap<&'static str, (&'static str, Vec<&'static str>)>,
+    /// rigor-rs#1388 finding 3: global names (`$stdout`) inserted by
+    /// bundled/plugin ingest. `Environment#insert_rbs_decl` keys
+    /// `global_decls` on the global's own name and raises
+    /// `DuplicatedDeclarationError` on a second `$name`, which drops the
+    /// whole project file. The project pre-pass is the only reader — this is
+    /// not a resolver.
+    global_names: HashSet<&'static str>,
     /// Which load phase the members being ingested belong to — the
     /// duplicate-member and plugin stand-down bookkeeping below keys on it.
     member_phase: MemberPhase,
@@ -15307,6 +15742,9 @@ impl Builder {
                     &ma.old_name(),
                     &[],
                 ),
+                Node::Global(g) => {
+                    self.global_names.insert(intern(g.name().as_str()));
+                }
                 _ => {}
             }
         }
@@ -16514,6 +16952,9 @@ impl Builder {
                     &ma.old_name(),
                     enclosing,
                 ),
+                Node::Global(g) => {
+                    self.global_names.insert(intern(g.name().as_str()));
+                }
                 _ => {}
             }
         }
@@ -17428,14 +17869,23 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         &'static str,
         SignatureNode<'static>,
     )> = Vec::new();
-    // rigor-rs#1381: the reference adds project signatures file-by-file in
-    // sorted order and drops a whole file whose `type` alias duplicates an
-    // already-loaded declaration (`RBS::DuplicatedDeclarationError` in
-    // `add_project_parsed_decls`). Track the accepted alias names so a later
-    // file is skipped whole — its other declarations (a class, a method) must
-    // not survive either, matching the reference in both file orders.
-    let mut seen_aliases: HashSet<&'static str> =
-        builder.type_alias_defs.keys().copied().collect();
+    // rigor-rs#1381 / #1388 finding 3: the reference adds project signatures
+    // file-by-file in sorted order and, on `RBS::DuplicatedDeclarationError`
+    // from `Environment#insert_rbs_decl`, drops that whole file
+    // (`RbsLoader#add_project_parsed_decls`). Four separate tables, same as
+    // RBS — a type alias does not collide with a class, an interface does not
+    // collide with a class. A same-kind class or module is a reopen (the file
+    // loads; inner decls still collide). `add_source` inserts every decl
+    // before the raise; those names do not survive `resolve_type_names`, but
+    // a later file still collides with them. On a hit, keep `pending` (names
+    // inserted before the raise only) and skip the file: no
+    // `collect_project_decl_names`, no ingest. Method redeclarations are
+    // `DuplicatedMethodDefinitionError` at definition build, not this gate.
+    //
+    // Oracle on the pin: `a.rbs` `LIMIT: Integer` then `b.rbs` the same plus
+    // `module App; type id = Integer` drops `b.rbs`, so `c.rbs`'s
+    // `App::id = String` is the alias that loads.
+    let mut seen = seed_decl_tables(builder);
     for (abs, phase) in files {
         let Ok(code) = std::fs::read_to_string(&abs) else {
             // A directory named `*.rbs` or a dangling link is skipped upstream
@@ -17456,16 +17906,19 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         let code: &'static str = intern(&code);
         match parse(code) {
             Ok(sig) => {
-                let mut file_aliases: Vec<&'static str> = Vec::new();
-                collect_type_alias_names(sig.declarations(), &[], &mut file_aliases);
-                let mut local: HashSet<&'static str> = HashSet::new();
-                if file_aliases
-                    .iter()
-                    .any(|a| seen_aliases.contains(a) || !local.insert(*a))
-                {
+                let mut pending = DeclTables::default();
+                let collides =
+                    file_insert_collides(sig.declarations().iter(), &[], &seen, &mut pending);
+                // Names inserted before the raise stay in the pre-resolve
+                // tables. The colliding decl and everything after it are not
+                // in `pending` (`file_insert_collides` returns at the raise).
+                seen.constants.extend(pending.constants);
+                seen.type_aliases.extend(pending.type_aliases);
+                seen.interfaces.extend(pending.interfaces);
+                seen.globals.extend(pending.globals);
+                if collides {
                     continue;
                 }
-                seen_aliases.extend(file_aliases);
                 // Every declaration name contributes to `known_type_names`
                 // — the set `use Foo::*` expands against (and the missing-type
                 // scan's declared set). `ingest_sig` re-records them on the
@@ -17526,57 +17979,207 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
     }
 }
 
-/// Every qualified `type` alias name `decls` declares (nested members
-/// included), in source order. Feeds the project-sig duplicate-alias gate
-/// (rigor-rs#1381).
-fn collect_type_alias_names<'a>(
-    decls: ruby_rbs::node::NodeList<'a>,
-    enclosing: &[&'static str],
-    out: &mut Vec<&'static str>,
-) {
-    for decl in decls.iter() {
-        match decl {
-            Node::Class(c) => {
-                let qual = qualified_name(enclosing, &c.name());
-                let mut inner = enclosing.to_vec();
-                inner.push(qual);
-                collect_type_alias_names_inner(c.members().iter(), &inner, out);
-            }
-            Node::Module(m) => {
-                let qual = qualified_name(enclosing, &m.name());
-                let mut inner = enclosing.to_vec();
-                inner.push(qual);
-                collect_type_alias_names_inner(m.members().iter(), &inner, out);
-            }
-            Node::TypeAlias(ta) => out.push(qualified_name(enclosing, &ta.name())),
-            _ => {}
-        }
+/// Constant-namespace kind for the project-sig quarantine pre-pass.
+/// Class alias and module alias share one kind: `insert_rbs_decl` treats
+/// both as a `constant_entry` hit for every incoming constant-namespace decl.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstNsKind {
+    Class,
+    Module,
+    Constant,
+    Alias,
+}
+
+/// The four `Environment#insert_rbs_decl` tables. Not merged: a type alias
+/// does not collide with a class of the same spelling, and an interface does
+/// not collide with a class.
+#[derive(Default)]
+struct DeclTables {
+    constants: HashMap<&'static str, ConstNsKind>,
+    type_aliases: HashSet<&'static str>,
+    interfaces: HashSet<&'static str>,
+    globals: HashSet<&'static str>,
+}
+
+/// Seed from what bundled + plugin ingest already wrote. Class/module entries
+/// overwrite a constant or alias of the same name, matching `constant_entry`
+/// (class_decls, then aliases, then constants). `interface_raw` also stores
+/// the leaf of a nested interface (`Hash::_Pair` → `_Pair`); that leaf is not
+/// an `interface_decls` key, and `known_type_names` holds the qualified decl
+/// name only.
+fn seed_decl_tables(builder: &Builder) -> DeclTables {
+    let mut constants = HashMap::new();
+    for &name in builder.constant_types.keys() {
+        constants.insert(name, ConstNsKind::Constant);
+    }
+    for &name in builder.class_alias_targets.keys() {
+        constants.insert(name, ConstNsKind::Alias);
+    }
+    for (&name, entry) in &builder.qualified {
+        constants.insert(
+            name,
+            if entry.is_module {
+                ConstNsKind::Module
+            } else {
+                ConstNsKind::Class
+            },
+        );
+    }
+    let interfaces = builder
+        .interface_raw
+        .keys()
+        .copied()
+        .filter(|name| builder.known_type_names.contains(name))
+        .collect();
+    DeclTables {
+        constants,
+        type_aliases: builder.type_alias_defs.keys().copied().collect(),
+        interfaces,
+        globals: builder.global_names.iter().copied().collect(),
     }
 }
 
-fn collect_type_alias_names_inner<'a>(
+/// `true` when `incoming` would raise `DuplicatedDeclarationError` against
+/// `existing`. A same-kind class or module is a reopen, not a collision.
+fn const_namespace_collision(existing: Option<ConstNsKind>, incoming: ConstNsKind) -> bool {
+    let Some(existing) = existing else {
+        return false;
+    };
+    !matches!(
+        (existing, incoming),
+        (ConstNsKind::Class, ConstNsKind::Class) | (ConstNsKind::Module, ConstNsKind::Module)
+    )
+}
+
+/// Record `name` as `kind` in the constant namespace, or report a collision
+/// (already accepted, or a second declaration in this file). A reopen does
+/// not rewrite the stored kind.
+fn observe_const(
+    seeded: &DeclTables,
+    pending: &mut DeclTables,
+    name: &'static str,
+    kind: ConstNsKind,
+) -> bool {
+    let existing = pending
+        .constants
+        .get(name)
+        .copied()
+        .or_else(|| seeded.constants.get(name).copied());
+    if const_namespace_collision(existing, kind) {
+        return true;
+    }
+    if existing.is_none() {
+        pending.constants.insert(name, kind);
+    }
+    false
+}
+
+/// Record `name` in a non-constant table, or report a collision. Intra-file
+/// duplicates drop the file, same as the alias gate's `local` set.
+fn observe_unique(
+    seeded: &HashSet<&'static str>,
+    pending: &mut HashSet<&'static str>,
+    name: &'static str,
+) -> bool {
+    seeded.contains(name) || !pending.insert(name)
+}
+
+/// Whether inserting `decls` would raise `DuplicatedDeclarationError`.
+/// A collision anywhere drops the whole file; names already noted in
+/// `pending` are discarded by the caller. Keys are [`qualified_name`]
+/// (an absolute decl name is rooted). Globals are keyed by their own name,
+/// not the enclosing class. Methods are not declarations of this error.
+fn file_insert_collides<'a>(
     decls: impl Iterator<Item = Node<'a>>,
     enclosing: &[&'static str],
-    out: &mut Vec<&'static str>,
-) {
+    seeded: &DeclTables,
+    pending: &mut DeclTables,
+) -> bool {
     for decl in decls {
         match decl {
             Node::Class(c) => {
                 let qual = qualified_name(enclosing, &c.name());
+                if observe_const(seeded, pending, qual, ConstNsKind::Class) {
+                    return true;
+                }
                 let mut inner = enclosing.to_vec();
                 inner.push(qual);
-                collect_type_alias_names_inner(c.members().iter(), &inner, out);
+                if file_insert_collides(c.members().iter(), &inner, seeded, pending) {
+                    return true;
+                }
             }
             Node::Module(m) => {
                 let qual = qualified_name(enclosing, &m.name());
+                if observe_const(seeded, pending, qual, ConstNsKind::Module) {
+                    return true;
+                }
                 let mut inner = enclosing.to_vec();
                 inner.push(qual);
-                collect_type_alias_names_inner(m.members().iter(), &inner, out);
+                if file_insert_collides(m.members().iter(), &inner, seeded, pending) {
+                    return true;
+                }
             }
-            Node::TypeAlias(ta) => out.push(qualified_name(enclosing, &ta.name())),
+            Node::Constant(c) => {
+                if observe_const(
+                    seeded,
+                    pending,
+                    qualified_name(enclosing, &c.name()),
+                    ConstNsKind::Constant,
+                ) {
+                    return true;
+                }
+            }
+            Node::ClassAlias(ca) => {
+                if observe_const(
+                    seeded,
+                    pending,
+                    qualified_name(enclosing, &ca.new_name()),
+                    ConstNsKind::Alias,
+                ) {
+                    return true;
+                }
+            }
+            Node::ModuleAlias(ma) => {
+                if observe_const(
+                    seeded,
+                    pending,
+                    qualified_name(enclosing, &ma.new_name()),
+                    ConstNsKind::Alias,
+                ) {
+                    return true;
+                }
+            }
+            Node::TypeAlias(ta) => {
+                if observe_unique(
+                    &seeded.type_aliases,
+                    &mut pending.type_aliases,
+                    qualified_name(enclosing, &ta.name()),
+                ) {
+                    return true;
+                }
+            }
+            Node::Interface(i) => {
+                if observe_unique(
+                    &seeded.interfaces,
+                    &mut pending.interfaces,
+                    qualified_name(enclosing, &i.name()),
+                ) {
+                    return true;
+                }
+            }
+            Node::Global(g) => {
+                if observe_unique(
+                    &seeded.globals,
+                    &mut pending.globals,
+                    intern(g.name().as_str()),
+                ) {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
+    false
 }
 
 /// Record the qualified name of every declaration in `decls` (nested members
@@ -19621,9 +20224,13 @@ fn resolve_lexical_name_in(
 /// The non-class arm of `TypeNameResolver#resolve` — for `type`/`interface`
 /// leaf names (`foo`, `_Foo`): an EMPTY namespace tries
 /// `has_type_name?(scope::name)` innermost→root WITHOUT the alias hit the
-/// class arm takes (a `type`/`interface` name never lands on a class alias);
-/// a NON-empty namespace resolves through `resolve_namespace0` (aliases
-/// chase there), and the leaf must then be declared directly beneath it.
+/// class arm takes (a `type`/`interface` name never lands on a class alias).
+/// `namespace.empty?` ignores a leading `::`, so an absolute miss at the
+/// root still takes that walk — but an absolute hit returns the root
+/// spelling first and does not walk (`absolute? && has_type_name?`).
+/// Class names never reach this arm. A NON-empty namespace resolves through
+/// `resolve_namespace0` (aliases chase there), and the leaf must then be
+/// declared directly beneath it.
 fn resolve_lexical_type_name(
     written: &str,
     enclosing: &[&'static str],
@@ -19634,13 +20241,23 @@ fn resolve_lexical_type_name(
     let body = written.strip_prefix("::").unwrap_or(written);
     match body.rsplit_once("::") {
         None => {
-            // `resolve_type_name`: innermost scope outward, then root.
-            if !written.starts_with("::") {
-                for scope in enclosing.iter().rev() {
-                    let cand = format!("{scope}::{body}");
-                    if known.contains(cand.as_str()) {
-                        return Some(intern(&cand));
-                    }
+            // `absolute? && has_type_name?` returns the root spelling before
+            // any walk. A miss falls through: `namespace.empty?` ignores the
+            // leading `::`, so `resolve_type_name` still walks innermost→root
+            // (`::id` missing at the root finds `App::id`; `::_Id` finds
+            // `App::_Id`). Do not walk before the root hit. Class names do
+            // not take this arm — `resolve_namespace0` keeps the
+            // absolute-only root lookup, so `::Id` with only `App::Id` stays
+            // unresolved.
+            if written.starts_with("::") {
+                if let Some(hit) = known.get(body).copied() {
+                    return Some(hit);
+                }
+            }
+            for scope in enclosing.iter().rev() {
+                let cand = format!("{scope}::{body}");
+                if known.contains(cand.as_str()) {
+                    return Some(intern(&cand));
                 }
             }
             known.get(body).copied()

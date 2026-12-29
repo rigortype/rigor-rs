@@ -23,6 +23,11 @@
 //!   `possible` (`Certainty`) and asks past it; the port never sees it, so a
 //!   reader must decline on it instead of walking past it to a farther
 //!   definer.
+//! * [`AncestryFacts::contested_envelopes`] — an instance parameter envelope a
+//!   possible contribution contested (`record_method` / `contest_envelope`,
+//!   rigor-rs#976). A later certain `def` settles `possible_method?` and does
+//!   not clear this. Not stored in [`possible_methods`]: other readers of that
+//!   table must not see the contest.
 //! * [`AncestryFacts::contested_visibilities`] — a visibility slot that may
 //!   not hold: a `def` written after a bare `private`/`protected`/`public`/
 //!   `module_function` that is not a direct statement (`VisibilityTable`'s
@@ -341,6 +346,10 @@ pub struct AncestryFacts {
     /// methods no table can enumerate — the reference's open-names envelope
     /// marks. The singleton reader accepts `Open` and `Singleton`.
     pub open_names: Vec<(String, OpenNamesMark)>,
+    /// `(owner, method)` instance parameter envelopes a possible contribution
+    /// contested (rigor-rs#976). `contest_envelope` only adds: a later certain
+    /// `def` does not clear a row. Distinct from [`Self::possible_methods`].
+    pub contested_envelopes: Vec<(String, String)>,
 }
 
 /// `RequiredFeatures::VENDORED_DIRS`' keys: the features whose vendored gem
@@ -1364,6 +1373,11 @@ struct Census<'pr> {
     /// and nowhere else. Hook evidence there must not open the module's
     /// class tables (rigor-rs#1294).
     refine_depth: usize,
+    /// Spans of contribution nodes ADR-119 `Certainty` marks possible.
+    /// A `record_method` contribution whose span is here contests its
+    /// instance envelope. Not [`Self::direct`]: a `begin` without `rescue`,
+    /// a certain call's arguments, and a meta-new block body are certain.
+    possible_contributions: HashSet<(usize, usize)>,
 }
 
 /// One `included`/`prepended` hook body being walked.
@@ -3278,6 +3292,185 @@ fn attr_macro_kind(call: &ruby_prism::CallNode<'_>) -> Option<String> {
         .then_some(macro_name)
 }
 
+impl<'pr> Census<'pr> {
+    /// Instance owners a bare / `self` contribution files on. A singleton
+    /// frame's `define_method` is singleton-side and contests nothing here.
+    /// `instance_eval` clears `owner`; the named receiver is `eval_owner`,
+    /// not that cleared field.
+    fn named_instance_owner(&self) -> Option<Vec<String>> {
+        let frame = self.frame();
+        if frame.singleton {
+            return None;
+        }
+        if let Some(owner) = &frame.owner {
+            if owner.iter().any(|o| !o.is_empty()) {
+                return Some(owner.clone());
+            }
+        }
+        frame
+            .eval_owner
+            .clone()
+            .filter(|o| o.iter().any(|n| !n.is_empty()))
+    }
+
+    /// The class a constant receiver names, or the named instance owner for
+    /// a bare / `self` / other receiver. A constant is filed on that class,
+    /// not on the enclosing one, and stays instance-side inside `class <<`.
+    fn call_instance_owners(&self, recv: Option<&PrismNode<'_>>) -> Option<Vec<String>> {
+        if let Some(recv) = recv {
+            if recv.as_self_node().is_none() {
+                if let Some(raw) = constant_path::qualified_name_or_nil(recv) {
+                    return Some(if constant_path::rooted(recv) {
+                        vec![raw]
+                    } else {
+                        self.candidates(&raw)
+                    });
+                }
+            }
+        }
+        self.named_instance_owner()
+    }
+
+    fn contest_instance(&mut self, owners: &[String], name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        for owner in owners {
+            if !owner.is_empty() {
+                self.out
+                    .contested_envelopes
+                    .push((owner.clone(), name.to_string()));
+            }
+        }
+    }
+
+    fn note_def_instance_envelope(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        // `def` / `def self.` inside `instance_eval` bind on the singleton.
+        // A receiverless `def` in a class_eval block is instance-side.
+        if node.receiver().is_some() || self.frame().owner.is_none() || self.frame().singleton {
+            return;
+        }
+        if !self
+            .possible_contributions
+            .contains(&span_key(&node.as_node()))
+        {
+            return;
+        }
+        let Some(owners) = self.frame().owner.clone() else {
+            return;
+        };
+        let name = constant_string(node.name().as_slice());
+        self.contest_instance(&owners, &name);
+    }
+
+    fn note_alias_instance_envelope(&mut self, node: &ruby_prism::AliasMethodNode<'pr>) {
+        if !self
+            .possible_contributions
+            .contains(&span_key(&node.as_node()))
+        {
+            return;
+        }
+        if let (Some(name), Some(owners)) = (literal_name(&node.new_name()), self.named_instance_owner())
+        {
+            self.contest_instance(&owners, &name);
+        }
+        // `record_method_envelope_opaque` contests the old name on both sides.
+        let Some(old) = literal_name(&node.old_name()) else {
+            return;
+        };
+        let owners = self
+            .frame()
+            .owner
+            .clone()
+            .or_else(|| self.frame().eval_owner.clone());
+        if let Some(owners) = owners {
+            self.contest_instance(&owners, &old);
+        }
+    }
+
+    fn note_call_instance_envelope(
+        &mut self,
+        node: &ruby_prism::CallNode<'pr>,
+        name: &str,
+        args: &[PrismNode<'pr>],
+        recv: Option<&PrismNode<'pr>>,
+    ) {
+        if !self
+            .possible_contributions
+            .contains(&span_key(&node.as_node()))
+        {
+            return;
+        }
+        let Some(owners) = self.call_instance_owners(recv) else {
+            return;
+        };
+        if name == "define_method" {
+            if let Some(method) = args.first().and_then(literal_name) {
+                self.contest_instance(&owners, &method);
+            }
+            return;
+        }
+        if matches!(name, "send" | "public_send" | "__send__")
+            && args.first().and_then(literal_name).as_deref() == Some("define_method")
+        {
+            if let Some(method) = args.get(1).and_then(literal_name) {
+                self.contest_instance(&owners, &method);
+            }
+            return;
+        }
+        if let Some((reader, writer, names)) = attr_envelope_names(name, args) {
+            for method in names {
+                if reader {
+                    self.contest_instance(&owners, &method);
+                }
+                if writer {
+                    self.contest_instance(&owners, &format!("{method}="));
+                }
+            }
+            return;
+        }
+        if name == "alias_method" {
+            let foreign = recv.is_some_and(|r| {
+                r.as_self_node().is_none() && constant_path::qualified_name_or_nil(r).is_none()
+            });
+            if foreign {
+                return;
+            }
+            if let Some(method) = args.first().and_then(literal_name) {
+                if args.get(1).and_then(literal_name).is_some() {
+                    self.contest_instance(&owners, &method);
+                }
+            }
+        }
+    }
+}
+
+/// Literal `attr_*` names a possible call records, directly or as
+/// `send(:attr_reader, :foo)`. `(reader, writer, bases)`.
+fn attr_envelope_names(name: &str, args: &[PrismNode<'_>]) -> Option<(bool, bool, Vec<String>)> {
+    let (reader, writer, rest): (bool, bool, &[PrismNode<'_>]) =
+        if matches!(name, "attr_reader" | "attr_writer" | "attr_accessor") {
+            (name != "attr_writer", name != "attr_reader", args)
+        } else if matches!(name, "send" | "public_send" | "__send__") {
+            let macro_name = args.first().and_then(literal_name)?;
+            if !matches!(macro_name.as_str(), "attr_reader" | "attr_writer" | "attr_accessor") {
+                return None;
+            }
+            (
+                macro_name != "attr_writer",
+                macro_name != "attr_reader",
+                args.get(1..).unwrap_or(&[]),
+            )
+        } else {
+            return None;
+        };
+    let names: Vec<String> = rest.iter().filter_map(literal_name).collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some((reader, writer, names))
+}
+
 impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
         for s in node.statements().body().iter() {
             self.direct.insert(span_key(&s));
@@ -3379,6 +3572,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
     }
 
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        self.note_def_instance_envelope(node);
         let name = constant_string(node.name().as_slice());
         let recv_self = node.receiver().is_some_and(|r| r.as_self_node().is_some());
         let singleton_def = recv_self || (node.receiver().is_none() && self.frame().singleton);
@@ -3627,6 +3821,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
     }
 
     fn visit_alias_method_node(&mut self, node: &ruby_prism::AliasMethodNode<'pr>) {
+        self.note_alias_instance_envelope(node);
         let new_name = super::definitions::literal_symbol_or_string_name(&node.new_name());
         if self.in_def == 0 && self.frame().singleton && new_name.as_deref() == Some("nil?") {
             if let Some(owner) = self.owner() {
@@ -3696,6 +3891,7 @@ impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node:
             node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
         let recv = node.receiver();
         let direct = self.is_direct(&n);
+        self.note_call_instance_envelope(node, &name, &args, recv.as_ref());
         // `record_define_method` / `record_constant_define_method` /
         // `record_constant_singleton_definer`: a literal hook name a
         // `define_method` / `define_singleton_method` defines on a constant
@@ -4949,6 +5145,295 @@ fn data_member_args(call: &ruby_prism::CallNode<'_>) -> bool {
         .unwrap_or(true)
 }
 
+/// Spans of contribution nodes ADR-119 `Certainty` marks possible.
+///
+/// A node is certain when it executes whenever the file top level does.
+/// This is not the ancestry `direct` set: a `begin` without `rescue`, the
+/// arguments of a certain call, and a meta-new block body are certain, and
+/// every other block is possible.
+fn possible_contribution_spans(root: &PrismNode<'_>) -> HashSet<(usize, usize)> {
+    let mut possible = HashSet::new();
+    certainty_certain(root, &mut possible);
+    possible
+}
+
+fn contribution_node(node: &PrismNode<'_>) -> bool {
+    node.as_def_node().is_some()
+        || node.as_alias_method_node().is_some()
+        || node.as_undef_node().is_some()
+        || node.as_call_node().is_some()
+        || node.as_class_node().is_some()
+        || node.as_constant_write_node().is_some()
+        || node.as_constant_path_write_node().is_some()
+        || node.as_constant_or_write_node().is_some()
+        || node.as_constant_path_or_write_node().is_some()
+}
+
+fn possible_root(node: &PrismNode<'_>) -> bool {
+    node.as_block_node().is_some()
+        || node.as_lambda_node().is_some()
+        || node.as_pre_execution_node().is_some()
+        || node.as_post_execution_node().is_some()
+        || node.as_rescue_modifier_node().is_some()
+}
+
+fn certainty_certain(node: &PrismNode<'_>, possible: &mut HashSet<(usize, usize)>) {
+    if possible_root(node) {
+        certainty_possible(node, possible);
+        return;
+    }
+    if node.as_def_node().is_some() {
+        return;
+    }
+    if let Some(n) = node.as_if_node() {
+        certainty_branch(possible, Some(n.predicate()), n.statements(), n.subsequent());
+        return;
+    }
+    if let Some(n) = node.as_unless_node() {
+        certainty_branch(
+            possible,
+            Some(n.predicate()),
+            n.statements(),
+            n.else_clause().map(|e| e.as_node()),
+        );
+        return;
+    }
+    if let Some(n) = node.as_case_node() {
+        certainty_case(possible, n.predicate(), &n.conditions(), n.else_clause());
+        return;
+    }
+    if let Some(n) = node.as_case_match_node() {
+        certainty_case(possible, n.predicate(), &n.conditions(), n.else_clause());
+        return;
+    }
+    if let Some(n) = node.as_while_node() {
+        certainty_branch(possible, Some(n.predicate()), n.statements(), None);
+        return;
+    }
+    if let Some(n) = node.as_until_node() {
+        certainty_branch(possible, Some(n.predicate()), n.statements(), None);
+        return;
+    }
+    if let Some(n) = node.as_for_node() {
+        certainty_certain(&n.collection(), possible);
+        certainty_possible(&n.index(), possible);
+        if let Some(s) = n.statements() {
+            certainty_possible(&s.as_node(), possible);
+        }
+        return;
+    }
+    if let Some(n) = node.as_and_node() {
+        certainty_certain(&n.left(), possible);
+        certainty_possible(&n.right(), possible);
+        return;
+    }
+    if let Some(n) = node.as_or_node() {
+        certainty_certain(&n.left(), possible);
+        certainty_possible(&n.right(), possible);
+        return;
+    }
+    if let Some(n) = node.as_begin_node() {
+        if n.rescue_clause().is_some() {
+            for child in compact_children_visit(node) {
+                certainty_possible(&child, possible);
+            }
+            return;
+        }
+        if let Some(s) = n.statements() {
+            certainty_certain(&s.as_node(), possible);
+        }
+        if let Some(e) = n.else_clause() {
+            certainty_possible(&e.as_node(), possible);
+        }
+        if let Some(e) = n.ensure_clause() {
+            certainty_certain(&e.as_node(), possible);
+        }
+        return;
+    }
+    if let Some(call) = node.as_call_node() {
+        certainty_call(&call, possible);
+        return;
+    }
+    if certainty_meta_new_write(node, possible) {
+        return;
+    }
+    for child in compact_children_visit(node) {
+        certainty_certain(&child, possible);
+    }
+}
+
+fn certainty_possible(node: &PrismNode<'_>, possible: &mut HashSet<(usize, usize)>) {
+    if contribution_node(node) {
+        possible.insert(span_key(node));
+    }
+    if node.as_def_node().is_some() {
+        return;
+    }
+    for child in compact_children_visit(node) {
+        certainty_possible(&child, possible);
+    }
+}
+
+fn certainty_branch(
+    possible: &mut HashSet<(usize, usize)>,
+    first: Option<PrismNode<'_>>,
+    statements: Option<ruby_prism::StatementsNode<'_>>,
+    rest: Option<PrismNode<'_>>,
+) {
+    if let Some(first) = first {
+        certainty_certain(&first, possible);
+    }
+    if let Some(statements) = statements {
+        certainty_possible(&statements.as_node(), possible);
+    }
+    if let Some(rest) = rest {
+        certainty_possible(&rest, possible);
+    }
+}
+
+fn certainty_case(
+    possible: &mut HashSet<(usize, usize)>,
+    predicate: Option<PrismNode<'_>>,
+    conditions: &ruby_prism::NodeList<'_>,
+    else_clause: Option<ruby_prism::ElseNode<'_>>,
+) {
+    if let Some(predicate) = predicate {
+        certainty_certain(&predicate, possible);
+    }
+    for clause in conditions.iter() {
+        certainty_possible(&clause, possible);
+    }
+    if let Some(else_clause) = else_clause {
+        certainty_possible(&else_clause.as_node(), possible);
+    }
+}
+
+/// Receiver and arguments of a certain call run. A safe-navigation call may
+/// skip its arguments. A meta-new block body runs as the new class's body.
+fn certainty_call(call: &ruby_prism::CallNode<'_>, possible: &mut HashSet<(usize, usize)>) {
+    if let Some(receiver) = call.receiver() {
+        certainty_certain(&receiver, possible);
+    }
+    if call.is_safe_navigation() {
+        if let Some(arguments) = call.arguments() {
+            certainty_possible(&arguments.as_node(), possible);
+        }
+        if let Some(block) = call.block() {
+            certainty_possible(&block, possible);
+        }
+        return;
+    }
+    if let Some(arguments) = call.arguments() {
+        certainty_certain(&arguments.as_node(), possible);
+    }
+    let Some(block) = call.block() else {
+        return;
+    };
+    if block.as_block_node().is_some() && factory_block_call(call) {
+        if let Some(body) = block.as_block_node().and_then(|b| b.body()) {
+            certainty_certain(&body, possible);
+        }
+    } else {
+        certainty_certain(&block, possible);
+    }
+}
+
+/// `Class.new` / `Module.new` / `Struct.new` / `Data.define` with a literal
+/// block: the block is the new class's body (`AnonymousMetaClass.
+/// block_form_receiver`). Argument shapes are not inspected.
+fn factory_block_call(call: &ruby_prism::CallNode<'_>) -> bool {
+    if call.block().and_then(|b| b.as_block_node()).is_none() {
+        return false;
+    }
+    let Some(recv) = call.receiver() else {
+        return false;
+    };
+    let Some(recv_name) = literal_factory_receiver(&recv) else {
+        return false;
+    };
+    let name = constant_string(call.name().as_slice());
+    matches!(
+        (recv_name.as_str(), name.as_str()),
+        ("Class", "new") | ("Module", "new") | ("Struct", "new") | ("Data", "define")
+    )
+}
+
+/// A bare `Class` or `::Class`, not `Foo::Class`.
+fn literal_factory_receiver(recv: &PrismNode<'_>) -> Option<String> {
+    if let Some(read) = recv.as_constant_read_node() {
+        return Some(constant_string(read.name().as_slice()));
+    }
+    let path = recv.as_constant_path_node()?;
+    if path.parent().is_some() {
+        return None;
+    }
+    Some(constant_string(path.name()?.as_slice()))
+}
+
+/// A meta-new constant write: the factory's receiver and arguments, and its
+/// block body, are certain. `Const = Const || Class.new` and a `.freeze`
+/// tail unwrap the same way `meta_new_block_call` does.
+fn certainty_meta_new_write(node: &PrismNode<'_>, possible: &mut HashSet<(usize, usize)>) -> bool {
+    let (written, mut value) = if let Some(w) = node.as_constant_write_node() {
+        (constant_string(w.name().as_slice()), w.value())
+    } else if let Some(w) = node.as_constant_or_write_node() {
+        (constant_string(w.name().as_slice()), w.value())
+    } else if let Some(w) = node.as_constant_path_write_node() {
+        (
+            constant_path::qualified_name_or_nil(&w.target().as_node()).unwrap_or_default(),
+            w.value(),
+        )
+    } else if let Some(w) = node.as_constant_path_or_write_node() {
+        (
+            constant_path::qualified_name_or_nil(&w.target().as_node()).unwrap_or_default(),
+            w.value(),
+        )
+    } else {
+        return false;
+    };
+    if let Some(or) = value.as_or_node() {
+        if !written.is_empty()
+            && constant_path::qualified_name_or_nil(&or.left()).as_deref() == Some(written.as_str())
+        {
+            value = or.right();
+        }
+    }
+    while let Some(call) = value.as_call_node() {
+        if !(constant_string(call.name().as_slice()) == "freeze"
+            && call.receiver().is_some()
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && !call.is_safe_navigation())
+        {
+            break;
+        }
+        let Some(receiver) = call.receiver() else {
+            break;
+        };
+        value = receiver;
+    }
+    let Some(call) = value.as_call_node() else {
+        return false;
+    };
+    if !factory_block_call(&call) {
+        return false;
+    }
+    if let Some(receiver) = call.receiver() {
+        certainty_certain(&receiver, possible);
+    }
+    if let Some(arguments) = call.arguments() {
+        certainty_certain(&arguments.as_node(), possible);
+    }
+    if let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) {
+        certainty_certain(&body, possible);
+    }
+    true
+}
+
+fn literal_name(node: &PrismNode<'_>) -> Option<String> {
+    super::definitions::literal_symbol_or_string_name(node)
+}
+
 /// Collect the [`AncestryFacts`] of one file.
 pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
     let mut c = Census {
@@ -4983,6 +5468,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
         class_body_calls: std::collections::HashMap::new(),
         class_bodies_read: 0,
         refine_depth: 0,
+        possible_contributions: possible_contribution_spans(root),
     };
     c.visit(root);
     c.out.singleton_locals = super::singleton_locals::collect(root);
@@ -5048,6 +5534,63 @@ mod tests {
         for src in no {
             assert!(scan(src).is_empty(), "{}", String::from_utf8_lossy(src));
         }
+    }
+
+    fn contested(src: &str) -> Vec<(String, String)> {
+        let result = crate::parse(src.as_bytes());
+        super::collect_ancestry_facts(&result.node()).contested_envelopes
+    }
+
+    #[test]
+    fn class_eval_define_method_contests_only_the_possible_name() {
+        let rows = contested(
+            "class X; class_eval { define_method(:foo) { 1 } }; def foo = 1; end\n",
+        );
+        assert!(rows.iter().any(|(o, m)| o == "X" && m == "foo"), "{rows:?}");
+        let certain = contested("class X; define_method(:foo) { 1 }; def foo = 1; end\n");
+        assert!(
+            !certain.iter().any(|(o, m)| o == "X" && m == "foo"),
+            "certain class-body define_method must not contest: {certain:?}"
+        );
+        let other = contested(
+            "class Other; end\nclass X; Other.class_eval { define_method(:foo) { 1 } }; def foo = 1; end\n",
+        );
+        assert!(other.iter().any(|(o, m)| o == "Other" && m == "foo"), "{other:?}");
+        assert!(!other.iter().any(|(o, m)| o == "X" && m == "foo"), "{other:?}");
+        let computed = contested(
+            "class X; class_eval { define_method(name) { 1 } }; def foo = 1; end\n",
+        );
+        assert!(!computed.iter().any(|(o, m)| o == "X" && m == "foo"), "{computed:?}");
+        let rescued = contested(
+            "class X; begin; define_method(:foo) { 1 }; rescue; end; def foo = 1; end\n",
+        );
+        assert!(rescued.iter().any(|(o, m)| o == "X" && m == "foo"), "{rescued:?}");
+        let plain_begin =
+            contested("class X; begin; define_method(:foo) { 1 }; end; def foo = 1; end\n");
+        assert!(
+            !plain_begin.iter().any(|(o, m)| o == "X" && m == "foo"),
+            "begin without rescue is certain: {plain_begin:?}"
+        );
+        let self_eval = contested(
+            "class X; self.class_eval { define_method(:foo) { 1 } }; def foo = 1; end\n",
+        );
+        assert!(self_eval.iter().any(|(o, m)| o == "X" && m == "foo"), "{self_eval:?}");
+        let instance = contested(
+            "class X; instance_eval { define_method(:foo) { 1 } }; def foo = 1; end\n",
+        );
+        assert!(instance.iter().any(|(o, m)| o == "X" && m == "foo"), "{instance:?}");
+        let meta = contested(
+            "X = Class.new do; define_method(:foo) { 1 }; def foo = 1; end\n",
+        );
+        assert!(
+            !meta.iter().any(|(_, m)| m == "foo"),
+            "meta-new block body is certain: {meta:?}"
+        );
+        let private_def = contested("class X; private define_method(:foo) { 1 }; def foo = 1; end\n");
+        assert!(
+            !private_def.iter().any(|(o, m)| o == "X" && m == "foo"),
+            "private define_method is certain: {private_def:?}"
+        );
     }
 
     fn program_stmt<'a>(result: &'a ruby_prism::ParseResult<'a>) -> ruby_prism::Node<'a> {

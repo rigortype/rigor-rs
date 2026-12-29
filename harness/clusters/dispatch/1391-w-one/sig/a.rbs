@@ -1,0 +1,4 @@
+class W
+  def self.one: () -> Integer
+  def one: () -> Integer
+end

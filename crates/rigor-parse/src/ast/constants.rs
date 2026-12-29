@@ -50,6 +50,11 @@ pub struct ConstMutation {
     /// unconditionally — the `Index{Or,And,Operator}Write` family and a Prism
     /// `attribute_write?` call (`C.x = v`, `C[i] = v`).
     pub method: Option<String>,
+    /// `true` when the mutated receiver is an ELEMENT of the constant, reached
+    /// through a chain of single-element reads (`S[0] << "b"`,
+    /// `W[0][0] = 2`, `H.fetch(:a).upcase!`) — upstream #3264's
+    /// `MutatedElementCensus.path`. `receiver` names the chain's root.
+    pub through_element: bool,
 }
 
 /// One walk of a `ConstantPathNode` chain — the single traversal the lenient
@@ -312,7 +317,38 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
         /// `record_literal_receiver_mutation`: keep the site iff the receiver is
         /// a constant read or a statically-nameable constant path.
         fn record<'pr>(&mut self, receiver: Option<PrismNode<'pr>>, method: Option<String>) {
-            let Some(receiver) = receiver else { return };
+            let Some(mut receiver) = receiver else { return };
+            // Upstream #3264 (`MutatedElementCensus.path`): walk a chain of
+            // single-element reads down to its root — `[]` / `at` with one
+            // argument, `first` / `last` with none, `fetch` with one or two,
+            // `dig` with at least one.
+            let mut through_element = false;
+            loop {
+                while let Some(parens) = receiver.as_parentheses_node() {
+                    let Some(body) = parens.body() else { break };
+                    let Some(statements) = body.as_statements_node() else { break };
+                    let mut only = statements.body().iter();
+                    match (only.next(), only.next()) {
+                        (Some(inner), None) => receiver = inner,
+                        _ => break,
+                    }
+                }
+                let Some(call) = receiver.as_call_node() else { break };
+                let Some(inner) = call.receiver() else { break };
+                let args = call.arguments().map_or(0, |a| a.arguments().iter().count());
+                let reads_one = match call.name().as_slice() {
+                    b"[]" | b"at" => args == 1,
+                    b"first" | b"last" => args == 0,
+                    b"fetch" => (1..=2).contains(&args),
+                    b"dig" => args >= 1,
+                    _ => false,
+                };
+                if !reads_one {
+                    break;
+                }
+                through_element = true;
+                receiver = inner;
+            }
             let is_path = receiver.as_constant_path_node().is_some();
             if !is_path && receiver.as_constant_read_node().is_none() {
                 return;
@@ -323,6 +359,7 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
                 receiver: name,
                 receiver_is_path: is_path,
                 method,
+                through_element,
             });
         }
     }

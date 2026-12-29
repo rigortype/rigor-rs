@@ -773,9 +773,9 @@ fn foreign_eval_block_leaves_the_slot() {
 
 #[test]
 fn sclass_self_def_writes_the_owner_slot() {
-    // `class << self; def self.x` files on the OWNER's singleton on the
-    // reference (`def_singleton?` reads only the SelfNode receiver), so an
-    // agreeing `class <<` def keeps the fold and a disagreeing one declines.
+    // `def self.x` inside `class <<` is not a method of the enclosing class
+    // (`def_side` nil when `in_singleton_class == true`, rigor-rs #975).
+    // The outer fold stays, agreeing or not; a lone inner def folds nothing.
     let core = CoreIndex::new();
     let (_a, idx) = build_one(
         b"module V\n  def self.x = \"s\"\n  class << self\n    def self.x = \"s\"\n  end\nend\n",
@@ -787,6 +787,14 @@ fn sclass_self_def_writes_the_owner_slot() {
     );
     let (_a, idx) = build_one(
         b"module V\n  def self.x = \"s\"\n  class << self\n    def self.x = 1\n  end\nend\n",
+        &core,
+    );
+    assert_eq!(
+        idx.const_singleton_literal("V", "x"),
+        Some(Scalar::Str("s".to_string()))
+    );
+    let (_a, idx) = build_one(
+        b"module V\n  class << self\n    def self.x = 1\n  end\nend\n",
         &core,
     );
     assert_eq!(idx.const_singleton_literal("V", "x"), None);

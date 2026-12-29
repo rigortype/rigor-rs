@@ -1,0 +1,5 @@
+type gid[T] = T
+class L
+  def self.s: () -> gid["x"]
+  def self.n: () -> gid[1_000]
+end
