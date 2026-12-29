@@ -3066,6 +3066,76 @@ fn hash_dig_folds_single_and_nested_chains() {
 }
 
 #[test]
+fn tuple_dig_folds_single_and_nested_chains() {
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("a".into())));
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(0)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+    // An out-of-range index short-circuits to nil, matching the reference's
+    // `tuple_dig_step` (`normalise_index` nil -> Constant[nil]).
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(5)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(-1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("a".into())));
+    let (i, ty) = type_of_projection(b"v = [[1]].dig(0, 0)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+    let (i, ty) = type_of_projection(b"v = [{ a: \"s\" }].dig(0, :a)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("s".into())));
+    let (i, ty) = type_of_projection(b"v = [nil, \"a\"].dig(0, 1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    // A non-Integer key declines the shape fold.
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(:a)\n", "dig");
+    assert!(!matches!(i.get(ty), Type::Constant(Scalar::Str(_))));
+}
+
+#[test]
+fn hash_dig_union_key_folds_union_of_steps() {
+    let src = b"c = rand > 0.5\nk = c ? :a : :c\nv = { a: { b: \"s\" }, c: 1 }.dig(k)\n";
+    let ast = lower_src(src);
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let Type::Union(members) = i.get(ty) else {
+        panic!("expected Union, got {:?}", i.get(ty))
+    };
+    assert_eq!(members.len(), 2, "got {:?}", i.get(ty));
+    assert!(members.iter().any(|&m| matches!(i.get(m), Type::Constant(Scalar::Int(1)))));
+    assert!(members.iter().any(|&m| matches!(i.get(m), Type::HashShape(_, false))));
+}
+
+#[test]
+fn union_shape_multikey_dig_reads_each_member_chain() {
+    let src = b"c = rand > 0.5\nh = c ? { a: { b: \"s\" } } : { a: { b: 1 } }\nv = h.dig(:a, :b)\n";
+    let ast = lower_src(src);
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let s = i.intern(Type::Constant(Scalar::Str("s".into())));
+    let one = i.intern(Type::Constant(Scalar::Int(1)));
+    assert_eq!(
+        ty,
+        rigor_types::Algebra::union(&mut i, &[s, one]),
+        "multi-key union dig, got {:?}",
+        i.get(ty)
+    );
+
+    // A mixed hash/tuple union answers each member's chain and joins them.
+    let src = b"c = rand > 0.5\nx = c ? { a: { b: \"s\" } } : [[1]]\nv = x.dig(0, 1)\n";
+    let ast = lower_src(src);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil), "mixed union dig");
+}
+
+#[test]
 fn hash_projection_declines_on_dynamic_key() {
     // A non-literal key argument declines the fold (reference gates on a
     // value-pinned Constant key), so the RBS Hash tier answers.
