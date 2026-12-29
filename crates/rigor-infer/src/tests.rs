@@ -241,6 +241,9 @@ fn rbs_literal_return_translation_matches_reference() {
     // (`Integer | nil`), never `0?` (Hash routinely overrides `<=>`).
     assert_eq!(last_call_ty(b"Hash.new <=> 1\n"), "Class<1> | nil");
     assert_eq!(last_call_ty(b"String.new.empty?\n"), "bool");
+    // An optimistic `%a{implicitly-returns-nil}` carrier (`ARGV.first`) must
+    // widen the folded `nil?` constant back to `bool` (reference issue #1172).
+    assert_eq!(last_call_ty(b"ARGV.first.nil?\n"), "bool");
     assert_eq!(last_call_ty(b"Integer.sqrt(4).denominator\n"), "Constant[1]");
     assert_eq!(last_call_ty(b"Dir.chdir\n"), "Constant[0]");
     assert_eq!(last_call_ty(b"File.link(\"a\", \"b\")\n"), "Constant[0]");

@@ -1360,7 +1360,7 @@ impl<'i> Typer<'i> {
             // `method_return` slot carries class names only, so translate the
             // unanimous overload return shape here.
             if let Some(ty) = self.rbs_literal_return(class_name, method, false, false, interner) {
-                return ty;
+                return self.widen_optimistic_predicate_constant(recv_ty, method, ty, interner);
             }
             if args_plain_positional {
                 if let Some(overloads) = self.index.method_overloads(class_name, method) {
@@ -1608,9 +1608,12 @@ impl<'i> Typer<'i> {
                 arg_binding_permitted,
             ) {
                 return match answer {
-                    crate::source_index::RbsInstanceAnswer::Dynamic => self
-                        .rbs_literal_return(&src_name, method, false, false, interner)
-                        .unwrap_or_else(|| interner.untyped()),
+                    crate::source_index::RbsInstanceAnswer::Dynamic => {
+                        let ty = self
+                            .rbs_literal_return(&src_name, method, false, false, interner)
+                            .unwrap_or_else(|| interner.untyped());
+                        self.widen_optimistic_predicate_constant(recv_ty, method, ty, interner)
+                    }
                     crate::source_index::RbsInstanceAnswer::Return(ret) => {
                         self.intern_rbs_concrete_return(ret, interner)
                     }
@@ -2444,6 +2447,51 @@ impl<'i> Typer<'i> {
             }
         }
         agreed
+    }
+
+    /// Reference `ExpressionTyper#widen_optimistic_predicate_constant`
+    /// (issue #1172): a folded `true`/`false` nil-collapsing predicate answer
+    /// over an `%a{implicitly-returns-nil}` optimistic carrier is a bet, not a
+    /// proof, so widen it to the `true | false` union and keep both branches
+    /// live (`x = ARGV.first; x = nil if x.nil?; x.upcase` still fires
+    /// `call.possible-nil-receiver`). The carrier itself keeps its optimistic
+    /// nil-free type.
+    fn widen_optimistic_predicate_constant(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        ty: TypeId,
+        interner: &mut Interner,
+    ) -> TypeId {
+        if !matches!(method, "nil?" | "!")
+            || !matches!(interner.get(ty), Type::Constant(Scalar::Bool(_)))
+            || !Self::has_optimistic_nil_free(interner, recv_ty)
+        {
+            return ty;
+        }
+        let t = interner.intern(Type::Constant(Scalar::Bool(true)));
+        let f = interner.intern(Type::Constant(Scalar::Bool(false)));
+        rigor_types::Algebra::join(interner, t, f)
+    }
+
+    /// Whether `ty` carries the optimistic nil-free marker (directly or inside
+    /// a union/refinement carrier), the port's `OptimisticOrigin` mark.
+    fn has_optimistic_nil_free(interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Refined { refinement, .. }
+                if *refinement == RefinementId::OPTIMISTIC_NIL_FREE =>
+            {
+                true
+            }
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                Self::has_optimistic_nil_free(interner, *base)
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| Self::has_optimistic_nil_free(interner, m)),
+            Type::Dynamic(facet) => Self::has_optimistic_nil_free(interner, *facet),
+            _ => false,
+        }
     }
 
     /// Whether a translated return is a literal/constant carrier (or a union of
