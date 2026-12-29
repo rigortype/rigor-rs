@@ -1,0 +1,8 @@
+class Sink196
+  def io: (IO x) -> String
+  def file: (File x) -> String
+  def enum: (Enumerable[untyped] x) -> String
+  def int: (Integer x) -> String
+  def str: (String x) -> String
+  def del: (Delegator x) -> String
+end
