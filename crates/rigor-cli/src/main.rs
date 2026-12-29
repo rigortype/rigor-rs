@@ -475,7 +475,7 @@ fn emit_lens_lockfile_warnings(args: &[String]) -> Option<ExitCode> {
             config_path = Some(value.to_string());
         } else if arg == "--config" {
             i += 1;
-            let Some(value) = args.get(i) else { return None };
+            let value = args.get(i)?;
             config_path = Some(value.clone());
         } else if let Some(value) = arg.strip_prefix("--format=") {
             if !matches!(value, "text" | "json") {
@@ -484,7 +484,7 @@ fn emit_lens_lockfile_warnings(args: &[String]) -> Option<ExitCode> {
             format = value;
         } else if arg == "--format" {
             i += 1;
-            let Some(value) = args.get(i) else { return None };
+            let value = args.get(i)?;
             if !matches!(value.as_str(), "text" | "json") {
                 return None;
             }
@@ -494,7 +494,7 @@ fn emit_lens_lockfile_warnings(args: &[String]) -> Option<ExitCode> {
             workers = Some(n);
         } else if arg == "--workers" {
             i += 1;
-            let Some(value) = args.get(i) else { return None };
+            let value = args.get(i)?;
             let Ok(n) = value.parse::<i64>() else { return None };
             workers = Some(n);
         } else if let Some(value) = arg.strip_prefix("--claims=") {
@@ -504,7 +504,7 @@ fn emit_lens_lockfile_warnings(args: &[String]) -> Option<ExitCode> {
             claims = Some(value.to_string());
         } else if arg == "--claims" {
             i += 1;
-            let Some(value) = args.get(i) else { return None };
+            let value = args.get(i)?;
             claims = Some(value.clone());
         } else if arg.starts_with('-') {
             return None;
