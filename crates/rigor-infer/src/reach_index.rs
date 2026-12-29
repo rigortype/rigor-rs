@@ -960,8 +960,10 @@ impl ReachIndex {
     }
 
     /// Whether `site` is a self call whose method is a symbol member of the
-    /// unnamed `Struct.new` / `Data.define` that owns that `self`. `Object`
-    /// must not answer the name (`:to_s` shadows `Object#to_s`).
+    /// unnamed `Struct.new` / `Data.define` that owns that `self`. On the
+    /// instance, `Object` must not answer the name (`:to_s` shadows
+    /// `Object#to_s`). The class object still answers it; [`Typer::call_self`]
+    /// applies the sentinel only to an instance `self`.
     pub(crate) fn struct_member_shadows_object(&self, site: Span) -> bool {
         self.struct_member_sites.contains(&site)
     }

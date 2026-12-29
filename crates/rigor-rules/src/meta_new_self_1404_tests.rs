@@ -142,6 +142,31 @@ fn non_member_object_method_still_answers_on_struct() {
 }
 
 #[test]
+fn class_object_still_answers_a_member_name() {
+    // The member shadows Object only on the instance. The class object
+    // (block body and `def self.`) still answers Object#inspect.
+    for src in [
+        b"Struct.new(:inspect) do; self.inspect.bit_length; end".as_slice(),
+        b"Struct.new(:inspect) do; inspect.bit_length; end".as_slice(),
+        b"Struct.new(:inspect) do; def self.go; self.inspect.bit_length; end; end".as_slice(),
+        b"Struct.new(:inspect) do; def self.go; inspect.bit_length; end; end".as_slice(),
+        b"Data.define(:inspect) do; self.inspect.bit_length; end".as_slice(),
+        b"Data.define(:inspect) do; def self.go; self.inspect.bit_length; end; end".as_slice(),
+        b"class W; Struct.new(:inspect) do; self.inspect.bit_length; end; end".as_slice(),
+        b"Struct.new(:inspect, keyword_init: true) do; self.inspect.bit_length; end".as_slice(),
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.iter().any(|d| {
+                d.rule_id == CALL_UNDEFINED_METHOD
+                    && d.message.contains("undefined method `bit_length' for String")
+            }),
+            "class-object inspect must still answer String, got {diags:?} for {src:?}"
+        );
+    }
+}
+
+#[test]
 fn anonymous_meta_new_to_s_still_fires() {
     let src = b"Class.new(StandardError) do; def go; self.to_s.zork; end; end";
     let diags = run(src);
