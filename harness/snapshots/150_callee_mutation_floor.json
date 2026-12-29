@@ -10,13 +10,6 @@
     },
     {
       "rule": "flow.always-truthy-condition",
-      "line": 139,
-      "column": 16,
-      "severity": "warning",
-      "message": "condition is always truthy (the surrounding flow proves it folds to a constant)"
-    },
-    {
-      "rule": "flow.always-truthy-condition",
       "line": 145,
       "column": 16,
       "severity": "warning",

@@ -56,6 +56,10 @@ pub fn cmd_mcp(args: &[String]) -> ExitCode {
     const SWITCHES: &[Switch] = &[
         Switch::new("transport", &[("transport", false)], ArgStyle::Required, ValueKind::Raw, "--transport", "=NAME", &["Transport (default: stdio; only stdio is supported in v1)"]),
         Switch::new("config", &[("config", false)], ArgStyle::Required, ValueKind::Raw, "--config", "=PATH", &["Session-level default config path (individual tool calls may override)"]),
+        // Upstream #3425 (v0.4.9). The port's server has no Skills
+        // extension (ADR-0029: its MCP surface is its own design), so the
+        // switch is accepted and changes nothing.
+        Switch::new("no-skills", &[("no-skills", false)], ArgStyle::Flag, ValueKind::Raw, "--no-skills", "", &["Do not serve the bundled skills over the MCP Skills extension"]),
     ];
     const PARSER: OptParser = OptParser::new(USAGE, SWITCHES);
 
@@ -72,6 +76,7 @@ pub fn cmd_mcp(args: &[String]) -> ExitCode {
         match key {
             "transport" => transport = value.unwrap().as_str().to_string(),
             "config" => explicit_config = Some(value.unwrap().as_str().to_string()),
+            "no-skills" => {}
             _ => unreachable!("the switch table is closed"),
         }
     }

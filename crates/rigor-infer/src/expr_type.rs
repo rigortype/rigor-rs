@@ -53,6 +53,38 @@ pub(crate) fn scalar_to_shape_key(s: &Scalar) -> Option<ShapeKey> {
     })
 }
 
+/// Whether any `when` condition of `case` can shrink the subject on its
+/// falsey edge, so that the clauses together could exhaust it (upstream
+/// #3446, `Narrowing.case_when_types`). A String literal has no rule there
+/// (the clause is unread), a Regexp's falsey edge is `falsey_acc` unchanged,
+/// and a String range takes `CaseLiterals.class_fallback`, which keeps
+/// `falsey_acc` too: a `case` made only of those never exhausts its
+/// subject, whatever the subject is, and keeps its `nil` arm. Any other
+/// condition — a class, `nil` / `true` / `false`, an Integer or Symbol
+/// literal, an Integer range, or a form this does not recognise — counts as
+/// one that can (PR #1406 review, B-1).
+pub(crate) fn case_conditions_can_narrow(ast: &LoweredAst, case: NodeId) -> bool {
+    let Node::Case { branches, .. } = ast.get(case) else {
+        return true;
+    };
+    let string = |id: NodeId| {
+        matches!(ast.get(id), Node::StringLit { .. } | Node::InterpolatedString { .. })
+    };
+    let inert = |id: NodeId| match ast.get(id) {
+        Node::StringLit { .. } | Node::InterpolatedString { .. } | Node::RegexpLit { .. } => true,
+        Node::Range { left, right, .. } => {
+            (left.is_some() || right.is_some())
+                && left.is_none_or(string)
+                && right.is_none_or(string)
+        }
+        _ => false,
+    };
+    branches.iter().any(|&branch| match ast.get(branch) {
+        Node::When { conditions, .. } => conditions.iter().any(|&c| !inert(c)),
+        _ => true,
+    })
+}
+
 /// The [`Scalar`] a [`ShapeKey`] denotes — the inverse of [`scalar_to_shape_key`],
 /// used by `HashShape#invert` to turn an original key back into a `Constant`
 /// value. `None` for the `Other` fallback (never built from a literal), so a
@@ -984,6 +1016,7 @@ impl<'i> Typer<'i> {
             Node::Case { branches, else_body, .. } => {
                 let branch_ids = branches.clone();
                 let else_ids = else_body.clone();
+                let may_exhaust = self.case_may_exhaust_subject(ast, id);
                 let mut acc: Option<TypeId> = None;
                 for br in branch_ids {
                     let v = self.stmt_value_type(ast, br, env, interner);
@@ -993,6 +1026,14 @@ impl<'i> Typer<'i> {
                     });
                 }
                 let else_ty = if else_ids.is_empty() {
+                    if may_exhaust {
+                        // Upstream #3446: an exhaustive `case`/`when` has no
+                        // `nil` arm. This flat walk does not narrow the
+                        // subject, so it cannot tell; the whole value
+                        // declines (the Scope evaluator's `eval_case` is the
+                        // port of `exhausted_when_case?`).
+                        return interner.untyped();
+                    }
                     interner.intern(Type::Constant(Scalar::Nil))
                 } else {
                     self.branch_value_type(ast, &else_ids, env, interner)
@@ -1243,6 +1284,37 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// Whether a `case`/`when` with no `else` MAY have no "nothing matched"
+    /// path on the reference (upstream #3446, `exhausted_when_case?`): every
+    /// clause is a `when`, and the subject is one `case_subject_slot` reads
+    /// — a local, instance, class or global variable (or a write of one) or
+    /// a constant. Any other subject (`case obj.kind`) has no slot to read
+    /// `Bot` from and keeps its `nil` arm. The legacy flat walks do not
+    /// narrow the subject — and the port's subject type may be wider than
+    /// the reference's — so they decline the `nil` arm on this answer
+    /// instead of deciding it.
+    pub(crate) fn case_may_exhaust_subject(&self, ast: &LoweredAst, case: NodeId) -> bool {
+        let Node::Case { predicate: Some(subject), branches, else_body, .. } = ast.get(case) else {
+            return false;
+        };
+        if !else_body.is_empty()
+            || branches.is_empty()
+            || !branches.iter().all(|&b| matches!(ast.get(b), Node::When { .. }))
+            || !case_conditions_can_narrow(ast, case)
+        {
+            return false;
+        }
+        matches!(
+            ast.get(*subject),
+            Node::LocalVariableRead { .. }
+                | Node::LocalVariableWrite { .. }
+                | Node::VariableRead { .. }
+                | Node::VariableWrite { .. }
+                | Node::InstanceVariableWrite { .. }
+                | Node::ConstantRead { .. }
+        )
+    }
+
     /// rigor-rs#770 — the `recv[k]` read on a verbatim-carrier UNION
     /// (`{a:1} | [1]` `h[0]`). Answers the per-member element envelope the
     /// reference's `dispatch_union` produces: each member erases to
@@ -1307,8 +1379,15 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
+        let shape_read = self.shape_key_read("[]", &[arg], ast, env, interner);
         let mut parts = Vec::with_capacity(members.len());
         for &m in &members {
+            if shape_read {
+                if let Some(ty) = self.shape_member_read("[]", &[arg], m, ast, env, interner) {
+                    parts.push(ty);
+                    continue;
+                }
+            }
             parts.push(self.union_index_read_member(
                 ast,
                 arg,
@@ -1319,6 +1398,140 @@ impl<'i> Typer<'i> {
             )?);
         }
         Some(self.union_members(parts, interner))
+    }
+
+    /// `RbsDispatch.shape_key_read?` (upstream #3328 / #3320): the union
+    /// read whose `Tuple` / `HashShape` members are each offered to the
+    /// shape tier before their `Hash[K, V]` / `Array[E]` projection. The key
+    /// position — the first argument of `[]` / `fetch` — must be a
+    /// value-pinned `Constant` or a union of them; `first` / `last` always
+    /// qualify. Upstream's third arm, `dig` with every argument literal, is
+    /// asked as `[]` by `union_element_read`'s one-key `dig`.
+    fn shape_key_read(
+        &self,
+        method: &str,
+        args: &[NodeId],
+        ast: &LoweredAst,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> bool {
+        match method {
+            "first" | "last" => true,
+            "[]" | "fetch" => {
+                let Some(&first) = args.first() else {
+                    return false;
+                };
+                let arg_ty = self.type_of(ast, first, env, interner);
+                match interner.get(arg_ty) {
+                    Type::Constant(_) => true,
+                    Type::Union(members) => members
+                        .iter()
+                        .all(|&m| matches!(interner.get(m), Type::Constant(_))),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `RbsDispatch.shape_member_read` (upstream #3328): one union member's
+    /// own `ShapeDispatch` answer on a literal key read — what that member
+    /// answers as the lone receiver. `None` when the member is not a shape
+    /// carrier or the shape tier declines; the caller then keeps the
+    /// member's erased projection answer.
+    ///
+    /// - `Tuple`: `first` / `last` (no argument) read the end element
+    ///   (`Constant[nil]` when empty); `[]` / `fetch` with one in-bounds
+    ///   `Constant` Integer read that slot (`tuple_single_index`). An
+    ///   out-of-range or non-Integer key declines.
+    /// - `HashShape` (`[]` / `fetch` only — `first` / `last` are not key
+    ///   reads there): `hash_lookup` over `hash_dig_step`. Literal keys the
+    ///   shape all declares (or a single literal key) answer the union of
+    ///   their `static_key_step`s; any other key on a closed non-empty shape
+    ///   answers every value plus `nil`; an open or empty shape declines.
+    ///   `fetch` additionally declines unless every key is literal and none
+    ///   can miss.
+    fn shape_member_read(
+        &self,
+        method: &str,
+        args: &[NodeId],
+        member: TypeId,
+        ast: &LoweredAst,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        match interner.get(member).clone() {
+            Type::Tuple(elems) => match (method, args.len()) {
+                ("first", 0) => Some(
+                    elems
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| interner.intern(Type::Constant(Scalar::Nil))),
+                ),
+                ("last", 0) => Some(
+                    elems
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| interner.intern(Type::Constant(Scalar::Nil))),
+                ),
+                ("[]" | "fetch", 1) => {
+                    let idx_ty = self.type_of(ast, args[0], env, interner);
+                    let Type::Constant(Scalar::Int(i)) = interner.get(idx_ty) else {
+                        return None;
+                    };
+                    let (i, len) = (*i, elems.len() as i64);
+                    let real = if i < 0 { len + i } else { i };
+                    (0..len).contains(&real).then(|| elems[real as usize])
+                }
+                _ => None,
+            },
+            Type::HashShape(members, open) if matches!(method, "[]" | "fetch") && args.len() == 1 => {
+                let arg_ty = self.type_of(ast, args[0], env, interner);
+                // `literal_keys`: one per `Constant`, one per member of a
+                // union of them — `None` when any is not a shape key.
+                let arg_members: Vec<TypeId> = match interner.get(arg_ty) {
+                    Type::Union(ms) => ms.clone(),
+                    _ => vec![arg_ty],
+                };
+                let keys: Option<Vec<ShapeKey>> = arg_members
+                    .iter()
+                    .map(|&m| match interner.get(m) {
+                        Type::Constant(s) => scalar_to_shape_key(s),
+                        _ => None,
+                    })
+                    .collect();
+                let declared = |key: &ShapeKey| members.iter().any(|m| &m.key == key);
+                let step = match &keys {
+                    Some(keys) if keys.len() == 1 || keys.iter().all(declared) => {
+                        let steps: Vec<TypeId> = keys
+                            .iter()
+                            .map(|key| self.hash_read_step(&members, open, key, interner))
+                            .collect();
+                        self.union_members(steps, interner)
+                    }
+                    _ if open || members.is_empty() => return None,
+                    _ => {
+                        let mut values: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                        values.push(interner.intern(Type::Constant(Scalar::Nil)));
+                        self.union_members(values, interner)
+                    }
+                };
+                if method == "fetch" {
+                    let keys = keys?;
+                    let can_miss = keys.iter().any(|key| {
+                        match members.iter().find(|m| &m.key == key) {
+                            Some(m) => m.optional,
+                            None => !open,
+                        }
+                    });
+                    if can_miss {
+                        return None;
+                    }
+                }
+                Some(step)
+            }
+            _ => None,
+        }
     }
 
     /// One union member's `[]` answer. A value-pinned String member keeps
@@ -1516,6 +1729,40 @@ impl<'i> Typer<'i> {
             return Some(rigor_types::Algebra::join(interner, t, f));
         }
 
+        // Upstream #3328 — `dig` with one literal key: every member must be
+        // a shape that answers the step itself (`tuple_dig_step` /
+        // `hash_dig_step`; an out-of-range Tuple index is `Constant[nil]`).
+        // A member left to the projection answers `Array#dig` / `Hash#dig`'s
+        // `untyped`, which makes the whole read `Dynamic` — the decline.
+        // Longer chains decline too (the port does not chain per member).
+        if method == "dig" && args.len() == 1 {
+            if !self.shape_key_read("[]", args, ast, env, interner) {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(members.len());
+            for &m in &members {
+                let part = match interner.get(m).clone() {
+                    Type::Tuple(elems) => {
+                        let idx_ty = self.type_of(ast, args[0], env, interner);
+                        let Type::Constant(Scalar::Int(i)) = interner.get(idx_ty) else {
+                            return None;
+                        };
+                        let (i, len) = (*i, elems.len() as i64);
+                        let real = if i < 0 { len + i } else { i };
+                        if (0..len).contains(&real) {
+                            elems[real as usize]
+                        } else {
+                            interner.intern(Type::Constant(Scalar::Nil))
+                        }
+                    }
+                    Type::HashShape(..) => self.shape_member_read("[]", args, m, ast, env, interner)?,
+                    _ => return None,
+                };
+                parts.push(part);
+            }
+            return Some(self.union_members(parts, interner));
+        }
+
         let array_only = match (method, args.len()) {
             ("first" | "last" | "sample" | "min" | "max", 0) | ("at" | "slice", 1) => true,
             ("fetch", 1 | 2) => false,
@@ -1534,8 +1781,17 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
+        // Upstream #3328: on a literal key read each shape member answers
+        // for itself first; the erased projection is the fallback.
+        let shape_read = self.shape_key_read(method, args, ast, env, interner);
         let mut parts = Vec::with_capacity(members.len() + 1);
         for &m in &members {
+            if shape_read {
+                if let Some(ty) = self.shape_member_read(method, args, m, ast, env, interner) {
+                    parts.push(ty);
+                    continue;
+                }
+            }
             parts.push(self.index_read_member_envelope(method, m, interner)?);
         }
         if method == "fetch" && args.len() == 2 {
