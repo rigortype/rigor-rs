@@ -719,17 +719,27 @@ pub(crate) fn duplicate_hash_key_diagnostics(
 // flow.return-in-ensure (v0.3.0) — reference `ReturnInEnsureCollector`
 // ---------------------------------------------------------------------------
 
-/// Receiver-less calls whose attached BLOCK opens a new return frame: a `return`
-/// inside their block exits the lambda / defined method, not the method whose
-/// `ensure` is scanned. `proc` is deliberately ABSENT — `return` inside a `Proc`
-/// block returns from the enclosing method, so it stays in scope. Reference
-/// `FRAME_BARRIER_CALL_NAMES`.
-const FRAME_BARRIER_CALL_NAMES: &[&str] = &["lambda", "define_method"];
+/// Calls whose attached BLOCK opens a new return frame: a `return` inside their
+/// block exits the lambda, not the method whose `ensure` is scanned. `proc` is
+/// deliberately ABSENT — `return` inside a `Proc` block returns from the
+/// enclosing method, so it stays in scope. Reference `FRAME_BARRIER_CALL_NAMES`.
+const FRAME_BARRIER_CALL_NAMES: &[&str] = &["lambda"];
 
-/// The reflective spellings that reach `define_method` by a literal name
-/// (`send(:define_method, :w) { … }`), on any receiver (upstream #3477,
-/// reference `REFLECTIVE_SEND_CALL_NAMES`). A computed name is not read.
+/// Calls that define a method whose body is the attached block, with any
+/// receiver (`self.class.define_method(:w) { … }` and `define_singleton_method`
+/// receiver-less or on one), opening the defined method's frame exactly as the
+/// receiver-less spelling does. Reference `METHOD_DEFINING_CALL_NAMES`.
+const METHOD_DEFINING_CALL_NAMES: &[&str] = &["define_method", "define_singleton_method"];
+
+/// The reflective spellings that reach a method-defining call by a literal
+/// Symbol or String name (`send(:define_method, :w) { … }`), on any receiver.
+/// Reference `REFLECTIVE_SEND_CALL_NAMES`. A computed name is not read.
 const REFLECTIVE_SEND_CALL_NAMES: &[&str] = &["send", "__send__", "public_send"];
+
+/// The reflective spellings that reach the private `Kernel#lambda` by a literal
+/// Symbol or String name, on any receiver (`public_send` cannot reach a private
+/// method and stays out). Reference `LAMBDA_SEND_CALL_NAMES`.
+const LAMBDA_SEND_CALL_NAMES: &[&str] = &["send", "__send__"];
 
 /// Emit `flow.return-in-ensure` for every explicit `return` lexically inside an
 /// `ensure` clause body. Dispatches on every `BeginRescue` carrying a non-empty
@@ -796,29 +806,19 @@ fn gather_returns_in_ensure(
                 }
             }
         }
-        // A receiver-less `lambda`/`define_method` call with a block is a barrier:
-        // its receiver + args stay in the current frame (and are descended), only
-        // the block opens a new one. Every other call (incl. `proc`, plain blocks)
-        // is fully descended.
+        // A `lambda` or method-defining call with a block is a barrier: its
+        // receiver + args stay in the current frame (and are descended), only
+        // the block opens a new one. Every other call (incl. `proc`, plain
+        // blocks) is fully descended.
         Node::Call { receiver, method, args, block_body, block_span, .. } => {
-            // `reflective_define_method_call?`: the first argument is a
-            // literal Symbol or String naming `define_method`.
-            let reflective = REFLECTIVE_SEND_CALL_NAMES.contains(&method.as_str())
-                && args.first().is_some_and(|&first| {
-                    matches!(
-                        ast.get(first),
-                        Node::SymbolLit { value, .. } | Node::StringLit { value, .. }
-                            if value == "define_method"
-                    )
-                });
             // `frame_barrier_call?` wants a literal block
             // (`call_node.block.is_a?(Prism::BlockNode)`): a block-pass
             // argument (`&(proc { return 1 })`) is no barrier, and its
             // `return` is reported (PR #1406 review, B3).
             let is_barrier = block_span.is_some()
                 && !block_body.is_empty()
-                && ((receiver.is_none() && FRAME_BARRIER_CALL_NAMES.contains(&method.as_str()))
-                    || reflective);
+                && (method_defining_call(ast, method, args)
+                    || lambda_call(ast, *receiver, method, args));
             if let Some(r) = receiver {
                 gather_returns_in_ensure(ast, *r, key_span, out);
             }
@@ -837,6 +837,65 @@ fn gather_returns_in_ensure(
             }
         }
     }
+}
+
+/// The literal Symbol or String name a node spells, or `None` for any other
+/// node (including interpolated / splat / computed forms). Mirrors the
+/// reference `Source::Literals.symbol_or_string` over the port's literal nodes.
+fn literal_symbol_or_string_name<'a>(ast: &'a LoweredAst, id: NodeId) -> Option<&'a str> {
+    match ast.get(id) {
+        Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// `method_defining_call?`: a direct method-defining call (any receiver), or
+/// `send` / `__send__` / `public_send` whose first argument is a literal
+/// Symbol or String naming one (any receiver). A computed name is not read.
+fn method_defining_call(ast: &LoweredAst, method: &str, args: &[NodeId]) -> bool {
+    if METHOD_DEFINING_CALL_NAMES.contains(&method) {
+        return true;
+    }
+    if !REFLECTIVE_SEND_CALL_NAMES.contains(&method) {
+        return false;
+    }
+    args.first()
+        .and_then(|&first| literal_symbol_or_string_name(ast, first))
+        .is_some_and(|name| METHOD_DEFINING_CALL_NAMES.contains(&name))
+}
+
+/// `lambda_call?`: receiver-less `lambda`, the explicit-`self` spelling, and
+/// the `Kernel` constant spellings (`Kernel.lambda`, `::Kernel.lambda`,
+/// `Kernel::lambda`, `Object::Kernel.lambda`) reach `Kernel#lambda` directly;
+/// `send` / `__send__` naming `lambda` literally reach it on any receiver
+/// (`public_send` cannot reach a private method). A computed name is not read.
+fn lambda_call(ast: &LoweredAst, receiver: Option<NodeId>, method: &str, args: &[NodeId]) -> bool {
+    if FRAME_BARRIER_CALL_NAMES.contains(&method)
+        && (receiver.is_none()
+            || receiver.is_some_and(|r| {
+                matches!(ast.get(r), Node::SelfExpr { .. }) || kernel_receiver(ast, r)
+            }))
+    {
+        return true;
+    }
+    if !LAMBDA_SEND_CALL_NAMES.contains(&method) {
+        return false;
+    }
+    args.first()
+        .and_then(|&first| literal_symbol_or_string_name(ast, first))
+        .is_some_and(|name| FRAME_BARRIER_CALL_NAMES.contains(&name))
+}
+
+/// `kernel_receiver?`: a `ConstantReadNode` or `ConstantPathNode` named
+/// `Kernel` (the reference accepts any ConstantPathNode whose final segment is
+/// `Kernel`, regardless of parent). The port lowers both node kinds to
+/// `Node::ConstantRead` with a lenient dotted name, so the final segment is the
+/// text after the last `::`.
+fn kernel_receiver(ast: &LoweredAst, id: NodeId) -> bool {
+    matches!(
+        ast.get(id),
+        Node::ConstantRead { name, .. } if name.rsplit("::").next() == Some("Kernel")
+    )
 }
 
 /// The child node ids of a node (for the generic descent in the return-in-ensure
