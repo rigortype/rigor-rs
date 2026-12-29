@@ -5248,12 +5248,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if overloads.is_empty() {
             return Vec::new();
         }
-        let keyword_names: Vec<&str> = param_shape
-            .keywords
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let accepts_keywords = !keyword_names.is_empty();
+        let accepts_keywords = !param_shape.keywords.is_empty();
         let mut bindings: Vec<(String, TypeId)> = Vec::new();
         let mut slot_type = |slot_kind: DefSlotKind,
                              slot_name: &str,
@@ -5263,22 +5258,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             for ov in &overloads {
                 let declared = match slot_kind {
                     DefSlotKind::RequiredPositional | DefSlotKind::OptionalPositional => {
+                        let position = match slot_kind {
+                            DefSlotKind::RequiredPositional => slot_index,
+                            DefSlotKind::OptionalPositional => param_shape.required + slot_index,
+                            DefSlotKind::Keyword => unreachable!(),
+                        };
                         if !accepts_keywords
                             && (!ov.required_keywords.is_empty()
                                 || !ov.optional_keywords.is_empty()
                                 || ov.rest_keyword.is_some())
-                            && slot_index >= ov.required_positionals.len()
+                            && position >= ov.required_positionals.len()
                         {
                             return None;
                         }
                         if ov.has_trailing_positionals {
                             return None;
                         }
-                        let position = match slot_kind {
-                            DefSlotKind::RequiredPositional => slot_index,
-                            DefSlotKind::OptionalPositional => param_shape.required + slot_index,
-                            DefSlotKind::Keyword => unreachable!(),
-                        };
                         let required = ov.required_positionals.len();
                         if position < required {
                             SlotDeclared::Type(ov.required_positionals[position].clone())
@@ -8032,6 +8027,7 @@ mod tests {
             unevaluated_operand: 0,
             skip_chain_kill_for: None,
             chain_receiver_operand: None,
+            in_singleton_class: false,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
