@@ -256,9 +256,25 @@ impl Parsed {
 /// list — searched after the command's own table.
 const OFFICIOUS: &[&str] = &["help", "*-completion-bash", "*-completion-zsh", "version"];
 
+/// The process arguments as text, `$0` first — never a panic (ADR-0016).
+/// `std::env::args()` panics on an argument that is not valid Unicode
+/// (`rigor check $'\xff.rb'` exited 101). Upstream #3483's `CLI#argv_text`
+/// reads a UTF-8-valid argument as UTF-8 and keeps any other as bytes; the
+/// port's option parser and path handling are `String`-typed, so an invalid
+/// argument is read lossily here (each bad sequence is U+FFFD). The exit
+/// codes then follow the reference (a missing file, `invalid argument:`);
+/// the echoed name differs by those bytes, and a file whose name is not
+/// UTF-8 is not found (rigor-rs follow-up to #3483).
+pub fn argv_text() -> Vec<String> {
+    std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// `program_name` — `File.basename($0)` without an extension.
 fn program_name() -> String {
-    std::env::args()
+    argv_text()
+        .into_iter()
         .next()
         .and_then(|a| {
             std::path::Path::new(&a).file_stem().map(|s| s.to_string_lossy().into_owned())

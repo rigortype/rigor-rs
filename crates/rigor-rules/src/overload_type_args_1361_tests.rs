@@ -83,8 +83,13 @@ end
         "generic type-argument rows must stay silent: {diags:?}"
     );
 
-    // Controls: an overload that still fits (Integer range, String member,
-    // truthy return in the c.succ shape) keeps firing.
+    // Controls: an overload that still fits keeps firing. A strict
+    // `(Range[Integer]) -> nil` is the nil constant (the reference's
+    // `translate_nil`), so `m_range(1..2)` folds and the oracle emits ATC on
+    // that ternary as well as the undefined-method. Isolated, `m_union("s")`
+    // does the same; in this combined file the port drops the second ATC
+    // (a declined flow snapshot after the first fold). That warning is a
+    // coverage loss, not asserted here.
     let ctrl_src = b"class Box; end
 x0 = Foo.new.m_range(1..2) ? \"s\" : 1
 x0.upcase
@@ -112,6 +117,12 @@ c.succ
                 CALL_POSSIBLE_NIL_RECEIVER,
                 8,
                 "possible nil receiver: `succ' is undefined on NilClass".to_string()
+            ),
+            (
+                FLOW_ALWAYS_TRUTHY_CONDITION,
+                2,
+                "condition is always falsey (the surrounding flow proves it folds to a constant)"
+                    .to_string()
             ),
         ],
         "controls must still fire: {diags:?}"
@@ -162,9 +173,12 @@ end
         call("m_range", "Range", range(Scalar::Float(1.0), Scalar::Float(2.0))),
         Some(RbsConcreteReturn::Truthy)
     );
+    // A strict `-> nil` is the nil constant, not a falsey marker: the
+    // oracle folds `m_range(1..2)` (`flow.always-truthy-condition`). The
+    // marker would take the false branch without folding.
     assert_eq!(
         call("m_range", "Range", range(Scalar::Int(1), Scalar::Int(2))),
-        Some(RbsConcreteReturn::Falsey)
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
     );
     assert_eq!(
         call("m_enum", "Range", range(Scalar::Str("a".into()), Scalar::Str("b".into()))),
@@ -172,7 +186,7 @@ end
     );
     assert_eq!(
         call("m_enum", "Range", range(Scalar::Int(1), Scalar::Int(2))),
-        Some(RbsConcreteReturn::Falsey)
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
     );
     let int = RbsConstantShape::ClassInstance("Integer", Vec::new());
     let string = RbsConstantShape::ClassInstance("String", Vec::new());
@@ -190,7 +204,10 @@ end
         "Array",
         vec![RbsConstantShape::ClassInstance("Array", Vec::new())],
     );
-    assert_eq!(call("m_nested", "Array", nested_int), Some(RbsConcreteReturn::Falsey));
+    assert_eq!(
+        call("m_nested", "Array", nested_int),
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
+    );
     assert_eq!(
         call("m_nested", "Array", nested_string),
         Some(RbsConcreteReturn::Truthy)
@@ -203,7 +220,10 @@ end
     // already cloned them.
     assert_eq!(call("m_box", "Box", box_raw), None);
     assert_eq!(call("m_box", "Box", box_string), Some(RbsConcreteReturn::Truthy));
-    assert_eq!(call("m_box", "Box", box_int), Some(RbsConcreteReturn::Falsey));
+    assert_eq!(
+        call("m_box", "Box", box_int),
+        Some(RbsConcreteReturn::Literal(Scalar::Nil))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -654,4 +674,120 @@ c9.succ
     assert!(possible
         .iter()
         .all(|(_, message)| message == "possible nil receiver: `succ' is undefined on NilClass"));
+}
+
+/// rigor-rs#1391 finding 4: type arguments of a project-`sig/` instance
+/// return survive into overload selection. `Mk#bs: () -> Box[String]` is not
+/// a raw `Box`, so `Foo#b2` / `Foo.b2` pick one overload instead of joining
+/// both. A raw `Box` (`Box.new`, `Mk#raw`) must still join.
+#[test]
+fn overload_return_type_args_1391_finding_4() {
+    let rbs = "\
+class Box[T]
+  def initialize: (T) -> void
+end
+class Mk
+  def bs: () -> Box[String]
+  def bi: () -> Box[Integer]
+  def raw: () -> Box
+end
+class Foo
+  def b2: (Box[Integer]) -> nil | (Box[String]) -> Integer
+  def self.b2: (Box[Integer]) -> nil | (Box[String]) -> Integer
+  def u: (Range[Integer]) -> nil | (untyped) -> Integer
+  def m_range: (Range[Integer]) -> nil | (Range[Float]) -> Integer
+end
+";
+    let atc = "condition is always falsey (the surrounding flow proves it folds to a constant)";
+    let pnr = "possible nil receiver: `succ' is undefined on NilClass";
+    let um = "undefined method `upcase' for 1";
+
+    let check = |label: &str, src: &[u8], expected: Vec<(&str, usize, String)>| {
+        let diags = run_with_project_sig(label, rbs, src);
+        assert_eq!(rows(&diags, src), expected, "{label}: {diags:?}");
+    };
+
+    check(
+        "1391-f4-inst-bs-silent",
+        b"c = nil; c = 1 if Foo.new.b2(Mk.new.bs); c.succ\n",
+        vec![],
+    );
+    check(
+        "1391-f4-inst-bi-atc",
+        b"c = 1; c = nil if Foo.new.b2(Mk.new.bi); c.succ\n",
+        vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 1, atc.to_string())],
+    );
+    check(
+        "1391-f4-inst-bi-um",
+        b"x = Foo.new.b2(Mk.new.bi) ? \"s\" : 1; x.upcase\n",
+        vec![
+            (CALL_UNDEFINED_METHOD, 1, um.to_string()),
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1, atc.to_string()),
+        ],
+    );
+    check(
+        "1391-f4-inst-bs-um-silent",
+        b"x = Foo.new.b2(Mk.new.bs) ? \"s\" : 1; x.upcase\n",
+        vec![],
+    );
+    check(
+        "1391-f4-cls-bs-silent",
+        b"c = nil; c = 1 if Foo.b2(Mk.new.bs); c.succ\n",
+        vec![],
+    );
+    check(
+        "1391-f4-cls-bi-atc",
+        b"c = 1; c = nil if Foo.b2(Mk.new.bi); c.succ\n",
+        vec![(FLOW_ALWAYS_TRUTHY_CONDITION, 1, atc.to_string())],
+    );
+    check(
+        "1391-f4-cls-bi-um",
+        b"x = Foo.b2(Mk.new.bi) ? \"s\" : 1; x.upcase\n",
+        vec![
+            (CALL_UNDEFINED_METHOD, 1, um.to_string()),
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1, atc.to_string()),
+        ],
+    );
+    check(
+        "1391-f4-ctrl-box-new",
+        b"c = nil; c = 1 if Foo.new.b2(Box.new(\"s\")); c.succ\n",
+        vec![(CALL_POSSIBLE_NIL_RECEIVER, 1, pnr.to_string())],
+    );
+    check(
+        "1391-f4-ctrl-raw",
+        b"c = 1; c = nil if Foo.new.b2(Mk.new.raw); c.succ\n",
+        vec![(CALL_POSSIBLE_NIL_RECEIVER, 1, pnr.to_string())],
+    );
+    check(
+        "1391-f4-ctrl-u",
+        b"x = Foo.new.u(1.0..2.0) ? \"s\" : 1; x.upcase\n",
+        vec![
+            (CALL_UNDEFINED_METHOD, 1, um.to_string()),
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1, atc.to_string()),
+        ],
+    );
+    check(
+        "1391-f4-ctrl-m-range",
+        b"x = Foo.new.m_range(1..2) ? \"s\" : 1; x.upcase\n",
+        vec![
+            (CALL_UNDEFINED_METHOD, 1, um.to_string()),
+            (FLOW_ALWAYS_TRUTHY_CONDITION, 1, atc.to_string()),
+        ],
+    );
+
+    // A nilable generic return must keep the flat slot's decline.
+    let nilable = "\
+class Box[T]
+end
+class Mk
+  def opt: () -> Box[String]?
+end
+";
+    let src = b"c = nil; c = 1 if Mk.new.opt; c.succ\n";
+    let diags = run_with_project_sig("1391-f4-nilable", nilable, src);
+    assert_eq!(
+        rows(&diags, src),
+        vec![(CALL_POSSIBLE_NIL_RECEIVER, 1, pnr.to_string())],
+        "nilable generic return must not fold: {diags:?}"
+    );
 }
