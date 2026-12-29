@@ -153,9 +153,9 @@ fn needs_analysis_pool(args: &[CliText]) -> bool {
 }
 
 /// `CLI#run` + `CLI#dispatch` over the full argv (`help <command>` re-enters
-/// with `[command, "--help"]`). `check` keeps the byte-preserving argv; the
-/// other subcommands still consume lossy `String` argv (out of scope for the
-/// upstream #3483 path port).
+/// with `[command, "--help"]`). `check`, `help`, and the unknown-command path
+/// keep the byte-preserving argv; the other subcommands still consume lossy
+/// `String` argv (recorded as out of scope for #1453).
 fn dispatch(args: &[CliText]) -> ExitCode {
     let lossy: Vec<String> = args.iter().map(|a| a.as_str().to_string()).collect();
     match args.first().map(CliText::as_str) {
@@ -165,7 +165,7 @@ fn dispatch(args: &[CliText]) -> ExitCode {
             print!("{TOP_HELP}");
             ExitCode::SUCCESS
         }
-        Some("help") => cmd_help(&lossy[1..]),
+        Some("help") => cmd_help(&args[1..]),
         // `version` / `-v` / `--version` — print `rigor <version>` and exit 0
         // (`rigor #{Rigor::VERSION}` upstream); `-h`/`--help` anywhere after
         // it prints `Usage: rigor version` instead (v0.4.7 `run_version`).
@@ -236,14 +236,22 @@ fn dispatch(args: &[CliText]) -> ExitCode {
             ExitCode::from(2)
         }
         // `CLI#dispatch`'s unknown-command path: the message and the full help
-        // text on STDERR, exit 64 (`EXIT_USAGE`).
+        // text on STDERR, exit 64 (`EXIT_USAGE`). The command token is echoed
+        // as raw argv bytes (upstream #3483: `argv_text` keeps a non-UTF-8
+        // command as binary; `"Unknown command: #{command}"` interpolates it
+        // verbatim). DidYouMean runs over the lossy view, which gives the same
+        // match for the measured raw-byte rows (`chec\xff` → `check`).
         Some(other) => {
-            eprintln!("Unknown command: {other}");
+            let other_cli = args.first().expect("matched Some");
+            let mut out = RawText::from_str("Unknown command: ");
+            out.push_cli(other_cli);
+            out.push_str("\n");
             // v0.4.7 (#2512): the nearest catalogue name, when there is one.
             if let Some(nearest) = optparse::spell_checker_correct(CATALOGUE_NAMES, other).first() {
-                eprintln!("Did you mean `rigor {nearest}`?");
+                out.push_str(&format!("Did you mean `rigor {nearest}`?\n"));
             }
-            eprint!("{TOP_HELP}");
+            out.push_str(TOP_HELP);
+            out.write_stderr();
             ExitCode::from(64)
         }
     }
@@ -276,21 +284,21 @@ const HELP_PARSER: optparse::OptParser = optparse::OptParser::new(
 /// `order!` (the asked-about command's flags are never parsed here);
 /// `help <command>` behaves as `rigor <command> --help`; a second word, or an
 /// unknown command, is a usage error (exit 64).
-fn cmd_help(args: &[String]) -> ExitCode {
+fn cmd_help(args: &[CliText]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{TOP_HELP}");
         return ExitCode::SUCCESS;
     }
-    let items = match HELP_PARSER.parse_order(args).items_or_exit() {
+    let items = match HELP_PARSER.parse_order_cli(args).items_or_exit() {
         Ok(items) => items,
         Err(code) => return code,
     };
     let mut json = false;
-    let mut topics: Vec<&str> = Vec::new();
+    let mut topics: Vec<&CliText> = Vec::new();
     for item in &items {
         match item {
             Item::Opt { key: "format", value: Some(v), .. } => json = v.as_str() == "json",
-            Item::Positional(p) => topics.push(p.as_str()),
+            Item::Positional(p) => topics.push(p),
             _ => {}
         }
     }
@@ -308,12 +316,19 @@ fn cmd_help(args: &[String]) -> ExitCode {
         print!("{TOP_HELP}");
         return ExitCode::SUCCESS;
     };
-    let extra: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-')).collect();
+    let extra: Vec<&CliText> = rest.iter().copied().filter(|w| !w.starts_with('-')).collect();
     if !extra.is_empty() {
-        eprintln!("rigor help takes one command, got: {topic} {}", extra.join(" "));
+        let mut out = RawText::from_str("rigor help takes one command, got: ");
+        out.push_cli(topic);
+        for w in extra {
+            out.push_str(" ");
+            out.push_cli(w);
+        }
+        out.push_str("\n");
+        out.write_stderr();
         return ExitCode::from(64);
     }
-    match topic {
+    match topic.as_str() {
         "help" => {
             print!("{}", HELP_PARSER.help());
             ExitCode::SUCCESS
@@ -326,9 +341,12 @@ fn cmd_help(args: &[String]) -> ExitCode {
             let argv = vec![CliText::from_str(t), CliText::from_str("--help")];
             dispatch(&argv)
         }
-        other => {
-            eprintln!("Unknown command: {other}");
-            eprint!("{TOP_HELP}");
+        _ => {
+            let mut out = RawText::from_str("Unknown command: ");
+            out.push_cli(topic);
+            out.push_str("\n");
+            out.push_str(TOP_HELP);
+            out.write_stderr();
             ExitCode::from(64)
         }
     }
@@ -931,7 +949,7 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
     // only the exact members of the switch's list reach here.
     let mut format = String::from("text");
     let mut files: Vec<CliText> = Vec::new();
-    let mut explicit_config: Option<String> = None;
+    let mut explicit_config: Option<CliText> = None;
     // ADR-22 baseline resolution (mirrors the reference's precedence in
     // `apply_baseline_filter`): `--no-baseline` (Off) > `--baseline PATH`
     // (Path) > `.rigor.yml`'s `baseline:` (Unset → config).
@@ -948,13 +966,13 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
     let mut bleeding_edge_cli: Option<config::BleedingEdgeSelector> = None;
     // Issue #812 — `--fail-on=SEVERITY` (`:error` default). Stored raw;
     // `valid_fail_on_option?` validates it post-parse, before config load.
-    let mut fail_on: Option<String> = None;
+    let mut fail_on: Option<CliText> = None;
     // ADR-51 WD7 — `--no-ci-detect` (the reference default is on).
     let mut ci_detect = true;
     // Editor mode (reference-only): collected for the upstream pairing check,
     // then rejected — the port has no buffer-binding path.
-    let mut tmp_file: Option<String> = None;
-    let mut instead_of: Option<String> = None;
+    let mut tmp_file: Option<CliText> = None;
+    let mut instead_of: Option<CliText> = None;
     // Whether `--workers` was given — the env-var fallback's gate.
     let mut workers_cli = false;
     // `--stats` (the default) / `--no-stats` — whether the run-stats summary
@@ -984,9 +1002,11 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
                 // no-op — but its presence suppresses the
                 // `RIGOR_RACTOR_WORKERS` read (`resolve_workers`: flag wins).
                 "workers" => workers_cli = true,
-                "tmp-file" => tmp_file = Some(value.as_ref().unwrap().as_str().to_string()),
+                "tmp-file" => {
+                    tmp_file = Some(value.as_ref().unwrap().as_cli_text().unwrap().clone())
+                }
                 "instead-of" => {
-                    instead_of = Some(value.as_ref().unwrap().as_str().to_string())
+                    instead_of = Some(value.as_ref().unwrap().as_cli_text().unwrap().clone())
                 }
                 "baseline" => {
                     baseline_arg = BaselineArg::Path(value.as_ref().unwrap().as_str().to_string())
@@ -994,7 +1014,7 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
                 "no-baseline" => baseline_arg = BaselineArg::Off,
                 "baseline-strict" => baseline_strict = true,
                 "fail-on" => {
-                    fail_on = Some(value.as_ref().unwrap().as_str().to_lowercase())
+                    fail_on = Some(value.as_ref().unwrap().as_cli_text().unwrap().downcase())
                 }
                 // Reference-only features the port cannot reproduce — rejected
                 // below, after the validations the reference runs first.
@@ -1039,16 +1059,19 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
     }
 
     // `--fail-on` is validated post-parse — BEFORE the buffer-binding check and
-    // config load, exactly where `valid_fail_on_option?` sits in `run`.
-    let fail_on = match fail_on.as_deref() {
+    // config load, exactly where `valid_fail_on_option?` sits in `run`. The
+    // value is echoed with its raw argv bytes (the reference's `:sym`
+    // interpolation keeps a binary string's bytes).
+    let fail_on = match fail_on.as_ref().map(CliText::as_str) {
         None => Severity::Error,
         Some("error") => Severity::Error,
         Some("warning") => Severity::Warning,
         Some("info") => Severity::Info,
-        Some(v) => {
-            eprintln!(
-                "rigor: invalid --fail-on value: {v} (expected error, warning, or info)"
-            );
+        Some(_) => {
+            let mut msg = RawText::from_str("rigor: invalid --fail-on value: ");
+            msg.push_cli(fail_on.as_ref().expect("matched Some"));
+            msg.push_str(" (expected error, warning, or info)\n");
+            msg.write_stderr();
             return ExitCode::from(64);
         }
     };
@@ -1062,9 +1085,12 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
             return ExitCode::from(64);
         }
         (true, true) => {
-            let tmp = tmp_file.as_deref().unwrap_or_default();
-            if !Path::new(tmp).is_file() {
-                eprintln!("--tmp-file {tmp:?}: no such file or not readable");
+            let tmp = tmp_file.as_ref().expect("tmp_file is Some");
+            if !tmp.as_path().is_file() {
+                let mut msg = RawText::from_str("--tmp-file ");
+                msg.push_str(&tmp.ruby_inspect());
+                msg.push_str(": no such file or not readable\n");
+                msg.write_stderr();
                 return ExitCode::from(64);
             }
             return check_unsupported("--tmp-file/--instead-of");
@@ -1092,7 +1118,7 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
     // exit 64 (the `rescue ConfigurationError` surface). An absent file
     // uses the defaults, so the differential harness — which runs from a
     // directory with no `.rigor.yml` — is unaffected.
-    let cfg = match Config::load(explicit_config.as_deref().map(Path::new)) {
+    let cfg = match Config::load(explicit_config.as_ref().map(CliText::as_path)) {
         Ok(c) => c,
         Err(f) => return f.report(),
     };
@@ -1234,7 +1260,7 @@ fn cmd_check(args: &[CliText]) -> ExitCode {
             let ref_has_files = reference_has_ruby_files(&cfg, &file_refs_lossy)
                 && conformance_gate::check_args_ok(&items)
                 && conformance_gate::config_path_ok(
-                    explicit_config.as_deref().unwrap_or(".rigor.yml"),
+                    explicit_config.as_ref().map(CliText::as_str).unwrap_or(".rigor.yml"),
                 )
                 && resolve_baseline_path(&baseline_arg, &cfg).is_none()
                 && conformance_gate::process_env_ok(
@@ -5001,14 +5027,13 @@ fn emit_ci_detected_output(findings: &[Finding]) {
     match platform.tier {
         ci_detector::Tier::NativeStdout => {
             // Render in the platform's native stdout format on top of the text.
-            let rows = to_rendered(findings);
-            let output = match platform.format {
-                Some("github") => diagnostic_formats::render_github(&rows),
-                Some("teamcity") => diagnostic_formats::render_teamcity(&rows),
-                _ => String::new(),
-            };
-            if !output.is_empty() {
-                println!("{output}");
+            // Route through the same byte-preserving writers as an explicit
+            // `--format`: a non-UTF-8 path must stay raw in the auto-emitted
+            // annotation too (upstream #3483).
+            match platform.format {
+                Some("github") => print_github(findings),
+                Some("teamcity") => print_teamcity(findings),
+                _ => {}
             }
         }
         ci_detector::Tier::NativeArtifact | ci_detector::Tier::Reviewdog => {

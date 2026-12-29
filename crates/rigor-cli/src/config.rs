@@ -5625,10 +5625,12 @@ pub(crate) fn checked_config_path(value: &str) -> Result<String, std::process::E
 
 /// [`checked_config_path`] for a byte-preserving argv value (upstream #3483):
 /// the path bytes reach `File.directory?`/`File.exist?`, and the error line
-/// echoes the raw bytes (`config file not found: \xffx`), never U+FFFD.
+/// echoes the raw bytes (`config file not found: \xffx`), never U+FFFD. The
+/// validated value is returned with its raw bytes intact, so an existing
+/// non-UTF-8 config file is actually read by [`Config::load`].
 pub(crate) fn checked_config_path_cli(
     value: &CliText,
-) -> Result<String, std::process::ExitCode> {
+) -> Result<CliText, std::process::ExitCode> {
     let fail = |prefix: &str| {
         let mut msg = RawText::from_str("rigor: ");
         msg.push_str(prefix);
@@ -5655,5 +5657,5 @@ pub(crate) fn checked_config_path_cli(
     if std::fs::File::open(path).is_err() {
         return fail("config file not readable: ");
     }
-    Ok(value.as_str().to_string())
+    Ok(value.clone())
 }

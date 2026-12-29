@@ -90,6 +90,46 @@ impl CliText {
         self.raw.to_str().is_none()
     }
 
+    /// Ruby's `String#downcase` on an argv token: a valid-UTF-8 argument folds
+    /// Unicode, while a binary (non-UTF-8) argument folds ASCII only
+    /// (`"\xffERROR".b.downcase` → `"\xfferror"`), preserving the raw bytes.
+    pub fn downcase(&self) -> CliText {
+        if self.is_lossy() {
+            let bytes: Vec<u8> = self.bytes().iter().map(|b| b.to_ascii_lowercase()).collect();
+            CliText::from_bytes(&bytes)
+        } else {
+            CliText::from_string(self.as_str().to_lowercase())
+        }
+    }
+
+    /// Ruby's `String#inspect` on an argv token: a binary (non-UTF-8) argument
+    /// prints its bytes with `\xNN` escapes (`"\xff".b.inspect` →
+    /// `"\\xFF"`), while a valid-UTF-8 argument keeps printable characters.
+    pub fn ruby_inspect(&self) -> String {
+        if !self.is_lossy() {
+            return format!("{:?}", self.as_str());
+        }
+        let mut out = String::from("\"");
+        for &b in self.bytes() {
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                b'\x0c' => out.push_str("\\f"),
+                b'\x0b' => out.push_str("\\v"),
+                b'\x07' => out.push_str("\\a"),
+                b'\x08' => out.push_str("\\b"),
+                b'\x1b' => out.push_str("\\e"),
+                0x20..=0x7e => out.push(b as char),
+                _ => out.push_str(&format!("\\x{b:02X}")),
+            }
+        }
+        out.push('"');
+        out
+    }
+
     pub fn split_once_byte(&self, byte: u8) -> Option<(CliText, CliText)> {
         let bytes = self.bytes();
         let pos = bytes.iter().position(|&b| b == byte)?;
