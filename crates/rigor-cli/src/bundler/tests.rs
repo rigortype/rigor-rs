@@ -747,21 +747,52 @@ fn lockfile_label_matches_bundlers_relative_default_lockfile() {
     let nested = root.join("a/b");
     std::fs::create_dir_all(&nested).unwrap();
     let mut env = env_at(&nested);
-    assert_eq!(lockfile_label(&env), "Gemfile.lock");
+    assert_eq!(lockfile_label(&env).as_deref(), Ok("Gemfile.lock"));
     std::fs::write(root.join("Gemfile"), "").unwrap();
-    assert_eq!(lockfile_label(&env), "../../Gemfile.lock");
+    assert_eq!(lockfile_label(&env).as_deref(), Ok("../../Gemfile.lock"));
     std::fs::write(root.join("gems.rb"), "").unwrap();
-    assert_eq!(lockfile_label(&env), "../../gems.locked");
+    assert_eq!(lockfile_label(&env).as_deref(), Ok("../../gems.locked"));
     env.bundle_gemfile = Some(root.join("other/Gemfile").into_os_string());
-    assert_eq!(lockfile_label(&env), "../../other/Gemfile.lock");
+    assert_eq!(lockfile_label(&env).as_deref(), Ok("../../other/Gemfile.lock"));
     // `Pathname#expand_path` expands a literal `~`/`~/` head with `Dir.home`.
     let mut tilde = env_at(Path::new("/work/proj/sub"));
     tilde.home = Some("/home/me".into());
     tilde.bundle_gemfile = Some("~/gems.rb".into());
-    assert_eq!(lockfile_label(&tilde), "../../../home/me/gems.locked");
+    assert_eq!(lockfile_label(&tilde).as_deref(), Ok("../../../home/me/gems.locked"));
+    tilde.bundle_gemfile = Some("~".into());
+    assert_eq!(lockfile_label(&tilde).as_deref(), Ok("../../../home/me.lock"));
+    // `~user` is `getpwnam`, not `Dir.home`. `root`'s home is `/var/root` on
+    // macOS and `/root` on Linux (probed at the v0.4.8 pin, ruby 4.0.5).
+    let root_home = crate::config::passwd_home_named("root").expect("root has a passwd home");
+    let want_home = if cfg!(target_os = "macos") { "/var/root" } else { "/root" };
+    assert_eq!(root_home, want_home);
+    tilde.bundle_gemfile = Some("~root/gems.rb".into());
+    let expanded = format!("{root_home}/gems.locked");
+    assert_eq!(
+        lockfile_label(&tilde).as_deref(),
+        Ok(crate::relative_path(&expanded, Some(Path::new("/work/proj/sub"))).as_str())
+    );
+    // A missing user raises; `BUNDLE_LOCKFILE` is taken before that expansion.
+    tilde.bundle_gemfile = Some("~nosuchuserx/Gemfile".into());
+    assert_eq!(lockfile_label(&tilde), Err(()));
+    tilde.bundle_lockfile = Some("Gemfile.lock".into());
+    assert_eq!(lockfile_label(&tilde).as_deref(), Ok("Gemfile.lock"));
     env.bundle_lockfile = Some("Gemfile.lock".into());
-    assert_eq!(lockfile_label(&env), "Gemfile.lock");
+    assert_eq!(lockfile_label(&env).as_deref(), Ok("Gemfile.lock"));
     std::fs::remove_dir_all(&root).ok();
+}
+
+/// A raising `~user` expansion is an empty-label `LockfileError` before the
+/// body is read, including a lockfile Bundler would otherwise accept.
+#[test]
+fn tilde_user_expansion_failure_empties_the_lock_before_the_body() {
+    let dir = scratch("tilde_user_fail");
+    let mut env = env_at(&dir);
+    env.bundle_gemfile = Some("~nosuchuserx/Gemfile".into());
+    let text = "GEM\n  remote: https://rubygems.org/\n  specs:\n    a (1.0)\n";
+    let lock = parse_lockfile(text, &dir.join("Gemfile.lock"), &env);
+    assert!(matches!(lock, Lock::Parsed(ref map) if map.is_empty()));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// `YAML.safe_load_file` on a `.bundle/config`, recorded from Ruby 4.0.5's

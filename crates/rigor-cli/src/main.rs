@@ -438,20 +438,31 @@ fn cmd_deferred(name: &str, parser: &optparse::OptParser, args: &[String]) -> Ex
 /// parses twice, the `rbs.coverage` pass once, and the environment build once
 /// when the configured paths yield a Ruby file) so malformed-lockfile warning
 /// counts stay in step until the command itself lands.
+///
+/// `LensCommand#parse_options` / `Request.read` failures that the reference
+/// raises before any lockfile read (`--config` missing, an unreadable claims
+/// request) return that exit instead of warning and then reporting the stub.
 fn cmd_lens_deferred(args: &[String]) -> ExitCode {
-    emit_lens_lockfile_warnings(args);
+    if let Some(code) = emit_lens_lockfile_warnings(args) {
+        return code;
+    }
     eprintln!("rigor-rs: `lens` is recognized but not yet implemented in this phase");
     ExitCode::from(2)
 }
 
-fn emit_lens_lockfile_warnings(args: &[String]) {
+const LENS_USAGE: &str =
+    "Usage: rigor lens [--format=text|json] [--claims=REQUEST] [--config=PATH] [--workers=N] FILE...";
+
+/// `Some(code)` when the reference exits before a lockfile read. `None` when
+/// the stub should continue (warnings, if any, already emitted).
+fn emit_lens_lockfile_warnings(args: &[String]) -> Option<ExitCode> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        return;
+        return None;
     }
     let mut config_path: Option<String> = None;
     let mut format = "text";
     let mut workers: Option<i64> = None;
-    let mut claims = false;
+    let mut claims: Option<String> = None;
     let mut positionals = 0usize;
     let mut i = 0;
     while i < args.len() {
@@ -464,49 +475,65 @@ fn emit_lens_lockfile_warnings(args: &[String]) {
             config_path = Some(value.to_string());
         } else if arg == "--config" {
             i += 1;
-            let Some(value) = args.get(i) else { return };
+            let Some(value) = args.get(i) else { return None };
             config_path = Some(value.clone());
         } else if let Some(value) = arg.strip_prefix("--format=") {
             if !matches!(value, "text" | "json") {
-                return;
+                return None;
             }
             format = value;
         } else if arg == "--format" {
             i += 1;
-            let Some(value) = args.get(i) else { return };
+            let Some(value) = args.get(i) else { return None };
             if !matches!(value.as_str(), "text" | "json") {
-                return;
+                return None;
             }
             format = value;
         } else if let Some(value) = arg.strip_prefix("--workers=") {
-            let Ok(n) = value.parse::<i64>() else { return };
+            let Ok(n) = value.parse::<i64>() else { return None };
             workers = Some(n);
         } else if arg == "--workers" {
             i += 1;
-            let Some(value) = args.get(i) else { return };
-            let Ok(n) = value.parse::<i64>() else { return };
+            let Some(value) = args.get(i) else { return None };
+            let Ok(n) = value.parse::<i64>() else { return None };
             workers = Some(n);
         } else if let Some(value) = arg.strip_prefix("--claims=") {
-            claims = true;
             if value.is_empty() {
-                return;
+                return None;
             }
+            claims = Some(value.to_string());
         } else if arg == "--claims" {
             i += 1;
-            let Some(_value) = args.get(i) else { return };
-            claims = true;
+            let Some(value) = args.get(i) else { return None };
+            claims = Some(value.clone());
         } else if arg.starts_with('-') {
-            return;
+            return None;
         } else {
             positionals += 1;
         }
         i += 1;
     }
-    if positionals == 0 || (claims && format != "json") {
-        return;
+    // `CLI::Options.config_path`, raised from `parse_options` before the
+    // empty-argv check and before `Request.read`.
+    if let Some(path) = config_path.as_deref() {
+        if let Err(code) = crate::config::checked_config_path(path) {
+            return Some(code);
+        }
+    }
+    if positionals == 0 || (claims.is_some() && format != "json") {
+        return None;
+    }
+    // `Lens::Claims::Request.read`'s `SystemCallError` rescue, before
+    // `Lens::Run` (and so before the lockfile read).
+    if let Some(path) = claims.as_deref() {
+        if let Some(message) = claims_request_missing(path) {
+            eprintln!("rigor lens: cannot read claims request: {message}");
+            eprintln!("{LENS_USAGE}");
+            return Some(ExitCode::from(64));
+        }
     }
     let Ok(cfg) = Config::load(config_path.as_deref().map(Path::new)) else {
-        return;
+        return None;
     };
     // Two fingerprint parses + the coverage parse, plus the environment parse
     // when the configured paths yield a file (and one per positive worker).
@@ -516,6 +543,19 @@ fn emit_lens_lockfile_warnings(args: &[String]) {
     }
     for _ in 0..count {
         let _ = crate::bundler::locked_gems(&cfg.bundler, Path::new("."));
+    }
+    None
+}
+
+/// `File.binread` `Errno::ENOENT` as Ruby prints it (`@ rb_sysopen`). Other
+/// read failures stay on the stub path — only the missing-file contract is
+/// pinned here.
+fn claims_request_missing(path: &str) -> Option<String> {
+    match std::fs::File::open(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("No such file or directory @ rb_sysopen - {path}"))
+        }
+        _ => None,
     }
 }
 
