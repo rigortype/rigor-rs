@@ -378,7 +378,7 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), ExitCode> {
     let mut positional: Vec<String> = Vec::new();
     for item in items {
         match item {
-            crate::optparse::Item::Positional(p) => positional.push(p),
+            crate::optparse::Item::Positional(p) => positional.push(p.as_str().to_string()),
             crate::optparse::Item::Opt { key, value, .. } => match key {
                 "format" => options.format = value.unwrap().as_str().to_string(),
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
