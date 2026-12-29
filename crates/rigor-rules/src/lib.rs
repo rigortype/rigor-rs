@@ -104,3 +104,6 @@ mod overload_type_args_1361_tests;
 
 #[cfg(test)]
 mod explicit_self_1394_tests;
+
+#[cfg(test)]
+mod self_object_cond_1405_tests;
