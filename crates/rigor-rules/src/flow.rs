@@ -842,7 +842,7 @@ fn gather_returns_in_ensure(
 /// The literal Symbol or String name a node spells, or `None` for any other
 /// node (including interpolated / splat / computed forms). Mirrors the
 /// reference `Source::Literals.symbol_or_string` over the port's literal nodes.
-fn literal_symbol_or_string_name<'a>(ast: &'a LoweredAst, id: NodeId) -> Option<&'a str> {
+fn literal_symbol_or_string_name(ast: &LoweredAst, id: NodeId) -> Option<&str> {
     match ast.get(id) {
         Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => Some(value.as_str()),
         _ => None,
