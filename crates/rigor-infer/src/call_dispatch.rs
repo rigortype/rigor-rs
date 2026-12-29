@@ -594,6 +594,7 @@ impl<'i> Typer<'i> {
                 None,
                 env,
                 interner,
+                false,
                 intrinsic_only,
             ) {
                 return ty;

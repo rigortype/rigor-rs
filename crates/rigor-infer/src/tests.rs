@@ -199,6 +199,39 @@ fn kernel_explicit_receiver_folds_like_implicit_self() {
     assert_eq!(last_call_ty(b"Kernel.puts(\"x\")\n"), "Dynamic[top]");
 }
 
+/// rigor-rs#1403: explicit `self.name` never binds a top-level `def name`
+/// (reference `TopLevelDef.try_call` requires `node.receiver.nil?`), while
+/// the implicit spelling still folds the top-level def's literal tail.
+#[test]
+fn explicit_self_does_not_bind_toplevel_def_1403() {
+    let index = CoreIndex::new();
+    let ty_of_name = |explicit: bool| -> String {
+        let ast = lower_src(
+            b"def name = 'script'\nclass User\n  def label = self.name\n  def other = name\nend\n",
+        );
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let mut i = Interner::new();
+        let env = TypeEnv::new();
+        let call_id = ast
+            .iter()
+            .filter_map(|(id, n)| match n {
+                Node::Call { receiver, method, .. } if method == "name" => {
+                    let is_explicit = receiver
+                        .is_some_and(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
+                    (is_explicit == explicit).then_some(id)
+                }
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        let ty = typer.type_of(&ast, call_id, &env, &mut i);
+        rigor_types::describe(&i, ty)
+    };
+    assert_eq!(ty_of_name(true), "Dynamic[top]");
+    assert_eq!(ty_of_name(false), "Constant[\"script\"]");
+}
+
 /// An `if`/`unless`/ternary as an expression types to the union of its
 /// branch values, with a known-polarity predicate eliding the dead branch.
 #[test]
