@@ -1,7 +1,7 @@
 # Upstream #3264 (v0.4.9) — a mutation through an element of a constant
-# (`S[0] << "b"`) widens that element: the census reads the chain of
-# element reads down to its root (`MutatedElementCensus`). The port widens
-# the whole constant (a decline).
+# (`S[0] << "b"`) widens only the element the chain of reads reaches
+# (`MutatedElementCensus.widen`), keeping the carrier's arity and sibling
+# slots.
 
 # Controls: no mutation; an Integer element (`Integer#<<` shifts, nothing
 # is mutated in place); a read that is not a mutation.
@@ -44,3 +44,14 @@ E199[0].zork                 # silent
 T199 = ["a"]
 def mut199_t = T199[0] << "b"
 puts 1 if T199[0] == "a"     # silent
+
+# Upstream #3264 per-element widening: arity, sibling slots, hash keys and
+# missing-key nil survive; an out-of-range index reads the widened element.
+S199.size.zzz                 # for 1
+PAIR199 = ["a", "b"]
+def mut199_pair = PAIR199[0] << "x"
+PAIR199[1].upcase.nope        # for "B"
+H199.size.zzz                 # for 1
+H199[:b].zzz                  # for nil
+S199.zork                     # for [Dynamic[String]]
+S199[9].zzz                   # silent
