@@ -147,6 +147,17 @@ pub fn cmd_annotate(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // `AnnotateCommand#parse_errors?`: Prism errors are `file:line: message`
+    // on stderr, exit 1, and the command returns before
+    // `ProjectEnvironment.build` — so a malformed lockfile is not read.
+    if parsed.errors().next().is_some() {
+        let lines = rigor_parse::LineIndex::new(source.as_bytes());
+        for error in parsed.errors() {
+            let line = lines.line(error.location().start_offset());
+            eprintln!("{file}:{line}: {}", error.message());
+        }
+        return ExitCode::from(1);
+    }
     let ast = lower(&parsed);
     // Reference `base_scope` builds `ProjectEnvironment.build`, which parses
     // the lockfile once (warning when malformed) before typing.
