@@ -2044,7 +2044,47 @@ pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutati
                         still_conditional = true;
                     }
                 }
-                Node::Case { .. } | Node::Logical { .. } => {
+                Node::Case { branches, else_body, .. } => {
+                    let g = branch_group(ast, node, m.span.0);
+                    if g == 0 {
+                        continue;
+                    }
+                    // Every other arm must END floored for the same local,
+                    // as the reference's branch join keeps the floored class
+                    // only when both sides carry it (`case c; when 1 then
+                    // yield o; else yield o; end`). An absent `else` (the
+                    // implicit nil arm), an arm whose floor is itself
+                    // conditional, and a later rebind all leave that arm
+                    // unfloored.
+                    let arm_floors = |arm: &[NodeId]| -> bool {
+                        body_ends_floored(ast, &out, arm, &m.name, false)
+                    };
+                    let mut all_other_floor = true;
+                    for (i, &b) in branches.iter().enumerate() {
+                        if g == 10 + i as u32 {
+                            continue;
+                        }
+                        let floors = match ast.get(b) {
+                            Node::When { conditions, body, .. } => {
+                                let after = body_ends_floored(ast, &out, conditions, &m.name, false);
+                                body_ends_floored(ast, &out, body, &m.name, after)
+                            }
+                            Node::BeginRescue { body, .. } => arm_floors(body),
+                            _ => arm_floors(std::slice::from_ref(&b)),
+                        };
+                        if !floors {
+                            all_other_floor = false;
+                            break;
+                        }
+                    }
+                    if all_other_floor && g != 2 && !arm_floors(else_body) {
+                        all_other_floor = false;
+                    }
+                    if !all_other_floor {
+                        still_conditional = true;
+                    }
+                }
+                Node::Logical { .. } => {
                     if branch_group(ast, node, m.span.0) != 0 {
                         still_conditional = true;
                     }
@@ -2697,6 +2737,126 @@ const ELEMENT_READ_METHODS: &[&str] = &[
     "first", "last", "[]", "at", "fetch", "dig", "pop", "shift", "sample", "min", "max", "find",
     "detect",
 ];
+
+/// Whether `name` is floored at the END of `body` on every path, given
+/// whether it already was at entry. Mirrors the reference's per-arm
+/// post-scope join: a floor only carries its class out of an arm when no
+/// later plain rebind on that path replaces it, and a nested conditional
+/// arm floors only when all its own arms do.
+fn body_ends_floored(
+    ast: &LoweredAst,
+    floors: &[UnspelledMutation],
+    ids: &[NodeId],
+    name: &str,
+    mut floored: bool,
+) -> bool {
+    for &id in ids {
+        floored = node_ends_floored(ast, floors, id, name, floored);
+    }
+    floored
+}
+
+fn node_ends_floored(
+    ast: &LoweredAst,
+    floors: &[UnspelledMutation],
+    id: NodeId,
+    name: &str,
+    floored: bool,
+) -> bool {
+    let node = ast.get(id);
+    let span = node.span();
+    if floors.iter().any(|m| m.name == name && m.span == span) {
+        return true;
+    }
+    match node {
+        Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => floored,
+        Node::Statements { body, .. } => body_ends_floored(ast, floors, body, name, floored),
+        Node::If { then_body, else_body, .. } => {
+            body_ends_floored(ast, floors, then_body, name, floored)
+                && body_ends_floored(ast, floors, else_body, name, floored)
+        }
+        Node::Case { branches, else_body, .. } => {
+            branches.iter().all(|&b| match ast.get(b) {
+                Node::When { conditions, body, .. } => {
+                    let after = body_ends_floored(ast, floors, conditions, name, floored);
+                    body_ends_floored(ast, floors, body, name, after)
+                }
+                Node::BeginRescue { body, .. } => {
+                    body_ends_floored(ast, floors, body, name, floored)
+                }
+                _ => node_ends_floored(ast, floors, b, name, floored),
+            }) && body_ends_floored(ast, floors, else_body, name, floored)
+        }
+        Node::BeginRescue {
+            main_body,
+            clauses,
+            ensure_body,
+            ..
+        } => {
+            let mut after = body_ends_floored(ast, floors, main_body, name, floored);
+            for clause in clauses {
+                after &= body_ends_floored(ast, floors, &clause.body, name, floored);
+            }
+            if !ensure_body.is_empty() {
+                after = body_ends_floored(ast, floors, ensure_body, name, after);
+            }
+            after
+        }
+        Node::Loop { body, .. } => {
+            if body.iter().any(|&b| node_may_rebind(ast, b, name)) {
+                false
+            } else {
+                floored
+            }
+        }
+        Node::Logical { .. } | Node::Lambda { .. } => floored,
+        Node::LocalVariableWrite { name: n, .. } | Node::LocalVariableOpWrite { name: n, .. } => {
+            n != name && floored
+        }
+        Node::MultiWrite { targets, .. } => {
+            !targets.bound_names().iter().any(|(n, _)| n == name) && floored
+        }
+        Node::UnmodeledWrite { names, .. } => {
+            !names.iter().any(|n| n == name) && floored
+        }
+        Node::Call {
+            receiver,
+            args,
+            block_body,
+            ..
+        } => {
+            let mut after = floored;
+            if let Some(r) = receiver {
+                after = node_ends_floored(ast, floors, *r, name, after);
+            }
+            for &a in args {
+                after = node_ends_floored(ast, floors, a, name, after);
+            }
+            // A block may not run; its floor does not reach the arm's end.
+            let _ = block_body;
+            after
+        }
+        _ => floored,
+    }
+}
+
+/// Whether any write of the local `name` sits in the subtree of `id`.
+fn node_may_rebind(ast: &LoweredAst, id: NodeId, name: &str) -> bool {
+    match ast.get(id) {
+        Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } => false,
+        Node::LocalVariableWrite { name: n, .. } | Node::LocalVariableOpWrite { name: n, .. } => {
+            n == name
+        }
+        Node::MultiWrite { targets, .. } => {
+            targets.bound_names().iter().any(|(n, _)| n == name)
+        }
+        Node::UnmodeledWrite { names, .. } => names.iter().any(|n| n == name),
+        Node::Loop { index, .. } => index.iter().any(|(n, _)| n == name),
+        _ => crate::evaluator::children_of(ast.get(id))
+            .into_iter()
+            .any(|c| node_may_rebind(ast, c, name)),
+    }
+}
 
 /// The constructs under which a statement may not run, or may run more
 /// than once, for the range arithmetic of an unspelled floor

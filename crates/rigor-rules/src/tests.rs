@@ -14036,3 +14036,97 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
         assert_eq!(&got, expected, "control: {}", String::from_utf8_lossy(src));
     }
 }
+
+/// Issue #1449 — an exhaustive `case` whose arms all floor the same local
+/// keeps the reference's class-level read, as an `if` with both arms
+/// floored does. Every row below was measured on the v0.4.9 pin: a
+/// non-empty diagnostic list is exit 1, an empty one exit 0.
+#[test]
+fn issue1449_case_all_arms_floor_keeps_class() {
+    let rows: &[Issue1413Row] = &[
+        // Both `when` and `else` floor `o` -> class-level `Array[...]` kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Three arms all floor -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  when 2 then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (8, 5))],
+        ),
+        // Multiple values in one `when` still one arm -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1, 2 then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Subjectless `case` joins the same way -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case\n  when c then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // `case/in` with both arms floored -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  in Integer then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Nested exhaustive `case` floors its arm on every path -> kept.
+        (
+            b"def m(c, d)\n  o = [1, 2]\n  case c\n  when 1\n    case d\n    when 1 then yield o\n    else yield o\n    end\n  else\n    yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (12, 5))],
+        ),
+        // A floor in a `when` condition runs before the body -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when (yield o) then 1\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Pre-existing `if` both-arms-floor control -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  if c\n    yield o\n  else\n    yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (8, 5))],
+        ),
+        // No `else`: implicit nil arm does not floor -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Only one arm floors -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else 1\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Explicit empty `else` does not floor -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Empty `when` arm does not floor -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // A sibling arm whose floor is itself conditional does not floor
+        // every path -> conditional (silent).
+        (
+            b"def m(c, d)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else\n    if d\n      yield o\n    end\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // A rebind after the floor in the sibling arm replaces it ->
+        // conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else\n    yield o\n    o = [3, 4]\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Pre-existing `if` one-arm control -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  if c\n    yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+    ];
+    for (src, expected) in rows {
+        let got: Vec<Issue1413Diag> = run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset)))
+            .collect();
+        assert_eq!(&got, expected, "source: {}", String::from_utf8_lossy(src));
+    }
+}
