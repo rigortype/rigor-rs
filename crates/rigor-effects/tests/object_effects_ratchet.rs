@@ -62,8 +62,9 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/source_index/literal_fold.rs", 2),
     ("crates/rigor-infer/src/source_index/method_returns.rs", 1),
     ("crates/rigor-infer/src/source_index/refine_walk.rs", 5),
-    // Per-object definers for UnmodelledUse (#1475); not an object-effects projection.
-    ("crates/rigor-infer/src/unmodelled_use.rs", 1),
+    // Per-object definers (#1475) and opaque sinks (#1482) for UnmodelledUse;
+    // not object-effects projections, pinned as reason rows.
+    ("crates/rigor-infer/src/unmodelled_use.rs", 2),
     ("crates/rigor-infer/src/version_guard.rs", 2),
     ("crates/rigor-parse/src/ast/ancestry_facts.rs", 8),
     ("crates/rigor-parse/src/ast/element_mutation.rs", 1),
@@ -800,7 +801,7 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 191, "the pinned ratchet total moved");
+    assert_eq!(total, 192, "the pinned ratchet total moved");
     assert_eq!(measured.len(), 43, "the pinned ratchet file count moved");
 }
 

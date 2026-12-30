@@ -4916,6 +4916,14 @@ impl<'i> Typer<'i> {
             // `deconstruct` hands back the receiver itself (pattern matching's
             // array view of an Array is the Array).
             "deconstruct" if args.is_empty() => Some(recv_ty),
+            // ShapeDispatch's pure self-returners keep the Tuple carrier
+            // (ADR-76 WD2 / ADR-78 WD3): the nominal `-> self` RBS signature
+            // would otherwise drop the shape.
+            m if args.is_empty()
+                && rigor_parse::object_effects_tables::PURE_SELF_RETURNERS.contains(&m) =>
+            {
+                Some(recv_ty)
+            }
             // The set-operation family. Both sides must be value-pinned, and
             // membership is decided by `Scalar`'s equality — which is Ruby's
             // `eql?`, not `==`: `[1] & [1.0]` is EMPTY even though `1 == 1.0`.
@@ -5349,6 +5357,13 @@ impl<'i> Typer<'i> {
         };
 
         match method {
+            // ShapeDispatch's pure self-returners keep the HashShape carrier.
+            m if args.is_empty()
+                && rigor_parse::object_effects_tables::PURE_SELF_RETURNERS.contains(&m) =>
+            {
+                Some(recv_ty)
+            }
+
             // `h.size` / `h.length` / `h.count` — a closed shape with no
             // optional keys has a statically known pair count (reference
             // ShapeDispatch#hash_size).

@@ -1895,6 +1895,15 @@ impl<'i> Typer<'i> {
     /// `ARRAY_MUTATORS` / `HASH_MUTATORS` entry, none ends `!`, so
     /// `preserves_type_args?` holds and the verdict is `projected_self`'s).
     fn block_self_member_type(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
+        self.block_self_member_type_with_gradual(ty, interner, false)
+    }
+
+    fn block_self_member_type_with_gradual(
+        &self,
+        ty: TypeId,
+        interner: &mut Interner,
+        gradual: bool,
+    ) -> TypeId {
         let (class, singleton, receiver_args) = match interner.get(ty).clone() {
             Type::Nominal { class, args } => (class, false, args),
             Type::Singleton(class) => (class, true, Vec::new()),
@@ -1960,9 +1969,11 @@ impl<'i> Typer<'i> {
             // static facet; `SelfSubstitute`'s matching arms do the same for
             // the verdict, and the built `self_type` is the plain nominal.
             Type::Refined { base, .. } | Type::Difference { base, .. } => {
-                return self.block_self_member_type(base, interner);
+                return self.block_self_member_type_with_gradual(base, interner, gradual);
             }
-            Type::Dynamic(facet) => return self.block_self_member_type(facet, interner),
+            Type::Dynamic(facet) => {
+                return self.block_self_member_type_with_gradual(facet, interner, true);
+            }
             _ => return interner.untyped(),
         };
         if singleton {
@@ -1972,12 +1983,14 @@ impl<'i> Typer<'i> {
         }
         // `SelfSubstitute.for` on a non-mutating name: nil when the args are
         // empty (`return nil if receiver_args.empty?`) and when EVERY arg
-        // deep-widens to `Dynamic[top]` (`projected_self`'s bail). The kept
-        // args are the receiver's OWN — the substitute's widened copy is
-        // verdict-only.
-        let keep = receiver_args
-            .iter()
-            .any(|&a| self.self_substitute_arg_informative(a, interner));
+        // deep-widens to `Dynamic[top]` (`projected_self`'s bail). Under
+        // `gradual:` (a `Dynamic` receiver) the substitute is truthy even
+        // with every arg untyped, so the block path keeps the receiver's own
+        // args (#4031: `xs.tap { |y| }` binds `Array[Dynamic[top]]`).
+        let keep = (gradual && !receiver_args.is_empty())
+            || receiver_args
+                .iter()
+                .any(|&a| self.self_substitute_arg_informative(a, interner));
         interner.intern(Type::Nominal {
             class,
             args: if keep { receiver_args } else { Vec::new() },

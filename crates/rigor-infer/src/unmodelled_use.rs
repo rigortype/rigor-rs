@@ -25,10 +25,11 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rigor_parse::{LoweredAst, Node, NodeId};
-use rigor_types::{Interner, Type, TypeId};
+use rigor_parse::object_effects_tables::{KEEPERS, OBJECT_KEEPERS};
+use rigor_parse::{HandOff, HandOffArg, HandOffKind, LoweredAst, Node, NodeId};
+use rigor_types::{Interner, Scalar, Type, TypeId};
 
-use crate::{Scope, TypeEnv};
+use crate::{frozen_local, Scope, TypeEnv};
 
 const STRING_EVALS: &[&str] = &["instance_eval", "class_eval", "module_eval"];
 const FRAME_NAME_CALLS: &[&str] = &["local_variable_get", "local_variable_set"];
@@ -41,6 +42,11 @@ const BINDING_READERS: &[&str] = &[
     "source_location",
 ];
 const PER_OBJECT_DEFINERS: &[&str] = &["extend", "define_singleton_method", "singleton_class"];
+const PROBES: &[&str] = &["dump_type", "assert_type"];
+const VALUE_CLASSES: &[&str] = &[
+    "Array", "Hash", "String", "Set", "Symbol", "Integer", "Float", "Rational", "Complex", "Range",
+    "NilClass", "TrueClass", "FalseClass", "Regexp",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -59,6 +65,7 @@ impl<'i> crate::Typer<'i> {
         interner: &mut Interner,
         call_id: NodeId,
         scope: &Scope,
+        before: &Scope,
     ) -> Scope {
         let Node::Call {
             receiver, method, ..
@@ -66,14 +73,25 @@ impl<'i> crate::Typer<'i> {
         else {
             return scope.clone();
         };
-        let selector = self.sent_selector(ast, call_id, method);
         let empty = HashSet::new();
+        let scope = self.argument_floor(
+            ast,
+            interner,
+            call_id,
+            scope,
+            0,
+            before,
+            call_id,
+            &empty,
+            None,
+        );
+        let selector = self.sent_selector(ast, call_id, method);
         let after_receiver = self.receiver_floor(
             ast,
             interner,
             *receiver,
             &selector,
-            scope,
+            &scope,
             0,
             &empty,
             None,
@@ -90,12 +108,24 @@ impl<'i> crate::Typer<'i> {
         interner: &mut Interner,
         node_id: NodeId,
         scope: &Scope,
+        before: &Scope,
     ) -> Scope {
         if !self.content_local(interner, scope) {
             return scope.clone();
         }
         let empty = HashSet::new();
-        self.sweep(ast, interner, node_id, scope.clone(), 0, true, &empty, None)
+        self.sweep(
+            ast,
+            interner,
+            node_id,
+            scope.clone(),
+            0,
+            true,
+            &empty,
+            None,
+            before,
+            node_id,
+        )
     }
 
     /// Apply the after-statement floor to the flat check env (the legacy
@@ -109,6 +139,7 @@ impl<'i> crate::Typer<'i> {
         node_id: NodeId,
         env: &mut TypeEnv,
         dead: &crate::dead::DeadPositions,
+        before: Option<&Scope>,
     ) {
         let mut scope = Scope::new(interner);
         for (name, &ty) in env.iter() {
@@ -120,12 +151,66 @@ impl<'i> crate::Typer<'i> {
         if !self.content_local(interner, &scope) {
             return;
         }
-        self.check_floor_nested(ast, interner, node_id, &mut scope, dead);
+        if let Some(frame) = self.proof_program_frame(ast) {
+            scope = scope.with_match_frame(frame);
+        }
+        let empty;
+        let before = match before {
+            Some(before) => before,
+            None => {
+                empty = Scope::new(interner);
+                &empty
+            }
+        };
+        self.check_floor_nested(ast, interner, node_id, &mut scope, dead, before);
         for (name, ty) in scope.local_entries() {
             if env.get(name.as_str()).copied() != Some(ty) {
                 env.insert(Rc::from(name.as_str()), ty);
             }
         }
+    }
+
+    /// The file's top-level `MatchFrame`, memoized per AST — the flat check
+    /// env's floor scope carries it so `FrozenLocal.proof` sees the frame
+    /// body (the reference's file frame).
+    fn proof_program_frame(&self, ast: &LoweredAst) -> Option<Rc<crate::match_rebinding::MatchFrame>> {
+        let key = ast.uid() as usize;
+        if let Some((cached_key, frame)) = self.proof_frame.borrow().as_ref() {
+            if *cached_key == key {
+                return Some(frame.clone());
+            }
+        }
+        let Node::Program { body, .. } = ast.get(ast.root()) else {
+            return None;
+        };
+        let frame = crate::match_rebinding::MatchFrame::new(body.clone());
+        *self.proof_frame.borrow_mut() = Some((key, frame.clone()));
+        Some(frame)
+    }
+
+    /// The statement-entry scope for the flat check env's after-statement
+    /// floor, built only when some local holds a literal shape (the floor's
+    /// own gate), so the common statement pays no clone.
+    pub(crate) fn check_floor_before_scope(
+        &self,
+        interner: &mut Interner,
+        env: &TypeEnv,
+    ) -> Option<Scope> {
+        if !env.iter().any(|(name, &ty)| {
+            !name.starts_with('@')
+                && !name.starts_with('$')
+                && self.literal_shape(interner, ty)
+        }) {
+            return None;
+        }
+        let mut scope = Scope::new(interner);
+        for (name, &ty) in env.iter() {
+            if name.starts_with('@') || name.starts_with('$') {
+                continue;
+            }
+            scope = scope.with_local(name, ty);
+        }
+        Some(scope)
     }
 
     /// The flat check env's after-statement floor for one statement and the
@@ -139,11 +224,16 @@ impl<'i> crate::Typer<'i> {
         node_id: NodeId,
         scope: &mut Scope,
         dead: &crate::dead::DeadPositions,
+        before: &Scope,
     ) {
         if dead.covers(ast.get(node_id).span()) {
             return;
         }
-        *scope = self.unmodelled_after_statement(ast, interner, node_id, scope);
+        *scope = self.unmodelled_after_statement(ast, interner, node_id, scope, before);
+        let mut nested = |stmt: NodeId, scope: &mut Scope| {
+            let entered = scope.clone();
+            self.check_floor_nested(ast, interner, stmt, scope, dead, &entered);
+        };
         match ast.get(node_id) {
             Node::If {
                 then_body,
@@ -151,7 +241,7 @@ impl<'i> crate::Typer<'i> {
                 ..
             } => {
                 for &stmt in then_body.iter().chain(else_body.iter()) {
-                    self.check_floor_nested(ast, interner, stmt, scope, dead);
+                    nested(stmt, scope);
                 }
             }
             Node::Case {
@@ -161,29 +251,29 @@ impl<'i> crate::Typer<'i> {
                     match ast.get(branch) {
                         Node::When { body, .. } => {
                             for &stmt in body {
-                                self.check_floor_nested(ast, interner, stmt, scope, dead);
+                                nested(stmt, scope);
                             }
                         }
                         Node::BeginRescue { body, .. } => {
                             for &stmt in body {
-                                self.check_floor_nested(ast, interner, stmt, scope, dead);
+                                nested(stmt, scope);
                             }
                         }
                         _ => {}
                     }
                 }
                 for &stmt in else_body {
-                    self.check_floor_nested(ast, interner, stmt, scope, dead);
+                    nested(stmt, scope);
                 }
             }
             Node::When { body, .. } => {
                 for &stmt in body {
-                    self.check_floor_nested(ast, interner, stmt, scope, dead);
+                    nested(stmt, scope);
                 }
             }
             Node::BeginRescue { body, .. } if !ast.is_paren_carrier(node_id) => {
                 for &stmt in body {
-                    self.check_floor_nested(ast, interner, stmt, scope, dead);
+                    nested(stmt, scope);
                 }
             }
             _ => {}
@@ -214,6 +304,8 @@ impl<'i> crate::Typer<'i> {
         flowing: bool,
         shadowed: &HashSet<String>,
         class_entry: Option<usize>,
+        before: &Scope,
+        statement: NodeId,
     ) -> Scope {
         let mut scope = scope;
         let node = ast.get(node_id);
@@ -229,6 +321,17 @@ impl<'i> crate::Typer<'i> {
                 block_param_defaults,
                 ..
             } => {
+                scope = self.argument_floor(
+                    ast,
+                    interner,
+                    node_id,
+                    &scope,
+                    nesting,
+                    before,
+                    statement,
+                    shadowed,
+                    class_entry,
+                );
                 let selector = self.sent_selector(ast, node_id, method);
                 scope = self.receiver_floor(
                     ast,
@@ -252,8 +355,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         false,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 for &arg in args {
                     scope = self.sweep(
@@ -264,8 +366,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         false,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 if block_span.is_some() {
                     let mut inner_shadowed = shadowed.clone();
@@ -280,8 +381,7 @@ impl<'i> crate::Typer<'i> {
                             nesting + 1,
                             false,
                             &inner_shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                     for &stmt in block_body {
                         scope = self.sweep(
@@ -292,8 +392,7 @@ impl<'i> crate::Typer<'i> {
                             nesting + 1,
                             false,
                             &inner_shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                 } else {
                     // A `&expr` block-pass is an operand, not a closure body.
@@ -306,8 +405,7 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                 }
                 scope
@@ -352,8 +450,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         false,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 scope = self.sweep(
                     ast,
@@ -363,8 +460,7 @@ impl<'i> crate::Typer<'i> {
                     nesting,
                     false,
                     shadowed,
-                    class_entry,
-                );
+                    class_entry, before, statement, );
                 scope
             }
             Node::MultiWrite {
@@ -440,8 +536,7 @@ impl<'i> crate::Typer<'i> {
                     nesting,
                     false,
                     shadowed,
-                    class_entry,
-                );
+                    class_entry, before, statement, );
                 for &expr in target_exprs {
                     scope = self.sweep(
                         ast,
@@ -451,8 +546,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         false,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 scope
             }
@@ -500,8 +594,7 @@ impl<'i> crate::Typer<'i> {
                         nesting + 1,
                         false,
                         &inner_shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 for &stmt in body {
                     scope = self.sweep(
@@ -512,8 +605,7 @@ impl<'i> crate::Typer<'i> {
                         nesting + 1,
                         false,
                         &inner_shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 scope
             }
@@ -528,8 +620,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         false,
                         shadowed,
-                        entry,
-                    );
+                        entry, before, statement, );
                 }
                 scope
             }
@@ -547,8 +638,7 @@ impl<'i> crate::Typer<'i> {
                     nesting,
                     flowing,
                     shadowed,
-                    class_entry,
-                );
+                    class_entry, before, statement, );
                 if !flowing {
                     for &stmt in then_body {
                         scope = self.sweep(
@@ -559,8 +649,7 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                     for &stmt in else_body {
                         scope = self.sweep(
@@ -571,8 +660,7 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                 }
                 scope
@@ -592,8 +680,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         flowing,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 for &branch in branches {
                     scope = self.sweep(
@@ -604,8 +691,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         flowing,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 if !flowing {
                     for &stmt in else_body {
@@ -617,8 +703,7 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                 }
                 scope
@@ -635,8 +720,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         flowing,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 if !flowing {
                     for &stmt in body {
@@ -648,8 +732,7 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                 }
                 scope
@@ -666,8 +749,7 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         flowing,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 if !flowing {
                     for &stmt in body {
@@ -679,8 +761,7 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
                 }
                 scope
@@ -702,8 +783,7 @@ impl<'i> crate::Typer<'i> {
                                 nesting,
                                 true,
                                 shadowed,
-                                class_entry,
-                            );
+                                class_entry, before, statement, );
                         }
                     }
                 } else {
@@ -716,9 +796,39 @@ impl<'i> crate::Typer<'i> {
                             nesting,
                             false,
                             shadowed,
-                            class_entry,
-                        );
+                            class_entry, before, statement, );
                     }
+                }
+                scope
+            }
+            Node::Statements {
+                kind: rigor_parse::StatementsKind::Inert,
+                body,
+                ..
+            } => {
+                if ast.hand_off(node_id).is_some() {
+                    scope = self.argument_floor(
+                        ast,
+                        interner,
+                        node_id,
+                        &scope,
+                        nesting,
+                        before,
+                        statement,
+                        shadowed,
+                        class_entry,
+                    );
+                }
+                for &stmt in body {
+                    scope = self.sweep(
+                        ast,
+                        interner,
+                        stmt,
+                        scope,
+                        nesting,
+                        false,
+                        shadowed,
+                        class_entry, before, statement, );
                 }
                 scope
             }
@@ -732,12 +842,450 @@ impl<'i> crate::Typer<'i> {
                         nesting,
                         false,
                         shadowed,
-                        class_entry,
-                    );
+                        class_entry, before, statement, );
                 }
                 scope
             }
         }
+    }
+
+    /// `UnmodelledUse::argument_hand_off.argument_floor`: floor each local
+    /// `node_id` hands bare and does not borrow.
+    #[allow(clippy::too_many_arguments)]
+    fn argument_floor(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        node_id: NodeId,
+        scope: &Scope,
+        nesting: usize,
+        before: &Scope,
+        statement: NodeId,
+        shadowed: &HashSet<String>,
+        class_entry: Option<usize>,
+    ) -> Scope {
+        let Some(hand) = ast.hand_off(node_id) else {
+            return scope.clone();
+        };
+        if !self.hands_content_local(ast, interner, hand, scope, shadowed, class_entry) {
+            return scope.clone();
+        }
+        if !self.escaping_hand_off(
+            ast,
+            interner,
+            node_id,
+            hand.kind,
+            scope,
+            nesting,
+            shadowed,
+            class_entry,
+        ) {
+            return scope.clone();
+        }
+        let mut scope = scope.clone();
+        let mut floor_one = |scope: Scope, arg: &HandOffArg| -> Scope {
+            let Some(name) =
+                self.local_read_name(ast, Some(arg.node), shadowed, class_entry)
+            else {
+                return scope;
+            };
+            let Some(ty) = scope.local(name) else {
+                return scope;
+            };
+            let held = before.local(name);
+            let allow_literal = nesting > 0
+                || self.writes_local(ast, statement, name)
+                || self.read_ahead(ast, statement, name, hand);
+            let Some(floored) = self.hand_off_floor(interner, ty, held, arg.copied, allow_literal)
+            else {
+                return scope;
+            };
+            self.floor_handed_local(ast, interner, &scope, name, ty, floored)
+        };
+        for arg in &hand.args {
+            scope = floor_one(scope, arg);
+        }
+        if let Some(block_pass) = hand.block_pass {
+            scope = floor_one(
+                scope,
+                &HandOffArg {
+                    node: block_pass,
+                    copied: false,
+                },
+            );
+        }
+        scope
+    }
+
+    /// `argument_hand_off.hands_content_local?`: whether an argument or the
+    /// block-pass is a local of this frame that holds a content fact not
+    /// already at its floor.
+    fn hands_content_local(
+        &self,
+        ast: &LoweredAst,
+        interner: &Interner,
+        hand: &HandOff,
+        scope: &Scope,
+        shadowed: &HashSet<String>,
+        class_entry: Option<usize>,
+    ) -> bool {
+        if let Some(block_pass) = hand.block_pass {
+            if self.content_read(ast, interner, block_pass, scope, shadowed, class_entry) {
+                return true;
+            }
+        }
+        hand.args.iter().any(|arg| {
+            self.content_read(ast, interner, arg.node, scope, shadowed, class_entry)
+        })
+    }
+
+    fn content_read(
+        &self,
+        ast: &LoweredAst,
+        interner: &Interner,
+        node_id: NodeId,
+        scope: &Scope,
+        shadowed: &HashSet<String>,
+        class_entry: Option<usize>,
+    ) -> bool {
+        let Some(name) = self.local_read_name(ast, Some(node_id), shadowed, class_entry) else {
+            return false;
+        };
+        let Some(ty) = scope.local(name) else {
+            return false;
+        };
+        self.literal_shape(interner, ty) && !self.floored_shape(interner, ty)
+    }
+
+    /// `argument_hand_off.floored_shape?`: a closed non-empty `HashShape`
+    /// whose values are all `Dynamic[top]`.
+    fn floored_shape(&self, interner: &Interner, ty: TypeId) -> bool {
+        let Type::HashShape(members, false) = interner.get(ty) else {
+            return false;
+        };
+        !members.is_empty()
+            && members
+                .iter()
+                .all(|m| self.is_gradual_top(interner, m.value))
+    }
+
+    fn is_gradual_top(&self, interner: &Interner, ty: TypeId) -> bool {
+        matches!(interner.get(ty), Type::Dynamic(facet) if *facet == interner.top())
+    }
+
+    /// `argument_hand_off.escaping_hand_off?`: whether `node_id` hands its
+    /// arguments to code nothing models.
+    #[allow(clippy::too_many_arguments)]
+    fn escaping_hand_off(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        node_id: NodeId,
+        kind: HandOffKind,
+        scope: &Scope,
+        nesting: usize,
+        shadowed: &HashSet<String>,
+        class_entry: Option<usize>,
+    ) -> bool {
+        if kind != HandOffKind::Call {
+            return true;
+        }
+        let Node::Call {
+            receiver, method, ..
+        } = ast.get(node_id)
+        else {
+            return true;
+        };
+        if self.probe(ast, *receiver, method) {
+            return false;
+        }
+        let receiver = *receiver;
+        if nesting > 0 && receiver.is_some_and(|r| self.reads_local(ast, r)) {
+            return true;
+        }
+        if self.hand_off_census_owned(ast, node_id) {
+            return false;
+        }
+        let Some(r) = receiver else {
+            return true;
+        };
+        if matches!(ast.get(r), Node::SelfExpr { .. }) {
+            return true;
+        }
+        let selector = self.sent_selector(ast, node_id, method);
+        let recv_ty = crate::narrowing::type_of_in_scope(ast, self, r, scope, interner);
+        let _ = (shadowed, class_entry);
+        !self.core_reader(ast, interner, recv_ty, &selector, scope)
+    }
+
+    fn probe(&self, ast: &LoweredAst, receiver: Option<NodeId>, method: &str) -> bool {
+        if !PROBES.contains(&method) {
+            return false;
+        }
+        match receiver {
+            None => true,
+            Some(r) => matches!(ast.get(r), Node::ConstantRead { .. }),
+        }
+    }
+
+    /// `StatementEvaluator#hand_off_census_owned?` as a name-based
+    /// over-approximation: a call that resolves to a project body, a literal
+    /// send naming one, or an opaque sink is owned by the callee floor, so
+    /// `argument_floor` leaves it alone.
+    fn hand_off_census_owned(&self, ast: &LoweredAst, node_id: NodeId) -> bool {
+        let Node::Call {
+            receiver,
+            method,
+            ..
+        } = ast.get(node_id)
+        else {
+            return false;
+        };
+        if matches!(method.as_str(), "send" | "public_send" | "__send__") {
+            return match self.reflective_called_name(ast, node_id) {
+                Some(target) => {
+                    self.source.call_may_mutate_arguments(&target)
+                        || self.source.project_method_name_any(&target)
+                }
+                None => true,
+            };
+        }
+        match method.as_str() {
+            "call" if receiver.is_some() => return true,
+            "instance_exec" | "class_exec" | "module_exec" => return true,
+            _ => {}
+        }
+        self.source.call_may_mutate_arguments(method)
+            || self.source.project_method_name_any(method)
+    }
+
+    /// `argument_hand_off.core_reader?`: whether `selector` on a receiver of
+    /// `ty` is a method of a value class that Ruby's own signatures declare,
+    /// that the project does not redefine and that does not keep its argument.
+    fn core_reader(
+        &self,
+        ast: &LoweredAst,
+        interner: &Interner,
+        ty: TypeId,
+        selector: &str,
+        scope: &Scope,
+    ) -> bool {
+        if let Type::Union(members) = interner.get(ty) {
+            let members = members.clone();
+            return members
+                .iter()
+                .all(|&m| self.core_reader(ast, interner, m, selector, scope));
+        }
+        let Some(class_name) = self.value_class(interner, ty) else {
+            return false;
+        };
+        if OBJECT_KEEPERS.contains(&selector) {
+            return false;
+        }
+        if KEEPERS
+            .iter()
+            .find(|(class, _)| *class == class_name)
+            .is_some_and(|(_, selectors)| selectors.contains(&selector))
+        {
+            return false;
+        }
+        if !self.index.class_has_method(class_name, selector) {
+            return false;
+        }
+        if self
+            .index
+            .instance_method_declared_outside_core(class_name, selector)
+        {
+            return false;
+        }
+        !self.project_definer(interner, scope, class_name, selector)
+    }
+
+    /// `argument_hand_off.value_class`: the value class a content carrier is
+    /// an instance of, or `None`.
+    fn value_class<'a>(
+        &'a self,
+        interner: &'a Interner,
+        ty: TypeId,
+    ) -> Option<&'a str> {
+        let name: &str = match interner.get(ty) {
+            Type::Tuple(_) => "Array",
+            Type::HashShape(_, _) => "Hash",
+            Type::Constant(scalar) => match scalar {
+                Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
+                Scalar::Int(_) | Scalar::BigInt(_) => "Integer",
+                Scalar::Float(_) => "Float",
+                Scalar::Sym(_) => "Symbol",
+                Scalar::Bool(true) => "TrueClass",
+                Scalar::Bool(false) => "FalseClass",
+                Scalar::Nil => "NilClass",
+                Scalar::Range(_) => "Range",
+                Scalar::Regexp(_) => "Regexp",
+                Scalar::Opaque(_) => return None,
+            },
+            Type::Nominal { class, .. } => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))?,
+            Type::IntegerRange { .. } => "Integer",
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                return self.value_class(interner, *base);
+            }
+            _ => return None,
+        };
+        VALUE_CLASSES.contains(&name).then_some(name)
+    }
+
+    /// `argument_hand_off.literal_member?`: a tuple, a hash shape, or a
+    /// literal constant (alone or in a union).
+    fn literal_member(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Constant(_) => self.literal_shape(interner, ty),
+            Type::Union(members) => {
+                let members = members.clone();
+                members.iter().any(|&m| self.literal_member(interner, m))
+            }
+            _ => false,
+        }
+    }
+
+    /// `argument_hand_off.hand_off_floor`: the floor a hand-off gives a local
+    /// of `ty`, or `None` when it changes nothing.
+    fn hand_off_floor(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        held: Option<TypeId>,
+        copied: bool,
+        allow_literal: bool,
+    ) -> Option<TypeId> {
+        if !self.literal_shape(interner, ty) {
+            return None;
+        }
+        if held != Some(ty) && (!self.literal_member(interner, ty) || !allow_literal) {
+            return None;
+        }
+        let floored = if copied {
+            self.splat_floor(interner, ty)
+        } else {
+            self.mutable_value_floor(interner, ty)
+        };
+        (floored != ty).then_some(floored)
+    }
+
+    /// `argument_hand_off.floor_handed_local`: a deeply frozen local keeps
+    /// what the proof covers; a shallow-frozen container takes its slot
+    /// floor; anything else takes `floored`.
+    fn floor_handed_local(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        scope: &Scope,
+        name: &str,
+        ty: TypeId,
+        floored: TypeId,
+    ) -> Scope {
+        let proof = frozen_local::proof(ast, scope, name);
+        if proof == Some(frozen_local::DEEP) {
+            return scope.clone();
+        }
+        let floored = if proof.is_some() {
+            self.frozen_container_floor(interner, ty)
+        } else {
+            floored
+        };
+        if floored == ty {
+            scope.clone()
+        } else {
+            scope.with_mutated_local(name, floored)
+        }
+    }
+
+    /// `argument_hand_off.read_ahead?`: whether `statement` reads `name`
+    /// before the hand-off returns, other than as its own argument.
+    fn read_ahead(
+        &self,
+        ast: &LoweredAst,
+        statement: NodeId,
+        name: &str,
+        hand: &HandOff,
+    ) -> bool {
+        let mut own: Vec<NodeId> = Vec::new();
+        for arg in &hand.args {
+            if matches!(ast.get(arg.node), Node::LocalVariableRead { name: n, .. } if n == name) {
+                own.push(arg.node);
+            }
+        }
+        if let Some(block_pass) = hand.block_pass {
+            if matches!(ast.get(block_pass), Node::LocalVariableRead { name: n, .. } if n == name) {
+                own.push(block_pass);
+            }
+        }
+        self.read_before(ast, statement, name, hand.end_offset, &own)
+    }
+
+    fn read_before(
+        &self,
+        ast: &LoweredAst,
+        node_id: NodeId,
+        name: &str,
+        limit: usize,
+        own: &[NodeId],
+    ) -> bool {
+        if ast.get(node_id).span().0 >= limit {
+            return false;
+        }
+        if matches!(ast.get(node_id), Node::LocalVariableRead { name: n, .. } if n == name) {
+            return !own.contains(&node_id);
+        }
+        frozen_local::child_nodes(ast, node_id)
+            .into_iter()
+            .any(|child| self.read_before(ast, child, name, limit, own))
+    }
+
+    /// `argument_hand_off.writes_local?`: whether `statement` writes `name`
+    /// anywhere in it, a closure's body included.
+    fn writes_local(&self, ast: &LoweredAst, node_id: NodeId, name: &str) -> bool {
+        let hit = match ast.get(node_id) {
+            Node::LocalVariableWrite { name: written, .. }
+            | Node::LocalVariableOpWrite { name: written, .. } => written == name,
+            Node::MultiWrite { targets, .. } => targets
+                .bound_names()
+                .iter()
+                .any(|(bound, _)| bound == name),
+            Node::Loop {
+                index, index_target, ..
+            } => {
+                let target_binds = index_target.as_ref().is_some_and(|t| {
+                    let mut names = Vec::new();
+                    t.collect_bound_names(&mut names);
+                    names.iter().any(|(b, _)| b == name)
+                });
+                index.iter().any(|(n, _)| n == name) || target_binds
+            }
+            Node::BeginRescue { clauses, .. } => clauses
+                .iter()
+                .any(|clause| clause.bound_name.as_deref() == Some(name)),
+            Node::UnmodeledWrite { names, .. } => names.iter().any(|n| n == name),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        frozen_local::child_nodes(ast, node_id)
+            .into_iter()
+            .any(|child| self.writes_local(ast, child, name))
+    }
+
+    /// `argument_hand_off.reads_local?`: `it` and `_1` lower as local reads.
+    fn reads_local(&self, ast: &LoweredAst, node_id: NodeId) -> bool {
+        if matches!(ast.get(node_id), Node::LocalVariableRead { .. }) {
+            return true;
+        }
+        frozen_local::child_nodes(ast, node_id)
+            .into_iter()
+            .any(|child| self.reads_local(ast, child))
     }
 
     /// `UnmodelledUse.receiver_floor`: the local `receiver` reads floored when
@@ -1427,5 +1975,187 @@ mod tests {
         assert_not_dynamic("a = [1]\ndef m\n  a.frob!\nend\n", "a");
         // A folded-dead `if` arm does not floor the continuation.
         assert_not_dynamic("a = [1]\nif false\n  a.frob!\nend\n", "a");
+    }
+
+    fn local_ty(src: &str, name: &str) -> (Interner, TypeId) {
+        let (i, _idx, ty) = local_type(src, name);
+        (i, ty)
+    }
+
+    #[test]
+    fn argument_floor_hand_offs_floor_and_borrow() {
+        // Signature-only callees and untyped receivers escape.
+        assert_dynamic("a = [1]\nputs a\n", "a");
+        assert_dynamic("s = \"abc\"\nputs s\n", "s");
+        assert_dynamic("a = [1]\no.keep(k: a)\n", "a");
+        assert_dynamic("a = [1]\no.keep(a: a)\n", "a");
+        assert_dynamic("s = +\"to_s\"\no.keep(&s)\n", "s");
+        // Proven borrows keep the literal.
+        assert_not_dynamic("a = [1]\n[0].concat(a)\n", "a");
+        assert_not_dynamic("a = [1]\n{ k: 0 }.key?(a)\n", "a");
+        assert_not_dynamic("a = [1]\n[[1]].include?(a)\n", "a");
+        assert_not_dynamic(
+            "def own(x) = x.size\na = [1]\nown(a)\n",
+            "a",
+        );
+        // The returned-parameter callee floors (`sink` FP fix).
+        assert_dynamic("def sink(a) = a\na = [1]\nsink(a)\n", "a");
+        // A closed hash shape keeps its keys and presence.
+        let (i, ty) = local_ty("h = { a: \"x\" }\nputs h\n", "h");
+        let Type::HashShape(members, false) = i.get(ty) else {
+            panic!("hash shape kept, got {}", rigor_types::display::describe(&i, ty));
+        };
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].key, ShapeKey::Sym("a".into()));
+        assert!(!members[0].optional);
+        assert!(matches!(i.get(members[0].value), Type::Dynamic(_)));
+        // `**h` is a copied splat: the shape keeps its key and floors the slot.
+        let (i, ty) = local_ty("h = { k: [1] }\no.keep(**h)\n", "h");
+        let Type::HashShape(members, false) = i.get(ty) else {
+            panic!("double-splat hash shape kept, got {}", rigor_types::display::describe(&i, ty));
+        };
+        assert_eq!(members[0].key, ShapeKey::Sym("k".into()));
+        assert!(matches!(i.get(members[0].value), Type::Dynamic(_)));
+        // A splat tuple keeps arity and floors its slots; a splat String floors.
+        let (mut i, ty) = local_ty("a = [1, [2]]\nputs(*a)\n", "a");
+        let elems = match i.get(ty) {
+            Type::Tuple(elems) => elems.clone(),
+            _ => panic!("splat tuple keeps arity, got {}", rigor_types::display::describe(&i, ty)),
+        };
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0], i.int(1));
+        assert!(matches!(i.get(elems[1]), Type::Dynamic(_)));
+        assert_dynamic("s = +\"str\"\nputs(*s)\n", "s");
+        // A literal String hand-off without magic comment floors.
+        assert_dynamic("s = \"abc\"\nputs s\n", "s");
+    }
+
+    #[test]
+    fn argument_floor_frozen_proof_keeps_and_shallow_floors() {
+        // Deep-frozen String keeps its literal.
+        let (i, ty) = local_ty("# frozen_string_literal: true\ns = \"lit\"\nputs s\n", "s");
+        assert!(matches!(i.get(ty), Type::Constant(Scalar::Str(s)) if s == "lit"));
+        let (i, ty) = local_ty("s = \"lit\".freeze\nputs s\n", "s");
+        assert!(matches!(i.get(ty), Type::Constant(Scalar::Str(s)) if s == "lit"));
+        // Deep-frozen array (magic comment) keeps its tuple.
+        let (i, ty) = local_ty(
+            "# frozen_string_literal: true\nt = [\"a\", \"b\"].freeze\nputs t\n",
+            "t",
+        );
+        assert!(matches!(i.get(ty), Type::Tuple(elems) if elems.len() == 2));
+        // Shallow-frozen array keeps arity and floors each slot.
+        let (i, index, ty) = local_type("t = [\"a\", \"b\"].freeze\nputs t\n", "t");
+        let Type::Tuple(elems) = i.get(ty) else {
+            panic!("shallow frozen tuple kept, got {}", rigor_types::display::describe(&i, ty));
+        };
+        for &elem in elems {
+            let Type::Dynamic(facet) = i.get(elem) else {
+                panic!("slot floored, got {}", rigor_types::display::describe(&i, elem));
+            };
+            let Type::Nominal { class, args } = i.get(*facet) else {
+                panic!("slot facet is the class nominal");
+            };
+            assert_eq!(index.class_name_for_id(*class), Some("String"));
+            assert!(args.is_empty());
+        }
+        // Shallow-frozen hash keeps keys and floors values to Dynamic[String].
+        let (i, ty) = local_ty("h = { k: \"v\" }.freeze\nputs h\n", "h");
+        let members = match i.get(ty) {
+            Type::HashShape(members, false) => members.clone(),
+            _ => panic!("shallow frozen hash kept, got {}", rigor_types::display::describe(&i, ty)),
+        };
+        assert_eq!(members[0].key, ShapeKey::Sym("k".into()));
+        assert!(matches!(i.get(members[0].value), Type::Dynamic(_)));
+        // Shallow-frozen tuple keeps its last constant slot.
+        let (mut i, ty) = local_ty("t = [[1], 2].freeze\nputs t\n", "t");
+        let elems = match i.get(ty) {
+            Type::Tuple(elems) => elems.clone(),
+            _ => panic!("shallow frozen tuple kept, got {}", rigor_types::display::describe(&i, ty)),
+        };
+        assert!(matches!(i.get(elems[0]), Type::Dynamic(_)));
+        assert_eq!(elems[1], i.int(2));
+        // Declined proofs floor: rebound, compound and block-shadowed.
+        assert_dynamic("s = \"lit\"\ns = +\"other\"\nputs s\n", "s");
+        assert_dynamic("s = \"lit\"\ns += \"more\"\nputs s\n", "s");
+        assert_dynamic("s = \"lit\"\n[1].each { |s| s }\nputs s\n", "s");
+    }
+
+    #[test]
+    fn mutable_value_floor_is_total_wider_and_idempotent() {
+        let (index, source, _ast, mut i) = typer_for("nil");
+        let typer = Typer::with_source(&index, &source);
+        let string_class = index.class_id("String").expect("String");
+        let array_class = index.class_id("Array").expect("Array");
+        let one = i.int(1);
+        let string_lit = i.intern(Type::Constant(Scalar::Str("a".into())));
+        let one_tuple = i.intern(Type::Tuple(vec![one]));
+        let shape = i.intern(Type::HashShape(
+            vec![ShapeMember {
+                key: ShapeKey::Sym("a".into()),
+                value: one,
+                optional: true,
+            }],
+            false,
+        ));
+        let array_one = i.intern(Type::Nominal {
+            class: array_class,
+            args: vec![one],
+        });
+        let string_nominal = i.intern(Type::Nominal {
+            class: string_class,
+            args: Vec::new(),
+        });
+        let nil = i.nil();
+        let samples = vec![string_lit, one_tuple, shape, array_one, string_nominal, one, nil];
+        for sample in samples {
+            let floored = typer.mutable_value_floor(&mut i, sample);
+            let again = typer.mutable_value_floor(&mut i, floored);
+            assert_eq!(again, floored, "idempotent");
+            // Wider: flooring a union member-wise equals the union of floors.
+            let two = i.int(2);
+            let union = Algebra::union(&mut i, &[sample, two]);
+            let union_floored = typer.mutable_value_floor(&mut i, union);
+            let two_floored = typer.mutable_value_floor(&mut i, two);
+            let memberwise = Algebra::union(&mut i, &[floored, two_floored]);
+            assert_eq!(union_floored, memberwise, "union member-wise");
+        }
+        // #4031: a tuple element floors to the gradual member alone (no
+        // `Dynamic[Integer]` facet, no kept literal).
+        let one = i.int(1);
+        let tuple = i.intern(Type::Tuple(vec![one]));
+        let floored = typer.mutable_value_floor(&mut i, tuple);
+        let Type::Dynamic(facet) = i.get(floored) else {
+            panic!("tuple floors gradual at the top");
+        };
+        let facet = *facet;
+        let (class, args) = match i.get(facet) {
+            Type::Nominal { class, args } => (*class, args.clone()),
+            _ => panic!("gradual facet is the carrier"),
+        };
+        assert_eq!(class, array_class);
+        assert_eq!(args, vec![i.untyped()]);
+    }
+
+    #[test]
+    fn frozen_container_and_splat_floor_keep_shape() {
+        let (index, source, _ast, mut i) = typer_for("nil");
+        let typer = Typer::with_source(&index, &source);
+        let one = i.int(1);
+        let inner = i.intern(Type::Tuple(vec![one]));
+        let tuple = i.intern(Type::Tuple(vec![one, inner]));
+        let frozen = typer.frozen_container_floor(&mut i, tuple);
+        let elems = match i.get(frozen) {
+            Type::Tuple(elems) => elems.clone(),
+            _ => panic!("frozen container keeps tuple arity"),
+        };
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0], one);
+        assert!(matches!(i.get(elems[1]), Type::Dynamic(_)));
+        // splat_floor on a String takes the mutable-value floor.
+        let lit = i.intern(Type::Constant(Scalar::Str("s".into())));
+        let floored = typer.splat_floor(&mut i, lit);
+        assert!(matches!(i.get(floored), Type::Dynamic(_)));
+        // frozen_container_floor on a String leaves it unchanged.
+        assert_eq!(typer.frozen_container_floor(&mut i, lit), lit);
     }
 }

@@ -68,6 +68,7 @@ mod exits;
 mod expr_type;
 mod flow_eval;
 mod flow_writes;
+mod frozen_local;
 mod guard_suppression;
 mod loop_edges;
 mod match_globals;

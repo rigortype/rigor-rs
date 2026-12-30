@@ -5,7 +5,9 @@
 
 use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
-use rigor_parse::object_effects_tables::CONSTANT_SELF_RETURNERS;
+use rigor_parse::object_effects_tables::{
+    COLLECTION_ADDERS, CONSTANT_SELF_RETURNERS, ELEMENT_ADDERS, TYPE_PRESERVING_MUTATORS,
+};
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
 use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
@@ -1786,6 +1788,16 @@ impl<'i> Typer<'i> {
                 if untyped_arg {
                     return interner.untyped();
                 }
+                // #4031 — `SelfSubstitute` on a `Dynamic` receiver keeps the
+                // gradual top: a floored `[1, 2]` (`Dynamic[Array[Dynamic[top]]]`)
+                // calling `dup` reads `Dynamic[Array]`, not the raw `Array`
+                // that would refute a declared `non-empty-array[Integer]`
+                // return on correct code.
+                if let Some(ty) =
+                    self.self_substitute_dynamic_return(recv_ty, class_name, method, interner)
+                {
+                    return ty;
+                }
                 if let Some(class_id) = self.index.class_id(ret_class) {
                     let optimistic_return =
                         self.index.method_implicitly_returns_nil(class_name, method);
@@ -2527,6 +2539,69 @@ impl<'i> Typer<'i> {
             }
             _ => None,
         }
+    }
+
+    /// `SelfSubstitute.for` for a `Dynamic` receiver whose RBS return is
+    /// `self` (#4031): the gradual top stays on the result. `None` for any
+    /// other receiver/return, a receiver with no type arguments (the older
+    /// `Dynamic[String]` gap), or a mutator verdict that drops them.
+    fn self_substitute_dynamic_return(
+        &self,
+        recv_ty: TypeId,
+        class_name: &str,
+        method: &str,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Type::Dynamic(facet) = interner.get(recv_ty).clone() else {
+            return None;
+        };
+        let Type::Nominal { class, args } = interner.get(facet).clone() else {
+            return None;
+        };
+        let facet_class = self
+            .index
+            .class_name_for_id(class)
+            .or_else(|| self.source.class_name_for_id(class))?;
+        if facet_class != class_name || args.is_empty() {
+            return None;
+        }
+        let overloads = self.index.method_overloads(class_name, method)?;
+        if overloads.is_empty()
+            || !overloads
+                .iter()
+                .all(|ov| matches!(ov.return_shape, RbsConstantShape::SelfType))
+        {
+            return None;
+        }
+        let preserves = TYPE_PRESERVING_MUTATORS.contains(&method)
+            || (!ELEMENT_ADDERS.contains(&method)
+                && !COLLECTION_ADDERS.contains(&method)
+                && method != "insert"
+                && !crate::ARRAY_MUTATORS.contains(&method)
+                && !crate::HASH_MUTATORS.contains(&method)
+                && !method.ends_with('!'));
+        if !preserves {
+            return None;
+        }
+        let widened: Vec<TypeId> = args
+            .iter()
+            .map(|&a| self.deep_widen_for_self(a, interner))
+            .collect();
+        let all_untyped = widened.iter().all(|&a| {
+            matches!(interner.get(a), Type::Dynamic(f) if *f == interner.top())
+        });
+        let inner = if all_untyped {
+            interner.intern(Type::Nominal {
+                class,
+                args: Vec::new(),
+            })
+        } else {
+            interner.intern(Type::Nominal {
+                class,
+                args: widened,
+            })
+        };
+        Some(interner.intern(Type::Dynamic(inner)))
     }
 
     /// rigor-rs#775 — the reference `OverloadSelector` pass 0

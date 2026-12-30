@@ -6081,6 +6081,14 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
         floor: bool,
     ) {
+        // The statement-entry scope for the after-statement floor's
+        // refinement-keep rule, captured before any binding below mutates
+        // `env` (built only when a local holds a literal shape).
+        let floor_before = if floor {
+            self.check_floor_before_scope(interner, env)
+        } else {
+            None
+        };
         // A non-sequenced node whose operands may run a plain reader is
         // evaluated with `$_` already forgotten (`LastLine`'s
         // `forget_last_line_first?`); a read before the reader pays the
@@ -6681,7 +6689,7 @@ impl<'i> Typer<'i> {
         // its Scope for closures and method bodies). Not at an operand child:
         // a later operand of one statement still reads the pre-floor binding.
         if floor {
-            self.check_floor_env(ast, interner, id, env, dead);
+            self.check_floor_env(ast, interner, id, env, dead, floor_before.as_ref());
         }
     }
 
@@ -7539,7 +7547,7 @@ impl<'i> Typer<'i> {
     /// widening recurses through type arguments and nested shape carriers. A
     /// Tuple becomes `Array[union]`; a HashShape becomes `Hash[key, value]`.
     /// `Constant[nil]` keeps its pin, matching `widen_value_pinned`.
-    fn deep_widen_for_self(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
+    pub(crate) fn deep_widen_for_self(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
         match interner.get(ty).clone() {
             Type::Tuple(elements) => {
                 let Some(array) = self.index.class_id("Array") else {
