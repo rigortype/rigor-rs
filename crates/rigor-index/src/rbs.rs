@@ -7093,6 +7093,15 @@ impl CoreData {
         self.qualified_ancestors(qname).0
     }
 
+    /// Whether `qname`'s qualified instance ancestor chain resolves completely
+    /// (rigor-rs#1400): an unresolved superclass/mixin or unbuildable link
+    /// makes the reference's `build_instance` raise, so dispatch on the class
+    /// reads `Dynamic[top]`. Unknown names answer `false`; callers gate on
+    /// `knows_qualified_class` first.
+    pub fn qualified_chain_complete(&self, qname: &str) -> bool {
+        self.qualified_ancestors(qname).1
+    }
+
     fn qualified_ancestors(&self, qname: &str) -> (Vec<&'static str>, bool) {
         let Some((&start, _)) = self.qualified.get_key_value(qname) else {
             return (Vec::new(), false);
@@ -13842,24 +13851,6 @@ impl Builder {
         for (qual, clauses) in &tracking.extend_clauses {
             if clauses.iter().any(mixin_fails) {
                 out.push((qual, true));
-            }
-        }
-
-        // rigor-rs#1400: an unresolved superclass (`class X < Nope`) fails
-        // `build_instance` with `NoSuperclassFoundError` on the reference, so
-        // the class's instance definition reads `Dynamic[top]` too — not only
-        // its singleton side. The exact warning row is already reconstructed
-        // by `compute_definition_build_facts`; mark the instance failure here
-        // so `X.new.nil?` / `W#one.nil?` on an `X` return stay untyped.
-        for (&qual, entry) in &self.qualified {
-            if entry.is_module {
-                continue;
-            }
-            let Some((w, ctx)) = &entry.superclass_written else {
-                continue;
-            };
-            if self.resolve_header_ref(w, ctx).is_none() {
-                out.push((qual, false));
             }
         }
 

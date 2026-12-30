@@ -4049,8 +4049,16 @@ impl<'i> Typer<'i> {
                     // CLASS reads `Dynamic[top]`. Prefer the exact qualified
                     // entry (`receiver_is_module`) so a nested module twin
                     // never hides a failed top-level class (#1400).
+                    if self.index.receiver_is_module(name) {
+                        return false;
+                    }
+                    // rigor-rs#1400: a class whose qualified chain is
+                    // incomplete (e.g. `class X < Nope`, a failed superclass or
+                    // mixin link) fails `build_instance` on the reference even
+                    // when the entry itself was not blanked.
                     self.index.instance_receiver_failed(name)
-                        && !self.index.receiver_is_module(name)
+                        || (self.index.knows_qualified_class(name)
+                            && !self.index.qualified_chain_complete(name))
                 }),
             Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
             Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
