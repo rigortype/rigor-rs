@@ -1,5 +1,5 @@
 crates/rigor-infer/src/flow_eval.rs 130
-crates/rigor-infer/src/flow_writes.rs 77
+crates/rigor-infer/src/flow_writes.rs 89
 crates/rigor-infer/src/dead.rs 30
 crates/rigor-infer/src/def_local_marks.rs 30
 crates/rigor-infer/src/reach.rs 24
