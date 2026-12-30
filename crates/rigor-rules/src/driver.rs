@@ -951,8 +951,8 @@ fn refinement_regions(
                         // list (an activated module is never opaque).
                         None if index.is_module(name)
                             || index.is_qualified_module(name)
-                            || index.knows_class(name)
-                            || index.knows_qualified_class(name) =>
+                            || index.knows_declared_class(name)
+                            || index.knows_declared_qualified_class(name) =>
                         {
                             out.push((
                                 span.1,
@@ -1005,8 +1005,8 @@ fn refinement_regions(
                             }
                             None if index.is_module(name)
                                 || index.is_qualified_module(name)
-                                || index.knows_class(name)
-                                || index.knows_qualified_class(name) =>
+                                || index.knows_declared_class(name)
+                                || index.knows_declared_qualified_class(name) =>
                             {
                                 out.push((
                                     lit_span.0,

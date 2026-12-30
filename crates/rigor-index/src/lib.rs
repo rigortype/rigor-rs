@@ -303,6 +303,17 @@ impl CoreIndex {
         self.data.knows_qualified_class(qname)
     }
 
+    /// Whether `class_name` has a declared class/module entry (excludes
+    /// unnormalisable class-alias names, unlike [`Self::knows_class`]).
+    pub fn knows_declared_class(&self, class_name: &str) -> bool {
+        self.data.knows_declared_class(class_name)
+    }
+
+    /// The qualified twin of [`Self::knows_declared_class`].
+    pub fn knows_declared_qualified_class(&self, qname: &str) -> bool {
+        self.data.knows_declared_qualified_class(qname)
+    }
+
     /// Whether `class_name` was INTRODUCED by project-`sig/` ingestion (ADR-0033)
     /// rather than carried by a bundled (core/stdlib/plugin) RBS. The dispatch
     /// rules witness an `X.new` instance-method typo on such a project-authored

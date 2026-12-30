@@ -1990,6 +1990,12 @@ pub struct CoreData {
     /// typed by one is `Dynamic[top]` there (never a method-bearing class),
     /// so the undefined-method gates must never witness through them either.
     synthesized_type_names: HashSet<&'static str>,
+    /// rigor-rs#854: class/module-alias names whose normalisation fails (a
+    /// cycle or an unresolvable target). The reference's `rbs_class_known?`
+    /// consults `env.class_decls ∪ env.class_alias_decls`, so a member type
+    /// written as such an alias name is a known class, not an undefined
+    /// reference (`stub_typed_param` must not decline the diagnostic).
+    failed_class_aliases: HashSet<&'static str>,
     /// Issue #129: the `rigor:v1:conforms-to` scan tables (see
     /// [`conformance`]). Read only by [`Self::conformance_findings`].
     conformance: conformance::ConformanceData,
@@ -2548,6 +2554,12 @@ impl CoreData {
         let conformance = std::mem::take(&mut builder.conformance).finish();
         let stats_unattributed_classes = std::mem::take(&mut builder.stats_unattributed_classes);
 
+        // rigor-rs#854: a project class whose instance-side member type names
+        // a class/module alias that cannot normalise fails its RBS definition
+        // build (`NoTypeFoundError`) on the reference — and takes the singleton
+        // side and superclass descendants with it. Computed before
+        // `unresolved_project_type_failures` takes `member_type_refs`.
+        let alias_poisoned = builder.alias_cycle_poisoned_classes();
         // rigor-rs#1320: a project reopen of a pre-existing class that names a
         // type nothing provides fails its definition build (`NoTypeFoundError`)
         // on the reference — the stub pass only stubs project-primary classes.
@@ -2587,6 +2599,7 @@ impl CoreData {
         // reference fails to build (`rbs.coverage.definition-build-failed`);
         // decline them like an unbuildable definition, both sides.
         let core_failures = builder.core_health_failures();
+        let failed_class_aliases = builder.unnormalisable_class_aliases();
         let mut definition_tracking = std::mem::take(&mut builder.definition_tracking);
 
         let (
@@ -2700,6 +2713,29 @@ impl CoreData {
                 }
             }
         }
+        // rigor-rs#854: a class/module whose instance-side member type names an
+        // unnormalisable class/module alias reads `Dynamic[top]` on both sides
+        // in the reference. Keep the declaration tables (an includer's
+        // `define_instance` import must still build) and set the unbuildable
+        // flags; a module's `instance_def_nil` lets an includer's ancestor walk
+        // pass through it (include/prepend do NOT propagate the failure).
+        for name in alias_poisoned {
+            let apply = |entry: &mut ClassEntry| {
+                entry.instance_unbuildable = true;
+                entry.singleton_unbuildable = true;
+                if entry.is_module {
+                    entry.instance_def_nil = true;
+                }
+            };
+            if let Some(entry) = qualified.get_mut(name) {
+                apply(entry);
+            }
+            if !name.contains("::") {
+                if let Some(entry) = classes.get_mut(name) {
+                    apply(entry);
+                }
+            }
+        }
         if !classes.is_empty() {
             let mut data = Self {
                 source,
@@ -2721,6 +2757,7 @@ impl CoreData {
                 constant_types,
                 type_names,
                 synthesized_type_names,
+                failed_class_aliases,
                 conformance,
                 definition_build_facts: DefinitionBuildFacts::default(),
                 ancestors_memo: Mutex::new(HashMap::new()),
@@ -2817,6 +2854,16 @@ impl CoreData {
     /// registered key cannot be present — checked BEFORE hashing so a
     /// pathologically long `ConstantRead` name (rigor-rs#657) stays O(1).
     pub fn knows_class(&self, class_name: &str) -> bool {
+        (class_name.len() <= self.max_class_key_len && self.classes.contains_key(class_name))
+            || self.failed_class_aliases.contains(class_name)
+    }
+
+    /// Whether `class_name` has a declared class/module entry in the index.
+    /// Unlike [`Self::knows_class`], this excludes class/module-alias names
+    /// whose normalisation failed: such a name counts as RBS class-known for
+    /// the parameter-side gate (`env.class_decls ∪ env.class_alias_decls`), but
+    /// it is not a declared refinement module/class.
+    pub fn knows_declared_class(&self, class_name: &str) -> bool {
         class_name.len() <= self.max_class_key_len && self.classes.contains_key(class_name)
     }
 
@@ -2840,6 +2887,13 @@ impl CoreData {
     /// key — each qualified name is its own entry. This is the Slice-2 seam;
     /// no existing rule calls it yet.
     pub fn knows_qualified_class(&self, qname: &str) -> bool {
+        (qname.len() <= self.max_qualified_key_len && self.qualified.contains_key(qname))
+            || self.failed_class_aliases.contains(qname)
+    }
+
+    /// The qualified twin of [`Self::knows_declared_class`]: declared
+    /// class/module entries only, excluding unnormalisable alias names.
+    pub fn knows_declared_qualified_class(&self, qname: &str) -> bool {
         qname.len() <= self.max_qualified_key_len && self.qualified.contains_key(qname)
     }
 
@@ -12739,6 +12793,7 @@ impl CoreData {
             // missing-type stubs.
             type_names: HashSet::new(),
             synthesized_type_names: HashSet::new(),
+            failed_class_aliases: HashSet::new(),
             conformance: conformance::ConformanceData::default(),
             definition_build_facts: DefinitionBuildFacts::default(),
             ancestors_memo: Mutex::new(HashMap::new()),
@@ -14148,6 +14203,151 @@ impl Builder {
         self.definition_tracking = tracking;
         self.definition_tracking.structural_unsupported.extend(unsupported);
         out
+    }
+
+    /// rigor-rs#854: the class/module-alias names whose own normalisation
+    /// fails (a cycle or an unresolvable target). Exported so the post-build
+    /// `knows_class` mirrors the reference's
+    /// `env.class_decls ∪ env.class_alias_decls`.
+    fn unnormalisable_class_aliases(&self) -> HashSet<&'static str> {
+        let aliases = &self.class_alias_targets;
+        let mut out = HashSet::new();
+        for &name in aliases.keys() {
+            let (rhs, actx) = &aliases[name];
+            let mut visited: HashSet<String> = HashSet::new();
+            if normalize_alias(
+                name,
+                rhs,
+                actx,
+                &self.known_type_names,
+                aliases,
+                &mut visited,
+            )
+            .is_none()
+            {
+                out.insert(name);
+            }
+        }
+        out
+    }
+
+    /// rigor-rs#854: whether resolving `written` in `ctx` enters
+    /// `class_alias_targets` and the alias normalisation (`normalize_alias` /
+    /// `resolve_namespace0`) returns `None` — a class/module-alias cycle or an
+    /// unresolvable alias target. A name that is simply absent is NOT this
+    /// failure (the stub pass owns it), and a name that normalises to a real
+    /// declaration (`Ok` → `String`, `A` → `B` → `String`) does not fail.
+    fn alias_normalization_fails(&self, written: &str, ctx: &[&'static str]) -> bool {
+        let aliases = &self.class_alias_targets;
+        if aliases.is_empty() {
+            return false;
+        }
+        let (absolute, body) = match written.strip_prefix("::") {
+            Some(rest) => (true, rest),
+            None => (false, written),
+        };
+        let mut segs = body.split("::");
+        let Some(head) = segs.next() else { return false };
+        if head.is_empty() {
+            return false;
+        }
+        let tail: Vec<&str> = segs.collect();
+        let mut ns: String = if absolute {
+            if self.known_type_names.contains(head) || aliases.contains_key(head) {
+                head.to_string()
+            } else {
+                return false;
+            }
+        } else {
+            let mut hit = None;
+            for scope in ctx.iter().rev().copied().chain([""]) {
+                let cand = if scope.is_empty() {
+                    head.to_string()
+                } else {
+                    format!("{scope}::{head}")
+                };
+                if self.known_type_names.contains(cand.as_str())
+                    || aliases.contains_key(cand.as_str())
+                {
+                    hit = Some(cand);
+                    break;
+                }
+            }
+            match hit {
+                Some(cand) => cand,
+                None => return false,
+            }
+        };
+        let mut visited: HashSet<String> = HashSet::new();
+        if let Some((rhs, actx)) = aliases.get(ns.as_str()) {
+            match normalize_alias(&ns, rhs, actx, &self.known_type_names, aliases, &mut visited) {
+                Some(t) => ns = t,
+                None => return true,
+            }
+        }
+        for seg in tail {
+            let cand = format!("{ns}::{seg}");
+            if self.known_type_names.contains(cand.as_str()) {
+                ns = cand;
+                continue;
+            }
+            match aliases.get(cand.as_str()) {
+                Some((rhs, actx)) => match normalize_alias(
+                    &cand,
+                    rhs,
+                    actx,
+                    &self.known_type_names,
+                    aliases,
+                    &mut visited,
+                ) {
+                    Some(t) => ns = t,
+                    None => return true,
+                },
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// rigor-rs#854: the project classes/modules whose instance-side member
+    /// type (`validate_type_params`'s priority-0 set: plain instance methods
+    /// and instance attribute types) names an unnormalisable class/module
+    /// alias. RBS's `DefinitionBuilder#build_instance` raises
+    /// `NoTypeFoundError` on the alias name, taking the whole definition (and
+    /// its singleton build) to `Dynamic[top]`. Closed over SUPERCLASS links
+    /// only, transitively; include/prepend do not propagate it.
+    fn alias_cycle_poisoned_classes(&self) -> HashSet<&'static str> {
+        let mut poisoned: HashSet<&'static str> = HashSet::new();
+        for (&qual, refs) in &self.definition_tracking.member_type_refs {
+            if refs.iter().any(|r| {
+                r.instance_side
+                    && r.priority == 0
+                    && self.alias_normalization_fails(r.written, &r.ctx)
+            }) {
+                poisoned.insert(qual);
+            }
+        }
+        if !poisoned.is_empty() {
+            loop {
+                let mut grew = false;
+                for (&qual, entry) in &self.qualified {
+                    if poisoned.contains(qual) {
+                        continue;
+                    }
+                    if self
+                        .superclass_key(qual, entry)
+                        .is_some_and(|sup| poisoned.contains(sup))
+                    {
+                        poisoned.insert(qual);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+        }
+        poisoned
     }
 
     /// rigor-rs#1320: find the pre-existing classes/modules whose project
@@ -20643,6 +20843,11 @@ mod structural_failure_tests;
 /// self-type arity, module superclasses, namespace leaf collisions).
 #[cfg(test)]
 mod definition_build_fp_tests;
+
+/// rigor-rs#854: a project class whose instance member names a class/module
+/// alias that cannot normalise fails its RBS definition build.
+#[cfg(test)]
+mod class_alias_cycle_tests;
 
 /// Issue #168: project `sig/` `use` directives, the `resolve-type-names`
 /// magic comment, and missing-referenced-type stubs — the acceptance rows a
