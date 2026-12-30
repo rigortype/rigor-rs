@@ -2954,12 +2954,13 @@ fn hash_index_on_bignum_key_folds() {
 
 #[test]
 fn hash_fetch_present_folds_missing_declines() {
-    // h08: `.fetch(:a)` folds to the value; a miss DECLINES (KeyError) →
-    // the RBS Hash tier answers (not a folded Constant).
+    // h08: `.fetch(:a)` folds to the value; a miss DECLINES the shape fold
+    // (KeyError) → RBS dispatch projects `Hash[K, V]` and answers `V`
+    // (rigor-rs#1484; the v0.4.9 oracle reports `for 1` for the miss too).
     let (i, ty) = type_of_projection(b"v = { a: 1 }.fetch(:a)\n", "fetch");
     assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
     let (i, ty) = type_of_projection(b"v = { a: 1 }.fetch(:z)\n", "fetch");
-    assert!(!matches!(i.get(ty), Type::Constant(_)), "fetch miss must not fold to a Constant");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
 }
 
 #[test]

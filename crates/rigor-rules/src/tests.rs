@@ -16308,3 +16308,49 @@ fn phase24_floored_dynamic_string_dispatch_stays_pin_safe() {
         1
     );
 }
+
+// --- rigor-rs#1484: Dynamic[facet] dispatch after the Phase 2.4 floor ---
+// Every row below is reported by both the v0.4.9 pin and the v0.5.1
+// reference; the port was silent after the floor-triggering call.
+#[test]
+fn issue1484_dynamic_facet_dispatch_after_floor() {
+    for (src, second) in [
+        (
+            b"a = [1]\na.frob!\na.empty?.nope\n".as_slice(),
+            "undefined method `nope' for bool",
+        ),
+        (
+            b"a = [1]\na.frob!\na.each_slice(1).to_a.nope\n".as_slice(),
+            "undefined method `nope' for Array",
+        ),
+        (
+            b"h = { a: 1 }\nh.frob!\nh.default.nope\n".as_slice(),
+            "undefined method `nope' for nil",
+        ),
+        (
+            b"s = \"\\xff\"\ns.frob!\ns.valid_encoding?.nope\n".as_slice(),
+            "undefined method `nope' for bool",
+        ),
+        (
+            b"s = \"abc\"\ns.frob!\ns.gsub(\"a\", \"b\").nope\n".as_slice(),
+            "undefined method `nope' for String",
+        ),
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 2, "{}: {diags:?}", String::from_utf8_lossy(src));
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert!(diags[0].message.contains("frob!"), "{diags:?}");
+        assert_eq!(diags[1].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(diags[1].message, second);
+    }
+    // Must-still-fire controls: unfloored literal, the Phase 2.4 `.first`
+    // retraction, the broken-String fold guard, and an answered chain.
+    assert_eq!(run(b"a = [1]\na.empty?.nope\n").len(), 1);
+    assert_eq!(run(b"a = [1]\na.frob!\na.first.nope\n").len(), 1);
+    assert_eq!(run(b"s = \"\\xff\"\ns.frob!\ns.upcase.nope\n").len(), 1);
+    assert_eq!(run(b"s = \"abc\"\ns.frob!\ns.gsub(\"a\", \"b\").size\n").len(), 1);
+    // The Binding residual is pin-correct and left alone (v0.5.1 floors).
+    let diags = run(b"b = binding\nb.irb\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `irb' for Binding");
+}

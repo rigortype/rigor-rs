@@ -7539,7 +7539,7 @@ impl<'i> Typer<'i> {
     /// widening recurses through type arguments and nested shape carriers. A
     /// Tuple becomes `Array[union]`; a HashShape becomes `Hash[key, value]`.
     /// `Constant[nil]` keeps its pin, matching `widen_value_pinned`.
-    fn deep_widen_for_self(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
+    pub(crate) fn deep_widen_for_self(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
         match interner.get(ty).clone() {
             Type::Tuple(elements) => {
                 let Some(array) = self.index.class_id("Array") else {

@@ -750,6 +750,26 @@ impl<'i> Typer<'i> {
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
 
+        // Phase 2.4 pin-safe broken-String dispatch: the floor keeps a broken
+        // String literal fully gradual behind `BROKEN_STRING_FLOOR` so the
+        // `upcase`/`downcase`/`capitalize`/`swapcase` folds stay silent on
+        // v0.4.9. `valid_encoding?` is not one of those folds — both oracles
+        // report its concrete result (`false` at v0.4.9, `bool` at v0.5.1) —
+        // so answer the RBS `bool` here and leave every other selector to the
+        // gradual fallthrough.
+        if method == "valid_encoding?"
+            && args.is_empty()
+            && matches!(
+                interner.get(recv_ty),
+                Type::Refined { refinement, .. }
+                    if *refinement == RefinementId::BROKEN_STRING_FLOOR
+            )
+        {
+            let t = interner.true_();
+            let f = interner.false_();
+            return rigor_types::Algebra::join(interner, t, f);
+        }
+
         // N9 inline-RBS decline (issue #1465): a member carrying an inline
         // annotation (or a member of a class-level annotated class/module) is
         // declared-but-unread — its return is `Dynamic` and no body-derived
@@ -1771,6 +1791,20 @@ impl<'i> Typer<'i> {
                 // above already minted; without it, stay Dynamic instead of
                 // emitting the reference-drifted bare class name.
                 if ret_class == "Enumerator" {
+                    if let Some(ty) = self.block_free_overload_return(
+                        class_name,
+                        recv_ty,
+                        method,
+                        ast,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        args_unknown_correspondence,
+                        env,
+                        interner,
+                    ) {
+                        return ty;
+                    }
                     return interner.untyped();
                 }
                 // #521 in the GENERIC dispatch (issue #118). The flat return
@@ -1863,6 +1897,32 @@ impl<'i> Typer<'i> {
             // unanimous overload return shape here.
             if let Some(ty) = self.rbs_literal_return(class_name, method, false, false, interner) {
                 return self.widen_optimistic_predicate_constant(recv_ty, method, ty, interner);
+            }
+            // A block-free call whose flat return slot collapsed on a
+            // divergent overload set (`String#gsub`'s 2-arg `String` vs
+            // 1-arg `Enumerator`) still has one arity-matching block-free
+            // overload the reference selects and translates with the
+            // receiver's generic arguments.
+            if self.index.method_return(class_name, method).is_none()
+                && self
+                    .index
+                    .method_return_block_free(class_name, method)
+                    .is_none()
+            {
+                if let Some(ty) = self.block_free_overload_return(
+                    class_name,
+                    recv_ty,
+                    method,
+                    ast,
+                    args,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    args_unknown_correspondence,
+                    env,
+                    interner,
+                ) {
+                    return ty;
+                }
             }
             if args_plain_positional {
                 if let Some(overloads) = self.index.method_overloads(class_name, method) {
@@ -5148,6 +5208,343 @@ impl crate::Typer<'_> {
             RetainedParamType::Alias(_, _)
             | RetainedParamType::Interface(_, _)
             | RetainedParamType::Intersection(_) => None,
+        }
+    }
+
+    /// The receiver's generic type arguments for RBS dispatch, unwrapping a
+    /// `Dynamic` facet the way [`Self::dispatch_class_name`] unwraps the
+    /// class name, and projecting `Tuple` / `HashShape` receivers to their
+    /// Array / Hash descriptor arguments (reference `receiver_descriptor`).
+    fn dispatch_receiver_args(&self, interner: &mut Interner, ty: TypeId) -> Vec<TypeId> {
+        let mut cur = ty;
+        loop {
+            match interner.get(cur).clone() {
+                Type::Dynamic(facet) => cur = facet,
+                Type::Refined { base, .. } | Type::Difference { base, .. } => cur = base,
+                Type::Nominal { args, .. } => return args,
+                Type::Tuple(elems) => {
+                    return if elems.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![rigor_types::Algebra::union(interner, &elems)]
+                    };
+                }
+                Type::HashShape(members, open) => {
+                    if members.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut keys: Vec<TypeId> = members
+                        .iter()
+                        .map(|m| match crate::expr_type::shape_key_to_scalar(&m.key) {
+                            Some(s) => interner.intern(Type::Constant(s)),
+                            None => interner.untyped(),
+                        })
+                        .collect();
+                    let mut vals: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+                    if open {
+                        let u = interner.untyped();
+                        keys.push(u);
+                        vals.push(u);
+                    }
+                    return vec![
+                        rigor_types::Algebra::union(interner, &keys),
+                        rigor_types::Algebra::union(interner, &vals),
+                    ];
+                }
+                _ => return Vec::new(),
+            }
+        }
+    }
+
+    /// Translate one block-free overload's retained return shape with the
+    /// receiver's class type parameters bound to its descriptor arguments.
+    /// A method-level type parameter stays unbound (decline), an unbound
+    /// class parameter erases to `Dynamic[top]`, and `self` follows the
+    /// reference's `SelfSubstitute` (the receiver's projected nominal, bare
+    /// when the call is a mutator).
+    #[allow(clippy::too_many_arguments)]
+    fn translate_block_free_return(
+        &self,
+        shape: &RetainedParamType,
+        ov: &OverloadSignature,
+        class_name: &str,
+        recv_ty: TypeId,
+        method: &str,
+        params: &[&'static str],
+        receiver_args: &[TypeId],
+        interner: &mut Interner,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if depth >= 8 {
+            return None;
+        }
+        match shape {
+            RetainedParamType::ClassInstance(name, args) => {
+                let bare = name.strip_prefix("::").unwrap_or(name);
+                let class = self
+                    .index
+                    .class_id(bare)
+                    .or_else(|| self.source.class_id(bare))?;
+                let args = args
+                    .iter()
+                    .map(|a| {
+                        self.translate_block_free_return(
+                            a,
+                            ov,
+                            class_name,
+                            recv_ty,
+                            method,
+                            params,
+                            receiver_args,
+                            interner,
+                            depth + 1,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(interner.intern(Type::Nominal { class, args }))
+            }
+            RetainedParamType::Variable(name) => {
+                if ov.type_param_names.contains(name) {
+                    return None;
+                }
+                Some(
+                    params
+                        .iter()
+                        .position(|p| p == name)
+                        .and_then(|pos| receiver_args.get(pos).copied())
+                        .unwrap_or_else(|| interner.untyped()),
+                )
+            }
+            RetainedParamType::Literal(scalar) => {
+                Some(interner.intern(Type::Constant(scalar.clone())))
+            }
+            RetainedParamType::Optional(inner) => {
+                let value = self.translate_block_free_return(
+                    inner,
+                    ov,
+                    class_name,
+                    recv_ty,
+                    method,
+                    params,
+                    receiver_args,
+                    interner,
+                    depth + 1,
+                )?;
+                let nil = interner.nil();
+                Some(rigor_types::Algebra::join(interner, value, nil))
+            }
+            RetainedParamType::Union(members) => {
+                let members = members
+                    .iter()
+                    .map(|m| {
+                        self.translate_block_free_return(
+                            m,
+                            ov,
+                            class_name,
+                            recv_ty,
+                            method,
+                            params,
+                            receiver_args,
+                            interner,
+                            depth + 1,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(rigor_types::Algebra::union(interner, &members))
+            }
+            RetainedParamType::Tuple(members) => {
+                let members = members
+                    .iter()
+                    .map(|m| {
+                        self.translate_block_free_return(
+                            m,
+                            ov,
+                            class_name,
+                            recv_ty,
+                            method,
+                            params,
+                            receiver_args,
+                            interner,
+                            depth + 1,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(interner.intern(Type::Tuple(members)))
+            }
+            RetainedParamType::Other(written) => match written.as_str() {
+                "self" => {
+                    let mutating = method.ends_with('!')
+                        || crate::ARRAY_MUTATORS.contains(&method)
+                        || crate::HASH_MUTATORS.contains(&method);
+                    if mutating {
+                        Some(self.nominal_or_untyped(class_name, interner))
+                    } else {
+                        let args = self.dispatch_receiver_args(interner, recv_ty);
+                        let all_untyped = args.is_empty()
+                            || args.iter().all(|&a| {
+                                matches!(
+                                    interner.get(a),
+                                    Type::Dynamic(f) if matches!(interner.get(*f), Type::Top)
+                                )
+                            });
+                        if all_untyped {
+                            Some(self.nominal_or_untyped(class_name, interner))
+                        } else {
+                            let widened = self.deep_widen_for_self(recv_ty, interner);
+                            if matches!(
+                                interner.get(widened),
+                                Type::Dynamic(f) if matches!(interner.get(*f), Type::Top)
+                            ) {
+                                Some(self.nominal_or_untyped(class_name, interner))
+                            } else {
+                                Some(widened)
+                            }
+                        }
+                    }
+                }
+                "instance" => Some(self.nominal_or_untyped(class_name, interner)),
+                "untyped" => Some(interner.untyped()),
+                "nil" => Some(interner.nil()),
+                "bool" => {
+                    let t = interner.true_();
+                    let f = interner.false_();
+                    Some(rigor_types::Algebra::join(interner, t, f))
+                }
+                _ => None,
+            },
+            RetainedParamType::Alias(_, _)
+            | RetainedParamType::Interface(_, _)
+            | RetainedParamType::Intersection(_) => None,
+        }
+    }
+
+    /// The reference `RbsDispatch` answer for a block-free call whose flat
+    /// return slot collapsed on a divergent overload set: the one overload
+    /// accepting the call's positional arity (or several that all declare the
+    /// same return type) answers with the receiver's generic arguments bound.
+    /// Plain positional calls with plain-value arguments only; anything else
+    /// declines (Dynamic, silent).
+    #[allow(clippy::too_many_arguments)]
+    fn block_free_overload_return(
+        &self,
+        class_name: &str,
+        recv_ty: TypeId,
+        method: &str,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !args_plain_positional || args_static_kwhash_tail || args_unknown_correspondence {
+            return None;
+        }
+        let overloads = self.index.method_overloads(class_name, method)?;
+        if overloads.is_empty()
+            || overloads.iter().any(|ov| {
+                ov.return_override || ov.inferred_signature || ov.has_untyped_overload
+            })
+        {
+            return None;
+        }
+        let mut arg_classes: Vec<String> = Vec::with_capacity(args.len());
+        for &a in args {
+            let arg_ty = self.type_of(ast, a, env, interner);
+            let class = match interner.get(arg_ty) {
+                Type::Constant(s) => folding::scalar_class(s).to_string(),
+                Type::Nominal { class, args } if args.is_empty() => self
+                    .index
+                    .class_name_for_id(*class)
+                    .map(str::to_string)
+                    .or_else(|| self.source.class_name_for_id(*class).map(str::to_string))?,
+                _ => return None,
+            };
+            arg_classes.push(class);
+        }
+        let argc = args.len();
+        let matches: Vec<&OverloadSignature> = overloads
+            .iter()
+            .filter(|ov| {
+                !ov.block_required
+                    && !ov.has_required_keywords
+                    && !ov.has_optional_keywords
+                    && !ov.has_rest_keywords
+                    && !ov.has_trailing_positionals
+                    && !ov.has_rest_positionals
+                    && argc >= ov.required_positionals.len()
+                    && argc <= ov.required_positionals.len() + ov.optional_positionals.len()
+            })
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        // The vendored `rbs_shims/enumerable.rbs` overlay adds an unreadable
+        // `(2)` overload beside the real one (`each_slice`); prefer the
+        // overloads whose engaged positional parameters are readable shapes.
+        let readable: Vec<&OverloadSignature> = matches
+            .iter()
+            .copied()
+            .filter(|ov| {
+                ov.required_positionals
+                    .iter()
+                    .chain(
+                        ov.optional_positionals
+                            .iter()
+                            .take(argc - ov.required_positionals.len()),
+                    )
+                    .all(|p| !matches!(p, RetainedParamType::Other(_)))
+            })
+            .collect();
+        let matches = if readable.is_empty() { matches } else { readable };
+        let first = matches[0];
+        if matches.iter().any(|ov| ov.return_type != first.return_type) {
+            return None;
+        }
+        let engaged: Vec<&RetainedParamType> = first
+            .required_positionals
+            .iter()
+            .chain(
+                first
+                    .optional_positionals
+                    .iter()
+                    .take(argc - first.required_positionals.len()),
+            )
+            .collect();
+        if !engaged
+            .iter()
+            .zip(&arg_classes)
+            .all(|(p, a)| self.index.param_accepts_arg_class(p, a))
+        {
+            return None;
+        }
+        let params: &[&'static str] =
+            self.index.class_type_param_names(class_name).unwrap_or(&[]);
+        let receiver_args = self.dispatch_receiver_args(interner, recv_ty);
+        let ty = self.translate_block_free_return(
+            &first.return_type,
+            first,
+            class_name,
+            recv_ty,
+            method,
+            params,
+            &receiver_args,
+            interner,
+            0,
+        )?;
+        if first.implicitly_returns_nil {
+            self.note_optimistic_call();
+            Some(if matches!(interner.get(ty), Type::Nominal { .. }) {
+                interner.intern(Type::Refined {
+                    base: ty,
+                    refinement: RefinementId::OPTIMISTIC_NIL_FREE,
+                })
+            } else {
+                ty
+            })
+        } else {
+            Some(ty)
         }
     }
 

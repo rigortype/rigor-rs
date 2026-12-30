@@ -123,7 +123,14 @@ fn tuple_one_and_at_fold() {
 /// widen.
 #[test]
 fn tuple_set_operations_decline_when_undecidable() {
-    assert_eq!(last_call_ty(b"[1, 2, 3].at(9)\n"), "Dynamic[top]");
+    // rigor-rs#1484: the block-free overload selector binds `E` from the
+    // Tuple receiver's projected element union, matching the v0.4.9 oracle's
+    // `1 | 2 | 3` for `Array#at` (its shape fold declined the out-of-range
+    // index, and RBS dispatch answered `E?` without the nil arm).
+    assert_eq!(
+        last_call_ty(b"[1, 2, 3].at(9)\n"),
+        "Constant[1] | Constant[2] | Constant[3]"
+    );
     // `Class<4>` is core `Array` — the RBS tier's widened answer.
     assert_eq!(last_call_ty(b"[1, 2] & unknown_thing\n"), "Class<4>");
     assert_eq!(last_call_ty(b"[1, unknown_thing] & [1]\n"), "Class<4>");
