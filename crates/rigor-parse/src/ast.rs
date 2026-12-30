@@ -38,6 +38,7 @@ mod recovery;
 mod operand_effects;
 mod constants;
 mod ancestry_facts;
+mod mixin_marks;
 mod singleton_locals;
 mod rebind_sites;
 mod element_mutation;
@@ -63,6 +64,7 @@ pub use constant_path::{
 };
 pub use constants::{ConstMutation, ConstWrite, ConstWriteHashKey, ConstWriteLiteral};
 pub use ancestry_facts::{AncestryFacts, GATED_FEATURES, HookExtendKind, MixinSide, OpenNamesMark, UnpositionedMixin, WILDCARD as MIXIN_WILDCARD, UNNAMED as MIXIN_UNNAMED};
+pub use mixin_marks::EnvelopeMark;
 pub(crate) use ancestry_facts::collect_ancestry_facts;
 pub use singleton_locals::SingletonLocals;
 pub use rebind_sites::{RebindDef, RebindFacts, RebindReceiver, RebindRow, RebindSite, METHOD_OBJECT_CALLS as REBIND_METHOD_OBJECT_CALLS};

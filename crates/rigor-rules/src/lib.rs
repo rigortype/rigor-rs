@@ -107,6 +107,8 @@ mod explicit_self_1394_tests;
 #[cfg(test)]
 mod explicit_self_1403_tests;
 #[cfg(test)]
+mod mixin_marks_1478_tests;
+#[cfg(test)]
 mod meta_new_self_1404_tests;
 
 #[cfg(test)]
