@@ -1200,6 +1200,8 @@ fn scalar_class(scalar: &Scalar) -> &'static str {
         Scalar::Nil => "NilClass",
         Scalar::Float(_) => "Float",
         Scalar::Range(_) => "Range",
+        Scalar::Regexp(_) => "Regexp",
+        Scalar::Opaque(o) => o.class,
     }
 }
 

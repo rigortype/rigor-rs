@@ -169,6 +169,30 @@ pub fn fold_outcome(receiver: &Scalar, method: &str, args: &[Scalar]) -> FoldOut
         // A broken-UTF-8 String folds only on its bytes (rigor-rs#280).
         Scalar::BrokenStr(a) => fold_broken_str(a, method, args),
         Scalar::Range(r) => fold_range(r, method, args),
+        Scalar::Regexp(r) => fold_regexp(r, method, args),
+        Scalar::Opaque(_) => FoldOutcome::Declined,
+    }
+}
+
+/// `Constant<Regexp>` folds: the pure reader surface (`source`, `to_s`,
+/// `inspect`, `options`, `names`, `casefold?`, `fixed_encoding?`).
+/// `hash` / `encoding` decline to RBS dispatch (`Nominal[Integer]` /
+/// `Nominal[Encoding]`), matching the reference's catalog gate.
+fn fold_regexp(r: &rigor_types::RegexpScalar, method: &str, args: &[Scalar]) -> FoldOutcome {
+    if !args.is_empty() {
+        return FoldOutcome::Declined;
+    }
+    match method {
+        "source" => FoldOutcome::Value(Scalar::Str(r.source.clone())),
+        "to_s" => FoldOutcome::Value(Scalar::Str(r.to_s())),
+        "inspect" => FoldOutcome::Value(Scalar::Str(r.inspect())),
+        "options" => FoldOutcome::Value(Scalar::Int(r.options)),
+        "casefold?" => FoldOutcome::Value(Scalar::Bool(r.casefold())),
+        "fixed_encoding?" => FoldOutcome::Value(Scalar::Bool(r.fixed_encoding())),
+        "names" => FoldOutcome::Tuple(
+            r.names().into_iter().map(Scalar::Str).collect(),
+        ),
+        _ => FoldOutcome::Declined,
     }
 }
 
@@ -221,6 +245,11 @@ pub fn is_foldable(class: &str, method: &str) -> bool {
                 | "take" | "minmax" | "sum" | "to_s" | "cover?" | "==="
                 | "include?" | "member?"
         ),
+        "Regexp" => matches!(
+            method,
+            "source" | "to_s" | "inspect" | "options" | "names"
+                | "casefold?" | "fixed_encoding?"
+        ),
         _ => false,
     }
 }
@@ -238,6 +267,8 @@ pub fn scalar_class(s: &Scalar) -> &'static str {
         Scalar::Bool(false) => "FalseClass",
         Scalar::Nil => "NilClass",
         Scalar::Range(_) => "Range",
+        Scalar::Regexp(_) => "Regexp",
+        Scalar::Opaque(o) => o.class,
     }
 }
 

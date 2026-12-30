@@ -13845,6 +13845,24 @@ impl Builder {
             }
         }
 
+        // rigor-rs#1400: an unresolved superclass (`class X < Nope`) fails
+        // `build_instance` with `NoSuperclassFoundError` on the reference, so
+        // the class's instance definition reads `Dynamic[top]` too — not only
+        // its singleton side. The exact warning row is already reconstructed
+        // by `compute_definition_build_facts`; mark the instance failure here
+        // so `X.new.nil?` / `W#one.nil?` on an `X` return stay untyped.
+        for (&qual, entry) in &self.qualified {
+            if entry.is_module {
+                continue;
+            }
+            let Some((w, ctx)) = &entry.superclass_written else {
+                continue;
+            };
+            if self.resolve_header_ref(w, ctx).is_none() {
+                out.push((qual, false));
+            }
+        }
+
         // rigor-rs#1385 section 4(a): a class whose superclass resolves to a
         // module fails both builds (`AncestorBuilder#one_instance_ancestors`
         // calls `InheritModuleError.check!`). The exact row is already
@@ -17159,27 +17177,45 @@ impl Builder {
                 slot.instance_member_refs.push(name);
             }
         }
-        for pre in entry.prepends {
-            if !slot.prepends.contains(&pre) {
-                slot.prepends.push(pre);
-            }
+        // rigor-rs#1400: mixin clauses belong to the authoritative top-level
+        // declaration, not to a nested same-leaf twin. The short map merges
+        // nested declarations by leaf name, so unioning a nested `Foo::Object`'s
+        // `include Missing` (or `Foo::Kernel`'s `extend Missing`) into the
+        // top-level entry made the top-level class's build look failed and
+        // silenced `Kernel.zork` / `Integer.zork` / `String.zork`. Keep the
+        // collapsed method-existence union, but let mixins come only from
+        // authoritative declarations (a nested-only short key still keeps its
+        // own mixins because `claimed` is false).
+        let merge_mixins = authoritative || !claimed;
+        if authoritative && !claimed {
+            slot.prepends.clear();
+            slot.includes.clear();
+            slot.extends.clear();
+            slot.self_types_written.clear();
         }
-        for inc in entry.includes {
-            if !slot.includes.contains(&inc) {
-                slot.includes.push(inc);
+        if merge_mixins {
+            for pre in entry.prepends {
+                if !slot.prepends.contains(&pre) {
+                    slot.prepends.push(pre);
+                }
             }
-        }
-        for ext in entry.extends {
-            if !slot.extends.contains(&ext) {
-                slot.extends.push(ext);
+            for inc in entry.includes {
+                if !slot.includes.contains(&inc) {
+                    slot.includes.push(inc);
+                }
             }
-        }
-        // rigor-rs#1223: the short-key entry carries the module's written
-        // self-types too, so the short singleton-surface witness can resolve
-        // an extended module's alias originals through them.
-        for pair in entry.self_types_written {
-            if !slot.self_types_written.contains(&pair) {
-                slot.self_types_written.push(pair);
+            for ext in entry.extends {
+                if !slot.extends.contains(&ext) {
+                    slot.extends.push(ext);
+                }
+            }
+            // rigor-rs#1223: the short-key entry carries the module's written
+            // self-types too, so the short singleton-surface witness can resolve
+            // an extended module's alias originals through them.
+            for pair in entry.self_types_written {
+                if !slot.self_types_written.contains(&pair) {
+                    slot.self_types_written.push(pair);
+                }
             }
         }
         slot.overloading_declared_methods.extend(entry_overloading_methods);

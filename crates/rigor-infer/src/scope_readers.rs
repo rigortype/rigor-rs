@@ -946,6 +946,8 @@ fn trust_constant_in_declined_scope(
             | rigor_types::Scalar::Sym(_)
             | rigor_types::Scalar::Bool(_)
             | rigor_types::Scalar::Nil
+            | rigor_types::Scalar::Regexp(_)
+            | rigor_types::Scalar::Opaque(_)
     ) {
         return false;
     }
@@ -987,6 +989,8 @@ fn immutable_local_inputs_exact(
                             | rigor_types::Scalar::Sym(_)
                             | rigor_types::Scalar::Bool(_)
                             | rigor_types::Scalar::Nil
+                            | rigor_types::Scalar::Regexp(_)
+                            | rigor_types::Scalar::Opaque(_)
                     )
                 )
             })

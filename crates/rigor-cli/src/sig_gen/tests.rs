@@ -2922,3 +2922,17 @@ fn deep_carriers_do_not_overflow_type_predicates() {
     // bare-generic member, so the composite holds nothing unsound.
     assert_eq!(handle.join().unwrap(), (true, false));
 }
+
+/// rigor-rs#1400 finding 4: a literal `Regexp.new("a")` tail types as the
+/// `Regexp` nominal (the reference's `Constant<Regexp>` erases to `Regexp`),
+/// so sig-gen emits `def rx: () -> Regexp` instead of skipping the method.
+#[test]
+fn regexp_new_literal_tail_emits_regexp_1400() {
+    let cs = candidates_tagged(
+        "regexp_new_literal_1400",
+        "class Q\n  def rx\n    Regexp.new(\"a\")\n  end\nend\n",
+        false,
+    );
+    assert_eq!(cs.len(), 1, "got {cs:?}");
+    assert_eq!(cs[0].rbs, "def rx: () -> Regexp");
+}

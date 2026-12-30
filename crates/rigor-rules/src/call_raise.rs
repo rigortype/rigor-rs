@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use rigor_index::CoreIndex;
 use rigor_infer::Typer;
 use rigor_parse::{LoweredAst, Node, NodeId};
-use rigor_types::{Interner, Scalar, Type};
+use rigor_types::{Interner, Type};
 
 use crate::{catalog, render_receiver, Diagnostic, KeyedDiagnostic, ScopedEnv, Severity, CALL_RAISE_NON_EXCEPTION};
 
@@ -338,28 +338,12 @@ pub(crate) fn concrete_class_name(
         Type::Nominal { class, .. } => resolve_class_name(index, source, *class),
         Type::Tuple(_) => Some("Array".to_string()),
         Type::HashShape(_, _) => Some("Hash".to_string()),
-        Type::Constant(scalar) => Some(constant_class_name(scalar).to_string()),
+        Type::Constant(scalar) => scalar.constant_class_name().map(str::to_string),
         Type::IntegerRange { .. } => Some("Integer".to_string()),
         Type::Refined { base, .. } | Type::Difference { base, .. } => {
             concrete_class_name(interner, index, source, *base)
         }
         _ => None,
-    }
-}
-
-/// The Ruby core class name of a value-pinned scalar (reference
-/// `constant_class_name` / `CONSTANT_CLASSES`).
-fn constant_class_name(scalar: &Scalar) -> &'static str {
-    match scalar {
-        Scalar::Int(_) => "Integer",
-        Scalar::BigInt(_) => "Integer",
-        Scalar::Str(_) | Scalar::BrokenStr(_) => "String",
-        Scalar::Sym(_) => "Symbol",
-        Scalar::Bool(true) => "TrueClass",
-        Scalar::Bool(false) => "FalseClass",
-        Scalar::Nil => "NilClass",
-        Scalar::Float(_) => "Float",
-        Scalar::Range(_) => "Range",
     }
 }
 
