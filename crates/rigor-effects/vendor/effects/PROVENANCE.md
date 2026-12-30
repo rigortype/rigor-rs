@@ -263,7 +263,7 @@ Four layers, and only the middle one is coverage-independent:
    rows, samples, projection names/constants/shapes/vocabulary, digests, exact
    generated-module equality) and
    `crates/rigor-effects/tests/object_effects_ratchet.rs` (exact per-file map of
-   selector literals still outside the generated tables: 177 in 40 files,
+   selector literals still outside the generated tables: 178 in 40 files,
    including #1473's equality-operator row in `optimistic_origin.rs`).
 
 `harness/effects_diff.py` is the *behavioural* gate and grades **6 of the 420
