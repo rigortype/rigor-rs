@@ -5148,7 +5148,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// local-only correction the reference applies at the same merge.
     fn eval_if(
         &mut self,
-        node: NodeId,
+        _node: NodeId,
         predicate: NodeId,
         then_body: &[NodeId],
         else_body: &[NodeId],
@@ -5159,12 +5159,24 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             self.eval_with_edges(predicate, scope);
 
         let guard = version_guard::guard_truthiness(self.ast, predicate);
-        let certainty = guard.or_else(|| self.typer.predicate_certainty(pred_type, self.interner));
-        if guard.is_none() {
+        let certainty = guard.or_else(|| {
             // `branch_certainty` consults `optimistic_carrier?` before trusting
-            // the type. S11 owns the marks that decide that veto.
-            self.defer(node, DeferredKind::OptimisticOriginVeto);
-        }
+            // the type: a predicate carrying an `OptimisticOrigin` mark is a
+            // bet, not proof, so both edges stay live.
+            if crate::optimistic_origin::resolve(
+                self.ast,
+                predicate,
+                &post_pred,
+                self.typer,
+                self.interner,
+            )
+            .is_some()
+            {
+                None
+            } else {
+                self.typer.predicate_certainty(pred_type, self.interner)
+            }
+        });
         if let Some(truthy) = certainty {
             // `live_branch_for_if` / `live_branch_for_unless`. Without S5's
             // operand-aware edge scopes the live branch starts at post_pred,

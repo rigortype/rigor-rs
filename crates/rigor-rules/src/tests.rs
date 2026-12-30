@@ -7063,6 +7063,38 @@ fn issue_309_union_converging_arms_still_fire_end_to_end() {
     );
 }
 
+/// rigor-rs#1485 — `%a{implicitly-returns-nil}` predicates (`ARGV[0]`, an
+/// optimistic `Array#[]` answer) must not elide a ternary arm: the reference's
+/// `branch_certainty` vetoes `optimistic_carrier?`, keeping `[1] | [2]`,
+/// `[1] | nil`, `"a" | singleton(String)` and `{a: 1} | {b: 2}` as unions.
+/// All four shapes are oracle-measured silent at the pin, as is the mixed
+/// carrier whose method one arm answers (`bytesize` on `"ab"`).
+#[test]
+fn issue_1485_optimistic_predicate_union_receivers_stay_silent() {
+    for src in [
+        &b"y = ARGV[0] ? [1] : [2]; y.nope\n"[..],
+        b"y = ARGV[0] ? [1] : nil; y.frob!\n",
+        b"y = ARGV[0] ? \"a\" : String; y.frob!\n",
+        b"y = ARGV[0] ? {a: 1} : {b: 2}; y.nope\n",
+        // The optimistic mark follows the local into a later predicate.
+        b"c = ARGV[0]; y = c ? [1] : [2]; y.nope\n",
+        // Mixed carrier where one arm answers the method.
+        b"y = ARGV[0] ? [1] : \"ab\"; y.bytesize\n",
+    ] {
+        let diags = run(src);
+        assert!(
+            diags.iter().all(|d| d.rule_id != CALL_UNDEFINED_METHOD),
+            "expected silent, got {diags:?} for {:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    // Must-still-fire control: absent on both arm classes.
+    let diags = run(b"y = ARGV[0] ? [1] : \"ab\"; y.zark\n");
+    assert_eq!(diags.len(), 1, "expected one diagnostic, got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `zark' for \"ab\" | [1]");
+}
+
 /// rigor-rs#341 — a local write inside a `when` clause's CONDITIONS or an
 /// `in` clause's pattern/guard never binds: the reference shape-reads
 /// those extents (`Narrowing.case_when_scopes`,
