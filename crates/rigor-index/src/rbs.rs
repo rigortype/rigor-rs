@@ -15,7 +15,7 @@
 //! Falls back to a hardcoded stub only in the degenerate case (embedded set
 //! empty / override dir absent or unparsable), so the crate never panics.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -1775,6 +1775,17 @@ pub struct DefinitionBuildFacts {
     pub unclassified: HashSet<&'static str>,
 }
 
+/// One project/collection signature file quarantined during the environment
+/// build — the reference's `RbsLoader#quarantined_signatures` pair
+/// `[absolute_path, note]`. Parse-quarantined files come first (sorted), then
+/// collision- and unresolvable-`use`-quarantined files (sorted), matching the
+/// reference's `parse_quarantined + collision_quarantined.reject(...)` order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantinedSignature {
+    pub path: &'static str,
+    pub note: String,
+}
+
 /// Lower a retained parameter type to the constant-shape carrier used by the
 /// return translator (rigor-rs#1368). Used when an `extend` substitution binds
 /// a module type variable to a concrete retained type.
@@ -1996,6 +2007,15 @@ pub struct CoreData {
     /// Issue #287: exact/unknown `RBS::DefinitionBuilder` failure tuples for
     /// the run-level `rbs.coverage.definition-build-failed` row.
     definition_build_facts: DefinitionBuildFacts,
+    /// Upstream #3837/#3860: project/collection signature files quarantined
+    /// for a parse failure, an insert collision, or an unresolvable wildcard
+    /// `use` — the reference's `RbsLoader#quarantined_signatures`, parse list
+    /// first then collision/`use` list.
+    quarantined_signatures: Vec<QuarantinedSignature>,
+    /// True when the quarantine list cannot be proven complete (a signature
+    /// file unreadable/non-UTF-8, a non-UTF-8 glob name, a NUL byte, or the
+    /// `resolve-type-names` magic comment). The run-level row is declined.
+    quarantine_incomplete: bool,
     /// rigor-rs#658 — memoized [`Self::ancestors`] chains, keyed by the
     /// class's interned `classes` key. The chain is a pure function of
     /// `classes` (immutable once loaded), but each answer rebuilt a `Vec`
@@ -2155,7 +2175,7 @@ impl CoreData {
     ) -> Self {
         let plugins: Vec<(&crate::plugins::BundledPlugin, bool)> =
             plugins.iter().map(|p| (*p, true)).collect();
-        Self::load_for_project_deferred(&plugins, sig_dirs, collection_dirs, core_root)
+        Self::load_for_project_deferred(&plugins, sig_dirs, collection_dirs, core_root, true)
     }
 
     /// [`Self::load_for_project_core`] with each plugin paired with whether
@@ -2169,6 +2189,7 @@ impl CoreData {
         sig_dirs: &[PathBuf],
         collection_dirs: &[PathBuf],
         core_root: Option<&std::path::Path>,
+        quarantine_uses: bool,
     ) -> Self {
         // 1) Resolve the core source (override dir, else embedded), folding into a
         //    fresh builder — the SAME logic [`Self::load`] previously inlined.
@@ -2226,7 +2247,11 @@ impl CoreData {
         //    of `sig_dirs` (collection dirs are not the project's own).
         if !plugins.is_empty() && !sig_dirs.is_empty() {
             let mut scratch = Builder { member_phase: MemberPhase::Project, ..Builder::default() };
-            ingest_project_dirs(&mut scratch, sig_dirs, &[]);
+            // The reference plans the deferred plugin files BEFORE
+            // `UnresolvableUseClauses.prepare` unloads a wildcard-`use` file,
+            // so a later-quarantined file's members still stood the plugin's
+            // down; keep that pre-quarantine view for the stand-down set.
+            ingest_project_dirs(&mut scratch, sig_dirs, &[], false);
             builder.plugin_standdowns = scratch.project_member_keys;
         }
         builder.member_phase = MemberPhase::Plugin;
@@ -2288,7 +2313,7 @@ impl CoreData {
         let pre_sig_qualified: HashSet<&'static str> =
             builder.qualified.keys().copied().collect();
         builder.member_phase = MemberPhase::Project;
-        ingest_project_dirs(&mut builder, sig_dirs, collection_dirs);
+        ingest_project_dirs(&mut builder, sig_dirs, collection_dirs, quarantine_uses);
         builder.member_phase = MemberPhase::Bundled;
         // rigor-rs#482: a reopen still pending after the project phase
         // continues an INHERITED original (RBS checks `definition.methods`,
@@ -2588,6 +2613,18 @@ impl CoreData {
         // decline them like an unbuildable definition, both sides.
         let core_failures = builder.core_health_failures();
         let mut definition_tracking = std::mem::take(&mut builder.definition_tracking);
+        let parse_quarantined = std::mem::take(&mut builder.parse_quarantined);
+        let collision_quarantined = std::mem::take(&mut builder.collision_quarantined);
+        let quarantine_incomplete = builder.quarantine_incomplete;
+        let mut quarantined_signatures: Vec<QuarantinedSignature> = Vec::new();
+        for (path, note) in parse_quarantined {
+            quarantined_signatures.push(QuarantinedSignature { path, note });
+        }
+        for (path, note) in collision_quarantined {
+            if !quarantined_signatures.iter().any(|q| q.path == path) {
+                quarantined_signatures.push(QuarantinedSignature { path, note });
+            }
+        }
 
         let (
             mut classes,
@@ -2723,6 +2760,8 @@ impl CoreData {
                 synthesized_type_names,
                 conformance,
                 definition_build_facts: DefinitionBuildFacts::default(),
+                quarantined_signatures,
+                quarantine_incomplete,
                 ancestors_memo: Mutex::new(HashMap::new()),
                 method_memo: Mutex::new(HashMap::new()),
                 extended_surface_memo: Mutex::default(),
@@ -12765,6 +12804,8 @@ impl CoreData {
             synthesized_type_names: HashSet::new(),
             conformance: conformance::ConformanceData::default(),
             definition_build_facts: DefinitionBuildFacts::default(),
+            quarantined_signatures: Vec::new(),
+            quarantine_incomplete: false,
             ancestors_memo: Mutex::new(HashMap::new()),
             method_memo: Mutex::new(HashMap::new()),
             extended_surface_memo: Mutex::default(),
@@ -12831,6 +12872,18 @@ impl CoreData {
     /// Issue #287: the reconstructed definition-build failure facts.
     pub fn definition_build_facts(&self) -> &DefinitionBuildFacts {
         &self.definition_build_facts
+    }
+
+    /// Upstream #3837/#3860: the project/collection signature files
+    /// quarantined this run, parse list first then collision/`use` list.
+    pub fn quarantined_signatures(&self) -> &[QuarantinedSignature] {
+        &self.quarantined_signatures
+    }
+
+    /// Whether a signature file could not be proven readable the way the
+    /// reference reads it — the run-level quarantine row declines.
+    pub fn quarantine_incomplete(&self) -> bool {
+        self.quarantine_incomplete
     }
 
     /// How many distinct classes the loaded RBS surface registered. A coarse
@@ -13165,6 +13218,15 @@ struct Builder {
     /// Issue #287: per-clause provenance for the project/collection phase,
     /// used to reconstruct the reference's `definition-build-failed` tuples.
     definition_tracking: DefinitionTracking,
+    /// Upstream #3837/#3860: parse-quarantined project/collection files
+    /// (absolute path → note), sorted by path.
+    parse_quarantined: BTreeMap<&'static str, String>,
+    /// Upstream #3837/#3860: insert-collision and unresolvable-`use`
+    /// quarantined project/collection files (absolute path → note), sorted.
+    collision_quarantined: BTreeMap<&'static str, String>,
+    /// A signature file the port cannot prove the reference reads the same
+    /// way: the row must decline rather than print an unproven list.
+    quarantine_incomplete: bool,
 }
 
 /// One written type clause plus the absolute file that carried it. The
@@ -17895,10 +17957,37 @@ fn declared_arities(code: &str) -> Vec<(&'static str, usize, bool)> {
     out
 }
 
-fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_dirs: &[PathBuf]) {
+/// One parsed project/collection signature file, held between the parse pass
+/// and the deferred ingest so the iterative `use` quarantine can drop it
+/// before anything is ingested.
+struct ProjectFile {
+    abs: String,
+    abs_key: &'static str,
+    phase: conformance::Phase,
+    code: &'static str,
+    sig: SignatureNode<'static>,
+    /// Qualified type names this file declares (class/module/interface/type
+    /// alias), the `known_type_names` contribution.
+    names: Vec<&'static str>,
+    /// Class/module aliases this file declares: `(qualified new name, old
+    /// name as written, lexical context)`.
+    aliases: Vec<(&'static str, &'static str, Vec<&'static str>)>,
+}
+
+/// The reference's `COLLISION_QUARANTINE_NOTE`.
+const COLLISION_QUARANTINE_NOTE: &str =
+    "duplicated declaration against bundled RBS — quarantined so the rest of the RBS env still loads";
+
+fn ingest_project_dirs(
+    builder: &mut Builder,
+    sig_dirs: &[PathBuf],
+    collection_dirs: &[PathBuf],
+    quarantine_uses: bool,
+) {
     let (files, clean) = project_sig_files(sig_dirs, collection_dirs);
     if !clean {
         builder.conformance.block();
+        builder.quarantine_incomplete = true;
     }
     // The prefixes `RunStats.partition_classes` tests, `/`-terminated.
     let prefixes: Vec<String> = collection_dirs
@@ -17916,13 +18005,14 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
     //      (`use` map, `resolve-type-names: false`) — source-local, exactly
     //      like `Environment#resolve_type_names` iterating sources.
     //
-    // Pass 1: read + parse, collecting the qualified name of every decl.
-    let mut parsed_files: Vec<(
-        String,
-        conformance::Phase,
-        &'static str,
-        SignatureNode<'static>,
-    )> = Vec::new();
+    // Upstream #3837 inserts a prepare fixpoint between them: a project file
+    // whose wildcard `use` names no declared namespace is unloaded whole,
+    // iteratively, because unloading a file can orphan a reader of its
+    // namespace (`use Alpha::*` where `Alpha` lived only in the dropped
+    // file). The surviving files' names are applied to `builder` only after
+    // the fixpoint, so a quarantined file's declarations never enter the
+    // resolver.
+    let mut parsed_files: Vec<ProjectFile> = Vec::new();
     // rigor-rs#1381 / #1388 finding 3: the reference adds project signatures
     // file-by-file in sorted order and, on `RBS::DuplicatedDeclarationError`
     // from `Environment#insert_rbs_decl`, drops that whole file
@@ -17948,16 +18038,21 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
             if std::fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
                 builder.conformance.block();
             }
+            // The quarantine row needs the full list: an unreadable entry
+            // could be a parse-quarantined file in the reference.
+            builder.quarantine_incomplete = true;
             continue;
         };
         // A NUL byte crashes the reference's run; `resolve-type-names` is a
         // magic comment rbs reads Ruby-side (the port's parser never sees it).
         if code.contains('\0') || code.contains("resolve-type-names") {
             builder.conformance.block();
+            builder.quarantine_incomplete = true;
         }
         // Interned so the parsed `SignatureNode<'static>` can travel alongside
         // the text into the deferred pass-2 ingest.
         let code: &'static str = intern(&code);
+        let abs_key = intern(&abs);
         match parse(code) {
             Ok(sig) => {
                 let mut pending = DeclTables::default();
@@ -17971,33 +18066,122 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
                 seen.interfaces.extend(pending.interfaces);
                 seen.globals.extend(pending.globals);
                 if collides {
+                    builder.collision_quarantined.insert(
+                        abs_key,
+                        format!("{abs}: {COLLISION_QUARANTINE_NOTE}"),
+                    );
                     continue;
                 }
-                // Every declaration name contributes to `known_type_names`
-                // — the set `use Foo::*` expands against (and the missing-type
-                // scan's declared set). `ingest_sig` re-records them on the
-                // real ingest path; the pre-pass exists because the wildcard
-                // children table is computed BEFORE the first file folds in.
-                collect_project_decl_names(sig.declarations(), builder);
-                parsed_files.push((abs, phase, code, sig));
+                // Collect the declaration names per file; they join
+                // `builder.known_type_names` only after the `use` quarantine
+                // fixpoint, so a quarantined file contributes nothing.
+                let mut names = Vec::new();
+                let mut aliases = Vec::new();
+                collect_decl_names_into(
+                    sig.declarations().iter(),
+                    &[],
+                    &mut names,
+                    &mut aliases,
+                );
+                parsed_files.push(ProjectFile {
+                    abs,
+                    abs_key,
+                    phase,
+                    code,
+                    sig,
+                    names,
+                    aliases,
+                });
             }
-            Err(_) => {
+            Err(e) => {
                 // A file the parser rejects is never dropped silently — the
                 // same rule the ingest loop below applies, raised early here
                 // because this file never reaches it.
                 builder.conformance.block();
+                builder.parse_quarantined.insert(
+                    abs_key,
+                    format!("{abs}: {}", e.lines().next().unwrap_or("").trim()),
+                );
             }
+        }
+    }
+
+    // Upstream #3837 `UnresolvableUseClauses.prepare`: iteratively unload every
+    // project/collection file holding a wildcard `use` whose namespace no
+    // declaration lives under, recomputing the known-type namespace table
+    // after each pass so a newly orphaned reader is dropped too.
+    let mut use_quarantined = false;
+    if quarantine_uses {
+        let base_names: HashSet<&'static str> = builder.known_type_names.clone();
+        let base_aliases: HashSet<&'static str> =
+            builder.class_alias_targets.keys().copied().collect();
+        loop {
+            let mut names = base_names.clone();
+            let mut alias_keys = base_aliases.clone();
+            for file in &parsed_files {
+                names.extend(file.names.iter().copied());
+                alias_keys.extend(file.aliases.iter().map(|(new_name, _, _)| *new_name));
+            }
+            let children = use_map_children_from(names.iter().copied(), alias_keys.iter().copied());
+            let mut culprits: Vec<(usize, &'static str, String)> = Vec::new();
+            for (index, file) in parsed_files.iter().enumerate() {
+                let unresolvable = unresolvable_use_namespaces(&file.sig, &children);
+                if unresolvable.is_empty() {
+                    continue;
+                }
+                let clauses = unresolvable
+                    .iter()
+                    .map(|namespace| format!("{namespace}::*"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let note = format!(
+                    "{}: use {} names a namespace no declaration lives under; RBS cannot resolve it, so the file is quarantined whole",
+                    file.abs, clauses
+                );
+                culprits.push((index, file.abs_key, note));
+            }
+            if culprits.is_empty() {
+                break;
+            }
+            use_quarantined = true;
+            for (_, key, note) in &culprits {
+                builder.collision_quarantined.insert(key, note.clone());
+            }
+            for (index, _, _) in culprits.into_iter().rev() {
+                parsed_files.remove(index);
+            }
+        }
+    }
+    if use_quarantined {
+        // The old `bad_wildcard` path stood the `conforms-to` scan down; a
+        // quarantined file is no longer walked, so keep it blocked here.
+        builder.conformance.block();
+    }
+    // Every surviving declaration name joins `known_type_names` — the set
+    // `use Foo::*` expands against (and the missing-type scan's declared set)
+    // — before any file resolves. `ingest_sig` re-records them on the real
+    // ingest path; the pre-pass exists because the wildcard children table is
+    // computed BEFORE the first file folds in.
+    for file in &parsed_files {
+        for &name in &file.names {
+            builder.known_type_names.insert(name);
+        }
+        for (new_name, old_name, ctx) in &file.aliases {
+            builder
+                .class_alias_targets
+                .entry(*new_name)
+                .or_insert_with(|| (*old_name, ctx.clone()));
         }
     }
 
     // `UseMap::Table#compute_children` — `Foo` → the leaf→child map of every
     // known type DIRECTLY under `Foo` — over the whole known set (bundled +
-    // project), computed once before any file resolves.
+    // surviving project), computed once before any file resolves.
     let children = use_map_children(builder);
 
-    // Pass 2: ingest each file under its per-file resolution context.
-    for (abs, phase, code, sig) in parsed_files {
-        let key = intern(&abs);
+    // Pass 2: ingest each surviving file under its per-file resolution context.
+    for file in parsed_files {
+        let ProjectFile { abs, abs_key: key, phase, code, sig, .. } = file;
         let origin = match phase {
             conformance::Phase::Collection => conformance::Origin::Collection(key),
             conformance::Phase::Project => conformance::Origin::Project(key),
@@ -18012,11 +18196,11 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
             .then(|| builder.qualified.keys().copied().collect::<HashSet<_>>());
         let ctx = file_sig_ctx(&sig, code, &children);
         if ctx.bad_wildcard {
-            // `use X::*` with no children under `X`: the reference's
-            // `children.fetch` raises `KeyError` and the run dies with an
-            // internal-analyzer-error row — a crash shape the port cannot
-            // reproduce (its message embeds a Ruby object address) and must
-            // not approximate with its own findings.
+            // Backstop for a wildcard `use` the prepare pass did not drop:
+            // the reference's `children.fetch` raises `KeyError` and the run
+            // dies with an internal-analyzer-error row — a crash shape the
+            // port cannot reproduce (its message embeds a Ruby object
+            // address) and must not approximate with its own findings.
             builder.conformance.block();
         }
         builder.ingest_sig(code, &sig, Some(&ctx));
@@ -18031,6 +18215,34 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
         }
         builder.conformance.set_origin(None);
     }
+}
+
+/// The wildcard `use` namespaces in `sig` that have no known type under them
+/// — the reference's `UnresolvableUseClauses.unresolvable_clause?`. Each
+/// returned name is the namespace without its leading `::` (matching
+/// [`use_map_children_from`]'s keys), in directive order, deduplicated.
+fn unresolvable_use_namespaces(
+    sig: &SignatureNode<'_>,
+    children: &HashMap<&'static str, Vec<&'static str>>,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for directive in sig.directives().iter() {
+        let Node::Use(use_) = directive else {
+            continue;
+        };
+        for clause in use_.clauses().iter() {
+            let Node::UseWildcardClause(wc) = clause else {
+                continue;
+            };
+            let Some(namespace) = namespace_path_str(&wc.namespace()) else {
+                continue;
+            };
+            if !children.contains_key(namespace) && !out.contains(&namespace) {
+                out.push(namespace);
+            }
+        }
+    }
+    out
 }
 
 /// Constant-namespace kind for the project-sig quarantine pre-pass.
@@ -18236,59 +18448,73 @@ fn file_insert_collides<'a>(
     false
 }
 
-/// Record the qualified name of every declaration in `decls` (nested members
-/// included) into `builder.known_type_names` — the project-name pre-pass the
-/// `use Foo::*` expansion table needs before any file resolves.
-fn collect_project_decl_names<'a>(
-    decls: ruby_rbs::node::NodeList<'a>,
-    builder: &mut Builder,
-) {
-    collect_decl_names_inner(decls.iter(), &[], builder);
-}
-
-fn collect_decl_names_inner<'a>(
+/// Collect the qualified name of every declaration in `decls` (nested members
+/// included) into `names`, and every class/module alias into `aliases` — the
+/// project-name pre-pass the `use Foo::*` expansion table needs before any
+/// file resolves, held per file so a quarantined file's names never enter the
+/// shared builder.
+fn collect_decl_names_into<'a>(
     decls: impl Iterator<Item = Node<'a>>,
     enclosing: &[&'static str],
-    builder: &mut Builder,
+    names: &mut Vec<&'static str>,
+    aliases: &mut Vec<(&'static str, &'static str, Vec<&'static str>)>,
 ) {
     for decl in decls {
         match decl {
             Node::Class(c) => {
                 let qual = qualified_name(enclosing, &c.name());
-                builder.known_type_names.insert(qual);
+                names.push(qual);
                 let mut inner = enclosing.to_vec();
                 inner.push(qual);
-                collect_decl_names_inner(c.members().iter(), &inner, builder);
+                collect_decl_names_into(c.members().iter(), &inner, names, aliases);
             }
             Node::Module(m) => {
                 let qual = qualified_name(enclosing, &m.name());
-                builder.known_type_names.insert(qual);
+                names.push(qual);
                 let mut inner = enclosing.to_vec();
                 inner.push(qual);
-                collect_decl_names_inner(m.members().iter(), &inner, builder);
+                collect_decl_names_into(m.members().iter(), &inner, names, aliases);
             }
             Node::Interface(i) => {
-                builder
-                    .known_type_names
-                    .insert(qualified_name(enclosing, &i.name()));
+                names.push(qualified_name(enclosing, &i.name()));
             }
             Node::TypeAlias(ta) => {
-                builder
-                    .known_type_names
-                    .insert(qualified_name(enclosing, &ta.name()));
+                names.push(qualified_name(enclosing, &ta.name()));
             }
-            Node::ClassAlias(ca) => builder.record_class_alias(
-                &ca.new_name(),
-                &ca.old_name(),
-                enclosing,
-            ),
-            Node::ModuleAlias(ma) => builder.record_class_alias(
-                &ma.new_name(),
-                &ma.old_name(),
-                enclosing,
-            ),
+            Node::ClassAlias(ca) => {
+                let qual = qualified_name(enclosing, &ca.new_name());
+                if let Some(old) = written_ref(&ca.old_name()) {
+                    aliases.push((qual, old, enclosing.to_vec()));
+                }
+            }
+            Node::ModuleAlias(ma) => {
+                let qual = qualified_name(enclosing, &ma.new_name());
+                if let Some(old) = written_ref(&ma.old_name()) {
+                    aliases.push((qual, old, enclosing.to_vec()));
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// Record every declaration name and class/module alias in `decls` into
+/// `builder` — the bundled/plugin two-phase ingest pre-pass.
+fn collect_decl_names_into_builder<'a>(
+    decls: ruby_rbs::node::NodeList<'a>,
+    builder: &mut Builder,
+) {
+    let mut names = Vec::new();
+    let mut aliases = Vec::new();
+    collect_decl_names_into(decls.iter(), &[], &mut names, &mut aliases);
+    for name in names {
+        builder.known_type_names.insert(name);
+    }
+    for (new_name, old_name, ctx) in aliases {
+        builder
+            .class_alias_targets
+            .entry(new_name)
+            .or_insert_with(|| (old_name, ctx));
     }
 }
 
@@ -18297,14 +18523,22 @@ fn collect_decl_names_inner<'a>(
 /// `["Foo::Bar", "Foo::Impl"]`, one `::` level deep only), which a
 /// `use Foo::*` clause expands through.
 fn use_map_children(builder: &Builder) -> HashMap<&'static str, Vec<&'static str>> {
+    use_map_children_from(
+        builder.known_type_names.iter().copied(),
+        builder.class_alias_targets.keys().copied(),
+    )
+}
+
+/// [`use_map_children`] over explicit name sets — used by the iterative `use`
+/// quarantine, which recomputes the table over the surviving files only.
+fn use_map_children_from<'a>(
+    names: impl IntoIterator<Item = &'static str>,
+    alias_keys: impl IntoIterator<Item = &'static str>,
+) -> HashMap<&'static str, Vec<&'static str>> {
     let mut children: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
     // `Table#known_types` merges `class_alias_decls` too — a `use Lib::*`
     // maps `Al` ⇒ `Lib::Al` when `Lib::Al` is an alias (rigor-rs#811).
-    for &name in builder
-        .known_type_names
-        .iter()
-        .chain(builder.class_alias_targets.keys())
-    {
+    for name in names.into_iter().chain(alias_keys) {
         if let Some(pos) = name.rfind("::") {
             children.entry(&name[..pos]).or_default().push(name);
         }
@@ -19079,7 +19313,7 @@ fn ingest_group(
         Vec::new();
     for (origin, code) in sources {
         if let Ok(sig) = parse(code) {
-            collect_decl_names_inner(sig.declarations().iter(), &[], builder);
+            collect_decl_names_into_builder(sig.declarations(), builder);
             parsed.push((origin, code, sig));
         }
     }
