@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rigor_parse::ast::RefineOnlyKind;
+use rigor_parse::ast::{RefineOnlyKind, RefineOnlyScope};
 use rigor_parse::{LoweredAst, LoopKind, Node, NodeId, Span};
 use rigor_types::TypeId;
 
@@ -443,11 +443,15 @@ fn visit_node<'a>(
         }
         Node::Definition {
             singleton_operand,
+            receiver_expr,
             param_defaults,
             body,
             ..
         } => {
             ancestors.push(Anc::Node(id));
+            if let Some(receiver) = receiver_expr {
+                visit_expr(ast, *receiver, ancestors, sites);
+            }
             if let Some(operand) = singleton_operand {
                 visit_expr(ast, *operand, ancestors, sites);
             }
@@ -657,10 +661,14 @@ fn node_children(node: &Node) -> Vec<NodeId> {
         }
         Node::Definition {
             singleton_operand,
+            receiver_expr,
             param_defaults,
             body,
             ..
         } => {
+            if let Some(receiver) = receiver_expr {
+                out.push(*receiver);
+            }
             if let Some(operand) = singleton_operand {
                 out.push(*operand);
             }
@@ -774,6 +782,11 @@ fn node_children(node: &Node) -> Vec<NodeId> {
                 }
                 out.extend(param_defaults.iter().copied());
                 out.extend(body.iter().copied());
+            }
+            RefineOnlyKind::LocalWrite { value, .. } => {
+                if let Some(value) = value {
+                    out.push(*value);
+                }
             }
             RefineOnlyKind::Symbol { .. }
             | RefineOnlyKind::StringLit { .. }
@@ -891,6 +904,70 @@ fn visit_closure_write_node<'a>(
             scopes.pop();
             return Some(());
         }
+        Node::RefineOnly { kind, .. } => match kind {
+            RefineOnlyKind::Call {
+                receiver,
+                args,
+                block_param_defaults,
+                block_body,
+                block_span,
+                block_locals,
+                ..
+            } => {
+                if let Some(receiver) = receiver {
+                    visit_closure_write_node(ast, *receiver, scopes, names)?;
+                }
+                for &arg in args {
+                    visit_closure_write_node(ast, arg, scopes, names)?;
+                }
+                if block_span.is_some() {
+                    scopes.push(block_locals.as_slice());
+                }
+                for &default in block_param_defaults {
+                    visit_closure_write_node(ast, default, scopes, names)?;
+                }
+                for &stmt in block_body {
+                    visit_closure_write_node(ast, stmt, scopes, names)?;
+                }
+                if block_span.is_some() {
+                    scopes.pop();
+                }
+                return Some(());
+            }
+            RefineOnlyKind::Scope {
+                scope,
+                operand,
+                body,
+                param_defaults,
+                locals,
+            } => {
+                if let Some(operand) = operand {
+                    visit_closure_write_node(ast, *operand, scopes, names)?;
+                }
+                let lambda = matches!(scope, RefineOnlyScope::Lambda);
+                if lambda {
+                    scopes.push(locals.as_slice());
+                }
+                for &default in param_defaults {
+                    visit_closure_write_node(ast, default, scopes, names)?;
+                }
+                for &stmt in body {
+                    visit_closure_write_node(ast, stmt, scopes, names)?;
+                }
+                if lambda {
+                    scopes.pop();
+                }
+                return Some(());
+            }
+            RefineOnlyKind::LocalWrite { name, value } => {
+                record_closure_name(scopes, names, name);
+                if let Some(value) = value {
+                    visit_closure_write_node(ast, *value, scopes, names)?;
+                }
+                return Some(());
+            }
+            _ => {}
+        },
         Node::LocalVariableWrite { name, value, .. }
         | Node::LocalVariableOpWrite { name, value, .. } => {
             record_closure_name(scopes, names, name);
@@ -1018,15 +1095,19 @@ pub(crate) fn lookup_mutated_methods(
             }
             Node::Definition {
                 singleton_operand,
+                receiver_expr,
                 param_defaults,
                 body,
                 is_singleton_class,
                 ..
             } => {
+                let inner_def = in_def || !*is_singleton_class;
+                if let Some(receiver) = receiver_expr {
+                    visit(ast, *receiver, name, bound, inner_def, out);
+                }
                 if let Some(operand) = singleton_operand {
                     visit(ast, *operand, name, bound, in_def, out);
                 }
-                let inner_def = in_def || !*is_singleton_class;
                 for &default in param_defaults {
                     visit(ast, default, name, bound, inner_def, out);
                 }

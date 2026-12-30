@@ -14209,6 +14209,17 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
                 "undefined method `nope' for \"a\" | 1",
             )],
         ),
+        // Must-still-fire shadow control: a superclass block writing its OWN
+        // parameter is depth 0, not a closure write of the loop local `s`.
+        (
+            b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (proc { |s| s = :sym }.call)\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (12, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
     ];
     for (src, expected) in rows {
         let want: Vec<_> = expected
@@ -14251,6 +14262,14 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
         // Counterexample 3: a store in a block parameter default is scanned
         // as a non-overlaid store typed at `post_loop`.
         &b"out = [1]\ni = 0\nwhile i < 2\n  [1].each { |x = (out << gets)| x }\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Round-2 g10: a closure write inside a class superclass expression
+        // (lowered refine-only tree) joins the loop stores.
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (proc { s = :sym }.call)\nend\nout[0].nope\n"[..],
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (-> { s = :sym }.call)\nend\nout[0].nope\n"[..],
+        // Round-2 receiver-bearing `def`: reflective call and closure write in
+        // the receiver expression are visible to `closure_written`.
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\ndef (binding).m\nend\nout[0].nope\n"[..],
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\ndef (proc { s = :sym }.call).m\nend\nout[0].nope\n"[..],
     ] {
         let (rows, exit) = run_full(src);
         assert!(
