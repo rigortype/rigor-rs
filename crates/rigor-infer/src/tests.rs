@@ -770,6 +770,54 @@ fn local_read_resolves_from_env() {
     );
 }
 
+/// #1209: a local written inside a compound-write RHS is a Scope binder the
+/// check env must publish at a later use. The sigilled operator target stays
+/// on the legacy widen — `@x += 1` must not become the folded `2`.
+#[test]
+fn check_env_publishes_compound_rhs_locals_not_sigilled_targets() {
+    let ast = lower_src(b"x = 1\ny = nil\ny ||= (x = \"s\")\nx.upto(1)\n");
+    let mut i = Interner::new();
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let flow = typer.build_toplevel_check_flow(&ast, &mut i);
+    let site = ast
+        .iter()
+        .find_map(|(_, node)| match node {
+            Node::Call { method, span, .. } if method == "upto" => Some(*span),
+            _ => None,
+        })
+        .expect("upto call");
+    let env = typer.check_env_at(&ast, &flow, site, &mut i);
+    assert_eq!(
+        env.get("x").copied().map(|t| i.get(t).clone()),
+        Some(Type::Constant(Scalar::Str("s".into()))),
+        "site env x = {:?}",
+        env.get("x").copied().map(|t| i.get(t).clone())
+    );
+
+    let ast = lower_src(b"@x = 1\n@x += 1\n@x.zork\n");
+    let mut i = Interner::new();
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let flow = typer.build_toplevel_check_flow(&ast, &mut i);
+    let site = ast
+        .iter()
+        .find_map(|(_, node)| match node {
+            Node::Call { method, span, .. } if method == "zork" => Some(*span),
+            _ => None,
+        })
+        .expect("zork call");
+    let env = typer.check_env_at(&ast, &flow, site, &mut i);
+    assert!(
+        !matches!(
+            env.get("@x").copied().map(|t| i.get(t).clone()),
+            Some(Type::Constant(Scalar::Int(_)))
+        ),
+        "sigilled op-write target must stay off the Scope splice, got {:?}",
+        env.get("@x").copied().map(|t| i.get(t).clone())
+    );
+}
+
 /// rigor-rs#133: the check env widens a local a nested construct rebinds (a
 /// loop's or a block's `next` path included), keeps one nothing rebinds, and
 /// lets a later straight-line write re-establish the type.
@@ -3096,6 +3144,76 @@ fn hash_dig_folds_single_and_nested_chains() {
     // A missing key mid-chain short-circuits to nil.
     let (i, ty) = type_of_projection(b"v = { a: { b: 5 } }.dig(:a, :z)\n", "dig");
     assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+}
+
+#[test]
+fn tuple_dig_folds_single_and_nested_chains() {
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("a".into())));
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(0)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+    // An out-of-range index short-circuits to nil, matching the reference's
+    // `tuple_dig_step` (`normalise_index` nil -> Constant[nil]).
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(5)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(-1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("a".into())));
+    let (i, ty) = type_of_projection(b"v = [[1]].dig(0, 0)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+    let (i, ty) = type_of_projection(b"v = [{ a: \"s\" }].dig(0, :a)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("s".into())));
+    let (i, ty) = type_of_projection(b"v = [nil, \"a\"].dig(0, 1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    // A non-Integer key declines the shape fold.
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(:a)\n", "dig");
+    assert!(!matches!(i.get(ty), Type::Constant(Scalar::Str(_))));
+}
+
+#[test]
+fn hash_dig_union_key_folds_union_of_steps() {
+    let src = b"c = rand > 0.5\nk = c ? :a : :c\nv = { a: { b: \"s\" }, c: 1 }.dig(k)\n";
+    let ast = lower_src(src);
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let Type::Union(members) = i.get(ty) else {
+        panic!("expected Union, got {:?}", i.get(ty))
+    };
+    assert_eq!(members.len(), 2, "got {:?}", i.get(ty));
+    assert!(members.iter().any(|&m| matches!(i.get(m), Type::Constant(Scalar::Int(1)))));
+    assert!(members.iter().any(|&m| matches!(i.get(m), Type::HashShape(_, false))));
+}
+
+#[test]
+fn union_shape_multikey_dig_reads_each_member_chain() {
+    let src = b"c = rand > 0.5\nh = c ? { a: { b: \"s\" } } : { a: { b: 1 } }\nv = h.dig(:a, :b)\n";
+    let ast = lower_src(src);
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let s = i.intern(Type::Constant(Scalar::Str("s".into())));
+    let one = i.intern(Type::Constant(Scalar::Int(1)));
+    assert_eq!(
+        ty,
+        rigor_types::Algebra::union(&mut i, &[s, one]),
+        "multi-key union dig, got {:?}",
+        i.get(ty)
+    );
+
+    // A mixed hash/tuple union answers each member's chain and joins them.
+    let src = b"c = rand > 0.5\nx = c ? { a: { b: \"s\" } } : [[1]]\nv = x.dig(0, 1)\n";
+    let ast = lower_src(src);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil), "mixed union dig");
 }
 
 #[test]

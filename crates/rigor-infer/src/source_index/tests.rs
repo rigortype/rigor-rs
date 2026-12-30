@@ -976,12 +976,14 @@ fn mutated_literal_constants_are_widened() {
           def m\n  LN[0] = false\nend\ndef n\n  UNTOUCHED.each { |x| x }\nend\n",
         &core,
     );
-    // The mutated one is wrapped exactly once, around the shape it had.
+    // The mutated one floors its shape to `Dynamic[Array[untyped]]`, as
+    // `MutatedCarrierWidening.census_mutated_type` does.
     assert_eq!(
         idx.literal_constant("LN", &[], a.file_key()),
-        Some(&ConstLit::Widened(Box::new(ConstLit::Tuple(vec![ConstLit::Scalar(
-            Scalar::Bool(true)
-        )]))))
+        Some(&ConstLit::Widened(Box::new(ConstLit::Nominal {
+            class: "Array".into(),
+            args: vec![ConstLit::Untyped],
+        })))
     );
     // A non-mutating call (`each`) and `.freeze` leave the fold alone.
     assert!(matches!(
@@ -992,6 +994,52 @@ fn mutated_literal_constants_are_widened() {
         idx.literal_constant("FROZEN", &[], a.file_key()),
         Some(ConstLit::Tuple(_))
     ));
+}
+
+/// Upstream #3264 (`MutatedElementCensus.widen`): an element mutation widens
+/// only the reached element, preserving the tuple's arity and sibling pins.
+#[test]
+fn element_mutation_widens_only_the_reached_element() {
+    let core = CoreIndex::new();
+    let (a, idx) = build_one(
+        b"S = [\"a\", \"b\"]\ndef m = S[0] << \"x\"\n\
+          I = [1]\ndef n = I[0] << 3\n\
+          H = { a: \"x\", b: \"y\" }\ndef h = H[:a] << \"z\"\n\
+          L = [\"a\", \"b\"]\ndef l = L.last << \"z\"\n",
+        &core,
+    );
+    let widened_string = ConstLit::Widened(Box::new(ConstLit::Nominal {
+        class: "String".into(),
+        args: Vec::new(),
+    }));
+    assert_eq!(
+        idx.literal_constant("S", &[], a.file_key()),
+        Some(&ConstLit::Tuple(vec![
+            widened_string.clone(),
+            ConstLit::Scalar(Scalar::Str("b".into())),
+        ]))
+    );
+    // An immutable element (`Integer#<<` shifts) keeps its pin.
+    assert_eq!(
+        idx.literal_constant("I", &[], a.file_key()),
+        Some(&ConstLit::Tuple(vec![ConstLit::Scalar(Scalar::Int(1))]))
+    );
+    // Hash: only `:a`'s value widens; `:b` keeps its pin.
+    assert_eq!(
+        idx.literal_constant("H", &[], a.file_key()),
+        Some(&ConstLit::Hash(vec![
+            (ShapeKey::Sym("a".into()), widened_string.clone()),
+            (ShapeKey::Sym("b".into()), ConstLit::Scalar(Scalar::Str("y".into()))),
+        ]))
+    );
+    // `last` is its own step, not `-1`: it reaches the final slot only.
+    assert_eq!(
+        idx.literal_constant("L", &[], a.file_key()),
+        Some(&ConstLit::Tuple(vec![
+            ConstLit::Scalar(Scalar::Str("a".into())),
+            widened_string,
+        ]))
+    );
 }
 
 /// The census resolves a BARE receiver through every lexical candidate, and

@@ -3729,6 +3729,79 @@ pub(crate) fn has_opaque_write(ast: &LoweredAst, node: NodeId) -> bool {
     }
 }
 
+/// Locals an S13 operand binds in the enclosing scope. Used by the
+/// check-env splice to publish writes the evaluator already threaded
+/// through a compound-write RHS or an index-write operand.
+///
+/// Sigilled operator targets are omitted: they stay on the legacy
+/// stale-binding widen. Scope barriers (def/class/module bodies, lambda
+/// bodies, literal block bodies) are not entered — those writes do not
+/// rebind the enclosing scope, and claiming their names would publish the
+/// outer binding.
+pub(crate) fn check_env_operand_locals(ast: &LoweredAst, node: NodeId) -> HashSet<String> {
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut HashSet<String>) {
+        match ast.get(node) {
+            Node::LocalVariableWrite { name, value, .. }
+            | Node::LocalVariableOpWrite { name, value, .. } => {
+                out.insert(name.clone());
+                visit(ast, *value, out);
+            }
+            Node::InstanceVariableWrite { value, .. } | Node::VariableWrite { value, .. } => {
+                visit(ast, *value, out);
+            }
+            Node::UnmodeledWrite {
+                names,
+                ivar_write,
+                ..
+            } => {
+                // Pattern locals only. The sigilled operator target is not a
+                // check-env binder; its value still holds independent locals.
+                out.extend(names.iter().cloned());
+                if let Some(write) = ivar_write {
+                    visit(ast, write.value, out);
+                }
+            }
+            Node::MultiWrite {
+                targets,
+                value,
+                target_exprs,
+                ..
+            } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                out.extend(bound.into_iter().map(|(name, _)| name));
+                visit(ast, *value, out);
+                for &target_expr in target_exprs {
+                    visit(ast, target_expr, out);
+                }
+            }
+            Node::Definition { singleton_operand, .. } => {
+                if let Some(operand) = singleton_operand {
+                    visit(ast, *operand, out);
+                }
+            }
+            Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Lambda { .. } => {}
+            Node::Call {
+                receiver,
+                args,
+                ..
+            } => {
+                for child in receiver.iter().copied().chain(args.iter().copied()) {
+                    visit(ast, child, out);
+                }
+            }
+            shaped => {
+                for child in crate::evaluator::children_of(shaped) {
+                    visit(ast, child, out);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    visit(ast, node, &mut out);
+    out
+}
+
 /// Variable names written anywhere under `node` (`OperandEffects.written_variables`'s
 /// lowered-tree analogue). Used by the evaluator's `ran_edge` overlay veto
 /// and by untyped-rejoin's arm-write test; writes in scope barriers are
