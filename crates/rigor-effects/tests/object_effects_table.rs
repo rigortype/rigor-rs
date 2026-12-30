@@ -27,7 +27,7 @@ fn mapping(value: &Value) -> &Mapping {
 }
 
 fn map_field<'a>(map: &'a Mapping, key: &str) -> &'a Value {
-    map.get(&Value::String(key.to_string()))
+    map.get(Value::String(key.to_string()))
         .unwrap_or_else(|| panic!("missing key {key:?}"))
 }
 
@@ -41,7 +41,7 @@ fn string(value: &Value) -> &str {
 
 fn projection_shape(spec: &Value) -> &str {
     mapping(spec)
-        .get(&Value::String("shape".to_string()))
+        .get(Value::String("shape".to_string()))
         .and_then(Value::as_str)
         .unwrap_or("set")
 }
@@ -113,7 +113,7 @@ fn row_map<'a>(doc: &'a Value, side: &str) -> &'a Mapping {
     mapping(field(doc, side))
 }
 
-fn every_row<'a>(doc: &'a Value) -> Vec<(&'a str, &'a str, &'a Mapping)> {
+fn every_row(doc: &Value) -> Vec<(&str, &str, &Mapping)> {
     let mut out = Vec::new();
     for side in ["rows", "singleton_rows"] {
         for (owner, selectors) in row_map(doc, side) {
@@ -237,7 +237,7 @@ fn the_table_has_the_schema_vocabulary_and_399_rows() {
         // a hand sample names its witness.
         let values = |name: &str| -> Vec<String> {
             let mut out = Vec::new();
-            if let Some(value) = facets.get(&Value::String(name.to_string())) {
+            if let Some(value) = facets.get(Value::String(name.to_string())) {
                 collect_strings(value, &mut out);
             }
             out
@@ -252,7 +252,7 @@ fn the_table_has_the_schema_vocabulary_and_399_rows() {
         }
         if samples.iter().any(|s| s == "hand") {
             let why = facets
-                .get(&Value::String("why".to_string()))
+                .get(Value::String("why".to_string()))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if why.is_empty() {
@@ -267,7 +267,7 @@ fn the_table_has_the_schema_vocabulary_and_399_rows() {
     let positions = mapping(field(&table, "positions"));
     let mut parts_owners = BTreeSet::new();
     for (owner, _, facets) in &rows {
-        if facets.contains_key(&Value::String("parts".to_string())) {
+        if facets.contains_key(Value::String("parts".to_string())) {
             parts_owners.insert((*owner).to_string());
         }
     }
@@ -314,11 +314,11 @@ fn the_table_has_the_schema_vocabulary_and_399_rows() {
         // does not hold for and which may have no row yet).
         let vocab = derived_vocabulary(&table);
         let violations: BTreeSet<String> = mapping(spec)
-            .get(&Value::String("violations".to_string()))
+            .get(Value::String("violations".to_string()))
             .map(|value| mapping(value).keys().map(string).map(str::to_string).collect())
             .unwrap_or_default();
         for key in ["names", "except", "plus", "violations"] {
-            if let Some(value) = mapping(spec).get(&Value::String(key.to_string())) {
+            if let Some(value) = mapping(spec).get(Value::String(key.to_string())) {
                 if key == "names" {
                     let mut names = Vec::new();
                     match value {

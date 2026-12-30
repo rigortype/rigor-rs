@@ -686,7 +686,7 @@ fn vocabulary() -> BTreeSet<String> {
     for side in ["rows", "singleton_rows"] {
         let rows = table
             .as_mapping()
-            .and_then(|map| map.get(&Value::String(side.to_string())))
+            .and_then(|map| map.get(Value::String(side.to_string())))
             .and_then(Value::as_mapping)
             .expect("rows mapping");
         for (_, selectors) in rows {
