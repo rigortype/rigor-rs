@@ -9,7 +9,7 @@
 use crate::ast::constant_path;
 use crate::ruby_prism::{Node as PrismNode, Visit};
 
-use super::{constant_string, span_of, Builder, Node, NodeId};
+use super::{constant_list_names, constant_string, span_of, Builder, Node, NodeId};
 use crate::ast::{RefineOnlyDefReceiver, RefineOnlyKind, RefineOnlyScope};
 
 /// Every direct Prism child node, in field order.
@@ -168,6 +168,55 @@ impl<'src> Builder<'src> {
                 span,
             });
         }
+        if let Some(w) = node.as_local_variable_write_node() {
+            let value = self.lower_refine_only_node(&w.value());
+            return self.push(Node::RefineOnly {
+                kind: RefineOnlyKind::LocalWrite {
+                    name: constant_string(w.name().as_slice()),
+                    value: Some(value),
+                },
+                span,
+            });
+        }
+        if let Some(w) = node.as_local_variable_operator_write_node() {
+            let value = self.lower_refine_only_node(&w.value());
+            return self.push(Node::RefineOnly {
+                kind: RefineOnlyKind::LocalWrite {
+                    name: constant_string(w.name().as_slice()),
+                    value: Some(value),
+                },
+                span,
+            });
+        }
+        if let Some(w) = node.as_local_variable_or_write_node() {
+            let value = self.lower_refine_only_node(&w.value());
+            return self.push(Node::RefineOnly {
+                kind: RefineOnlyKind::LocalWrite {
+                    name: constant_string(w.name().as_slice()),
+                    value: Some(value),
+                },
+                span,
+            });
+        }
+        if let Some(w) = node.as_local_variable_and_write_node() {
+            let value = self.lower_refine_only_node(&w.value());
+            return self.push(Node::RefineOnly {
+                kind: RefineOnlyKind::LocalWrite {
+                    name: constant_string(w.name().as_slice()),
+                    value: Some(value),
+                },
+                span,
+            });
+        }
+        if let Some(t) = node.as_local_variable_target_node() {
+            return self.push(Node::RefineOnly {
+                kind: RefineOnlyKind::LocalWrite {
+                    name: constant_string(t.name().as_slice()),
+                    value: None,
+                },
+                span,
+            });
+        }
         if let Some(call) = node.as_call_node() {
             let receiver = call.receiver().map(|r| self.lower_refine_only_node(&r));
             let method = constant_string(call.name().as_slice());
@@ -182,12 +231,14 @@ impl<'src> Builder<'src> {
                 .unwrap_or_default();
             let mut block_body = Vec::new();
             let mut block_param_defaults = Vec::new();
+            let mut block_locals = Vec::new();
             let mut has_block = false;
             let mut block_span = None;
             if let Some(b) = call.block() {
                 has_block = true;
                 if let Some(bn) = b.as_block_node() {
                     block_span = Some(span_of(&bn.location()));
+                    block_locals = constant_list_names(&bn.locals());
                     if let Some(params) = bn.parameters() {
                         if let Some(bp) = params.as_block_parameters_node() {
                             if let Some(p) = bp.parameters() {
@@ -220,6 +271,7 @@ impl<'src> Builder<'src> {
                     args,
                     block_body,
                     block_param_defaults,
+                    block_locals,
                     has_block,
                     block_span,
                 },
@@ -256,6 +308,7 @@ impl<'src> Builder<'src> {
                     operand: None,
                     body,
                     param_defaults,
+                    locals: Vec::new(),
                 },
                 span,
             });
@@ -277,6 +330,7 @@ impl<'src> Builder<'src> {
                     operand,
                     body,
                     param_defaults: Vec::new(),
+                    locals: Vec::new(),
                 },
                 span,
             });
@@ -291,6 +345,7 @@ impl<'src> Builder<'src> {
                     operand: None,
                     body,
                     param_defaults: Vec::new(),
+                    locals: Vec::new(),
                 },
                 span,
             });
@@ -306,6 +361,7 @@ impl<'src> Builder<'src> {
                     operand,
                     body,
                     param_defaults: Vec::new(),
+                    locals: Vec::new(),
                 },
                 span,
             });
@@ -335,6 +391,7 @@ impl<'src> Builder<'src> {
                     operand: None,
                     body,
                     param_defaults,
+                    locals: constant_list_names(&lambda.locals()),
                 },
                 span,
             });

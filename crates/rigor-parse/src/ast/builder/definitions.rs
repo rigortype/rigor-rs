@@ -53,11 +53,10 @@ impl<'src> Builder<'src> {
             // A receiver-bearing def (`def recv.x`) evaluates `recv` in the
             // ENCLOSING scope. Lower it so its reads are visible — otherwise a
             // `def local.m` looks like `local` is assigned-but-never-read
-            // (flow.dead-assignment FP, real-corpus audit: textbringer). The node
-            // lives in the arena; the span-scan analyses find it (orphan-proof).
-            if let Some(recv) = def.receiver() {
-                let _ = self.lower_node(&recv);
-            }
+            // (flow.dead-assignment FP, real-corpus audit: textbringer), and
+            // link it on the Definition so the reference NodeWalker's closure
+            // scan sees reflective calls / closure writes in the receiver.
+            let receiver_expr = def.receiver().map(|recv| self.lower_node(&recv));
             // C2: lower each parameter DEFAULT-VALUE expression as an arena node
             // so the call rules reach it (the reference checks positional and
             // keyword defaults, incl. nested calls within — `def f(t =
@@ -115,6 +114,7 @@ impl<'src> Builder<'src> {
                 param_defaults,
                 name_span,
                 singleton_operand: None,
+                receiver_expr,
                 body,
                 span: span_of(&def.location()),
             });
@@ -248,6 +248,7 @@ impl<'src> Builder<'src> {
                 param_defaults: Vec::new(),
                 name_span: None, // no single name ⇒ no name span.
                 singleton_operand: Some(operand),
+                receiver_expr: None,
                 body,
                 span: span_of(&sclass.location()),
             });

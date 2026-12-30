@@ -1487,6 +1487,7 @@ pub(crate) fn block_entry(
 #[derive(Debug)]
 pub(crate) struct MatchFrame {
     body: Vec<NodeId>,
+    parameters: Vec<NodeId>,
     answers: RefCell<FrameAnswers>,
 }
 
@@ -1500,8 +1501,13 @@ struct FrameAnswers {
 
 impl MatchFrame {
     pub(crate) fn new(body: Vec<NodeId>) -> Rc<Self> {
+        Self::new_with_parameters(body, Vec::new())
+    }
+
+    pub(crate) fn new_with_parameters(body: Vec<NodeId>, parameters: Vec<NodeId>) -> Rc<Self> {
         Rc::new(Self {
             body,
+            parameters,
             answers: RefCell::default(),
         })
     }
@@ -1510,6 +1516,12 @@ impl MatchFrame {
     /// (`ConstructionEscape.escaped?`).
     pub(crate) fn body(&self) -> &[NodeId] {
         &self.body
+    }
+
+    /// The parameter defaults this frame runs (`Scope#match_frame`'s
+    /// `parameters` half, read by `LoopStoreSites.closure_written`).
+    pub(crate) fn parameters(&self) -> &[NodeId] {
+        &self.parameters
     }
 
     fn each_body_stmt(&self, f: impl FnMut(NodeId) -> bool) -> bool {

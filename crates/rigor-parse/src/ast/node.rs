@@ -608,6 +608,12 @@ pub enum Node {
         /// singleton) from `class << <expr>` (a singleton nothing names),
         /// mirroring the reference's `singleton_class_prefix` (fb781023).
         singleton_operand: Option<NodeId>,
+        /// The receiver expression of a receiver-bearing `def recv.m`
+        /// (`Prism::DefNode#receiver`), lowered in the enclosing scope. Kept
+        /// so the reference's `NodeWalker` passes (loop store sites, closure
+        /// writes) can see reflective calls and closure writes in it; `None`
+        /// for an ordinary `def` and for a `class << expr` body.
+        receiver_expr: Option<NodeId>,
         body: Vec<NodeId>,
         span: Span,
     },
@@ -1119,6 +1125,13 @@ pub enum RefineOnlyKind {
     /// Any leaf the refine scan does not model (still a placeholder so call
     /// arity and argument positions survive).
     Other,
+    /// A local write (`s = value`, an operator/or/and write, or a multi-target
+    /// slot). The refine scan only walks the value; the loop store-site
+    /// closure scan reads the name the lowered write node otherwise loses.
+    LocalWrite {
+        name: String,
+        value: Option<NodeId>,
+    },
     /// Any wrapper node: its refine-relevant descendants in source order.
     Children { body: Vec<NodeId> },
     /// A hash literal / keyword hash; `assoc_keys` marks hash-key symbols
@@ -1134,6 +1147,7 @@ pub enum RefineOnlyKind {
         args: Vec<NodeId>,
         block_body: Vec<NodeId>,
         block_param_defaults: Vec<NodeId>,
+        block_locals: Vec<String>,
         has_block: bool,
         block_span: Option<Span>,
     },
@@ -1144,6 +1158,7 @@ pub enum RefineOnlyKind {
         operand: Option<NodeId>,
         body: Vec<NodeId>,
         param_defaults: Vec<NodeId>,
+        locals: Vec<String>,
     },
 }
 
