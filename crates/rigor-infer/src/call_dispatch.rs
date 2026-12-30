@@ -1634,7 +1634,7 @@ impl<'i> Typer<'i> {
                         Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
                     ) {
                         self.note_optimistic_call();
-                        return elem;
+                        return self.wrap_optimistic_nil_free(elem, interner);
                     }
                 }
             }
@@ -1654,7 +1654,8 @@ impl<'i> Typer<'i> {
                     if type_args.len() == 1 {
                         if args.is_empty() {
                             self.note_optimistic_call();
-                            return type_args[0];
+                            let elem = type_args[0];
+                            return self.wrap_optimistic_nil_free(elem, interner);
                         }
                         return recv_ty;
                     }
@@ -1754,13 +1755,20 @@ impl<'i> Typer<'i> {
                     return interner.untyped();
                 }
                 if let Some(class_id) = self.index.class_id(ret_class) {
-                    if self.index.method_implicitly_returns_nil(class_name, method) {
+                    let optimistic_return =
+                        self.index.method_implicitly_returns_nil(class_name, method);
+                    if optimistic_return {
                         self.note_optimistic_call();
                     }
                     let nominal = interner.intern(Type::Nominal {
                         class: class_id,
                         args: vec![],
                     });
+                    let nominal = if optimistic_return {
+                        self.wrap_optimistic_nil_free(nominal, interner)
+                    } else {
+                        nominal
+                    };
                     // Issue #352 — the nil bit the flat slot erases. A `T?`
                     // RBS return on a Nominal receiver is `T | nil` in the
                     // reference (`String#[]` joins `String?` across all four
@@ -2937,6 +2945,22 @@ impl<'i> Typer<'i> {
         let t = interner.intern(Type::Constant(Scalar::Bool(true)));
         let f = interner.intern(Type::Constant(Scalar::Bool(false)));
         rigor_types::Algebra::join(interner, t, f)
+    }
+
+    /// The type-level half of the `%a{implicitly-returns-nil}` mark: wrap a
+    /// `Nominal` answer so branch certainty declines it (the reference's
+    /// `optimistic_carrier?` veto). Non-nominal carriers keep the side-channel
+    /// mark in `optimistic_calls` instead; the type-level wrapper stays
+    /// Nominal-only so the typing readers are unchanged.
+    fn wrap_optimistic_nil_free(&self, ty: TypeId, interner: &mut Interner) -> TypeId {
+        if matches!(interner.get(ty), Type::Nominal { .. }) {
+            interner.intern(Type::Refined {
+                base: ty,
+                refinement: RefinementId::OPTIMISTIC_NIL_FREE,
+            })
+        } else {
+            ty
+        }
     }
 
     /// Whether `ty` carries the optimistic nil-free marker (directly or inside

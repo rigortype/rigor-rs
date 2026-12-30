@@ -197,6 +197,36 @@ fn c907_implicitly_returns_nil_is_not_branch_proof() {
     );
 }
 
+/// rigor-rs#1485 — `Array#[]`'s `%a{implicitly-returns-nil}` answer is an
+/// optimistic carrier, so it must not elide the ternary arm: the reference
+/// keeps `[1] | [2]` for both the direct predicate and a local carrying the
+/// mark.
+#[test]
+fn issue_1485_array_index_optimistic_return_keeps_branch_union() {
+    let binding_type = |src: &[u8]| {
+        let ast = lower(&parse(src));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let scopes = lexical_scopes(&ast);
+        let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_env(&ast, &mut i);
+        let ty = *env.get("y").expect("y bound");
+        let resolve = |class: rigor_types::ClassId| {
+            index
+                .class_name_for_id(class)
+                .map(str::to_string)
+                .or_else(|| source.class_name_for_id(class).map(str::to_string))
+        };
+        rigor_types::describe_named(&i, ty, &resolve)
+    };
+    assert_eq!(binding_type(b"y = ARGV[0] ? [1] : [2]\n"), "[1] | [2]");
+    assert_eq!(
+        binding_type(b"c = ARGV[0]\ny = c ? [1] : [2]\n"),
+        "[1] | [2]"
+    );
+}
+
 /// FIRE (oracle probe in #907): `non-empty-string` survives the case
 /// transforms ShapeDispatch knows. Master erases the `RUBY_VERSION` carrier
 /// to plain `String` across the call return.

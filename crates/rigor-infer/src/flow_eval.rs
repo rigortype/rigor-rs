@@ -6955,6 +6955,11 @@ impl<'i> Typer<'i> {
                         // value is an array, always truthy) or a literal
                         // comparison (`if (x = 1) > 0`) decides the arm
                         // where the scalar fold declined on the writes.
+                        // `branch_certainty` also vetoes an optimistic
+                        // carrier (`optimistic_carrier?`).
+                        if self.optimistic_call_cause(ast, *predicate).is_some() {
+                            return None;
+                        }
                         let ty = self.type_of(ast, *predicate, env, interner);
                         self.predicate_certainty(ty, interner)
                     });
@@ -9941,7 +9946,13 @@ impl<'i> Typer<'i> {
                 // cannot tell which arm the reference's own runtime killed,
                 // and the wider join is coverage loss, never a false elide).
                 match crate::version_guard::guard_truthiness(ast, predicate)
-                    .or_else(|| self.predicate_certainty(pty, interner))
+                    .or_else(|| {
+                        if self.optimistic_call_cause(ast, predicate).is_some() {
+                            None
+                        } else {
+                            self.predicate_certainty(pty, interner)
+                        }
+                    })
                 {
                     Some(truthy) => {
                         let (live, dead_arm) = if truthy != is_unless {
@@ -10306,12 +10317,15 @@ impl<'i> Typer<'i> {
             // call untyped but `expr_scalar` pins it `false`, so the result
             // IS `r`'s, exactly as the oracle's `eval_with_edges` reads the
             // pinned scope).
-            let lc = self
-                .predicate_certainty(lt, interner)
-                .or_else(|| {
-                    self.expr_scalar(ast, *left, &mut Vec::new())
-                        .map(|s| !matches!(s, Scalar::Nil | Scalar::Bool(false)))
-                });
+            let lc = (if self.optimistic_call_cause(ast, *left).is_some() {
+                None
+            } else {
+                self.predicate_certainty(lt, interner)
+            })
+            .or_else(|| {
+                self.expr_scalar(ast, *left, &mut Vec::new())
+                    .map(|s| !matches!(s, Scalar::Nil | Scalar::Bool(false)))
+            });
             let res = match (lc, *is_and) {
                 // Left edge is certain: the result is the decided operand —
                 // `&&` on always-falsey keeps `l`, on always-truthy is `r`.
