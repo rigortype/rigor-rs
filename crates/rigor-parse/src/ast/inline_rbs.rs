@@ -337,7 +337,7 @@ fn is_annotation_candidate(text: &str) -> bool {
     let Some(rest) = text.strip_prefix('#') else {
         return false;
     };
-    let rest = rest.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0b' | '\x0c'));
+    let rest = rest.trim_start_matches([' ', '\t', '\r', '\n', '\x0b', '\x0c']);
     rest.starts_with(':')
         || rest.starts_with('[')
         || rest.starts_with("@rbs")
@@ -373,7 +373,7 @@ fn is_rdoc_directive(text: &str) -> bool {
 /// also allowing any whitespace after `#` (the candidate regex is wider).
 fn after_hash(text: &str) -> &str {
     let rest = text.strip_prefix('#').unwrap_or(text);
-    rest.trim_start_matches(|c: char| matches!(c, ' ' | '\t'))
+    rest.trim_start_matches([' ', '\t'])
 }
 
 fn has_rbs_tag(text: &str) -> bool {

@@ -147,3 +147,52 @@ fn must_still_fire_controls_match_the_v049_reference_tuples() {
     assert_eq!(exit, 1);
     assert_eq!(got, vec![undefined_nope(6, 11, "1")]);
 }
+
+#[test]
+fn redefinition_counterexamples_do_not_expose_an_earlier_def() {
+    // F1 case 1 (review round 1): v0.4.9 reference exit 0 with only the
+    // `call.unresolved-toplevel` warning at 3:9; no `undefined method 'upcase'`.
+    let src = b"def a = 1\n#: () -> untyped\ndef a = foo\na.upcase\n";
+    let (got, exit) = run(src);
+    assert_eq!(exit, 0, "rows: {got:?}");
+    assert_eq!(
+        got,
+        vec![(
+            CALL_UNRESOLVED_TOPLEVEL,
+            3,
+            9,
+            Severity::Warning,
+            "unresolved toplevel call to `foo`. If a project file defines `foo` via a toplevel `def` or a monkey-patch on Object/Kernel, list that file in `.rigor.yml`'s `pre_eval:` (ADR-17) so the analyzer sees it.".to_string(),
+        )]
+    );
+
+    // F1 case 2: v0.4.9 reference silent, exit 0.
+    assert_silent(
+        b"def a = 1\n#: () -> untyped\ndef a\n  return \"s\"\nend\na.upcase\n",
+    );
+
+    // F1 case 3: v0.4.9 reference silent, exit 0.
+    assert_silent(
+        b"class Foo\n  def self.a = 1\n  #: () -> untyped\n  def self.a = foo\nend\nFoo.a.upcase\n",
+    );
+
+    // Same shape on an instance method reopen: v0.4.9 reference silent, exit 0.
+    assert_silent(
+        b"class Foo\n  def a = 1\n  #: () -> untyped\n  def a = foo\nend\nFoo.new.a.upcase\n",
+    );
+}
+
+#[test]
+fn top_level_annotated_defs_decline_body_folds() {
+    // F2: v0.4.9 reference fires `call.undefined-method@3:3` for `1`
+    // (exit 1); the port declines the top-level annotated def (silent).
+    assert_silent(b"#: () -> untyped\ndef a = 1\na.nope\n");
+
+    // v0.4.9 reference fires `call.undefined-method@3:3 undefined method
+    // 'upcase' for nil` (exit 1); the port declines (silent).
+    assert_silent(b"#: () -> String\ndef f = nil\nf.upcase\n");
+
+    // v0.4.9 reference fires `flow.always-truthy-condition@3:4` (warning,
+    // exit 0); the port declines (silent).
+    assert_silent(b"#: () -> untyped\ndef helper = true\nif helper\n  1\nelse\n  2\nend\n");
+}

@@ -152,10 +152,17 @@ pub(crate) fn infer_method_returns(
                 _ => continue,
             };
             for mb in method_bodies {
+                let key = (class_name.to_string(), mb.name.clone());
                 if ast.inline_rbs_declined_def(mb.span) {
+                    // N9 inline-RBS decline (issue #1465): keep the declined
+                    // def as the winning declaration for this key — poison any
+                    // earlier same-named def instead of falling through.
+                    returns.remove(&key);
+                    param_bound.remove(&key);
+                    disagreed.insert(key.clone());
+                    pb_disagreed.insert(key);
                     continue;
                 }
-                let key = (class_name.to_string(), mb.name.clone());
                 if let Some(core_name) = infer_one_return(ast, &typer, core, &empty_env, mb) {
                     if disagreed.contains(&key) {
                         continue; // a prior reopen disagreed ⇒ stay declined.

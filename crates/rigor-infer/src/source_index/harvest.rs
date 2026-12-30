@@ -400,6 +400,7 @@ impl SourceIndex {
                     arity: d.arity,
                     params: d.params.clone(),
                     from_singleton_class: d.from_singleton_class,
+                    inline_rbs_declined: d.inline_rbs_declined,
                 })
                 .collect();
             h.fold_defs.extend(adoptions);
@@ -981,6 +982,7 @@ impl SourceIndex {
                         arity: d.arity,
                         file,
                         from_singleton_class: d.from_singleton_class,
+                        inline_rbs_declined: d.inline_rbs_declined,
                     },
                 );
             }

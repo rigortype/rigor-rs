@@ -185,6 +185,10 @@ pub(crate) struct FoldSite<'a> {
     /// Index of the declaring file in the merge's `files` slice.
     file: usize,
     from_singleton_class: bool,
+    /// N9 inline-RBS decline (issue #1465): this site carries an inline
+    /// annotation (or lives in a class-level annotated class), so its
+    /// body-derived return is declined and it still wins the def slot.
+    inline_rbs_declined: bool,
 }
 
 /// The merged def table Pass 4b folds: `(qualified owner, method, kind) -> every
@@ -413,6 +417,10 @@ pub(crate) struct HarvestedFoldDef {
     /// reference files those as possible/contested rather than a plain
     /// same-file redefinition).
     from_singleton_class: bool,
+    /// N9 inline-RBS decline (issue #1465): the `def` carries an inline
+    /// annotation (or lives in a class-level annotated class), so this site
+    /// must poison its key instead of disappearing from the fold table.
+    inline_rbs_declined: bool,
 }
 
 /// One file's slice of the def-attribution tables — the reference's per-file
