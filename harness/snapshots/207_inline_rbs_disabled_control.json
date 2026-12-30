@@ -1,0 +1,12 @@
+{
+  "fixture": "harness/corpus/207_inline_rbs_disabled_control.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 7,
+      "column": 29,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    }
+  ]
+}

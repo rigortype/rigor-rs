@@ -111,3 +111,6 @@ mod meta_new_self_1404_tests;
 
 #[cfg(test)]
 mod self_object_cond_1405_tests;
+
+#[cfg(test)]
+mod inline_rbs_1465_tests;

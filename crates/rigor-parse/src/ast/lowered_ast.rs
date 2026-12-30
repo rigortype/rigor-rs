@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::ruby_prism::ParseResult;
 use crate::LineIndex;
 
-use super::{collect_ancestry_facts, AncestryFacts, collect_const_mutations, collect_const_writes, Builder, ConstMutation, ConstName, ConstWrite, Node, NodeId, Span, StatementsKind};
+use super::{collect_ancestry_facts, AncestryFacts, collect_const_mutations, collect_const_writes, inline_rbs, Builder, ConstMutation, ConstName, ConstWrite, Node, NodeId, Span, StatementsKind};
 
 /// Monotonic source of [`FileKey::Anonymous`]. One `lower()` call == one
 /// pathless input, so a process-global counter gives every such lowering a
@@ -156,6 +156,8 @@ pub struct LoweredAst {
     /// Upstream v0.4.1 — the ancestry facts the direct-statement harvest
     /// cannot vouch for ([`AncestryFacts`]). Boxed: one pointer on the AST.
     ancestry_facts: Box<AncestryFacts>,
+    /// N9 inline-RBS decline facts (issue #1465). Boxed: one pointer on the AST.
+    inline_rbs: Box<super::InlineRbsFacts>,
 }
 
 /// The span side tables for positions whose post-scope the reference never
@@ -312,6 +314,24 @@ impl LoweredAst {
     /// that drops the AST but still needs positions.
     pub fn share_line_index(&self) -> Arc<LineIndex> {
         Arc::clone(&self.carrier_spans.line_index)
+    }
+
+    /// Whether this file is an inline-RBS candidate and which members carry
+    /// annotations (N9 decline, issue #1465).
+    pub fn inline_rbs_candidate(&self) -> bool {
+        self.inline_rbs.candidate()
+    }
+
+    /// Whether the `def` at `span` carries an inline annotation (or lives in a
+    /// class-level annotated class/module) and its body-derived contract is
+    /// declined.
+    pub fn inline_rbs_declined_def(&self, span: Span) -> bool {
+        self.inline_rbs.declined_def(span)
+    }
+
+    /// The `(owner, member)` pairs whose inline annotation the port declines.
+    pub fn inline_rbs_declined_members(&self) -> &[(String, String)] {
+        self.inline_rbs.declined_members()
     }
 
     /// The per-instance identity — see the field's docs. For memo tables
@@ -843,6 +863,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
     rescue_modifier_fallbacks.sort_unstable_by_key(|(id, _)| *id);
     let mut else_carrier_ids = builder.else_carriers;
     else_carrier_ids.sort_unstable();
+    let inline_rbs = Box::new(inline_rbs::compute(result, source, &builder.nodes, &builder.line_starts));
     let carrier_spans = Box::new(CarrierSpans {
         paren_carrier_ids,
         rescue_modifier_ids,
@@ -899,6 +920,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
             widened: closure_widened,
         }),
         ancestry_facts,
+        inline_rbs,
     }
 }
 

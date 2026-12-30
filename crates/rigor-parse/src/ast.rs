@@ -41,6 +41,7 @@ mod ancestry_facts;
 mod singleton_locals;
 mod rebind_sites;
 mod element_mutation;
+mod inline_rbs;
 mod lowered_ast;
 mod node;
 mod builder;
@@ -67,6 +68,7 @@ pub use singleton_locals::SingletonLocals;
 pub use rebind_sites::{RebindDef, RebindFacts, RebindReceiver, RebindRow, RebindSite, METHOD_OBJECT_CALLS as REBIND_METHOD_OBJECT_CALLS};
 pub(crate) use constants::*;
 pub use element_mutation::{ConstElementStep, ElementReadStep};
+pub use inline_rbs::InlineRbsFacts;
 pub use lowered_ast::{lower, lower_with_key, FileKey, LoweredAst};
 pub use node::{
     Compound, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind, RefineOnlyDefReceiver,
