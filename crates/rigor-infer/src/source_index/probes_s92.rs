@@ -156,7 +156,7 @@ fn fingerprint(idx: &SourceIndex, sorted: bool) -> Vec<(&'static str, String)> {
                                 "{}#{f:?}={:?}/{}",
                                 w.namespace.join("::"),
                                 w.values,
-                                w.mutated,
+                                w.mutation.is_mutated(),
                                 f = w.file
                             )
                         })
@@ -177,7 +177,7 @@ fn fingerprint(idx: &SourceIndex, sorted: bool) -> Vec<(&'static str, String)> {
                 .map(|(k, v)| {
                     let mut es: Vec<String> = v
                         .iter()
-                        .map(|w| format!("{f:?}={:?}/{}", w.values, w.mutated, f = w.file))
+                        .map(|w| format!("{f:?}={:?}/{}", w.values, w.mutation.is_mutated(), f = w.file))
                         .collect();
                     if sorted {
                         es.sort();
@@ -661,7 +661,7 @@ fn build_project_legacy(asts: &[&LoweredAst], core: &CoreIndex) -> SourceIndex {
             ast.root(),
             &[],
             ast.file_key(),
-            &mutated_constant_names(ast),
+            &constant_mutations(ast),
             &mut lit_acc,
         );
     }
@@ -855,13 +855,13 @@ fn legacy_collect_literal_constants(
     node: NodeId,
     prefix: &[String],
     file: &FileKey,
-    mutated: &HashSet<String>,
+    mutations: &ConstantMutations,
     acc: &mut LegacyLitAcc,
 ) {
     match ast.get(node) {
         Node::Program { body, .. } | Node::Statements { body, .. } => {
             for &child in body {
-                legacy_collect_literal_constants(ast, child, prefix, file, mutated, acc);
+                legacy_collect_literal_constants(ast, child, prefix, file, mutations, acc);
             }
         }
         Node::ClassDef { name, body, .. } | Node::ModuleDef { name, body, .. } => {
@@ -879,7 +879,7 @@ fn legacy_collect_literal_constants(
                     child,
                     &child_prefix,
                     file,
-                    mutated,
+                    mutations,
                     acc,
                 );
             }
@@ -888,7 +888,7 @@ fn legacy_collect_literal_constants(
             let qualified = qualify(prefix, name);
             let lit = super::constants::empty_seed_lit(ast, *value)
                 .unwrap_or_else(|| const_lit_of(ast, *value))
-                .map(|l| widen_if_mutated(&qualified, l, mutated));
+                .map(|l| widen_if_mutated(&qualified, l, mutations));
             match acc.first.entry(qualified.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => {
                     acc.multi.insert(e.key().clone());
@@ -906,7 +906,7 @@ fn legacy_collect_literal_constants(
                 w.values.push(*value);
             } else {
                 acc.typed.push(crate::source_index::TypedConstWrite {
-                    mutated: mutated.contains(&qualified),
+                    mutation: mutations.get(&qualified),
                     qualified,
                     namespace: prefix.to_vec(),
                     file: file.clone(),

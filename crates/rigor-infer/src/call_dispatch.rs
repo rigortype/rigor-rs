@@ -54,6 +54,57 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
         receiver_override: Option<TypeId>,
     ) -> TypeId {
+        self.type_call_impl(
+            ast,
+            receiver,
+            method,
+            args,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            args_literal_empty_double_splat_tail,
+            args_unknown_correspondence,
+            has_block,
+            env,
+            interner,
+            receiver_override,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_call_impl(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
+        has_block: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+        receiver_override: Option<TypeId>,
+        allow_literal_send: bool,
+    ) -> TypeId {
+        if allow_literal_send && !has_block {
+            if let Some(ty) = self.literal_send_type(
+                ast,
+                receiver,
+                method,
+                args,
+                args_plain_positional,
+                args_static_kwhash_tail,
+                args_literal_empty_double_splat_tail,
+                args_unknown_correspondence,
+                env,
+                interner,
+                receiver_override,
+            ) {
+                return ty;
+            }
+        }
         // Even an empty block changes the selected overload of `ENV.fetch`.
         if !has_block && args_plain_positional && receiver_override.is_none() {
             if let Some(ty) =
@@ -77,6 +128,388 @@ impl<'i> Typer<'i> {
             receiver_override,
         );
         self.decline_fold_gap(ast, receiver, env, ty, interner)
+    }
+
+    /// The reference's `CallLadder::LiteralSend` rung (`literal_send.rb`):
+    /// `recv.send(:name, …)` / `__send__` / `public_send` with a literal
+    /// Symbol first argument and no block types as `recv.name(…)`. A `send`
+    /// whose receiver's own `send` is not genuine `Kernel#send`
+    /// (`GenuineSend.type?`) is called as the project `send` body instead
+    /// (`own_send_type`). Declines a non-literal selector, a block, a splat /
+    /// forwarded argument, or a call whose own-send inference declines.
+    #[allow(clippy::too_many_arguments)]
+    fn literal_send_type(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        args_unknown_correspondence: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+        receiver_override: Option<TypeId>,
+    ) -> Option<TypeId> {
+        if !matches!(method, "send" | "__send__" | "public_send") {
+            return None;
+        }
+        // The reference declines a `SplatNode` / `ForwardingArgumentsNode`
+        // anywhere in the argument list. The port's flag also covers a
+        // trailing `**kw`; declining that too is the safe side.
+        if args_unknown_correspondence {
+            return None;
+        }
+        let &first = args.first()?;
+        let inner_name = match ast.get(first) {
+            Node::SymbolLit { value, .. } => value.clone(),
+            _ => return None,
+        };
+        let recv_ty = receiver_override.unwrap_or_else(|| {
+            self.self_receiver_type(ast, receiver, interner)
+                .unwrap_or_else(|| self.type_of(ast, receiver, env, interner))
+        });
+        if method == "send" {
+            if let Some(name) = self.project_constant_receiver(ast, receiver) {
+                if !self.genuine_send_class_side(&name, true) {
+                    return self.own_send_singleton_type(
+                        ast,
+                        &name,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        args_literal_empty_double_splat_tail,
+                        env,
+                        interner,
+                    );
+                }
+            } else if !self.genuine_send_type(recv_ty, interner) {
+                return self.own_send_type(
+                    ast,
+                    recv_ty,
+                    args,
+                    args_plain_positional,
+                    args_static_kwhash_tail,
+                    env,
+                    interner,
+                );
+            }
+        }
+        let rest = &args[1..];
+        let ty = self.type_call_impl(
+            ast,
+            receiver,
+            &inner_name,
+            rest,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            args_literal_empty_double_splat_tail,
+            false,
+            false,
+            env,
+            interner,
+            receiver_override,
+            false,
+        );
+        Some(ty)
+    }
+
+    /// The type of an explicit `self` receiver for the literal-send
+    /// classification. The reference types `SelfNode` to `scope.self_type`
+    /// (`Nominal[enclosing]` in an instance method, `Singleton[enclosing]` in
+    /// a singleton method or class body), so `GenuineSend.type?` sees a
+    /// project `send` on the enclosing class; the port keeps `SelfExpr`
+    /// untyped. Recover that carrier from `call_self`. Declines an unmodelled
+    /// self and a self-rebinding block, where the syntax-only answer cannot
+    /// prove the type.
+    fn self_receiver_type(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let Node::SelfExpr { span } = ast.get(receiver) else {
+            return None;
+        };
+        if self
+            .reach_index(ast)
+            .inside_self_rebinding_block_span(*span)
+        {
+            return None;
+        }
+        let (qual, singleton) = match self.call_self(ast, *span) {
+            crate::dead::CallSelf::Instance(q) if !q.is_empty() => (q, false),
+            crate::dead::CallSelf::Singleton(q) if !q.is_empty() => (q, true),
+            _ => return None,
+        };
+        let class_id = self
+            .index
+            .class_id(&qual)
+            .or_else(|| self.source.class_id(&qual))?;
+        Some(if singleton {
+            interner.intern(Type::Singleton(class_id))
+        } else {
+            interner.intern(Type::Nominal {
+                class: class_id,
+                args: vec![],
+            })
+        })
+    }
+
+    /// The reference `LiteralSend.own_send_type` + `UserMethod.infer`: a
+    /// `send` call on a receiver whose project `send` (own or inherited from
+    /// an included module) is not `Kernel#send` is answered from that body.
+    /// The body is resolved through the receiver's project ancestry
+    /// (`resolve_instance_owner`), not only the receiver's own name.
+    #[allow(clippy::too_many_arguments)]
+    fn own_send_type(
+        &self,
+        ast: &LoweredAst,
+        recv_ty: TypeId,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let class_name = match interner.get(recv_ty) {
+            Type::Nominal { class, .. } | Type::DataInstance { class, .. } => {
+                self.class_name_for_class_id(*class)?
+            }
+            _ => return None,
+        };
+        if !self.rbs_genuine_instance_send(&class_name) {
+            return None;
+        }
+        let owner = self.source.resolve_instance_owner(self.index, &class_name, "send")?;
+        self.instance_method_body_type(
+            ast,
+            &owner,
+            "send",
+            args,
+            args_plain_positional,
+            args_static_kwhash_tail,
+            env,
+            interner,
+        )
+    }
+
+    /// The project singleton `send` body for a project class/module constant
+    /// receiver (`C.send(...)` / `M.send(...)`): `resolve_singleton_definer`
+    /// follows own `def self.send`, extended modules' instance defs, singleton
+    /// prepends and the superclass chain. An instance-kind owner (an extended
+    /// module) is typed through its instance tables; a singleton-kind owner
+    /// through the folded singleton literal table.
+    #[allow(clippy::too_many_arguments)]
+    fn own_send_singleton_type(
+        &self,
+        ast: &LoweredAst,
+        class_name: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_literal_empty_double_splat_tail: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let (owner, kind) = self.source.resolve_singleton_definer(self.index, class_name, "send")?;
+        match kind {
+            DefKind::Instance => self.instance_method_body_type(
+                ast,
+                &owner,
+                "send",
+                args,
+                args_plain_positional,
+                args_static_kwhash_tail,
+                env,
+                interner,
+            ),
+            DefKind::Singleton => {
+                let arg_count = crate::source_index::positional_arg_count(
+                    args_literal_empty_double_splat_tail,
+                    false,
+                    args.len(),
+                );
+                if let Some(scalar) =
+                    self.source.const_singleton_literal_for_call(&owner, "send", arg_count)
+                {
+                    return Some(interner.intern(Type::Constant(scalar)));
+                }
+                Some(interner.untyped())
+            }
+        }
+    }
+
+    /// The reference `UserMethod.infer` return for a project instance body
+    /// `owner#method`: binds the call's arguments to the harvested parameter
+    /// shapes, then reads the literal / nominal return tables and the
+    /// param-bound descriptor. `None` when the body cannot bind the call.
+    #[allow(clippy::too_many_arguments)]
+    fn instance_method_body_type(
+        &self,
+        ast: &LoweredAst,
+        owner: &str,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let params = self.source.instance_def_params(owner, method);
+        if !params.iter().all(|p| {
+            crate::dead::explicit_call_binds_params(
+                ast,
+                args,
+                args_plain_positional,
+                args_static_kwhash_tail,
+                p,
+            )
+        }) {
+            return None;
+        }
+        if self.source.instance_return_overridden(owner, method) {
+            return Some(interner.untyped());
+        }
+        if let Some(ret_core) = self.source.method_return(owner, method) {
+            if let Some(scalar) = self.source.instance_literal_return(owner, method) {
+                if scalar_class_name(&scalar) == ret_core {
+                    return Some(interner.intern(Type::Constant(scalar)));
+                }
+            }
+            if let Some(class_id) = self.index.class_id(ret_core) {
+                return Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }));
+            }
+        }
+        if let Some(pb) = self.source.param_bound_return(owner, method) {
+            if let Some(ty) = self.resolve_param_bound_type(ast, pb, args, env, interner) {
+                return Some(ty);
+            }
+        }
+        // The reference `UserMethod.infer` answers `Dynamic[top]` when a
+        // project body exists but its return cannot be inferred.
+        Some(interner.untyped())
+    }
+
+    /// `resolve_param_bound` returning the bound argument's own type for a
+    /// bare-param tail (`chain.is_empty()`): the reference re-types `def
+    /// send(n, x) = x` with the argument bound, so a `Constant` argument
+    /// stays a constant.
+    fn resolve_param_bound_type(
+        &self,
+        ast: &LoweredAst,
+        pb: &ParamBoundReturn,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if pb.chain.is_empty() {
+            let &arg_id = args.get(pb.param_index)?;
+            return Some(self.type_of(ast, arg_id, env, interner));
+        }
+        let core_class = self.resolve_param_bound(ast, pb, args, env, interner)?;
+        let class_id = self.index.class_id(&core_class)?;
+        Some(interner.intern(Type::Nominal { class: class_id, args: vec![] }))
+    }
+
+    fn class_name_for_class_id(&self, class: rigor_types::ClassId) -> Option<String> {
+        self.source
+            .class_name_for_id(class)
+            .map(str::to_string)
+            .or_else(|| self.index.class_name_for_id(class).map(str::to_string))
+    }
+
+    /// The reference `GenuineSend.type?`: whether every member of `ty` reaches
+    /// `Kernel#send` rather than a project-defined `send`.
+    fn genuine_send_type(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Union(ms) => ms.iter().all(|&m| self.genuine_send_type(m, interner)),
+            Type::Nominal { class, .. } | Type::DataInstance { class, .. } => {
+                match self.class_name_for_class_id(*class) {
+                    Some(name) => self.genuine_send_class_side(&name, false),
+                    None => true,
+                }
+            }
+            Type::Singleton(class) => match self.class_name_for_class_id(*class) {
+                Some(name) => self.genuine_send_class_side(&name, true),
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// The reference `GenuineSend.class_side?`: a project source `send` on the
+    /// class or a project ancestor makes it non-genuine; otherwise the RBS
+    /// declaration Ruby reaches must be `Kernel`'s or `BasicObject`'s (or none).
+    fn genuine_send_class_side(&self, class_name: &str, singleton: bool) -> bool {
+        if singleton {
+            if self.source.project_singleton_definer_exists(class_name, "send") {
+                return false;
+            }
+            if self.index.singleton_declared_own(class_name, "send") {
+                let base = class_name.trim_start_matches("::");
+                if base != "Kernel" && base != "BasicObject" {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if self.source.project_instance_definer_exists(class_name, "send") {
+            return false;
+        }
+        self.rbs_genuine_instance_send(class_name)
+    }
+
+    /// A project class/module constant receiver's qualified name, resolved
+    /// lexically like `project_sig_singleton_return`: the port's
+    /// `ConstantRead` for a project declaration types `Dynamic`, so the
+    /// reference `Singleton[C]` carrier must be recovered from the syntax to
+    /// ask the singleton side of `GenuineSend.class_side?`.
+    fn project_constant_receiver(&self, ast: &LoweredAst, receiver: NodeId) -> Option<String> {
+        let Node::ConstantRead { name, dynamic_base, self_anchored, rooted, span } =
+            ast.get(receiver)
+        else {
+            return None;
+        };
+        if *dynamic_base || *self_anchored {
+            return None;
+        }
+        let prefix = self.enclosing_prefix_in(ast, *span);
+        let raw = if *rooted { format!("::{name}") } else { name.to_string() };
+        self.source.resolve_declared_constant_at(&prefix, &raw)
+    }
+
+    /// The reference `GenuineSend.rbs_genuine?` on the instance side: the RBS
+    /// declaration of `send` on `class_name` or a written RBS ancestor is
+    /// `Kernel`'s or `BasicObject`'s, or none is found.
+    fn rbs_genuine_instance_send(&self, class_name: &str) -> bool {
+        let rbs_known = |n: &str| crate::source_index::rbs_known(self.index, n);
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen = std::collections::HashSet::new();
+        queue.push_back(class_name.trim_start_matches("::").to_string());
+        while let Some(current) = queue.pop_front() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if rbs_known(&current) {
+                if let Some((owner, _)) = self.index.instance_declaration(&current, "send") {
+                    let owner = owner.trim_start_matches("::");
+                    return matches!(owner, "Kernel" | "BasicObject");
+                }
+            }
+            for raw in self.source.written_ancestor_names(&current) {
+                let next = self
+                    .source
+                    .resolve_override_ancestor(&current, &raw)
+                    .unwrap_or(raw);
+                queue.push_back(next);
+            }
+        }
+        true
     }
 
     /// sig-gen's def-local typing (rigor-rs#546): a call on a def-local
@@ -1191,6 +1624,7 @@ impl<'i> Typer<'i> {
                         interner.get(arg_ty),
                         Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
                     ) {
+                        self.note_optimistic_call();
                         return elem;
                     }
                 }
@@ -1209,7 +1643,11 @@ impl<'i> Typer<'i> {
             {
                 if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
                     if type_args.len() == 1 {
-                        return if args.is_empty() { type_args[0] } else { recv_ty };
+                        if args.is_empty() {
+                            self.note_optimistic_call();
+                            return type_args[0];
+                        }
+                        return recv_ty;
                     }
                 }
             }
@@ -1254,6 +1692,9 @@ impl<'i> Typer<'i> {
             // (`"a-b".partition("-") : [String, String, String]`): a tuple return
             // types per-position instead of collapsing to `Dynamic[top]`.
             if let Some(shapes) = self.index.method_tuple_return(class_name, method) {
+                if self.index.method_implicitly_returns_nil(class_name, method) {
+                    self.note_optimistic_call();
+                }
                 return self.intern_rbs_tuple(shapes, interner);
             }
             // A block-free `Range` call that selects an `Enumerator[...]`
@@ -1304,6 +1745,9 @@ impl<'i> Typer<'i> {
                     return interner.untyped();
                 }
                 if let Some(class_id) = self.index.class_id(ret_class) {
+                    if self.index.method_implicitly_returns_nil(class_name, method) {
+                        self.note_optimistic_call();
+                    }
                     let nominal = interner.intern(Type::Nominal {
                         class: class_id,
                         args: vec![],
@@ -1962,14 +2406,17 @@ impl<'i> Typer<'i> {
             return Some(ty);
         }
         // `%a{implicitly-returns-nil}` leaves the rendered/dispatch type
-        // unchanged but is not evidence for eliding a falsey edge. Carry
-        // that distinction across local assignment until the full
-        // OptimisticOrigin side channel is wired into both evaluators.
-        matches!(interner.get(ty), Type::Nominal { .. }).then(|| {
+        // unchanged but is not evidence for eliding a falsey edge. Record the
+        // side-channel mark for every carrier; the type-level wrapper stays
+        // Nominal-only for the typing readers.
+        self.note_optimistic_call();
+        Some(if matches!(interner.get(ty), Type::Nominal { .. }) {
             interner.intern(Type::Refined {
                 base: ty,
                 refinement: RefinementId::OPTIMISTIC_NIL_FREE,
             })
+        } else {
+            ty
         })
     }
 
@@ -2554,8 +3001,19 @@ impl<'i> Typer<'i> {
             args_unknown_correspondence,
         )?;
         match &ov.return_shape {
-            RbsConstantShape::ClassInstance(_, type_args) if !type_args.is_empty() => self
-                .intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false),
+            RbsConstantShape::ClassInstance(_, type_args) if !type_args.is_empty() => {
+                let ty = self.intern_method_return_shape(
+                    &ov.return_shape,
+                    interner,
+                    &[],
+                    class_name,
+                    false,
+                );
+                if ty.is_some() && ov.implicitly_returns_nil {
+                    self.note_optimistic_call();
+                }
+                ty
+            }
             _ => None,
         }
     }
@@ -2592,7 +3050,11 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
-        self.intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false)
+        let ty = self.intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false);
+        if ty.is_some() && ov.implicitly_returns_nil {
+            self.note_optimistic_call();
+        }
+        ty
     }
 
     /// The implicit-self twin of [`Self::project_sig_union_instance_return`]:
@@ -2633,13 +3095,17 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
-        self.intern_method_return_shape(
+        let ty = self.intern_method_return_shape(
             &ov.return_shape,
             interner,
             &[],
             qual,
             kind == DefKind::Singleton,
-        )
+        );
+        if ty.is_some() && ov.implicitly_returns_nil {
+            self.note_optimistic_call();
+        }
+        ty
     }
 
     /// rigor-rs#1391 finding 4, hole 2. The flat return slot missed because
@@ -2841,6 +3307,9 @@ impl<'i> Typer<'i> {
                         qualified,
                         true,
                     ) {
+                        if ov.implicitly_returns_nil {
+                            self.note_optimistic_call();
+                        }
                         return Some(ty);
                     }
                 }

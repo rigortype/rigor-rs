@@ -507,6 +507,9 @@ impl<'i> Typer<'i> {
                             name,
                             true,
                         ) {
+                            if selected[0].implicitly_returns_nil {
+                                self.note_optimistic_call();
+                            }
                             return ty;
                         }
                     }
