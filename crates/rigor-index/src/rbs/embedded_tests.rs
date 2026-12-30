@@ -1,4 +1,5 @@
 use super::*;
+use crate::CoreIndex;
 
 /// The build-time-embedded set is present and carries the core classes.
 #[test]
@@ -1082,4 +1083,40 @@ fn absolute_type_name_falls_back_after_root_miss() {
         RetainedParamType::ClassInstance("Id", vec![]),
         "::Id with a root class Id stays the root class"
     );
+}
+
+/// Issue #3541 — the receiver surface's declaration-source attribution:
+/// core/stdlib and `core_overlay/` declarations are core (false); a project
+/// signature's method is outside core (true); the ancestor list includes the
+/// class itself.
+#[test]
+fn receiver_surface_attributes_core_overlay_and_project_sigs() {
+    let idx = CoreIndex::new();
+    assert!(!idx.instance_method_declared_outside_core("Hash", "default="));
+    assert!(!idx.instance_method_declared_outside_core("String", "upcase"));
+    // `bit_set` is declared by `overlay/core_overlay/string.rbs`, core by
+    // another route.
+    assert!(!idx.instance_method_declared_outside_core("String", "bit_set"));
+    assert!(!idx.instance_method_declared_outside_core("Array", "first"));
+    assert!(!idx.instance_method_declared_outside_core("Array", "not_a_method"));
+    let ancestors = idx.instance_ancestor_names("Array");
+    assert!(ancestors.contains(&"Array"));
+    assert!(ancestors.contains(&"Object"));
+    assert!(ancestors.contains(&"Kernel"));
+
+    let dir = std::env::temp_dir().join(format!(
+        "rigor-rs-receiver-surface-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp sig dir");
+    std::fs::write(
+        dir.join("a.rbs"),
+        "class Array[unchecked out E]\n  def grow!: () -> Integer\nend\n",
+    )
+    .expect("write sig");
+    let with_sig = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(with_sig.instance_method_declared_outside_core("Array", "grow!"));
+    assert!(!with_sig.instance_method_declared_outside_core("Array", "first"));
 }

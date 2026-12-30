@@ -2740,13 +2740,10 @@ impl<'i> Typer<'i> {
         // in-closure attribute write is an effect only a site inside that
         // body can observe (rigor-rs#366), but it still requires the
         // boundary + replay path to reach the site at all.
-        let record = !(rebinds.is_empty()
-            && mutations.is_empty()
-            && closure_muts.is_empty()
-            && retrying_spans.is_empty()
-            && reader_spans.is_empty())
-            || dead.has_folded()
-            || dead.has_rescue();
+        // The after-statement floor mutates the flat env without a rebind or
+        // mutation entry, so every statement's entry env must be recoverable
+        // (ADR-135 S3, #3541/#3578): record the boundaries unconditionally.
+        let record = true;
         // A boundary env per statement is a full clone of a growing map —
         // O(statements × env size) time and memory on a flat file
         // (rigor-rs#424). Checkpoints at `stride` spacing bound the table
@@ -2797,7 +2794,13 @@ impl<'i> Typer<'i> {
                     boundaries.push((i, env.clone()));
                 }
             }
-            self.bind_check_statement(ast, stmt, &mut env, &effects, &indexed, &dead, interner);
+            // The last top-level statement has no later use site to serve,
+            // and the end-of-file env doubles as the flat fallback for
+            // class/def bodies; keeping its pre-floor binding preserves that
+            // fallback (the floor still lands at every use site through the
+            // boundary replay).
+            let floor_after = i + 1 < body.len();
+            self.bind_check_statement(ast, stmt, &mut env, &effects, &indexed, &dead, interner, floor_after);
             if record
                 && i + 1 < body.len()
                 && holds_expensive_begin(ast.get(stmt).span())
@@ -3777,22 +3780,7 @@ impl<'i> Typer<'i> {
                     None => break 'env Cow::Borrowed(&flow.env),
                 },
             };
-            let (stmt, stmt_span) = flow.boundary_stmts[stmt_idx];
-            // rigor-rs#368 — a site inside a `rescue` clause also needs the
-            // replay even when no write postdates its statement: the clause's
-            // own bindings (`rescue => e`) reach only through it.
-            let later = flow.effects.rebinds.iter().any(|(w, _)| w.0 >= stmt_span.0)
-                || flow.effects.mutations.iter().any(|(w, _, _, _)| w.0 >= stmt_span.0)
-                || flow.reader_spans.iter().any(|s| s.0 >= stmt_span.0)
-                || flow
-                    .closure_mutations
-                    .iter()
-                    .any(|(_, w, _)| w.0 >= stmt_span.0)
-                || flow.dead.in_rescue(site)
-                || flow.retrying_spans.iter().any(|&s| within_span(site, s));
-            if !later {
-                break 'env Cow::Borrowed(&flow.env);
-            }
+            let (stmt, _stmt_span) = flow.boundary_stmts[stmt_idx];
             // The env before `stmt`: the checkpoint at or before its index
             // plus the same `bind_check_statement` replay the flat env ran
             // over the ≤ `boundary_stride` statements in between — the env
@@ -3806,7 +3794,7 @@ impl<'i> Typer<'i> {
             let mut env = cp_env.clone();
             for &(s, _) in &flow.boundary_stmts[cp_idx..stmt_idx] {
                 self.bind_check_statement(
-                    ast, s, &mut env, &flow.effects, &flow.indexed, &flow.dead, interner,
+                    ast, s, &mut env, &flow.effects, &flow.indexed, &flow.dead, interner, true,
                 );
             }
             match chain.take() {
@@ -3911,8 +3899,23 @@ impl<'i> Typer<'i> {
                     break;
                 }
                 if edge != FlowEdge::Barrier && ast.get(child).span().1 <= site.0 {
+                    let floor_child = matches!(
+                        ast.get(id),
+                        Node::Program { .. }
+                            | Node::Statements {
+                                kind: StatementsKind::Sequence,
+                                ..
+                            }
+                    );
                     self.bind_check_statement(
-                        ast, child, env, &flow.effects, &flow.indexed, &flow.dead, interner,
+                        ast,
+                        child,
+                        env,
+                        &flow.effects,
+                        &flow.indexed,
+                        &flow.dead,
+                        interner,
+                        floor_child,
                     );
                 }
             }
@@ -4033,6 +4036,7 @@ impl<'i> Typer<'i> {
                             &flow.indexed,
                             &flow.dead,
                             interner,
+                            true,
                         );
                     }
                 }
@@ -4115,6 +4119,7 @@ impl<'i> Typer<'i> {
                         for &pre_s in c.body.iter().take_while(|&x| *x != s) {
                             self.bind_check_statement(
                                 ast, pre_s, env, &flow.effects, &flow.indexed, &flow.dead, interner,
+                                true,
                             );
                         }
                         self.entry_descend(ast, s, site, false, preserve_env, env, flow, interner);
@@ -4372,6 +4377,14 @@ impl<'i> Typer<'i> {
                 // `bind_check_statement` already does for the toplevel
                 // env, rather than the flat untyped subtree replay
                 // (rigor-rs#362 review).
+                let floor_child = matches!(
+                    ast.get(id),
+                    Node::Program { .. }
+                        | Node::Statements {
+                            kind: StatementsKind::Sequence,
+                            ..
+                        }
+                );
                 self.bind_check_statement(
                     ast,
                     child,
@@ -4379,6 +4392,7 @@ impl<'i> Typer<'i> {
                     &flow.indexed,
                     &flow.dead,
                     interner,
+                    floor_child,
                 );
             }
         }
@@ -6050,8 +6064,9 @@ impl<'i> Typer<'i> {
         indexed: &IndexedFlow,
         dead: &crate::dead::DeadPositions,
         interner: &mut Interner,
+        floor: bool,
     ) {
-        self.bind_check_statement_effects(ast, id, env, effects, indexed, dead, interner);
+        self.bind_check_statement_effects(ast, id, env, effects, indexed, dead, interner, floor);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6064,6 +6079,7 @@ impl<'i> Typer<'i> {
         indexed: &IndexedFlow,
         dead: &crate::dead::DeadPositions,
         interner: &mut Interner,
+        floor: bool,
     ) {
         // A non-sequenced node whose operands may run a plain reader is
         // evaluated with `$_` already forgotten (`LastLine`'s
@@ -6177,7 +6193,7 @@ impl<'i> Typer<'i> {
             // changes nothing (rigor-rs#153).
             Node::Statements { body, kind: StatementsKind::Sequence, .. } => {
                 for &s in body {
-                    self.bind_check_statement(ast, s, env, effects, indexed, dead, interner);
+                    self.bind_check_statement(ast, s, env, effects, indexed, dead, interner, true);
                 }
             }
             // rigor-rs#368 — `live_branch_for_if`: a certainty-folded
@@ -6659,6 +6675,13 @@ impl<'i> Typer<'i> {
         // be the one that left), so the binding does not survive past it.
         if last_line_sequenced {
             self.forget_last_line_reader(ast, id, env, interner);
+        }
+        // ADR-135 S3 (#3541, #3578) — the unmodelled-use floor after the
+        // statement (the flat check env's half; the evaluator carries it on
+        // its Scope for closures and method bodies). Not at an operand child:
+        // a later operand of one statement still reads the pre-floor binding.
+        if floor {
+            self.check_floor_env(ast, interner, id, env, dead);
         }
     }
 
@@ -7938,7 +7961,7 @@ impl<'i> Typer<'i> {
                 // while c; x = "s"; end; end` reads `"a" | "s"` in that
                 // arm's scope on the oracle, rigor-rs#954).
                 Node::If { .. } | Node::Loop { .. } => {
-                    self.bind_check_statement_effects(ast, s, env, effects, indexed, dead, interner);
+                    self.bind_check_statement_effects(ast, s, env, effects, indexed, dead, interner, true);
                 }
                 _ => {
                     let sspan = ast.get(s).span();
@@ -8076,7 +8099,7 @@ impl<'i> Typer<'i> {
         let mut scopes: Vec<TypeEnv> = Vec::new();
         let mut body_env = entry.clone();
         for &s in &main_body {
-            self.bind_check_statement(ast, s, &mut body_env, effects, indexed, dead, interner);
+            self.bind_check_statement(ast, s, &mut body_env, effects, indexed, dead, interner, true);
             scopes.push(body_env.clone());
         }
         let body_region = match (main_body.first(), main_body.last()) {
@@ -8096,7 +8119,7 @@ impl<'i> Typer<'i> {
             }
             let retries = self.clause_retries(ast, c.span);
             for &s in &c.body {
-                self.bind_check_statement(ast, s, &mut cenv, effects, indexed, dead, interner);
+                self.bind_check_statement(ast, s, &mut cenv, effects, indexed, dead, interner, true);
                 if retries {
                     scopes.push(cenv.clone());
                 }
@@ -11184,7 +11207,8 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
             rigor_parse::MultiTarget::Index { receivers, .. } => {
                 names.extend(receivers.iter().cloned());
             }
-            rigor_parse::MultiTarget::Ignored { .. } => {}
+            rigor_parse::MultiTarget::Ignored { .. }
+            | rigor_parse::MultiTarget::CallTarget { .. } => {}
         }
     }
 

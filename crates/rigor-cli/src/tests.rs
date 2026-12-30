@@ -803,7 +803,14 @@ fn analyze_files_discovers_config_paths_declarations() {
         b"class String\n  attr_accessor :zz\nend\n",
     )
     .unwrap();
-    std::fs::write(root.join("a.rb"), b"x = \"s\"\nx.zz\nx.no_such_zz\n").unwrap();
+    // The undeclared control uses its own literal local: under Phase 2.4 the
+    // project-defined `x.zz` floors `x`, so a later `x.no_such_zz` is silent
+    // on v0.5.1 (v0.4.9 fires it). Both oracles fire on a fresh local.
+    std::fs::write(
+        root.join("a.rb"),
+        b"x = \"s\"\nx.zz\ny = \"t\"\ny.no_such_zz\n",
+    )
+    .unwrap();
 
     let mut cfg = Config::default();
     cfg.paths = vec![root.join("lib").to_string_lossy().into_owned()];

@@ -804,6 +804,22 @@ impl CoreIndex {
         self.data.instance_declaration(class_name, method)
     }
 
+    /// Issue #3541 — true when `class_name`'s instance method `method` is
+    /// declared whole by signatures outside the rbs gem's `core/`/`stdlib/`
+    /// and Rigor's core overlay. See
+    /// [`rbs::CoreData::instance_method_declared_outside_core`].
+    pub fn instance_method_declared_outside_core(&self, class_name: &str, method: &str) -> bool {
+        self.data
+            .instance_method_declared_outside_core(class_name, method)
+    }
+
+    /// Issue #3541 — the receiver floor's cached ancestor list (the class
+    /// itself included); empty for an unknown or unbuildable class. Mirrors
+    /// `RbsLoader::ReceiverSurface#instance_ancestor_names`.
+    pub fn instance_ancestor_names(&self, class_name: &str) -> Vec<&'static str> {
+        self.data.instance_ancestor_names(class_name)
+    }
+
     /// See [`rbs::CoreData::has_project_overload_continuation`].
     pub fn has_project_overload_continuation(&self, class_name: &str, method: &str) -> bool {
         self.data

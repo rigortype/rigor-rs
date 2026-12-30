@@ -189,6 +189,45 @@ impl SourceIndex {
         self.defined_method_names.contains(method)
     }
 
+    /// Issue #3541 — the reference `Scope#project_method_name?`: whether the
+    /// project defines `method` anywhere, across the def-node tables AND the
+    /// macro (`define_method` / `attr_*` / `alias_method`), singleton and
+    /// refinement tables. Broader than
+    /// [`Self::project_defines_method_name`] (def nodes only); read only to
+    /// DECLINE (the receiver floor), so a wider answer is safe.
+    pub fn project_method_name_any(&self, method: &str) -> bool {
+        if self.defined_method_names.contains(method)
+            || self
+                .discovered_methods
+                .values()
+                .any(|names| names.contains(method))
+            || self
+                .singleton_methods
+                .values()
+                .any(|names| names.contains(method))
+            || self
+                .file_defs
+                .iter()
+                .any(|fd| fd.methods.values().any(|names| names.contains(method)))
+        {
+            return true;
+        }
+        self.override_classes.values().any(|entry| {
+            entry
+                .refines
+                .iter()
+                .any(|row| row.names.iter().any(|name| name == method))
+        })
+    }
+
+    /// Issue #3541 — the reference `Scope#discovered_method?(owner, method,
+    /// :instance) || !Scope#user_def_for(owner, method).nil?` pair over one
+    /// core ancestor owner: a project macro or a project `def` on that owner.
+    pub(crate) fn project_defines_instance_method_on(&self, owner: &str, method: &str) -> bool {
+        self.project_declares_method(None, owner, method)
+            || self.owner_defines(owner, method, crate::DefKind::Instance)
+    }
+
     /// Upstream v0.4.7 (ADR-127) — whether a call of `method` may run a
     /// project body against the arguments it passes: some project
     /// definition gives the name a body, or the project defines

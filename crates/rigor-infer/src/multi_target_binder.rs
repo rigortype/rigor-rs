@@ -352,7 +352,9 @@ fn bind_target(
         MultiTarget::Nested(inner) => {
             visit(inner, ty, interner, conversion_free, array_decomposition, out);
         }
-        MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {}
+        MultiTarget::Index { .. }
+        | MultiTarget::Ignored { .. }
+        | MultiTarget::CallTarget { .. } => {}
     }
 }
 

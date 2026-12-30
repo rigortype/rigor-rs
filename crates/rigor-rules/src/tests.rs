@@ -3573,10 +3573,14 @@ fn unentered_super_closure_widened_written_capture_at_top_level() {
     assert_eq!(diags.len(), 1, "a closure that writes `c` nowhere must still fire, got {diags:?}");
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
 
-    let diags = run(b"c = [1]; super { c.nope; c = [2] }; c.nope\n");
+    // v0.5.1 Phase 2.4: the in-closure `c.nope` floors `c`, so the use after
+    // the closure is silent (v0.4.9 reported it). With an answered core call
+    // in the closure, the use after the closure still fires.
+    assert!(run(b"c = [1]; super { c.nope; c = [2] }; c.nope\n").is_empty());
+    let diags = run(b"c = [1]; super { c.size; c = [2] }; c.first.nope\n");
     assert_eq!(diags.len(), 1, "only the use after the closure may fire, got {diags:?}");
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
-    assert_eq!(diags[0].message, "undefined method `nope' for [1]");
+    assert_eq!(diags[0].message, "undefined method `nope' for 1");
 }
 
 #[test]
@@ -8935,6 +8939,12 @@ fn retry_edge_writes_decline_reads_inside_the_begin() {
         "c = [1]; while rand > 0; begin; c.nope; rescue; c << 2; retry; end; end\n",
         "c = [1]; begin; c.nope; rescue; c << 2; retry if rand > 0; end\n",
         "h = {a: \"s\"}; begin; h[:a].zork; rescue; h[:a] = 1; retry; end\n",
+        // v0.5.1 Phase 2.4: the bare `c.nope` floors `c` in the retrying
+        // begin, so the entry witness is retracted (v0.4.9 fired these).
+        "c = [1]; begin; c.nope; rescue; retry; end\n",
+        "c = [1]; begin; c.nope; rescue => e; retry; end\n",
+        "c = [1]; d = [1]; begin; c.nope; rescue; d << 2; retry; end\n",
+        "c = [1]; begin; c.nope; rescue ArgumentError; retry; rescue; c = [5]; end\n",
     ] {
         assert_eq!(undefined(src), Vec::<String>::new(), "{src:?}");
     }
@@ -8942,10 +8952,6 @@ fn retry_edge_writes_decline_reads_inside_the_begin() {
     // non-retrying clause's write, a fresh rebind earlier in the same
     // sequence, and a body mutation that runs before the read.
     for (src, msg) in [
-        ("c = [1]; begin; c.nope; rescue; retry; end\n", "for [1]"),
-        ("c = [1]; begin; c.nope; rescue => e; retry; end\n", "for [1]"),
-        ("c = [1]; d = [1]; begin; c.nope; rescue; d << 2; retry; end\n", "for [1]"),
-        ("c = [1]; begin; c.nope; rescue ArgumentError; retry; rescue; c = [5]; end\n", "for [1]"),
         ("c = [1]; begin; c.nope; rescue; c << 2; end\n", "for [1]"),
         ("c = [1]; begin; c = [2]; c.nope; rescue; c = [3]; retry; end\n", "for [2]"),
         ("c = [1]; begin; raise; rescue; c = [2]; c.nope; retry; end\n", "for [2]"),
@@ -9130,9 +9136,6 @@ fn rescue_exception_designator_write_does_not_leak_to_continuation() {
         b"x = \"a\"; if true; begin; raise; rescue (x = StandardError); end; end; x.w\n".as_slice(),
         b"x = \"a\"; begin; raise; rescue x = StandardError; end; x.w\n".as_slice(),
         b"x = \"a\"; begin; raise; rescue ArgumentError, (x = StandardError); end; x.w\n".as_slice(),
-        // The ensure mentions the name, so `ClauseWidening` still hides the
-        // in-ensure call. Only the call after the begin should be reported.
-        b"x = \"a\"; begin; raise; rescue (x = StandardError); ensure; x.w; end; x.w\n".as_slice(),
         // With no assignment in the rescue list, the ensure call still fires.
         b"x = \"a\"; begin; raise; rescue StandardError; ensure; x.w; end\n".as_slice(),
     ] {
@@ -9142,6 +9145,11 @@ fn rescue_exception_designator_write_does_not_leak_to_continuation() {
         assert_eq!(diags[0].message, "undefined method `w' for \"a\"");
         assert_eq!(diags[0].start_offset, src.iter().rposition(|&b| b == b'w').unwrap());
     }
+
+    // The ensure mentions the name, so `ClauseWidening` still hides the
+    // in-ensure call; v0.5.1 Phase 2.4 also floors `x` at that in-ensure
+    // `x.w`, so the continuation call is silent (v0.4.9 reported it).
+    assert!(run(b"x = \"a\"; begin; raise; rescue (x = StandardError); ensure; x.w; end; x.w\n").is_empty());
 
     // A real rescue-body rebind is not a discarded designator effect.
     assert!(run(b"x = \"a\"; begin; raise; rescue; x = StandardError; end; x.w\n").is_empty());
@@ -10452,6 +10460,9 @@ fn object_rbs_fallback_nonmember_carriers_and_sent_define_method_1325() {
         &b"class Foo\n  send(:define_method, :display) { \"x\" }\nend\nFoo.new.display.upcase\n"[..],
         &b"class Foo\n  class << self\n    send(:define_method, :hash) { \"x\" }\n  end\nend\nFoo.hash.upcase\n"[..],
         &b"class Foo < Struct.new(:a)\n  def hash = @h\nend\nFoo.new(1).hash.upcase\n"[..],
+        // v0.5.1 #3653 records a constant-receiver `Other.send(:define_method)`
+        // too (v0.4.9 left the Integer fallback and reported `upcase`).
+        &b"class Foo; end\nFoo.send(:define_method, :hash) { \"x\" }\nFoo.new.hash.upcase\n"[..],
     ] {
         let diags = run(src);
         assert!(
@@ -10462,9 +10473,8 @@ fn object_rbs_fallback_nonmember_carriers_and_sent_define_method_1325() {
     }
 
     // Must-still-fire controls: an open or empty member list keeps the
-    // nominal fallback, a subclass is nominal, a constant-receiver `send` is
-    // not a lexical-self definer, and another name still gets the Object
-    // fallback.
+    // nominal fallback, a subclass is nominal, and another name still gets
+    // the Object fallback.
     for src in [
         &b"F = [:a]\nclass Foo < Struct.new(*F)\nend\nFoo.new(1).to_s.squish\nFoo.new(1).hash.upcase\n"[..],
         &b"class Foo < Data.define()\nend\nFoo.new.to_s.squish\nFoo.new.hash.upcase\n"[..],
@@ -10477,10 +10487,6 @@ fn object_rbs_fallback_nonmember_carriers_and_sent_define_method_1325() {
     for (src, expected) in [
         (
             &b"class Foo\n  attr_writer :hash\nend\nFoo.new.hash.upcase\n"[..],
-            "undefined method `upcase' for Integer",
-        ),
-        (
-            &b"class Foo; end\nFoo.send(:define_method, :hash) { \"x\" }\nFoo.new.hash.upcase\n"[..],
             "undefined method `upcase' for Integer",
         ),
         (
@@ -14997,6 +15003,112 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
     assert_eq!(rows[0].3, "undefined method `nope' for 1 | 2");
 }
 
+// --- v0.5.1 Phase 2.4 (N2): content floor + receiver_floor / frame_floor ---
+// Upstream #3653. The retraction rows match the v0.5.1 reference's full
+// tuples (the pin v0.4.9 still reported them); the controls keep firing.
+
+#[test]
+fn phase24_receiver_floor_retractions_and_controls() {
+    // R1: a core-unanswered call floors the local, retracting the later typo.
+    let diags = run(b"a = [1]\na.frob!\na.first.nope\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `frob!' for [1]");
+
+    // R5: frame access (string eval) floors every literal-shape local.
+    assert!(run(b"a = [1]\neval(\"a << 's'\")\na.first.nope\n").is_empty());
+
+    // R8: a closed hash shape keeps its keys, floors its values.
+    let diags = run(b"h = { name: \"x\" }\nh.frob!\nh[:name].upcase.nope\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `frob!' for { name: \"x\" }");
+
+    // C3: the kept key still answers nil for an absent key.
+    let diags = run(b"h = { name: \"x\" }\nh.frob!\nh[:typo].upcase\n");
+    assert_eq!(diags.len(), 2, "{diags:?}");
+    assert_eq!(diags[1].message, "undefined method `upcase' for nil");
+
+    // C1 / C2: must-still-fire controls (plain literal, after answered call).
+    let diags = run(b"a = [1]\na.first.nope\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 1");
+    let diags = run(b"a = [1]\na.size\na.first.nope\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 1");
+
+    // R6 / R7: literal-name Binding reads floor nothing (negative controls).
+    for src in [
+        b"a = [1]\nbinding.local_variable_get(:a)\na.first.nope\n".as_ref(),
+        b"a = [1]\nbinding.local_variable_defined?(:a)\na.first.nope\n".as_ref(),
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "undefined method `nope' for 1");
+    }
+
+    // R11: a block parameter shadows the outer local (depth test).
+    let diags = run(b"a = [1]\n[[2]].each { |a| a.frob! }\na.first.nope\n");
+    assert_eq!(diags.len(), 2, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `frob!' for [2]");
+    assert_eq!(diags[1].message, "undefined method `nope' for 1");
+
+    // R12 / C12: attribute writes floor the receiver local.
+    assert!(run(b"a = [1]\na.zz += 1\na.first.nope\n").is_empty());
+    assert!(run(b"a = [1]\na.first += 1\na.first.nope\n").is_empty());
+
+    // C4 / C5: per-object definers floor the target local.
+    assert!(run(b"v = \"v\"\nv.define_singleton_method(:vv) { 1 }\nv.vx\n").is_empty());
+    assert!(run(b"a = \"a\"\ndef a.da = 1\na.db\n").is_empty());
+
+    // C10: two typos on one literal local, only the first fires.
+    let diags = run(b"s = \"anagram\"\ns.lenght\ns.lenght\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `lenght' for \"anagram\"");
+
+    // C8: literal-name local_variable_set floors only the named local.
+    let diags = run(b"a = [1]\nc = [2]\nb = binding\nb.local_variable_set(:a, [1, \"s\"])\na.first.nope\nc.first.nope\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for 2");
+}
+
+#[test]
+fn phase24_floored_local_feeds_typed_call_arity_and_decisions_silently() {
+    // A floored local passed to a typed call stays gradual: no ATM.
+    let sig = "class Box\n  def take: (Integer x) -> Integer\nend\n";
+    let diags = run_with_project_sig(
+        "phase24-atm",
+        sig,
+        b"class Box\n  def initialize; end\n  def take(x) = x\nend\nb = Box.new\na = \"s\"\na.frob!\nb.take(a)\n",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `frob!' for \"s\"");
+
+    // Control: the unfloored literal still trips the same typed call.
+    let diags = run_with_project_sig(
+        "phase24-atm-control",
+        sig,
+        b"class Box\n  def initialize; end\n  def take(x) = x\nend\nb = Box.new\nb.take(\"s\")\n",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_ARGUMENT_TYPE_MISMATCH);
+
+    // A floored receiver of an answered call does not gain a wrong-arity row.
+    let diags = run(b"a = [1]\na.frob!\na.first(1, 2)\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    let control = run(b"a = [1]\na.first(1, 2)\n");
+    assert_eq!(control.len(), 1, "{control:?}");
+    assert_eq!(control[0].rule_id, CALL_WRONG_ARITY);
+
+    // A floored local in a decision loses the constant proof: no new
+    // always-truthy row (and the control still fires).
+    assert_eq!(run(b"a = \"s\"\na.frob!\nif a\n  1\nend\n").len(), 1);
+    let control = run(b"a = \"s\"\nif a\n  1\nend\n");
+    assert_eq!(control.len(), 1, "{control:?}");
+    assert_eq!(control[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
+}
+
 /// rigor-rs#1400 finding 1: a union return whose member class failed to build
 /// still keeps `.class` dispatchless (silent on `.class.to_s.nope` /
 /// `.class.nil?.nope`), while a failed MODULE member keeps `nil?` through the
@@ -16147,4 +16259,52 @@ fn always_truthy_pinned_unchanged_stores_keep_the_reference_verdict() {
             String::from_utf8_lossy(src)
         );
     }
+}
+
+// --- Phase 2.4 pin-safety guards for Dynamic[String] dispatch ---
+// The floor makes a literal String `Dynamic[String]`; these chains must stay
+// silent beyond the floor-triggering call so the slice remains a strict
+// zero-FP subset of v0.4.9 (v0.5.1 emits the extra rows).
+#[test]
+fn phase24_floored_dynamic_string_dispatch_stays_pin_safe() {
+    for src in [
+        b"s = \"abc\"\ns.frob!\ns.concat(\"a\").nope\n".as_slice(),
+        b"s = \"abc\"\ns.frob!\ns.concat(\"a\").upcase.nope\n".as_slice(),
+        b"s = \"abc\"\ns.frob!\ns << \"a\"\n".as_slice(),
+    ] {
+        let diags = run(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "only the floor-triggering call may fire: {}: {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert!(diags[0].message.contains("frob!"), "{diags:?}");
+    }
+    for method in ["upcase", "downcase", "capitalize", "swapcase"] {
+        for literal in ["\\xff", "\\x80\\x81"] {
+            let src = format!("s = \"{literal}\"\ns.frob!\ns.{method}.nope\n");
+            let diags = run(src.as_bytes());
+            assert_eq!(
+                diags.len(),
+                1,
+                "broken String floor must not dispatch `{method}`: {src:?}: {diags:?}"
+            );
+            assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+            assert!(diags[0].message.contains("frob!"), "{diags:?}");
+            // Without the floor-triggering call all engines are silent.
+            let unfloored = format!("s = \"{literal}\"\ns.{method}.nope\n");
+            assert!(run(unfloored.as_bytes()).is_empty(), "{unfloored:?}");
+        }
+    }
+    // Must-still-fire controls: a valid floored String keeps its upcase
+    // witness (both oracles report it), and an answered chain stays silent.
+    let diags = run(b"s = \"abc\"\ns.frob!\ns.upcase.nope\n");
+    assert_eq!(diags.len(), 2, "{diags:?}");
+    assert!(diags[1].message.contains("nope"), "{diags:?}");
+    assert_eq!(
+        run(b"s = \"abc\"\ns.frob!\ns.concat(\"a\").size\n").len(),
+        1
+    );
 }

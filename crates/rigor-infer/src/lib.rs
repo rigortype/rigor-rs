@@ -85,6 +85,7 @@ mod scope;
 mod scope_readers;
 mod span_index;
 mod typer;
+mod unmodelled_use;
 
 use std::collections::HashMap;
 

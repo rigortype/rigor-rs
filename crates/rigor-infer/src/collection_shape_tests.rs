@@ -557,26 +557,25 @@ fn coll_rescue_retry_replays_primary() {
 fn coll_rescue_retry_rebind_declines_site() {
     assert_eq!(
         snap(
-            b"def f\n  c = [1]\n  begin\n    c.nope\n  rescue\n    c = [2]\n    retry\n  end\nend\n",
-            "nope",
+            b"def f\n  c = [1]\n  begin\n    c.size\n  rescue\n    c = [2]\n    retry\n  end\nend\n",
+            "size",
         ),
         None,
     );
     // An arm that leaves the local alone re-records the SAME carrier — the
-    // snap stands (`begin; c.nope; rescue; retry; end` fires `for [1]` on the
-    // reference).
+    // snap stands (`begin; c.size; rescue; retry; end` keeps its carrier).
     assert_eq!(
         snap(
-            b"def f\n  c = [1]\n  begin\n    c.nope\n  rescue\n    retry\n  end\nend\n",
-            "nope",
+            b"def f\n  c = [1]\n  begin\n    c.size\n  rescue\n    retry\n  end\nend\n",
+            "size",
         ),
         Some("Array"),
     );
     // A non-collection re-run value declines too (`c = "s"`).
     assert_eq!(
         snap(
-            b"def f\n  c = [1]\n  begin\n    c.zark\n  rescue\n    c = \"s\"\n    retry\n  end\nend\n",
-            "zark",
+            b"def f\n  c = [1]\n  begin\n    c.length\n  rescue\n    c = \"s\"\n    retry\n  end\nend\n",
+            "length",
         ),
         None,
     );
@@ -610,13 +609,13 @@ fn coll_retry_disagreeing_passes_decline() {
 fn nested_retry_src(depth: usize, arm: &str) -> Vec<u8> {
     let mut s = String::from("def f\n  c = [1]\n");
     s.push_str(&"  begin\n".repeat(depth));
-    s.push_str("  c.nope\n");
+    s.push_str("  c.size\n");
     for _ in 0..depth {
         s.push_str("  rescue\n");
         s.push_str(arm);
         s.push_str("  retry\n  end\n");
     }
-    s.push_str("  c.zark\nend\n");
+    s.push_str("  c.length\nend\n");
     s.into_bytes()
 }
 
@@ -629,16 +628,16 @@ fn nested_retry_src(depth: usize, arm: &str) -> Vec<u8> {
 #[test]
 fn coll_nested_retry_is_not_exponential() {
     let src = nested_retry_src(40, "");
-    assert_eq!(snap(&src, "nope"), Some("Array"));
-    assert_eq!(snap(&src, "zark"), Some("Array"));
+    assert_eq!(snap(&src, "size"), Some("Array"));
+    assert_eq!(snap(&src, "length"), Some("Array"));
     // An arm write the entry lacks (`e = 1`): the first visit of each level
     // re-walks, every later visit enters with `e` already bound.
     let src = nested_retry_src(40, "  e = 1\n");
-    assert_eq!(snap(&src, "nope"), Some("Array"));
+    assert_eq!(snap(&src, "size"), Some("Array"));
     // A rebinding arm re-walks once per level; the disagreeing passes
     // decline the site.
     let src = nested_retry_src(40, "  c = [2]\n");
-    assert_eq!(snap(&src, "nope"), None);
+    assert_eq!(snap(&src, "size"), None);
 }
 
 /// `depth` nested `begin … <body>` levels whose level-`i` rescue clauses are
@@ -656,7 +655,7 @@ fn nested_retry_levels_src(
         s.push_str(&arms(i));
         s.push_str("  end\n");
     }
-    s.push_str("  c.zark\nend\n");
+    s.push_str("  c.length\nend\n");
     s.into_bytes()
 }
 
@@ -674,9 +673,9 @@ fn nested_retry_levels_src(
 fn coll_nested_retry_distinct_arms_memoise() {
     let one = |i: usize| format!("  rescue\n  c = [{}]\n  retry\n", i + 2);
     for depth in [3, 30] {
-        let src = nested_retry_levels_src(depth, "  c.nope\n", one);
-        assert_eq!(snap(&src, "nope"), None, "depth {depth}");
-        assert_eq!(snap(&src, "zark"), None, "depth {depth}");
+        let src = nested_retry_levels_src(depth, "  c.size\n", one);
+        assert_eq!(snap(&src, "size"), None, "depth {depth}");
+        assert_eq!(snap(&src, "length"), None, "depth {depth}");
     }
     let two = |i: usize| {
         format!(
@@ -685,12 +684,12 @@ fn coll_nested_retry_distinct_arms_memoise() {
             i + 100
         )
     };
-    let src = nested_retry_levels_src(20, "  c.nope\n", two);
-    assert_eq!(snap(&src, "nope"), None);
+    let src = nested_retry_levels_src(20, "  c.size\n", two);
+    assert_eq!(snap(&src, "size"), None);
     // Per-level mutations that converge on one nominal keep firing.
     let push = |_: usize| "  rescue\n  c << 2\n  retry\n".to_string();
-    let src = nested_retry_levels_src(30, "  c << 1\n  c.nope\n", push);
-    assert_eq!(snap(&src, "zark"), Some("Array"));
+    let src = nested_retry_levels_src(30, "  c << 1\n  c.size\n", push);
+    assert_eq!(snap(&src, "length"), Some("Array"));
 }
 
 /// A level that binds a NEW local per nesting doubles the distinct entries
@@ -707,23 +706,23 @@ fn coll_nested_retry_distinct_arms_memoise() {
 fn coll_nested_retry_walk_budget_declines() {
     let fresh = |i: usize| format!("  rescue\n  v{i} = [{i}]\n  retry\n");
     // Under the budget: every walk runs, the inner site fires.
-    let src = nested_retry_levels_src(4, "  c.nope\n", fresh);
-    assert_eq!(snap(&src, "nope"), Some("Array"));
-    assert_eq!(snap(&src, "zark"), Some("Array"));
+    let src = nested_retry_levels_src(4, "  c.size\n", fresh);
+    assert_eq!(snap(&src, "size"), Some("Array"));
+    assert_eq!(snap(&src, "length"), Some("Array"));
     // Past it: the inner site declines; `c` is written nowhere inside, so
     // the site after the `begin`s still fires.
-    let src = nested_retry_levels_src(40, "  c.nope\n", fresh);
-    assert_eq!(snap(&src, "nope"), None);
-    assert_eq!(snap(&src, "zark"), Some("Array"));
+    let src = nested_retry_levels_src(40, "  c.size\n", fresh);
+    assert_eq!(snap(&src, "size"), None);
+    assert_eq!(snap(&src, "length"), Some("Array"));
     // A local the declined `begin` mutates widens after it.
     let src = nested_retry_levels_src(4, "  c << 1\n", fresh);
-    assert_eq!(snap(&src, "zark"), Some("Array"));
+    assert_eq!(snap(&src, "length"), Some("Array"));
     let src = nested_retry_levels_src(40, "  c << 1\n", fresh);
-    assert_eq!(snap(&src, "zark"), None);
+    assert_eq!(snap(&src, "length"), None);
     // So does a name a declined `rescue => c` binds.
     let bind = |i: usize| format!("  rescue => c\n  v{i} = [{i}]\n  retry\n");
     let src = nested_retry_levels_src(40, "", bind);
-    assert_eq!(snap(&src, "zark"), None);
+    assert_eq!(snap(&src, "length"), None);
 }
 
 /// S10 — a retrying `begin` no longer owns a collection-shape decline

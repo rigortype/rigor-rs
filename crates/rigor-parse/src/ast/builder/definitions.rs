@@ -53,8 +53,10 @@ impl<'src> Builder<'src> {
             // A receiver-bearing def (`def recv.x`) evaluates `recv` in the
             // ENCLOSING scope. Lower it so its reads are visible — otherwise a
             // `def local.m` looks like `local` is assigned-but-never-read
-            // (flow.dead-assignment FP, real-corpus audit: textbringer), and
-            // link it on the Definition so the reference NodeWalker's closure
+            // (flow.dead-assignment FP, real-corpus audit: textbringer). The node
+            // lives in the arena; the span-scan analyses find it (orphan-proof),
+            // and the id is linked for `UnmodelledUse.per_object_definition_floor`.
+            // Link it on the Definition so the reference NodeWalker's closure
             // scan sees reflective calls / closure writes in the receiver.
             let receiver_expr = def.receiver().map(|recv| self.lower_node(&recv));
             // C2: lower each parameter DEFAULT-VALUE expression as an arena node

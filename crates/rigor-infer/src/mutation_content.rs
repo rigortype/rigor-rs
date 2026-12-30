@@ -1395,6 +1395,315 @@ impl Typer<'_> {
     }
 
     // ----------------------------------------------------------------
+    // ADR-135 WD6 — the mutable-value floor (upstream #3653 state)
+    // ----------------------------------------------------------------
+
+    /// `UnknownStoreWidening.mutable_value_floor` at #3653: the mutable-value
+    /// floor. Member-wise on a `Union`, the identity on a type that carries no
+    /// content fact, idempotent, and wider than its input. Every carrier takes
+    /// `callee_block_floor` except a closed non-empty `HashShape`, which keeps
+    /// its keys, stays closed, and keeps each key's presence while every value
+    /// goes `Dynamic[top]`. A literal String therefore reads the nominal
+    /// `String` (no Dynamic wrapper), as it does under the callee floor.
+    pub(crate) fn mutable_value_floor(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        match interner.get(ty) {
+            Type::Union(members) => {
+                let members = members.clone();
+                self.union_floor(interner, &members)
+            }
+            Type::HashShape(members, open) if !*open && !members.is_empty() => {
+                let members = members.clone();
+                self.gradual_values(interner, ty, &members)
+            }
+            // A broken-UTF-8 String literal is a content carrier (`literal_shape?`)
+            // but its `upcase`/`downcase`/`capitalize`/`swapcase` fold is
+            // `Unrepresentable` (untyped) on v0.4.9 (`folding.rs`), so keeping
+            // a `Dynamic[String]` facet here would let the RBS `String` return
+            // witness a chained typo v0.4.9 never emits. Floor it fully gradual
+            // (`Dynamic[top]`) so the pin stays a strict zero-FP subset.
+            Type::Constant(Scalar::BrokenStr(_)) => interner.untyped(),
+            _ => self.mutable_gradual_floor(interner, ty),
+        }
+    }
+
+    /// `UnknownStoreWidening.union_floor` (v0.5.1 / 31c68195b): floor each
+    /// member, dropping a gradual floor of a literal whose class nominal the
+    /// union already holds (`String | "a"` reads `String`).
+    fn union_floor(&self, interner: &mut Interner, members: &[TypeId]) -> TypeId {
+        let floored: Vec<TypeId> = members
+            .iter()
+            .map(|&m| self.mutable_value_floor(interner, m))
+            .collect();
+        let kept: Vec<TypeId> = floored
+            .into_iter()
+            .filter(|&floor| {
+                let Type::Dynamic(facet) = interner.get(floor) else {
+                    return true;
+                };
+                let facet = *facet;
+                !members.contains(&floor) && !members.contains(&facet)
+            })
+            .collect();
+        self.content_union(interner, &kept)
+    }
+
+    /// `UnknownStoreWidening.gradual_floor`: the callee-block floor wrapped
+    /// gradual at the top when it changed the carrier (`Constant["a"]` ->
+    /// `Dynamic[String]`, a tuple -> `Dynamic[Array[Dynamic[Integer]]]`). An
+    /// unchanged type is returned as it is.
+    fn mutable_gradual_floor(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let floored = self.callee_block_floor(interner, ty);
+        if floored == ty || matches!(interner.get(floored), Type::Dynamic(_)) {
+            return floored;
+        }
+        self.dynamic_of(interner, floored)
+    }
+
+    /// The closed shape `shape` with every value gradual and each key's
+    /// presence as it was.
+    fn gradual_values(
+        &self,
+        interner: &mut Interner,
+        shape_ty: TypeId,
+        members: &[ShapeMember],
+    ) -> TypeId {
+        if members
+            .iter()
+            .all(|m| self.gradual_top(interner, m.value))
+        {
+            return shape_ty;
+        }
+        let u = interner.untyped();
+        let floored: Vec<ShapeMember> = members
+            .iter()
+            .map(|m| ShapeMember {
+                key: m.key.clone(),
+                value: u,
+                optional: m.optional,
+            })
+            .collect();
+        interner.intern(Type::HashShape(floored, false))
+    }
+
+    /// `UnknownStoreWidening.callee_block_floor` at #3653: one unknown store
+    /// through `[]=`, the Set-only adder floor, the value-pinned gradual arm,
+    /// then `dynamic_elements`.
+    fn callee_block_floor(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let u = interner.untyped();
+        let widened = self
+            .widen_store(interner, ty, "[]=", &[Some(u), Some(u)])
+            .unwrap_or(ty);
+        let widened = self.callee_set_floor(interner, widened).unwrap_or(widened);
+        let widened = if self.value_pinned_collection(interner, widened) {
+            self.gradual_content(interner, widened)
+        } else {
+            widened
+        };
+        self.dynamic_elements(interner, widened)
+    }
+
+    /// `UnknownStoreWidening.widen_store` at #3653: `widen_for_mutator`
+    /// followed by the gradual arm on every site that can store.
+    fn widen_store(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        method: &str,
+        arg_types: &[Option<TypeId>],
+    ) -> Option<TypeId> {
+        let widened = self.widen_mutated_binding(ty, method, arg_types, interner)?;
+        if VALUE_PRESERVING_MUTATORS.contains(&method) && !Self::literal_carrier(interner, ty) {
+            Some(widened)
+        } else {
+            Some(self.gradual_content(interner, widened))
+        }
+    }
+
+    /// `UnknownStoreWidening.callee_set_floor` at #3653: a Set-only adder
+    /// (`add`) takes one unknown store. The port has no Constant[Set] carrier
+    /// and no Set mutator widening, so this declines (None) as the reference
+    /// does for every non-Set type.
+    fn callee_set_floor(&self, interner: &mut Interner, ty: TypeId) -> Option<TypeId> {
+        let u = interner.untyped();
+        let widened = self.widen_store(interner, ty, "add", &[Some(u)])?;
+        Some(self.dynamic_elements(interner, widened))
+    }
+
+    /// `UnknownStoreWidening.value_pinned_collection?`: an `Array` / `Hash`
+    /// nominal with a value-pinned type argument.
+    fn value_pinned_collection(&self, interner: &mut Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Union(members) => {
+                let members = members.clone();
+                members
+                    .iter()
+                    .any(|&m| self.value_pinned_collection(interner, m))
+            }
+            Type::Difference { base, .. } => {
+                let base = *base;
+                self.value_pinned_collection(interner, base)
+            }
+            Type::Nominal { class, args } => {
+                let is_collection = matches!(
+                    self.index.class_name_for_id(*class),
+                    Some("Array" | "Hash")
+                );
+                if !is_collection {
+                    return false;
+                }
+                let args = args.clone();
+                args.iter()
+                    .any(|&arg| self.widen_value_pinned(arg, interner) != arg)
+            }
+            _ => false,
+        }
+    }
+
+    /// `UnknownStoreWidening.dynamic_elements`: each container element with a
+    /// `Dynamic[top]` member and a class member becomes `Dynamic[class]`.
+    fn dynamic_elements(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        match interner.get(ty) {
+            Type::Union(members) => {
+                let members = members.clone();
+                let mapped: Vec<TypeId> = members
+                    .iter()
+                    .map(|&m| self.dynamic_elements(interner, m))
+                    .collect();
+                self.content_union(interner, &mapped)
+            }
+            Type::Difference { base, removed } => {
+                let (base, removed) = (*base, *removed);
+                let base = self.dynamic_elements(interner, base);
+                Algebra::difference(interner, base, removed)
+            }
+            Type::Nominal { class, args } => {
+                let class = *class;
+                let is_container = matches!(
+                    self.index.class_name_for_id(class),
+                    Some("Array" | "Hash" | "Set")
+                );
+                if !is_container || args.is_empty() {
+                    return ty;
+                }
+                let args = args.clone();
+                let new_args: Vec<TypeId> = args
+                    .iter()
+                    .map(|&arg| self.dynamic_element(interner, arg))
+                    .collect();
+                interner.intern(Type::Nominal {
+                    class,
+                    args: new_args,
+                })
+            }
+            _ => ty,
+        }
+    }
+
+    /// `UnknownStoreWidening.gradual_top?`: `Dynamic[top]` (port has no
+    /// interface facet).
+    fn gradual_top(&self, interner: &Interner, ty: TypeId) -> bool {
+        matches!(interner.get(ty), Type::Dynamic(facet) if *facet == interner.top())
+    }
+
+    /// `DynamicOrigin.dynamic` — wraps a static facet, collapsing `Top` (and
+    /// nested `Dynamic`) to `untyped`.
+    fn dynamic_of(&self, interner: &mut Interner, facet: TypeId) -> TypeId {
+        let unwrapped = match interner.get(facet) {
+            Type::Dynamic(inner) => *inner,
+            _ => facet,
+        };
+        if unwrapped == interner.top() {
+            interner.untyped()
+        } else {
+            interner.intern(Type::Dynamic(unwrapped))
+        }
+    }
+
+    /// `UnknownStoreWidening.dynamic_element`: `Dynamic[top] | A | B` becomes
+    /// `Dynamic[A | B]` for the class members; a literal member stays.
+    fn dynamic_element(&self, interner: &mut Interner, arg: TypeId) -> TypeId {
+        let members: Vec<TypeId> = match interner.get(arg) {
+            Type::Union(members) => members.clone(),
+            _ => vec![arg],
+        };
+        let mut gradual: Vec<TypeId> = Vec::new();
+        let mut known: Vec<TypeId> = Vec::new();
+        for &m in &members {
+            if self.gradual_top(interner, m) {
+                gradual.push(m);
+            } else {
+                known.push(m);
+            }
+        }
+        if gradual.is_empty() {
+            return arg;
+        }
+        let mut literals: Vec<TypeId> = Vec::new();
+        let mut classes: Vec<TypeId> = Vec::new();
+        for &m in &known {
+            if matches!(interner.get(m), Type::Constant(_)) {
+                literals.push(m);
+            } else {
+                classes.push(m);
+            }
+        }
+        if classes.is_empty() {
+            return arg;
+        }
+        let class_union = self.content_union(interner, &classes);
+        let dynamic = self.dynamic_of(interner, class_union);
+        let mut out = literals;
+        out.push(dynamic);
+        self.content_union(interner, &out)
+    }
+
+    /// `AliasMutationFloor.literal_shape?` (`alias_mutation_floor.rb:218`):
+    /// a literal shape a store can make stale — a `Tuple`, a `HashShape`, a
+    /// literal String (or Set, absent in this port), an empty-witness
+    /// refinement, alone or in a union.
+    pub(crate) fn literal_shape(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) | Type::HashShape(_, _) => true,
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => true,
+            Type::Difference { base, removed } => {
+                self.removes_empty_witness(interner, *base, *removed)
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| self.literal_shape(interner, m)),
+            _ => false,
+        }
+    }
+
+    /// `Difference#removes_empty_witness?`: `removed` is the empty witness of
+    /// a `Nominal` base (`""` for String, `0` for Integer, `Tuple[]` for
+    /// Array, `HashShape{}` for Hash).
+    fn removes_empty_witness(
+        &self,
+        interner: &Interner,
+        base: TypeId,
+        removed: TypeId,
+    ) -> bool {
+        let Type::Nominal { class, .. } = interner.get(base) else {
+            return false;
+        };
+        let Some(name) = self.index.class_name_for_id(*class) else {
+            return false;
+        };
+        match name {
+            "String" => {
+                matches!(interner.get(removed), Type::Constant(Scalar::Str(s)) if s.is_empty())
+            }
+            "Integer" => matches!(interner.get(removed), Type::Constant(Scalar::Int(0))),
+            "Array" => matches!(interner.get(removed), Type::Tuple(elems) if elems.is_empty()),
+            "Hash" => {
+                matches!(interner.get(removed), Type::HashShape(members, false) if members.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    // ----------------------------------------------------------------
     // The loop seam's content join (`StatementEvaluator#join_content_for_param`).
     // ----------------------------------------------------------------
 
