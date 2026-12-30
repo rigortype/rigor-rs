@@ -179,7 +179,8 @@ jobs:
   # pinned submodule. Together with `parity` this is `harness/run.rb`, split so
   # neither half needs the other's toolchain: this job runs the reference only
   # (no Rust build). It fails when a fixture was added or the pin moved without
-  # `ruby harness/snapshot.rb` being re-run.
+  # `ruby harness/snapshot.rb` being re-run, and when the oracle tables in
+  # `harness/oracle_tables/snapshots/` drift from the live reference.
   reference-snapshots:
     name: snapshots match the live reference
     needs: changes
@@ -207,6 +208,13 @@ jobs:
 
       - name: Snapshots are current
         run: ruby harness/snapshot.rb --check
+
+      - name: Oracle tables are current
+        run: |
+          for table in types definitions translate acceptance ladder; do
+            ruby -I reference/rigor/lib -I reference/rigor/plugins/rigor-rbs-inline/lib \
+              harness/oracle_tables.rb "$table" --check
+          done
 
   # Single required check for the merge queue. Must always run (never
   # `if:`-skip): a skipped required check hangs pending. When the diff is
