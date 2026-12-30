@@ -34,8 +34,8 @@ mod rbs;
 
 pub use rbs::{
     ClassOrdering, DefinitionBuildFacts, DefinitionBuildFailure, OverloadSignature,
-    RbsConcreteReturn, RbsConstantShape, RbsReturnShape, RbsSource, RetainedParamType,
-    UnresolvedTypeDetail,
+    QuarantinedSignature, RbsConcreteReturn, RbsConstantShape, RbsReturnShape, RbsSource,
+    RetainedParamType, UnresolvedTypeDetail,
 };
 /// The build-time-embedded vendored RBS `(path, contents)` table — sig-gen
 /// reads the declared type parameters of a reopened generic class from it.
@@ -207,6 +207,28 @@ impl CoreIndex {
         collection_dirs: &[std::path::PathBuf],
         core_root: Option<&std::path::Path>,
     ) -> Self {
+        Self::for_project_overlays_gated(
+            configured,
+            overlays,
+            sig_dirs,
+            collection_dirs,
+            core_root,
+            true,
+        )
+    }
+
+    /// [`Self::for_project_overlays`] with the `use`-quarantine gate passed
+    /// explicitly: `check` runs it only when the RBS environment is provably
+    /// the reference's, so a wildcard namespace a library the port does not
+    /// load would resolve is never wrongly quarantined.
+    pub fn for_project_overlays_gated(
+        configured: &[String],
+        overlays: &[String],
+        sig_dirs: &[std::path::PathBuf],
+        collection_dirs: &[std::path::PathBuf],
+        core_root: Option<&std::path::Path>,
+        quarantine_uses: bool,
+    ) -> Self {
         let resolved: Vec<(&'static plugins::BundledPlugin, bool)> = configured
             .iter()
             .map(|id| (id, true))
@@ -219,6 +241,7 @@ impl CoreIndex {
                 sig_dirs,
                 collection_dirs,
                 core_root,
+                quarantine_uses,
             ),
         }
     }
@@ -254,6 +277,19 @@ impl CoreIndex {
     /// unclassified set as a decline gate, never as reportable coverage.
     pub fn definition_build_facts(&self) -> &DefinitionBuildFacts {
         self.data.definition_build_facts()
+    }
+
+    /// Upstream #3837/#3860: the project/collection signature files
+    /// quarantined this run (parse list first, then collision/`use` list).
+    pub fn quarantined_signatures(&self) -> &[QuarantinedSignature] {
+        self.data.quarantined_signatures()
+    }
+
+    /// Whether the quarantine list is provably complete — `false` when a
+    /// signature file was unreadable, non-UTF-8, held a NUL byte, or carried
+    /// the `resolve-type-names` magic comment.
+    pub fn quarantine_incomplete(&self) -> bool {
+        self.data.quarantine_incomplete()
     }
 
     /// Issue #129: the `rigor:v1:conforms-to` rows the reference emits for the

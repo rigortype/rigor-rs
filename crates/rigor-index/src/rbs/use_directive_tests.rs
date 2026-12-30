@@ -263,3 +263,154 @@ fn self_type_alias_head_declines_rather_than_bind_namesake() {
     assert!(!idx.project_sig_chain_ok("Gone"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Upstream #3837 `UnresolvableUseClauses.prepare`: a project file holding
+/// `use Nope::*` whose namespace no declaration lives under is quarantined
+/// whole (its names read `Dynamic`), while a resolvable wildcard control
+/// still resolves.
+#[test]
+fn unresolvable_wildcard_use_quarantines_the_file() {
+    let dir = proj_dir(
+        "use_quarantine",
+        &[
+            (
+                "nope.rbs",
+                "use Nope::*\nclass Qd\n  def good: () -> Integer\nend\n",
+            ),
+            (
+                "fine.rbs",
+                "class Fine\n  def good: () -> String\nend\n",
+            ),
+            (
+                "ok.rbs",
+                "use Outer::*\nmodule Outer\n  class Inner\n    def i: () -> Integer\n  end\nend\n\
+                 class Qe\n  def e: () -> Inner\nend\n",
+            ),
+        ],
+    );
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    assert!(!idx.knows_class("Qd"));
+    assert_eq!(idx.receiver_method_return("Qd", "good"), None);
+    assert_eq!(idx.receiver_method_return("Fine", "good"), Some(("String", false)));
+    assert_eq!(
+        idx.receiver_method_return("Qe", "e"),
+        Some(("Outer::Inner", false))
+    );
+    let quarantined = idx.quarantined_signatures();
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    assert!(quarantined[0].path.ends_with("nope.rbs"), "{quarantined:?}");
+    assert!(
+        quarantined[0].note.contains("use Nope::* names a namespace no declaration lives under"),
+        "{quarantined:?}"
+    );
+    assert!(!idx.quarantine_incomplete());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The prepare fixpoint: quarantining `alpha.rbs` removes `Alpha`'s namespace,
+/// so `user.rbs`'s `use Alpha::*` is orphaned and quarantined on the next
+/// pass. A namespace another surviving file still declares keeps its reader
+/// (`use Shared::*` stays resolvable through `Shared::Kept`).
+#[test]
+fn unresolvable_wildcard_use_cascades_to_orphaned_readers() {
+    let dir = proj_dir(
+        "use_orphan",
+        &[
+            (
+                "alpha.rbs",
+                "use Nope::*\nmodule Alpha\n  class X\n    def good: () -> Integer\n  end\nend\n",
+            ),
+            (
+                "user.rbs",
+                "use Alpha::*\nclass User\n  def x: () -> X\nend\n",
+            ),
+            (
+                "shared_a.rbs",
+                "use Nope::*\nmodule Shared\n  class Dropped\n  end\nend\n",
+            ),
+            (
+                "shared_b.rbs",
+                "module Shared\n  class Kept\n    def k: () -> Integer\n  end\nend\n",
+            ),
+            (
+                "reader.rbs",
+                "use Shared::*\nclass Reader\n  def k: () -> Kept\nend\n",
+            ),
+        ],
+    );
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    assert!(!idx.knows_class("Alpha::X"));
+    assert!(!idx.knows_class("User"));
+    assert_eq!(
+        idx.receiver_method_return("Reader", "k"),
+        Some(("Shared::Kept", false))
+    );
+    let paths: Vec<String> = idx
+        .quarantined_signatures()
+        .iter()
+        .map(|entry| entry.path.rsplit('/').next().unwrap_or(entry.path).to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "alpha.rbs".to_string(),
+            "shared_a.rbs".to_string(),
+            "user.rbs".to_string()
+        ],
+        "{:?}",
+        idx.quarantined_signatures()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The reference's `quarantined_signatures` order: parse-quarantined files
+/// (sorted) first, then collision/`use`-quarantined files (sorted).
+#[test]
+fn quarantined_list_puts_parse_failures_before_collision_and_use() {
+    let dir = proj_dir(
+        "use_order",
+        &[
+            ("z_broken.rbs", "class Broken\n  def x: () ->\n"),
+            (
+                "a_nope.rbs",
+                "use Nope::*\nclass Qd\n  def good: () -> Integer\nend\n",
+            ),
+            (
+                "m_collide.rbs",
+                "module String\n  def extra: () -> Integer\nend\n",
+            ),
+        ],
+    );
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    let names: Vec<String> = idx
+        .quarantined_signatures()
+        .iter()
+        .map(|entry| entry.path.rsplit('/').next().unwrap_or(entry.path).to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "z_broken.rbs".to_string(),
+            "a_nope.rbs".to_string(),
+            "m_collide.rbs".to_string()
+        ],
+        "{:?}",
+        idx.quarantined_signatures()
+    );
+    assert!(!idx.quarantine_incomplete());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A signature file the port cannot read as UTF-8 is one it cannot prove the
+/// reference's quarantine list for — the run-level row declines.
+#[test]
+fn unreadable_signature_marks_quarantine_incomplete() {
+    let dir = proj_dir(
+        "use_unreadable",
+        &[("broken.rbs", "class Broken\n  def x: () ->\n")],
+    );
+    std::fs::write(dir.join("bad_utf8.rbs"), [0xff, 0xfe, 0x00]).unwrap();
+    let idx = CoreData::load_for_project(&[], std::slice::from_ref(&dir));
+    assert!(idx.quarantine_incomplete());
+    let _ = std::fs::remove_dir_all(&dir);
+}
