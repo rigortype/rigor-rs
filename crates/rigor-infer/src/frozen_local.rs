@@ -309,9 +309,9 @@ mod tests {
         } else {
             return None;
         };
-        let mut interner = Interner::new();
+        let interner = Interner::new();
         let frame = MatchFrame::new_with_parameters(body, Vec::new(), params);
-        let scope = Scope::new(&mut interner).with_match_frame(frame);
+        let scope = Scope::new(&interner).with_match_frame(frame);
         proof(&ast, &scope, name)
     }
 
@@ -381,8 +381,8 @@ mod tests {
     #[test]
     fn frozen_local_without_frame_declines() {
         let ast = lower(&parse(b"s = \"lit\".freeze\n"));
-        let mut interner = Interner::new();
-        let scope = Scope::new(&mut interner);
+        let interner = Interner::new();
+        let scope = Scope::new(&interner);
         assert_eq!(proof(&ast, &scope, "s"), None);
     }
 }

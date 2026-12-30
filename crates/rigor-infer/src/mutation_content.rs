@@ -1722,8 +1722,8 @@ impl Typer<'_> {
             .iter()
             .any(|&m| self.gradual_top(interner, m))
             && members.iter().any(|&m| {
-                !self.gradual_top(interner, m)
-                    && !(keep_literals && matches!(interner.get(m), Type::Constant(_)))
+                !(self.gradual_top(interner, m)
+                    || (keep_literals && matches!(interner.get(m), Type::Constant(_))))
             })
     }
 

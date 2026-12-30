@@ -894,7 +894,7 @@ impl<'i> crate::Typer<'i> {
             };
             let held = before.local(name);
             let allow_literal = nesting > 0
-                || self.writes_local(ast, statement, name)
+                || Self::writes_local(ast, statement, name)
                 || self.read_ahead(ast, statement, name, hand);
             let Some(floored) = self.hand_off_floor(interner, ty, held, arg.copied, allow_literal)
             else {
@@ -1000,7 +1000,7 @@ impl<'i> crate::Typer<'i> {
             return false;
         }
         let receiver = *receiver;
-        if nesting > 0 && receiver.is_some_and(|r| self.reads_local(ast, r)) {
+        if nesting > 0 && receiver.is_some_and(|r| Self::reads_local(ast, r)) {
             return true;
         }
         if self.hand_off_census_owned(ast, node_id) {
@@ -1015,7 +1015,7 @@ impl<'i> crate::Typer<'i> {
         let selector = self.sent_selector(ast, node_id, method);
         let recv_ty = crate::narrowing::type_of_in_scope(ast, self, r, scope, interner);
         let _ = (shadowed, class_entry);
-        !self.core_reader(ast, interner, recv_ty, &selector, scope)
+        !self.core_reader(interner, recv_ty, &selector, scope)
     }
 
     fn probe(&self, ast: &LoweredAst, receiver: Option<NodeId>, method: &str) -> bool {
@@ -1064,7 +1064,6 @@ impl<'i> crate::Typer<'i> {
     /// that the project does not redefine and that does not keep its argument.
     fn core_reader(
         &self,
-        ast: &LoweredAst,
         interner: &Interner,
         ty: TypeId,
         selector: &str,
@@ -1074,7 +1073,7 @@ impl<'i> crate::Typer<'i> {
             let members = members.clone();
             return members
                 .iter()
-                .all(|&m| self.core_reader(ast, interner, m, selector, scope));
+                .all(|&m| self.core_reader(interner, m, selector, scope));
         }
         let Some(class_name) = self.value_class(interner, ty) else {
             return false;
@@ -1222,70 +1221,7 @@ impl<'i> crate::Typer<'i> {
                 own.push(block_pass);
             }
         }
-        self.read_before(ast, statement, name, hand.end_offset, &own)
-    }
-
-    fn read_before(
-        &self,
-        ast: &LoweredAst,
-        node_id: NodeId,
-        name: &str,
-        limit: usize,
-        own: &[NodeId],
-    ) -> bool {
-        if ast.get(node_id).span().0 >= limit {
-            return false;
-        }
-        if matches!(ast.get(node_id), Node::LocalVariableRead { name: n, .. } if n == name) {
-            return !own.contains(&node_id);
-        }
-        frozen_local::child_nodes(ast, node_id)
-            .into_iter()
-            .any(|child| self.read_before(ast, child, name, limit, own))
-    }
-
-    /// `argument_hand_off.writes_local?`: whether `statement` writes `name`
-    /// anywhere in it, a closure's body included.
-    fn writes_local(&self, ast: &LoweredAst, node_id: NodeId, name: &str) -> bool {
-        let hit = match ast.get(node_id) {
-            Node::LocalVariableWrite { name: written, .. }
-            | Node::LocalVariableOpWrite { name: written, .. } => written == name,
-            Node::MultiWrite { targets, .. } => targets
-                .bound_names()
-                .iter()
-                .any(|(bound, _)| bound == name),
-            Node::Loop {
-                index, index_target, ..
-            } => {
-                let target_binds = index_target.as_ref().is_some_and(|t| {
-                    let mut names = Vec::new();
-                    t.collect_bound_names(&mut names);
-                    names.iter().any(|(b, _)| b == name)
-                });
-                index.iter().any(|(n, _)| n == name) || target_binds
-            }
-            Node::BeginRescue { clauses, .. } => clauses
-                .iter()
-                .any(|clause| clause.bound_name.as_deref() == Some(name)),
-            Node::UnmodeledWrite { names, .. } => names.iter().any(|n| n == name),
-            _ => false,
-        };
-        if hit {
-            return true;
-        }
-        frozen_local::child_nodes(ast, node_id)
-            .into_iter()
-            .any(|child| self.writes_local(ast, child, name))
-    }
-
-    /// `argument_hand_off.reads_local?`: `it` and `_1` lower as local reads.
-    fn reads_local(&self, ast: &LoweredAst, node_id: NodeId) -> bool {
-        if matches!(ast.get(node_id), Node::LocalVariableRead { .. }) {
-            return true;
-        }
-        frozen_local::child_nodes(ast, node_id)
-            .into_iter()
-            .any(|child| self.reads_local(ast, child))
+        read_before(ast, statement, name, hand.end_offset, &own)
     }
 
     /// `UnmodelledUse.receiver_floor`: the local `receiver` reads floored when
@@ -1680,6 +1616,50 @@ impl<'i> crate::Typer<'i> {
         self.floor_named(interner, scope, name)
     }
 
+    /// `argument_hand_off.writes_local?`: whether `statement` writes `name`
+    /// anywhere in it, a closure's body included.
+    fn writes_local(ast: &LoweredAst, node_id: NodeId, name: &str) -> bool {
+        let hit = match ast.get(node_id) {
+            Node::LocalVariableWrite { name: written, .. }
+            | Node::LocalVariableOpWrite { name: written, .. } => written == name,
+            Node::MultiWrite { targets, .. } => targets
+                .bound_names()
+                .iter()
+                .any(|(bound, _)| bound == name),
+            Node::Loop {
+                index, index_target, ..
+            } => {
+                let target_binds = index_target.as_ref().is_some_and(|t| {
+                    let mut names = Vec::new();
+                    t.collect_bound_names(&mut names);
+                    names.iter().any(|(b, _)| b == name)
+                });
+                index.iter().any(|(n, _)| n == name) || target_binds
+            }
+            Node::BeginRescue { clauses, .. } => clauses
+                .iter()
+                .any(|clause| clause.bound_name.as_deref() == Some(name)),
+            Node::UnmodeledWrite { names, .. } => names.iter().any(|n| n == name),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        frozen_local::child_nodes(ast, node_id)
+            .into_iter()
+            .any(|child| Self::writes_local(ast, child, name))
+    }
+
+    /// `argument_hand_off.reads_local?`: `it` and `_1` lower as local reads.
+    fn reads_local(ast: &LoweredAst, node_id: NodeId) -> bool {
+        if matches!(ast.get(node_id), Node::LocalVariableRead { .. }) {
+            return true;
+        }
+        frozen_local::child_nodes(ast, node_id)
+            .into_iter()
+            .any(|child| Self::reads_local(ast, child))
+    }
+
     /// `UnmodelledUse.floor_local`: rebind the local to its mutable-value
     /// floor through `Scope::with_mutated_local`.
     fn floor_local(
@@ -1696,6 +1676,26 @@ impl<'i> crate::Typer<'i> {
             scope.with_mutated_local(name, floored)
         }
     }
+}
+
+/// `argument_hand_off.read_before?`: whether `node` reads `name` before
+/// `limit`, other than as one of the hand-off's own argument reads.
+fn read_before(
+    ast: &LoweredAst,
+    node_id: NodeId,
+    name: &str,
+    limit: usize,
+    own: &[NodeId],
+) -> bool {
+    if ast.get(node_id).span().0 >= limit {
+        return false;
+    }
+    if matches!(ast.get(node_id), Node::LocalVariableRead { name: n, .. } if n == name) {
+        return !own.contains(&node_id);
+    }
+    frozen_local::child_nodes(ast, node_id)
+        .into_iter()
+        .any(|child| read_before(ast, child, name, limit, own))
 }
 
 #[cfg(test)]
