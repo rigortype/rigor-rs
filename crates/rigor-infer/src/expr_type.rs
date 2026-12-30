@@ -354,6 +354,28 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
+        if !matches!(ast.get(id), Node::Call { .. }) {
+            return self.type_of_dispatch(ast, id, env, interner);
+        }
+        let prior = self.optimistic_call_flag.replace(false);
+        let ty = self.type_of_dispatch(ast, id, env, interner);
+        let optimistic = self.optimistic_call_flag.replace(prior);
+        if optimistic {
+            self.optimistic_calls.borrow_mut().insert(
+                (ast.uid() as usize, id),
+                crate::optimistic_origin::OptimisticCause::ImplicitlyReturnsNil,
+            );
+        }
+        ty
+    }
+
+    fn type_of_dispatch(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
         match ast.get(id) {
             Node::StringLit { value, broken, .. } => {
                 interner.intern(Type::Constant(Scalar::string_lit(value, broken.as_deref())))
@@ -705,6 +727,7 @@ impl<'i> Typer<'i> {
                     Some(span),
                     env,
                     interner,
+                    false,
                     false,
                 )
                 .unwrap_or_else(|| interner.untyped())
@@ -3831,6 +3854,9 @@ impl<'i> Typer<'i> {
                 self.intern_rbs_dispatchless_truthiness(false, interner)
             }
             rigor_index::RbsConcreteReturn::Optimistic(inner) => {
+                // Record the mark for every carrier; the type-level wrapper
+                // stays Nominal-only so the typing readers are unchanged.
+                self.note_optimistic_call();
                 let ty = self.intern_rbs_concrete_return(*inner, interner);
                 if matches!(interner.get(ty), Type::Nominal { .. }) {
                     interner.intern(Type::Refined {
@@ -5322,7 +5348,7 @@ impl<'i> Typer<'i> {
     ) -> Option<TypeId> {
         let span = self.explicit_self_modelled_span(ast, receiver)?;
         self.type_implicit_self_call(
-            ast, method, args, has_block, Some(span), env, interner, false,
+            ast, method, args, has_block, Some(span), env, interner, true, false,
         )
     }
 
@@ -5377,6 +5403,7 @@ impl<'i> Typer<'i> {
         span: Option<rigor_parse::Span>,
         env: &TypeEnv,
         interner: &mut Interner,
+        explicit_self: bool,
         intrinsic_only: bool,
     ) -> Option<TypeId> {
         // Implicit-self `nil?` (rigor-rs#1212): a modelled `self` whose `nil?`
@@ -5461,7 +5488,7 @@ impl<'i> Typer<'i> {
             // A same-file TOPLEVEL `def helper = "top"` folds the same way
             // (rigor-rs#368's predicate-path precedent; `self_type_answers?`
             // still vetoes inside a scope that defines the name).
-            if args.is_empty() {
+            if args.is_empty() && !explicit_self {
                 if let Some(scalar) =
                     self.file_def_literal(ast, method, span, &mut Vec::new())
                 {
@@ -5479,7 +5506,7 @@ impl<'i> Typer<'i> {
         // format(1).bit_length }` fires `for String` on BOTH engines — so the
         // fold declines there and the call falls through to the Kernel path.
         if let Some(scalar) = self.source.toplevel_def_literal(method, args.len()) {
-            if let Some(site) = span {
+            if let Some(site) = span.filter(|_| !explicit_self) {
                 if !self.self_answers(ast, site, method) && !self.inside_block(ast, site) {
                     return Some(interner.intern(Type::Constant(scalar)));
                 }
@@ -5492,7 +5519,7 @@ impl<'i> Typer<'i> {
         // (rigor-rs#462 review). Decline so the call widens to untyped —
         // inside a literal block the Kernel binding still stands, so the
         // shadow does not reach there.
-        if let Some(site) = span {
+        if let Some(site) = span.filter(|_| !explicit_self) {
             if self.source.is_toplevel_def(self.file_key(), method)
                 && !self.inside_block(ast, site)
                 && !self.self_answers(ast, site, method)
@@ -5501,9 +5528,9 @@ impl<'i> Typer<'i> {
             }
         }
         // rigor-rs#1405. After the project-sig answer, `file_def_literal`,
-        // `toplevel_def_literal`, and the toplevel-def shadow above, so a
-        // project `def freeze: () -> nil` and a toplevel `def freeze = nil`
-        // keep today's answers (#1403).
+        // `toplevel_def_literal`, and the toplevel-def shadow above (which an
+        // explicit `self` skips, #1403), so a project `def freeze: () -> nil`
+        // and a receiverless `def freeze = nil` keep today's answers.
         if let Some(ty) =
             self.undeclared_self_object_method(ast, method, args, has_block, span, interner)
         {
@@ -5534,7 +5561,20 @@ impl<'i> Typer<'i> {
         // User-redefinition guard (conservative file-wide substitute for the
         // reference's scope-aware check): a `def <name>` anywhere in the file
         // disables the fold for that name (under-emit, FP-safe).
-        if self.file_defines_method(ast, method) {
+        //
+        // rigor-rs#1403: explicit `self.x` never binds a top-level `def x`
+        // (reference `TopLevelDef.try_call` requires `node.receiver.nil?`).
+        // The reference's `KernelDispatch` still declines its fold when a
+        // top-level def shadows the name, then RBS dispatch answers the
+        // conversion's nominal class. Keep that nominal answer for the
+        // conversion family instead of folding the user def's body or
+        // declining to Dynamic.
+        let def_in_file = self.file_defines_method(ast, method);
+        let explicit_nominal_fallback = explicit_self
+            && def_in_file
+            && matches!(method, "format" | "sprintf" | "String" | "Integer" | "Float")
+            && span.is_none_or(|site| !self.self_answers(ast, site, method));
+        if def_in_file && !explicit_nominal_fallback {
             return None;
         }
         // Splat / forwarding guard: rigor-parse lowers a `*a` splat arg to a
@@ -5736,49 +5776,51 @@ impl<'i> Typer<'i> {
         // the nominal fallback below, because the reference does not go silent
         // there either — its literal-string lift / RBS envelope still types
         // `format("%d", "abc")` String and `Integer("abc")` Integer (fixture 53).
-        if let Some(scalars) = self.pin_arg_scalars(ast, args, env, interner) {
-            // Upstream v0.4.6 (#2125 / #2247): a `format` whose widths blow
-            // the byte limit answers the reference's `literal-string`, which
-            // the port does not model — untyped, not a drifting `String`.
-            if matches!(method, "format" | "sprintf") {
-                if let Some((Scalar::Str(tmpl), rest)) = scalars.split_first() {
-                    if crate::folding::format_blows_up(tmpl, rest) {
-                        return Some(interner.untyped());
+        if !explicit_nominal_fallback {
+            if let Some(scalars) = self.pin_arg_scalars(ast, args, env, interner) {
+                // Upstream v0.4.6 (#2125 / #2247): a `format` whose widths blow
+                // the byte limit answers the reference's `literal-string`, which
+                // the port does not model — untyped, not a drifting `String`.
+                if matches!(method, "format" | "sprintf") {
+                    if let Some((Scalar::Str(tmpl), rest)) = scalars.split_first() {
+                        if crate::folding::format_blows_up(tmpl, rest) {
+                            return Some(interner.untyped());
+                        }
                     }
                 }
-            }
-            let folded: Option<Scalar> = match method {
-                "format" | "sprintf" => {
-                    // Template = first arg (a Constant string); the rest are the
-                    // format arguments.
-                    scalars.split_first().and_then(|(template, rest)| {
-                        let Scalar::Str(tmpl) = template else {
-                            return None;
-                        };
-                        kernel_fold::sprintf(tmpl, rest).map(Scalar::Str)
-                    })
-                }
-                "String" => match scalars.as_slice() {
-                    // `String(s)` returns `s` itself, a broken-UTF-8 one included.
-                    [only @ Scalar::BrokenStr(_)] => Some(only.clone()),
-                    [only] => kernel_fold::ruby_string_of(only).map(Scalar::Str),
-                    _ => None,
-                },
-                "Integer" => match scalars.as_slice() {
-                    [only] => kernel_fold::ruby_integer(only, None).map(Scalar::Int),
-                    [only, Scalar::Int(base)] => {
-                        kernel_fold::ruby_integer(only, Some(*base)).map(Scalar::Int)
+                let folded: Option<Scalar> = match method {
+                    "format" | "sprintf" => {
+                        // Template = first arg (a Constant string); the rest are the
+                        // format arguments.
+                        scalars.split_first().and_then(|(template, rest)| {
+                            let Scalar::Str(tmpl) = template else {
+                                return None;
+                            };
+                            kernel_fold::sprintf(tmpl, rest).map(Scalar::Str)
+                        })
                     }
+                    "String" => match scalars.as_slice() {
+                        // `String(s)` returns `s` itself, a broken-UTF-8 one included.
+                        [only @ Scalar::BrokenStr(_)] => Some(only.clone()),
+                        [only] => kernel_fold::ruby_string_of(only).map(Scalar::Str),
+                        _ => None,
+                    },
+                    "Integer" => match scalars.as_slice() {
+                        [only] => kernel_fold::ruby_integer(only, None).map(Scalar::Int),
+                        [only, Scalar::Int(base)] => {
+                            kernel_fold::ruby_integer(only, Some(*base)).map(Scalar::Int)
+                        }
+                        _ => None,
+                    },
+                    "Float" => match scalars.as_slice() {
+                        [only] => kernel_fold::ruby_float(only).map(Scalar::Float),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                "Float" => match scalars.as_slice() {
-                    [only] => kernel_fold::ruby_float(only).map(Scalar::Float),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(folded) = folded {
-                return Some(interner.intern(Type::Constant(folded)));
+                };
+                if let Some(folded) = folded {
+                    return Some(interner.intern(Type::Constant(folded)));
+                }
             }
         }
         if intrinsic_only {
@@ -5796,7 +5838,8 @@ impl<'i> Typer<'i> {
         // runtime) stays unfolded. `Hash` was handled above and keeps declining.
         // The shadow-def / splat guards above already ran, so this preserves the
         // reference's FP envelope (a `def Float` in the file still declines — an
-        // FP-safe under-emit).
+        // FP-safe under-emit, except the explicit-self top-level-def nominal
+        // answer above, #1403).
         let nominal_class = match (method, args.len()) {
             ("format" | "sprintf", n) if n >= 1 => Some("String"),
             ("String", 1) | ("Float", 1) | ("Integer", 1 | 2) => Some(method),

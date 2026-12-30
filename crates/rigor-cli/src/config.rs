@@ -35,6 +35,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::cli_text::{CliText, RawText};
 use rigor_rules::SuppressSet;
 use serde::Deserialize;
 
@@ -3705,12 +3706,12 @@ impl ExcludeSet {
     }
 
     /// Drop the excluded paths, keeping order (`reject_excluded`).
-    pub fn retain_unexcluded(&self, files: &mut Vec<String>) {
+    pub fn retain_unexcluded<Q: AsRef<str>>(&self, files: &mut Vec<Q>) {
         if self.absolute.is_empty() && self.relative.is_empty() {
             return;
         }
         let mut real_dirs = HashMap::new();
-        files.retain(|f| !self.excludes_cached(f, &mut real_dirs));
+        files.retain(|f| !self.excludes_cached(f.as_ref(), &mut real_dirs));
     }
 
     fn excludes_cached(
@@ -5620,4 +5621,41 @@ pub(crate) fn checked_config_path(value: &str) -> Result<String, std::process::E
         return fail(format!("config file not readable: {value}"));
     }
     Ok(value.to_string())
+}
+
+/// [`checked_config_path`] for a byte-preserving argv value (upstream #3483):
+/// the path bytes reach `File.directory?`/`File.exist?`, and the error line
+/// echoes the raw bytes (`config file not found: \xffx`), never U+FFFD. The
+/// validated value is returned with its raw bytes intact, so an existing
+/// non-UTF-8 config file is actually read by [`Config::load`].
+pub(crate) fn checked_config_path_cli(
+    value: &CliText,
+) -> Result<CliText, std::process::ExitCode> {
+    let fail = |prefix: &str| {
+        let mut msg = RawText::from_str("rigor: ");
+        msg.push_str(prefix);
+        msg.push_cli(value);
+        msg.push_str("\n");
+        msg.write_stderr();
+        Err(std::process::ExitCode::from(64))
+    };
+    let path = value.as_path();
+    if value
+        .as_str()
+        .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
+        .is_empty()
+    {
+        RawText::from_str("rigor: empty config path\n").write_stderr();
+        return Err(std::process::ExitCode::from(64));
+    }
+    if path.is_dir() {
+        return fail("config path is a directory: ");
+    }
+    if !path.exists() {
+        return fail("config file not found: ");
+    }
+    if std::fs::File::open(path).is_err() {
+        return fail("config file not readable: ");
+    }
+    Ok(value.clone())
 }

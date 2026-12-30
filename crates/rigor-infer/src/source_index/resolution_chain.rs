@@ -1886,6 +1886,108 @@ impl SourceIndex {
         false
     }
 
+    /// The instance-side existence read of `GenuineSend.project_definer`:
+    /// whether a project `def` (including a prepended/included module's or a
+    /// project superclass's, and a receiver-form mixin edge) defines
+    /// `method` on `q`'s instance chain. Reads `owner_defines` (the def-node
+    /// table) rather than `discovered_methods`, so a `define_method`/`attr_*`
+    /// macro does not count as a project `send` body. Exhaustion answers
+    /// `true` (the safe side: `own_send_type` declines back to master's path).
+    pub(crate) fn project_instance_definer_exists(&self, q: &str, method: &str) -> bool {
+        let mut queue: Vec<String> = vec![q.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if self.owner_defines(&current, method, DefKind::Instance) {
+                return true;
+            }
+            for (from, raw) in self.instance_mixin_edges(&current) {
+                if mixin_marker(&raw) {
+                    continue;
+                }
+                if let Some(next) = self.resolve_override_ancestor(&from, &raw) {
+                    queue.push(next);
+                }
+            }
+            if let Some(sup) = self.project_superclass(&current) {
+                queue.push(sup);
+            }
+        }
+        false
+    }
+
+    /// The singleton-side existence read of `GenuineSend.project_definer`:
+    /// whether a project `def` defines `method` on `q`'s class object — its
+    /// own singleton `def`, the instance defs of modules its singleton side
+    /// extends / hook-extends / prepends, or the written superclass's
+    /// singleton, recursively. Uses the def-node table (`owner_defines`), so
+    /// a macro does not count; exhaustion answers `true`.
+    pub(crate) fn project_singleton_definer_exists(&self, q: &str, method: &str) -> bool {
+        let mut queue: Vec<(String, bool)> = vec![(q.to_string(), true)];
+        let mut seen: HashSet<(String, bool)> = HashSet::new();
+        while let Some((current, singleton_level)) = queue.pop() {
+            if !seen.insert((current.clone(), singleton_level)) {
+                continue;
+            }
+            if seen.len() > OVERRIDE_ANCESTOR_WALK_LIMIT {
+                return true;
+            }
+            if singleton_level {
+                if self.owner_defines(&current, method, DefKind::Singleton) {
+                    return true;
+                }
+                for raw in self.ordered_singleton_prepends(&current) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(next) = self.resolve_override_ancestor(&current, &raw) {
+                        queue.push((next, false));
+                    }
+                }
+                for raw in self.singleton_raws(&current) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(next) = self.resolve_override_ancestor(&current, &raw) {
+                        queue.push((next, false));
+                    }
+                }
+                for (mixin, raw) in self.singleton_hook_targets(&current) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(next) = self.resolve_override_ancestor(&mixin, &raw) {
+                        queue.push((next, false));
+                    }
+                }
+                if let Some(sup) = self.project_superclass(&current) {
+                    queue.push((sup, true));
+                }
+            } else {
+                if self.owner_defines(&current, method, DefKind::Instance) {
+                    return true;
+                }
+                for (from, raw) in self.instance_mixin_edges(&current) {
+                    if mixin_marker(&raw) {
+                        continue;
+                    }
+                    if let Some(next) = self.resolve_override_ancestor(&from, &raw) {
+                        queue.push((next, false));
+                    }
+                }
+                if let Some(sup) = self.project_superclass(&current) {
+                    queue.push((sup, false));
+                }
+            }
+        }
+        false
+    }
+
     /// The first project owner on `q`'s instance chain that defines
     /// `method`, for singleton-chain literal folding. `Unknown` where the
     /// chain cannot settle (fork, cycle, cut) or the two fork worlds disagree

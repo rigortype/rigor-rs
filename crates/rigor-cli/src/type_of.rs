@@ -115,7 +115,7 @@ pub fn cmd_type_of(args: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for item in items {
         match item {
-            Item::Positional(p) => positional.push(p),
+            Item::Positional(p) => positional.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "format" => format = value.unwrap().as_str().to_string(),
                 "trace" => trace = true,

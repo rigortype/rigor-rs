@@ -4121,6 +4121,9 @@ pub(crate) fn type_of_in_scope_with_operand_types(
         _ => typer.type_of(ast, node, &env, interner),
     };
     typer.scope_flow_exact.set(prior);
+    if let Some(cause) = typer.optimistic_call_cause(ast, node) {
+        scope.record_optimistic_origin(node, cause);
+    }
     ty
 }
 
