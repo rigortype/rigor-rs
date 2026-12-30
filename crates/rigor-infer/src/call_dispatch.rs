@@ -5,6 +5,7 @@
 
 use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
+use rigor_parse::object_effects_tables::CONSTANT_SELF_RETURNERS;
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
 use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
@@ -1403,7 +1404,7 @@ impl<'i> Typer<'i> {
                 // `dup` / `clone` on a value-pinned receiver returns THE PIN
                 // — `"a".dup.zork` witnesses `for "a"` (rigor-rs#489).
                 if arg_scalars.is_empty()
-                    && matches!(method, "freeze" | "itself" | "dup" | "clone")
+                    && CONSTANT_SELF_RETURNERS.contains(&method)
                 {
                     return interner.intern(Type::Constant(scalar));
                 }

@@ -32,12 +32,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rigor_parse::ruby_prism::{CallNode, Node, Visit};
 
-/// Assignment right-hand sides that witness a fresh allocation on ANY
-/// receiver (`local_ownership.rb:29`, `COPYING_SELECTORS`). `.new` is NOT
-/// here — only a class object's `new` is `Class#new`, which is
-/// [`constructor`]'s question. `pub(super)` because the claim path reads it
-/// as the `dup`/`clone` shape whose projection the syntax cannot settle.
-pub(super) const COPYING_SELECTORS: &[&[u8]] = &[b"dup", b"clone"];
+/// Whether `name` is one of the calls that witness a fresh allocation on ANY
+/// receiver (`local_ownership.rb:29`, `COPYING_SELECTORS`, generated from
+/// `object_effects.yml`). `.new` is NOT here — only a class object's `new` is
+/// `Class#new`, which is [`constructor`]'s question. `pub(super)` because the
+/// claim path reads it as the `dup`/`clone` shape whose projection the syntax
+/// cannot settle.
+pub(super) fn copying_selector(name: &[u8]) -> bool {
+    rigor_parse::object_effects_tables::COPYING_SELECTORS
+        .iter()
+        .any(|selector| selector.as_bytes() == name)
+}
 
 /// The `mutate.*` label an ownership answer earns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +369,7 @@ fn allocation(node: &Node<'_>, singleton: bool) -> bool {
         return true;
     }
     let Some(call) = node.as_call_node() else { return false };
-    COPYING_SELECTORS.contains(&call.name().as_slice())
+    copying_selector(call.name().as_slice())
         || constructor(&call, singleton)
         || unary_plus_string(&call)
 }
@@ -429,7 +434,7 @@ fn assign_class(node: &Node<'_>, singleton: bool, owner: &str) -> AssignClass {
     let Some(call) = node.as_call_node() else {
         return AssignClass::Unsettled;
     };
-    if COPYING_SELECTORS.contains(&call.name().as_slice()) {
+    if copying_selector(call.name().as_slice()) {
         return AssignClass::Unsettled;
     }
     if unary_plus_string(&call) {
