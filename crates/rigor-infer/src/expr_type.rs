@@ -4211,9 +4211,7 @@ impl<'i> Typer<'i> {
                 // `CONSTANT_METACLASSES` scalar classes; `Regexp`/`Set`/
                 // `Pathname`/`Date` constants decline here and fall through
                 // to RBS `Kernel#class` (`Nominal[Class]`).
-                if scalar.constant_class_name().is_none() {
-                    return None;
-                }
+                scalar.constant_class_name()?;
                 let name = crate::folding::scalar_class(scalar);
                 let class = self
                     .source
