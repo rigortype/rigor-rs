@@ -1060,30 +1060,33 @@ impl<'i> Typer<'i> {
         // O(calls × nodes) path (rigor-rs#980).
         //
         // [`ReachIndex`]: crate::reach_index::ReachIndex
-        let tail = self
+        let &id = self
             .reach_index(ast)
             .file_literal_def_candidates(name)
-            .iter()
-            .rev()
-            .find_map(|&id| {
-                let Node::Definition {
-                    has_explicit_return,
-                    body,
-                    ..
-                } = ast.get(id)
-                else {
-                    return None;
-                };
-                // `has_explicit_return`: the reference unions explicit
-                // returns with the tail, so a `return` anywhere in the body
-                // (a block-nested one included — it exits the method) drops
-                // the fold (`def helper(x); return false if x; true; end`
-                // stays silent on the oracle).
-                if *has_explicit_return {
-                    return None;
-                }
-                body.last().copied()
-            })?;
+            .last()?;
+        let Node::Definition {
+            has_explicit_return,
+            body,
+            span,
+            ..
+        } = ast.get(id)
+        else {
+            return None;
+        };
+        // N9 inline-RBS decline (issue #1465): an annotated winning def is
+        // declared-but-unread; decline instead of falling back to an earlier
+        // same-named def.
+        if ast.inline_rbs_declined_def(*span) {
+            return None;
+        }
+        // `has_explicit_return`: the reference unions explicit returns with the
+        // tail, so a `return` anywhere in the body (a block-nested one included
+        // — it exits the method) drops the fold (`def helper(x); return false
+        // if x; true; end` stays silent on the oracle).
+        if *has_explicit_return {
+            return None;
+        }
+        let tail = body.last().copied()?;
         // Only pay for the singleton-chain veto when this file actually has a
         // candidate to fold — most implicit-self calls have none.
         if self.self_answers(ast, site, name) {
@@ -2160,7 +2163,11 @@ impl<'i> Typer<'i> {
         // (`def_method` overwrites the same key). The index holds that def
         // per name (rigor-rs#422).
         let last = self.reach_index(ast).last_toplevel_def(method);
-        let exits = last.is_some_and(|id| match ast.get(id) {
+        let exits = last.is_some_and(|id| {
+            if ast.inline_rbs_declined_def(ast.get(id).span()) {
+                return false;
+            }
+            match ast.get(id) {
             Node::Definition { body, params, .. } => {
                 if !call_binds_def_params(ast, call, id) {
                     return false;
@@ -2195,6 +2202,7 @@ impl<'i> Typer<'i> {
                 !bot_locals.is_empty() && self.sequence_bot_tracked(ast, body, &mut bot_locals, seen)
             }
             _ => false,
+            }
         });
         seen.pop();
         exits

@@ -744,6 +744,12 @@ pub enum Node {
         predicate: Option<NodeId>,
         branches: Vec<NodeId>,
         else_body: Vec<NodeId>,
+        /// `true` when the source spelled an `else` clause, even an empty
+        /// one (`case x when Integer then 1 else end`). The body may be empty
+        /// either way, but the reference distinguishes an absent `else` (a
+        /// real no-match `nil` arm that an exhaustive `case`/`when` drops)
+        /// from an empty one (a present `nil` arm).
+        has_else: bool,
         span: Span,
     },
     /// One `when` clause of a `case`/`when`: its condition expressions and its

@@ -898,7 +898,7 @@ impl<'i> Typer<'i> {
         let base = seen.len();
         let stack = stack_id(seen);
         self.reach_frames.borrow_mut().push_reach(stack);
-        let out = self.local_reach_uncached(ast, root, use_span, seen, skip_class_guards);
+        let out = self.local_reach_uncached(ast, root, use_span, seen, skip_class_guards, false);
         let (mut tested, folding) = {
             let mut frames = self.reach_frames.borrow_mut();
             let Some(MemoFrame::Reach { tested, folding, .. }) = frames.frames.pop() else {

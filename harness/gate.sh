@@ -5,7 +5,7 @@
 #
 # It covers what the draft PR's CI would otherwise report 5-6 minutes later,
 # for only the crates the branch touches:
-#   1. docs_check.py (docs budgets and links);
+#   1. docs_check.py (docs budgets and links), then flow_freeze.py (E1);
 #   2. `cargo test -p <crate>` for each crate changed since the merge base
 #      with <rev>, committed or not;
 #   3. a debug build of rigor-cli and `run_snapshot.rb` (fixture parity, 0
@@ -44,6 +44,7 @@ step() {
 }
 
 step "docs_check" python3 harness/docs_check.py
+step "flow_freeze" python3 harness/flow_freeze.py
 
 CRATES=$(grep -o '^crates/[^/]*' <<<"$CHANGED" | sort -u | sed 's|^crates/||' || true)
 for c in $CRATES; do
