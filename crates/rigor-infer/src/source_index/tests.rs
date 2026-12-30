@@ -1692,6 +1692,130 @@ end
     assert!(idx2.project_declares_method(None, "String", "inst1"));
 }
 
+/// rigor-rs#186 — the singleton-side def table: `instance_eval` /
+/// `instance_exec` defs, module-level accessor macros on both sides, and a
+/// bare `module_function` toggle all answer on the owner's singleton. A
+/// `class_eval` def stays instance-side.
+#[test]
+fn singleton_def_table_files_eval_and_module_macros_186() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"String.instance_eval { def ie = 1 }\n\
+          String.instance_exec { def iex = 1 }\n\
+          String.class_eval { def ce = 1 }\n\
+          class C\n\
+            mattr_accessor :foo\n\
+            cattr_accessor :bar\n\
+            class_attribute :baz\n\
+          end\n\
+          module M\n\
+            module_function\n\
+            def mf = 1\n\
+          end\n",
+        &core,
+    );
+    let singleton_has = |owner: &str, name: &str| {
+        idx.singleton_methods
+            .get(owner)
+            .is_some_and(|m| m.contains(name))
+    };
+    assert!(singleton_has("String", "ie"));
+    assert!(singleton_has("String", "iex"));
+    assert!(!singleton_has("String", "ce"));
+    assert!(idx.project_declares_method(None, "String", "ce"));
+    assert!(singleton_has("C", "foo"));
+    assert!(singleton_has("C", "foo="));
+    assert!(singleton_has("C", "bar"));
+    assert!(singleton_has("C", "baz"));
+    assert!(singleton_has("C", "baz="));
+    assert!(singleton_has("C", "baz?"));
+    assert!(singleton_has("M", "mf"));
+    assert!(!singleton_has("String", "nope"));
+}
+
+/// rigor-rs#186 — a named `module_function :m` copy (the reference's
+/// `record_module_function_names`) files only the receiverless `def m`
+/// written earlier in the SAME body, and declines when an intervening
+/// statement may rebind `m`. It lives in its own table, not
+/// `singleton_methods` (the reference does not add it to `discovered_methods`).
+#[test]
+fn named_module_function_copy_table_186() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"module M\n\
+            def mf = 1\n\
+            module_function :mf\n\
+          end\n",
+        &core,
+    );
+    assert!(idx.project_declares_module_function_singleton("M", "mf"));
+    assert!(!idx.project_declares_singleton_method("M", "mf"));
+
+    // Call before the def, or in a separate reopening: no copy.
+    for (label, src) in [
+        ("before", &b"module M\n  module_function :mf\n  def mf = 1\nend\n"[..]),
+        ("reopen", &b"module M\n  def mf = 1\nend\nmodule M\n  module_function :mf\nend\n"[..]),
+        ("string-ok", &b"module M\n  def mf = 1\n  module_function \"mf\"\nend\n"[..]),
+        ("implicit-rescue", &b"module M\n  def mf = 1\n  module_function :mf\nrescue\nend\n"[..]),
+        ("other-name", &b"module M\n  def mf = 1\n  module_function :other\nend\n"[..]),
+    ] {
+        let (_ast, idx) = build_one(src, &core);
+        let expected = label == "string-ok" || label == "implicit-rescue";
+        assert_eq!(
+            idx.project_declares_module_function_singleton("M", "mf"),
+            expected,
+            "{label}"
+        );
+    }
+
+    // An intervening rebinding of the same name declines the copy; one
+    // that rebinds a different name does not.
+    for (label, src, expected) in [
+        (
+            "attr-same",
+            &b"module M\n  def mf = 1\n  attr_reader :mf\n  module_function :mf\nend\n"[..],
+            false,
+        ),
+        (
+            "attr-other",
+            &b"module M\n  def mf = 1\n  attr_reader :other\n  module_function :mf\nend\n"[..],
+            true,
+        ),
+        (
+            "alias-same",
+            &b"module M\n  def mf = 1\n  alias mf g\n  module_function :mf\nend\n"[..],
+            false,
+        ),
+        (
+            "define-method-same",
+            &b"module M\n  def mf = 1\n  define_method(:mf) {}\n  module_function :mf\nend\n"[..],
+            false,
+        ),
+        (
+            "nonliteral-define",
+            &b"module M\n  def mf = 1\n  define_method(name) {}\n  module_function :mf\nend\n"[..],
+            false,
+        ),
+        (
+            "nested-def",
+            &b"module M\n  def mf = 1\n  if $x\n    def mf = 2\n  end\n  module_function :mf\nend\n"[..],
+            false,
+        ),
+        (
+            "nested-class-def",
+            &b"module M\n  def mf = 1\n  class Inner\n    def mf = 2\n  end\n  module_function :mf\nend\n"[..],
+            true,
+        ),
+    ] {
+        let (_ast, idx) = build_one(src, &core);
+        assert_eq!(
+            idx.project_declares_module_function_singleton("M", "mf"),
+            expected,
+            "{label}"
+        );
+    }
+}
+
 #[test]
 fn orphan_arena_defs_file_under_span_context() {
     // Blocking-1 — defs lowered into the arena without a

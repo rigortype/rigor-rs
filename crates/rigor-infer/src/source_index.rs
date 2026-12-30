@@ -509,6 +509,10 @@ pub struct Harvest {
     /// call-introduced names ⇒ [`SourceIndex::singleton_methods`]
     /// (rigor-rs#666).
     singleton_methods: HashMap<String, HashSet<String>>,
+    /// Pass 1d: named `module_function :m` copies ⇒
+    /// [`SourceIndex::module_function_singletons`]. The reference writes
+    /// these only to its singleton def-node table, not `discovered_methods`.
+    module_function_singletons: HashMap<String, HashSet<String>>,
     /// Pass 1d: EVERY method name this file defines in any `def` form —
     /// instance, `def self.x`, and receiver-bearing `def obj.x` — flattened
     /// with no owner. ⇒ `defined_method_names`.
@@ -875,6 +879,12 @@ pub struct SourceIndex {
     /// on the oracle. Read by
     /// [`Self::singleton_def_may_be_declared`] (rigor-rs#666).
     pub(crate) singleton_methods: HashMap<String, HashSet<String>>,
+    /// Named `module_function :m` copies the reference's
+    /// `record_module_function_names` writes to `discovered_singleton_def_nodes`
+    /// alone (not `discovered_methods`). A project `sig/`-declared class's
+    /// sidecar owns such a method (`project_sidecar_owns_method?`), while a
+    /// core class keeps firing (rigor-rs#186).
+    pub(crate) module_function_singletons: HashMap<String, HashSet<String>>,
     /// The per-file def-attribution overlay, index-aligned with the `files`
     /// order [`Self::merge`] receives (and `asts` order for
     /// [`Self::build_project`]). The rules pass the analyzed file's position
