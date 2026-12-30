@@ -353,7 +353,7 @@ def print_table(report):
         if row["status"] == "expected-diverge"
     ]
     if marked:
-        print("expected-diverge rows (v0.5.1-silent):")
+        print(f"expected-diverge rows (v0.5.1-silent): {len(marked)}")
         for row in sorted(marked, key=lambda r: r["path"]):
             ref = row.get("reference") or {}
             port = row.get("port") or {}
