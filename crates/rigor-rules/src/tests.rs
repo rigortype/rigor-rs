@@ -5692,6 +5692,142 @@ fn return_in_ensure_no_return_is_silent() {
     assert!(ret(b"def m\n  work\nensure\n  cleanup\nend\n").is_empty());
 }
 
+const RETURN_IN_ENSURE_MESSAGE: &str =
+    "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception";
+
+/// The rule's measured reference tuple: CLI exit code (1 only when a row is an
+/// error; warning-only rows exit 0) plus `(line, column, severity, message)`
+/// per row, in emit order.
+fn ret_tuple(src: &str) -> (i32, Vec<(usize, usize, Severity, String)>) {
+    let bytes = src.as_bytes();
+    let diags = ret(bytes);
+    let exit = if diags.iter().any(|d| d.severity == Severity::Error) { 1 } else { 0 };
+    let rows = diags
+        .into_iter()
+        .map(|d| {
+            let (line, col) = line_col(bytes, d.start_offset);
+            (line, col, d.severity, d.message)
+        })
+        .collect();
+    (exit, rows)
+}
+
+fn assert_ret(src: &str, expected: &[(usize, usize)]) {
+    let want: Vec<_> = expected
+        .iter()
+        .map(|&(line, col)| {
+            (line, col, Severity::Warning, RETURN_IN_ENSURE_MESSAGE.to_string())
+        })
+        .collect();
+    let (exit, rows) = ret_tuple(src);
+    assert_eq!((exit, rows), (0, want), "source:\n{src}");
+}
+
+/// v0.5.1 `ReturnInEnsureCollector` frame barriers (upstream #3950, #3972;
+/// reference `method_defining_call?` / `lambda_call?` / `kernel_receiver?`).
+/// At the v0.4.9 pin the oracle still fires on most of these rows — the port
+/// declining them is a disclosed coverage loss (strict zero-FP subset).
+#[test]
+fn return_in_ensure_v051_method_defining_and_lambda_barriers_are_silent() {
+    for stmt in [
+        "self.class.define_method(:x) { return 1 }",
+        "define_method(:x) { return 1 }",
+        "define_singleton_method(:y) { return 2 }",
+        "self.define_singleton_method(:y) { return 2 }",
+        "send(:define_singleton_method, :w) { return 1 }",
+        "__send__(:define_singleton_method, :w) { return 1 }",
+        "public_send(:define_singleton_method, :w) { return 1 }",
+        "self.public_send(:define_singleton_method, :w) { return 1 }",
+        "send(\"define_singleton_method\", :w) { return 1 }",
+        "self.lambda { return 1 }",
+        "self.send(:lambda) { return 1 }",
+        "self.__send__(:lambda) { return 1 }",
+        "self.send(\"lambda\") { return 1 }",
+        "send(:lambda) { return 1 }",
+        "__send__(:lambda) { return 1 }",
+        "send(\"lambda\") { return 1 }",
+        "Kernel.lambda { return 1 }",
+        "::Kernel.lambda { return 1 }",
+        "Kernel::lambda { return 1 }",
+        "Object::Kernel.lambda { return 1 }",
+        // Existing v0.4.9 barrier (stays silent at both pins).
+        "send(:define_method, :w) { return 1 }",
+    ] {
+        let src = format!("def t\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[]);
+    }
+    for stmt in [
+        "other.send(:lambda) { return 1 }",
+        "other.__send__(\"lambda\") { return 1 }",
+    ] {
+        let src = format!("def t(other)\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[]);
+    }
+}
+
+/// Must-still-fire controls for the v0.5.1 barriers: same line/column,
+/// severity, message and exit code as the reference on both pins.
+#[test]
+fn return_in_ensure_v051_barrier_controls_still_fire() {
+    for (stmt, col) in [
+        ("return 1", 3),
+        ("[1].each { return }", 14),
+        ("proc { return 1 }", 10),
+        ("instance_exec { return 1 }", 19),
+        ("tap { return 1 }", 9),
+        ("self.public_send(:lambda) { return 1 }", 31),
+        ("other.lambda { return 1 }", 18),
+        ("self.send(meth) { return 1 }", 21),
+        ("other.public_send(:lambda) { return 1 }", 32),
+    ] {
+        let src = format!("def t(other, meth)\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[(4, col)]);
+    }
+    // Only the bare `return 2` fires; the lambda block's `return 1` is walled.
+    assert_ret(
+        "def t\n  1\nensure\n  self.lambda { return 1 }; return 2\nend\n",
+        &[(4, 29)],
+    );
+}
+
+/// Computed / splat / interpolated `send` names are not read as literals and
+/// keep firing, mirroring `Source::Literals.symbol_or_string`.
+#[test]
+fn return_in_ensure_v051_computed_reflective_names_still_fire() {
+    for (stmt, col) in [
+        ("send(name) { return 1 }", 16),
+        ("send(*[:define_method], :w) { return 1 }", 33),
+        ("send(*[:define_singleton_method], :w) { return 1 }", 43),
+        ("send(*[:lambda]) { return 1 }", 22),
+        ("send(:\"define_#{1}\", :w) { return 1 }", 30),
+        ("send(\"define_singleton_method#{1}\", :w) { return 1 }", 45),
+        ("send(\"lambda#{1}\") { return 1 }", 24),
+        ("send(:\"#{:lambda}\") { return 1 }", 25),
+        ("public_send(name) { return 1 }", 23),
+        ("self.send(name) { return 1 }", 21),
+    ] {
+        let src = format!("def t(name)\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[(4, col)]);
+    }
+}
+
+/// Only the block of a barrier call is walled off: a `return` in its receiver
+/// or arguments still belongs to the enclosing method and fires.
+#[test]
+fn return_in_ensure_v051_barrier_receiver_and_args_still_descend() {
+    for (src, col) in [
+        ("def t\n  1\nensure\n  self.tap { return 1 }.send(:lambda) { return 2 }\nend\n", 14),
+        ("def t\n  1\nensure\n  send(:lambda, proc { return 1 }) { return 2 }\nend\n", 24),
+        (
+            "def t\n  1\nensure\n  self.class.define_method(:x, proc { return 1 }) { return 2 }\nend\n",
+            39,
+        ),
+        ("def t\n  1\nensure\n  self.tap { return 1 }.define_method(:x) { return 2 }\nend\n", 14),
+    ] {
+        assert_ret(src, &[(4, col)]);
+    }
+}
+
 #[test]
 fn return_in_ensure_descends_through_a_multi_write() {
     // PR #46 review nit: `node_children` needs a `MultiWrite` arm, or the
