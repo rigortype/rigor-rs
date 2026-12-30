@@ -30,7 +30,8 @@ use std::collections::{HashMap, HashSet};
 
 use rigor_index::CoreIndex;
 use rigor_parse::{
-    AncestryFacts, HookExtendKind, MIXIN_UNNAMED, MIXIN_WILDCARD, MixinSide, OpenNamesMark, Visibility,
+    AncestryFacts, EnvelopeMark, HookExtendKind, MIXIN_UNNAMED, MIXIN_WILDCARD, MixinSide, OpenNamesMark,
+    Visibility,
 };
 
 /// `?` ([`MIXIN_UNNAMED`]) rides beside `*` ([`MIXIN_WILDCARD`]) in every list
@@ -82,9 +83,9 @@ pub(crate) struct ObjectMixins {
 /// The merged per-owner ancestry facts ([`AncestryFacts`] across files).
 #[derive(Default)]
 pub(crate) struct AncestryIndex {
-    include_listed: HashMap<String, Vec<String>>,
+    pub(crate) include_listed: HashMap<String, Vec<String>>,
     extend_listed: HashMap<String, Vec<String>>,
-    possible: HashSet<(String, String)>,
+    pub(crate) possible: HashSet<(String, String)>,
     contested: HashSet<(String, String)>,
     dirty: HashSet<String>,
     /// Owners recording hook evidence beyond `dirty`
@@ -103,7 +104,7 @@ pub(crate) struct AncestryIndex {
     /// unpositioned named edges and receiver-form edges interleaved, the
     /// `MixinAccumulator` list `discovered_includes` freezes. `(prepend?,
     /// names)`.
-    written: HashMap<String, Vec<(bool, Vec<String>)>>,
+    pub(crate) written: HashMap<String, Vec<(bool, Vec<String>)>>,
     decl_files: HashMap<String, usize>,
     def_owners: HashSet<String>,
     /// Owners with at least one receiverless instance `def`
@@ -124,7 +125,7 @@ pub(crate) struct AncestryIndex {
     singleton_listed: HashMap<String, Vec<String>>,
     /// Upstream v0.4.6 (#2094): `(owner, name)` macro-named slots
     /// ([`AncestryFacts::macro_names`]).
-    macro_names: HashSet<(String, String)>,
+    pub(crate) macro_names: HashSet<(String, String)>,
     /// Upstream v0.4.5 (#2086): per owner candidate, its receiver-form
     /// instance mixins ([`AncestryFacts::receiver_mixins`]).
     receiver_listed: HashMap<String, Vec<String>>,
@@ -163,14 +164,17 @@ pub(crate) struct AncestryIndex {
     macro_owners: HashSet<String>,
     /// `(owner, method)` singleton defs the harvest did not record (a
     /// conditional or block-written `def self.x`).
-    possible_singletons: HashSet<(String, String)>,
+    pub(crate) possible_singletons: HashSet<(String, String)>,
     /// Per `(owner, method)`, the files holding a possible singleton def.
     possible_singleton_files: HashMap<(String, String), HashSet<usize>>,
     /// `(synthetic owner, method)` non-public `class_methods` block defs.
     concern_block_nonpublic: HashSet<(String, String)>,
     /// `(owner, method)` foreign singleton definers (`def C.x` outside C's
     /// body, `C.define_singleton_method(:x)`).
-    object_singleton_definers: HashSet<(String, String)>,
+    pub(crate) object_singleton_definers: HashSet<(String, String)>,
+    /// Upstream v0.5.1 (#3732/#3769/#3771/#3895/#3567): the per-owner envelope
+    /// marks, with `<hook-reach>` and `<value-used>` as reserved owners.
+    pub(crate) envelopes: HashMap<String, HashSet<EnvelopeMark>>,
 }
 
 /// The `entry::head` probe `eval_constant_receiver_prefix` makes of the
@@ -245,6 +249,20 @@ impl AncestryIndex {
                     .or_default()
                     .push(names.clone());
             }
+        }
+        for (owner, mark) in &facts.envelopes {
+            self.envelopes
+                .entry(owner.clone())
+                .or_default()
+                .insert(mark.clone());
+        }
+        for (owner, mark) in &facts.open_names {
+            let env = match mark {
+                OpenNamesMark::Open => EnvelopeMark::OpenNames,
+                OpenNamesMark::Instance => EnvelopeMark::OpenInstanceNames,
+                OpenNamesMark::Singleton => EnvelopeMark::OpenSingletonNames,
+            };
+            self.envelopes.entry(owner.clone()).or_default().insert(env);
         }
         for (owner, method) in &facts.possible_singletons {
             self.possible_singletons
@@ -350,12 +368,19 @@ enum InstanceDefiner {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkKind {
+    Order,
+    ClassMixed,
+}
+
 /// A node whose mixin order is not a fact: its listed names (or the wildcard)
 /// and whether the multi-file rule fired.
 struct Mark {
     node: String,
     listed: Vec<String>,
     multi_file: bool,
+    kind: MarkKind,
 }
 
 pub(crate) struct Chain {
@@ -656,6 +681,17 @@ impl SourceIndex {
     /// The instance-side chain of the project class `class`, or `None` where
     /// the port cannot vouch for Ruby's order (a fork, a cycle, a cut).
     pub(crate) fn instance_chain(&self, class: &str) -> Option<Chain> {
+        self.instance_chain_with_core(class, None)
+    }
+
+    /// [`Self::instance_chain`] with the run's `CoreIndex`, so the synthetic
+    /// `:class_mixed` mark can ask the RBS environment whether a listed name
+    /// is a module (#3732). Without one, only project module marks list.
+    pub(crate) fn instance_chain_with_core(
+        &self,
+        class: &str,
+        core: Option<&CoreIndex>,
+    ) -> Option<Chain> {
         if !self.override_classes.contains_key(class) {
             return None;
         }
@@ -675,11 +711,19 @@ impl SourceIndex {
             tagged.iter().filter(|(_, t)| !t).map(|(e, _)| e.clone()).collect()
         });
         let entries = tagged.into_iter().map(|(e, _)| e).collect();
-        let marks = b
+        let mut marks: Vec<Mark> = b
             .nodes
             .iter()
             .filter_map(|node| self.mark_of(node))
             .collect();
+        if let Some(listed) = self.class_mixed_instance_mark(core, class) {
+            marks.push(Mark {
+                node: String::new(),
+                listed,
+                multi_file: false,
+                kind: MarkKind::ClassMixed,
+            });
+        }
         Some(Chain { entries, retro, marks })
     }
 
@@ -702,7 +746,7 @@ impl SourceIndex {
             return None;
         }
         listed.append(&mut taint);
-        Some(Mark { node: node.to_string(), listed, multi_file })
+        Some(Mark { node: node.to_string(), listed, multi_file, kind: MarkKind::Order })
     }
 
     /// Upstream v0.4.8 (#2991/#3006, `DiscoveryIndex#extend_hook_taint` +
@@ -789,7 +833,7 @@ impl SourceIndex {
     /// `Scope#ancestor_name_candidates`: the lexical candidates `raw` names
     /// from `owner`, most-qualified first, then the bare spelling; a rooted
     /// spelling stands alone.
-    fn lexical_candidates(&self, owner: &str, raw: &str) -> Vec<String> {
+    pub(crate) fn lexical_candidates(&self, owner: &str, raw: &str) -> Vec<String> {
         if let Some(rooted) = raw.strip_prefix("::") {
             return vec![rooted.to_string()];
         }
@@ -1254,6 +1298,21 @@ impl SourceIndex {
         true
     }
 
+    fn mark_discharged(
+        &self,
+        core: &CoreIndex,
+        mark: &Mark,
+        method: &str,
+        definer: Option<&str>,
+    ) -> bool {
+        if mark.kind == MarkKind::ClassMixed {
+            self.class_mixed_discharged(core, &mark.listed, method)
+                || self.class_mixed_same_definer(core, &mark.listed, method, definer)
+        } else {
+            self.discharged(core, mark, method)
+        }
+    }
+
     fn closure_clean(&self, core: &CoreIndex, node: &str, raw: &str, method: &str) -> bool {
         match self.resolve_override_ancestor(node, raw) {
             Some(p) if self.known_user(&p) => {
@@ -1378,8 +1437,11 @@ impl SourceIndex {
         reads_visibility: bool,
         defines: impl Fn(&str) -> bool,
     ) -> Option<String> {
-        let chain = self.instance_chain(class)?;
-        if !chain.marks.iter().all(|m| self.discharged(core, m, method)) {
+        let chain = self.instance_chain_with_core(class, Some(core))?;
+        // `settle_marked`: a marked chain stands only with no fork and every
+        // mark discharged for the name (#3732). The port's `retro` is the one
+        // include-side fork it can build; a chain with marks never narrows.
+        if !chain.marks.is_empty() && chain.retro.is_some() {
             return None;
         }
         let answer = first_definer(
@@ -1392,6 +1454,13 @@ impl SourceIndex {
             reads_visibility,
             &defines,
         )?;
+        if !chain
+            .marks
+            .iter()
+            .all(|m| self.mark_discharged(core, m, method, Some(&answer)))
+        {
+            return None;
+        }
         match &chain.retro {
             None => Some(answer),
             Some(retro) => {
@@ -2046,6 +2115,9 @@ impl SourceIndex {
             && core.project_sig_chain_ok(qual)
             && core.class_has_singleton_method(qual, method)
         {
+            return None;
+        }
+        if self.class_mixed_singleton_open(core, qual, method) {
             return None;
         }
         let chain = self.singleton_chain(qual)?;

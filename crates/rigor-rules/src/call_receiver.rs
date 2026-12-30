@@ -421,6 +421,11 @@ pub(crate) fn check_call(
         if typer.source().singleton_def_may_be_declared(name, method) {
             return None;
         }
+        // Upstream v0.5.1 (#3732, `ClassMixed.open?`): a listed module the
+        // project mixed in off a receiver no table names may answer `method`.
+        if typer.source().class_mixed_singleton_open(index, name, method) {
+            return None;
+        }
         // Reference #735 `project_sidecar_owns_method?` for a named
         // `module_function :m` copy: the reference files that copy only in
         // `discovered_singleton_def_nodes`, so only a project `sig/`-declared
