@@ -1132,8 +1132,10 @@ fn class_narrowing_stage3a1_bot_composition_matrix() {
         // `!guard` + termination: the falsey map carries the guard past the
         // `return`, and the Array carrier collapses against Hash.
         ("c_bang_return", "def f\n  v = [1, 2]\n  return if !v.is_a?(Hash)\n  v.frobnicate_zzz\nend\n", true),
-        // `===` under `!`, same shape.
-        ("e3_case_eq_bot", "def f\n  v = [1, 2]\n  return if !(Hash === v)\n  v.frobnicate_zzz\nend\n", true),
+        // `===` under `!`: #3660's argument hand-off floors `v` on the
+        // `Hash === v` call before the guard's Bot collapse, so the dead-set
+        // no longer carries (the port's `check` stays silent at the pin).
+        ("e3_case_eq_bot", "def f\n  v = [1, 2]\n  return if !(Hash === v)\n  v.frobnicate_zzz\nend\n", false),
         // A `&&` whose recognised conjunct collapses.
         ("k_bot_and_cond", "def f\n  v = [1, 2]\n  if v.is_a?(Hash) && v.frozen?\n    v.frobnicate_zzz\n  end\nend\n", true),
         // An `||` truthy JOIN where BOTH disjuncts collapse — the union
@@ -1931,10 +1933,12 @@ fn class_narrowing_parenthesised_operand_matrix() {
             true,
         ),
         (
+            // #3660 floors `x` on the `Integer === x` hand-off before the
+            // guard's Bot collapse; the port's `check` stays silent at the pin.
             "unparen_case_eq_dead_body",
             "frobnicate_zzz",
             "x = \"s\"\nif Integer === x\n  x.frobnicate_zzz\nend\n",
-            true,
+            false,
         ),
     ];
     for (row, method, src, dead) in rows {

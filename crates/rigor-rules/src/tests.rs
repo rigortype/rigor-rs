@@ -15109,6 +15109,124 @@ fn phase24_floored_local_feeds_typed_call_arity_and_decisions_silently() {
     assert_eq!(control[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
 }
 
+// --- v0.5.1 Phase 2.5 (N2): argument_floor, FrozenLocal, element floor ---
+// Upstream #3660 and #4031. The retraction rows match the v0.5.1 reference
+// (the pin v0.4.9 still reported them); the controls keep firing.
+
+#[test]
+fn phase25_argument_floor_frozen_local_and_element_floor() {
+    // Retractions: argument hand-offs floor the literal local.
+    for src in [
+        b"def ho2; a = [1]; puts a; a.first.upcase; end\n".as_slice(),
+        b"class K; def initialize(x); @x = x; end; end\ndef ho3; a = [1]; K.new(a); a.first.upcase; end\n",
+        b"def ho4(out); a = [1]; out << a; a.first.upcase; end\n",
+        b"class Base; def take(x)=x; end; class Sub<Base; def take(x); a=[1]; super(a); a.first.upcase; end; end\n",
+        b"def give; a=[1]; puts(yield(a)); a.first.upcase; end\n",
+        b"def kw(o); a=[1]; o.keep(k: a); a.first.upcase; end\n",
+        b"def kw2(o); a=[1]; o.keep(a: a); a.first.upcase; end\n",
+        b"def bp(o); s=+\"to_s\"; o.keep(&s); s.no_such; end\n",
+        b"def ho2; a = [1]; puts a; a.first.succ.upcase; 1 + a.first; end\n",
+        b"def ho2(o); a = [1]; o.keep(a); a.first.succ.upcase; 1 + a.first; end\n",
+        b"def u(flag, o); u = flag ? [1] : 3; o.keep(u); u.no_such; end\n",
+        b"def u(flag, o); u = flag ? [1] : nil; o.keep(u); u.first.upcase; end\n",
+        b"s = \"abc\"; o.keep(s); s.no_such\n",
+        b"def go(o); s = \"lit\"; o.keep(s); s.no_such; end\n",
+        b"def go(o); s = \"lit\"; s = +\"other\"; o.keep(s); s.no_such; end\n",
+        b"def go(o); s = \"lit\"; s += \"more\"; o.keep(s); s.no_such; end\n",
+        b"def go(o); s = \"lit\"; [1].each { |s| s }; o.keep(s); s.no_such; end\n",
+        b"def go(s); s = \"lit\"; o.keep(s); s.no_such; end\n",
+        b"s = +\"str\"; o.keep(*s); s.no_such\n",
+        b"def fill(xs) = xs << \"s\"\na = [1]; fill(a); a.first.upcase\n",
+    ] {
+        let diags = run(src);
+        let meaningful: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id != CALL_UNRESOLVED_TOPLEVEL)
+            .collect();
+        assert!(
+            meaningful.is_empty(),
+            "expected retraction, got {meaningful:?} for {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // The filed `sink` FP: a callee returning its parameter floors it.
+    let sink = b"def sink(a) = a\ndef el; a = [1]; sink(a); a.first.succ.upcase; end\n";
+    assert!(run(sink).is_empty(), "{:?}", run(sink));
+
+    // Controls: proven borrows keep firing.
+    for src in [
+        b"a = [1]\n[0].concat(a)\na.first.upcase\n".as_slice(),
+        b"a = [1]\n{ k: 0 }.key?(a)\na.first.upcase\n",
+        b"a = [1]\n[[1]].include?(a)\na.first.upcase\n",
+        b"def own(x) = x.size\ndef go; a = [1]; own(a); a.first.upcase; end\n",
+    ] {
+        let diags = run(src);
+        let undefined: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .collect();
+        assert_eq!(undefined.len(), 1, "{undefined:?} for {}", String::from_utf8_lossy(src));
+        assert_eq!(undefined[0].message, "undefined method `upcase' for 1");
+    }
+
+    // Deep-frozen locals keep their literal; shallow-frozen containers keep
+    // their shape and floor their slots.
+    let diags = run(b"# frozen_string_literal: true\ndef go(o); s = \"lit\"; o.keep(s); s.no_such; end\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for \"lit\"");
+    let diags = run(b"def go(o); s = \"lit\".freeze; o.keep(s); s.no_such; end\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for \"lit\"");
+    let diags = run(b"# frozen_string_literal: true\ndef go(o); t = [\"a\", \"b\"].freeze; o.keep(t); t.no_such; end\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for [\"a\", \"b\"]");
+    let diags = run(b"t = [\"a\", \"b\"].freeze; o.keep(t); t.no_such\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(
+        diags[0].message,
+        "undefined method `no_such' for [Dynamic[String], Dynamic[String]]"
+    );
+    let diags = run(b"h = { k: \"v\" }.freeze; o.keep(h); h[:k].no_such; h.no_such\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for { k: Dynamic[String] }");
+    let diags = run(b"t = [[1], 2].freeze; o.keep(t); t.first.upcase; t.last.upcase\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `upcase' for 2");
+
+    // Other must-still-fire controls.
+    let diags = run(b"c = ARGV.dup; o.keep(c); c.no_such\n");
+    assert!(diags.iter().any(|d| d.rule_id == CALL_UNDEFINED_METHOD && d.message.contains("no_such")));
+    let diags = run(b"def u(flag, o); u = flag ? ARGV.dup : nil; o.keep(u); u.first.upcase; end\n");
+    assert!(diags.iter().any(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER), "{diags:?}");
+    let diags = run(b"a = [1, [2]]; o.keep(*a); a.first.upcase; a.last.upcase\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `upcase' for 1");
+    let diags = run(b"h = { a: \"x\" }; o.keep(h); h[:typo].no_such; h[:a].no_such\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for nil");
+}
+
 /// rigor-rs#1400 finding 1: a union return whose member class failed to build
 /// still keeps `.class` dispatchless (silent on `.class.to_s.nope` /
 /// `.class.nil?.nope`), while a failed MODULE member keeps `nil?` through the
