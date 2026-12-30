@@ -16,6 +16,9 @@ pub use depth::{parse_bounded, TooDeep, ANALYSIS_STACK_BYTES, MAX_NESTING_DEPTH}
 /// `OperandEffects` gate (`ast::operand_effects`, rigor-rs#361) and
 /// `rigor-infer`'s flow analysis.
 pub mod mutators;
+/// Generated selector tables resolved from the reference's
+/// `Rigor::Effects::ObjectEffects` projections (`harness/vendor_effects.py`).
+pub mod object_effects_tables;
 /// ADR-17 — the `pre_eval:` scanner (`ProjectPatchedScanner`'s walk).
 pub mod pre_eval;
 /// Shared line-start table (rigor-rs#642): one scan, O(log lines) per offset.

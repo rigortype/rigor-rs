@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rigor_index::CoreIndex;
 use rigor_parse::{ConstWrite, ConstWriteLiteral, FileKey, LoweredAst, Node, NodeId};
+use rigor_parse::object_effects_tables::CONSTANT_SELF_RETURNERS;
 use rigor_types::{Scalar, ShapeKey};
 
 use crate::const_resolver::{
@@ -1125,7 +1126,7 @@ fn elements_all_immutable(ast: &LoweredAst, receiver: &str) -> bool {
         let mut value = *value;
         // `[...].freeze` and the other self-returners keep the literal.
         while let Node::Call { receiver: Some(r), method, args, .. } = ast.get(value) {
-            if args.is_empty() && matches!(method.as_str(), "freeze" | "dup" | "clone" | "itself") {
+            if args.is_empty() && CONSTANT_SELF_RETURNERS.contains(&method.as_str()) {
                 value = *r;
             } else {
                 break;

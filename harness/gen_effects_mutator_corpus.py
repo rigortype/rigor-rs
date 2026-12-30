@@ -2,7 +2,7 @@
 """Generate `harness/effects-corpus/07_mutators` from the VENDORED mutator sets.
 
 The blind spot this project closes (issue #110, the shape of #106): the port
-vendors **86 selectors** (31 / 20 / 35 at the `e59b7b89` pin; 72 before it) in three by-reference sets
+vendors **86 selectors** (31 / 20 / 35 at the `e59b7b89` pin; 72 before it) in four by-reference sets
 (`crates/rigor-effects/vendor/effects/mutators.yml`), the collector's mutation
 judgment is the only consumer of them, and the whole rest of
 `harness/effects-corpus/` touches **two** — `clear` and `upcase!`. A vendored
@@ -38,7 +38,7 @@ and two sections that are type-free by construction, i.e. that need no receiver
 class on either side and so must MATCH today:
 
   `TypeFree#*` / `TypeFreeSingleton#*`
-                `[]=` (a member of all three sets) and its attribute-writer twin,
+                `[]=` (a member of the array, hash and string sets) and its attribute-writer twin,
                 across seven receiver shapes and all eight write spellings — the
                 two plain calls plus the six compound-write Prism node types the
                 collector branches on individually. This is where the port
@@ -92,17 +92,28 @@ SPELLINGS = {
 
 # The literal that seeds a receiver of each SET, so the reference's typer names
 # the class its set belongs to. Asserted total over the vendored set names, so a
-# re-vendored file that adds a fourth set fails here rather than skipping it.
+# re-vendored file that adds a fifth set fails here rather than skipping it.
 SEEDS = {
     "array": "[]",
     "hash": "{}",
     "string": '+""',
+    "set": "Set.new",
+}
+
+# The method-name prefix each set uses. `array`, `hash` and `string` keep the
+# historical one-letter prefix; `set` spells itself out because it shares
+# selectors (`clear`, `replace`, `<<`) with `string` and would otherwise collide.
+SET_PREFIX = {
+    "array": "a",
+    "hash": "h",
+    "string": "s",
+    "set": "set",
 }
 
 # The type-free write spellings — the two plain calls (`[]=` and an attribute
 # writer) plus the six compound-write Prism node types `UnitScan::visit_construct`
 # branches on individually (`collect.rs:574-588`, upstream `unit_scan.rb:215`).
-# `[]=` is a member of every vendored set and is asserted so below; `slot=` is
+# `[]=` is a member of the array, hash and string sets and is asserted so below; `slot=` is
 # its type-free twin, spelled from `ATTRIBUTE_WRITER` rather than from the sets
 # because upstream's rule is the REGEX, not a list.
 WRITE_FORMS = [
@@ -197,7 +208,7 @@ def pairs(mutators):
     out = []
     for name, body in mutators["sets"].items():
         for selector in body["selectors"]:
-            out.append((name, selector, f"{name[0]}_{slug(selector)}"))
+            out.append((name, selector, f"{SET_PREFIX[name]}_{slug(selector)}"))
     return out
 
 
@@ -207,6 +218,10 @@ def assert_total(mutators):
     if unknown:
         sys.exit(f"gen_effects_mutator_corpus: no seed literal for set(s) {unknown} — "
                  "add one to SEEDS and re-read the differential")
+    unknown_prefix = sorted(set(mutators["sets"]) - set(SET_PREFIX))
+    if unknown_prefix:
+        sys.exit(f"gen_effects_mutator_corpus: no method prefix for set(s) {unknown_prefix} — "
+                 "add one to SET_PREFIX")
     unspellable = sorted({s for _, s, _ in pairs(mutators)
                           if not IDENTIFIER.match(s) and not ATTRIBUTE_WRITER.match(s)
                           and s not in SPELLINGS})
@@ -216,7 +231,8 @@ def assert_total(mutators):
     names = [name for _, _, name in pairs(mutators)]
     if len(names) != len(set(names)):
         sys.exit("gen_effects_mutator_corpus: slug collision among the vendored selectors")
-    missing = sorted(n for n, b in mutators["sets"].items() if "[]=" not in b["selectors"])
+    missing = sorted(n for n in ("array", "hash", "string")
+                     if n in mutators["sets"] and "[]=" not in mutators["sets"][n]["selectors"])
     if missing:
         sys.exit(f"gen_effects_mutator_corpus: set(s) {missing} no longer carry `[]=` — "
                  "the TypeFree section's premise has moved; re-derive it")
@@ -378,7 +394,7 @@ def type_free_sections(mutators):
                             f"{why} — {form_why}"))
     out.append(section(
         "TYPE-FREE: `[]=` and the attribute writer, on every receiver shape",
-        ["`[]=` is a member of all three vendored sets AND of upstream's",
+        ["`[]=` is a member of the array, hash and string sets AND of upstream's",
          "`UNIVERSAL_MUTATORS`, so it is claimed on every receiver with no class",
          "needed; `slot=` is its twin through `ATTRIBUTE_WRITER`. Eight spellings",
          "each: the two plain calls plus the six compound-write node types the",

@@ -23,6 +23,7 @@ use crate::ruby_prism::{Node as PrismNode, Visit};
 
 use super::constant_string;
 use crate::mutators::is_shape_mutator;
+use crate::object_effects_tables::ELEMENT_EXPOSING_CALLS;
 
 type Span = (usize, usize);
 
@@ -52,8 +53,7 @@ struct Walk {
 
 /// Upstream v0.4.7 (#2395, `ReceiverAlias::ELEMENT_EXPOSING_CALLS`): calls
 /// whose result hands its caller the receiver's own element objects.
-const ELEMENT_EXPOSING_CALLS: [&str; 7] =
-    ["values", "dup", "clone", "each", "map", "each_with_index", "with_index"];
+/// Generated from `object_effects.yml`'s `element_exposing_calls`.
 
 /// `ReceiverAlias.element_sources`: peel every blockless
 /// [`ELEMENT_EXPOSING_CALLS`] call off `receiver` (`h.values.each`,
