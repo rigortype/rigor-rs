@@ -1,12 +1,15 @@
 //! The immutable flow scope from ADR-0047. Production readers consume it
 //! through the snapshot derivation in `scope_readers.rs`.
 
-use std::{hash::Hash, rc::Rc};
+use std::{cell::RefCell, hash::Hash, rc::Rc};
 
 use imbl::{HashMap, HashSet, Vector};
 use rigor_parse::NodeId;
 use rigor_types::{Algebra, Interner, Scalar, Type, TypeId};
 
+use crate::optimistic_origin::{
+    bound_cause, bound_mark, bound_miss, join_bound_marks, OptimisticCause,
+};
 use crate::LocalKey as Name;
 
 type Bindings<K = Name> = HashMap<K, TypeId>;
@@ -198,17 +201,9 @@ enum DynamicOrigin {
     UnsupportedSyntax,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct OptimisticMark {
-    cause: OptimisticCause,
-    // Actual Ruby nil is Some(types.nil()); None is UNKNOWN_MISS.
-    miss: Option<TypeId>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OptimisticCause {
-    ImplicitlyReturnsNil,
-}
+// Reference `OptimisticOrigin::BoundMark`: the cause plus what the binding
+// answers on a miss (actual Ruby nil/true/false as a TypeId, None = UNKNOWN).
+pub(crate) type OptimisticMark = crate::optimistic_origin::BoundMark;
 
 #[derive(Clone, Debug)]
 struct VoidOrigin {
@@ -240,7 +235,9 @@ struct AdvisoryTables {
     dynamic_origins: HashMap<NodeId, DynamicOrigin>,
     void_origins: HashMap<NodeId, VoidOrigin>,
     plugin_typed_calls: HashSet<NodeId>,
-    optimistic_origins: HashMap<NodeId, OptimisticCause>,
+    // Reference `Scope#record_optimistic_origin` mutates the shared table in
+    // place; interior mutability keeps that shared-across-clones identity.
+    optimistic_origins: RefCell<HashMap<NodeId, OptimisticCause>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -665,6 +662,78 @@ impl Scope {
             .bot_guard_classes
             .remove(&BotGuardKey::Guard(GuardKey::Global(name.clone())));
         fields.globals.insert(name, ty);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// `Scope#optimistic_origin` (scope.rb:397): the mark recorded on a call
+    /// node. The table is shared across every clone of the scope lineage.
+    pub(crate) fn optimistic_origin(&self, node: NodeId) -> Option<OptimisticCause> {
+        self.fields.advisory.optimistic_origins.borrow().get(&node).copied()
+    }
+
+    /// `Scope#record_optimistic_origin` (scope.rb:512).
+    pub(crate) fn record_optimistic_origin(&self, node: NodeId, cause: OptimisticCause) {
+        self.fields
+            .advisory
+            .optimistic_origins
+            .borrow_mut()
+            .insert(node, cause);
+    }
+
+    /// `Scope#optimistic_local` / `optimistic_ivar` (scope.rb:535–536).
+    pub(crate) fn optimistic_local(&self, name: &str) -> Option<OptimisticCause> {
+        bound_cause(self.fields.optimistic_locals.get(name))
+    }
+
+    pub(crate) fn optimistic_ivar(&self, name: &str) -> Option<OptimisticCause> {
+        bound_cause(self.fields.optimistic_ivars.get(name))
+    }
+
+    /// `Scope#optimistic_local_miss` / `optimistic_ivar_miss`
+    /// (scope.rb:542–543): the recorded miss answer, None for UNKNOWN_MISS.
+    pub(crate) fn optimistic_local_miss(&self, name: &str) -> Option<TypeId> {
+        bound_miss(self.fields.optimistic_locals.get(name))
+    }
+
+    pub(crate) fn optimistic_ivar_miss(&self, name: &str) -> Option<TypeId> {
+        bound_miss(self.fields.optimistic_ivars.get(name))
+    }
+
+    /// `Scope#with_optimistic_local` (scope.rb:547).
+    pub(crate) fn with_optimistic_local(
+        &self,
+        name: &str,
+        cause: Option<OptimisticCause>,
+        miss: Option<TypeId>,
+    ) -> Self {
+        let Some(cause) = cause else {
+            return self.clone();
+        };
+        let mark = bound_mark(cause, miss);
+        let mut fields = (*self.fields).clone();
+        fields.optimistic_locals.insert(name.into(), mark);
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// `Scope#with_optimistic_ivar` (scope.rb:554).
+    pub(crate) fn with_optimistic_ivar(
+        &self,
+        name: &str,
+        cause: Option<OptimisticCause>,
+        miss: Option<TypeId>,
+    ) -> Self {
+        let Some(cause) = cause else {
+            return self.clone();
+        };
+        let mark = bound_mark(cause, miss);
+        let mut fields = (*self.fields).clone();
+        fields.optimistic_ivars.insert(name.into(), mark);
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -2024,8 +2093,8 @@ fn join_guard_records(
     joined
 }
 
-/// scope.rb:2974 and optimistic_origin.rb:85. A cause on either edge
-/// survives; a collision keeps the left cause but only an agreed miss.
+/// scope.rb:2974 and optimistic_origin.rb:85. An identical mark keeps its
+/// recorded miss answer; otherwise the stronger cause wins with no answer.
 fn join_optimistic_marks(
     left: &HashMap<Name, OptimisticMark>,
     right: &HashMap<Name, OptimisticMark>,
@@ -2034,10 +2103,7 @@ fn join_optimistic_marks(
         return left.clone();
     }
     left.clone()
-        .union_with(right.clone(), |a, b| OptimisticMark {
-            cause: a.cause,
-            miss: a.miss.filter(|_| a.cause == b.cause && a.miss == b.miss),
-        })
+        .union_with(right.clone(), |a, b| join_bound_marks(&a, &b))
 }
 
 /// scope.rb:2984–3005. Intersect names, then facts, except that `grown`

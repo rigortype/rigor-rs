@@ -89,7 +89,7 @@ pub fn cmd_diff(args: &[String]) -> ExitCode {
     let mut positionals: Vec<String> = Vec::new();
     for item in items {
         match item {
-            Item::Positional(p) => positionals.push(p),
+            Item::Positional(p) => positionals.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "format" => format = value.unwrap().as_str().to_string(),
                 "current" => current_path = Some(value.unwrap().as_str().to_string()),

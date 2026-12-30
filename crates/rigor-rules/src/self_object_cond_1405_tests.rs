@@ -222,7 +222,8 @@ end
 
 /// Rows this slice must not move: `self.name` stays a possible nil, a
 /// non-empty arg list stays declined, a self-rebinding block stays declined,
-/// and a toplevel `def freeze = nil` keeps the #1403 split.
+/// and a toplevel `def freeze = nil` no longer answers explicit `self.freeze`
+/// (#1403) while the receiverless spelling still binds it.
 #[test]
 fn object_method_fallback_does_not_move_controls() {
     let name = run(cond("self.name").as_bytes());
@@ -258,10 +259,8 @@ end
 ";
     let diags = run(explicit);
     assert!(
-        diags
-            .iter()
-            .any(|d| d.rule_id == FLOW_ALWAYS_TRUTHY_CONDITION),
-        "toplevel literal must still answer explicit self.freeze (#1403), got {diags:?}"
+        diags.is_empty(),
+        "toplevel literal must not answer explicit self.freeze (#1403), got {diags:?}"
     );
 
     let receiverless = b"def freeze = nil
