@@ -4,8 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rigor_index::CoreIndex;
-use rigor_parse::{ConstWrite, ConstWriteLiteral, FileKey, LoweredAst, Node, NodeId};
-use rigor_parse::object_effects_tables::CONSTANT_SELF_RETURNERS;
+use rigor_parse::{ConstElementStep, ConstWrite, ConstWriteLiteral, FileKey, LoweredAst, Node, NodeId};
 use rigor_types::{Scalar, ShapeKey};
 
 use crate::const_resolver::{
@@ -18,7 +17,7 @@ pub(crate) struct ScalarWrite {
     pub(crate) file: FileKey,
     pub(crate) literal: ConstWriteLiteral,
     pub(crate) path: bool,
-    pub(crate) mutated: bool,
+    pub(crate) mutation: ConstMutationInfo,
 }
 
 /// The result of consulting the two constant-write tables. `Stop` is a
@@ -48,13 +47,13 @@ struct TypedWriteGroup {
 #[derive(Default)]
 pub(super) struct ScalarWrites {
     static_writes: Vec<StaticConstWrite>,
-    mutation_sets: HashMap<FileKey, HashSet<String>>,
+    mutation_sets: HashMap<FileKey, ConstantMutations>,
     publication: HashMap<String, Option<ScalarWrite>>,
     vetoed_leaves: HashSet<String>,
 }
 
 impl ScalarWrites {
-    pub(super) fn record(&mut self, w: &ConstWrite, file: &FileKey, mutated: &HashSet<String>) {
+    pub(super) fn record(&mut self, w: &ConstWrite, file: &FileKey, mutations: &ConstantMutations) {
         if w.dynamic || w.uncertain_bare {
             // A dynamic target can reach any constant with this leaf, so it
             // retracts publication. It says nothing about the per-file table's
@@ -63,7 +62,7 @@ impl ScalarWrites {
             return;
         }
 
-        self.mutation_sets.entry(file.clone()).or_insert_with(|| mutated.clone());
+        self.mutation_sets.entry(file.clone()).or_insert_with(|| mutations.clone());
         self.static_writes.push(StaticConstWrite { write: w.clone(), file: file.clone() });
 
         // The publication census keeps a path write AS WRITTEN even where the
@@ -88,7 +87,7 @@ impl ScalarWrites {
                 entry.insert(if publishable {
                     w.literal.clone().map(|literal| ScalarWrite {
                         file: file.clone(),
-                        mutated: false,
+                        mutation: ConstMutationInfo::default(),
                         literal,
                         path: w.is_path,
                     })
@@ -131,13 +130,14 @@ impl ScalarWrites {
             let group = groups.entry(key).or_default();
             group.count += 1;
             if group.count == 1 {
-                let mutated = self
+                let mutation = self
                     .mutation_sets
                     .get(&plain.file)
-                    .is_some_and(|names| names.contains(&typed_name));
+                    .map(|mutations| mutations.get(&typed_name))
+                    .unwrap_or_default();
                 group.write = w.literal.clone().map(|literal| ScalarWrite {
                     file: plain.file.clone(),
-                    mutated,
+                    mutation,
                     literal,
                     path: true,
                 });
@@ -920,12 +920,12 @@ pub(crate) fn collect_literal_constants(
     prefix: &[String],
     out: &mut Vec<HarvestedConstWrite>,
     seen: &mut HashMap<String, usize>,
-    mutated: &HashSet<String>,
+    mutations: &ConstantMutations,
 ) {
     match ast.get(node) {
         Node::Program { body, .. } | Node::Statements { body, .. } => {
             for &child in body {
-                collect_literal_constants(ast, child, prefix, out, seen, mutated);
+                collect_literal_constants(ast, child, prefix, out, seen, mutations);
             }
         }
         Node::ClassDef { name, rooted, body, .. } | Node::ModuleDef { name, rooted, body, .. } => {
@@ -954,7 +954,7 @@ pub(crate) fn collect_literal_constants(
                 p
             };
             for &child in body {
-                collect_literal_constants(ast, child, &child_prefix, out, seen, mutated);
+                collect_literal_constants(ast, child, &child_prefix, out, seen, mutations);
             }
         }
         Node::ConstantWrite { name, value, .. } => {
@@ -974,12 +974,13 @@ pub(crate) fn collect_literal_constants(
                     // second pass over the accumulator — the census is a pure
                     // function of the same file, so the result is identical and
                     // the merge stays untouched.
+                    let mutation = mutations.get(&qualified);
                     let lit = empty_seed_lit(ast, *value)
                         .unwrap_or_else(|| const_lit_of(ast, *value))
-                        .map(|l| widen_if_mutated(&qualified, l, mutated));
+                        .map(|l| widen_if_mutated(&qualified, l, mutations));
                     seen.insert(qualified.clone(), out.len());
                     out.push(HarvestedConstWrite {
-                        mutated: mutated.contains(&qualified),
+                        mutation,
                         qualified,
                         namespace: prefix.to_vec(),
                         lit,
@@ -1006,7 +1007,7 @@ pub(crate) fn collect_literal_constants(
             let mut children = Vec::new();
             super::def_attribution::def_walk_children(ast.get(node), &mut children);
             for child in children {
-                collect_literal_constants(ast, child, prefix, out, seen, mutated);
+                collect_literal_constants(ast, child, prefix, out, seen, mutations);
             }
         }
     }
@@ -1032,33 +1033,96 @@ pub(crate) fn empty_seed_lit(ast: &LoweredAst, node: NodeId) -> Option<Option<Co
     }
 }
 
-/// Wrap a harvested constant value in [`ConstLit::Widened`] when the file's own
-/// mutation census names it (reference `widen_mutated_constants`).
-pub(crate) fn widen_if_mutated(qualified: &str, lit: ConstLit, mutated: &HashSet<String>) -> ConstLit {
-    if mutated.contains(qualified) {
-        ConstLit::Widened(Box::new(lit))
-    } else {
-        lit
+/// The file's mutation census for ONE qualified constant: the whole-name
+/// `census_mutated_type` flag and the element-read paths whose reached element
+/// (`MutatedElementCensus.widen`) is widened. `elements` is shallowest-first,
+/// recording order kept on ties — the reference's `ordered` ordering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConstMutationInfo {
+    pub(crate) whole: bool,
+    pub(crate) elements: Vec<Vec<ConstElementStep>>,
+}
+
+impl ConstMutationInfo {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.whole && self.elements.is_empty()
+    }
+
+    pub(crate) fn is_mutated(&self) -> bool {
+        !self.is_empty()
     }
 }
 
-/// Upstream #540 (`fc3b8b42`) — the qualified constant names THIS FILE mutates,
-/// from the lowering's raw census ([`rigor_parse::ConstMutation`]).
+/// Upstream #540 / #3264 — the qualified constants THIS FILE mutates, whole or
+/// through an element read, from the lowering's raw census
+/// ([`rigor_parse::ConstMutation`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConstantMutations {
+    map: HashMap<String, ConstMutationInfo>,
+}
+
+impl ConstantMutations {
+    pub(crate) fn get(&self, qualified: &str) -> ConstMutationInfo {
+        self.map.get(qualified).cloned().unwrap_or_default()
+    }
+
+    fn record_whole(&mut self, name: String) {
+        self.map.entry(name).or_default().whole = true;
+    }
+
+    fn record_element(&mut self, name: String, steps: &[ConstElementStep]) {
+        let info = self.map.entry(name).or_default();
+        if !info.elements.iter().any(|s| s.as_slice() == steps) {
+            info.elements.push(steps.to_vec());
+        }
+    }
+}
+
+/// Wrap a harvested constant value as the reference's
+/// `widen_mutated_constants` does: whole-name mutations floor the carrier
+/// (`census_mutated_type`), then each element path widens only the element it
+/// reaches (`MutatedElementCensus.widen`), keeping arity and sibling slots.
+pub(crate) fn widen_if_mutated(
+    qualified: &str,
+    lit: ConstLit,
+    mutations: &ConstantMutations,
+) -> ConstLit {
+    let info = mutations.get(qualified);
+    if info.is_empty() {
+        return lit;
+    }
+    let mut current = lit;
+    if info.whole {
+        current = census_mutated_type_const_lit(&current);
+    }
+    for steps in &info.elements {
+        if let Some(updated) = const_lit_widen(&current, steps) {
+            current = updated;
+        }
+    }
+    current
+}
+
+/// Upstream #540 (`fc3b8b42`) / #3264 (`MutatedElementCensus`) — the qualified
+/// constants THIS FILE mutates, from the lowering's raw census
+/// ([`rigor_parse::ConstMutation`]).
 ///
 /// A site counts when it is an `Index{Or,And,Operator}Write` / attribute-or-index
 /// writer (`method: None`) or when its method is in upstream's `SHAPE_MUTATORS`
 /// ([`crate::is_shape_mutator`]) — the reference's `mutating_receiver_of`,
 /// which read `ARRAY_MUTATORS` ∪ `HASH_MUTATORS` alone until pin `e59b7b89`
-/// added the String and `HashLookupMutation` tables. A BARE receiver
-/// name contributes EVERY lexical-resolution candidate (`A::B` + `C` yields
-/// `A::B::C` and `C`, mirroring how the reads resolve); a `A::B` PATH receiver
-/// contributes only the name as written.
+/// added the String and `HashLookupMutation` tables. A BARE receiver name
+/// contributes EVERY lexical-resolution candidate (`A::B` + `C` yields
+/// `A::B::C`, `A::C`, `C`, mirroring how the reads resolve); a `A::B` PATH
+/// receiver contributes the same ladder (over-recording only widens, the safe
+/// direction). A mutation through an element read is recorded under the same
+/// candidates with its steps instead of as a whole-name mutation.
 ///
 /// Same-file scope: the census is built per file, so a mutation in ANOTHER file
 /// never widens this file's fold — which is also what the reference's per-file
 /// `in_source_constants` table gives.
-pub(crate) fn mutated_constant_names(ast: &LoweredAst) -> HashSet<String> {
-    let mut out = HashSet::new();
+pub(crate) fn constant_mutations(ast: &LoweredAst) -> ConstantMutations {
+    let mut out = ConstantMutations::default();
     for m in ast.const_mutations() {
         if let Some(method) = &m.method {
             if !crate::is_shape_mutator(method) {
@@ -1068,86 +1132,367 @@ pub(crate) fn mutated_constant_names(ast: &LoweredAst) -> HashSet<String> {
         if m.receiver.is_empty() {
             continue;
         }
-        // Upstream #3264 (`MutatedElementCensus`): a mutation through an
-        // element read widens that element on the reference. The port has
-        // no per-element widening, so the whole constant widens (a
-        // decline) — unless every element this file gives the constant is
-        // of an `IMMUTABLE_CLASSES` value (`Integer#<<` shifts; nothing is
-        // mutated in place), where the reference keeps the pin.
-        if m.through_element && elements_all_immutable(ast, &m.receiver) {
-            continue;
-        }
-        // `constant_mutation_candidates`: `[A, B]` + `C` -> `A::B::C`,
-        // `A::C`, `C`. A path receiver contributes the same lexical ladder:
-        // its namespace resolves through the nesting for a write (`#690`), so
-        // recording only the as-written key left `N::M::H` un-widened. The
-        // census does not carry the rooted bit here; over-widening a rooted
-        // path is the safe direction because mutation only declines precision.
         for keep in 0..=m.prefix.len() {
             let prefix = &m.prefix[..m.prefix.len() - keep];
-            out.insert(if prefix.is_empty() {
+            let candidate = if prefix.is_empty() {
                 m.receiver.clone()
             } else {
                 format!("{}::{}", prefix.join("::"), m.receiver)
-            });
+            };
+            match &m.element_steps {
+                Some(steps) => out.record_element(candidate, steps),
+                None => out.record_whole(candidate),
+            }
         }
+    }
+    for info in out.map.values_mut() {
+        info.elements.sort_by_key(|steps| steps.len());
     }
     out
 }
 
-/// Whether every write of the constant `receiver` names (by its last
-/// segment) in this file is an Array / Hash literal whose elements are all
-/// literals of the reference's `IMMUTABLE_CLASSES` (`mutated_element_census.rb`:
-/// Integer, Float, Symbol, true, false, nil, Range). No such write, or any
-/// other element, answers `false` — the mutation counts.
-fn elements_all_immutable(ast: &LoweredAst, receiver: &str) -> bool {
-    let bare = receiver.rsplit("::").next().unwrap_or(receiver);
-    let immutable = |id: NodeId| {
-        matches!(
-            ast.get(id),
-            Node::IntegerLit { .. }
-                | Node::FloatLit { .. }
-                | Node::SymbolLit { .. }
-                | Node::TrueLit { .. }
-                | Node::FalseLit { .. }
-                | Node::NilLit { .. }
-                | Node::Range { .. }
-        )
-    };
-    let mut seen = false;
-    for (_, node) in ast.iter() {
-        let Node::ConstantWrite { name, value, .. } = node else {
-            continue;
-        };
-        if name.rsplit("::").next().unwrap_or(name) != bare {
-            continue;
-        }
-        seen = true;
-        let mut value = *value;
-        // `[...].freeze` and the other self-returners keep the literal.
-        while let Node::Call { receiver: Some(r), method, args, .. } = ast.get(value) {
-            if args.is_empty() && CONSTANT_SELF_RETURNERS.contains(&method.as_str()) {
-                value = *r;
-            } else {
-                break;
-            }
-        }
-        let ok = match ast.get(value) {
-            Node::ArrayLit { elements, .. } => elements.iter().all(|&e| immutable(e)),
-            Node::HashLit { elements, all_assoc, assoc_keys, .. } => {
-                *all_assoc
-                    && elements
-                        .iter()
-                        .filter(|e| !assoc_keys.contains(e))
-                        .all(|&e| immutable(e))
-            }
-            _ => false,
-        };
-        if !ok {
-            return false;
+/// `MutatedElementCensus::IMMUTABLE_CLASSES`: values whose `<<` / `[]=` / … is
+/// not an in-place mutation (`Integer#<<` shifts, a `nil` element raises).
+const CONST_IMMUTABLE_CLASSES: &[&str] = &[
+    "Integer",
+    "Float",
+    "Rational",
+    "Complex",
+    "Symbol",
+    "TrueClass",
+    "FalseClass",
+    "NilClass",
+    "Range",
+];
+
+fn const_lit_is_string(lit: &ConstLit) -> bool {
+    matches!(lit, ConstLit::Scalar(Scalar::Str(_)) | ConstLit::Scalar(Scalar::BrokenStr(_)))
+}
+
+fn const_lit_nominal(class: &str, args: Vec<ConstLit>) -> ConstLit {
+    ConstLit::Nominal { class: class.to_owned(), args }
+}
+
+/// `Type::Combinator.union`: flatten nested unions and dedup, preserving the
+/// first occurrence's order (the literal harvest never produces an unsorted
+/// union).
+fn const_lit_union(members: Vec<ConstLit>) -> ConstLit {
+    let mut flat = Vec::new();
+    for member in members {
+        match member {
+            ConstLit::Union(inner) => flat.extend(inner),
+            other => flat.push(other),
         }
     }
-    seen
+    let mut unique = Vec::new();
+    for member in flat {
+        if !unique.contains(&member) {
+            unique.push(member);
+        }
+    }
+    match unique.len() {
+        0 => ConstLit::Untyped,
+        1 => unique.pop().unwrap(),
+        _ => ConstLit::Union(unique),
+    }
+}
+
+/// `Type::Combinator.widen_value_pinned` on a harvested literal: a scalar
+/// value pin becomes its class nominal (`Constant[nil]` stays pinned); unions
+/// widen memberwise; every other carrier is untouched.
+fn const_lit_widen_value_pinned(lit: &ConstLit) -> ConstLit {
+    match lit {
+        ConstLit::Scalar(Scalar::Nil) => lit.clone(),
+        ConstLit::Scalar(scalar) => {
+            const_lit_nominal(crate::folding::scalar_class(scalar), Vec::new())
+        }
+        ConstLit::Union(members) => {
+            const_lit_union(members.iter().map(const_lit_widen_value_pinned).collect())
+        }
+        _ => lit.clone(),
+    }
+}
+
+/// `UnknownStoreWidening.value_pinned_collection?`.
+fn const_lit_value_pinned_collection(lit: &ConstLit) -> bool {
+    match lit {
+        ConstLit::Union(members) => members.iter().any(const_lit_value_pinned_collection),
+        ConstLit::Nominal { class, args }
+            if matches!(class.as_str(), "Array" | "Hash") && !args.is_empty() =>
+        {
+            args.iter().any(|arg| const_lit_widen_value_pinned(arg) != *arg)
+        }
+        _ => false,
+    }
+}
+
+/// `MutatedCarrierWidening.census_unpinned_argument`.
+fn census_unpinned_argument_const_lit(lit: &ConstLit) -> ConstLit {
+    match lit {
+        ConstLit::Tuple(_) | ConstLit::Hash(_) => census_unpinned_carrier_const_lit(lit),
+        ConstLit::Scalar(_) if const_lit_is_string(lit) => const_lit_nominal("String", Vec::new()),
+        ConstLit::Nominal { .. } => census_unpinned_content_const_lit(lit),
+        ConstLit::Union(members) => {
+            let mapped: Vec<ConstLit> =
+                members.iter().map(census_unpinned_argument_const_lit).collect();
+            if mapped == *members {
+                lit.clone()
+            } else {
+                const_lit_union(mapped)
+            }
+        }
+        _ => lit.clone(),
+    }
+}
+
+/// `MutatedCarrierWidening.census_unpinned_content`.
+fn census_unpinned_content_const_lit(lit: &ConstLit) -> ConstLit {
+    let ConstLit::Nominal { class, args } = lit else {
+        return lit.clone();
+    };
+    if !matches!(class.as_str(), "Array" | "Hash") || args.is_empty() {
+        return lit.clone();
+    }
+    let mapped: Vec<ConstLit> = args.iter().map(census_unpinned_argument_const_lit).collect();
+    if mapped == *args {
+        lit.clone()
+    } else {
+        const_lit_nominal(class, mapped)
+    }
+}
+
+/// `UnknownStoreWidening.gradual_content`.
+fn const_lit_gradual_content(lit: &ConstLit) -> ConstLit {
+    match lit {
+        ConstLit::Union(members) => {
+            const_lit_union(members.iter().map(const_lit_gradual_content).collect())
+        }
+        ConstLit::Nominal { class, args }
+            if matches!(class.as_str(), "Array" | "Hash") && !args.is_empty() =>
+        {
+            let mapped = args
+                .iter()
+                .map(|arg| const_lit_union(vec![arg.clone(), ConstLit::Untyped]))
+                .collect();
+            const_lit_nominal(class, mapped)
+        }
+        _ => lit.clone(),
+    }
+}
+
+/// `MutatedCarrierWidening.census_unpinned_carrier`.
+fn census_unpinned_carrier_const_lit(lit: &ConstLit) -> ConstLit {
+    match lit {
+        ConstLit::Hash(_) => const_lit_nominal(
+            "Hash",
+            vec![ConstLit::Untyped, ConstLit::Untyped],
+        ),
+        ConstLit::Tuple(_) => const_lit_nominal("Array", vec![ConstLit::Untyped]),
+        ConstLit::Scalar(_) if const_lit_is_string(lit) => const_lit_nominal("String", Vec::new()),
+        ConstLit::Nominal { .. } => {
+            let pinned = const_lit_value_pinned_collection(lit);
+            let unpinned = census_unpinned_content_const_lit(lit);
+            if pinned {
+                const_lit_gradual_content(&unpinned)
+            } else {
+                unpinned
+            }
+        }
+        _ => lit.clone(),
+    }
+}
+
+/// `MutatedCarrierWidening.census_mutated_type`: unpin every member carrier
+/// and wrap the union in `Dynamic`.
+fn census_mutated_type_const_lit(lit: &ConstLit) -> ConstLit {
+    let facet = match lit {
+        ConstLit::Widened(inner) => inner.as_ref(),
+        other => other,
+    };
+    let mapped: Vec<ConstLit> = match facet {
+        ConstLit::Union(members) => {
+            members.iter().map(census_unpinned_carrier_const_lit).collect()
+        }
+        other => vec![census_unpinned_carrier_const_lit(other)],
+    };
+    ConstLit::Widened(Box::new(const_lit_union(mapped)))
+}
+
+/// `MutatedElementCensus.mutable?`.
+fn const_lit_mutable(lit: &ConstLit) -> bool {
+    match lit {
+        ConstLit::Scalar(_) => const_lit_is_string(lit),
+        ConstLit::Tuple(_)
+        | ConstLit::Hash(_)
+        | ConstLit::Widened(_)
+        | ConstLit::Untyped
+        | ConstLit::BareArray
+        | ConstLit::BareHash => true,
+        ConstLit::Nominal { class, .. } => {
+            !CONST_IMMUTABLE_CLASSES.contains(&class.as_str())
+        }
+        ConstLit::Union(members) => members.iter().any(const_lit_mutable),
+        ConstLit::Range(_) => false,
+    }
+}
+
+/// `MutatedElementCensus.leaf`.
+fn const_lit_leaf(lit: &ConstLit) -> Option<ConstLit> {
+    if !const_lit_mutable(lit) {
+        return None;
+    }
+    let after = census_mutated_type_const_lit(lit);
+    (after != *lit).then_some(after)
+}
+
+/// `MutatedElementCensus.tuple_positions` for one step.
+fn const_tuple_positions(size: usize, step: &ConstElementStep) -> Vec<usize> {
+    match step {
+        ConstElementStep::All
+        | ConstElementStep::Sym(_)
+        | ConstElementStep::Str(_)
+        | ConstElementStep::BrokenStr(_) => (0..size).collect(),
+        ConstElementStep::First => {
+            if size == 0 {
+                Vec::new()
+            } else {
+                vec![0]
+            }
+        }
+        ConstElementStep::Last => {
+            if size == 0 {
+                Vec::new()
+            } else {
+                vec![size - 1]
+            }
+        }
+        ConstElementStep::Index(index) => {
+            let position = if *index < 0 { *index + size as i64 } else { *index };
+            if position >= 0 && (position as usize) < size {
+                vec![position as usize]
+            } else {
+                Vec::new()
+            }
+        }
+        ConstElementStep::BigInt(_) => Vec::new(),
+    }
+}
+
+fn const_hash_target(
+    key: ShapeKey,
+    members: &[(ShapeKey, ConstLit)],
+    rest: &[ConstElementStep],
+) -> Vec<(ShapeKey, Vec<ConstElementStep>)> {
+    if members.iter().any(|(member_key, _)| *member_key == key) {
+        vec![(key, rest.to_vec())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `MutatedElementCensus.hash_shape_targets`.
+fn const_hash_shape_targets(
+    members: &[(ShapeKey, ConstLit)],
+    steps: &[ConstElementStep],
+) -> Vec<(ShapeKey, Vec<ConstElementStep>)> {
+    let rest = &steps[1..];
+    match &steps[0] {
+        ConstElementStep::All => members
+            .iter()
+            .map(|(key, _)| (key.clone(), rest.to_vec()))
+            .collect(),
+        ConstElementStep::Sym(sym) => {
+            const_hash_target(ShapeKey::Sym(sym.clone()), members, rest)
+        }
+        ConstElementStep::Str(s) => const_hash_target(ShapeKey::Str(s.clone()), members, rest),
+        ConstElementStep::BrokenStr(bytes) => {
+            const_hash_target(ShapeKey::BrokenStr(bytes.clone()), members, rest)
+        }
+        ConstElementStep::Index(index) => {
+            const_hash_target(ShapeKey::Int(*index), members, rest)
+        }
+        ConstElementStep::BigInt(digits) => {
+            const_hash_target(ShapeKey::BigInt(digits.clone()), members, rest)
+        }
+        ConstElementStep::First => {
+            let reaches_value = matches!(
+                rest.first(),
+                Some(
+                    ConstElementStep::Index(1)
+                        | ConstElementStep::Index(-1)
+                        | ConstElementStep::Last
+                        | ConstElementStep::All
+                )
+            );
+            if !reaches_value {
+                return Vec::new();
+            }
+            let remaining = rest[1..].to_vec();
+            members
+                .iter()
+                .map(|(key, _)| (key.clone(), remaining.clone()))
+                .collect()
+        }
+        ConstElementStep::Last => Vec::new(),
+    }
+}
+
+/// `MutatedElementCensus.widen` on a harvested literal. `None` is the
+/// reference's `nil` — the steps reach nothing widenable (an immutable
+/// element, an out-of-range index, a missing key), so the table keeps its pin.
+fn const_lit_widen(lit: &ConstLit, steps: &[ConstElementStep]) -> Option<ConstLit> {
+    if steps.is_empty() {
+        return const_lit_leaf(lit);
+    }
+    let rest = &steps[1..];
+    match lit {
+        ConstLit::Tuple(elems) => {
+            let mut out = elems.clone();
+            let mut widened_any = false;
+            for position in const_tuple_positions(out.len(), &steps[0]) {
+                if let Some(inner) = out.get(position).and_then(|e| const_lit_widen(e, rest)) {
+                    out[position] = inner;
+                    widened_any = true;
+                }
+            }
+            widened_any.then_some(ConstLit::Tuple(out))
+        }
+        ConstLit::Hash(members) => {
+            let mut out = members.clone();
+            let mut widened_any = false;
+            for (key, remaining) in const_hash_shape_targets(members, steps) {
+                if let Some(index) = out.iter().position(|(member_key, _)| *member_key == key) {
+                    if let Some(inner) = const_lit_widen(&out[index].1, &remaining) {
+                        out[index].1 = inner;
+                        widened_any = true;
+                    }
+                }
+            }
+            widened_any.then_some(ConstLit::Hash(out))
+        }
+        ConstLit::Union(members) => {
+            let mut widened_any = false;
+            let rebuilt: Vec<ConstLit> = members
+                .iter()
+                .map(|member| match const_lit_widen(member, steps) {
+                    Some(widened) => {
+                        widened_any = true;
+                        widened
+                    }
+                    None => member.clone(),
+                })
+                .collect();
+            widened_any.then(|| const_lit_union(rebuilt))
+        }
+        ConstLit::Widened(inner) => {
+            const_lit_widen(inner, steps).map(|inner| ConstLit::Widened(Box::new(inner)))
+        }
+        ConstLit::Nominal { .. } | ConstLit::BareArray | ConstLit::BareHash => {
+            let updated = census_unpinned_content_const_lit(lit);
+            (updated != *lit).then_some(updated)
+        }
+        ConstLit::Scalar(_) | ConstLit::Range(_) | ConstLit::Untyped => None,
+    }
 }
 
 /// A range literal endpoint's static value (`static_range_endpoint`'s literal

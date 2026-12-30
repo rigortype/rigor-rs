@@ -287,8 +287,11 @@ pub const FLOW_DUPLICATE_HASH_KEY: &str = "flow.duplicate-hash-key";
 /// `flow.return-in-ensure` (v0.3.0): an explicit `return` lexically inside an
 /// `ensure` clause body — it silently discards the method's in-flight return
 /// value AND swallows any in-flight exception. Purely syntactic with a frame-aware
-/// envelope (nested `def` / lambda / `define_method` blocks are barriers; plain
-/// blocks and `proc { }` are not). Mirrors the reference's `ReturnInEnsureCollector`.
+/// envelope (nested `def` / lambda — also `self.lambda`, `Kernel.lambda`, and
+/// `send(:lambda, …)` / `__send__(:lambda, …)` with a literal name on any
+/// receiver — and `define_method` / `define_singleton_method` blocks with any
+/// receiver, also reflective literal names, are barriers; plain blocks and
+/// `proc { }` are not). Mirrors the reference's `ReturnInEnsureCollector`.
 pub const FLOW_RETURN_IN_ENSURE: &str = "flow.return-in-ensure";
 
 /// `suppression.unknown-rule` (v0.3.0): a `# rigor:disable[-file]` marker names a

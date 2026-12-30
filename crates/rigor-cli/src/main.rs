@@ -2345,12 +2345,40 @@ fn analyze_files_impl<P: PathText>(
     // dirs) ride apart from `signature_paths:` so the `conforms-to` scan can
     // tell them apart (issue #129); every rule reads both.
     let core_root = cfg.validate_core_root().ok().flatten();
-    let index = CoreIndex::for_project_overlays(
+    let resolution_clean = plugin_resolution.load_errors.is_empty()
+        && plugin_resolution.stderr.is_empty()
+        && plugin_resolution.activated.len()
+            == cfg.plugin_entries().iter().filter(|e| e.enabled).count();
+    // Whether the reference's RBS load set is provably the one the port
+    // models: no extra `libraries:`, no bundler/collection/includes surface,
+    // no `core_root`, a clean plugin resolution and exact signature paths.
+    // The `use` quarantine and its run-level row decline otherwise (a wildcard
+    // namespace a library the port does not load would resolve upstream must
+    // never be quarantined here).
+    let rbs_env_exact = ref_has_files
+        && cfg.target_ruby_supported()
+        && cfg.pre_eval.is_empty()
+        && core_root.is_none()
+        && conformance_gate::lockfile_ok(root)
+        && !root.join("rbs_collection.lock.yaml").exists()
+        && cfg.collection_signature_dirs(root).is_empty()
+        && !["libraries", "bundler", "includes", "rbs_collection", "dependencies"]
+            .iter()
+            .any(|k| cfg.declares_key(k))
+        && !conformance_gate::bundle_sources_present(root, std::env::var_os("HOME").as_deref())
+        && resolution_clean
+        && cfg.explicit_signature_paths().is_none_or(|entries| {
+            entries
+                .iter()
+                .all(|e| conformance_gate::signature_entry_ok(e, cfg.config_base_dir()))
+        });
+    let index = CoreIndex::for_project_overlays_gated(
         &configured_plugins,
         &overlay_plugins,
         &cfg.signature_dirs(),
         &cfg.dependency_signature_dirs(root),
         core_root.as_deref(),
+        rbs_env_exact,
     );
     let t_index = std::time::Instant::now();
     // Each entry: a [`Finding`] (input-order key, path, line, column, diagnostic).
@@ -3192,6 +3220,30 @@ fn analyze_files_impl<P: PathText>(
         ));
     }
 
+    // Upstream #3837/#3860 — one run-level `rbs.coverage.quarantined-signature`
+    // row, emitted at the pin only when `signature_paths:` is declared and
+    // non-empty (`project_signature_paths?`) and the RBS environment is
+    // provably exact. Positioned before `definition-build-failed` and the
+    // `conforms-to` rows, matching the reference's row order.
+    if verb == "check"
+        && rbs_env_exact
+        && cfg
+            .explicit_signature_paths()
+            .is_some_and(|entries| !entries.is_empty())
+    {
+        if let Some(row) = cfg.config_display_path().and_then(|display| {
+            quarantined_signature_row(
+                &index,
+                display,
+                profile,
+                &user_overrides,
+                &bleeding_overrides,
+            )
+        }) {
+            findings.push(row);
+        }
+    }
+
     // Issue #287 — one post-analysis `rbs.coverage.definition-build-failed`
     // row. The row is emitted only when the exact demanded set is provable:
     // every port-known failure must be one the index reconstructed exactly,
@@ -3220,10 +3272,6 @@ fn analyze_files_impl<P: PathText>(
                 Some(false) => {}
             }
         }
-        let resolution_clean = plugin_resolution.load_errors.is_empty()
-            && plugin_resolution.stderr.is_empty()
-            && plugin_resolution.activated.len()
-                == cfg.plugin_entries().iter().filter(|e| e.enabled).count();
         let environment_exact = ref_has_files
             && !incomplete_discovery
             && !definition_stage_panicked
@@ -3509,6 +3557,80 @@ fn definition_build_advice(
                 .to_string()
         }
     }
+}
+
+/// Upstream #3837/#3860: build the one run-level
+/// `rbs.coverage.quarantined-signature` row at the pin's **v0.4.9** text (the
+/// pin bump flips it to #3860's text and the auto-discovered-`sig/` gate).
+/// Declines when the quarantine list is empty or not provably complete (an
+/// unreadable signature file, a NUL byte, or `resolve-type-names`). The
+/// severity honours `severity_overrides:` and the
+/// `reject-unparseable-signatures` bleeding-edge feature; `disable:` does not
+/// reach a run-level row.
+fn quarantined_signature_row(
+    index: &CoreIndex,
+    config_display_path: String,
+    profile: severity::Profile,
+    user_overrides: &[(String, severity::ResolvedSeverity)],
+    bleeding_overrides: &[(&str, severity::ResolvedSeverity)],
+) -> Option<Finding> {
+    const RULE: &str = "rbs.coverage.quarantined-signature";
+    let quarantined = index.quarantined_signatures();
+    if quarantined.is_empty() || index.quarantine_incomplete() {
+        return None;
+    }
+    let sample_size = 5;
+    let sample: Vec<String> = quarantined
+        .iter()
+        .take(sample_size)
+        .map(|entry| definition_file_label(entry.path))
+        .collect();
+    let suffix = if quarantined.len() > sample_size {
+        format!(", and {} more", quarantined.len() - sample_size)
+    } else {
+        String::new()
+    };
+    let message = format!(
+        "{} RBS file(s) under `signature_paths:` were SKIPPED (unparseable, or duplicated \
+         against bundled RBS): {}{}. The rest of your RBS environment still loaded, but the \
+         types those files declare are absent — calls into them read `Dynamic[top]`, so this \
+         run is quieter than it should be, not cleaner. Fix the parse error(s) or remove the \
+         conflicting declaration(s) (`rbs validate`) to restore that coverage.",
+        quarantined.len(),
+        sample.join(", "),
+        suffix
+    );
+    let resolved = severity::resolve(
+        RULE,
+        severity::ResolvedSeverity::Warning,
+        profile,
+        user_overrides,
+        bleeding_overrides,
+        RULE,
+        None,
+    );
+    let severity = match resolved {
+        severity::ResolvedSeverity::Off => return None,
+        severity::ResolvedSeverity::Error => rigor_rules::Severity::Error,
+        severity::ResolvedSeverity::Warning => rigor_rules::Severity::Warning,
+        severity::ResolvedSeverity::Info => rigor_rules::Severity::Info,
+    };
+    Some(Finding::run_level(
+        usize::MAX,
+        config_display_path,
+        Diagnostic {
+            rule_id: RULE,
+            start_offset: 0,
+            end_offset: 0,
+            message,
+            severity,
+            source_family: "builtin",
+            receiver_type: None,
+            receiver_classes: None,
+            method_name: None,
+            project_definition_site: None,
+        },
+    ))
 }
 
 /// Build the one run-level `rbs.coverage.definition-build-failed` row. The
