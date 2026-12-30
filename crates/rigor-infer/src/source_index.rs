@@ -124,19 +124,28 @@ pub enum ConstLit {
     BareArray,
     /// The `Hash` twin of [`ConstLit::BareArray`].
     BareHash,
-    /// Upstream #540 (`fc3b8b42`) — a literal shape the FILE ITSELF mutates.
+    /// A bare or parameterized nominal carrier (`String`, `Array[Dynamic[top]]`)
+    /// produced by mutation widening (`census_unpinned_carrier` /
+    /// `census_mutated_type`). `args` are the carrier's type arguments.
+    Nominal { class: String, args: Vec<ConstLit> },
+    /// `Dynamic[top]` (`untyped`) — the gradual arm a widened literal carrier
+    /// takes as its type argument.
+    Untyped,
+    /// A normalized union of literal carriers (`arg | Dynamic[top]`), produced
+    /// by the mutation widen's union arms.
+    Union(Vec<ConstLit>),
+    /// Upstream #540 (`fc3b8b42`) — a `Type::Dynamic(inner)` wrapper around a
+    /// literal carrier.
     ///
     /// `LN_SUPPORTED = [true]` with a sibling method writing `LN_SUPPORTED[0] =
     /// false` is only as good as the file's own mutations: reads must not fold
     /// through a shape the program has already outgrown. The reference wraps
-    /// such an accumulator entry in `Type::Combinator.dynamic(literal)`; the
-    /// port carries the wrapper on the harvested VALUE and
-    /// `Typer::intern_const_lit` turns it into `Type::Dynamic(inner)`, so a read
-    /// stays honest (the class is still there for dispatch) without licensing
-    /// any negative rule.
-    ///
-    /// Same-file scope only, and never nested: an entry is wrapped at most once,
-    /// mirroring the reference's `next if existing.is_a?(Type::Dynamic)`.
+    /// such an accumulator entry in `Type::Combinator.dynamic(...)`; the port
+    /// carries the wrapper on the harvested VALUE and `Typer::intern_const_lit`
+    /// turns it into `Type::Dynamic(inner)`. The wrapper can be nested (a
+    /// per-element widen wraps only the reached element, and a whole-name widen
+    /// floors a tuple to `Dynamic[Array[untyped]]`) and is never applied twice
+    /// to the same carrier (`changed` returns nil when equal).
     Widened(Box<ConstLit>),
 }
 
@@ -365,11 +374,12 @@ pub(crate) struct HarvestedConstWrite {
     /// accumulator unions `type_of` over each rvalue, so the typed rung
     /// needs all of them where the literal harvest took only the first.
     values: Vec<NodeId>,
-    /// rigor-rs#910: whether this file's mutation census
-    /// ([`mutated_constant_names`]) names the qualified constant — the
-    /// `widen_mutated_constants` Dynamic wrap the typed rung applies to the
-    /// unioned answer (`X = Object.new; X << 1` is silent in the oracle).
-    mutated: bool,
+    /// rigor-rs#910: this file's mutation census
+    /// ([`constant_mutations`]) for the qualified constant — the
+    /// `widen_mutated_constants` whole-name floor and element paths the typed
+    /// rung applies to the unioned answer (`X = Object.new; X << 1` is silent
+    /// in the oracle; `S[0] << "b"` widens only element 0).
+    mutation: ConstMutationInfo,
     writes: usize,
 }
 
@@ -378,14 +388,14 @@ pub(crate) struct HarvestedConstWrite {
 /// reference unions `body_scope.type_of` over each), the write's defining
 /// namespace chain (the consult is lexical, like C5's), the assigning
 /// [`FileKey`] (the reference's `in_source_constants` table is rebuilt per
-/// file), and the file's own mutation-census flag.
+/// file), and the file's own mutation census (whole-name and per-element).
 #[derive(Clone)]
 pub(crate) struct TypedConstWrite {
     pub qualified: String,
     pub namespace: Vec<String>,
     pub file: FileKey,
     pub values: Vec<NodeId>,
-    pub mutated: bool,
+    pub mutation: ConstMutationInfo,
 }
 
 /// One project `def` site whose interprocedural literal-tail return may fold,
@@ -499,6 +509,10 @@ pub struct Harvest {
     /// call-introduced names ⇒ [`SourceIndex::singleton_methods`]
     /// (rigor-rs#666).
     singleton_methods: HashMap<String, HashSet<String>>,
+    /// Pass 1d: named `module_function :m` copies ⇒
+    /// [`SourceIndex::module_function_singletons`]. The reference writes
+    /// these only to its singleton def-node table, not `discovered_methods`.
+    module_function_singletons: HashMap<String, HashSet<String>>,
     /// Pass 1d: EVERY method name this file defines in any `def` form —
     /// instance, `def self.x`, and receiver-bearing `def obj.x` — flattened
     /// with no owner. ⇒ `defined_method_names`.
@@ -865,6 +879,12 @@ pub struct SourceIndex {
     /// on the oracle. Read by
     /// [`Self::singleton_def_may_be_declared`] (rigor-rs#666).
     pub(crate) singleton_methods: HashMap<String, HashSet<String>>,
+    /// Named `module_function :m` copies the reference's
+    /// `record_module_function_names` writes to `discovered_singleton_def_nodes`
+    /// alone (not `discovered_methods`). A project `sig/`-declared class's
+    /// sidecar owns such a method (`project_sidecar_owns_method?`), while a
+    /// core class keeps firing (rigor-rs#186).
+    pub(crate) module_function_singletons: HashMap<String, HashSet<String>>,
     /// The per-file def-attribution overlay, index-aligned with the `files`
     /// order [`Self::merge`] receives (and `asts` order for
     /// [`Self::build_project`]). The rules pass the analyzed file's position

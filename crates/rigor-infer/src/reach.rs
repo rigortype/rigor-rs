@@ -77,6 +77,28 @@ impl<'i> Typer<'i> {
         self.expr_reach(ast, arg, &mut Vec::new())
     }
 
+    /// The reach of a `case` subject: the ordinary reach analysis, except a
+    /// bare local skips every guard event (the `case` guard narrows the
+    /// value but does not change what can reach it) and a subject write
+    /// reads the reach of its stored value.
+    pub(crate) fn case_subject_reach(&self, ast: &LoweredAst, subject: NodeId) -> Reach {
+        match ast.get(subject) {
+            Node::LocalVariableRead { name, span, .. } => self
+                .local_reach_uncached(
+                    ast,
+                    name,
+                    *span,
+                    &mut vec![format!("{name}@{}", span.0)],
+                    false,
+                    true,
+                )
+                .0,
+            Node::LocalVariableWrite { value, .. }
+            | Node::InstanceVariableWrite { value, .. } => self.arg_reach(ast, *value),
+            _ => self.arg_reach(ast, subject),
+        }
+    }
+
     /// The VALUE side of [`Typer::arg_reach`]: what the reference's type for
     /// the value of expression `id` can hold. A branching value (`c ? "x" : s`,
     /// `s || "x"`, an `if`/`case` used as a value) is the join of its arms — the
@@ -596,6 +618,7 @@ impl<'i> Typer<'i> {
         use_span: rigor_parse::Span,
         seen: &mut Vec<String>,
         skip_class_guards: bool,
+        skip_all_guards: bool,
     ) -> (Reach, Option<Scalar>) {
         let contains = |s: rigor_parse::Span, i: rigor_parse::Span| s.0 <= i.0 && i.1 <= s.1;
         // Every scan below that reads only the syntax tree comes from the
@@ -810,7 +833,8 @@ impl<'i> Typer<'i> {
                         return (Reach::OPAQUE, None);
                     }
                 }
-                LocalEvent::ExactGuard if skip_class_guards => {}
+                LocalEvent::ExactGuard if skip_class_guards || skip_all_guards => {}
+                LocalEvent::Guard if skip_all_guards => {}
                 LocalEvent::ExactGuard | LocalEvent::Guard => return (Reach::OPAQUE, None),
             }
         }
