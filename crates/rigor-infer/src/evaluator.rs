@@ -844,6 +844,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.defer(node, DeferredKind::WriteProvenance);
                 let (rhs, post_rhs) = self.evaluate(value, scope);
                 let mut next = post_rhs.with_local(&name, rhs);
+                let optimistic = crate::optimistic_origin::resolve(
+                    self.ast,
+                    value,
+                    &post_rhs,
+                    self.typer,
+                    self.interner,
+                );
+                if optimistic.is_some() {
+                    let miss = crate::optimistic_origin::miss_answer(
+                        self.ast,
+                        value,
+                        &post_rhs,
+                        self.typer,
+                        self.interner,
+                    );
+                    next = next.with_optimistic_local(&name, optimistic, miss);
+                }
                 // `with_local` intentionally drops the name's poison mark: a
                 // fresh exact write can re-establish exact evidence. Keep or
                 // re-add the mark only when the RHS depended on a poisoned
@@ -1078,6 +1095,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT => {
                 self.defer(node, DeferredKind::WriteProvenance);
                 let (rhs, post_rhs) = self.evaluate(value, scope);
+                let marks = crate::optimistic_origin::destructuring_marks_for(
+                    self.ast,
+                    &targets,
+                    value,
+                    &post_rhs,
+                    self.typer,
+                    self.interner,
+                );
+                let (miss, _) = crate::optimistic_origin::destructuring_slot_mark(
+                    self.ast,
+                    value,
+                    &marks,
+                    &post_rhs,
+                    self.typer,
+                    self.interner,
+                );
                 let mut post = post_rhs;
                 for &target_expr in &target_exprs {
                     post = self.evaluate(target_expr, &post).1;
@@ -1096,6 +1129,27 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         });
                         if let Some(class) = collection_class {
                             post = post.with_collection_class(&name, class);
+                        }
+                    }
+                }
+                if !matches!(marks, crate::optimistic_origin::DestructuringMarks::None) {
+                    for name in crate::optimistic_origin::target_names(&targets) {
+                        let cause = match &marks {
+                            crate::optimistic_origin::DestructuringMarks::Whole(cause) => {
+                                Some(*cause)
+                            }
+                            crate::optimistic_origin::DestructuringMarks::Slots(slots) => {
+                                slots.get(&name).copied()
+                            }
+                            crate::optimistic_origin::DestructuringMarks::None => None,
+                        };
+                        let Some(cause) = cause else {
+                            continue;
+                        };
+                        if name.starts_with('@') {
+                            post = post.with_optimistic_ivar(&name, Some(cause), miss);
+                        } else {
+                            post = post.with_optimistic_local(&name, Some(cause), miss);
                         }
                     }
                 }
@@ -1210,7 +1264,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.defer(node, DeferredKind::NonLocalWrites);
                 self.defer(node, DeferredKind::WriteProvenance);
                 let (rhs, post_rhs) = self.evaluate(value, scope);
-                (rhs, post_rhs.with_ivar(&name, rhs))
+                let mut next = post_rhs.with_ivar(&name, rhs);
+                let optimistic = crate::optimistic_origin::resolve(
+                    self.ast,
+                    value,
+                    &post_rhs,
+                    self.typer,
+                    self.interner,
+                );
+                if optimistic.is_some() {
+                    let miss = crate::optimistic_origin::miss_answer(
+                        self.ast,
+                        value,
+                        &post_rhs,
+                        self.typer,
+                        self.interner,
+                    );
+                    next = next.with_optimistic_ivar(&name, optimistic, miss);
+                }
+                (rhs, next)
             }
             // `eval_cvar_write` / `eval_global_write`
             // (statement_evaluator.rb:1559/:1566): the plain write's binding

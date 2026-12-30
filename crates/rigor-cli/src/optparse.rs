@@ -418,11 +418,6 @@ impl OptParser {
 
     /// `parser.order!(argv)` — stops at the first positional regardless of
     /// `POSIXLY_CORRECT` (reference `rigor help`'s `parse_help_options`).
-    pub fn parse_order(&self, argv: &[String]) -> Parsed {
-        let args: Vec<CliText> = argv.iter().map(|s| CliText::from_string(s.clone())).collect();
-        self.parse_order_cli(&args)
-    }
-
     pub fn parse_order_cli(&self, argv: &[CliText]) -> Parsed {
         self.parse_mode(argv, true)
     }

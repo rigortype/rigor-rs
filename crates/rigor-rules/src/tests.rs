@@ -13899,6 +13899,319 @@ W.one.tap { |v| v.nope }
     );
 }
 
+/// rigor-rs#1410: a literal `send` / `__send__` / `public_send` with a
+/// Symbol selector dispatches to the named method; when the receiver's
+/// project defines `send` (own or inherited from an included module) the
+/// call is that project `send` body instead (`GenuineSend` / `own_send_type`).
+/// Every tuple below is oracle-measured at pin `v0.4.9`.
+#[test]
+fn literal_send_project_definition_inherited_from_module_1410() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect()
+    };
+    let always_truthy = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let possible_nil = |line, col| {
+        (
+            CALL_POSSIBLE_NIL_RECEIVER,
+            (line, col),
+            Severity::Error,
+            "possible nil receiver: `succ' is undefined on NilClass".to_string(),
+        )
+    };
+    let undefined = |line, col, name: &str, recv: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            (line, col),
+            Severity::Error,
+            format!("undefined method `{name}' for {recv}"),
+        )
+    };
+
+    // The issue row: `send` inherited from an included module returns its
+    // second argument (`0`), so the ternary condition folds truthy.
+    let issue = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(issue), vec![always_truthy(3, 5)]);
+
+    // The issue's coverage-gap mention and the same result used directly.
+    let upcase = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+Ml.new.send(:hello, 0).upcase\n";
+    assert_eq!(rows(upcase), vec![undefined(3, 24, "upcase", "0")]);
+
+    // Upstream #3254's neighbouring rule: a class's own `send` is not read
+    // as a literal send.
+    let own_send = b"class Mailer\n  def send(name, n) = n\n  def hello(n) = \"s\"\nend\n\
+Mailer.new.send(:hello, 0).upcase\n";
+    assert_eq!(rows(own_send), vec![undefined(5, 28, "upcase", "0")]);
+    let own_send_cond = b"class Mailer\n  def send(name, n) = n\nend\n\
+y = Mailer.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(own_send_cond), vec![always_truthy(4, 5)]);
+
+    // `__send__` / `public_send` keep the reflective literal reading even
+    // when the receiver's module defines `send`.
+    let reflective = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+Ml.new.__send__(:hello, 0).upcase\n\
+Ml.new.public_send(:hello, 0).upcase\n";
+    assert!(rows(reflective).is_empty());
+    for method in ["__send__", "public_send"] {
+        let src = format!(
+            "module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+y = Ml.new.{method}(:hello, 0) ? 1 : nil\n\
+y.succ\n"
+        );
+        assert_eq!(rows(src.as_bytes()), vec![always_truthy(3, 5)], "{method}");
+    }
+
+    // A non-literal first argument does not take the literal-send reading.
+    let nonliteral = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+def n = :hello\n\
+y = Ml.new.send(n, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(nonliteral), vec![possible_nil(5, 3)]);
+
+    // A receiver whose class has no project `send` still dispatches the
+    // literal selector to `:hello` (`"s"` is truthy).
+    let no_send = b"class Ml; def hello(n) = \"s\"; end\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(no_send), vec![always_truthy(2, 5)]);
+
+    // Must-still-fire: a real undefined method on the result still fires.
+    let must_fire = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.nope\n";
+    assert_eq!(rows(must_fire), vec![undefined(4, 3, "nope", "1"), always_truthy(3, 5)]);
+    let missing_target = b"module SendM; def send(n, x) = x; end\n\
+class Ml; include SendM; def hello(n) = \"s\"; end\n\
+Ml.new.send(:nope, 0).upcase\n";
+    assert_eq!(rows(missing_target), vec![undefined(3, 23, "upcase", "0")]);
+}
+
+/// rigor-rs#1410 review round 1: `GenuineSend.project_definer` is an
+/// existence read over project ancestors in Ruby MRO (`prepend` ahead of the
+/// class, include order, extended modules and singleton prepends), and a
+/// project class/module constant receiver is a `Singleton` carrier. Every
+/// tuple below is oracle-measured at pin `v0.4.9`.
+#[test]
+fn literal_send_project_definer_mro_and_singleton_1410() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect()
+    };
+    let always_truthy = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let always_falsey = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always falsey (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let possible_nil = |line, col| {
+        (
+            CALL_POSSIBLE_NIL_RECEIVER,
+            (line, col),
+            Severity::Error,
+            "possible nil receiver: `succ' is undefined on NilClass".to_string(),
+        )
+    };
+    let undefined = |line, col, name: &str, recv: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            (line, col),
+            Severity::Error,
+            format!("undefined method `{name}' for {recv}"),
+        )
+    };
+
+    // `prepend` wins over the class's own `send`; the typing read declines
+    // (prepend wedge) and the ordinary path stays possible-nil like master.
+    let prepend_over_own = b"module P; def send(n, x) = nil; end\n\
+class C; prepend P; def send(n, x) = \"s\"; def hello(n) = \"s\"; end\n\
+y = C.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(prepend_over_own), vec![possible_nil(4, 3)]);
+
+    // Last `include` wins: the ordering is ambiguous to the typing read, so
+    // the literal-send rung falls back to master's silent path.
+    let include_order = b"module M1; def send(n, x) = nil; end\n\
+module M2; def send(n, x) = \"s\"; end\n\
+class C; include M1; include M2; def hello(n) = nil; end\n\
+C.new.send(:hello, 0).upcase\n";
+    assert!(rows(include_order).is_empty());
+
+    // Class's own `def self.send`, an extended module's `send`, and a
+    // module's own `def self.send` are all non-genuine on the class object.
+    let own_self_send = b"class C\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\nend\n\
+C.send(:hello, 0).upcase\n";
+    assert!(rows(own_self_send).is_empty());
+    let extend_send = b"module E; def send(n, x) = \"s\"; end\n\
+class C; extend E; def self.hello(n) = nil; end\n\
+C.send(:hello, 0).upcase\n";
+    assert!(rows(extend_send).is_empty());
+    let module_self_send = b"module M\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\nend\n\
+M.send(:hello, 0).upcase\n";
+    assert!(rows(module_self_send).is_empty());
+
+    let own_self_send_ternary = b"class C\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\nend\n\
+y = C.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(own_self_send_ternary), vec![always_truthy(5, 5)]);
+
+    // The nil-returning singleton bodies now resolve and fire like the
+    // reference, including the always-falsey ternary.
+    let own_self_send_nil = b"class C\n  def self.send(n, x) = nil\n  def self.hello(n) = \"s\"\nend\n\
+C.send(:hello, 0).upcase\n";
+    assert_eq!(rows(own_self_send_nil), vec![undefined(5, 19, "upcase", "nil")]);
+    let extend_send_nil = b"module E; def send(n, x) = nil; end\n\
+class C; extend E; def self.hello(n) = \"s\"; end\n\
+C.send(:hello, 0).upcase\n";
+    assert_eq!(rows(extend_send_nil), vec![undefined(3, 19, "upcase", "nil")]);
+    let extend_send_nil_ternary = b"module E; def send(n, x) = nil; end\n\
+class C; extend E; def self.hello(n) = \"s\"; end\n\
+y = C.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(
+        rows(extend_send_nil_ternary),
+        vec![undefined(4, 3, "succ", "nil"), always_falsey(3, 5)]
+    );
+
+    // `prepend P` (nil) ahead of `include I` ("s"): P wins, falsey ternary.
+    let prepend_include = b"module P; def send(n, x) = nil; end\n\
+module I; def send(n, x) = \"s\"; end\n\
+class C; prepend P; include I; def hello(n) = \"s\"; end\n\
+y = C.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(
+        rows(prepend_include),
+        vec![undefined(5, 3, "succ", "nil"), always_falsey(4, 5)]
+    );
+
+    // Singleton-side prepend and `extend` on a module, plus the
+    // `define_method(:send)` macro control (not a project `def`).
+    let singleton_prepend = b"module P; def send(n, x) = nil; end\n\
+class C\n  class << self\n    prepend P\n  end\n  def self.hello(n) = \"s\"\nend\n\
+C.send(:hello, 0).upcase\n";
+    assert_eq!(
+        rows(singleton_prepend),
+        vec![undefined(8, 19, "upcase", "nil")]
+    );
+    let module_extend = b"module E; def send(n, x) = nil; end\n\
+module M; extend E; def self.hello(n) = \"s\"; end\n\
+M.send(:hello, 0).upcase\n";
+    assert_eq!(rows(module_extend), vec![undefined(3, 19, "upcase", "nil")]);
+    let define_method = b"class Ml\n  define_method(:send) { |n, x| x }\n  def hello(n) = \"s\"\nend\n\
+y = Ml.new.send(:hello, 0) ? 1 : nil\n\
+y.succ\n";
+    assert_eq!(rows(define_method), vec![always_truthy(5, 5)]);
+}
+
+/// rigor-rs#1444: an explicit `self.send` receiver is `SelfNode` in the
+/// reference, typed to `scope.self_type` (`Nominal[enclosing]` in an instance
+/// method), so `GenuineSend.type?` sees the project `send` and the call is
+/// that body instead of the inner selector. Every tuple below is
+/// oracle-measured at pin `v0.4.9`.
+#[test]
+fn literal_send_explicit_self_receiver_1444() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, (usize, usize), Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect()
+    };
+    let always_truthy = |line, col| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            (line, col),
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)".to_string(),
+        )
+    };
+    let undefined = |line, col, name: &str, recv: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            (line, col),
+            Severity::Error,
+            format!("undefined method `{name}' for {recv}"),
+        )
+    };
+
+    // Blocking rows: the class's own `send` and a superclass `send` return
+    // `"s"`, so the chained `upcase` stays silent rather than dispatching the
+    // inner `:hello` (which returns nil).
+    let own_send = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = nil\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert!(rows(own_send).is_empty());
+    let superclass_send = b"class P; def send(n, x) = \"s\"; end\n\
+class C < P\n  def hello(n) = nil\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert!(rows(superclass_send).is_empty());
+
+    // Convergence rows: the own `send` body's nil return now fires on the
+    // chain, and the ternary condition takes the project `send`'s truthiness.
+    let own_send_nil = b"class C\n  def send(n, x) = nil\n  def hello(n) = \"s\"\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(rows(own_send_nil), vec![undefined(5, 26, "upcase", "nil")]);
+    let own_send_ternary = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = nil\n  def run\n    y = self.send(:hello, 0) ? 1 : nil\n    y.succ\n  end\nend\n";
+    assert_eq!(rows(own_send_ternary), vec![always_truthy(5, 9)]);
+    let include_send_ternary = b"module M; def send(n, x) = \"s\"; end\n\
+class C\n  include M\n  def hello(n) = nil\n  def run\n    y = self.send(:hello, 0) ? 1 : nil\n    y.succ\n  end\nend\n";
+    assert_eq!(rows(include_send_ternary), vec![always_truthy(6, 9)]);
+
+    // Singleton `self` resolves to `Singleton[enclosing]`: the reference's
+    // `own_send_type` declines the non-Nominal carrier and falls to ordinary
+    // dispatch, which still sees the project singleton `send`.
+    let singleton_send = b"class C\n  def self.send(n, x) = \"s\"\n  def self.hello(n) = nil\n  def self.run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert!(rows(singleton_send).is_empty());
+    let singleton_send_nil = b"class C\n  def self.send(n, x) = nil\n  def self.hello(n) = \"s\"\n  def self.run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(
+        rows(singleton_send_nil),
+        vec![undefined(5, 26, "upcase", "nil")]
+    );
+
+    // Must-still-fire controls: the project `send` result is still checked,
+    // a genuine `Kernel#send` still dispatches the inner selector, and
+    // `__send__` / `public_send` keep the reflective reading.
+    let must_fire = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = \"s\"\n  def run\n    self.send(:hello, 0).nope\n  end\nend\n";
+    assert_eq!(rows(must_fire), vec![undefined(5, 26, "nope", "\"s\"")]);
+    let param_bound = b"class C\n  def send(n, x) = x\n  def hello(n) = \"s\"\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(rows(param_bound), vec![undefined(5, 26, "upcase", "0")]);
+    let genuine = b"class C\n  def hello(n) = nil\n  def run\n    self.send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(rows(genuine), vec![undefined(4, 26, "upcase", "nil")]);
+    let reflective = b"class C\n  def send(n, x) = \"s\"\n  def hello(n) = nil\n  def run\n    self.__send__(:hello, 0).upcase\n    self.public_send(:hello, 0).upcase\n  end\nend\n";
+    assert_eq!(
+        rows(reflective),
+        vec![
+            undefined(5, 30, "upcase", "nil"),
+            undefined(6, 33, "upcase", "nil")
+        ]
+    );
+}
+
 /// Issue #1413 — the 13 rows the upstream #3347 decline still reported on
 /// v0.4.9, measured on the pin. Twelve are silent on both engines (exit 0);
 /// row 7 reports the reference's one diagnostic on the unfloored `else` arm
@@ -14289,4 +14602,148 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
     assert_eq!(rows[0].0, CALL_UNDEFINED_METHOD);
     assert_eq!(rows[0].2, Severity::Error);
     assert_eq!(rows[0].3, "undefined method `nope' for 1 | 2");
+}
+
+// -- issue #1468: optimistic-origin certainty gate ---------------------
+//
+// The reporting reader declines `flow.always-truthy-condition` on any
+// optimistic doubt (`:any_doubt`). The rows below were probed fresh-dir against
+// the v0.4.9 and v0.5.1 references with `Array(1).first` as the carrier: both
+// references are silent on the direct rows, and v0.5.1 retracts the control-
+// flow forms v0.4.9 still warns on. The proven-value controls must still fire.
+
+#[test]
+fn always_truthy_optimistic_direct_carrier_is_silent() {
+    let rows: &[&[u8]] = &[
+        b"def m\n  v = Array(1).first\n  return :miss unless v\n  :hit\nend\n",
+        b"def m\n  v = Array(1).first\n  if v\n    :hit\n  end\nend\n",
+        b"def m\n  v = Array(1).first\n  return :miss if !v.nil?\n  :hit\nend\n",
+        b"def m\n  xs = Array(1)\n  v = xs[0]\n  return :miss if !v.nil?\n  :hit\nend\n",
+    ];
+    for src in rows {
+        assert!(
+            always_truthy(src).is_empty(),
+            "optimistic carrier must be silent: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+#[test]
+fn always_truthy_optimistic_control_flow_forms_are_retracted() {
+    let rows: &[&[u8]] = &[
+        b"def m(k)\n  v = begin; Array(1).first; end\n  return :miss unless v\n  :hit\nend\n",
+        b"def m(k)\n  v = [Array(1).first, 2][0]\n  return :miss unless v\n  :hit\nend\n",
+        b"def m(k)\n  h = { v: Array(1).first }\n  v = h[:v]\n  return :miss unless v\n  :hit\nend\n",
+        b"def m(k)\n  v = Array(1).first.itself\n  return :miss unless v\n  :hit\nend\n",
+    ];
+    for src in rows {
+        assert!(
+            always_truthy(src).is_empty(),
+            "v0.5.1 retracted form must be silent: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+#[test]
+fn always_truthy_proven_controls_still_fire() {
+    let cases: &[(&[u8], (usize, usize), &str)] = &[
+        (
+            b"def m\n  v = 1\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+        (
+            b"def m\n  v = 1\n  if v\n    :hit\n  end\nend\n",
+            (3, 6),
+            "always truthy",
+        ),
+        (
+            b"def m\n  v = 1\n  return :miss if !v.nil?\n  :hit\nend\n",
+            (3, 19),
+            "always truthy",
+        ),
+        (
+            b"def m\n  v = \"s\"\n  return :miss if !v.nil?\n  :hit\nend\n",
+            (3, 19),
+            "always truthy",
+        ),
+        (
+            b"def m(c)\n  v = c ? 1 : \"s\"\n  return :miss if !v.nil?\n  :hit\nend\n",
+            (3, 19),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  v = begin; 1; end\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  v = [1, 2][0]\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  h = { v: 1 }\n  v = h[:v]\n  return :miss unless v\n  :hit\nend\n",
+            (4, 23),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  v = 1.itself\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+    ];
+    for (src, position, word) in cases {
+        let diags = always_truthy(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "proven control must fire: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(line_col(src, diags[0].start_offset), *position);
+        assert!(diags[0].message.contains(word), "{}", diags[0].message);
+    }
+}
+
+#[test]
+fn always_truthy_pinned_unchanged_stores_keep_the_reference_verdict() {
+    // v0.5.1 leaves global stores, compound `||=` and method returns as
+    // leaks (`L` in the truthy column): the slice does not mark them, so the
+    // proven-value warning stays, matching both references.
+    let warning_rows: &[(&[u8], (usize, usize))] = &[
+        (
+            b"def m\n  $g = Array(1).first\n  v = $g\n  return :miss unless v\n  :hit\nend\n",
+            (4, 23),
+        ),
+        (
+            b"def m\n  v = nil\n  v ||= Array(1).first\n  return :miss unless v\n  :hit\nend\n",
+            (4, 23),
+        ),
+    ];
+    for (src, position) in warning_rows {
+        let diags = always_truthy(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "pinned leak must keep firing: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(line_col(src, diags[0].start_offset), *position);
+    }
+    // Class and module bodies are arm K: their value is not a marked local,
+    // and both references stay silent.
+    let silent_rows: &[&[u8]] = &[
+        b"class C\n  Array(1).first\nend\ndef m\n  v = C\n  return :miss unless v\n  :hit\nend\n",
+        b"module M\n  Array(1).first\nend\ndef m\n  v = M\n  return :miss unless v\n  :hit\nend\n",
+    ];
+    for src in silent_rows {
+        assert!(
+            always_truthy(src).is_empty(),
+            "pinned class/module row must stay silent: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
 }
