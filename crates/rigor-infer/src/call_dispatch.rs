@@ -617,7 +617,7 @@ impl<'i> Typer<'i> {
         // (RBS) class wins its core ClassId; a source-only class gets a
         // source-range ClassId from the SourceIndex.
         if method == "new" {
-            if let Some(ty) = self.type_dot_new(ast, receiver, args, env, interner) {
+            if let Some(ty) = self.type_dot_new(ast, receiver, args, env, interner, false) {
                 return ty;
             }
             // Not a typeable `.new` (metaclass constructor / unknown constant /

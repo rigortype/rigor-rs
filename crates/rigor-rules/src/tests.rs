@@ -14765,3 +14765,143 @@ fn failed_superclass_return_nil_question_1400() {
     assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
     assert_eq!(diags[0].message, "undefined method `zork' for false");
 }
+
+/// rigor-rs#1400 round-1 review counterexamples: invalid-Ruby `Date.new`
+/// String/arity shapes decline to `Nominal[Date]` (no invented always-truthy
+/// row; the port's pre-existing argument-type-mismatch/wrong-arity gap is
+/// disclosed), and `ruby_regexp_valid` rejects `{m,n}` with m > n and the
+/// `\k`/`\g` backreference family so those patterns fall back to
+/// `Nominal[Regexp]` and witness like the reference.
+#[test]
+fn date_and_regexp_validator_counterexamples_1400() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, usize, usize, Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| {
+                let (line, col) = line_col(src, d.start_offset);
+                (d.rule_id, line, col, d.severity, d.message)
+            })
+            .collect()
+    };
+    // Invalid-Ruby Date shapes: no ATC on the condition, and the `.zork`
+    // rows still witness the Nominal Date.
+    for src in [
+        &b"y = Date.new(\"2020-01-01\") ? 1 : nil; y.succ\n"[..],
+        b"y = Date.new(2020, \"1\", 1) ? 1 : nil; y.succ\n",
+        b"y = Date.new(2020, 1, 1, 1, 1) ? 1 : nil; y.succ\n",
+    ] {
+        let diags = rows(src);
+        assert!(
+            diags
+                .iter()
+                .all(|(rule, ..)| *rule != FLOW_ALWAYS_TRUTHY_CONDITION
+                    && *rule != CALL_POSSIBLE_NIL_RECEIVER),
+            "no invented condition diagnostic for {}: got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let date_zork = b"Date.new(\"2020-01-01\").zork\n";
+    assert_eq!(
+        rows(date_zork),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            24,
+            Severity::Error,
+            "undefined method `zork' for Date".to_string()
+        )]
+    );
+    let date_month_zork = b"Date.new(2020, \"1\", 1).zork\n";
+    assert_eq!(
+        rows(date_month_zork),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            24,
+            Severity::Error,
+            "undefined method `zork' for Date".to_string()
+        )]
+    );
+
+    // Invalid regexp patterns: silent in condition, Nominal[Regexp] readers
+    // witness (and valid quantifier controls still fold).
+    for src in [
+        &b"y = Regexp.new(\"a{2,1}\") ? 1 : nil; y.succ\n"[..],
+        b"y = Regexp.new(\"(?<x>a)\\\\k<y>\") ? 1 : nil; y.succ\n",
+        b"y = Regexp.new(\"(?<x>a)\\\\g<y>\") ? 1 : nil; y.succ\n",
+    ] {
+        assert!(
+            rows(src).is_empty(),
+            "expected silent condition for {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    for (src, col, msg) in [
+        (
+            &b"Regexp.new(\"a{2,1}\").zork\n"[..],
+            22usize,
+            "undefined method `zork' for Regexp",
+        ),
+        (
+            b"Regexp.new(\"a{2,1}\").source.zork\n",
+            29,
+            "undefined method `zork' for String",
+        ),
+        (
+            b"Regexp.new(\"(?<x>a)\\\\k<y>\").source.zork\n",
+            36,
+            "undefined method `zork' for String",
+        ),
+    ] {
+        assert_eq!(
+            rows(src),
+            vec![(
+                CALL_UNDEFINED_METHOD,
+                1,
+                col,
+                Severity::Error,
+                msg.to_string()
+            )],
+            "row: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    for (src, msg) in [
+        (
+            &b"Regexp.new(\"a{2}\").source.zork\n"[..],
+            "undefined method `zork' for \"a{2}\"",
+        ),
+        (
+            b"Regexp.new(\"a{2,}\").source.zork\n",
+            "undefined method `zork' for \"a{2,}\"",
+        ),
+    ] {
+        assert_eq!(rows(src)[0].4, msg, "valid quantifier control");
+    }
+
+    // An Integer option outside C int range raises in Ruby and declines.
+    assert!(rows(b"y = Regexp.new(\"a\", 2147483648) ? 1 : nil; y.succ\n").is_empty());
+    assert_eq!(
+        rows(b"Regexp.new(\"a\", 2147483648).options.zork\n"),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            37,
+            Severity::Error,
+            "undefined method `zork' for Integer".to_string()
+        )]
+    );
+
+    // A block-bearing Set.new keeps the plain Nominal[Set] mint.
+    assert!(rows(b"y = Set.new([1,2]) { |o| o.to_s } ? 1 : nil; y.succ\n").is_empty());
+    assert_eq!(
+        rows(b"Set.new([1,2]) { |o| o.to_s }.zork\n"),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            31,
+            Severity::Error,
+            "undefined method `zork' for Set".to_string()
+        )]
+    );
+}

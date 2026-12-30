@@ -109,9 +109,19 @@ pub(crate) fn shape_key_to_scalar(k: &ShapeKey) -> Option<Scalar> {
 /// FIXEDENCODING|NOENCODING); a String is an option-letter list over `imx`;
 /// `true`/`false`/`nil` are 1/0/0; every other constant is truthy → 1.
 fn regexp_options(opt: &Scalar) -> Option<i64> {
+    // Ruby converts the Integer option through C `int`; out-of-i32 values
+    // raise `RangeError`, which the reference's `Regexp.new` rescue turns
+    // into a `Nominal[Regexp]` decline.
+    let in_c_int = |n: i64| {
+        if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&n) {
+            Some(n & 0x37)
+        } else {
+            None
+        }
+    };
     Some(match opt {
-        Scalar::Int(n) => n & 0x37,
-        Scalar::BigInt(d) => d.parse::<i64>().ok()? & 0x37,
+        Scalar::Int(n) => in_c_int(*n)?,
+        Scalar::BigInt(d) => in_c_int(d.parse::<i64>().ok()?)?,
         Scalar::Str(s) => {
             let mut bits = 0i64;
             for ch in s.chars() {
@@ -130,11 +140,16 @@ fn regexp_options(opt: &Scalar) -> Option<i64> {
     })
 }
 
-/// Whether `Regexp.new(pattern)` would compile `pattern` rather than raise
-/// `RegexpError`. Conservative for the exotic constructs: rejects unbalanced
-/// groups/classes, dangling escapes, a quantifier with no target, and the
-/// invalid group prefixes Ruby refuses (`(?P<…>`); accepts every ordinary
-/// pattern so a valid literal never falls back to a witnessing `Regexp`.
+/// Best-effort check whether `Regexp.new(pattern)` would compile `pattern`
+/// rather than raise `RegexpError`. Rejects unbalanced groups/classes,
+/// dangling escapes, a quantifier with no target, invalid `{m,n}` ranges
+/// (`m > n`), the invalid group prefixes Ruby refuses (`(?P<…>`), and the
+/// `\k`/`\g` named-backreference/subexpression family until capture names
+/// are tracked. It is deliberately approximate: some Ruby-valid constructs
+/// (e.g. the absent operator `(?~a)`, a group name with a space) decline to
+/// `Nominal[Regexp]`, and some exotic invalid shapes still pass — residual
+/// approximations disclosed in the PR body, mirroring the reference's
+/// `Regexp.new` rescue-to-Nominal behavior for the recognised cases.
 fn ruby_regexp_valid(src: &str) -> bool {
     let chars: Vec<char> = src.chars().collect();
     let len = chars.len();
@@ -150,6 +165,9 @@ fn ruby_regexp_valid(src: &str) -> bool {
                 if i + 1 >= len {
                     return false;
                 }
+                if matches!(chars[i + 1], 'k' | 'g') {
+                    return false;
+                }
                 i += 2;
                 continue;
             }
@@ -163,6 +181,9 @@ fn ruby_regexp_valid(src: &str) -> bool {
         match c {
             '\\' => {
                 if i + 1 >= len {
+                    return false;
+                }
+                if matches!(chars[i + 1], 'k' | 'g') {
                     return false;
                 }
                 i += 2;
@@ -284,22 +305,43 @@ fn ruby_regexp_valid(src: &str) -> bool {
             }
             '{' => {
                 let mut j = i + 1;
-                let start = j;
+                let min_start = j;
                 while j < len && chars[j].is_ascii_digit() {
                     j += 1;
                 }
-                if j > start {
-                    if j < len && chars[j] == ',' {
-                        j += 1;
-                        while j < len && chars[j].is_ascii_digit() {
-                            j += 1;
+                if j > min_start {
+                    let min: u64 = match chars[min_start..j]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                    {
+                        Ok(v) => v,
+                        Err(_) => return false,
+                    };
+                    let mut max: Option<u64> = None;
+                    let mut k = j;
+                    if k < len && chars[k] == ',' {
+                        k += 1;
+                        let max_start = k;
+                        while k < len && chars[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        if k > max_start {
+                            max = match chars[max_start..k]
+                                .iter()
+                                .collect::<String>()
+                                .parse()
+                            {
+                                Ok(v) => Some(v),
+                                Err(_) => return false,
+                            };
                         }
                     }
-                    if j < len && chars[j] == '}' {
-                        if expect_atom {
+                    if k < len && chars[k] == '}' {
+                        if max.is_some_and(|mx| min > mx) || expect_atom {
                             return false;
                         }
-                        i = j + 1;
+                        i = k + 1;
                         expect_atom = true;
                         continue;
                     }
@@ -317,22 +359,29 @@ fn ruby_regexp_valid(src: &str) -> bool {
 }
 
 /// A light plausibility check for the pinned `Date.new` / `DateTime.new`
-/// arguments the reference actually constructs (an invalid calendar date
-/// raises there and declines to `Nominal[Date]`). Accepts the common integer
-/// Y/M/D form only when the calendar date exists; other valid argument shapes
-/// (strings, offsets) decline to the nominal mint.
-fn plausible_date_constructor(scalars: &[Scalar]) -> bool {
-    let ints: Option<Vec<i64>> = scalars
+/// arguments the reference actually constructs (an invalid Ruby constructor
+/// raises and the reference rescues to `Nominal[Date]` / `Nominal[DateTime]`).
+/// Only all-Integer argument lists lift: a String in a calendar/time slot
+/// (`Date.new("2020-01-01")`, `Date.new(2020, "1", 1)`) raises `TypeError` in
+/// Ruby and must decline so the RBS tier reports its argument-type-mismatch
+/// and no always-truthy row is invented. `Date` accepts 1..=4 args and
+/// `DateTime` 1..=8; the Y/M/D calendar date must exist and `DateTime`'s
+/// hour/min/sec must be in range. Out-of-range normalized forms (e.g. Ruby
+/// accepting hour 24) decline too — coverage-loss direction, never an FP.
+fn plausible_date_constructor(class: &str, scalars: &[Scalar]) -> bool {
+    let max_arity = if class == "Date" { 4 } else { 8 };
+    if scalars.is_empty() || scalars.len() > max_arity {
+        return false;
+    }
+    let Some(ints) = scalars
         .iter()
         .map(|s| match s {
             Scalar::Int(n) => Some(*n),
             _ => None,
         })
-        .collect();
-    let Some(ints) = ints else {
-        // String-bearing Date.new forms are valid in Ruby; keep them lifted
-        // only when no integer calendar fields contradict them.
-        return scalars.iter().all(|s| matches!(s, Scalar::Int(_) | Scalar::Str(_)));
+        .collect::<Option<Vec<i64>>>()
+    else {
+        return false;
     };
     let Some(&year) = ints.first() else {
         return false;
@@ -354,7 +403,27 @@ fn plausible_date_constructor(scalars: &[Scalar]) -> bool {
         2 => 28,
         _ => return false,
     };
-    (1..=max_day).contains(&day)
+    if !(1..=max_day).contains(&day) {
+        return false;
+    }
+    if class == "DateTime" {
+        if let Some(&hour) = ints.get(3) {
+            if !(0..=23).contains(&hour) {
+                return false;
+            }
+        }
+        if let Some(&min) = ints.get(4) {
+            if !(0..=59).contains(&min) {
+                return false;
+            }
+        }
+        if let Some(&sec) = ints.get(5) {
+            if !(0..=59).contains(&sec) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Constants whose `.new`/`.define` returns a CLASS, not a plain instance of the
@@ -4458,6 +4527,7 @@ impl<'i> Typer<'i> {
         args: &[NodeId],
         env: &TypeEnv,
         interner: &mut Interner,
+        has_block: bool,
     ) -> Option<TypeId> {
         let Node::ConstantRead { name, dynamic_base, .. } = ast.get(receiver) else {
             return None;
@@ -4569,31 +4639,19 @@ impl<'i> Typer<'i> {
             }
         }
 
-        // Reference `meta_new` constant-constructor lifts (faithful decline
-        // set): for a curated set of immutable value classes, an all-pinned
-        // `.new` is lifted by the reference to a pinned VALUE carrier
-        // (`Constant<Pathname>` / `Constant<Date>`), on which its UM stays
-        // silent. rigor-rs does not model those carriers, so the observable-
-        // equivalent is to DECLINE the mint (Dynamic, silent):
-        //   - `CONSTANT_CONSTRUCTORS` = { Pathname }: exactly 1 arg, pinned
-        //     String (`Pathname.new("x")` — fixture 38's pinned leniency;
-        //     `Pathname.new(:sym)` RAISES in the lift, so the reference falls
-        //     to Nominal and fires — we mint);
-        //   - `date_new_lift` = { Date, DateTime }: 1..=8 args, every one
-        //     pinned Integer|String (the reference also accepts Rational and
-        //     validates by CONSTRUCTING the date; an invalid pinned date
-        //     raises there and falls to Nominal — a rare under-emit here).
-        // Everything else falls through to `Type::Combinator.nominal_of` in
-        // the reference — a witnessable instance for ANY singleton receiver —
-        // mirrored below by the core-id / source-registry mints.
-        // `meta_new`'s constant-constructor lifts. A valid lift is a
+        // `meta_new`'s constant-constructor lifts. A lift is a
         // `Type::Constant` (the reference's `Constant<Pathname>` /
         // `Constant<Date>` / `Constant<Set>` / `Constant<Regexp>`), which
         // keeps truthiness narrowing (and `flow.always-truthy-condition`),
         // while `call.undefined-method` stays silent on its unenumerable
-        // class. An invalid / unsupported shape falls through to the plain
-        // `Nominal[X]` mint below, exactly as the reference's `meta_new`
-        // tail does.
+        // class. The reference constructs the real Ruby value and rescues
+        // `StandardError` to the plain `Nominal[X]` mint below; the port's
+        // validators are best-effort approximations, so a shape they
+        // recognise as invalid (or cannot model, e.g. a non-literal option,
+        // `(?~a)`, String-bearing `Date.new`, a block on `Set.new`) falls
+        // through to the Nominal mint, while some exotic Ruby-invalid
+        // patterns still fold — residual approximations disclosed in the PR
+        // body.
         let pinned_lift: Option<TypeId> = match name.as_str() {
             "Pathname" => self
                 .pin_arg_scalars(ast, args, env, interner)
@@ -4611,15 +4669,10 @@ impl<'i> Typer<'i> {
                 .pin_arg_scalars(ast, args, env, interner)
                 .as_deref()
                 .and_then(|scalars| {
-                    if !(1..=8).contains(&scalars.len())
-                        || !scalars
-                            .iter()
-                            .all(|s| matches!(s, Scalar::Int(_) | Scalar::Str(_)))
-                        || !plausible_date_constructor(scalars)
-                    {
+                    let class: &'static str = if name == "Date" { "Date" } else { "DateTime" };
+                    if !plausible_date_constructor(class, scalars) {
                         return None;
                     }
-                    let class: &'static str = if name == "Date" { "Date" } else { "DateTime" };
                     Some(interner.intern(Type::Constant(Scalar::Opaque(
                         rigor_types::OpaqueScalar::new(class, format!("{class}.new")),
                     ))))
@@ -4628,8 +4681,12 @@ impl<'i> Typer<'i> {
             // all-Constant elements>)` → the pinned Set value. Anything else
             // falls to `Nominal[Set]`.
             "Set" => {
-                let liftable = args.is_empty()
-                    || (args.len() == 1 && {
+                // `SetFolding.fold_new` declines a block-bearing `Set.new`
+                // (rigor-rs#1400 round-1 review), so a block keeps the plain
+                // `Nominal[Set]` mint below.
+                let liftable = !has_block
+                    && (args.is_empty()
+                        || (args.len() == 1 && {
                         let arg_ty = self.type_of(ast, args[0], env, interner);
                         match interner.get(arg_ty).clone() {
                             Type::Tuple(elems) => elems
@@ -4637,7 +4694,7 @@ impl<'i> Typer<'i> {
                                 .all(|&e| matches!(interner.get(e), Type::Constant(_))),
                             _ => false,
                         }
-                    });
+                    }));
                 liftable.then(|| {
                     interner.intern(Type::Constant(Scalar::Opaque(
                         rigor_types::OpaqueScalar::new("Set", "#<Set: {}>".to_string()),

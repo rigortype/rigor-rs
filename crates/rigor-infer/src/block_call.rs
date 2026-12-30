@@ -143,8 +143,11 @@ impl<'i> Typer<'i> {
             // The block form carries no positional-arg view here; the curated
             // constant-constructor lifts key on pinned positionals, so pass
             // none (a block-bearing `Pathname.new("x") { }` keeps its mint —
-            // the lift shapes do not occur with blocks in practice).
-            if let Some(ty) = self.type_dot_new(ast, receiver, &[], env, interner) {
+            // the lift shapes do not occur with blocks in practice). The
+            // reference's `SetFolding.fold_new` declines any block-bearing
+            // `Set.new`, so `has_block` suppresses that lift and keeps the
+            // plain `Nominal[Set]` mint.
+            if let Some(ty) = self.type_dot_new(ast, receiver, &[], env, interner, true) {
                 return ty;
             }
         }
