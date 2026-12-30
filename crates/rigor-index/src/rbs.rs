@@ -18531,7 +18531,7 @@ fn use_map_children(builder: &Builder) -> HashMap<&'static str, Vec<&'static str
 
 /// [`use_map_children`] over explicit name sets — used by the iterative `use`
 /// quarantine, which recomputes the table over the surviving files only.
-fn use_map_children_from<'a>(
+fn use_map_children_from(
     names: impl IntoIterator<Item = &'static str>,
     alias_keys: impl IntoIterator<Item = &'static str>,
 ) -> HashMap<&'static str, Vec<&'static str>> {
