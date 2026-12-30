@@ -1,0 +1,18 @@
+{
+  "note": "line/col the log must emit for call_operator.rb. Call-operator rows anchor on a byte reference type-of reads as Prism::CallNode (probed: o.() col 2, self.() col 5, foo::() col 4, o&.() col 2, (o).() col 4). Named calls keep the method-name column.",
+  "anchors": [
+    [1, 12],
+    [2, 2],
+    [3, 5],
+    [4, 14],
+    [5, 4],
+    [6, 2],
+    [7, 4],
+    [8, 6],
+    [9, 1],
+    [10, 3],
+    [12, 3],
+    [13, 8],
+    [17, 1]
+  ]
+}

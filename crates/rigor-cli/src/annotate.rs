@@ -98,7 +98,7 @@ pub fn cmd_annotate(args: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for item in items {
         match item {
-            crate::optparse::Item::Positional(p) => positional.push(p),
+            crate::optparse::Item::Positional(p) => positional.push(p.as_str().to_string()),
             crate::optparse::Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),
@@ -147,6 +147,17 @@ pub fn cmd_annotate(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // `AnnotateCommand#parse_errors?`: Prism errors are `file:line: message`
+    // on stderr, exit 1, and the command returns before
+    // `ProjectEnvironment.build` — so a malformed lockfile is not read.
+    if parsed.errors().next().is_some() {
+        let lines = rigor_parse::LineIndex::new(source.as_bytes());
+        for error in parsed.errors() {
+            let line = lines.line(error.location().start_offset());
+            eprintln!("{file}:{line}: {}", error.message());
+        }
+        return ExitCode::from(1);
+    }
     let ast = lower(&parsed);
     // Reference `base_scope` builds `ProjectEnvironment.build`, which parses
     // the lockfile once (warning when malformed) before typing.

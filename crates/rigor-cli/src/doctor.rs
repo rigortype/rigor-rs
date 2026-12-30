@@ -255,6 +255,14 @@ fn resolve_config(
             Config::default(),
         ));
     };
+    // `Configuration.discover` raises this before reading (v0.4.9, #3432);
+    // the explicit `--config` form was already checked by `Options.config_path`.
+    if path.is_dir() {
+        return Err(crate::config::LoadFailure {
+            message: format!("config path is a directory: {}", path.display()),
+            code: 64,
+        });
+    }
     Ok(match Config::read(&path) {
         crate::config::ConfigRead::Parsed(cfg) => {
             (format!("{} (found, parsed OK)", path.display()), "PASS", *cfg)

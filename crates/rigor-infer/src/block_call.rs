@@ -1856,7 +1856,7 @@ impl<'i> Typer<'i> {
     /// rule — so `[1] | [2]` or `[1, 2] | nil` produces the empty probe and
     /// the slot defaults to `Dynamic[top]`. Anything the descriptor does not
     /// project declines the same way.
-    fn block_self_type(&self, recv_ty: TypeId, interner: &mut Interner) -> TypeId {
+    pub(crate) fn block_self_type(&self, recv_ty: TypeId, interner: &mut Interner) -> TypeId {
         match interner.get(recv_ty).clone() {
             Type::Union(members) => {
                 let mut selves = members

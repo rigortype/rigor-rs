@@ -19,6 +19,8 @@ use rigor_parse::{lower_with_key, parse_bounded, FileKey};
 use rigor_rules::{analyze_with_source_and_folder, catalog, Diagnostic, Severity};
 use rigor_types::Interner;
 
+mod cli_text;
+use cli_text::{CliText, PathSink, PathText, RawText};
 mod config;
 use config::Config;
 mod annotate;
@@ -120,7 +122,7 @@ const EXIT_INTERNAL_ERROR: u8 = 70;
 
 /// The command thread's entry: claim the analysis stack, then the pool.
 fn run_command_with_pool() -> ExitCode {
-    let args: Vec<String> = optparse::argv_text().into_iter().skip(1).collect();
+    let args: Vec<CliText> = optparse::argv_text().into_iter().skip(1).collect();
     if needs_analysis_pool(&args) {
         if !threads::configure_global_pool() {
             return ExitCode::from(EXIT_INTERNAL_ERROR);
@@ -143,17 +145,20 @@ fn run_command_with_pool() -> ExitCode {
 /// `<cmd> --help`, which returns from the command's option parser before
 /// any rayon call (`tests/static_commands_no_pool.rs` pins this for every
 /// catalogue command).
-fn needs_analysis_pool(args: &[String]) -> bool {
+fn needs_analysis_pool(args: &[CliText]) -> bool {
     !matches!(
-        args.first().map(String::as_str),
+        args.first().map(CliText::as_str),
         None | Some("-h" | "--help" | "help" | "version" | "--version" | "-v" | "-V" | "upgrade")
     )
 }
 
 /// `CLI#run` + `CLI#dispatch` over the full argv (`help <command>` re-enters
-/// with `[command, "--help"]`).
-fn dispatch(args: &[String]) -> ExitCode {
-    match args.first().map(String::as_str) {
+/// with `[command, "--help"]`). `check`, `help`, and the unknown-command path
+/// keep the byte-preserving argv; the other subcommands still consume lossy
+/// `String` argv (recorded as out of scope for #1453).
+fn dispatch(args: &[CliText]) -> ExitCode {
+    let lossy: Vec<String> = args.iter().map(|a| a.as_str().to_string()).collect();
+    match args.first().map(CliText::as_str) {
         // `CLI#run`: no command, `help`, `-h`, `--help` → the command list on
         // STDOUT, exit 0.
         None | Some("-h" | "--help") => {
@@ -167,7 +172,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         // `-V` is the conventional Rust short flag; accepted alongside the
         // reference's `-v`.
         Some("version" | "--version" | "-v" | "-V") => {
-            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+            if lossy[1..].iter().any(|a| a == "-h" || a == "--help") {
                 println!("Usage: rigor version");
             } else {
                 println!("rigor {}", env!("CARGO_PKG_VERSION"));
@@ -175,37 +180,37 @@ fn dispatch(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") => cmd_check(&args[1..]),
-        Some("baseline") => cmd_baseline(&args[1..]),
-        Some("type-of") => type_of::cmd_type_of(&args[1..]),
-        Some("diff") => diff::cmd_diff(&args[1..]),
-        Some("triage") => triage::cmd_triage(&args[1..]),
-        Some("annotate") => annotate::cmd_annotate(&args[1..]),
-        Some("sig-gen") => sig_gen::cmd_sig_gen(&args[1..]),
-        Some("explain") => explain::cmd_explain(&args[1..]),
-        Some("init") => init::cmd_init(&args[1..]),
-        Some("doctor") => doctor::cmd_doctor(&args[1..]),
-        Some("show-bleedingedge") => bleeding_edge::cmd_show_bleedingedge(&args[1..]),
-        Some("plugins") => plugins_cmd::cmd_plugins(&args[1..]),
-        Some("docs") => docs::cmd_docs(&args[1..]),
-        Some("lsp") => lsp::cmd_lsp(&args[1..]),
-        Some("mcp") => mcp::cmd_mcp(&args[1..]),
-        Some("coverage") => coverage::cmd_coverage(&args[1..]),
+        Some("baseline") => cmd_baseline(&lossy[1..]),
+        Some("type-of") => type_of::cmd_type_of(&lossy[1..]),
+        Some("diff") => diff::cmd_diff(&lossy[1..]),
+        Some("triage") => triage::cmd_triage(&lossy[1..]),
+        Some("annotate") => annotate::cmd_annotate(&lossy[1..]),
+        Some("sig-gen") => sig_gen::cmd_sig_gen(&lossy[1..]),
+        Some("explain") => explain::cmd_explain(&lossy[1..]),
+        Some("init") => init::cmd_init(&lossy[1..]),
+        Some("doctor") => doctor::cmd_doctor(&lossy[1..]),
+        Some("show-bleedingedge") => bleeding_edge::cmd_show_bleedingedge(&lossy[1..]),
+        Some("plugins") => plugins_cmd::cmd_plugins(&lossy[1..]),
+        Some("docs") => docs::cmd_docs(&lossy[1..]),
+        Some("lsp") => lsp::cmd_lsp(&lossy[1..]),
+        Some("mcp") => mcp::cmd_mcp(&lossy[1..]),
+        Some("coverage") => coverage::cmd_coverage(&lossy[1..]),
         // ADR-0043 slice 2 — the effect-summary REPORT. Observational: it
         // shares no state with `check` and consults no inference.
-        Some("effects") => effects::cmd_effects(&args[1..]),
+        Some("effects") => effects::cmd_effects(&lossy[1..]),
         // Commands upstream owns an OptionParser table for but the port does
         // not implement: parse argv against the reference's table first — an
         // unknown flag is `invalid option:` + 64 and `--help` prints the
         // reference surface — before the deferred stub reports itself.
-        Some("trace") => cmd_deferred("trace", &TRACE_PARSER, &args[1..]),
-        Some("type-scan") => cmd_deferred("type-scan", &TYPE_SCAN_PARSER, &args[1..]),
-        Some("unused") => cmd_unused(&args[1..]),
-        Some("lens") => cmd_lens_deferred(&args[1..]),
+        Some("trace") => cmd_deferred("trace", &TRACE_PARSER, &lossy[1..]),
+        Some("type-scan") => cmd_deferred("type-scan", &TYPE_SCAN_PARSER, &lossy[1..]),
+        Some("unused") => cmd_unused(&lossy[1..]),
+        Some("lens") => cmd_lens_deferred(&lossy[1..]),
         // `run_upgrade`: ignores argv entirely — prints the queued notice and
         // exits 0 upstream.
         Some("upgrade") => {
             // v0.4.7 `UpgradeCommand::USAGE` on `-h`/`--help` anywhere.
-            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+            if lossy[1..].iter().any(|a| a == "-h" || a == "--help") {
                 println!("Usage: rigor upgrade [options]");
                 return ExitCode::SUCCESS;
             }
@@ -223,22 +228,30 @@ fn dispatch(args: &[String]) -> ExitCode {
         // Manual-dispatch commands (no OptionParser upstream): reproduce the
         // reference's grammar-level errors — an unrecognised argv.first is a
         // subcommand / doc-name error, never a deferred stub and never a path.
-        Some("plugin") => cmd_plugin_deferred(&args[1..]),
-        Some("skill") => cmd_skill_deferred(&args[1..]),
-        Some("describe") => cmd_describe_deferred(&args[1..]),
+        Some("plugin") => cmd_plugin_deferred(&lossy[1..]),
+        Some("skill") => cmd_skill_deferred(&lossy[1..]),
+        Some("describe") => cmd_describe_deferred(&lossy[1..]),
         Some(cmd) if COMMANDS.contains(&cmd) => {
             eprintln!("rigor-rs: `{cmd}` is recognized but not yet implemented in this phase");
             ExitCode::from(2)
         }
         // `CLI#dispatch`'s unknown-command path: the message and the full help
-        // text on STDERR, exit 64 (`EXIT_USAGE`).
+        // text on STDERR, exit 64 (`EXIT_USAGE`). The command token is echoed
+        // as raw argv bytes (upstream #3483: `argv_text` keeps a non-UTF-8
+        // command as binary; `"Unknown command: #{command}"` interpolates it
+        // verbatim). DidYouMean runs over the lossy view, which gives the same
+        // match for the measured raw-byte rows (`chec\xff` → `check`).
         Some(other) => {
-            eprintln!("Unknown command: {other}");
+            let other_cli = args.first().expect("matched Some");
+            let mut out = RawText::from_str("Unknown command: ");
+            out.push_cli(other_cli);
+            out.push_str("\n");
             // v0.4.7 (#2512): the nearest catalogue name, when there is one.
             if let Some(nearest) = optparse::spell_checker_correct(CATALOGUE_NAMES, other).first() {
-                eprintln!("Did you mean `rigor {nearest}`?");
+                out.push_str(&format!("Did you mean `rigor {nearest}`?\n"));
             }
-            eprint!("{TOP_HELP}");
+            out.push_str(TOP_HELP);
+            out.write_stderr();
             ExitCode::from(64)
         }
     }
@@ -271,21 +284,21 @@ const HELP_PARSER: optparse::OptParser = optparse::OptParser::new(
 /// `order!` (the asked-about command's flags are never parsed here);
 /// `help <command>` behaves as `rigor <command> --help`; a second word, or an
 /// unknown command, is a usage error (exit 64).
-fn cmd_help(args: &[String]) -> ExitCode {
+fn cmd_help(args: &[CliText]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{TOP_HELP}");
         return ExitCode::SUCCESS;
     }
-    let items = match HELP_PARSER.parse_order(args).items_or_exit() {
+    let items = match HELP_PARSER.parse_order_cli(args).items_or_exit() {
         Ok(items) => items,
         Err(code) => return code,
     };
     let mut json = false;
-    let mut topics: Vec<&str> = Vec::new();
+    let mut topics: Vec<&CliText> = Vec::new();
     for item in &items {
         match item {
             Item::Opt { key: "format", value: Some(v), .. } => json = v.as_str() == "json",
-            Item::Positional(p) => topics.push(p.as_str()),
+            Item::Positional(p) => topics.push(p),
             _ => {}
         }
     }
@@ -303,12 +316,19 @@ fn cmd_help(args: &[String]) -> ExitCode {
         print!("{TOP_HELP}");
         return ExitCode::SUCCESS;
     };
-    let extra: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-')).collect();
+    let extra: Vec<&CliText> = rest.iter().copied().filter(|w| !w.starts_with('-')).collect();
     if !extra.is_empty() {
-        eprintln!("rigor help takes one command, got: {topic} {}", extra.join(" "));
+        let mut out = RawText::from_str("rigor help takes one command, got: ");
+        out.push_cli(topic);
+        for w in extra {
+            out.push_str(" ");
+            out.push_cli(w);
+        }
+        out.push_str("\n");
+        out.write_stderr();
         return ExitCode::from(64);
     }
-    match topic {
+    match topic.as_str() {
         "help" => {
             print!("{}", HELP_PARSER.help());
             ExitCode::SUCCESS
@@ -318,12 +338,15 @@ fn cmd_help(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         t if CATALOGUE_NAMES.contains(&t) => {
-            let argv = vec![t.to_string(), "--help".to_string()];
+            let argv = vec![CliText::from_str(t), CliText::from_str("--help")];
             dispatch(&argv)
         }
-        other => {
-            eprintln!("Unknown command: {other}");
-            eprint!("{TOP_HELP}");
+        _ => {
+            let mut out = RawText::from_str("Unknown command: ");
+            out.push_cli(topic);
+            out.push_str("\n");
+            out.push_str(TOP_HELP);
+            out.write_stderr();
             ExitCode::from(64)
         }
     }
@@ -438,20 +461,31 @@ fn cmd_deferred(name: &str, parser: &optparse::OptParser, args: &[String]) -> Ex
 /// parses twice, the `rbs.coverage` pass once, and the environment build once
 /// when the configured paths yield a Ruby file) so malformed-lockfile warning
 /// counts stay in step until the command itself lands.
+///
+/// `LensCommand#parse_options` / `Request.read` failures that the reference
+/// raises before any lockfile read (`--config` missing, an unreadable claims
+/// request) return that exit instead of warning and then reporting the stub.
 fn cmd_lens_deferred(args: &[String]) -> ExitCode {
-    emit_lens_lockfile_warnings(args);
+    if let Some(code) = emit_lens_lockfile_warnings(args) {
+        return code;
+    }
     eprintln!("rigor-rs: `lens` is recognized but not yet implemented in this phase");
     ExitCode::from(2)
 }
 
-fn emit_lens_lockfile_warnings(args: &[String]) {
+const LENS_USAGE: &str =
+    "Usage: rigor lens [--format=text|json] [--claims=REQUEST] [--config=PATH] [--workers=N] FILE...";
+
+/// `Some(code)` when the reference exits before a lockfile read. `None` when
+/// the stub should continue (warnings, if any, already emitted).
+fn emit_lens_lockfile_warnings(args: &[String]) -> Option<ExitCode> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        return;
+        return None;
     }
     let mut config_path: Option<String> = None;
     let mut format = "text";
     let mut workers: Option<i64> = None;
-    let mut claims = false;
+    let mut claims: Option<String> = None;
     let mut positionals = 0usize;
     let mut i = 0;
     while i < args.len() {
@@ -464,49 +498,65 @@ fn emit_lens_lockfile_warnings(args: &[String]) {
             config_path = Some(value.to_string());
         } else if arg == "--config" {
             i += 1;
-            let Some(value) = args.get(i) else { return };
+            let value = args.get(i)?;
             config_path = Some(value.clone());
         } else if let Some(value) = arg.strip_prefix("--format=") {
             if !matches!(value, "text" | "json") {
-                return;
+                return None;
             }
             format = value;
         } else if arg == "--format" {
             i += 1;
-            let Some(value) = args.get(i) else { return };
+            let value = args.get(i)?;
             if !matches!(value.as_str(), "text" | "json") {
-                return;
+                return None;
             }
             format = value;
         } else if let Some(value) = arg.strip_prefix("--workers=") {
-            let Ok(n) = value.parse::<i64>() else { return };
+            let Ok(n) = value.parse::<i64>() else { return None };
             workers = Some(n);
         } else if arg == "--workers" {
             i += 1;
-            let Some(value) = args.get(i) else { return };
-            let Ok(n) = value.parse::<i64>() else { return };
+            let value = args.get(i)?;
+            let Ok(n) = value.parse::<i64>() else { return None };
             workers = Some(n);
         } else if let Some(value) = arg.strip_prefix("--claims=") {
-            claims = true;
             if value.is_empty() {
-                return;
+                return None;
             }
+            claims = Some(value.to_string());
         } else if arg == "--claims" {
             i += 1;
-            let Some(_value) = args.get(i) else { return };
-            claims = true;
+            let value = args.get(i)?;
+            claims = Some(value.clone());
         } else if arg.starts_with('-') {
-            return;
+            return None;
         } else {
             positionals += 1;
         }
         i += 1;
     }
-    if positionals == 0 || (claims && format != "json") {
-        return;
+    // `CLI::Options.config_path`, raised from `parse_options` before the
+    // empty-argv check and before `Request.read`.
+    if let Some(path) = config_path.as_deref() {
+        if let Err(code) = crate::config::checked_config_path(path) {
+            return Some(code);
+        }
+    }
+    if positionals == 0 || (claims.is_some() && format != "json") {
+        return None;
+    }
+    // `Lens::Claims::Request.read`'s `SystemCallError` rescue, before
+    // `Lens::Run` (and so before the lockfile read).
+    if let Some(path) = claims.as_deref() {
+        if let Some(message) = claims_request_missing(path) {
+            eprintln!("rigor lens: cannot read claims request: {message}");
+            eprintln!("{LENS_USAGE}");
+            return Some(ExitCode::from(64));
+        }
     }
     let Ok(cfg) = Config::load(config_path.as_deref().map(Path::new)) else {
-        return;
+        return None;
     };
     // Two fingerprint parses + the coverage parse, plus the environment parse
     // when the configured paths yield a file (and one per positive worker).
@@ -516,6 +566,19 @@ fn emit_lens_lockfile_warnings(args: &[String]) {
     }
     for _ in 0..count {
         let _ = crate::bundler::locked_gems(&cfg.bundler, Path::new("."));
+    }
+    None
+}
+
+/// `File.binread` `Errno::ENOENT` as Ruby prints it (`@ rb_sysopen`). Other
+/// read failures stay on the stub path — only the missing-file contract is
+/// pinned here.
+fn claims_request_missing(path: &str) -> Option<String> {
+    match std::fs::File::open(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("No such file or directory @ rb_sysopen - {path}"))
+        }
+        _ => None,
     }
 }
 
@@ -664,7 +727,7 @@ fn cmd_plugin_deferred(args: &[String]) -> ExitCode {
     let mut names: Vec<String> = Vec::new();
     for item in items {
         match item {
-            Item::Positional(p) => names.push(p),
+            Item::Positional(p) => names.push(p.as_str().to_string()),
             Item::Opt { key: "path", value, .. } => path = value.map(|v| v.as_str().to_string()),
             Item::Opt { key: "list", .. } => list = true,
             Item::Opt { key: "root", .. } => root = true,
@@ -873,11 +936,11 @@ fn cmd_describe_args(args: &[String], usage: &str) -> ExitCode {
 /// (a directory expands to its `**/*.rb`, ADR-0040) and print
 /// its diagnostics. Exit 1 if any ERROR-severity diagnostic is found (a
 /// warning-only run exits 0, ADR-0040), 64 on a usage error (ADR-0030 exit codes).
-fn cmd_check(args: &[String]) -> ExitCode {
+fn cmd_check(args: &[CliText]) -> ExitCode {
     // The run-stats `Wall time:` line — the reference's wall clock starts at
     // the run's start (`Runner#run`), the closest port seam.
     let wall_start = std::time::Instant::now();
-    let items = match CHECK_PARSER.parse(args).items_or_exit() {
+    let items = match CHECK_PARSER.parse_cli(args).items_or_exit() {
         Ok(items) => items,
         Err(code) => return code,
     };
@@ -885,8 +948,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
     // `--format` is validated at parse time (`Options.add_format`, #2502):
     // only the exact members of the switch's list reach here.
     let mut format = String::from("text");
-    let mut files: Vec<String> = Vec::new();
-    let mut explicit_config: Option<String> = None;
+    let mut files: Vec<CliText> = Vec::new();
+    let mut explicit_config: Option<CliText> = None;
     // ADR-22 baseline resolution (mirrors the reference's precedence in
     // `apply_baseline_filter`): `--no-baseline` (Off) > `--baseline PATH`
     // (Path) > `.rigor.yml`'s `baseline:` (Unset → config).
@@ -903,13 +966,13 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut bleeding_edge_cli: Option<config::BleedingEdgeSelector> = None;
     // Issue #812 — `--fail-on=SEVERITY` (`:error` default). Stored raw;
     // `valid_fail_on_option?` validates it post-parse, before config load.
-    let mut fail_on: Option<String> = None;
+    let mut fail_on: Option<CliText> = None;
     // ADR-51 WD7 — `--no-ci-detect` (the reference default is on).
     let mut ci_detect = true;
     // Editor mode (reference-only): collected for the upstream pairing check,
     // then rejected — the port has no buffer-binding path.
-    let mut tmp_file: Option<String> = None;
-    let mut instead_of: Option<String> = None;
+    let mut tmp_file: Option<CliText> = None;
+    let mut instead_of: Option<CliText> = None;
     // Whether `--workers` was given — the env-var fallback's gate.
     let mut workers_cli = false;
     // `--stats` (the default) / `--no-stats` — whether the run-stats summary
@@ -923,7 +986,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
         match item {
             Item::Positional(p) => files.push(p.clone()),
             Item::Opt { key, negated, value } => match *key {
-                "config" => match crate::config::checked_config_path(value.as_ref().unwrap().as_str()) {
+                "config" => match crate::config::checked_config_path_cli(
+                    value.as_ref().unwrap().as_cli_text().unwrap(),
+                ) {
                     Ok(path) => explicit_config = Some(path),
                     Err(code) => return code,
                 },
@@ -937,9 +1002,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 // no-op — but its presence suppresses the
                 // `RIGOR_RACTOR_WORKERS` read (`resolve_workers`: flag wins).
                 "workers" => workers_cli = true,
-                "tmp-file" => tmp_file = Some(value.as_ref().unwrap().as_str().to_string()),
+                "tmp-file" => {
+                    tmp_file = Some(value.as_ref().unwrap().as_cli_text().unwrap().clone())
+                }
                 "instead-of" => {
-                    instead_of = Some(value.as_ref().unwrap().as_str().to_string())
+                    instead_of = Some(value.as_ref().unwrap().as_cli_text().unwrap().clone())
                 }
                 "baseline" => {
                     baseline_arg = BaselineArg::Path(value.as_ref().unwrap().as_str().to_string())
@@ -947,7 +1014,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 "no-baseline" => baseline_arg = BaselineArg::Off,
                 "baseline-strict" => baseline_strict = true,
                 "fail-on" => {
-                    fail_on = Some(value.as_ref().unwrap().as_str().to_lowercase())
+                    fail_on = Some(value.as_ref().unwrap().as_cli_text().unwrap().downcase())
                 }
                 // Reference-only features the port cannot reproduce — rejected
                 // below, after the validations the reference runs first.
@@ -992,16 +1059,19 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 
     // `--fail-on` is validated post-parse — BEFORE the buffer-binding check and
-    // config load, exactly where `valid_fail_on_option?` sits in `run`.
-    let fail_on = match fail_on.as_deref() {
+    // config load, exactly where `valid_fail_on_option?` sits in `run`. The
+    // value is echoed with its raw argv bytes (the reference's `:sym`
+    // interpolation keeps a binary string's bytes).
+    let fail_on = match fail_on.as_ref().map(CliText::as_str) {
         None => Severity::Error,
         Some("error") => Severity::Error,
         Some("warning") => Severity::Warning,
         Some("info") => Severity::Info,
-        Some(v) => {
-            eprintln!(
-                "rigor: invalid --fail-on value: {v} (expected error, warning, or info)"
-            );
+        Some(_) => {
+            let mut msg = RawText::from_str("rigor: invalid --fail-on value: ");
+            msg.push_cli(fail_on.as_ref().expect("matched Some"));
+            msg.push_str(" (expected error, warning, or info)\n");
+            msg.write_stderr();
             return ExitCode::from(64);
         }
     };
@@ -1015,9 +1085,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
             return ExitCode::from(64);
         }
         (true, true) => {
-            let tmp = tmp_file.as_deref().unwrap_or_default();
-            if !Path::new(tmp).is_file() {
-                eprintln!("--tmp-file {tmp:?}: no such file or not readable");
+            let tmp = tmp_file.as_ref().expect("tmp_file is Some");
+            if !tmp.as_path().is_file() {
+                let mut msg = RawText::from_str("--tmp-file ");
+                msg.push_str(&tmp.ruby_inspect());
+                msg.push_str(": no such file or not readable\n");
+                msg.write_stderr();
                 return ExitCode::from(64);
             }
             return check_unsupported("--tmp-file/--instead-of");
@@ -1045,7 +1118,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     // exit 64 (the `rescue ConfigurationError` surface). An absent file
     // uses the defaults, so the differential harness — which runs from a
     // directory with no `.rigor.yml` — is unaffected.
-    let cfg = match Config::load(explicit_config.as_deref().map(Path::new)) {
+    let cfg = match Config::load(explicit_config.as_ref().map(CliText::as_path)) {
         Ok(c) => c,
         Err(f) => return f.report(),
     };
@@ -1105,13 +1178,16 @@ fn cmd_check(args: &[String]) -> ExitCode {
     // `exclude:` like `**/*.rb` can never match them upstream), else the
     // config `paths:` in the reference's stored spelling — DECLARED entries
     // absolutized (`resolve_paths_in`), the `["lib"]` default verbatim.
-    let file_refs: Vec<&str> = files.iter().map(String::as_str).collect();
+    let file_refs: Vec<&CliText> = files.iter().collect();
+    let file_refs_lossy: Vec<&str> = files.iter().map(CliText::as_str).collect();
     let config_path_strings: Vec<String>;
-    let config_paths: Vec<&str>;
-    let roots: &[&str] = if files.is_empty() {
+    let config_paths: Vec<CliText>;
+    let config_path_refs: Vec<&CliText>;
+    let roots: &[&CliText] = if files.is_empty() {
         config_path_strings = effective_config_paths(&cfg);
-        config_paths = config_path_strings.iter().map(String::as_str).collect();
-        &config_paths
+        config_paths = config_path_strings.iter().map(|s| CliText::from_str(s)).collect();
+        config_path_refs = config_paths.iter().collect();
+        &config_path_refs
     } else {
         &file_refs
     };
@@ -1168,10 +1244,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
             // even when they match `exclude:` (issue #201 — the analyzed set
             // IS the rejected expansion; there is no second per-file gate).
             let excludes = exclude_set(&cfg);
-            let (expanded_owned, path_errors) =
+            let (expanded_owned, path_errors): (Vec<CliText>, Vec<PathError>) =
                 expand_check_paths_excluding(roots, &excludes);
-            let expanded: Vec<&str> =
-                expanded_owned.iter().map(String::as_str).collect();
+            let expanded: Vec<&CliText> = expanded_owned.iter().collect();
 
             // Run the analysis pipeline (config `disable:` + inline `#
             // rigor:disable` applied; `exclude:` already settled by the
@@ -1182,10 +1257,10 @@ fn cmd_check(args: &[String]) -> ExitCode {
             // no baseline in effect (the reference regroups its output by
             // (file, rule) bin under one, and matches paths the port renders
             // differently).
-            let ref_has_files = reference_has_ruby_files(&cfg, &file_refs)
+            let ref_has_files = reference_has_ruby_files(&cfg, &file_refs_lossy)
                 && conformance_gate::check_args_ok(&items)
                 && conformance_gate::config_path_ok(
-                    explicit_config.as_deref().unwrap_or(".rigor.yml"),
+                    explicit_config.as_ref().map(CliText::as_str).unwrap_or(".rigor.yml"),
                 )
                 && resolve_baseline_path(&baseline_arg, &cfg).is_none()
                 && conformance_gate::process_env_ok(
@@ -1252,12 +1327,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
     match format.as_str() {
         "text" => print_text(&findings),
         "json" => print_json(&findings),
-        "github" => print_rendered(&findings, diagnostic_formats::render_github),
+        "github" => print_github(&findings),
         "sarif" => print_rendered(&findings, diagnostic_formats::render_sarif),
         "gitlab" => print_rendered(&findings, diagnostic_formats::render_gitlab),
-        "checkstyle" => print_rendered(&findings, diagnostic_formats::render_checkstyle),
-        "junit" => print_rendered(&findings, diagnostic_formats::render_junit),
-        "teamcity" => print_rendered(&findings, diagnostic_formats::render_teamcity),
+        "checkstyle" => print_checkstyle(&findings),
+        "junit" => print_junit(&findings),
+        "teamcity" => print_teamcity(&findings),
         _ => {
             eprintln!("invalid argument: unsupported format: {format}");
             return ExitCode::from(64);
@@ -1628,7 +1703,7 @@ fn build_sidecar_folder(
 
 /// A CLI path argument that could not be turned into an analyzable `.rb` file.
 struct PathError {
-    path: String,
+    path: CliText,
     /// `true` — the path does not exist; `false` — it exists but is not a `.rb`
     /// file (a directory is expanded, never a `PathError`).
     not_found: bool,
@@ -1669,25 +1744,31 @@ pub(crate) fn effective_config_paths(cfg: &Config) -> Vec<String> {
 /// `a/**/b` does NOT match `a/b` (unlike the retired `glob::Pattern` per-file
 /// gate — see issue #201). There is no second exclusion stage: this
 /// expansion IS the analyzed set.
-pub(crate) fn expand_check_paths_excluding(
-    raw: &[&str],
+pub(crate) fn expand_check_paths_excluding<P: AsRef<Path>, Q: PathSink>(
+    raw: &[P],
     excludes: &config::ExcludeSet,
-) -> (Vec<String>, Vec<PathError>) {
+) -> (Vec<Q>, Vec<PathError>) {
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    for &p in raw {
-        let path = Path::new(p);
+    for p in raw {
+        let path = p.as_ref();
         if path.is_dir() {
-            let mut in_dir = Vec::new();
+            let mut in_dir: Vec<Q> = Vec::new();
             collect_rb_files(path, &mut in_dir);
             excludes.retain_unexcluded(&mut in_dir);
             files.extend(in_dir);
-        } else if path.is_file() && p.ends_with(".rb") {
-            files.push(p.to_string());
+        } else if path.is_file() && path.to_string_lossy().ends_with(".rb") {
+            files.push(Q::from_path_buf(path.to_path_buf()));
         } else if path.exists() {
-            errors.push(PathError { path: p.to_string(), not_found: false });
+            errors.push(PathError {
+                path: CliText::from_os(path.as_os_str().to_os_string()),
+                not_found: false,
+            });
         } else {
-            errors.push(PathError { path: p.to_string(), not_found: true });
+            errors.push(PathError {
+                path: CliText::from_os(path.as_os_str().to_os_string()),
+                not_found: true,
+            });
         }
     }
     (files, errors)
@@ -1737,7 +1818,7 @@ pub(crate) fn exclude_set_at(cfg: &Config, root: &Path) -> config::ExcludeSet {
 /// [`rb_name_matches`] probes the volume rather than hard-coding the OS.
 /// Unreadable directories are silently skipped. Callers must NOT re-sort the
 /// result: that restores the whole-path byte order issue #1127 fixed.
-pub(crate) fn collect_rb_files(dir: &Path, out: &mut Vec<String>) {
+pub(crate) fn collect_rb_files<Q: PathSink>(dir: &Path, out: &mut Vec<Q>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1757,7 +1838,7 @@ pub(crate) fn collect_rb_files(dir: &Path, out: &mut Vec<String>) {
         // `Dir.glob` yields a matching entry by NAME before descending it: a
         // directory named `d.rb` is both yielded and traversed.
         if rb_name_matches(dir, &name, &child) {
-            out.push(child.to_string_lossy().into_owned());
+            out.push(Q::from_path_buf(child.clone()));
         }
         if ft.is_dir() {
             collect_rb_files(&child, out);
@@ -2134,9 +2215,9 @@ fn definition_build_demanded_in_file(
 /// configuration.paths`) is then unconditionally false and discovery never
 /// widens beyond the analyzed set (bare `check`, and `baseline` without
 /// positionals — the reference's baseline always analyzes `paths:`).
-fn analyze_files(
-    files: &[&str],
-    argv_roots: Option<&[&str]>,
+fn analyze_files<P: PathText>(
+    files: &[P],
+    argv_roots: Option<&[P]>,
     cfg: &Config,
     verb: &str,
     folder: Option<&(dyn rigor_infer::RubyFolder + Sync)>,
@@ -2161,9 +2242,9 @@ fn analyze_files(
 /// the lockfile remains. The cacheable runner path (`diff`, `triage`,
 /// `baseline`) builds the environment even over an empty file set and parses
 /// twice.
-fn analyze_files_no_cache(
-    files: &[&str],
-    argv_roots: Option<&[&str]>,
+fn analyze_files_no_cache<P: PathText>(
+    files: &[P],
+    argv_roots: Option<&[P]>,
     cfg: &Config,
     verb: &str,
     folder: Option<&(dyn rigor_infer::RubyFolder + Sync)>,
@@ -2183,9 +2264,9 @@ fn analyze_files_no_cache(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn analyze_files_impl(
-    files: &[&str],
-    argv_roots: Option<&[&str]>,
+fn analyze_files_impl<P: PathText>(
+    files: &[P],
+    argv_roots: Option<&[P]>,
     cfg: &Config,
     verb: &str,
     folder: Option<&(dyn rigor_infer::RubyFolder + Sync)>,
@@ -2193,6 +2274,11 @@ fn analyze_files_impl(
     ref_has_files: bool,
     cached_runner: bool,
 ) -> AnalysisOutcome {
+    let file_texts: Vec<CliText> = files.iter().map(PathText::to_cli_text).collect();
+    let argv_texts: Option<Vec<CliText>> =
+        argv_roots.map(|roots| roots.iter().map(PathText::to_cli_text).collect());
+    let files: &[CliText] = &file_texts;
+    let argv_roots: Option<&[CliText]> = argv_texts.as_deref();
     let disable_matcher = cfg.disable_matcher();
     // ADR-8 "Severity profile" — the resolution inputs, computed once: the
     // configured profile, the user's per-rule/family overrides, and the merged
@@ -2290,7 +2376,7 @@ fn analyze_files_impl(
     // — `SourceIndex::merge` must never sort).
     struct Prepared {
         order: usize,
-        path: String,
+        path: CliText,
         source: String,
         ast: rigor_parse::LoweredAst,
         comments: Vec<(usize, usize, String)>,
@@ -2346,7 +2432,7 @@ fn analyze_files_impl(
         /// harvested into the project index, but never analyzed — it
         /// contributes no findings.
         Discovery {
-            path: String,
+            path: CliText,
             ast: rigor_parse::LoweredAst,
             harvest: Box<rigor_infer::Harvest>,
             times: Stage1Times,
@@ -2355,20 +2441,20 @@ fn analyze_files_impl(
         /// dangling symlink, symlink loop, permission denied): the reference
         /// folds these into the per-file diagnostic stream as ruleless error
         /// rows at 1:1 (issue #1215).
-        ReadError { order: usize, path: String, diag: Diagnostic },
+        ReadError { order: usize, path: CliText, diag: Diagnostic },
         /// A read failure with no OS errno (invalid UTF-8, ...): keep the
         /// pre-existing stderr-only path.
-        IoError { path: String, msg: String },
+        IoError { path: CliText, msg: String },
         /// A file Prism could not parse: NOT analysed (see the guard below),
         /// but its parse errors are reported, one diagnostic per raw Prism
         /// error. The source rides along so the serial drain can resolve each
         /// byte offset to a line/column exactly as every other finding does.
-        ParseErrors { order: usize, path: String, source: String, diags: Vec<Diagnostic> },
-        Panic { order: usize, path: String, msg: String },
+        ParseErrors { order: usize, path: CliText, source: String, diags: Vec<Diagnostic> },
+        Panic { order: usize, path: CliText, msg: String },
         /// Nested past the depth bound (rigor-rs#412): skipped the way a
         /// panicked file is (the `internal-error` finding, no harvest), but
         /// worded as the deliberate refusal it is.
-        TooDeep { order: usize, path: String, msg: String },
+        TooDeep { order: usize, path: CliText, msg: String },
     }
 
     /// The two outcomes of the panic-isolated parse+lower closure: a file that
@@ -2387,7 +2473,7 @@ fn analyze_files_impl(
     /// discovery-only.
     struct WorkItem {
         order: usize,
-        path: String,
+        path: CliText,
         analyze: bool,
     }
 
@@ -2425,14 +2511,13 @@ fn analyze_files_impl(
     // reference's walk order, `None` for a run without path arguments. Read
     // after the merge to resolve which file first defines each `(owner,
     // method)` slot.
-    let mut widened_discovery: Option<Vec<String>> = None;
-    let analyzed_paths: std::collections::HashSet<&str> =
-        files.iter().copied().collect();
+    let mut widened_discovery: Option<Vec<CliText>> = None;
+    let analyzed_paths: std::collections::HashSet<&CliText> = files.iter().collect();
     let mut worklist: Vec<WorkItem> = Vec::with_capacity(files.len());
     for (i, p) in files.iter().enumerate() {
         worklist.push(WorkItem {
             order: i,
-            path: (*p).to_string(),
+            path: p.clone(),
             analyze: true,
         });
     }
@@ -2441,17 +2526,17 @@ fn analyze_files_impl(
         // receiver's own repeats dedup out too (`paths: [lib, lib]` and the
         // `File.expand_path`-identical `[./lib, lib/]` are ONE root upstream),
         // and so do repeat argv strings.
-        let mut union_roots: Vec<String> = Vec::new();
+        let mut union_roots: Vec<CliText> = Vec::new();
         for root in effective_config_paths(cfg)
             .into_iter()
-            .chain(argv_roots.iter().map(|s| (*s).to_string()))
+            .map(CliText::from_string)
+            .chain(argv_roots.iter().cloned())
         {
             if !union_roots.contains(&root) {
                 union_roots.push(root);
             }
         }
-        let union_root_refs: Vec<&str> =
-            union_roots.iter().map(String::as_str).collect();
+        let union_root_refs: Vec<&CliText> = union_roots.iter().collect();
         // Both sides of `widened.files.size > expansion.files.size` are the
         // post-`reject_excluded` expansions — the same exclusion-aware
         // expansion `files` itself came through, so a directory hit matching
@@ -2462,14 +2547,14 @@ fn analyze_files_impl(
         // carry. Expansion errors on the discovery side are dropped, exactly
         // as `project_discovery_expansion` only reads `widened[:files]`.
         let excludes = exclude_set(cfg);
-        let widened_files =
+        let widened_files: Vec<CliText> =
             expand_check_paths_excluding(&union_root_refs, &excludes).0;
-        let expanded_files =
+        let expanded_files: Vec<CliText> =
             expand_check_paths_excluding(argv_roots, &excludes).0;
         widened_discovery = Some(widened_files.clone());
         if widened_files.len() > expanded_files.len() {
             for path in widened_files {
-                if analyzed_paths.contains(path.as_str()) {
+                if analyzed_paths.contains(&path) {
                     continue;
                 }
                 worklist.push(WorkItem {
@@ -2485,7 +2570,7 @@ fn analyze_files_impl(
         .par_iter()
         .map(|item| {
             let order = item.order;
-            let path = item.path.as_str();
+            let path = &item.path;
             // `RIGOR_TIMING` component split: the clock is read ONLY under the
             // env gate, so an unset `RIGOR_TIMING` costs one already-hot
             // predicted branch per file and zero clock reads — the same
@@ -2499,20 +2584,20 @@ fn analyze_files_impl(
             // expansion. Re-matching patterns per-file here is how the old
             // `glob::Pattern` gate dropped `a/**/b`-adjacent and explicit
             // `exclude:`d roots the reference analyzes (issue #201).
-            let source = match std::fs::read_to_string(path) {
+            let source = match std::fs::read_to_string(path.as_path()) {
                 Ok(s) => s,
                 Err(e) => {
                     // A discovery-only file contributes nothing on a read
                     // failure — no finding, no stderr line.
                     return if item.analyze {
-                        match read_error_diagnostic(path, &e) {
+                        match read_error_diagnostic(path.as_str(), &e) {
                             Some(diag) => Stage1::ReadError {
                                 order,
-                                path: path.to_string(),
+                                path: path.clone(),
                                 diag,
                             },
                             None => Stage1::IoError {
-                                path: path.to_string(),
+                                path: path.clone(),
                                 msg: e.to_string(),
                             },
                         }
@@ -2567,7 +2652,7 @@ fn analyze_files_impl(
                 // persisted harvest agree with it too.
                 // Comments read the AST's line index (rigor-rs#642) so this
                 // path does not scan the file a second time.
-                let ast = lower_with_key(&result, FileKey::for_path(Path::new(path)));
+                let ast = lower_with_key(&result, FileKey::for_path(path.as_path()));
                 let comments = rigor_parse::comment_lines(&result, &source_bytes, ast.line_index());
                 Lowered::Parsed(ast, comments)
             }));
@@ -2577,7 +2662,7 @@ fn analyze_files_impl(
                 // likewise only consumes parsed sources.
                 Ok(Lowered::Unparseable(diags)) if item.analyze => Stage1::ParseErrors {
                     order,
-                    path: path.to_string(),
+                    path: path.clone(),
                     source,
                     diags,
                 },
@@ -2606,13 +2691,13 @@ fn analyze_files_impl(
                     };
                     if item.analyze {
                         Stage1::Prepared(
-                            Prepared { order, path: path.to_string(), source, ast, comments },
+                            Prepared { order, path: path.clone(), source, ast, comments },
                             harvest,
                             times,
                         )
                     } else {
                         Stage1::Discovery {
-                            path: path.to_string(),
+                            path: path.clone(),
                             ast,
                             harvest,
                             times,
@@ -2623,14 +2708,14 @@ fn analyze_files_impl(
                 // nothing — the same silent skip as an unparseable one.
                 Err(panic_val) if item.analyze => Stage1::Panic {
                     order,
-                    path: path.to_string(),
+                    path: path.clone(),
                     msg: panic_message(&panic_val),
                 },
                 Err(_) => Stage1::IncompleteDiscovery,
                 // Past the depth bound: like a panicked file, a discovery-only
                 // one contributes nothing.
                 Ok(Lowered::TooDeep(msg)) if item.analyze => {
-                    Stage1::TooDeep { order, path: path.to_string(), msg }
+                    Stage1::TooDeep { order, path: path.clone(), msg }
                 }
                 Ok(Lowered::TooDeep(_)) => Stage1::IncompleteDiscovery,
             }
@@ -2647,7 +2732,7 @@ fn analyze_files_impl(
     // `harvests[i]`'s AST lives in.
     let mut discovery_asts: Vec<rigor_parse::LoweredAst> = Vec::new();
     // Index-aligned with `discovery_asts`: the path each was read from.
-    let mut discovery_paths: Vec<String> = Vec::new();
+    let mut discovery_paths: Vec<CliText> = Vec::new();
     enum MergeAst {
         Prepared(usize),
         Discovery(usize),
@@ -2705,15 +2790,20 @@ fn analyze_files_impl(
                 findings.push(Finding::run_level(order, path, diag));
             }
             Stage1::IoError { path, msg } => {
-                eprintln!("rigor {verb}: cannot read {path}: {msg}");
+                let mut line = RawText::from_str("rigor ");
+                line.push_str(verb);
+                line.push_str(": cannot read ");
+                line.push_cli(&path);
+                line.push_str(&format!(": {msg}\n"));
+                line.write_stderr();
                 had_io_error = true;
             }
             Stage1::Panic { order, path, msg } => {
-                eprintln!("{}", internal_panic_line(verb, &path, &msg));
+                eprintln!("{}", internal_panic_line(verb, path.as_str(), &msg));
                 findings.push(Finding::run_level(order, path, internal_error_diag(msg)));
             }
             Stage1::TooDeep { order, path, msg } => {
-                eprintln!("{}", depth_skip_line(verb, &path, &msg));
+                eprintln!("{}", depth_skip_line(verb, path.as_str(), &msg));
                 findings.push(Finding::run_level(order, path, depth_refusal_diag(msg)));
             }
         }
@@ -2757,32 +2847,32 @@ fn analyze_files_impl(
         // (`project_discovery_expansion`: the deduplicated widened set must
         // outnumber the deduplicated analysed one, #1556).
         let cwd = std::env::current_dir().unwrap_or_default();
-        let absolute = |p: &str| config::lexical_absolute(std::path::Path::new(p), &cwd);
+        let absolute = |p: &CliText| config::lexical_absolute(p.as_path(), &cwd);
         let mut merged: std::collections::HashMap<std::path::PathBuf, usize> =
             std::collections::HashMap::new();
         for (i, entry) in merge_entries.iter().enumerate() {
             let path = match entry {
-                MergeAst::Prepared(j) => prepared[*j].path.as_str(),
-                MergeAst::Discovery(j) => discovery_paths[*j].as_str(),
+                MergeAst::Prepared(j) => &prepared[*j].path,
+                MergeAst::Discovery(j) => &discovery_paths[*j],
             };
             merged.entry(absolute(path)).or_insert(i);
         }
         // The analysed expansion, in argument order (the worklist's analysed
         // items are `files` verbatim; `files` itself is shadowed by the merge
         // input above).
-        let analysed: Vec<&str> =
-            worklist.iter().filter(|w| w.analyze).map(|w| w.path.as_str()).collect();
+        let analysed: Vec<&CliText> =
+            worklist.iter().filter(|w| w.analyze).map(|w| &w.path).collect();
         let mut seen = std::collections::HashSet::new();
-        let mut order: Vec<(usize, &str)> = Vec::new();
-        let distinct = |paths: &mut dyn Iterator<Item = &str>| {
+        let mut order: Vec<(usize, &CliText)> = Vec::new();
+        let distinct = |paths: &mut dyn Iterator<Item = &CliText>| {
             paths.map(absolute).collect::<std::collections::HashSet<_>>().len()
         };
         let widened = widened_discovery.as_ref().filter(|w| {
-            distinct(&mut w.iter().map(String::as_str)) > distinct(&mut analysed.iter().copied())
+            distinct(&mut w.iter()) > distinct(&mut analysed.iter().copied())
         });
         match widened {
             Some(widened) => {
-                let spelling: std::collections::HashMap<std::path::PathBuf, &str> =
+                let spelling: std::collections::HashMap<std::path::PathBuf, &CliText> =
                     analysed.iter().map(|p| (absolute(p), *p)).collect();
                 for p in widened {
                     let abs = absolute(p);
@@ -2790,7 +2880,7 @@ fn analyze_files_impl(
                         continue;
                     }
                     if let Some(&i) = merged.get(&abs) {
-                        order.push((i, spelling.get(&abs).copied().unwrap_or(p.as_str())));
+                        order.push((i, spelling.get(&abs).copied().unwrap_or(p)));
                     }
                 }
             }
@@ -2806,7 +2896,9 @@ fn analyze_files_impl(
                 }
             }
         }
-        project_source.resolve_def_sources(order);
+        project_source.resolve_def_sources(
+            order.into_iter().map(|(i, p)| (i, p.as_str())),
+        );
     }
     if incomplete_discovery {
         project_source.mark_constant_census_incomplete();
@@ -2829,7 +2921,7 @@ fn analyze_files_impl(
     struct Stage3 {
         findings: Findings,
         /// `(path, msg)` for a panic's deferred (in-order) stderr line.
-        panic: Option<(String, String)>,
+        panic: Option<(CliText, String)>,
         /// Issue #287: failing RBS classes this file's constant-receiver calls
         /// certainly caused the reference to build.
         definition_demanded: std::collections::BTreeSet<&'static str>,
@@ -3007,7 +3099,7 @@ fn analyze_files_impl(
     let mut definition_stage_panicked = false;
     for s3 in stage3 {
         if let Some((path, msg)) = &s3.panic {
-            eprintln!("{}", internal_panic_line(verb, path, msg));
+            eprintln!("{}", internal_panic_line(verb, path.as_str(), msg));
             definition_stage_panicked = true;
         }
         definition_demanded.extend(s3.definition_demanded);
@@ -3231,7 +3323,7 @@ pub(crate) fn reference_configured_files_nonempty(cfg: &Config) -> bool {
         if !path.is_dir() {
             return true;
         }
-        let mut files = Vec::new();
+        let mut files: Vec<String> = Vec::new();
         collect_rb_files(path, &mut files);
         files.iter().any(|f| !excludes.excludes(f))
     })
@@ -3560,7 +3652,13 @@ fn conformance_rows(
             project_definition_site: None,
         };
         let (line, column) = line_char_col(source, f.start_offset);
-        rows.push(Finding { order: usize::MAX, path: f.file.to_string(), line, column, diag });
+        rows.push(Finding {
+            order: usize::MAX,
+            path: CliText::from_str(f.file),
+            line,
+            column,
+            diag,
+        });
     }
     rows
 }
@@ -3651,7 +3749,7 @@ struct Finding {
     /// leading run-level span (prepended), `usize::MAX` on the trailing
     /// `rigor:v1:conforms-to` rows (appended).
     order: usize,
-    path: String,
+    path: CliText,
     /// 1-based line, resolved ONCE where the row is produced — stage 3 and
     /// the parse-error drain read a [`rigor_parse::LineIndex`] per file;
     /// run- and path-level rows carry `1` (see [`Finding::run_level`]).
@@ -3669,8 +3767,8 @@ impl Finding {
     /// sort back beside that file's findings; for the run-level rows — made
     /// after the sort, then prepended/appended — any value would do, so
     /// `0`/`usize::MAX` document the intent.
-    fn run_level(order: usize, path: String, diag: Diagnostic) -> Self {
-        Self { order, path, line: 1, column: 1, diag }
+    fn run_level<P: Into<CliText>>(order: usize, path: P, diag: Diagnostic) -> Self {
+        Self { order, path: path.into(), line: 1, column: 1, diag }
     }
 }
 
@@ -3780,7 +3878,7 @@ fn baseline_analysis(
     // The reference's baseline generation runs `runner.run(paths)`, which
     // expands through the same `PathExpansion` as `check` —
     // `reject_excluded` on directory entries, `.rb` file roots verbatim.
-    let (expanded_owned, path_errors) =
+    let (expanded_owned, path_errors): (Vec<String>, Vec<PathError>) =
         expand_check_paths_excluding(roots, &exclude_set(&cfg));
     let expanded: Vec<&str> = expanded_owned.iter().map(String::as_str).collect();
     let (findings, _had_io_error, _rbs) = analyze_files(
@@ -3794,7 +3892,12 @@ fn baseline_analysis(
         &cfg.bleeding_edge_selector(),
         ref_has_files,
     );
-    Ok((cfg, findings, scope_undeclared, path_errors.into_iter().map(|e| e.path).collect()))
+    Ok((
+        cfg,
+        findings,
+        scope_undeclared,
+        path_errors.into_iter().map(|e| e.path.into_string()).collect(),
+    ))
 }
 
 /// Relativize findings against cwd, as the baseline matcher keys on
@@ -3846,7 +3949,7 @@ fn baseline_generate(args: &[String]) -> ExitCode {
         match item {
             // Refused below (v0.4.7 #2575): the baseline always covers the
             // configured `paths:`.
-            Item::Positional(p) => files.push(p),
+            Item::Positional(p) => files.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),
@@ -3898,7 +4001,7 @@ fn baseline_regenerate(args: &[String]) -> ExitCode {
     let mut explicit_config: Option<String> = None;
     for item in items {
         match item {
-            Item::Positional(p) => files.push(p),
+            Item::Positional(p) => files.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),
@@ -4010,7 +4113,10 @@ fn write_baseline(
     // errors) are reported separately by `report_unbaselineable`.
     let mut no_rule_paths: Vec<String> = path_error_paths;
     no_rule_paths.extend(
-        findings.iter().filter(|f| f.diag.qualified_rule().is_none()).map(|f| f.path.clone()),
+        findings
+            .iter()
+            .filter(|f| f.diag.qualified_rule().is_none())
+            .map(|f| f.path.as_str().to_string()),
     );
     let covered = entries.len() - findings.iter().filter(|f| f.diag.qualified_rule().is_none()).count();
     eprintln!(
@@ -4049,7 +4155,7 @@ fn baseline_dump(args: &[String]) -> ExitCode {
     let mut positionals: Vec<String> = Vec::new();
     for item in items {
         match item {
-            Item::Positional(p) => positionals.push(p),
+            Item::Positional(p) => positionals.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "baseline" => path = value.unwrap().as_str().to_string(),
                 "format" => format = value.unwrap().as_str().to_string(),
@@ -4207,7 +4313,7 @@ fn baseline_drift(args: &[String]) -> ExitCode {
         match item {
             // Refused below (v0.4.7 #2575): the baseline always covers the
             // configured `paths:`.
-            Item::Positional(p) => files.push(p),
+            Item::Positional(p) => files.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),
@@ -4337,7 +4443,7 @@ fn baseline_prune(args: &[String]) -> ExitCode {
         match item {
             // Refused below (v0.4.7 #2575): the baseline always covers the
             // configured `paths:`.
-            Item::Positional(p) => files.push(p),
+            Item::Positional(p) => files.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),
@@ -4555,7 +4661,47 @@ fn cleanpath_components(path: &str) -> (bool, Vec<String>) {
 /// rows plus the `No diagnostics` / `N error(s) in M file(s)` summary, all on
 /// stdout (see [`diagnostic_formats::render_text`]).
 fn print_text(findings: &[Finding]) {
-    print!("{}", diagnostic_formats::render_text(&to_rendered(findings)));
+    if !findings.iter().any(|f| f.path.is_lossy()) {
+        print!("{}", diagnostic_formats::render_text(&to_rendered(findings)));
+        return;
+    }
+    // A non-UTF-8 path must be echoed as its raw bytes (upstream #3483): the
+    // reference's `Diagnostic#to_s` interpolates the binary path directly.
+    let mut out = RawText::new();
+    for f in findings {
+        out.push_cli(&f.path);
+        out.push_str(&format!(
+            ":{}:{}: {}: {}",
+            f.line,
+            f.column,
+            f.diag.severity.as_str(),
+            f.diag.message
+        ));
+        if let Some(rule) = displayed_rule(&f.diag) {
+            out.push_str(&format!(" [{rule}]"));
+        }
+        out.push_str("\n");
+    }
+    let errors: Vec<&Finding> =
+        findings.iter().filter(|f| f.diag.severity == Severity::Error).collect();
+    if errors.is_empty() {
+        if findings.is_empty() {
+            out.push_str("No diagnostics\n");
+        }
+    } else {
+        let mut files: Vec<&CliText> = Vec::new();
+        for f in &errors {
+            if !files.contains(&&f.path) {
+                files.push(&f.path);
+            }
+        }
+        out.push_str(&format!(
+            "\n{} error(s) in {} file(s)\n",
+            errors.len(),
+            files.len()
+        ));
+    }
+    out.write_stdout();
 }
 
 /// JSON format: a flat array of objects matching the reference's field
@@ -4580,8 +4726,11 @@ fn json_document(findings: &[Finding]) -> String {
             buf.push(',');
         }
         buf.push('{');
-        // Mandatory fields — always present.
-        push_kv_str(&mut buf, "path", &f.path, true);
+        // Mandatory fields — always present. The path is the lossy UTF-8 view:
+        // the reference's `JSON.pretty_generate` raises `JSON::GeneratorError`
+        // on a non-UTF-8 path (upstream #3483); rigor-rs adjudicates safely
+        // (valid JSON, U+FFFD in the path field, no crash) — see ADR-0011.
+        push_kv_str(&mut buf, "path", f.path.as_str(), true);
         push_kv_num(&mut buf, "line", f.line);
         push_kv_num(&mut buf, "column", f.column);
         push_kv_str(&mut buf, "severity", f.diag.severity.as_str(), false);
@@ -4698,6 +4847,145 @@ fn print_rendered(
     }
 }
 
+/// Byte-echoing CI formats (upstream #3483): a non-UTF-8 path is emitted as
+/// its raw bytes, with the format's documented escapes applied; valid UTF-8
+/// runs keep using the pinned String renderers.
+fn has_lossy_path(findings: &[Finding]) -> bool {
+    findings.iter().any(|f| f.path.is_lossy())
+}
+
+fn print_github(findings: &[Finding]) {
+    if !has_lossy_path(findings) {
+        print_rendered(findings, diagnostic_formats::render_github);
+        return;
+    }
+    let mut out = RawText::new();
+    for (i, f) in findings.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n");
+        }
+        let level = match f.diag.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "notice",
+        };
+        out.push_str(&format!("::{level} file="));
+        out.push_bytes(&diagnostic_formats::gh_escape_prop_bytes(f.path.bytes()));
+        out.push_str(&format!(",line={},col={}", f.line, f.column));
+        if let Some(rule) = displayed_rule(&f.diag) {
+            out.push_str(",title=");
+            out.push_str(&diagnostic_formats::gh_escape_prop(rule));
+        }
+        out.push_str("::");
+        out.push_str(&diagnostic_formats::gh_escape_data(&f.diag.message));
+    }
+    if !out.is_empty() {
+        out.push_str("\n");
+        out.write_stdout();
+    }
+}
+
+fn print_checkstyle(findings: &[Finding]) {
+    if !has_lossy_path(findings) {
+        print_rendered(findings, diagnostic_formats::render_checkstyle);
+        return;
+    }
+    let mut groups: Vec<(Vec<u8>, Vec<&Finding>)> = Vec::new();
+    for f in findings {
+        let key = f.path.bytes().to_vec();
+        if let Some(group) = groups.iter_mut().find(|(p, _)| *p == key) {
+            group.1.push(f);
+        } else {
+            groups.push((key, vec![f]));
+        }
+    }
+    let mut out = RawText::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<checkstyle>\n");
+    for (path, group) in groups {
+        out.push_str("  <file name=\"");
+        out.push_bytes(&diagnostic_formats::xml_escape_bytes(&path));
+        out.push_str("\">\n");
+        for f in group {
+            out.push_str(&format!(
+                "    <error line=\"{}\" column=\"{}\" severity=\"{}\" message=\"{}\"",
+                f.line,
+                f.column,
+                f.diag.severity.as_str(),
+                diagnostic_formats::xml_escape(&f.diag.message),
+            ));
+            if let Some(rule) = displayed_rule(&f.diag) {
+                out.push_str(&format!(
+                    " source=\"{}\"",
+                    diagnostic_formats::xml_escape(rule)
+                ));
+            }
+            out.push_str(" />\n");
+        }
+        out.push_str("  </file>\n");
+    }
+    out.push_str("</checkstyle>\n");
+    out.write_stdout();
+}
+
+fn print_junit(findings: &[Finding]) {
+    if !has_lossy_path(findings) {
+        print_rendered(findings, diagnostic_formats::render_junit);
+        return;
+    }
+    let mut out = RawText::new();
+    out.push_str(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"rigor\" tests=\"{}\" failures=\"{}\">\n",
+        findings.len(),
+        findings.len()
+    ));
+    for f in findings {
+        let mut name = f.path.bytes().to_vec();
+        name.extend_from_slice(format!(":{}:{}", f.line, f.column).as_bytes());
+        out.push_str("  <testcase name=\"");
+        out.push_bytes(&diagnostic_formats::xml_escape_bytes(&name));
+        out.push_str("\" classname=\"");
+        out.push_str(&diagnostic_formats::xml_escape(
+            displayed_rule(&f.diag).unwrap_or("rigor"),
+        ));
+        out.push_str("\">\n    <failure type=\"");
+        out.push_str(f.diag.severity.as_str());
+        out.push_str("\" message=\"");
+        out.push_str(&diagnostic_formats::xml_escape(&f.diag.message));
+        out.push_str("\" />\n  </testcase>\n");
+    }
+    out.push_str("</testsuite>\n");
+    out.write_stdout();
+}
+
+fn print_teamcity(findings: &[Finding]) {
+    if !has_lossy_path(findings) {
+        print_rendered(findings, diagnostic_formats::render_teamcity);
+        return;
+    }
+    let mut out = RawText::new();
+    out.push_str(
+        "##teamcity[inspectionType id='rigor' name='rigor' category='rigor' description='Rigor inspection']",
+    );
+    for f in findings {
+        let text = match displayed_rule(&f.diag) {
+            Some(rule) => format!("{} [{}]", f.diag.message, rule),
+            None => f.diag.message.clone(),
+        };
+        let sev = match f.diag.severity {
+            Severity::Error => "ERROR",
+            Severity::Warning => "WARNING",
+            Severity::Info => "INFO",
+        };
+        out.push_str("\n##teamcity[inspection typeId='rigor' message='");
+        out.push_str(&diagnostic_formats::teamcity_escape(&text));
+        out.push_str("' file='");
+        out.push_bytes(&diagnostic_formats::teamcity_escape_bytes(f.path.bytes()));
+        out.push_str(&format!("' line='{}' SEVERITY='{sev}']", f.line));
+    }
+    out.push_str("\n");
+    out.write_stdout();
+}
+
 /// Project each finding's stored 1-based (line, column) — resolved once at
 /// production ([`rigor_parse::LineIndex::line_col`]) — into the fields the CI formatters read.
 /// `rule_id` is rigor-rs's qualified rule (the `builtin` family is kept bare
@@ -4706,14 +4994,25 @@ fn to_rendered(findings: &[Finding]) -> Vec<Rendered<'_>> {
     findings
         .iter()
         .map(|f| Rendered {
-            path: &f.path,
+            path: f.path.as_str(),
             line: f.line,
             column: f.column,
             severity: f.diag.severity,
-            rule_id: f.diag.qualified_rule(),
+            rule_id: displayed_rule(&f.diag),
             message: &f.diag.message,
         })
         .collect()
+}
+
+/// The rule id a diagnostic displays: the reference's path-expansion errors
+/// carry `rule: nil` (no bracket, no `title=`/`source=`), while rigor-rs keeps
+/// a synthetic internal id (ADR-0040) — hide it from the rendered outputs so
+/// the visible row matches the reference.
+fn displayed_rule(diag: &Diagnostic) -> Option<&'static str> {
+    match diag.rule_id {
+        "path.not-found" | "path.not-ruby" => None,
+        _ => diag.qualified_rule(),
+    }
 }
 
 /// CI auto-detection augmentation (ADR-51 WD7), called only for `--format text`.
@@ -4728,14 +5027,13 @@ fn emit_ci_detected_output(findings: &[Finding]) {
     match platform.tier {
         ci_detector::Tier::NativeStdout => {
             // Render in the platform's native stdout format on top of the text.
-            let rows = to_rendered(findings);
-            let output = match platform.format {
-                Some("github") => diagnostic_formats::render_github(&rows),
-                Some("teamcity") => diagnostic_formats::render_teamcity(&rows),
-                _ => String::new(),
-            };
-            if !output.is_empty() {
-                println!("{output}");
+            // Route through the same byte-preserving writers as an explicit
+            // `--format`: a non-UTF-8 path must stay raw in the auto-emitted
+            // annotation too (upstream #3483).
+            match platform.format {
+                Some("github") => print_github(findings),
+                Some("teamcity") => print_teamcity(findings),
+                _ => {}
             }
         }
         ci_detector::Tier::NativeArtifact | ci_detector::Tier::Reviewdog => {

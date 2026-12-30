@@ -706,6 +706,7 @@ impl<'i> Typer<'i> {
                     env,
                     interner,
                     false,
+                    false,
                 )
                 .unwrap_or_else(|| interner.untyped())
             }
@@ -2303,30 +2304,12 @@ impl<'i> Typer<'i> {
         self.predicate_polarity(interner, ty)
     }
 
-    pub(crate) fn predicate_polarity(&self, interner: &Interner, ty: TypeId) -> Option<bool> {
-        match interner.get(ty) {
-            Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => Some(false),
-            Type::Constant(_)
-            | Type::Nominal { .. }
-            | Type::Tuple(_)
-            | Type::HashShape(_, _)
-            | Type::IntegerRange { .. }
-            | Type::Singleton(_)
-            | Type::DataInstance { .. } => Some(true),
-            Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_TRUTHY
-                    || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
-            {
-                Some(true)
-            }
-            Type::Refined { refinement, .. }
-                if *refinement == rigor_types::RefinementId::RBS_FALSEY
-                    || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
-            {
-                Some(false)
-            }
-            _ => None,
-        }
+    /// `Narrowing.predicate_certainty` is the single owner of branch
+    /// certainty: a union whose members are all falsey (e.g. a failed
+    /// `FalseClass` joined with `NilClass`) is falsey on the reference, and
+    /// `NilClass` / `FalseClass` nominals are falsey rather than truthy.
+    pub(crate) fn predicate_polarity(&self, interner: &mut Interner, ty: TypeId) -> Option<bool> {
+        self.predicate_certainty(ty, interner)
     }
 
     /// Intern a bare `Nominal { class }` for a registered core class name, or
@@ -5036,6 +5019,260 @@ impl<'i> Typer<'i> {
             })
     }
 
+    /// Kernel/Object answers for a modelled `self` whose class is not in RBS
+    /// (rigor-rs#1405). `call_receiver_type_for` adopts `scope.self_type` and
+    /// the user-class fallback then reads Object/Kernel. An undeclared class
+    /// never reaches that read: `implicit_self_answer_for_call` returns
+    /// `None` before the Object surface. These are the names the reference
+    /// still types on that `self`.
+    ///
+    /// `self`-returning methods use [`Self::intern_rbs_truthiness`], not
+    /// `Nominal[Object]` or `Nominal[Q]`: either nominal fires
+    /// `undefined-method` on `.zork`, and the reference stays silent. The
+    /// marker already answers `.to_s` as String and `.nil?` as false.
+    /// `singleton_class` uses the same marker, so `.name` stays silent rather
+    /// than becoming `undefined-method` for `Class`.
+    ///
+    /// Sits after the project-sig answer, `file_def_literal`,
+    /// `toplevel_def_literal`, and the toplevel-def shadow. A plain instance
+    /// `def freeze = nil` is not a veto (the reference still answers Kernel).
+    /// A project RBS declaration and a macro definer (`attr_*`,
+    /// `define_method`) are: the reference answers the sig, or `Dynamic`, and
+    /// a Kernel `.to_s` would be a false positive.
+    fn undeclared_self_object_method(
+        &self,
+        ast: &LoweredAst,
+        method: &str,
+        args: &[NodeId],
+        has_block: bool,
+        span: Option<rigor_parse::Span>,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !matches!(
+            method,
+            "freeze"
+                | "dup"
+                | "itself"
+                | "tap"
+                | "singleton_class"
+                | "inspect"
+                | "hash"
+                | "object_id"
+                | "methods"
+        ) {
+            return None;
+        }
+        // Empty args only. A block is the `tap` contract; every other name
+        // declines, as does `freeze(1)` / `methods(false)`.
+        if !args.is_empty() || (has_block && method != "tap") {
+            return None;
+        }
+        let site = span?;
+        if self
+            .reach_index(ast)
+            .inside_self_rebinding_block_span(site)
+        {
+            return None;
+        }
+        let (qual, singleton) = match self.call_self(ast, site) {
+            crate::dead::CallSelf::Instance(q) if !q.is_empty() => (q, false),
+            crate::dead::CallSelf::Singleton(q) if !q.is_empty() => (q, true),
+            _ => return None,
+        };
+        // Instance `self` inside an unnamed `Struct.new` / `Data.define`
+        // whose symbol member is this name. The member shadows `Object`;
+        // answering `inspect` as String is the #1430/#1431 interaction
+        // (the reference stays silent on `.bit_length`). Class-body and
+        // `def self.` do not take this sentinel — the member does not
+        // shadow the class object.
+        if qual == "#<struct-member>" {
+            return None;
+        }
+        if self.object_surface_vetoed(&qual, method, singleton) {
+            return None;
+        }
+        // Instance ancestry only. A singleton `self` is the class object;
+        // its chain is not the instance superclass the rows below walk.
+        let dispatchless = !singleton
+            && match self.instance_ancestor_gate(&qual, method) {
+                AncestorGate::Decline => return None,
+                AncestorGate::Dispatchless => true,
+                AncestorGate::Answer => false,
+            };
+        Some(match method {
+            "inspect" => self.nominal_or_untyped("String", interner),
+            "hash" | "object_id" => self.nominal_or_untyped("Integer", interner),
+            "methods" => self.array_of_symbol(interner),
+            // A self-return keeps the original receiver (`self_type_override`).
+            // `RBS_TRUTHY`'s `.to_s` is always String, which is a false
+            // positive when an ancestor's `to_s` names that ancestor
+            // (`String#to_s`) and the reference declines the hop. The
+            // dispatchless marker stays truthy and leaves `.to_s` untyped.
+            _ if dispatchless => self.intern_rbs_dispatchless_truthiness(true, interner),
+            _ => self.intern_rbs_truthiness(true, interner),
+        })
+    }
+
+    /// How an instance `self`'s written ancestry changes the #1405 answer.
+    ///
+    /// `try_user_class_fallback` declines a name a core ancestor declares
+    /// before `Object` when that declaration's return mentions the walked
+    /// ancestry (`returns_the_walked_ancestry?`): `String#inspect: () ->
+    /// String` stays untyped on `class Q < String`, while `Array#inspect`
+    /// and `String#hash` do not mention their owner and still answer. A
+    /// project `sig/` ancestor's own declaration outranks the fallback the
+    /// same way. A plain source `def` is not a declaration.
+    fn instance_ancestor_gate(&self, qual: &str, method: &str) -> AncestorGate {
+        let mut queue = vec![qual.to_string()];
+        let mut seen = Vec::new();
+        let mut dispatchless = false;
+        while let Some(current) = queue.pop() {
+            if seen.len() > crate::source_index::OVERRIDE_ANCESTOR_WALK_LIMIT {
+                // Uncertainty: do not invent a Kernel answer.
+                return AncestorGate::Decline;
+            }
+            if seen.iter().any(|name| name == &current) {
+                continue;
+            }
+            seen.push(current.clone());
+            for raw in self.source.written_ancestor_names(&current) {
+                let raw = raw.trim_start_matches("::");
+                if let Some(project) = self.source.resolve_override_ancestor(&current, raw) {
+                    if self.project_rbs_declares(&project, method)
+                        || self.project_rbs_declares(raw, method)
+                    {
+                        return AncestorGate::Decline;
+                    }
+                    queue.push(project);
+                    continue;
+                }
+                if self.project_rbs_declares(raw, method) {
+                    return AncestorGate::Decline;
+                }
+                if !self.core_class_known(raw) {
+                    continue;
+                }
+                if !matches!(
+                    method,
+                    "freeze" | "dup" | "itself" | "tap" | "singleton_class"
+                ) && self.core_return_mentions_ancestor(raw, method)
+                {
+                    return AncestorGate::Decline;
+                }
+                if self.ancestor_to_s_mentions_owner(raw) {
+                    dispatchless = true;
+                }
+            }
+        }
+        if dispatchless {
+            AncestorGate::Dispatchless
+        } else {
+            AncestorGate::Answer
+        }
+    }
+
+    /// A project `sig/` class or module's own instance declaration. Source
+    /// `def`s are not in this table.
+    fn project_rbs_declares(&self, name: &str, method: &str) -> bool {
+        (self.index.is_project_sig_class(name)
+            || self.index.is_qualified_project_sig_class(name))
+            && self.index.instance_declared_own(name, method)
+    }
+
+    fn core_class_known(&self, name: &str) -> bool {
+        self.index.knows_toplevel_class(name) || self.index.knows_qualified_class(name)
+    }
+
+    /// `returns_the_walked_ancestry?` for one written core ancestor: some
+    /// class before `Object` declares `method`, and `method_return` names
+    /// that class or one of its ancestors. `Object` / `Kernel` /
+    /// `BasicObject` are the surface this fallback exists to answer, so the
+    /// walk stops there.
+    fn core_return_mentions_ancestor(&self, ancestor: &str, method: &str) -> bool {
+        self.core_chain_before_object(ancestor).iter().any(|owner| {
+            self.index.instance_declared_own(owner, method)
+                && self.return_mentions_owner(owner, method)
+        })
+    }
+
+    fn ancestor_to_s_mentions_owner(&self, ancestor: &str) -> bool {
+        self.core_chain_before_object(ancestor).iter().any(|owner| {
+            self.index.instance_declared_own(owner, "to_s")
+                && self.return_mentions_owner(owner, "to_s")
+        })
+    }
+
+    fn core_chain_before_object(&self, ancestor: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let chained = self.index.ancestor_names(ancestor).unwrap_or_default();
+        for name in std::iter::once(ancestor).chain(chained.iter().copied()) {
+            if matches!(name, "Object" | "Kernel" | "BasicObject") {
+                break;
+            }
+            if !out.iter().any(|seen| seen == name) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    fn return_mentions_owner(&self, owner: &str, method: &str) -> bool {
+        let Some(ret) = self.index.method_return(owner, method) else {
+            return false;
+        };
+        let ret = ret.strip_prefix("::").unwrap_or(ret);
+        ret == owner
+            || self
+                .index
+                .ancestor_names(owner)
+                .is_some_and(|names| {
+                    let names: &[&str] = names.as_slice();
+                    names.contains(&ret)
+                })
+    }
+
+    /// Project RBS and macro definers outrank the #1405 Object fallback.
+    /// A plain instance `def` does not.
+    fn object_surface_vetoed(&self, qual: &str, method: &str, singleton: bool) -> bool {
+        if singleton {
+            return self.index.singleton_declared_own(qual, method)
+                || self
+                    .source
+                    .project_declares_singleton_method(qual, method);
+        }
+        if self.index.instance_declared_own(qual, method) {
+            return true;
+        }
+        // `project_declares_method` is true for a plain `def` and for a
+        // macro. `owner_defines` is the fold walk's `def` nodes only, so the
+        // conjunction is the macro (`attr_*`, `define_method`) the reference
+        // answers as `Dynamic` ahead of Object.
+        self.source
+            .project_declares_method(self.file_key(), qual, method)
+            && !self
+                .source
+                .owner_defines(qual, method, DefKind::Instance)
+    }
+
+    /// `Kernel#methods: (?boolish) -> Array[Symbol]`. A missing class id
+    /// declines to the truthy marker rather than rendering `for Array`.
+    fn array_of_symbol(&self, interner: &mut Interner) -> TypeId {
+        let (Some(array), Some(symbol)) = (
+            self.index.class_id("Array"),
+            self.index.class_id("Symbol"),
+        ) else {
+            return self.intern_rbs_truthiness(true, interner);
+        };
+        let sym = interner.intern(Type::Nominal {
+            class: symbol,
+            args: vec![],
+        });
+        interner.intern(Type::Nominal {
+            class: array,
+            args: vec![sym],
+        })
+    }
+
     /// The span of an explicit `self` receiver whose call may share the
     /// implicit-self route. An unmodelled `self` (file top level, an
     /// unmodelled receiver def) and a `self` inside a self-rebinding block
@@ -5078,7 +5315,7 @@ impl<'i> Typer<'i> {
     ) -> Option<TypeId> {
         let span = self.explicit_self_modelled_span(ast, receiver)?;
         self.type_implicit_self_call(
-            ast, method, args, has_block, Some(span), env, interner, false,
+            ast, method, args, has_block, Some(span), env, interner, true, false,
         )
     }
 
@@ -5133,6 +5370,7 @@ impl<'i> Typer<'i> {
         span: Option<rigor_parse::Span>,
         env: &TypeEnv,
         interner: &mut Interner,
+        explicit_self: bool,
         intrinsic_only: bool,
     ) -> Option<TypeId> {
         // Implicit-self `nil?` (rigor-rs#1212): a modelled `self` whose `nil?`
@@ -5180,6 +5418,11 @@ impl<'i> Typer<'i> {
                 crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
                 crate::dead::CallSelf::Unmodelled => (String::new(), DefKind::Instance),
             };
+            if let Some(ty) = self.project_sig_union_implicit_self_return(
+                &qual, kind, method, args, has_block, interner,
+            ) {
+                return Some(ty);
+            }
             let plain_args = args
                 .iter()
                 .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));
@@ -5212,7 +5455,7 @@ impl<'i> Typer<'i> {
             // A same-file TOPLEVEL `def helper = "top"` folds the same way
             // (rigor-rs#368's predicate-path precedent; `self_type_answers?`
             // still vetoes inside a scope that defines the name).
-            if args.is_empty() {
+            if args.is_empty() && !explicit_self {
                 if let Some(scalar) =
                     self.file_def_literal(ast, method, span, &mut Vec::new())
                 {
@@ -5230,7 +5473,7 @@ impl<'i> Typer<'i> {
         // format(1).bit_length }` fires `for String` on BOTH engines — so the
         // fold declines there and the call falls through to the Kernel path.
         if let Some(scalar) = self.source.toplevel_def_literal(method, args.len()) {
-            if let Some(site) = span {
+            if let Some(site) = span.filter(|_| !explicit_self) {
                 if !self.self_answers(ast, site, method) && !self.inside_block(ast, site) {
                     return Some(interner.intern(Type::Constant(scalar)));
                 }
@@ -5243,13 +5486,22 @@ impl<'i> Typer<'i> {
         // (rigor-rs#462 review). Decline so the call widens to untyped —
         // inside a literal block the Kernel binding still stands, so the
         // shadow does not reach there.
-        if let Some(site) = span {
+        if let Some(site) = span.filter(|_| !explicit_self) {
             if self.source.is_toplevel_def(self.file_key(), method)
                 && !self.inside_block(ast, site)
                 && !self.self_answers(ast, site, method)
             {
                 return None;
             }
+        }
+        // rigor-rs#1405. After the project-sig answer, `file_def_literal`,
+        // `toplevel_def_literal`, and the toplevel-def shadow above (which an
+        // explicit `self` skips, #1403), so a project `def freeze: () -> nil`
+        // and a receiverless `def freeze = nil` keep today's answers.
+        if let Some(ty) =
+            self.undeclared_self_object_method(ast, method, args, has_block, span, interner)
+        {
+            return Some(ty);
         }
         // An unmodelled implicit self (file top level, a toplevel `def`, a
         // receiver-bearing `def Foo.m`) falls back to `implicit_top_level_self`
@@ -5276,7 +5528,20 @@ impl<'i> Typer<'i> {
         // User-redefinition guard (conservative file-wide substitute for the
         // reference's scope-aware check): a `def <name>` anywhere in the file
         // disables the fold for that name (under-emit, FP-safe).
-        if self.file_defines_method(ast, method) {
+        //
+        // rigor-rs#1403: explicit `self.x` never binds a top-level `def x`
+        // (reference `TopLevelDef.try_call` requires `node.receiver.nil?`).
+        // The reference's `KernelDispatch` still declines its fold when a
+        // top-level def shadows the name, then RBS dispatch answers the
+        // conversion's nominal class. Keep that nominal answer for the
+        // conversion family instead of folding the user def's body or
+        // declining to Dynamic.
+        let def_in_file = self.file_defines_method(ast, method);
+        let explicit_nominal_fallback = explicit_self
+            && def_in_file
+            && matches!(method, "format" | "sprintf" | "String" | "Integer" | "Float")
+            && span.is_none_or(|site| !self.self_answers(ast, site, method));
+        if def_in_file && !explicit_nominal_fallback {
             return None;
         }
         // Splat / forwarding guard: rigor-parse lowers a `*a` splat arg to a
@@ -5478,49 +5743,51 @@ impl<'i> Typer<'i> {
         // the nominal fallback below, because the reference does not go silent
         // there either — its literal-string lift / RBS envelope still types
         // `format("%d", "abc")` String and `Integer("abc")` Integer (fixture 53).
-        if let Some(scalars) = self.pin_arg_scalars(ast, args, env, interner) {
-            // Upstream v0.4.6 (#2125 / #2247): a `format` whose widths blow
-            // the byte limit answers the reference's `literal-string`, which
-            // the port does not model — untyped, not a drifting `String`.
-            if matches!(method, "format" | "sprintf") {
-                if let Some((Scalar::Str(tmpl), rest)) = scalars.split_first() {
-                    if crate::folding::format_blows_up(tmpl, rest) {
-                        return Some(interner.untyped());
+        if !explicit_nominal_fallback {
+            if let Some(scalars) = self.pin_arg_scalars(ast, args, env, interner) {
+                // Upstream v0.4.6 (#2125 / #2247): a `format` whose widths blow
+                // the byte limit answers the reference's `literal-string`, which
+                // the port does not model — untyped, not a drifting `String`.
+                if matches!(method, "format" | "sprintf") {
+                    if let Some((Scalar::Str(tmpl), rest)) = scalars.split_first() {
+                        if crate::folding::format_blows_up(tmpl, rest) {
+                            return Some(interner.untyped());
+                        }
                     }
                 }
-            }
-            let folded: Option<Scalar> = match method {
-                "format" | "sprintf" => {
-                    // Template = first arg (a Constant string); the rest are the
-                    // format arguments.
-                    scalars.split_first().and_then(|(template, rest)| {
-                        let Scalar::Str(tmpl) = template else {
-                            return None;
-                        };
-                        kernel_fold::sprintf(tmpl, rest).map(Scalar::Str)
-                    })
-                }
-                "String" => match scalars.as_slice() {
-                    // `String(s)` returns `s` itself, a broken-UTF-8 one included.
-                    [only @ Scalar::BrokenStr(_)] => Some(only.clone()),
-                    [only] => kernel_fold::ruby_string_of(only).map(Scalar::Str),
-                    _ => None,
-                },
-                "Integer" => match scalars.as_slice() {
-                    [only] => kernel_fold::ruby_integer(only, None).map(Scalar::Int),
-                    [only, Scalar::Int(base)] => {
-                        kernel_fold::ruby_integer(only, Some(*base)).map(Scalar::Int)
+                let folded: Option<Scalar> = match method {
+                    "format" | "sprintf" => {
+                        // Template = first arg (a Constant string); the rest are the
+                        // format arguments.
+                        scalars.split_first().and_then(|(template, rest)| {
+                            let Scalar::Str(tmpl) = template else {
+                                return None;
+                            };
+                            kernel_fold::sprintf(tmpl, rest).map(Scalar::Str)
+                        })
                     }
+                    "String" => match scalars.as_slice() {
+                        // `String(s)` returns `s` itself, a broken-UTF-8 one included.
+                        [only @ Scalar::BrokenStr(_)] => Some(only.clone()),
+                        [only] => kernel_fold::ruby_string_of(only).map(Scalar::Str),
+                        _ => None,
+                    },
+                    "Integer" => match scalars.as_slice() {
+                        [only] => kernel_fold::ruby_integer(only, None).map(Scalar::Int),
+                        [only, Scalar::Int(base)] => {
+                            kernel_fold::ruby_integer(only, Some(*base)).map(Scalar::Int)
+                        }
+                        _ => None,
+                    },
+                    "Float" => match scalars.as_slice() {
+                        [only] => kernel_fold::ruby_float(only).map(Scalar::Float),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                "Float" => match scalars.as_slice() {
-                    [only] => kernel_fold::ruby_float(only).map(Scalar::Float),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(folded) = folded {
-                return Some(interner.intern(Type::Constant(folded)));
+                };
+                if let Some(folded) = folded {
+                    return Some(interner.intern(Type::Constant(folded)));
+                }
             }
         }
         if intrinsic_only {
@@ -5538,7 +5805,8 @@ impl<'i> Typer<'i> {
         // runtime) stays unfolded. `Hash` was handled above and keeps declining.
         // The shadow-def / splat guards above already ran, so this preserves the
         // reference's FP envelope (a `def Float` in the file still declines — an
-        // FP-safe under-emit).
+        // FP-safe under-emit, except the explicit-self top-level-def nominal
+        // answer above, #1403).
         let nominal_class = match (method, args.len()) {
             ("format" | "sprintf", n) if n >= 1 => Some("String"),
             ("String", 1) | ("Float", 1) | ("Integer", 1 | 2) => Some(method),
@@ -5675,6 +5943,19 @@ impl<'i> Typer<'i> {
 /// a predefined value the path write shadows. `Miss` includes the soft stops
 /// (a class/RBS/predefined binding, or a bare write the #910/C5 rungs own),
 /// which end this walk but leave the ordinary constant typer to answer.
+/// How a written ancestor changes the #1405 Object fallback.
+enum AncestorGate {
+    /// No ancestor outranks Kernel/Object.
+    Answer,
+    /// The call stays untyped. Answering would emit a diagnostic the
+    /// reference does not.
+    Decline,
+    /// Truthy, but `.to_s` / `.nil?` stay untyped. The reference's
+    /// self-return keeps the original receiver, whose `to_s` the ancestor
+    /// decline leaves untyped.
+    Dispatchless,
+}
+
 enum ScalarConstantRead {
     Answer(TypeId),
     Stop,

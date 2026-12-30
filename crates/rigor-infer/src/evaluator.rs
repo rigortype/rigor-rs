@@ -390,6 +390,7 @@ fn evaluate_program_with_shadow(
         unevaluated_operand: 0,
         skip_chain_kill_for: None,
         chain_receiver_operand: None,
+        in_singleton_class: false,
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -577,6 +578,10 @@ struct Evaluator<'a, 'i> {
     /// Node id of the direct receiver currently being evaluated as a call
     /// operand; a live chain-address read there must not clear its own fact.
     chain_receiver_operand: Option<NodeId>,
+    /// True while evaluating the body of a `class << ...` singleton class, so
+    /// nested `def`s resolve their RBS singleton signature for parameter
+    /// binding (`MethodParameterBinder`'s `@singleton`).
+    in_singleton_class: bool,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -594,6 +599,19 @@ pub(crate) fn kernel_loop_receiver_node(ast: &LoweredAst, receiver: Option<NodeI
             _ => false,
         },
     }
+}
+
+#[derive(Clone, Copy)]
+enum DefSlotKind {
+    RequiredPositional,
+    OptionalPositional,
+    Keyword,
+}
+
+enum SlotDeclared {
+    Type(rigor_index::RetainedParamType),
+    NotPassed,
+    Misaligned,
 }
 
 impl<'a, 'i> Evaluator<'a, 'i> {
@@ -955,9 +973,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // method bodies. Blocks/lambdas still wait for S12 because they DO
             // capture outer locals.
             Node::Definition {
+                name,
+                is_singleton_class,
+                singleton_name,
+                receiver_def_name,
+                def_receiver_path,
+                param_shape,
+                param_names,
                 body,
                 singleton_operand,
-                param_names,
+                span,
                 ..
             } => {
                 self.defer(node, DeferredKind::ScopeBarriers);
@@ -965,7 +990,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 if let Some(operand) = singleton_operand {
                     post = self.evaluate(operand, &post).1;
                 }
-                self.eval_fresh_body(&body, &param_names);
+                if is_singleton_class {
+                    let previous = self.in_singleton_class;
+                    self.in_singleton_class = true;
+                    self.eval_fresh_body(&body, &param_names);
+                    self.in_singleton_class = previous;
+                } else {
+                    let bindings = self.def_param_bindings(
+                        span,
+                        name.as_deref(),
+                        singleton_name.as_deref(),
+                        receiver_def_name.as_deref(),
+                        def_receiver_path.as_deref(),
+                        &param_shape,
+                        &param_names,
+                    );
+                    self.eval_fresh_body_with_bindings(&body, &param_names, &bindings);
+                }
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, post)
             }
@@ -5096,6 +5137,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// by node id, not a control-flow state: keeping the body's dead arms is
     /// exactly what stops propagation from inventing scopes inside them.
     fn eval_fresh_body(&mut self, body: &[NodeId], param_names: &[String]) {
+        self.eval_fresh_body_with_bindings(body, param_names, &[]);
+    }
+
+    fn eval_fresh_body_with_bindings(
+        &mut self,
+        body: &[NodeId],
+        param_names: &[String],
+        bindings: &[(String, TypeId)],
+    ) {
         if body.is_empty() {
             return;
         }
@@ -5107,6 +5157,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut seed = Scope::new(self.interner);
         for name in param_names {
             seed = seed.with_local(name, self.interner.untyped());
+        }
+        for (name, ty) in bindings {
+            seed = seed.with_local(name, *ty);
         }
         // `Scope#with_match_frame` (scope.rb:1359, stamped by `eval_def`
         // :9272 and `eval_class_or_module` :9232): the body runs in a frame
@@ -5120,6 +5173,177 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.to_vec()));
         }
         let _ = self.eval_statements(body, &seed);
+    }
+
+    /// The RBS-declared parameter types of a project-`sig/` method, the
+    /// reference's `MethodParameterBinder#bind`. A `def` in a class the
+    /// project declares in `sig/` binds its parameters from the matching
+    /// overloads (positional required/optional and keywords; the shape this
+    /// port can align). Every other shape and every non-project-sig class
+    /// keeps the untyped seed. The exhaustive `case`/`when` rule needs these
+    /// types: a `(Integer | String x)` parameter narrows to `Bot` past its
+    /// clauses on the reference, dropping the `nil` arm (issue #1412).
+    #[allow(clippy::too_many_arguments)]
+    fn def_param_bindings(
+        &mut self,
+        span: Span,
+        name: Option<&str>,
+        singleton_name: Option<&str>,
+        receiver_def_name: Option<&str>,
+        def_receiver_path: Option<&str>,
+        param_shape: &rigor_parse::ParamShape,
+        param_names: &[String],
+    ) -> Vec<(String, TypeId)> {
+        let prefix = self.typer.enclosing_prefix_in(self.ast, span);
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let class_path = prefix.join("::");
+        let lexical_tail = prefix.last().map(String::as_str);
+        let (method, singleton) = if let Some(method) = singleton_name {
+            (method, true)
+        } else if let Some(method) = name {
+            (method, self.in_singleton_class)
+        } else if let Some(method) = receiver_def_name {
+            let targets_self = def_receiver_path.is_some_and(|path| {
+                lexical_tail.is_some_and(|tail| {
+                    tail == path || tail.ends_with(&format!("::{path}"))
+                })
+            });
+            if !targets_self {
+                return Vec::new();
+            }
+            (method, true)
+        } else {
+            return Vec::new();
+        };
+        let index = self.typer.index;
+        if !(index.is_qualified_project_sig_class(&class_path)
+            || index.is_project_sig_class(&class_path))
+        {
+            return Vec::new();
+        }
+        // Rest/trailing/kwrest/block/destructured shapes need the full slot
+        // alignment this slice does not carry; leave them untyped.
+        if param_shape.has_rest
+            || param_shape.posts != 0
+            || param_shape.has_kwrest
+            || param_shape.has_block
+            || param_shape.forwarding
+        {
+            return Vec::new();
+        }
+        let positional = param_shape.required + param_shape.optional;
+        if param_names.len() != positional + param_shape.keywords.len() {
+            return Vec::new();
+        }
+        let overloads = if singleton {
+            index.qualified_singleton_method_overloads(&class_path, method)
+        } else {
+            index.qualified_method_overloads(&class_path, method)
+        };
+        let Some(overloads) = overloads else {
+            return Vec::new();
+        };
+        if overloads.is_empty() || overloads.iter().any(|ov| ov.has_untyped_overload) {
+            return Vec::new();
+        }
+        let accepts_keywords = !param_shape.keywords.is_empty();
+        let mut bindings: Vec<(String, TypeId)> = Vec::new();
+        let mut slot_type = |slot_kind: DefSlotKind,
+                             slot_name: &str,
+                             slot_index: usize|
+         -> Option<TypeId> {
+            let mut translated: Vec<TypeId> = Vec::new();
+            for ov in &overloads {
+                let declared = match slot_kind {
+                    DefSlotKind::RequiredPositional | DefSlotKind::OptionalPositional => {
+                        let position = match slot_kind {
+                            DefSlotKind::RequiredPositional => slot_index,
+                            DefSlotKind::OptionalPositional => param_shape.required + slot_index,
+                            DefSlotKind::Keyword => unreachable!(),
+                        };
+                        if !accepts_keywords
+                            && (!ov.required_keywords.is_empty()
+                                || !ov.optional_keywords.is_empty()
+                                || ov.rest_keyword.is_some())
+                            && position >= ov.required_positionals.len()
+                        {
+                            return None;
+                        }
+                        if ov.has_trailing_positionals {
+                            return None;
+                        }
+                        let required = ov.required_positionals.len();
+                        if position < required {
+                            SlotDeclared::Type(ov.required_positionals[position].clone())
+                        } else if let Some(ty) = ov.optional_positionals.get(position - required) {
+                            SlotDeclared::Type(ty.clone())
+                        } else if ov.has_rest_positionals {
+                            SlotDeclared::Misaligned
+                        } else {
+                            SlotDeclared::NotPassed
+                        }
+                    }
+                    DefSlotKind::Keyword => {
+                        if let Some((_, ty)) = ov
+                            .required_keywords
+                            .iter()
+                            .chain(ov.optional_keywords.iter())
+                            .find(|(name, _)| *name == slot_name)
+                        {
+                            SlotDeclared::Type(ty.clone())
+                        } else if ov.rest_keyword.is_some() {
+                            SlotDeclared::Misaligned
+                        } else {
+                            SlotDeclared::NotPassed
+                        }
+                    }
+                };
+                match declared {
+                    SlotDeclared::Misaligned => return None,
+                    SlotDeclared::NotPassed => continue,
+                    SlotDeclared::Type(declared) => {
+                        let ty = self
+                            .typer
+                            .translate_retained_return(&declared, &class_path, self.interner)
+                            .unwrap_or_else(|| self.interner.untyped());
+                        if !translated.contains(&ty) {
+                            translated.push(ty);
+                        }
+                    }
+                }
+            }
+            if translated.is_empty() {
+                return None;
+            }
+            Some(if translated.len() == 1 {
+                translated[0]
+            } else {
+                rigor_types::Algebra::union(self.interner, &translated)
+            })
+        };
+        for (i, name) in param_names.iter().take(param_shape.required).enumerate() {
+            if let Some(ty) = slot_type(DefSlotKind::RequiredPositional, name, i) {
+                bindings.push((name.clone(), ty));
+            }
+        }
+        for (i, name) in param_names
+            .iter()
+            .skip(param_shape.required)
+            .take(param_shape.optional)
+            .enumerate()
+        {
+            if let Some(ty) = slot_type(DefSlotKind::OptionalPositional, name, i) {
+                bindings.push((name.clone(), ty));
+            }
+        }
+        for (name, _optional) in &param_shape.keywords {
+            if let Some(ty) = slot_type(DefSlotKind::Keyword, name, 0) {
+                bindings.push((name.clone(), ty));
+            }
+        }
+        bindings
     }
 
     /// `right_operand_dead?` (:4473) minus the optimistic-origin veto (a side
@@ -5655,7 +5879,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return untyped;
         };
         if object_non_escaping_method(method) {
-            return recv_ty;
+            return self.typer.block_self_type(recv_ty, self.interner);
         }
         let class = receiver_class_name(self.interner, self.typer, recv_ty);
         if block_yields_collection_element(class.as_deref(), method) {
@@ -7805,6 +8029,7 @@ mod tests {
             unevaluated_operand: 0,
             skip_chain_kill_for: None,
             chain_receiver_operand: None,
+            in_singleton_class: false,
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
