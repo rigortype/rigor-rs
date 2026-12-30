@@ -1360,7 +1360,19 @@ impl<'i> Typer<'i> {
                 // never evaluated on the reference, so `x = guard ? 1 : "s"`
                 // types `1`, not `"s" | 1`.
                 let polarity = crate::version_guard::guard_truthiness(ast, *predicate)
-                    .or_else(|| self.predicate_polarity(interner, pred_ty));
+                    .or_else(|| {
+                        // The reference's `branch_certainty` vetoes a decided
+                        // edge whose predicate is an optimistic carrier
+                        // (`optimistic_carrier?`): a `%a{implicitly-returns-nil}`
+                        // call's non-nil type is not proof. The flat env keeps
+                        // that mark on the call node (`optimistic_calls`); a
+                        // nominal carrier also arrives type-wrapped.
+                        if self.optimistic_call_cause(ast, *predicate).is_some() {
+                            None
+                        } else {
+                            self.predicate_polarity(interner, pred_ty)
+                        }
+                    });
                 match polarity {
                     Some(true) => truthy_ty,
                     Some(false) => falsey_ty,
