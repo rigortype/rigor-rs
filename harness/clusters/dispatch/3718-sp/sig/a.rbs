@@ -1,0 +1,6 @@
+class Sp
+  def two: (Integer) -> Integer | (Integer, Hash[Symbol, Integer]) -> String
+  def id: [T] (T, ?Hash[Symbol, untyped]) -> T
+  def kw: (Integer) -> Integer | (Integer, k: Integer) -> Float
+  def only: (Integer) -> :int | (String) -> :str
+end
