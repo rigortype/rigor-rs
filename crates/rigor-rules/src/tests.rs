@@ -14997,6 +14997,563 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
     assert_eq!(rows[0].3, "undefined method `nope' for 1 | 2");
 }
 
+/// rigor-rs#1400 finding 1: a union return whose member class failed to build
+/// still keeps `.class` dispatchless (silent on `.class.to_s.nope` /
+/// `.class.nil?.nope`), while a failed MODULE member keeps `nil?` through the
+/// Object fallback and declines `to_s`. The measured reference tuples are
+/// encoded with must-still-fire clean controls.
+#[test]
+fn failed_class_union_dot_class_and_failed_module_to_s_1400() {
+    let call = |label: &str, rbs: &str, src: &[u8]| -> Vec<Diagnostic> {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let a = "class Repo\n  include NoSuchMod\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n";
+    for (i, src) in [
+        &b"Q.new.find.class.to_s.nope\n"[..],
+        b"Q.new.find.class.nil?.nope\n",
+        b"x = Q.new.find; x.class.to_s.constantize\n",
+        b"Q.new.find.class.name.nope\n",
+        b"Q.new.find.class.inspect.nope\n",
+        b"Q.new.find.inspect.nope\n",
+        b"Q.new.find.nil?.nope\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let diags = call(&format!("1400-f1-a-{i}"), a, src);
+        assert!(diags.is_empty(), "A row {i}: got {diags:?}");
+    }
+
+    let b = "module Repo\n  include NoSuchMod\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n";
+    let diags = call("1400-f1-b-to-s", b, b"Q.new.find.to_s.nope\n");
+    assert!(diags.is_empty(), "B to_s: got {diags:?}");
+    let diags = call("1400-f1-b-nilq", b, b"Q.new.find.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "B nil?: got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(line_col(b"Q.new.find.nil?.nope\n", diags[0].start_offset), (1, 17));
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+    let diags = call("1400-f1-b-class-to-s", b, b"Q.new.find.class.to_s.nope\n");
+    assert_eq!(diags.len(), 1, "B class.to_s: got {diags:?}");
+    assert_eq!(line_col(b"Q.new.find.class.to_s.nope\n", diags[0].start_offset), (1, 23));
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+
+    // Clean controls keep firing.
+    let clean = "class Repo\nend\nclass Q\n  def find: () -> (Repo | Integer)\nend\n";
+    let diags = call("1400-f1-clean-to-s", clean, b"Q.new.find.class.to_s.nope\n");
+    assert_eq!(diags.len(), 1, "clean class.to_s: got {diags:?}");
+    assert_eq!(line_col(b"Q.new.find.class.to_s.nope\n", diags[0].start_offset), (1, 23));
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+    let diags = call("1400-f1-clean-nilq", clean, b"Q.new.find.class.nil?.nope\n");
+    assert_eq!(diags.len(), 1, "clean class.nil?: got {diags:?}");
+    assert_eq!(diags[0].message, "undefined method `nope' for false");
+}
+
+/// rigor-rs#1400 finding 2: `self.class.name` / `.to_s` decline where the
+/// enclosing definition is not the one that answers (undeclared classes and
+/// modules, module objects, leaf twins), and restore the reference's
+/// possible-nil row on the ternary.
+#[test]
+fn self_class_name_undeclared_module_object_and_leaf_twin_1400() {
+    let call = |label: &str, rbs: &str, src: &[u8]| -> Vec<Diagnostic> {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let name = b"class Ku; def q; self.class.name.nope; end; end\n";
+    let to_s = b"class Ku; def q; y = self.class.to_s ? 1 : nil; y.succ; end; end\n";
+    for (label, rbs) in [
+        ("class-extend", "class Class\n  extend NoSuchMod\nend\n"),
+        ("module-extend", "class Module\n  extend NoSuchMod\nend\n"),
+    ] {
+        let diags = call(&format!("1400-f2-ku-{label}-name"), rbs, name);
+        assert!(diags.is_empty(), "{label} name: got {diags:?}");
+        let diags = call(&format!("1400-f2-ku-{label}-tos"), rbs, to_s);
+        assert_eq!(diags.len(), 1, "{label} to_s: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+        assert_eq!(line_col(to_s, diags[0].start_offset), (1, 51));
+        assert_eq!(
+            diags[0].message,
+            "possible nil receiver: `succ' is undefined on NilClass"
+        );
+    }
+    // Clean undeclared class keeps firing `.name`.
+    let clean = "class Ku; def q; self.class.name.nope; end; end\n";
+    let diags = call("1400-f2-ku-clean", "", clean.as_bytes());
+    assert_eq!(diags.len(), 1, "clean undeclared: got {diags:?}");
+    assert_eq!(line_col(clean.as_bytes(), diags[0].start_offset), (1, 34));
+    assert_eq!(diags[0].message, "undefined method `nope' for String");
+
+    // Module objects (`def self.` and module body) and module instance methods.
+    let mo_inst = "module Mo\n  include NoSuchMod\n  def q: () -> void\nend\n";
+    let diags = call(
+        "1400-f2-mo-self",
+        mo_inst,
+        b"module Mo; def self.q; self.class.name.nope; end; end\n",
+    );
+    assert!(diags.is_empty(), "module def self: got {diags:?}");
+    let me_ext = "module Me\n  extend NoSuchMod\nend\n";
+    for (label, src) in [
+        ("self-q", &b"module Me; def self.q; self.class.name.nope; end; end\n"[..]),
+        ("body", b"module Me; self.class.name.nope; end\n"),
+    ] {
+        let diags = call(&format!("1400-f2-me-{label}"), me_ext, src);
+        assert!(diags.is_empty(), "Me {label}: got {diags:?}");
+    }
+    let me_tos = b"module Me; def self.q; y = self.class.to_s ? 1 : nil; y.succ; end; end\n";
+    let diags = call("1400-f2-me-tos", me_ext, me_tos);
+    assert_eq!(diags.len(), 1, "Me to_s: got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+    assert_eq!(line_col(me_tos, diags[0].start_offset), (1, 57));
+
+    // Module instance method with failed Class: silent; clean control fires.
+    let class_inst = "class Class\n  include NoSuchMod\nend\nmodule Mo\n  def q: () -> void\nend\n";
+    let diags = call(
+        "1400-f2-mo-class-inst",
+        class_inst,
+        b"module Mo; def q; self.class.name.nope; end; end\n",
+    );
+    assert!(diags.is_empty(), "module instance failed Class: got {diags:?}");
+    let clean_mod = "module Mo\n  def q: () -> void\nend\n";
+    let diags = call(
+        "1400-f2-mo-clean",
+        clean_mod,
+        b"module Mo; def q; self.class.name.nope; end; end\n",
+    );
+    assert_eq!(diags.len(), 1, "clean module instance: got {diags:?}");
+    assert_eq!(line_col(b"module Mo; def q; self.class.name.nope; end; end\n", diags[0].start_offset), (1, 35));
+
+    // Leaf twin: a nested Out::Ke module must not make the top-level class Ke
+    // look like a module, and an undeclared Ke must use the Class fallback.
+    let ke_leaf = "class Ke\n  extend NoSuchMod\nend\nmodule Out\n  module Ke\n  end\nend\n";
+    let diags = call(
+        "1400-f2-ke-name",
+        ke_leaf,
+        b"class Ke; def q; self.class.name.nope; end; end\n",
+    );
+    assert!(diags.is_empty(), "leaf twin name: got {diags:?}");
+    let ke_tos = b"class Ke; def q; y = self.class.to_s ? 1 : nil; y.succ; end; end\n";
+    let diags = call("1400-f2-ke-tos", ke_leaf, ke_tos);
+    assert_eq!(diags.len(), 1, "leaf twin to_s: got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+    assert_eq!(line_col(ke_tos, diags[0].start_offset), (1, 51));
+
+    let leaf_only = "class Class\n  extend NoSuchMod\nend\nmodule Out\n  module Ke\n  end\nend\n";
+    let diags = call(
+        "1400-f2-ke-only-name",
+        leaf_only,
+        b"class Ke; def q; self.class.name.nope; end; end\n",
+    );
+    assert!(diags.is_empty(), "leaf-only name: got {diags:?}");
+    let diags = call("1400-f2-ke-only-tos", leaf_only, ke_tos);
+    assert_eq!(diags.len(), 1, "leaf-only to_s: got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+}
+
+/// rigor-rs#1400 findings 3 and 4: literal `Regexp.new` (and the sibling
+/// Set/Pathname/Date constant lifts) fold to truthy constants, restoring the
+/// always-truthy row and the chained reader rows; invalid patterns/options
+/// stay `Nominal[Regexp]` and witness.
+#[test]
+fn regexp_constructor_constant_and_truthiness_1400() {
+    let atc = |col: usize| {
+        (
+            FLOW_ALWAYS_TRUTHY_CONDITION,
+            1usize,
+            col,
+            Severity::Warning,
+            "condition is always truthy (the surrounding flow proves it folds to a constant)"
+                .to_string(),
+        )
+    };
+    let um = |col: usize, msg: &str| {
+        (
+            CALL_UNDEFINED_METHOD,
+            1usize,
+            col,
+            Severity::Error,
+            format!("undefined method `zork' for {msg}"),
+        )
+    };
+    let rows = |src: &[u8]| -> Vec<(&'static str, usize, usize, Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| {
+                let (line, col) = line_col(src, d.start_offset);
+                (d.rule_id, line, col, d.severity, d.message)
+            })
+            .collect()
+    };
+
+    for (src, expected) in [
+        (
+            &b"y = Regexp.new(\"a\") ? 1 : nil; y.succ\n"[..],
+            vec![atc(5)],
+        ),
+        (
+            b"y = Regexp.new(\"a\").nil? ? nil : 1; y.succ\n",
+            vec![],
+        ),
+        (
+            b"def f(p); rx = p.is_a?(String) ? Regexp.new(p) : Regexp.new(\"a\"); y = rx ? 1 : nil; y.succ; end\n",
+            vec![],
+        ),
+        (
+            b"rx = Regexp.new(\"a\"); y = rx ? 1 : nil; y.succ\n",
+            vec![atc(27)],
+        ),
+        (
+            b"RX = Regexp.new(\"a\"); y = RX ? 1 : nil; y.succ\n",
+            vec![atc(27)],
+        ),
+        (
+            b"y = ::Regexp.new(\"a\") ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (
+            b"y = Regexp.new(\"a\", 2) ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (
+            b"y = Regexp.new(\"a\").source ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (
+            b"y = Regexp.new(\"a\").to_s ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (b"y = Set.new ? 1 : nil; y.succ\n", vec![atc(5)]),
+        (b"y = Set.new([1]) ? 1 : nil; y.succ\n", vec![atc(5)]),
+        (
+            b"y = Pathname.new(\"a\") ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (
+            b"y = Date.new(2020, 1, 1) ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (
+            b"y = DateTime.new(2020, 1, 1) ? 1 : nil; y.succ\n",
+            vec![atc(5)],
+        ),
+        (
+            b"Regexp.new(\"a\").source.zork\n",
+            vec![um(24, "\"a\"")],
+        ),
+        (
+            b"Regexp.new(\"a\").to_s.zork\n",
+            vec![um(22, "\"(?-mix:a)\"")],
+        ),
+        (
+            b"Regexp.new(\"a\").nil?.zork\n",
+            vec![um(22, "false")],
+        ),
+        (
+            b"Regexp.new(\"a\").options.zork\n",
+            vec![um(25, "0")],
+        ),
+        (
+            b"Regexp.new(\"a\").names.zork\n",
+            vec![um(23, "[]")],
+        ),
+        (
+            b"Regexp.new(\"a\").inspect.zork\n",
+            vec![um(25, "\"/a/\"")],
+        ),
+        (
+            b"Regexp.new(\"a\").hash.zork\n",
+            vec![um(22, "Integer")],
+        ),
+        (
+            b"Regexp.new(\"a\").class.name.zork\n",
+            vec![um(28, "String")],
+        ),
+        (
+            b"Regexp.new(\"a\").tap { |r| r }.zork\n",
+            vec![um(31, "Regexp")],
+        ),
+        (
+            b"Regexp.new(\"a\").then { |r| r.zork }\n",
+            vec![um(30, "Regexp")],
+        ),
+        (
+            b"Regexp.new(\"(\").zork\n",
+            vec![um(17, "Regexp")],
+        ),
+        (
+            b"Regexp.new(\"a\", \"zz\").zork\n",
+            vec![um(23, "Regexp")],
+        ),
+        (b"Regexp.new(\"a\").class.zork\n", vec![]),
+        (b"Regexp.new(\"a\").zork\n", vec![]),
+        (
+            b"Regexp.new(\"(?<x>a)\").names.zork\n",
+            vec![um(29, "[\"x\"]")],
+        ),
+        (
+            b"Regexp.new(\"a\", 2).to_s.zork\n",
+            vec![um(25, "\"(?x-mi:a)\"")],
+        ),
+        (
+            b"Regexp.new(\"a\", 2).inspect.zork\n",
+            vec![um(28, "\"/a/x\"")],
+        ),
+    ] {
+        assert_eq!(
+            rows(src),
+            expected,
+            "row: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+/// rigor-rs#1400 finding 5: a nested same-leaf twin of a core class that
+/// fails to build must not poison the top-level class's short entry; the
+/// top-level singleton typo still witnesses.
+#[test]
+fn nested_core_class_twin_build_failure_1400() {
+    let call = |label: &str, rbs: &str, src: &[u8]| -> Vec<Diagnostic> {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    for (label, rbs, src, col, class) in [
+        (
+            "object-include",
+            "module Foo\n  class Object\n    include Missing\n  end\nend\n",
+            &b"Kernel.zork\n"[..],
+            8usize,
+            "Kernel",
+        ),
+        (
+            "kernel-extend",
+            "module Foo\n  class Kernel\n    extend Missing\n  end\nend\n",
+            b"Kernel.zork\n",
+            8,
+            "Kernel",
+        ),
+        (
+            "integer-extend",
+            "module Foo\n  class Integer\n    extend Missing\n  end\nend\n",
+            b"Integer.zork\n",
+            9,
+            "Integer",
+        ),
+        (
+            "string-extend",
+            "module Foo\n  class String\n    extend Missing\n  end\nend\n",
+            b"String.zork\n",
+            8,
+            "String",
+        ),
+    ] {
+        let diags = call(&format!("1400-f5-{label}"), rbs, src);
+        assert_eq!(diags.len(), 1, "{label}: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(line_col(src, diags[0].start_offset), (1, col));
+        assert_eq!(
+            diags[0].message,
+            format!("undefined method `zork' for singleton({class})")
+        );
+    }
+    // Must-still-fire clean controls.
+    for (src, col, class) in [
+        (&b"Kernel.zork\n"[..], 8usize, "Kernel"),
+        (b"Integer.zork\n", 9, "Integer"),
+        (b"String.zork\n", 8, "String"),
+        (b"Object.zork\n", 8, "Object"),
+    ] {
+        let diags = run(src);
+        assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert_eq!(line_col(src, diags[0].start_offset), (1, col));
+        assert_eq!(
+            diags[0].message,
+            format!("undefined method `zork' for singleton({class})")
+        );
+    }
+}
+
+/// rigor-rs#1400 comment finding (from #1401/#1394): a project-sig class whose
+/// superclass is unresolved fails its instance definition too, so `nil?` on a
+/// method returning it stays untyped (silent `.zork`, restored PNR).
+#[test]
+fn failed_superclass_return_nil_question_1400() {
+    let call = |label: &str, rbs: &str, src: &[u8]| -> Vec<Diagnostic> {
+        let mut diags = run_with_project_sig(label, rbs, src);
+        diags.retain(|d| d.rule_id != "rbs.coverage.definition-build-failed");
+        diags
+    };
+    let failed = "class X < Nope\nend\nclass W\n  def self.one: () -> X\n  def one: () -> X\nend\n";
+    for (i, src) in [
+        &b"class W; def q; self.one.nil?.zork; end; end\n"[..],
+        b"class W; def q; one.nil?.zork; end; end\n",
+        b"class W; def self.q; self.one.nil?.zork; end; end\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let diags = call(&format!("1400-comment-{i}"), failed, src);
+        assert!(diags.is_empty(), "row {i}: got {diags:?}");
+    }
+    let pnr = b"class W; def q; c = 1 if self.one.nil?; c.succ; end; end\n";
+    let diags = call("1400-comment-pnr", failed, pnr);
+    assert_eq!(diags.len(), 1, "PNR row: got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_POSSIBLE_NIL_RECEIVER);
+    assert_eq!(line_col(pnr, diags[0].start_offset), (1, 43));
+
+    // Clean control: X builds, `nil?` folds false, `.zork` fires.
+    let clean = "class X\nend\nclass W\n  def self.one: () -> X\n  def one: () -> X\nend\n";
+    let src = b"class W; def q; self.one.nil?.zork; end; end\n";
+    let diags = call("1400-comment-clean", clean, src);
+    assert_eq!(diags.len(), 1, "clean control: got {diags:?}");
+    assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[0].message, "undefined method `zork' for false");
+}
+
+/// rigor-rs#1400 round-1 review counterexamples: invalid-Ruby `Date.new`
+/// String/arity shapes decline to `Nominal[Date]` (no invented always-truthy
+/// row; the port's pre-existing argument-type-mismatch/wrong-arity gap is
+/// disclosed), and `ruby_regexp_valid` rejects `{m,n}` with m > n and the
+/// `\k`/`\g` backreference family so those patterns fall back to
+/// `Nominal[Regexp]` and witness like the reference.
+#[test]
+fn date_and_regexp_validator_counterexamples_1400() {
+    let rows = |src: &[u8]| -> Vec<(&'static str, usize, usize, Severity, String)> {
+        run(src)
+            .into_iter()
+            .map(|d| {
+                let (line, col) = line_col(src, d.start_offset);
+                (d.rule_id, line, col, d.severity, d.message)
+            })
+            .collect()
+    };
+    // Invalid-Ruby Date shapes: no ATC on the condition, and the `.zork`
+    // rows still witness the Nominal Date.
+    for src in [
+        &b"y = Date.new(\"2020-01-01\") ? 1 : nil; y.succ\n"[..],
+        b"y = Date.new(2020, \"1\", 1) ? 1 : nil; y.succ\n",
+        b"y = Date.new(2020, 1, 1, 1, 1) ? 1 : nil; y.succ\n",
+    ] {
+        let diags = rows(src);
+        assert!(
+            diags
+                .iter()
+                .all(|(rule, ..)| *rule != FLOW_ALWAYS_TRUTHY_CONDITION
+                    && *rule != CALL_POSSIBLE_NIL_RECEIVER),
+            "no invented condition diagnostic for {}: got {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    let date_zork = b"Date.new(\"2020-01-01\").zork\n";
+    assert_eq!(
+        rows(date_zork),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            24,
+            Severity::Error,
+            "undefined method `zork' for Date".to_string()
+        )]
+    );
+    let date_month_zork = b"Date.new(2020, \"1\", 1).zork\n";
+    assert_eq!(
+        rows(date_month_zork),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            24,
+            Severity::Error,
+            "undefined method `zork' for Date".to_string()
+        )]
+    );
+
+    // Invalid regexp patterns: silent in condition, Nominal[Regexp] readers
+    // witness (and valid quantifier controls still fold).
+    for src in [
+        &b"y = Regexp.new(\"a{2,1}\") ? 1 : nil; y.succ\n"[..],
+        b"y = Regexp.new(\"(?<x>a)\\\\k<y>\") ? 1 : nil; y.succ\n",
+        b"y = Regexp.new(\"(?<x>a)\\\\g<y>\") ? 1 : nil; y.succ\n",
+    ] {
+        assert!(
+            rows(src).is_empty(),
+            "expected silent condition for {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    for (src, col, msg) in [
+        (
+            &b"Regexp.new(\"a{2,1}\").zork\n"[..],
+            22usize,
+            "undefined method `zork' for Regexp",
+        ),
+        (
+            b"Regexp.new(\"a{2,1}\").source.zork\n",
+            29,
+            "undefined method `zork' for String",
+        ),
+        (
+            b"Regexp.new(\"(?<x>a)\\\\k<y>\").source.zork\n",
+            36,
+            "undefined method `zork' for String",
+        ),
+    ] {
+        assert_eq!(
+            rows(src),
+            vec![(
+                CALL_UNDEFINED_METHOD,
+                1,
+                col,
+                Severity::Error,
+                msg.to_string()
+            )],
+            "row: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    for (src, msg) in [
+        (
+            &b"Regexp.new(\"a{2}\").source.zork\n"[..],
+            "undefined method `zork' for \"a{2}\"",
+        ),
+        (
+            b"Regexp.new(\"a{2,}\").source.zork\n",
+            "undefined method `zork' for \"a{2,}\"",
+        ),
+    ] {
+        assert_eq!(rows(src)[0].4, msg, "valid quantifier control");
+    }
+
+    // An Integer option outside C int range raises in Ruby and declines.
+    assert!(rows(b"y = Regexp.new(\"a\", 2147483648) ? 1 : nil; y.succ\n").is_empty());
+    assert_eq!(
+        rows(b"Regexp.new(\"a\", 2147483648).options.zork\n"),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            37,
+            Severity::Error,
+            "undefined method `zork' for Integer".to_string()
+        )]
+    );
+
+    // A block-bearing Set.new keeps the plain Nominal[Set] mint.
+    assert!(rows(b"y = Set.new([1,2]) { |o| o.to_s } ? 1 : nil; y.succ\n").is_empty());
+    assert_eq!(
+        rows(b"Set.new([1,2]) { |o| o.to_s }.zork\n"),
+        vec![(
+            CALL_UNDEFINED_METHOD,
+            1,
+            31,
+            Severity::Error,
+            "undefined method `zork' for Set".to_string()
+        )]
+    );
+}
+
+
 /// rigor-rs#1402: an interface alias in a class build resolves against the
 /// class's inherited surface (so `_Named`'s `alias describe inspect` builds
 /// and `User#i` still answers String), while an alias through an included

@@ -618,7 +618,7 @@ impl<'i> Typer<'i> {
         // (RBS) class wins its core ClassId; a source-only class gets a
         // source-range ClassId from the SourceIndex.
         if method == "new" {
-            if let Some(ty) = self.type_dot_new(ast, receiver, args, env, interner) {
+            if let Some(ty) = self.type_dot_new(ast, receiver, args, env, interner, false) {
                 return ty;
             }
             // Not a typeable `.new` (metaclass constructor / unknown constant /
@@ -698,17 +698,44 @@ impl<'i> Typer<'i> {
                     if let Node::SelfExpr { span } = ast.get(*inner) {
                         let prefix = self.enclosing_prefix(*span);
                         if !prefix.is_empty() {
-                            // rigor-rs#1378: in a module, `meta_class` answers
-                            // `Dynamic[Class]`, so the call is an INSTANCE call
-                            // on `Class` and the module's own build does not
-                            // matter. In a class it answers `Singleton[Enclosing]`,
-                            // so only that singleton build matters (a `Class` /
-                            // `Module` extend failure does not reach it).
+                            // rigor-rs#1378/#1400: the reference resolves
+                            // `self.class.name` / `.to_s` through `meta_class`
+                            // and RBS dispatch. Three shapes matter:
+                            //  * an UNDECLARED class/module has no singleton
+                            //    build, so `Singleton[X]` falls back to
+                            //    `Singleton[Class]` — only `Class`'s singleton
+                            //    build matters;
+                            //  * a declared CLASS's `Singleton[X]` build
+                            //    (`singleton_receiver_failed`) includes its own
+                            //    singleton failure and the Class/Module base
+                            //    instance chain, matching every class body /
+                            //    `def self.` / instance method;
+                            //  * a declared MODULE's instance method gets
+                            //    `Dynamic[Class]` (only `Class`'s instance
+                            //    build matters), while its module OBJECT
+                            //    (`def self.` / module body) is a
+                            //    `Singleton[M]` whose `.class` needs the
+                            //    module singleton build and whose `.name`/`.to_s`
+                            //    then needs `Class`'s instance build.
+                            // Module-ness is the EXACT qualified entry
+                            // (`is_qualified_module`), so a nested `Out::Ke`
+                            // module twin never makes an undeclared top-level
+                            // `Ke` class look like a module.
                             let enclosing = prefix.join("::");
-                            let failed = if self.index.receiver_is_module(&enclosing) {
+                            let declared = self.index.knows_qualified_class(&enclosing);
+                            let module_self = matches!(
+                                self.call_self(ast, *span),
+                                crate::dead::CallSelf::Instance(_)
+                            );
+                            let failed = if !declared {
+                                self.index.singleton_receiver_failed("Class")
+                            } else if !self.index.is_qualified_module(&enclosing) {
+                                self.index.singleton_receiver_failed(&enclosing)
+                            } else if module_self {
                                 self.index.instance_receiver_failed("Class")
                             } else {
                                 self.index.singleton_receiver_failed(&enclosing)
+                                    || self.index.instance_receiver_failed("Class")
                             };
                             if failed {
                                 return interner.untyped();
@@ -4691,10 +4718,19 @@ impl<'i> Typer<'i> {
                 .is_some_and(|name| {
                     // rigor-rs#1378: a failed MODULE still answers `nil?`
                     // through the reference's `Object` fallback; only a failed
-                    // CLASS reads `Dynamic[top]`.
+                    // CLASS reads `Dynamic[top]`. Prefer the exact qualified
+                    // entry (`receiver_is_module`) so a nested module twin
+                    // never hides a failed top-level class (#1400).
+                    if self.index.receiver_is_module(name) {
+                        return false;
+                    }
+                    // rigor-rs#1400: a class whose qualified chain is
+                    // incomplete (e.g. `class X < Nope`, a failed superclass or
+                    // mixin link) fails `build_instance` on the reference even
+                    // when the entry itself was not blanked.
                     self.index.instance_receiver_failed(name)
-                        && !self.index.is_module(name)
-                        && !self.index.is_qualified_module(name)
+                        || (self.index.knows_qualified_class(name)
+                            && !self.index.qualified_chain_complete(name))
                 }),
             Type::Tuple(_) => self.index.instance_receiver_failed("Array"),
             Type::HashShape(_, _) => self.index.instance_receiver_failed("Hash"),
@@ -5187,5 +5223,7 @@ fn scalar_class_name(scalar: &rigor_types::Scalar) -> &'static str {
         Scalar::Nil => "NilClass",
         Scalar::Float(_) => "Float",
         Scalar::Range(_) => "Range",
+        Scalar::Regexp(_) => "Regexp",
+        Scalar::Opaque(o) => o.class,
     }
 }

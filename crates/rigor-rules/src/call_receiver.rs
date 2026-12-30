@@ -12,6 +12,21 @@ use crate::{
     CALL_UNDEFINED_METHOD,
 };
 
+/// The reference `concrete_class_name` answer for a receiver type: `Constant`
+/// projects only its eight `CONSTANT_CLASSES` scalars (`Regexp`, `Set`,
+/// `Pathname`, `Date` constants are non-enumerable on the reference and stay
+/// silent), every other carrier delegates to [`CoreIndex::class_name_of`].
+fn witness_class_name_of(
+    index: &CoreIndex,
+    interner: &Interner,
+    ty: rigor_types::TypeId,
+) -> Option<&'static str> {
+    match interner.get(ty) {
+        Type::Constant(scalar) => scalar.constant_class_name(),
+        _ => index.class_name_of(interner, ty),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rule implementations
 // ---------------------------------------------------------------------------
@@ -192,8 +207,7 @@ fn single_class_literal_union(
     }
     let mut class_names: Vec<&str> = Vec::with_capacity(members.len());
     for m in &members {
-        match index
-            .class_name_of(interner, *m)
+        match witness_class_name_of(index, interner, *m)
             .or_else(|| typer.source().class_name_for_id_of(interner, *m))
         {
             Some(name) => class_names.push(name),
@@ -501,14 +515,14 @@ receiver_classes: Some(vec![receiver_render]),
     // mixed-class union, or one holding a non-Constant arm (Tuple/HashShape
     // are reference-SILENT this way — `[1] | [2]` / `{a: 1} | {b: 2}`),
     // resolves to `None` and keeps the memberwise union verdict.
-    let resolved_class = index.class_name_of(interner, recv_ty).or_else(|| {
+    let resolved_class = witness_class_name_of(index, interner, recv_ty).or_else(|| {
         let Type::Union(ms) = interner.get(recv_ty) else { return None };
         let mut name: Option<&'static str> = None;
         for &m in ms.iter() {
             if !matches!(interner.get(m), Type::Constant(_)) {
                 return None;
             }
-            let n = index.class_name_of(interner, m)?;
+            let n = witness_class_name_of(index, interner, m)?;
             match name {
                 Some(prev) if prev != n => return None,
                 _ => name = Some(n),
@@ -803,7 +817,7 @@ fn check_union_call(
     let mut arm_classes: Vec<String> = Vec::new();
     for member in members {
         let is_nil_member = matches!(interner.get(member), Type::Constant(Scalar::Nil))
-            || index.class_name_of(interner, member) == Some("NilClass");
+            || witness_class_name_of(index, interner, member) == Some("NilClass");
         if is_nil_member {
             return None;
         }
@@ -813,8 +827,7 @@ fn check_union_call(
         // (`rescue ArgumentError, TypeError => e` binds `e` to
         // `ArgumentError | TypeError` on the oracle, and `e.w` fires the
         // union diagnostic).
-        match index
-            .class_name_of(interner, member)
+        match witness_class_name_of(index, interner, member)
             .map(|n| (n.to_string(), false))
             .or_else(|| {
                 typer

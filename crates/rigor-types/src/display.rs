@@ -1005,6 +1005,8 @@ fn scalar_erase(s: &Scalar) -> String {
         // Reference `Constant#erase_to_rbs`: `Range[<endpoint classes>]` or
         // `Range[untyped]` when neither endpoint is present.
         Scalar::Range(r) => format!("Range[{}]", range_element_rbs(r)),
+        Scalar::Regexp(_) => "Regexp".to_string(),
+        Scalar::Opaque(o) => o.class.to_string(),
     }
 }
 
@@ -1061,6 +1063,8 @@ pub fn range_to_s(r: &RangeScalar) -> String {
             Scalar::Bool(b) => b.to_string(),
             Scalar::Nil => String::new(),
             Scalar::Range(inner) => range_to_s(inner),
+            Scalar::Regexp(r) => r.inspect(),
+            Scalar::Opaque(o) => o.repr.clone(),
         }
     };
     let mut out = String::new();
@@ -1211,6 +1215,8 @@ pub fn scalar_inspect(s: &Scalar) -> String {
         Scalar::Bool(b) => b.to_string(),
         Scalar::Nil => "nil".to_string(),
         Scalar::Range(r) => range_inspect(r),
+        Scalar::Regexp(r) => r.inspect(),
+        Scalar::Opaque(o) => o.repr.clone(),
     }
 }
 
@@ -1747,6 +1753,8 @@ fn scalar(s: &Scalar) -> String {
         Scalar::Nil => "nil".to_string(),
         Scalar::Float(v) => v.to_string(),
         Scalar::Range(r) => range_inspect(r),
+        Scalar::Regexp(r) => r.inspect(),
+        Scalar::Opaque(o) => o.repr.clone(),
     }
 }
 
