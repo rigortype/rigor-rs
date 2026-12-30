@@ -530,6 +530,11 @@ impl CoreIndex {
         self.data.method_return(class, method)
     }
 
+    /// See [`rbs::CoreData::method_implicitly_returns_nil`].
+    pub fn method_implicitly_returns_nil(&self, class: &str, method: &str) -> bool {
+        self.data.method_implicitly_returns_nil(class, method)
+    }
+
     /// The RETURN class of the CLASS method `class.method` — the singleton
     /// counterpart of [`Self::method_return`], plugin-aware for the same reason.
     /// Diagnostic-grade (all-overloads-agree, see

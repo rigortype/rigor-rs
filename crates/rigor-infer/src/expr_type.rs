@@ -677,6 +677,28 @@ impl<'i> Typer<'i> {
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> TypeId {
+        if !matches!(ast.get(id), Node::Call { .. }) {
+            return self.type_of_dispatch(ast, id, env, interner);
+        }
+        let prior = self.optimistic_call_flag.replace(false);
+        let ty = self.type_of_dispatch(ast, id, env, interner);
+        let optimistic = self.optimistic_call_flag.replace(prior);
+        if optimistic {
+            self.optimistic_calls.borrow_mut().insert(
+                (ast.uid() as usize, id),
+                crate::optimistic_origin::OptimisticCause::ImplicitlyReturnsNil,
+            );
+        }
+        ty
+    }
+
+    fn type_of_dispatch(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
         match ast.get(id) {
             Node::StringLit { value, broken, .. } => {
                 interner.intern(Type::Constant(Scalar::string_lit(value, broken.as_deref())))
@@ -4147,6 +4169,9 @@ impl<'i> Typer<'i> {
                 self.intern_rbs_dispatchless_truthiness(false, interner)
             }
             rigor_index::RbsConcreteReturn::Optimistic(inner) => {
+                // Record the mark for every carrier; the type-level wrapper
+                // stays Nominal-only so the typing readers are unchanged.
+                self.note_optimistic_call();
                 let ty = self.intern_rbs_concrete_return(*inner, interner);
                 if matches!(interner.get(ty), Type::Nominal { .. }) {
                     interner.intern(Type::Refined {

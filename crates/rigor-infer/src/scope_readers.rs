@@ -211,6 +211,19 @@ pub fn scope_readings_with_flow(
                 {
                     continue;
                 }
+                // Issue #313 / #3988: a predicate whose constancy rests on an
+                // optimistic carrier is a bet, not proof. The reporting reader
+                // declines on every doubt (`:any_doubt`).
+                if crate::certainty_gate::doubtful(
+                    ast,
+                    *predicate,
+                    scope,
+                    crate::certainty_gate::DeclinesOn::AnyDoubt,
+                    typer,
+                    interner,
+                ) {
+                    continue;
+                }
                 always_truthy_types.insert(id, ty);
             }
             Node::Call {
@@ -1334,5 +1347,26 @@ mod tests {
             .map(|(id, _)| id)
             .expect("upcase call");
         assert_eq!(readings.nil_receiver_arms.get(&call), Some(&"String"));
+    }
+
+    #[test]
+    fn always_truthy_drops_a_doubtful_predicate_and_keeps_a_proven_one() {
+        // `Array(1).first` carries the `%a{implicitly-returns-nil}` mark, so
+        // the reporting reader must not report the predicate as proof.
+        let doubtful = "xs = Array(1)\nv = xs.first\nif v\n  noop\nend\n";
+        let (_interner, ast, doubtful_readings) = readings(doubtful);
+        let if_id = ast
+            .iter()
+            .find_map(|(id, node)| matches!(node, Node::If { .. }).then_some(id))
+            .expect("if");
+        assert!(!doubtful_readings.always_truthy_types.contains_key(&if_id));
+
+        let proven = "x = 1\nif x\n  noop\nend\n";
+        let (_interner, ast, proven_readings) = readings(proven);
+        let if_id = ast
+            .iter()
+            .find_map(|(id, node)| matches!(node, Node::If { .. }).then_some(id))
+            .expect("if");
+        assert!(proven_readings.always_truthy_types.contains_key(&if_id));
     }
 }

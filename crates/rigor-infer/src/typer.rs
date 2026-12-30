@@ -220,6 +220,13 @@ pub struct Typer<'i> {
     /// The env-sensitive type memo keys this bit separately from flat-env
     /// answers.
     pub(crate) scope_flow_exact: Cell<bool>,
+    /// `true` while the call currently being typed resolved to an
+    /// `%a{implicitly-returns-nil}` overload (the optimistic side channel).
+    pub(crate) optimistic_call_flag: Cell<bool>,
+    /// Node-level optimistic marks recorded for calls typed through this
+    /// typer, keyed by `(AST identity, call node id)`.
+    pub(crate) optimistic_calls:
+        RefCell<std::collections::HashMap<(usize, rigor_parse::NodeId), crate::optimistic_origin::OptimisticCause>>,
 }
 
 type LexicalScopes = std::rc::Rc<Vec<(rigor_parse::Span, Vec<String>)>>;
@@ -270,7 +277,7 @@ impl<'i> Typer<'i> {
         source: &'i SourceIndex,
         folder: Option<&'i (dyn folding::RubyFolder + Sync)>,
     ) -> Self {
-        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), operand_type_overrides: RefCell::new(None), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), file_refinement_memo: RefCell::new(None), own_header_nestings: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false) }
+        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), operand_type_overrides: RefCell::new(None), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), file_refinement_memo: RefCell::new(None), own_header_nestings: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false), optimistic_call_flag: Cell::new(false), optimistic_calls: RefCell::new(std::collections::HashMap::new()) }
     }
 
     /// C1: attach the CURRENT FILE's lexical class/module scopes (from
@@ -297,6 +304,24 @@ impl<'i> Typer<'i> {
     /// The analyzed file's [`rigor_parse::FileKey`], `None` when unset.
     pub fn file_key(&self) -> Option<&rigor_parse::FileKey> {
         self.file_key
+    }
+
+    /// Mark that the call currently being typed resolved to an
+    /// `%a{implicitly-returns-nil}` overload.
+    pub(crate) fn note_optimistic_call(&self) {
+        self.optimistic_call_flag.set(true);
+    }
+
+    /// The optimistic cause recorded for a call node, if any.
+    pub(crate) fn optimistic_call_cause(
+        &self,
+        ast: &rigor_parse::LoweredAst,
+        node: rigor_parse::NodeId,
+    ) -> Option<crate::optimistic_origin::OptimisticCause> {
+        self.optimistic_calls
+            .borrow()
+            .get(&(ast.uid() as usize, node))
+            .copied()
     }
 
     /// Whether `name` is a local whose pinned literal the fold can no longer

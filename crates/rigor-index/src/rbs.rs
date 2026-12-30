@@ -4257,6 +4257,30 @@ impl CoreData {
     /// Resolve a method's return class over the ancestor chain (first defining
     /// ancestor wins), resolving through `alias` definitions. `None` if the
     /// return is not a known concrete class (or the method is unknown).
+    /// Whether every overload of `class_name#method` carries core RBS's
+    /// `%a{implicitly-returns-nil}` annotation. A cheap probe for the call
+    /// typing paths that answer through the flat return slot instead of
+    /// [`Self::concrete_instance_return_for_call_with_receiver_args_and_binding`].
+    pub fn method_implicitly_returns_nil(&self, class_name: &str, method: &str) -> bool {
+        if self.instance_receiver_failed(class_name) {
+            return false;
+        }
+        let qkey = class_name.strip_prefix("::").unwrap_or(class_name);
+        let target = if let Some((&key, _)) = self.qualified.get_key_value(qkey) {
+            self.resolve_method_on_key(MethodTable::Qualified, key, method)
+        } else if let Some((&key, _)) = self.classes.get_key_value(class_name) {
+            self.resolve_method_on_key(MethodTable::Short, key, method)
+        } else {
+            let (chain, _) = self.ancestors(class_name);
+            self.resolve_method_on_chain(MethodTable::Short, &chain, method)
+        };
+        target
+            .and_then(|t| self.resolved_overloads(t))
+            .is_some_and(|overloads| {
+                !overloads.is_empty() && overloads.iter().all(|ov| ov.implicitly_returns_nil)
+            })
+    }
+
     pub fn method_return(&self, class_name: &str, method: &str) -> Option<&'static str> {
         if self.instance_receiver_failed(class_name) {
             return None;
