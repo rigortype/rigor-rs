@@ -428,10 +428,8 @@ impl<'a, 'i> Resolver<'a, 'i> {
         scope: &Scope,
     ) -> Option<OptimisticCause> {
         if binding_type.is_some_and(|ty| self.always_truthy_type(ty)) {
-            if binding_mark.is_none() {
-                return None;
-            }
-            if binding_mark == Some(OptimisticCause::Derived) {
+            let binding_mark = binding_mark?;
+            if binding_mark == OptimisticCause::Derived {
                 return Some(OptimisticCause::Derived);
             }
         }
@@ -682,9 +680,7 @@ impl<'a, 'i> Resolver<'a, 'i> {
     }
 
     fn resolve_class_body(&self, body: &[NodeId]) -> Option<OptimisticCause> {
-        let Some(&last) = body.last() else {
-            return None;
-        };
+        let &last = body.last()?;
         match self.ast.get(last) {
             Node::Definition {
                 is_singleton_class: false,
