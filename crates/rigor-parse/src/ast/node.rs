@@ -613,7 +613,9 @@ pub enum Node {
         /// `def self.name` and a `class << expr` body. The receiver was
         /// already lowered into the arena (so dead-assignment sees its reads);
         /// this links it for walks that need the expression itself
-        /// (`UnmodelledUse.per_object_definition_floor`).
+        /// (`UnmodelledUse.per_object_definition_floor`), so the reference's
+        /// `NodeWalker` passes (loop store sites, closure writes) can see
+        /// reflective calls and closure writes in it.
         receiver_expr: Option<NodeId>,
         body: Vec<NodeId>,
         span: Span,
@@ -1133,6 +1135,13 @@ pub enum RefineOnlyKind {
     /// Any leaf the refine scan does not model (still a placeholder so call
     /// arity and argument positions survive).
     Other,
+    /// A local write (`s = value`, an operator/or/and write, or a multi-target
+    /// slot). The refine scan only walks the value; the loop store-site
+    /// closure scan reads the name the lowered write node otherwise loses.
+    LocalWrite {
+        name: String,
+        value: Option<NodeId>,
+    },
     /// Any wrapper node: its refine-relevant descendants in source order.
     Children { body: Vec<NodeId> },
     /// A hash literal / keyword hash; `assoc_keys` marks hash-key symbols
@@ -1148,6 +1157,7 @@ pub enum RefineOnlyKind {
         args: Vec<NodeId>,
         block_body: Vec<NodeId>,
         block_param_defaults: Vec<NodeId>,
+        block_locals: Vec<String>,
         has_block: bool,
         block_span: Option<Span>,
     },
@@ -1158,6 +1168,7 @@ pub enum RefineOnlyKind {
         operand: Option<NodeId>,
         body: Vec<NodeId>,
         param_defaults: Vec<NodeId>,
+        locals: Vec<String>,
     },
 }
 

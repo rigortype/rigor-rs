@@ -405,16 +405,17 @@ fn coll_safe_nav_silent() {
     );
 }
 
-/// `while`/`until` bodies are unmodeled (the reference fires — probe m10 —
-/// but its `break`/`next` join edges are unprobed, so stage 1 declines).
+/// `while`/`until` bodies were unmodeled in stage 1 (the reference fires —
+/// probe m10); issue #1457 ports the loop content writeback, so the collected
+/// carrier now dispatches as the oracle does (`for Array[1]`).
 #[test]
-fn coll_while_loop_silent() {
+fn coll_while_loop_fires() {
     assert_eq!(
         snap(
             b"def f(c)\n  output = []\n  while c\n    output << 1\n  end\n  output.frobnicate_zzz\nend\n",
             "frobnicate_zzz",
         ),
-        None,
+        Some("Array"),
     );
 }
 

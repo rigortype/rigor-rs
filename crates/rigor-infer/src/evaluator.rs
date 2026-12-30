@@ -398,6 +398,7 @@ fn evaluate_program_with_shadow(
         skip_chain_kill_for: None,
         chain_receiver_operand: None,
         in_singleton_class: false,
+        store_sites: None,
         global_seeds,
         class_ivar_seeds,
         active_ivar_seeds: Vec::new(),
@@ -676,6 +677,10 @@ struct Evaluator<'a, 'i> {
     /// nested `def`s resolve their RBS singleton signature for parameter
     /// binding (`MethodParameterBinder`'s `@singleton`).
     in_singleton_class: bool,
+    /// Issue #3337: an enclosing loop's table of its body's content-mutation
+    /// sites (`LoopStoreSites::Pass`). `evaluate` writes the scope it reaches
+    /// such a site with.
+    store_sites: Option<crate::loop_store_sites::SiteTable>,
     /// The file's program-global seed (`ScopeIndexer::ProgramGlobals`): the
     /// union of every global write in the file, typed without local bindings,
     /// materialised into each method body the way the reference's
@@ -922,6 +927,14 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         };
         let scope = &entry;
         self.record_entry(node, scope);
+        if let Some(table) = self.store_sites.clone() {
+            if let Some(slot) = table
+                .borrow_mut()
+                .get_mut(&crate::loop_store_sites::SiteId::Node(node))
+            {
+                *slot = Some(scope.clone());
+            }
+        }
         if !self.raise_frames.is_empty() {
             let frames = self.raise_frames.clone();
             exception_flow::record_retry_scope(&frames, node, scope);
@@ -1114,6 +1127,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 def_receiver_path,
                 param_shape,
                 param_names,
+                param_defaults,
                 body,
                 singleton_operand,
                 span,
@@ -1144,6 +1158,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         && receiver_def_name.is_none();
                     self.eval_fresh_body_seeded(
                         &body,
+                        &param_defaults,
                         &param_names,
                         &bindings,
                         Some(span),
@@ -3111,7 +3126,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let (names, body_first) = self.loop_rebound_names(body, &post_pred);
 
         if names.is_empty() {
-            let fast = self.loop_content_writeback(node, base_scope, &content_mutated);
+            let sites = crate::loop_store_sites::scan(self.ast, body);
+            let fast = self.loop_content_writeback(
+                body,
+                base_scope,
+                Some(&post_pred),
+                None,
+                &sites.stores,
+                &HashMap::new(),
+            );
             return (
                 self.loop_value(node, predicate, kind, first_values),
                 self.loop_exit(node, predicate, body, kind, &post_pred, &fast),
@@ -3259,8 +3282,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         nil_inject_next: bool,
     ) -> (TypeId, Scope, Vec<Scope>, Vec<TypeId>) {
         let previous_record = self.record_scopes;
+        let previous_store_sites = self.store_sites.clone();
         if !recorded {
             self.record_scopes = false;
+            self.store_sites = None;
         }
         let previous_next = std::mem::replace(
             &mut self.next_scope_sink,
@@ -3301,6 +3326,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             (Vec::new(), Vec::new())
         };
         self.record_scopes = previous_record;
+        self.store_sites = previous_store_sites;
 
         let breaks = jump_entries_scoped(self.ast, break_entries, jumps.breaks.as_ref());
         let values = jump_entries_typed(self.ast, value_entries, jumps.breaks.as_ref());
@@ -3334,7 +3360,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         jumps: &LoopJumps,
         content_mutated: &HashSet<String>,
     ) -> (Scope, Vec<TypeId>) {
-        let (converged, mut break_pass) = self.loop_rebind_fixpoint(
+        let sites = crate::loop_store_sites::scan(self.ast, body);
+        let site_pass = if sites.has_assigned() {
+            Some(crate::loop_store_sites::Pass::new(&sites, self.store_sites.as_ref()))
+        } else {
+            None
+        };
+        let (converged, mut break_pass, site_pass) = self.loop_rebind_fixpoint(
             node,
             predicate,
             body,
@@ -3344,6 +3376,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             body_first,
             jumps,
             content_mutated,
+            site_pass,
         );
         // `record_converged_loop_body` (:3917): the pass the scope table keeps
         // is one run from the converged assumptions, not the fixpoint's last
@@ -3365,8 +3398,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             jumps,
             content_mutated,
         );
+        // The display re-record pass is given no store-site table: the check
+        // and display paths must type a store from the same fixpoint pass.
+        let previous_store_sites = self.store_sites.take();
         let (_, recorded_body, record_breaks, record_values) =
             self.loop_iteration(body, &entry, jumps, true, true);
+        self.store_sites = previous_store_sites;
         if jumps.breaks.is_some() {
             break_pass.entry = Some(converged_entry_bindings);
             break_pass.arms = record_breaks;
@@ -3386,7 +3423,21 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 post_loop = post_loop.with_declined_local(name);
             }
         }
-        post_loop = self.loop_content_writeback(node, post_loop, content_mutated);
+        let mut site_pass = site_pass;
+        let site_scopes = self.loop_argument_scopes(
+            &sites,
+            site_pass.as_mut(),
+            &post_loop,
+            &converged,
+        );
+        post_loop = self.loop_content_writeback(
+            body,
+            post_loop,
+            Some(post_pred),
+            Some(names),
+            &sites.stores,
+            &site_scopes,
+        );
         let (arms, values) = self.loop_break_arms(
             node,
             predicate,
@@ -3417,7 +3468,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         body_first: &HashSet<String>,
         jumps: &LoopJumps,
         content_mutated: &HashSet<String>,
-    ) -> (HashMap<String, TypeId>, BreakPass) {
+        site_pass: Option<crate::loop_store_sites::Pass>,
+    ) -> (HashMap<String, TypeId>, BreakPass, Option<crate::loop_store_sites::Pass>) {
         let nil = self.interner.nil();
         let seed: HashMap<String, TypeId> = names
             .iter()
@@ -3440,9 +3492,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             jumps: jumps.clone(),
             content_mutated: content_mutated.clone(),
             break_pass: BreakPass::default(),
+            site_pass,
         };
         let result = body_fixpoint::converge(&mut machine, names, &seed);
-        (result, machine.break_pass)
+        (result, machine.break_pass, machine.site_pass)
     }
 
     /// `loop_pass_entry` (:4018): overlay the running assumptions of
@@ -3558,20 +3611,496 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         result
     }
 
-    /// The reference's `loop_content_writeback` boundary. S11c owns the join;
-    /// S7 keeps the single-pass mutation effects already modelled but marks
-    /// exactly the affected locals as unsupported evidence.
+    /// `loop_content_writeback` (:3901): joins loop-body content mutations
+    /// into the continuation collection bindings. A name the loop only
+    /// content-mutates reads its pre-state from `pre_body` (the scope as of
+    /// the loop predicate), never from `post_loop` whose body pass already
+    /// widened it; a name the loop also rebinds keeps `post_loop`. Each
+    /// store's arguments are typed in `site_scopes` when the rebind fixpoint
+    /// reached the store (issue #3337).
     fn loop_content_writeback(
         &mut self,
-        node: NodeId,
+        statements: &[NodeId],
         post_loop: Scope,
-        content_mutated: &HashSet<String>,
+        pre_body: Option<&Scope>,
+        rebound: Option<&[String]>,
+        stores: &[(String, Vec<crate::loop_store_sites::SiteId>)],
+        site_scopes: &HashMap<crate::loop_store_sites::SiteId, Scope>,
     ) -> Scope {
-        if content_mutated.is_empty() {
+        if stores.is_empty() {
             return post_loop;
         }
-        self.defer(node, DeferredKind::ContentJoin);
-        post_loop.with_declined_locals(content_mutated.iter())
+        let evidence_base = post_loop.clone();
+        let rewrites = crate::loop_store_sites::local_rewrites(self.ast, statements);
+        let mut acc = post_loop;
+        for (name, calls) in stores {
+            let seed_scope = match pre_body {
+                None => &acc,
+                Some(_) if rebound.is_some_and(|names| names.iter().any(|n| n == name)) => &acc,
+                Some(pre) => pre,
+            };
+            let mut seed = seed_scope.local(name);
+            for method in crate::loop_store_sites::lookup_mutated_methods(self.ast, statements, name) {
+                if let Some(ty) = seed {
+                    seed = Some(
+                        self.typer
+                            .widen_mutated_binding(ty, &method, &[], self.interner)
+                            .unwrap_or(ty),
+                    );
+                }
+            }
+            let Some(joined) =
+                self.join_content_for_param(calls, seed, &evidence_base, site_scopes)
+            else {
+                continue;
+            };
+            let rewrite_methods = rewrites
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, methods)| methods.as_slice())
+                .unwrap_or(&[]);
+            let ty = match seed {
+                Some(seed) => self.typer.rewritten_capture(
+                    self.interner,
+                    joined,
+                    seed,
+                    rewrite_methods,
+                ),
+                None => joined,
+            };
+            acc = acc
+                .with_mutated_local(name, ty)
+                .without_declined_local(name);
+        }
+        acc
+    }
+
+    /// `LoopStoreSites.argument_scopes` (:137): for each overlaid store the
+    /// fixpoint's last pass reached, `post_loop` with every local the loop
+    /// rebinds at `LoopStoreSites.binding`. The scope is also left in the
+    /// pass's table, so an enclosing loop's join reads this loop's locals as
+    /// settled here.
+    fn loop_argument_scopes(
+        &mut self,
+        sites: &crate::loop_store_sites::Sites,
+        pass: Option<&mut crate::loop_store_sites::Pass>,
+        post_loop: &Scope,
+        converged: &HashMap<String, TypeId>,
+    ) -> HashMap<crate::loop_store_sites::SiteId, Scope> {
+        let Some(pass) = pass else {
+            return HashMap::new();
+        };
+        let capped = pass.entry != *converged;
+        let closures = if sites.assigned.values().any(|names| !names.is_empty()) {
+            match post_loop.match_frame() {
+                Some(frame) => crate::loop_store_sites::closure_written(
+                    self.ast,
+                    frame.body(),
+                    frame.parameters(),
+                ),
+                None => None,
+            }
+        } else {
+            Some(Vec::new())
+        };
+        let assigned: Vec<(crate::loop_store_sites::SiteId, Vec<String>)> = sites
+            .assigned
+            .iter()
+            .map(|(site, names)| (site.clone(), names.clone()))
+            .collect();
+        let mut scopes = HashMap::new();
+        for (site, assigned_names) in assigned {
+            let reached = {
+                let table = pass.scopes.borrow();
+                table.get(&site).cloned().flatten()
+            };
+            let Some(reached) = reached else {
+                continue;
+            };
+            let follows: Vec<String> = match &closures {
+                None => Vec::new(),
+                Some(written) => assigned_names
+                    .iter()
+                    .filter(|name| !written.contains(name))
+                    .cloned()
+                    .collect(),
+            };
+            let argument_scope = self.loop_argument_scope(
+                &reached,
+                post_loop,
+                converged,
+                &sites.stores,
+                capped,
+                &follows,
+            );
+            pass.scopes
+                .borrow_mut()
+                .insert(site.clone(), Some(argument_scope.clone()));
+            scopes.insert(site, argument_scope);
+        }
+        scopes
+    }
+
+    /// `LoopStoreSites.argument_scope` (:156): `post_loop` with each of
+    /// `converged`'s names at `LoopStoreSites.binding`.
+    fn loop_argument_scope(
+        &mut self,
+        reached: &Scope,
+        post_loop: &Scope,
+        converged: &HashMap<String, TypeId>,
+        stores: &[(String, Vec<crate::loop_store_sites::SiteId>)],
+        capped: bool,
+        follows: &[String],
+    ) -> Scope {
+        let mut acc = post_loop.clone();
+        for name in converged.keys() {
+            let mutated = stores.iter().any(|(n, _)| n == name);
+            if let Some(ty) = self.loop_store_binding(
+                name,
+                reached,
+                post_loop,
+                capped,
+                follows.contains(name),
+                mutated,
+            ) {
+                acc = acc.with_local(name, ty);
+            }
+        }
+        acc
+    }
+
+    /// `LoopStoreSites.binding` (:216): the type a store's arguments read the
+    /// rebound local `name` at, or `None` to keep `post_loop`'s binding.
+    fn loop_store_binding(
+        &mut self,
+        name: &str,
+        reached: &Scope,
+        post_loop: &Scope,
+        capped: bool,
+        assigned: bool,
+        mutated: bool,
+    ) -> Option<TypeId> {
+        let at_store = reached.local(name)?;
+        let settled = post_loop.local(name)?;
+        if self.untyped_type(settled) {
+            return None;
+        }
+        let at_store = if capped {
+            self.typer.widen_value_pinned(at_store, self.interner)
+        } else {
+            at_store
+        };
+        let joined = if !assigned {
+            combinator_union(self.interner, at_store, settled)
+        } else if mutated {
+            let non_nil = {
+                let mut narrowing = Narrowing::new(self.ast, self.typer, self.interner);
+                narrowing.narrow_non_nil(settled)
+            };
+            combinator_union(self.interner, at_store, non_nil)
+        } else {
+            at_store
+        };
+        (joined != settled).then_some(joined)
+    }
+
+    /// `StatementEvaluator#join_content_for_param` (:8268) for the loop seam.
+    fn join_content_for_param(
+        &mut self,
+        calls: &[crate::loop_store_sites::SiteId],
+        seed: Option<TypeId>,
+        post_loop: &Scope,
+        site_scopes: &HashMap<crate::loop_store_sites::SiteId, Scope>,
+    ) -> Option<TypeId> {
+        let pre_state = seed?;
+        if self.typer.is_string_union(self.interner, pre_state) {
+            let members = match self.interner.get(pre_state) {
+                Type::Union(members) => members.clone(),
+                _ => vec![pre_state],
+            };
+            let rest: Vec<TypeId> = members
+                .iter()
+                .copied()
+                .filter(|&m| !self.typer.string_member(self.interner, m))
+                .collect();
+            let string = self.typer.nominal_args(self.interner, "String", vec![])?;
+            if rest.is_empty() {
+                return Some(string);
+            }
+            let rest_t = self.typer.content_union(self.interner, &rest);
+            let other = self
+                .join_content_for_param(calls, Some(rest_t), post_loop, site_scopes)
+                .unwrap_or(rest_t);
+            return Some(combinator_union(self.interner, string, other));
+        }
+        if self.typer.is_stringish(self.interner, pre_state) {
+            return self.typer.nominal_args(self.interner, "String", vec![]);
+        }
+        let arrayish = self.typer.is_arrayish(self.interner, pre_state);
+        let hashish = self.typer.is_hashish(self.interner, pre_state);
+        if arrayish && hashish {
+            let (pairs, elements) =
+                self.mixed_content_evidence(calls, post_loop, site_scopes);
+            return Some(
+                self.typer
+                    .join_mixed_content(self.interner, pre_state, &pairs, &elements),
+            );
+        }
+        if hashish {
+            let pairs = self.hash_pair_evidence(calls, post_loop, site_scopes);
+            return self.typer.join_hash_param(self.interner, pre_state, &pairs);
+        }
+        let elements = self.array_element_evidence(calls, post_loop, site_scopes);
+        self.typer.join_array_param(self.interner, pre_state, &elements)
+    }
+
+    fn evidence_scope<'b>(
+        post_loop: &'b Scope,
+        site_scopes: &'b HashMap<crate::loop_store_sites::SiteId, Scope>,
+        site: &crate::loop_store_sites::SiteId,
+    ) -> &'b Scope {
+        site_scopes.get(site).unwrap_or(post_loop)
+    }
+
+    fn content_arg_types(&mut self, node: NodeId, scope: &Scope) -> Vec<Option<TypeId>> {
+        let Node::Call {
+            method,
+            args,
+            args_plain_positional,
+            ..
+        } = self.ast.get(node).clone()
+        else {
+            return Vec::new();
+        };
+        let plain = args_plain_positional;
+        let len = args.len();
+        args.iter()
+            .enumerate()
+            .map(|(i, &arg)| {
+                if method == "[]=" && !plain && i + 1 < len {
+                    None
+                } else {
+                    Some(type_of_in_scope(
+                        self.ast,
+                        self.typer,
+                        arg,
+                        scope,
+                        self.interner,
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    fn index_write_arg_types(&mut self, node: NodeId, scope: &Scope) -> Vec<Option<TypeId>> {
+        let Node::IndexWrite {
+            receiver,
+            indices,
+            value,
+            compound,
+            ..
+        } = self.ast.get(node).clone()
+        else {
+            return Vec::new();
+        };
+        let Some(receiver) = receiver else {
+            return Vec::new();
+        };
+        let env = scope.type_env();
+        let mut out: Vec<Option<TypeId>> = indices
+            .iter()
+            .map(|&index| {
+                Some(type_of_in_scope(
+                    self.ast,
+                    self.typer,
+                    index,
+                    scope,
+                    self.interner,
+                ))
+            })
+            .collect();
+        let stored = self.typer.index_write_value_type(
+            self.ast,
+            receiver,
+            &indices,
+            value,
+            &compound,
+            &env,
+            self.interner,
+        );
+        out.push(Some(stored));
+        out
+    }
+
+    fn array_element_evidence(
+        &mut self,
+        calls: &[crate::loop_store_sites::SiteId],
+        post_loop: &Scope,
+        site_scopes: &HashMap<crate::loop_store_sites::SiteId, Scope>,
+    ) -> Vec<TypeId> {
+        let mut out = Vec::new();
+        for site in calls {
+            let scope = Self::evidence_scope(post_loop, site_scopes, site);
+            let added = match site {
+                crate::loop_store_sites::SiteId::Node(id) => match self.ast.get(*id) {
+                    Node::IndexWrite { .. } => {
+                        let arg_types = self.index_write_arg_types(*id, scope);
+                        self.typer
+                            .array_added_elements(self.interner, "[]=", &arg_types)
+                    }
+                    Node::Call { method, .. } => {
+                        let method = method.clone();
+                        let arg_types = self.content_arg_types(*id, scope);
+                        self.typer
+                            .array_added_elements(self.interner, &method, &arg_types)
+                    }
+                    _ => Vec::new(),
+                },
+                crate::loop_store_sites::SiteId::Span(..) => Vec::new(),
+            };
+            out.extend(added);
+        }
+        out
+    }
+
+    fn hash_pair_evidence(
+        &mut self,
+        calls: &[crate::loop_store_sites::SiteId],
+        post_loop: &Scope,
+        site_scopes: &HashMap<crate::loop_store_sites::SiteId, Scope>,
+    ) -> Vec<(TypeId, TypeId)> {
+        let mut out = Vec::new();
+        for site in calls {
+            let scope = Self::evidence_scope(post_loop, site_scopes, site);
+            match site {
+                crate::loop_store_sites::SiteId::Node(id) => match self.ast.get(*id).clone() {
+                    Node::IndexWrite { indices, .. } => {
+                        if let Some(&first) = indices.first() {
+                            let key = type_of_in_scope(
+                                self.ast,
+                                self.typer,
+                                first,
+                                scope,
+                                self.interner,
+                            );
+                            let untyped = self.interner.untyped();
+                            out.push((key, untyped));
+                        }
+                    }
+                    Node::Call { method, .. }
+                        if method == "[]=" || method == "store" =>
+                    {
+                        let arg_types = self.content_arg_types(*id, scope);
+                        if arg_types.len() >= 2 {
+                            let untyped = self.interner.untyped();
+                            let key = arg_types
+                                .first()
+                                .copied()
+                                .flatten()
+                                .unwrap_or(untyped);
+                            let value = arg_types
+                                .last()
+                                .copied()
+                                .flatten()
+                                .unwrap_or(untyped);
+                            out.push((key, value));
+                        }
+                    }
+                    _ => {}
+                },
+                crate::loop_store_sites::SiteId::Span(..) => {
+                    let untyped = self.interner.untyped();
+                    out.push((untyped, untyped));
+                }
+            }
+        }
+        out
+    }
+
+    fn mixed_content_evidence(
+        &mut self,
+        calls: &[crate::loop_store_sites::SiteId],
+        post_loop: &Scope,
+        site_scopes: &HashMap<crate::loop_store_sites::SiteId, Scope>,
+    ) -> (Vec<(TypeId, TypeId)>, Vec<TypeId>) {
+        let mut index_stores = Vec::new();
+        let mut adders = Vec::new();
+        for site in calls {
+            let is_index_store = match site {
+                crate::loop_store_sites::SiteId::Node(id) => match self.ast.get(*id) {
+                    Node::IndexWrite { .. } => true,
+                    Node::Call { method, .. } => method == "[]=",
+                    _ => false,
+                },
+                crate::loop_store_sites::SiteId::Span(..) => true,
+            };
+            if is_index_store {
+                index_stores.push(site.clone());
+            } else {
+                adders.push(site.clone());
+            }
+        }
+        let mut hash_only = Vec::new();
+        let mut either = Vec::new();
+        for site in index_stores {
+            let scope = Self::evidence_scope(post_loop, site_scopes, &site);
+            if self.array_index_excluded(&site, scope) {
+                hash_only.push(site);
+            } else {
+                either.push(site);
+            }
+        }
+        let mut pair_calls = adders.clone();
+        pair_calls.extend(hash_only);
+        let pairs = self.hash_pair_evidence(&pair_calls, post_loop, site_scopes);
+        let mut elements = self.array_element_evidence(&adders, post_loop, site_scopes);
+        if !either.is_empty() {
+            let untyped = self.interner.untyped();
+            let mut pairs = pairs;
+            pairs.push((untyped, untyped));
+            elements.push(untyped);
+            return (pairs, elements);
+        }
+        (pairs, elements)
+    }
+
+    /// `StatementEvaluator#array_index_excluded?` (:7903): true when one of
+    /// the index store's index arguments provably holds no value an Array
+    /// accepts as an index.
+    fn array_index_excluded(
+        &mut self,
+        site: &crate::loop_store_sites::SiteId,
+        scope: &Scope,
+    ) -> bool {
+        const NON_ARRAY_INDEX_CLASSES: &[&str] =
+            &["Symbol", "String", "NilClass", "TrueClass", "FalseClass"];
+        let args: Vec<NodeId> = match site {
+            crate::loop_store_sites::SiteId::Node(id) => match self.ast.get(*id) {
+                Node::Call { method, args, .. } if method == "[]=" => {
+                    args[..args.len().saturating_sub(1)].to_vec()
+                }
+                Node::IndexWrite { indices, .. } => indices.clone(),
+                _ => return false,
+            },
+            crate::loop_store_sites::SiteId::Span(..) => return false,
+        };
+        args.iter().any(|&arg| {
+            let ty = type_of_in_scope(self.ast, self.typer, arg, scope, self.interner);
+            let members: Vec<TypeId> = match self.interner.get(ty) {
+                Type::Union(members) => members.clone(),
+                _ => vec![ty],
+            };
+            members.iter().all(|&member| {
+                let class = match self.interner.get(member) {
+                    Type::Nominal { class, .. } => self.typer.index.class_name_for_id(*class),
+                    Type::Constant(scalar) => Some(crate::folding::scalar_class(scalar)),
+                    Type::Tuple(_) => Some("Array"),
+                    Type::HashShape(_, _) => Some("Hash"),
+                    _ => None,
+                };
+                class.is_some_and(|class| NON_ARRAY_INDEX_CLASSES.contains(&class))
+            })
+        })
     }
 
     /// `loop_exit` (:3693): untyped-rejoin narrowed locals, then apply the
@@ -5322,21 +5851,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// by node id, not a control-flow state: keeping the body's dead arms is
     /// exactly what stops propagation from inventing scopes inside them.
     fn eval_fresh_body(&mut self, body: &[NodeId], param_names: &[String]) {
-        self.eval_fresh_body_with_bindings(body, param_names, &[]);
+        self.eval_fresh_body_with_bindings(body, &[], param_names, &[]);
     }
 
     fn eval_fresh_body_with_bindings(
         &mut self,
         body: &[NodeId],
+        param_defaults: &[NodeId],
         param_names: &[String],
         bindings: &[(String, TypeId)],
     ) {
-        self.eval_fresh_body_seeded(body, param_names, bindings, None, false);
+        self.eval_fresh_body_seeded(body, param_defaults, param_names, bindings, None, false);
     }
 
     fn eval_fresh_body_seeded(
         &mut self,
         body: &[NodeId],
+        param_defaults: &[NodeId],
         param_names: &[String],
         bindings: &[(String, TypeId)],
         span: Option<Span>,
@@ -5382,7 +5913,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // closure) is a decline: the lowering keeps defaults outside the
         // body slice, so the frame's body scan cannot see them.
         if MATCH_FRAME_SWITCH_DEFAULT {
-            seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.to_vec()));
+            seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new_with_parameters(
+                body.to_vec(),
+                param_defaults.to_vec(),
+            ));
         }
         let previous_ivars =
             std::mem::replace(&mut self.active_ivar_seeds, ivar_seed);
@@ -6724,6 +7258,7 @@ struct LoopFixpointMachine<'e, 'a, 'i> {
     jumps: LoopJumps,
     content_mutated: HashSet<String>,
     break_pass: BreakPass,
+    site_pass: Option<crate::loop_store_sites::Pass>,
 }
 
 impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
@@ -6749,6 +7284,9 @@ impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
             .collect();
         self.break_pass.entry = Some(entry_bindings);
 
+        if let Some(pass) = self.site_pass.as_mut() {
+            pass.start(bindings);
+        }
         let entry = self.evaluator.loop_pass_entry(
             self.node,
             self.predicate,
@@ -6760,9 +7298,15 @@ impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
             &self.jumps,
             &self.content_mutated,
         );
+        let previous_store_sites = self.evaluator.store_sites.clone();
+        self.evaluator.store_sites = self
+            .site_pass
+            .as_ref()
+            .map(|pass| pass.scopes.clone());
         let (_, exit_scope, breaks, values) =
             self.evaluator
                 .loop_iteration(&self.body, &entry, &self.jumps, true, true);
+        self.evaluator.store_sites = previous_store_sites;
         self.break_pass.arms = breaks;
         self.break_pass.values = values;
 
@@ -8209,6 +8753,7 @@ mod tests {
             skip_chain_kill_for: None,
             chain_receiver_operand: None,
             in_singleton_class: false,
+            store_sites: None,
             global_seeds: Vec::new(),
             class_ivar_seeds: HashMap::new(),
             active_ivar_seeds: Vec::new(),
@@ -9395,5 +9940,6 @@ end
             interner.get(elems[0])
         );
     }
+
 
 }

@@ -56,6 +56,8 @@ impl<'src> Builder<'src> {
             // (flow.dead-assignment FP, real-corpus audit: textbringer). The node
             // lives in the arena; the span-scan analyses find it (orphan-proof),
             // and the id is linked for `UnmodelledUse.per_object_definition_floor`.
+            // Link it on the Definition so the reference NodeWalker's closure
+            // scan sees reflective calls / closure writes in the receiver.
             let receiver_expr = def.receiver().map(|recv| self.lower_node(&recv));
             // C2: lower each parameter DEFAULT-VALUE expression as an arena node
             // so the call rules reach it (the reference checks positional and
