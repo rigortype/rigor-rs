@@ -600,11 +600,8 @@ fn scan_source(
             let start = i;
             let mut literals: Vec<String> = Vec::new();
             let mut j = i;
-            loop {
-                match &tokens[j].kind {
-                    Kind::Str(value) => literals.push(value.clone()),
-                    _ => break,
-                }
+            while let Kind::Str(value) = &tokens[j].kind {
+                literals.push(value.clone());
                 if j + 2 < n && tokens[j + 1].punct('|') {
                     if let Kind::Str(_) = &tokens[j + 2].kind {
                         j += 2;
