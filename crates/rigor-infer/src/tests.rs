@@ -3233,14 +3233,13 @@ fn source_superclass_chain_resolves_inherited_method() {
 #[test]
 fn rbs_class_new_types_to_rbs_instance() {
     // `Pathname.new("a")` — Pathname is RBS-known (with the stdlib tree) but
-    // outside CORE_CLASSES. The stdlib `.new` leniency now lives in the
-    // TYPING (`type_dot_new` declines the mint ⇒ Dynamic): the UM witness
-    // gate is `knows_class`-wide for source-range Nominals, so a minted
-    // Pathname instance WOULD witness — and the reference's `.new` dispatch
-    // on these classes has an intricate folding/reflection boundary
-    // (fixture 38 pins `Pathname.new("x").nope` silent). The registry /
-    // method-existence wiring stays intact for the paths that DO mint
-    // (singleton RBS returns — `Pathname.pwd` — and project classes).
+    // outside CORE_CLASSES. The reference folds the pinned argument to
+    // `Constant<Pathname>`; the port models that as an opaque scalar constant
+    // (`Scalar::Opaque`), which the UM witness helper does not enumerate (so
+    // fixture 38's `Pathname.new("x").nope` stays silent) while truthiness
+    // still narrows. The registry / method-existence wiring stays intact for
+    // the paths that DO mint (singleton RBS returns — `Pathname.pwd` — and
+    // project classes).
     let ast = lower_src(b"p = Pathname.new(\"a\")\np.foo\nq = Pathname.pwd\nq.foo\n");
     let idx = CoreIndex::new();
     let source = SourceIndex::build(&ast, &idx);
@@ -3248,11 +3247,14 @@ fn rbs_class_new_types_to_rbs_instance() {
         let typer = Typer::with_source(&idx, &source);
         let mut i = Interner::new();
         let env = typer.build_toplevel_env(&ast, &mut i);
-        // `.new` mint declined ⇒ Dynamic (the leniency).
+        // `.new` lift ⇒ pinned opaque Pathname constant (not Dynamic).
         let p_ty = *env.get("p").expect("p should be bound");
         assert!(
-            matches!(i.get(p_ty), Type::Dynamic(_)),
-            "stdlib .new must decline the mint, got {:?}",
+            matches!(
+                i.get(p_ty),
+                Type::Constant(Scalar::Opaque(o)) if o.class == "Pathname"
+            ),
+            "stdlib .new must lift to the pinned Pathname constant, got {:?}",
             i.get(p_ty)
         );
         // The declaration-driven singleton return still mints the instance
