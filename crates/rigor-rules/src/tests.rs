@@ -9221,6 +9221,231 @@ fn reopened_rbs_module_function_bare_extends_self() {
     }
 }
 
+/// rigor-rs#186 — full tuple + exit code helpers for the singleton-def table
+/// rows (measured against the pinned v0.4.9 oracle).
+type SingletonDefRow = (&'static str, usize, usize, Severity, String);
+
+fn singleton_def_rows(src: &[u8], diags: Vec<Diagnostic>) -> (i32, Vec<SingletonDefRow>) {
+    let exit = i32::from(diags.iter().any(|d| d.severity == Severity::Error));
+    let rows = diags
+        .into_iter()
+        .map(|d| {
+            let (line, col) = line_col(src, d.start_offset);
+            (d.rule_id, line, col, d.severity, d.message)
+        })
+        .collect();
+    (exit, rows)
+}
+
+fn undefined_for(line: usize, col: usize, method: &str, receiver: &str) -> SingletonDefRow {
+    (
+        CALL_UNDEFINED_METHOD,
+        line,
+        col,
+        Severity::Error,
+        format!("undefined method `{method}' for {receiver}"),
+    )
+}
+
+/// rigor-rs#186 — the singleton-side def table on the core index:
+/// `X.instance_eval` / `instance_exec`, module accessor macros,
+/// `define_singleton_method` and `singleton_class.class_eval` answer on the
+/// owner's singleton, while the must-still-fire controls keep firing.
+#[test]
+fn singleton_def_table_186_core_rows() {
+    for (label, src) in [
+        (
+            "instance_eval",
+            &b"String.instance_eval do\n  def str_singleton_def = 1\nend\nString.str_singleton_def\n"[..],
+        ),
+        (
+            "instance_exec",
+            &b"String.instance_exec { def str_singleton_exec = 1 }\nString.str_singleton_exec\n"[..],
+        ),
+        (
+            "nested",
+            &b"class D\n  String.instance_eval do\n    def nested_singleton_def = 1\n  end\nend\nString.nested_singleton_def\n"[..],
+        ),
+        (
+            "module-macros",
+            &b"class String\n  mattr_accessor :foo\n  cattr_accessor :bar\n  class_attribute :baz\nend\nString.foo\nString.bar\nString.baz?\n"[..],
+        ),
+        (
+            "bare-module-function",
+            &b"module Comparable\n  module_function\n  def q = 1\nend\nComparable.q\n"[..],
+        ),
+        (
+            "define-singleton-method",
+            &b"String.define_singleton_method(:dsm) { 1 }\nString.dsm\n"[..],
+        ),
+        (
+            "singleton-class-eval",
+            &b"String.singleton_class.class_eval { def scm = 1 }\nString.scm\n"[..],
+        ),
+    ] {
+        let (exit, rows) = singleton_def_rows(src, run(src));
+        assert_eq!((exit, rows), (0, vec![]), "{label}");
+    }
+
+    for (label, src, expected) in [
+        (
+            "other-name",
+            &b"String.instance_eval { def a = 1 }\nString.b\n"[..],
+            undefined_for(2, 8, "b", "singleton(String)"),
+        ),
+        (
+            "instance-side",
+            &b"String.instance_eval { def str_singleton_def = 1 }\n\"x\".str_singleton_def\n"[..],
+            undefined_for(2, 5, "str_singleton_def", "\"x\""),
+        ),
+        (
+            "class-eval-instance-side",
+            &b"String.class_eval { def m = 1 }\nString.m\n"[..],
+            undefined_for(2, 8, "m", "singleton(String)"),
+        ),
+        (
+            "define-method-instance-side",
+            &b"String.instance_eval { define_method(:m) { 1 } }\nString.m\n"[..],
+            undefined_for(2, 8, "m", "singleton(String)"),
+        ),
+        (
+            "defined-plus-other",
+            &b"String.instance_eval { def a = 1 }\nString.a\nString.nope\n"[..],
+            undefined_for(3, 8, "nope", "singleton(String)"),
+        ),
+        (
+            "core-named-module-function-still-fires",
+            &b"module Comparable\n  def q = 1\n  module_function :q\nend\nComparable.q\n"[..],
+            undefined_for(5, 12, "q", "singleton(Comparable)"),
+        ),
+    ] {
+        let (exit, rows) = singleton_def_rows(src, run(src));
+        assert_eq!((exit, rows), (1, vec![expected]), "{label}");
+    }
+}
+
+/// rigor-rs#186 — the same rows with a project `sig/` declaring the class or
+/// module: the sidecar makes the class witnessable, the singleton-side def
+/// table silences the defined method, and named `module_function :m` copies
+/// only a `def m` written earlier in the same body (unless rebound).
+#[test]
+fn singleton_def_table_186_project_sig_rows() {
+    let rbs = "class C\n  def existing: () -> Integer\nend\nmodule M\n  def existing_m: () -> Integer\nend\n";
+    for (label, src) in [
+        (
+            "instance_eval",
+            &b"class C; end\nC.instance_eval { def m = 1 }\nC.m\n"[..],
+        ),
+        (
+            "instance_exec",
+            &b"class C; end\nC.instance_exec { def m = 1 }\nC.m\n"[..],
+        ),
+        (
+            "module-macros",
+            &b"class C\n  mattr_accessor :foo\n  cattr_accessor :bar\nend\nC.foo\nC.bar\n"[..],
+        ),
+        (
+            "bare-module-function",
+            &b"module M\n  module_function\n  def mf = 1\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-after-def",
+            &b"module M\n  def mf = 1\n  module_function :mf\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-string",
+            &b"module M\n  def mf = 1\n  module_function \"mf\"\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-implicit-rescue",
+            &b"module M\n  def mf = 1\n  module_function :mf\nrescue\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-extra-arg",
+            &b"module M\n  def mf = 1\n  module_function :mf, 1\nend\nM.mf\n"[..],
+        ),
+    ] {
+        let (exit, rows) = singleton_def_rows(src, run_with_project_sig(label, rbs, src));
+        assert_eq!((exit, rows), (0, vec![]), "{label}");
+    }
+
+    for (label, src, expected) in [
+        (
+            "instance-eval-plus-other",
+            &b"class C; end\nC.instance_eval { def m = 1 }\nC.m\nC.nope\n"[..],
+            undefined_for(4, 3, "nope", "singleton(C)"),
+        ),
+        (
+            "class-eval-instance-side",
+            &b"class C; end\nC.class_eval { def m = 1 }\nC.m\n"[..],
+            undefined_for(3, 3, "m", "singleton(C)"),
+        ),
+        (
+            "instance-eval-instance-side",
+            &b"class C; end\nC.instance_eval { def m = 1 }\nC.new.m\n"[..],
+            undefined_for(3, 7, "m", "C"),
+        ),
+        (
+            "named-module-function-before-def",
+            &b"module M\n  module_function :mf\n  def mf = 1\nend\nM.mf\n"[..],
+            undefined_for(5, 3, "mf", "singleton(M)"),
+        ),
+        (
+            "named-module-function-rebound",
+            &b"module M\n  def mf = 1\n  attr_reader :mf\n  module_function :mf\nend\nM.mf\n"[..],
+            undefined_for(6, 3, "mf", "singleton(M)"),
+        ),
+        (
+            "named-module-function-other-name",
+            &b"module M\n  def mf = 1\n  module_function :mf\nend\nM.nope\n"[..],
+            undefined_for(5, 3, "nope", "singleton(M)"),
+        ),
+        (
+            "named-module-function-modifier-form",
+            &b"module M\n  module_function def mf = 1\nend\nM.mf\n"[..],
+            undefined_for(4, 3, "mf", "singleton(M)"),
+        ),
+    ] {
+        let (exit, rows) =
+            singleton_def_rows(src, run_with_project_sig(label, rbs, src));
+        assert_eq!((exit, rows), (1, vec![expected]), "{label}");
+    }
+}
+
+/// rigor-rs#186 — cross-file: a singleton def or named `module_function` copy
+/// in `a.rb` answers a call in `b.rb`; an undefined singleton method still
+/// fires in `b.rb`.
+#[test]
+fn singleton_def_table_186_cross_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "rigor-rules-singleton-def-186-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp project dir");
+    std::fs::write(
+        dir.join("t.rbs"),
+        "class C\n  def existing: () -> Integer\nend\nmodule M\n  def existing_m: () -> Integer\nend\n",
+    )
+    .expect("write sig");
+    let a = b"module M\n  def mf = 1\n  module_function :mf\nend\nclass C; end\nC.instance_eval { def ie = 1 }\n";
+    let b = b"M.mf\nC.ie\nC.nope\n";
+    std::fs::write(dir.join("a.rb"), a).expect("write a");
+    std::fs::write(dir.join("b.rb"), b).expect("write b");
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let asts = [lower(&parse(a)), lower(&parse(b))];
+    let refs: Vec<&_> = asts.iter().collect();
+    let source = rigor_infer::SourceIndex::build_project(&refs, &index);
+    let mut interner = Interner::new();
+    let diags = analyze_with_source(&asts[1], &mut interner, &index, &source);
+    let _ = std::fs::remove_dir_all(&dir);
+    let (exit, rows) = singleton_def_rows(b, diags);
+    assert_eq!(
+        (exit, rows),
+        (1, vec![undefined_for(3, 3, "nope", "singleton(C)")])
+    );
+}
+
 /// The hook edges an included module's `included`/`prepended` body and a
 /// concern's blocks put on the INCLUDER's singleton chain
 /// (`record_hook_extends` / `record_concern_class_methods`, #2975/#1592/

@@ -242,6 +242,8 @@ impl SourceIndex {
             })
             .collect();
         h.singleton_methods = std::mem::take(&mut tables.singleton_methods);
+        h.module_function_singletons =
+            std::mem::take(&mut tables.module_function_singletons);
         h.file_defs = FileDefs {
             toplevel: std::mem::take(&mut tables.file_toplevel),
             methods: std::mem::take(&mut tables.file_methods),
@@ -646,6 +648,12 @@ impl SourceIndex {
             }
             for (owner, methods) in &h.singleton_methods {
                 idx.singleton_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(methods.iter().cloned());
+            }
+            for (owner, methods) in &h.module_function_singletons {
+                idx.module_function_singletons
                     .entry(owner.clone())
                     .or_default()
                     .extend(methods.iter().cloned());
