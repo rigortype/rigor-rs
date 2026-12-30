@@ -34,6 +34,16 @@ impl SourceIndex {
         self.param_bound_returns
             .get(&(class.to_string(), method.to_string()))
     }
+
+    /// N9 inline-RBS decline (issue #1465): whether `class#method` carries an
+    /// inline annotation the port does not read, so its return is `Dynamic`
+    /// and no arity/argument/possible-nil finding is derived from its body.
+    pub fn inline_rbs_declined(&self, class: &str, method: &str) -> bool {
+        let bare = class.strip_prefix("::").unwrap_or(class);
+        self.inline_rbs_declined_members
+            .get(bare)
+            .is_some_and(|members| members.contains(method))
+    }
 }
 
 /// ADR-0023 tier-4b RETURN inference (the zero-FP minimal slice). For every
@@ -143,6 +153,16 @@ pub(crate) fn infer_method_returns(
             };
             for mb in method_bodies {
                 let key = (class_name.to_string(), mb.name.clone());
+                if ast.inline_rbs_declined_def(mb.span) {
+                    // N9 inline-RBS decline (issue #1465): keep the declined
+                    // def as the winning declaration for this key — poison any
+                    // earlier same-named def instead of falling through.
+                    returns.remove(&key);
+                    param_bound.remove(&key);
+                    disagreed.insert(key.clone());
+                    pb_disagreed.insert(key);
+                    continue;
+                }
                 if let Some(core_name) = infer_one_return(ast, &typer, core, &empty_env, mb) {
                     if disagreed.contains(&key) {
                         continue; // a prior reopen disagreed ⇒ stay declined.

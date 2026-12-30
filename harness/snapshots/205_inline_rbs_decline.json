@@ -1,0 +1,68 @@
+{
+  "fixture": "harness/corpus/205_inline_rbs_decline.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 10,
+      "column": 27,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 25,
+      "column": 29,
+      "severity": "error",
+      "message": "undefined method `nope' for \"1\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 36,
+      "column": 16,
+      "severity": "error",
+      "message": "undefined method `nope' for \"1\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 42,
+      "column": 26,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 48,
+      "column": 27,
+      "severity": "error",
+      "message": "undefined method `nope' for \"s\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 54,
+      "column": 27,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 60,
+      "column": 24,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 68,
+      "column": 28,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 69,
+      "column": 28,
+      "severity": "error",
+      "message": "undefined method `nope' for 2"
+    }
+  ]
+}
