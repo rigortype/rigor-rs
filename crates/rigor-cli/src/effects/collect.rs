@@ -168,7 +168,7 @@ use rigor_parse::ruby_prism::{self, CallNode, DefNode, Node, ParametersNode, Vis
 
 use super::narrowing;
 use super::ownership::{
-    name_of, ownership_facts, Assign, AssignClass, MutationClassifier, COPYING_SELECTORS,
+    name_of, ownership_facts, Assign, AssignClass, MutationClassifier, copying_selector,
 };
 
 /// Mirrors `Inference::ScopeIndexer::TOP_LEVEL_DEF_KEY` — a `def` outside any
@@ -1347,7 +1347,7 @@ impl<'pr> UnitScan<'pr> {
         }
         receiver
             .as_call_node()
-            .is_some_and(|call| COPYING_SELECTORS.contains(&call.name().as_slice()))
+            .is_some_and(|call| copying_selector(call.name().as_slice()))
     }
 }
 

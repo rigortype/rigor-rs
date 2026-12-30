@@ -8,9 +8,9 @@ fn lower_src(src: &[u8]) -> LoweredAst {
 
 #[test]
 fn mutator_tables_match_the_pinned_reference() {
-    // Sizes at pin `v0.4.2` (`mutation_widening.rb`, `string_mutation.rb`,
-    // `hash_lookup_mutation.rb`) — the same sets the effect catalogue's
-    // `mutators.yml` is extracted from, so a drift here and a
+    // Sizes from the generated `object_effects.yml` projections (staged from
+    // `v0.5.1` while the pin is `v0.4.9`) — the same tables the effect
+    // catalogue's `mutators.yml` is generated from, so a drift here and a
     // `vendor_effects.py --check` failure arrive together.
     assert_eq!(ARRAY_MUTATORS.len(), 31);
     assert_eq!(HASH_MUTATORS.len(), 16);
@@ -39,6 +39,16 @@ fn mutator_tables_match_the_pinned_reference() {
     }
     assert!(union.iter().all(|m| is_shape_mutator(m)));
     assert!(!is_shape_mutator("upcase"));
+}
+
+#[test]
+fn generated_set_mutator_tables_are_present() {
+    use rigor_parse::object_effects_tables::{SET_CONTENT_ADDERS, SET_MUTATORS};
+    assert_eq!(SET_MUTATORS.len(), 19);
+    assert!(SET_MUTATORS.contains(&"compare_by_identity"));
+    assert!(SET_MUTATORS.contains(&"reset"));
+    assert_eq!(SET_CONTENT_ADDERS.len(), 5);
+    assert!(SET_CONTENT_ADDERS.contains(&"<<"));
 }
 
 #[test]
