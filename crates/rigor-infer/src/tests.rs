@@ -195,8 +195,58 @@ fn kernel_explicit_receiver_folds_like_implicit_self() {
     // Conversion + format folds, same envelope as implicit self.
     assert_eq!(last_call_ty(b"Kernel.format(\"%d\", 1)\n"), "Constant[\"1\"]");
     assert_eq!(last_call_ty(b"Kernel.String(42)\n"), "Constant[\"42\"]");
-    // A non-fold Kernel method is not a fold target → Dynamic (RBS answers).
-    assert_eq!(last_call_ty(b"Kernel.puts(\"x\")\n"), "Dynamic[top]");
+    // A non-fold Kernel method is answered by RBS: `Kernel#puts -> nil`
+    // translates through the reference RbsTypeTranslator (issue #1454).
+    assert_eq!(last_call_ty(b"Kernel.puts(\"x\")\n"), "nil");
+}
+
+/// Issue #1454 — RBS literal-return translation through `RbsTypeTranslator`
+/// (`rbs_type_translator.rb`): the implicit-self `Kernel#puts` / `#print` /
+/// `#warn` / `#printf` literal `nil` returns, `srand -> Integer`, and core
+/// literal/bool/optional returns (`Integer#denominator -> 1`,
+/// `String#empty? -> bool`, `Kernel#<=> -> 0?`, `Dir.chdir -> 0`). The
+/// must-still-match controls keep their reference answers.
+#[test]
+fn rbs_literal_return_translation_matches_reference() {
+    let index = CoreIndex::new();
+    let last_call_ty = |src: &[u8]| -> String {
+        let ast = lower_src(src);
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let mut i = Interner::new();
+        let env = TypeEnv::new();
+        let call_id = ast
+            .iter()
+            .filter_map(|(id, n)| matches!(n, Node::Call { .. }).then_some(id))
+            .last()
+            .unwrap();
+        let ty = typer.type_of(&ast, call_id, &env, &mut i);
+        rigor_types::describe(&i, ty)
+    };
+    // The issue's rows.
+    assert_eq!(last_call_ty(b"puts 1\n"), "nil");
+    assert_eq!(last_call_ty(b"puts\n"), "nil");
+    assert_eq!(last_call_ty(b"print 1\n"), "nil");
+    assert_eq!(last_call_ty(b"warn 1\n"), "nil");
+    assert_eq!(last_call_ty(b"printf \"%s\", 1\n"), "nil");
+    assert_eq!(last_call_ty(b"Kernel.puts 1\n"), "nil");
+    assert_eq!(last_call_ty(b"srand(1)\n"), "Class<1>");
+    assert_eq!(last_call_ty(b"String.new\n"), "Class<0>");
+    // Must-still-match controls.
+    assert_eq!(last_call_ty(b"self.puts 1\n"), "Dynamic[top]");
+    assert_eq!(last_call_ty(b"def puts; \"x\"; end; puts 1\n"), "Dynamic[top]");
+    // Other core literal / bool / optional returns.
+    assert_eq!(last_call_ty(b"Object.new <=> 1\n"), "Constant[0] | nil");
+    // Inherited Kernel#<=> widens to the reference `SPACESHIP_ENVELOPE`
+    // (`Integer | nil`), never `0?` (Hash routinely overrides `<=>`).
+    assert_eq!(last_call_ty(b"Hash.new <=> 1\n"), "Class<1> | nil");
+    assert_eq!(last_call_ty(b"String.new.empty?\n"), "bool");
+    // An optimistic `%a{implicitly-returns-nil}` carrier (`ARGV.first`) must
+    // widen the folded `nil?` constant back to `bool` (reference issue #1172).
+    assert_eq!(last_call_ty(b"ARGV.first.nil?\n"), "bool");
+    assert_eq!(last_call_ty(b"Integer.sqrt(4).denominator\n"), "Constant[1]");
+    assert_eq!(last_call_ty(b"Dir.chdir\n"), "Constant[0]");
+    assert_eq!(last_call_ty(b"File.link(\"a\", \"b\")\n"), "Constant[0]");
 }
 
 /// rigor-rs#1403: explicit `self.name` never binds a top-level `def name`
@@ -767,6 +817,54 @@ fn local_read_resolves_from_env() {
     assert_eq!(
         env.get("s").copied().map(|t| i.get(t).clone()),
         Some(Type::Constant(Scalar::Str("Hello".into())))
+    );
+}
+
+/// #1209: a local written inside a compound-write RHS is a Scope binder the
+/// check env must publish at a later use. The sigilled operator target stays
+/// on the legacy widen — `@x += 1` must not become the folded `2`.
+#[test]
+fn check_env_publishes_compound_rhs_locals_not_sigilled_targets() {
+    let ast = lower_src(b"x = 1\ny = nil\ny ||= (x = \"s\")\nx.upto(1)\n");
+    let mut i = Interner::new();
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let flow = typer.build_toplevel_check_flow(&ast, &mut i);
+    let site = ast
+        .iter()
+        .find_map(|(_, node)| match node {
+            Node::Call { method, span, .. } if method == "upto" => Some(*span),
+            _ => None,
+        })
+        .expect("upto call");
+    let env = typer.check_env_at(&ast, &flow, site, &mut i);
+    assert_eq!(
+        env.get("x").copied().map(|t| i.get(t).clone()),
+        Some(Type::Constant(Scalar::Str("s".into()))),
+        "site env x = {:?}",
+        env.get("x").copied().map(|t| i.get(t).clone())
+    );
+
+    let ast = lower_src(b"@x = 1\n@x += 1\n@x.zork\n");
+    let mut i = Interner::new();
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let flow = typer.build_toplevel_check_flow(&ast, &mut i);
+    let site = ast
+        .iter()
+        .find_map(|(_, node)| match node {
+            Node::Call { method, span, .. } if method == "zork" => Some(*span),
+            _ => None,
+        })
+        .expect("zork call");
+    let env = typer.check_env_at(&ast, &flow, site, &mut i);
+    assert!(
+        !matches!(
+            env.get("@x").copied().map(|t| i.get(t).clone()),
+            Some(Type::Constant(Scalar::Int(_)))
+        ),
+        "sigilled op-write target must stay off the Scope splice, got {:?}",
+        env.get("@x").copied().map(|t| i.get(t).clone())
     );
 }
 
@@ -3096,6 +3194,76 @@ fn hash_dig_folds_single_and_nested_chains() {
     // A missing key mid-chain short-circuits to nil.
     let (i, ty) = type_of_projection(b"v = { a: { b: 5 } }.dig(:a, :z)\n", "dig");
     assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+}
+
+#[test]
+fn tuple_dig_folds_single_and_nested_chains() {
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("a".into())));
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(0)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+    // An out-of-range index short-circuits to nil, matching the reference's
+    // `tuple_dig_step` (`normalise_index` nil -> Constant[nil]).
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(5)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(-1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("a".into())));
+    let (i, ty) = type_of_projection(b"v = [[1]].dig(0, 0)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Int(1)));
+    let (i, ty) = type_of_projection(b"v = [{ a: \"s\" }].dig(0, :a)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Str("s".into())));
+    let (i, ty) = type_of_projection(b"v = [nil, \"a\"].dig(0, 1)\n", "dig");
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil));
+    // A non-Integer key declines the shape fold.
+    let (i, ty) = type_of_projection(b"v = [1, \"a\"].dig(:a)\n", "dig");
+    assert!(!matches!(i.get(ty), Type::Constant(Scalar::Str(_))));
+}
+
+#[test]
+fn hash_dig_union_key_folds_union_of_steps() {
+    let src = b"c = rand > 0.5\nk = c ? :a : :c\nv = { a: { b: \"s\" }, c: 1 }.dig(k)\n";
+    let ast = lower_src(src);
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let Type::Union(members) = i.get(ty) else {
+        panic!("expected Union, got {:?}", i.get(ty))
+    };
+    assert_eq!(members.len(), 2, "got {:?}", i.get(ty));
+    assert!(members.iter().any(|&m| matches!(i.get(m), Type::Constant(Scalar::Int(1)))));
+    assert!(members.iter().any(|&m| matches!(i.get(m), Type::HashShape(_, false))));
+}
+
+#[test]
+fn union_shape_multikey_dig_reads_each_member_chain() {
+    let src = b"c = rand > 0.5\nh = c ? { a: { b: \"s\" } } : { a: { b: 1 } }\nv = h.dig(:a, :b)\n";
+    let ast = lower_src(src);
+    let idx = CoreIndex::new();
+    let typer = Typer::new(&idx);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let s = i.intern(Type::Constant(Scalar::Str("s".into())));
+    let one = i.intern(Type::Constant(Scalar::Int(1)));
+    assert_eq!(
+        ty,
+        rigor_types::Algebra::union(&mut i, &[s, one]),
+        "multi-key union dig, got {:?}",
+        i.get(ty)
+    );
+
+    // A mixed hash/tuple union answers each member's chain and joins them.
+    let src = b"c = rand > 0.5\nx = c ? { a: { b: \"s\" } } : [[1]]\nv = x.dig(0, 1)\n";
+    let ast = lower_src(src);
+    let mut i = Interner::new();
+    let env = typer.build_toplevel_check_env(&ast, &mut i);
+    let call = find_call(&ast, "dig");
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    assert_eq!(i.get(ty), &Type::Constant(Scalar::Nil), "mixed union dig");
 }
 
 #[test]

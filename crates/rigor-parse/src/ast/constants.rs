@@ -9,6 +9,7 @@ use crate::ruby_prism::{self, Node as PrismNode};
 
 use super::constant_path;
 use super::constant_string;
+use super::element_mutation::ConstElementStep;
 
 /// One site where a CONSTANT-shaped receiver is mutated — the raw material of
 /// upstream #540's `collect_literal_receiver_mutations` census
@@ -50,11 +51,12 @@ pub struct ConstMutation {
     /// unconditionally — the `Index{Or,And,Operator}Write` family and a Prism
     /// `attribute_write?` call (`C.x = v`, `C[i] = v`).
     pub method: Option<String>,
-    /// `true` when the mutated receiver is an ELEMENT of the constant, reached
-    /// through a chain of single-element reads (`S[0] << "b"`,
+    /// `Some(steps)` when the mutated receiver is an ELEMENT of the constant,
+    /// reached through a chain of single-element reads (`S[0] << "b"`,
     /// `W[0][0] = 2`, `H.fetch(:a).upcase!`) — upstream #3264's
-    /// `MutatedElementCensus.path`. `receiver` names the chain's root.
-    pub through_element: bool,
+    /// `MutatedElementCensus.path`. `receiver` names the chain's root and
+    /// `steps` are outermost-first. `None` is a whole-name mutation.
+    pub element_steps: Option<Vec<ConstElementStep>>,
 }
 
 /// One walk of a `ConstantPathNode` chain — the single traversal the lenient
@@ -317,38 +319,20 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
         /// `record_literal_receiver_mutation`: keep the site iff the receiver is
         /// a constant read or a statically-nameable constant path.
         fn record<'pr>(&mut self, receiver: Option<PrismNode<'pr>>, method: Option<String>) {
-            let Some(mut receiver) = receiver else { return };
+            let Some(receiver) = receiver else { return };
             // Upstream #3264 (`MutatedElementCensus.path`): walk a chain of
             // single-element reads down to its root — `[]` / `at` with one
             // argument, `first` / `last` with none, `fetch` with one or two,
-            // `dig` with at least one.
-            let mut through_element = false;
-            loop {
-                while let Some(parens) = receiver.as_parentheses_node() {
-                    let Some(body) = parens.body() else { break };
-                    let Some(statements) = body.as_statements_node() else { break };
-                    let mut only = statements.body().iter();
-                    match (only.next(), only.next()) {
-                        (Some(inner), None) => receiver = inner,
-                        _ => break,
-                    }
+            // `dig` with at least one — and keep the steps for the per-element
+            // widen.
+            let (receiver, element_steps) = if receiver.as_call_node().is_some() || receiver.as_parentheses_node().is_some() {
+                match super::element_mutation::const_element_path(receiver) {
+                    Some((root, steps)) => (root, Some(steps)),
+                    None => return,
                 }
-                let Some(call) = receiver.as_call_node() else { break };
-                let Some(inner) = call.receiver() else { break };
-                let args = call.arguments().map_or(0, |a| a.arguments().iter().count());
-                let reads_one = match call.name().as_slice() {
-                    b"[]" | b"at" => args == 1,
-                    b"first" | b"last" => args == 0,
-                    b"fetch" => (1..=2).contains(&args),
-                    b"dig" => args >= 1,
-                    _ => false,
-                };
-                if !reads_one {
-                    break;
-                }
-                through_element = true;
-                receiver = inner;
-            }
+            } else {
+                (receiver, None)
+            };
             let is_path = receiver.as_constant_path_node().is_some();
             if !is_path && receiver.as_constant_read_node().is_none() {
                 return;
@@ -359,7 +343,7 @@ pub(crate) fn collect_const_mutations(root: &PrismNode<'_>) -> Vec<ConstMutation
                 receiver: name,
                 receiver_is_path: is_path,
                 method,
-                through_element,
+                element_steps,
             });
         }
     }

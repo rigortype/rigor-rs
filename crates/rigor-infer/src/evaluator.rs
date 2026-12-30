@@ -365,6 +365,8 @@ fn evaluate_program_with_shadow(
             seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.clone()));
         }
     }
+    let global_seeds = collect_global_seeds(ast, typer, interner);
+    let class_ivar_seeds = collect_class_ivar_seeds(ast, typer, interner);
     let mut evaluator = Evaluator {
         ast,
         typer,
@@ -391,6 +393,9 @@ fn evaluate_program_with_shadow(
         skip_chain_kill_for: None,
         chain_receiver_operand: None,
         in_singleton_class: false,
+        global_seeds,
+        class_ivar_seeds,
+        active_ivar_seeds: Vec::new(),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -498,6 +503,90 @@ fn union_members(interner: &Interner, ty: TypeId) -> Vec<TypeId> {
     }
 }
 
+/// `ProgramGlobals.build_program_global_index` (scope_indexer/program_globals.rb):
+/// the union of every global write in the file, typed under an empty scope
+/// (the reference pre-pass has no local bindings). Frame-local and unseeded
+/// globals (`$_`, `$~`, `$!`, `$@`, `$?`) stay out.
+fn collect_global_seeds(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+) -> Vec<(String, TypeId)> {
+    let empty = Scope::new(interner);
+    let mut seeds: Vec<(String, TypeId)> = Vec::new();
+    for (_, node) in ast.iter() {
+        let Node::VariableWrite { name, value, .. } = node else {
+            continue;
+        };
+        if !name.starts_with('$')
+            || matches!(name.as_str(), "$_" | "$~" | "$!" | "$@" | "$?")
+        {
+            continue;
+        }
+        let ty = type_of_in_scope(ast, typer, *value, &empty, interner);
+        if let Some((_, existing)) = seeds.iter_mut().find(|(n, _)| n == name) {
+            *existing = rigor_types::Algebra::join(interner, *existing, ty);
+        } else {
+            seeds.push((name.clone(), ty));
+        }
+    }
+    seeds
+}
+
+/// `ClassIvarIndex.build_class_ivar_index` (scope_indexer/class_ivar_index.rb):
+/// the union of `@x = …` writes in each class's instance `def` bodies, typed
+/// under an empty scope. Only plain instance `def`s contribute (a singleton
+/// def writes the class object, not an instance); class-body writes belong to
+/// the class object and are skipped.
+fn collect_class_ivar_seeds(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+) -> HashMap<String, Vec<(String, TypeId)>> {
+    let mut defs: Vec<(Span, String)> = Vec::new();
+    for (_, node) in ast.iter() {
+        if let Node::Definition {
+            span,
+            name: Some(_),
+            is_singleton_class: false,
+            singleton_name: None,
+            receiver_def_name: None,
+            ..
+        } = node
+        {
+            let prefix = typer.enclosing_prefix_in(ast, *span).join("::");
+            if !prefix.is_empty() {
+                defs.push((*span, prefix));
+            }
+        }
+    }
+    let empty = Scope::new(interner);
+    let mut seeds: HashMap<String, HashMap<String, TypeId>> = HashMap::new();
+    for (_, node) in ast.iter() {
+        let Node::InstanceVariableWrite { name, value, span, .. } = node else {
+            continue;
+        };
+        let Some((_, prefix)) = defs
+            .iter()
+            .filter(|(def_span, _)| def_span.0 <= span.0 && span.1 <= def_span.1)
+            .min_by_key(|(def_span, _)| def_span.1 - def_span.0)
+        else {
+            continue;
+        };
+        let ty = type_of_in_scope(ast, typer, *value, &empty, interner);
+        let per_class = seeds.entry(prefix.clone()).or_default();
+        if let Some(existing) = per_class.get_mut(name) {
+            *existing = rigor_types::Algebra::join(interner, *existing, ty);
+        } else {
+            per_class.insert(name.clone(), ty);
+        }
+    }
+    seeds
+        .into_iter()
+        .map(|(prefix, entries)| (prefix, entries.into_iter().collect()))
+        .collect()
+}
+
 struct Evaluator<'a, 'i> {
     ast: &'a LoweredAst,
     typer: &'a Typer<'i>,
@@ -582,6 +671,20 @@ struct Evaluator<'a, 'i> {
     /// nested `def`s resolve their RBS singleton signature for parameter
     /// binding (`MethodParameterBinder`'s `@singleton`).
     in_singleton_class: bool,
+    /// The file's program-global seed (`ScopeIndexer::ProgramGlobals`): the
+    /// union of every global write in the file, typed without local bindings,
+    /// materialised into each method body the way the reference's
+    /// `seed_program_globals` does.
+    global_seeds: Vec<(String, TypeId)>,
+    /// The per-class instance-variable seed (`ClassIvarIndex`): the union of
+    /// `@x = …` writes in the class's instance `def` bodies, typed without
+    /// local bindings. Method bodies seed their `ivars` map from it so a
+    /// sibling method reads the type a ctor wrote (`seed_instance_ivars`).
+    class_ivar_seeds: HashMap<String, Vec<(String, TypeId)>>,
+    /// The ivar seed entries of the class whose method body is being
+    /// evaluated, exposed to `case` subject resolution only (not seeded into
+    /// the method's general `Scope`).
+    active_ivar_seeds: Vec<(String, TypeId)>,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -655,7 +758,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         conditions: &[NodeId],
         scope: &Scope,
     ) -> (Scope, Scope, bool) {
-        let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner);
+        let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner)
+            .with_case_types(Some(&self.active_ivar_seeds), Some(&self.global_seeds));
         narrowing.case_when_scopes(subject, conditions, scope)
     }
 
@@ -969,9 +1073,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 predicate,
                 branches,
                 else_body,
+                has_else,
                 ..
             } => {
-                let (ty, post) = self.eval_case(node, predicate, &branches, &else_body, scope);
+                let (ty, post) = self.eval_case(
+                    node,
+                    predicate,
+                    &branches,
+                    &else_body,
+                    has_else,
+                    scope,
+                );
                 let hidden = self.span_unmodeled_local_write_names(node);
                 (ty, post.with_declined_locals(hidden.iter()))
             }
@@ -1022,7 +1134,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                         &param_shape,
                         &param_names,
                     );
-                    self.eval_fresh_body_with_bindings(&body, &param_names, &bindings);
+                    let is_instance_def = name.is_some()
+                        && singleton_name.is_none()
+                        && receiver_def_name.is_none();
+                    self.eval_fresh_body_seeded(
+                        &body,
+                        &param_names,
+                        &bindings,
+                        Some(span),
+                        is_instance_def,
+                    );
                 }
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 (ty, post)
@@ -4653,6 +4774,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         predicate: Option<NodeId>,
         branches: &[NodeId],
         else_body: &[NodeId],
+        has_else: bool,
         scope: &Scope,
     ) -> (TypeId, Scope) {
         let post_pred = if let Some(predicate) = predicate {
@@ -4885,78 +5007,56 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `Narrowing.exhausted_when_case?` (upstream #3446): a `case`/`when`
         // with no `else` whose subject slot reads `Bot` in the falsey scope
         // past the last clause has no "nothing matched" path, so neither the
-        // `nil` arm nor that scope joins.
-        //
-        // The port decides it only for a plain local whose every clause edge
-        // is the reference's (`subject_narrowing_complete`). Where it cannot
-        // decide — an uncovered clause; a local this walk reads as `Dynamic`
-        // but some write binds (the reference may type it and exhaust it:
-        // `x = [1, "a"].sample`); a non-local slot (ivar, global, constant,
-        // a subject write), which S5 does not narrow — the `nil` arm is not
-        // asserted: the value and what the clauses write read `Dynamic`.
-        // A local nothing writes (a parameter) is `Dynamic` on both sides
-        // and no falsey edge empties it, so it keeps the `nil` arm. The
-        // lowering cannot tell an empty `else` from an absent one, where the
-        // reference keeps the `nil` (a coverage loss).
-        // A `case` whose every condition is a String, a Regexp or a String
-        // range never exhausts its subject on the reference, so it is
-        // decided: the `nil` arm stays (`case_conditions_can_narrow`).
-        let no_else_when = else_body.is_empty()
+        // `nil` arm nor that scope joins. The slot is the reference's
+        // `case_subject_slot` (local, ivar, global or constant read, or a
+        // local/ivar write); an inferred parameter's `Bot` proves nothing.
+        // An empty `else` is a present arm (`has_else`), not an absent one.
+        let no_else_when = !has_else
+            && else_body.is_empty()
             && !saw_pattern
-            && branches
-                .iter()
-                .any(|&branch| matches!(self.ast.get(branch), Node::When { .. }))
-            && crate::expr_type::case_conditions_can_narrow(self.ast, node);
+            && !branches.is_empty();
         let mut exhausted_when_case = false;
         let mut undecided_when_case = false;
-        if no_else_when {
-            match predicate.map(|subject| self.ast.get(subject)) {
-                Some(Node::LocalVariableRead { name, .. }) => {
-                    let wide = falsey_scope.local_declined(name)
-                        || falsey_scope.local(name).is_none_or(|ty| {
-                            matches!(self.interner.get(ty), Type::Dynamic(_) | Type::Top)
-                        });
-                    let entry_wide = post_pred.local(name).is_none_or(|ty| {
-                        matches!(self.interner.get(ty), Type::Dynamic(_) | Type::Top)
-                    });
-                    // A write of the name in the subject's own `def` (the
-                    // whole file at the top level).
-                    let case_span = self.ast.get(node).span();
-                    let frame = self
-                        .ast
-                        .iter()
-                        .filter_map(|(_, n)| match n {
-                            Node::Definition { span, .. }
-                                if span.0 <= case_span.0 && case_span.1 <= span.1 =>
-                            {
-                                Some(*span)
-                            }
-                            _ => None,
-                        })
-                        .min_by_key(|span| span.1 - span.0);
-                    let written = self.flow_writes.iter().any(|(at, written)| {
-                        written == name
-                            && frame.is_none_or(|frame| frame.0 <= at.0 && at.1 <= frame.1)
-                    });
-                    if subject_narrowing_complete && !wide {
-                        exhausted_when_case = falsey_scope
-                            .local(name)
-                            .is_some_and(|ty| matches!(self.interner.get(ty), Type::Bottom));
-                    } else if entry_wide {
-                        undecided_when_case = written;
+        if let Some(subject) = predicate.filter(|_| no_else_when) {
+            let slot_current = {
+                let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner)
+                    .with_case_types(Some(&self.active_ivar_seeds), Some(&self.global_seeds));
+                narrowing.case_subject_current(subject, &falsey_scope)
+            };
+            if let Some(current) = slot_current {
+                let port_wide = matches!(
+                    self.interner.get(current),
+                    Type::Dynamic(_) | Type::Top
+                );
+                let port_declined = self
+                    .case_subject_local_name(subject)
+                    .is_some_and(|name| falsey_scope.local_declined(&name));
+                if subject_narrowing_complete && !port_declined && !port_wide {
+                    let mut narrowing = Narrowing::new(self.ast, self.typer, &mut *self.interner)
+                        .with_case_types(Some(&self.active_ivar_seeds), Some(&self.global_seeds));
+                    exhausted_when_case =
+                        narrowing.case_exhausted_when(subject, &falsey_scope);
+                } else {
+                    // A subject the port reads wide (or whose narrowing is
+                    // incomplete) cannot be decided from the port's own type.
+                    // The reference's reach analysis tells a subject that is
+                    // genuinely `Dynamic` (an untyped parameter, an unknown
+                    // call's result, an unwritten ivar/global) from one the
+                    // reference types precisely but the port declines (an
+                    // RBS-union return, `Array#sample`, `bool`): only the
+                    // former is safe to keep its `nil` arm on; the latter
+                    // keeps the old untyped decline.
+                    let reach = self.typer.case_subject_reach(self.ast, subject);
+                    if reach.untyped && !reach.precise {
+                        exhausted_when_case = false;
                     } else {
                         undecided_when_case = true;
                     }
                 }
-                Some(
-                    Node::LocalVariableWrite { .. }
-                    | Node::VariableRead { .. }
-                    | Node::VariableWrite { .. }
-                    | Node::InstanceVariableWrite { .. }
-                    | Node::ConstantRead { .. },
-                ) => undecided_when_case = true,
-                _ => {}
             }
+            // A subject with no slot (`case o.kind`, `case ARGV[0]`, an
+            // unwritten ivar the class never seeds) is never exhausted on the
+            // reference; the `nil` arm stays.
         }
         let include_no_match_path =
             (!else_body.is_empty() || !saw_pattern) && !exhausted_when_case;
@@ -5220,6 +5320,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         param_names: &[String],
         bindings: &[(String, TypeId)],
     ) {
+        self.eval_fresh_body_seeded(body, param_names, bindings, None, false);
+    }
+
+    fn eval_fresh_body_seeded(
+        &mut self,
+        body: &[NodeId],
+        param_names: &[String],
+        bindings: &[(String, TypeId)],
+        span: Option<Span>,
+        seed_instance_ivars: bool,
+    ) {
         if body.is_empty() {
             return;
         }
@@ -5235,6 +5346,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         for (name, ty) in bindings {
             seed = seed.with_local(name, *ty);
         }
+        // The class-ivar and program-global unions are used only to type a
+        // `case` subject slot, not seeded into the general method scope:
+        // seeding them there changes every ivar/global predicate snapshot,
+        // while the reference's full `ClassIvarIndex` also widens mutated,
+        // compound and multi-written ivars. A case subject keeps the
+        // reference's `seed_instance_ivars` / `seed_program_globals` answer
+        // without the flow-rule blast radius.
+        let ivar_seed = if seed_instance_ivars {
+            span.and_then(|span| {
+                let prefix = self.typer.enclosing_prefix_in(self.ast, span).join("::");
+                self.class_ivar_seeds.get(&prefix).cloned()
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // `Scope#with_match_frame` (scope.rb:1359, stamped by `eval_def`
         // :9272 and `eval_class_or_module` :9232): the body runs in a frame
         // of its own, whose closure and fallback answers the frame-local
@@ -5246,7 +5373,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if MATCH_FRAME_SWITCH_DEFAULT {
             seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new(body.to_vec()));
         }
+        let previous_ivars =
+            std::mem::replace(&mut self.active_ivar_seeds, ivar_seed);
         let _ = self.eval_statements(body, &seed);
+        self.active_ivar_seeds = previous_ivars;
     }
 
     /// The RBS-declared parameter types of a project-`sig/` method, the
@@ -8106,6 +8236,9 @@ mod tests {
             skip_chain_kill_for: None,
             chain_receiver_operand: None,
             in_singleton_class: false,
+            global_seeds: Vec::new(),
+            class_ivar_seeds: HashMap::new(),
+            active_ivar_seeds: Vec::new(),
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
