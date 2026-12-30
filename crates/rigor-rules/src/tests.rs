@@ -14605,3 +14605,51 @@ fn always_truthy_pinned_unchanged_stores_keep_the_reference_verdict() {
         );
     }
 }
+
+// --- Phase 2.4 pin-safety guards for Dynamic[String] dispatch ---
+// The floor makes a literal String `Dynamic[String]`; these chains must stay
+// silent beyond the floor-triggering call so the slice remains a strict
+// zero-FP subset of v0.4.9 (v0.5.1 emits the extra rows).
+#[test]
+fn phase24_floored_dynamic_string_dispatch_stays_pin_safe() {
+    for src in [
+        b"s = \"abc\"\ns.frob!\ns.concat(\"a\").nope\n".as_slice(),
+        b"s = \"abc\"\ns.frob!\ns.concat(\"a\").upcase.nope\n".as_slice(),
+        b"s = \"abc\"\ns.frob!\ns << \"a\"\n".as_slice(),
+    ] {
+        let diags = run(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "only the floor-triggering call may fire: {}: {diags:?}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+        assert!(diags[0].message.contains("frob!"), "{diags:?}");
+    }
+    for method in ["upcase", "downcase", "capitalize", "swapcase"] {
+        for literal in ["\\xff", "\\x80\\x81"] {
+            let src = format!("s = \"{literal}\"\ns.frob!\ns.{method}.nope\n");
+            let diags = run(src.as_bytes());
+            assert_eq!(
+                diags.len(),
+                1,
+                "broken String floor must not dispatch `{method}`: {src:?}: {diags:?}"
+            );
+            assert_eq!(diags[0].rule_id, CALL_UNDEFINED_METHOD);
+            assert!(diags[0].message.contains("frob!"), "{diags:?}");
+            // Without the floor-triggering call all engines are silent.
+            let unfloored = format!("s = \"{literal}\"\ns.{method}.nope\n");
+            assert!(run(unfloored.as_bytes()).is_empty(), "{unfloored:?}");
+        }
+    }
+    // Must-still-fire controls: a valid floored String keeps its upcase
+    // witness (both oracles report it), and an answered chain stays silent.
+    let diags = run(b"s = \"abc\"\ns.frob!\ns.upcase.nope\n");
+    assert_eq!(diags.len(), 2, "{diags:?}");
+    assert!(diags[1].message.contains("nope"), "{diags:?}");
+    assert_eq!(
+        run(b"s = \"abc\"\ns.frob!\ns.concat(\"a\").size\n").len(),
+        1
+    );
+}

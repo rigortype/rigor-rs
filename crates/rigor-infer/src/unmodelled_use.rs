@@ -1242,6 +1242,16 @@ mod tests {
     }
 
     #[test]
+    fn broken_string_floor_is_fully_gradual() {
+        let (i, _idx, ty) = local_type("s = \"\\xff\"\ns.frob!\n", "s");
+        assert!(
+            matches!(i.get(ty), Type::Dynamic(facet) if *facet == i.top()),
+            "broken String floors to untyped, got {}",
+            rigor_types::display::describe(&i, ty)
+        );
+    }
+
+    #[test]
     fn mutable_value_floor_keeps_closed_hash_keys_and_presence() {
         let (index, source, _ast, mut i) = typer_for("nil");
         let typer = Typer::with_source(&index, &source);

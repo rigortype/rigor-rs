@@ -1325,6 +1325,13 @@ impl Typer<'_> {
                 let members = members.clone();
                 self.gradual_values(interner, ty, &members)
             }
+            // A broken-UTF-8 String literal is a content carrier (`literal_shape?`)
+            // but its `upcase`/`downcase`/`capitalize`/`swapcase` fold is
+            // `Unrepresentable` (untyped) on v0.4.9 (`folding.rs`), so keeping
+            // a `Dynamic[String]` facet here would let the RBS `String` return
+            // witness a chained typo v0.4.9 never emits. Floor it fully gradual
+            // (`Dynamic[top]`) so the pin stays a strict zero-FP subset.
+            Type::Constant(Scalar::BrokenStr(_)) => interner.untyped(),
             _ => self.mutable_gradual_floor(interner, ty),
         }
     }

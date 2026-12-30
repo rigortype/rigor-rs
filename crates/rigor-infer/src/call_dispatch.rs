@@ -4653,7 +4653,15 @@ impl<'i> Typer<'i> {
             || self_returner(recv_node))
             && matches!(interner.get(recv_ty), Type::Nominal { args, .. } if args.is_empty())
             && self.index.class_name_of(interner, recv_ty) == Some("String");
-        if !(literal_string_compatible(recv_ty, interner) || local_string_receiver) {
+        // Phase 2.4: a floored local is `Dynamic[String]`; v0.4.9's literal
+        // concat/`<<` stays silent downstream, so decline here too rather than
+        // dispatching the RBS `-> self` `String` and inventing a chained typo.
+        let dynamic_string_receiver = matches!(interner.get(recv_ty), Type::Dynamic(_))
+            && self.dispatch_class_name(interner, recv_ty) == Some("String");
+        if !(literal_string_compatible(recv_ty, interner)
+            || local_string_receiver
+            || dynamic_string_receiver)
+        {
             return false;
         }
         let arg_ty = self.type_of(ast, args[0], env, interner);
