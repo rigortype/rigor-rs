@@ -507,6 +507,13 @@ impl CoreIndex {
         self.data.is_qualified_module(qname)
     }
 
+    /// Upstream v0.5.1 (#3769) — whether `qname` is declared by Ruby core or a
+    /// stdlib library (the vendored `core/` + `stdlib/` files). See
+    /// [`rbs::CoreData::core_or_stdlib_class`].
+    pub fn core_or_stdlib_class(&self, qname: &str) -> bool {
+        self.data.core_or_stdlib_class(qname)
+    }
+
     /// **Sig-gen only — NOT a diagnostic predicate.** Whether the flattened
     /// ancestor chain of `class` is fully loaded. See
     /// [`rbs::CoreData::chain_complete`].
