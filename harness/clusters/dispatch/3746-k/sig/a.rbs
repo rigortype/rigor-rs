@@ -1,0 +1,9 @@
+class K
+  def blk: (Integer) { (Integer) -> void } -> :r0
+         | (String) { (String) -> void } -> :r1
+  def agr: (Integer) { (Integer) -> void } -> :r0
+         | (String) { (Integer) -> void } -> :r1
+end
+class Src
+  def int_or_str: () -> (Integer | String)
+end
