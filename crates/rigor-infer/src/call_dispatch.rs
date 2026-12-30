@@ -1607,6 +1607,7 @@ impl<'i> Typer<'i> {
                         interner.get(arg_ty),
                         Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
                     ) {
+                        self.note_optimistic_call();
                         return elem;
                     }
                 }
@@ -1625,7 +1626,11 @@ impl<'i> Typer<'i> {
             {
                 if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
                     if type_args.len() == 1 {
-                        return if args.is_empty() { type_args[0] } else { recv_ty };
+                        if args.is_empty() {
+                            self.note_optimistic_call();
+                            return type_args[0];
+                        }
+                        return recv_ty;
                     }
                 }
             }
@@ -1670,6 +1675,9 @@ impl<'i> Typer<'i> {
             // (`"a-b".partition("-") : [String, String, String]`): a tuple return
             // types per-position instead of collapsing to `Dynamic[top]`.
             if let Some(shapes) = self.index.method_tuple_return(class_name, method) {
+                if self.index.method_implicitly_returns_nil(class_name, method) {
+                    self.note_optimistic_call();
+                }
                 return self.intern_rbs_tuple(shapes, interner);
             }
             // A block-free `Range` call that selects an `Enumerator[...]`
@@ -1720,6 +1728,9 @@ impl<'i> Typer<'i> {
                     return interner.untyped();
                 }
                 if let Some(class_id) = self.index.class_id(ret_class) {
+                    if self.index.method_implicitly_returns_nil(class_name, method) {
+                        self.note_optimistic_call();
+                    }
                     let nominal = interner.intern(Type::Nominal {
                         class: class_id,
                         args: vec![],
@@ -2378,14 +2389,17 @@ impl<'i> Typer<'i> {
             return Some(ty);
         }
         // `%a{implicitly-returns-nil}` leaves the rendered/dispatch type
-        // unchanged but is not evidence for eliding a falsey edge. Carry
-        // that distinction across local assignment until the full
-        // OptimisticOrigin side channel is wired into both evaluators.
-        matches!(interner.get(ty), Type::Nominal { .. }).then(|| {
+        // unchanged but is not evidence for eliding a falsey edge. Record the
+        // side-channel mark for every carrier; the type-level wrapper stays
+        // Nominal-only for the typing readers.
+        self.note_optimistic_call();
+        Some(if matches!(interner.get(ty), Type::Nominal { .. }) {
             interner.intern(Type::Refined {
                 base: ty,
                 refinement: RefinementId::OPTIMISTIC_NIL_FREE,
             })
+        } else {
+            ty
         })
     }
 
@@ -2970,8 +2984,19 @@ impl<'i> Typer<'i> {
             args_unknown_correspondence,
         )?;
         match &ov.return_shape {
-            RbsConstantShape::ClassInstance(_, type_args) if !type_args.is_empty() => self
-                .intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false),
+            RbsConstantShape::ClassInstance(_, type_args) if !type_args.is_empty() => {
+                let ty = self.intern_method_return_shape(
+                    &ov.return_shape,
+                    interner,
+                    &[],
+                    class_name,
+                    false,
+                );
+                if ty.is_some() && ov.implicitly_returns_nil {
+                    self.note_optimistic_call();
+                }
+                ty
+            }
             _ => None,
         }
     }
@@ -3008,7 +3033,11 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
-        self.intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false)
+        let ty = self.intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false);
+        if ty.is_some() && ov.implicitly_returns_nil {
+            self.note_optimistic_call();
+        }
+        ty
     }
 
     /// The implicit-self twin of [`Self::project_sig_union_instance_return`]:
@@ -3049,13 +3078,17 @@ impl<'i> Typer<'i> {
         {
             return None;
         }
-        self.intern_method_return_shape(
+        let ty = self.intern_method_return_shape(
             &ov.return_shape,
             interner,
             &[],
             qual,
             kind == DefKind::Singleton,
-        )
+        );
+        if ty.is_some() && ov.implicitly_returns_nil {
+            self.note_optimistic_call();
+        }
+        ty
     }
 
     /// rigor-rs#1391 finding 4, hole 2. The flat return slot missed because
@@ -3257,6 +3290,9 @@ impl<'i> Typer<'i> {
                         qualified,
                         true,
                     ) {
+                        if ov.implicitly_returns_nil {
+                            self.note_optimistic_call();
+                        }
                         return Some(ty);
                     }
                 }

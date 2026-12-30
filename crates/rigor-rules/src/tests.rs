@@ -14349,3 +14349,147 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
         assert_eq!(&got, expected, "control: {}", String::from_utf8_lossy(src));
     }
 }
+
+// -- issue #1468: optimistic-origin certainty gate ---------------------
+//
+// The reporting reader declines `flow.always-truthy-condition` on any
+// optimistic doubt (`:any_doubt`). The rows below were probed fresh-dir against
+// the v0.4.9 and v0.5.1 references with `Array(1).first` as the carrier: both
+// references are silent on the direct rows, and v0.5.1 retracts the control-
+// flow forms v0.4.9 still warns on. The proven-value controls must still fire.
+
+#[test]
+fn always_truthy_optimistic_direct_carrier_is_silent() {
+    let rows: &[&[u8]] = &[
+        b"def m\n  v = Array(1).first\n  return :miss unless v\n  :hit\nend\n",
+        b"def m\n  v = Array(1).first\n  if v\n    :hit\n  end\nend\n",
+        b"def m\n  v = Array(1).first\n  return :miss if !v.nil?\n  :hit\nend\n",
+        b"def m\n  xs = Array(1)\n  v = xs[0]\n  return :miss if !v.nil?\n  :hit\nend\n",
+    ];
+    for src in rows {
+        assert!(
+            always_truthy(src).is_empty(),
+            "optimistic carrier must be silent: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+#[test]
+fn always_truthy_optimistic_control_flow_forms_are_retracted() {
+    let rows: &[&[u8]] = &[
+        b"def m(k)\n  v = begin; Array(1).first; end\n  return :miss unless v\n  :hit\nend\n",
+        b"def m(k)\n  v = [Array(1).first, 2][0]\n  return :miss unless v\n  :hit\nend\n",
+        b"def m(k)\n  h = { v: Array(1).first }\n  v = h[:v]\n  return :miss unless v\n  :hit\nend\n",
+        b"def m(k)\n  v = Array(1).first.itself\n  return :miss unless v\n  :hit\nend\n",
+    ];
+    for src in rows {
+        assert!(
+            always_truthy(src).is_empty(),
+            "v0.5.1 retracted form must be silent: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+#[test]
+fn always_truthy_proven_controls_still_fire() {
+    let cases: &[(&[u8], (usize, usize), &str)] = &[
+        (
+            b"def m\n  v = 1\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+        (
+            b"def m\n  v = 1\n  if v\n    :hit\n  end\nend\n",
+            (3, 6),
+            "always truthy",
+        ),
+        (
+            b"def m\n  v = 1\n  return :miss if !v.nil?\n  :hit\nend\n",
+            (3, 19),
+            "always truthy",
+        ),
+        (
+            b"def m\n  v = \"s\"\n  return :miss if !v.nil?\n  :hit\nend\n",
+            (3, 19),
+            "always truthy",
+        ),
+        (
+            b"def m(c)\n  v = c ? 1 : \"s\"\n  return :miss if !v.nil?\n  :hit\nend\n",
+            (3, 19),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  v = begin; 1; end\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  v = [1, 2][0]\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  h = { v: 1 }\n  v = h[:v]\n  return :miss unless v\n  :hit\nend\n",
+            (4, 23),
+            "always truthy",
+        ),
+        (
+            b"def m(k)\n  v = 1.itself\n  return :miss unless v\n  :hit\nend\n",
+            (3, 23),
+            "always truthy",
+        ),
+    ];
+    for (src, position, word) in cases {
+        let diags = always_truthy(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "proven control must fire: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(line_col(src, diags[0].start_offset), *position);
+        assert!(diags[0].message.contains(word), "{}", diags[0].message);
+    }
+}
+
+#[test]
+fn always_truthy_pinned_unchanged_stores_keep_the_reference_verdict() {
+    // v0.5.1 leaves global stores, compound `||=` and method returns as
+    // leaks (`L` in the truthy column): the slice does not mark them, so the
+    // proven-value warning stays, matching both references.
+    let warning_rows: &[(&[u8], (usize, usize))] = &[
+        (
+            b"def m\n  $g = Array(1).first\n  v = $g\n  return :miss unless v\n  :hit\nend\n",
+            (4, 23),
+        ),
+        (
+            b"def m\n  v = nil\n  v ||= Array(1).first\n  return :miss unless v\n  :hit\nend\n",
+            (4, 23),
+        ),
+    ];
+    for (src, position) in warning_rows {
+        let diags = always_truthy(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "pinned leak must keep firing: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(line_col(src, diags[0].start_offset), *position);
+    }
+    // Class and module bodies are arm K: their value is not a marked local,
+    // and both references stay silent.
+    let silent_rows: &[&[u8]] = &[
+        b"class C\n  Array(1).first\nend\ndef m\n  v = C\n  return :miss unless v\n  :hit\nend\n",
+        b"module M\n  Array(1).first\nend\ndef m\n  v = M\n  return :miss unless v\n  :hit\nend\n",
+    ];
+    for src in silent_rows {
+        assert!(
+            always_truthy(src).is_empty(),
+            "pinned class/module row must stay silent: {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
