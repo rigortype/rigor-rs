@@ -189,6 +189,145 @@ impl Ord for RangeScalar {
     }
 }
 
+/// A static Ruby `Regexp` value (`Regexp.new("a")` / `Regexp.new("a", 2)`),
+/// mirroring the reference's `Type::Constant<Regexp>` (`meta_introspection.rb`
+/// `regexp_new_lift`). The source is the pattern string as written (Ruby
+/// `Regexp#source`), options is the normalized option bitmask
+/// (`IGNORECASE=1 | EXTENDED=2 | MULTILINE=4 | FIXEDENCODING=16 | NOENCODING=32`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RegexpScalar {
+    pub source: String,
+    pub options: i64,
+}
+
+impl RegexpScalar {
+    pub fn new(source: String, options: i64) -> Self {
+        Self { source, options }
+    }
+
+    pub fn casefold(&self) -> bool {
+        self.options & 1 != 0
+    }
+
+    pub fn fixed_encoding(&self) -> bool {
+        self.options & 16 != 0
+    }
+
+    /// Ruby `Regexp#to_s`: the option group plus the pattern, with enabled
+    /// letters in `m`, `i`, `x` order and disabled letters after `-` in the
+    /// same order (`(?-mix:a)`, `(?x-mi:a)`, `(?mix:a)`).
+    pub fn to_s(&self) -> String {
+        let mut on = String::new();
+        let mut off = String::new();
+        for (bit, ch) in [(4, 'm'), (1, 'i'), (2, 'x')] {
+            if self.options & bit != 0 {
+                on.push(ch);
+            } else {
+                off.push(ch);
+            }
+        }
+        if off.is_empty() {
+            format!("(?{on}:{})", self.source)
+        } else {
+            format!("(?{on}-{off}:{})", self.source)
+        }
+    }
+
+    /// Ruby `Regexp#inspect`: `/source/` plus the flag letters in `m`, `i`,
+    /// `x`, `n` order (`/a/`, `/a/mi`, `/a/mn`).
+    pub fn inspect(&self) -> String {
+        let mut flags = String::new();
+        for (bit, ch) in [(4, 'm'), (1, 'i'), (2, 'x'), (32, 'n')] {
+            if self.options & bit != 0 {
+                flags.push(ch);
+            }
+        }
+        let escaped = self.source.replace('/', "\\/");
+        format!("/{escaped}/{flags}")
+    }
+
+    /// Ruby `Regexp#names`: named capture group names in order of first
+    /// appearance, deduplicated (`(?<x>a)` -> `["x"]`).
+    pub fn names(&self) -> Vec<String> {
+        let chars: Vec<char> = self.source.chars().collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        let mut in_class = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if in_class {
+                if c == ']' {
+                    in_class = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '[' {
+                in_class = true;
+                i += 1;
+                continue;
+            }
+            if c == '(' && i + 1 < chars.len() && chars[i + 1] == '?' {
+                let mut j = i + 2;
+                let mut end = None;
+                if j < chars.len() && chars[j] == '<' {
+                    if j + 1 < chars.len() && (chars[j + 1] == '=' || chars[j + 1] == '!') {
+                        i = j + 2;
+                        continue;
+                    }
+                    j += 1;
+                    let start = j;
+                    while j < chars.len() && chars[j] != '>' {
+                        j += 1;
+                    }
+                    if j < chars.len() && j > start {
+                        end = Some((start, j));
+                    }
+                } else if j < chars.len() && chars[j] == '\'' {
+                    j += 1;
+                    let start = j;
+                    while j < chars.len() && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    if j < chars.len() && j > start {
+                        end = Some((start, j));
+                    }
+                }
+                if let Some((start, stop)) = end {
+                    let name: String = chars[start..stop].iter().collect();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                    i = stop + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// A value-pinned non-scalar constant the port does not fold in Rust but whose
+/// reference carrier is `Type::Constant<value>` (`Set.new`, `Pathname.new`,
+/// `Date.new`). It carries its runtime class name (used for RBS dispatch and
+/// truthiness) and Ruby `inspect` spelling (used for display).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpaqueScalar {
+    pub class: &'static str,
+    pub repr: String,
+}
+
+impl OpaqueScalar {
+    pub fn new(class: &'static str, repr: String) -> Self {
+        Self { class, repr }
+    }
+}
+
 /// A scalar literal, carried inline (not interned) per ADR-0005.
 ///
 /// `Float` carries an `f64`; to keep `Type` totally `Eq`/`Hash`/`Ord` for
@@ -222,6 +361,11 @@ pub enum Scalar {
     Float(f64),
     /// A static Ruby `Range` literal (`1..3`, `1...3`, `"a".."c"`, `1..`).
     Range(RangeScalar),
+    /// A static Ruby `Regexp` value (`Regexp.new("a")`).
+    Regexp(RegexpScalar),
+    /// A pinned `Set` / `Pathname` / `Date` constant the port carries only for
+    /// truthiness, RBS dispatch and silence on unenumerable receivers.
+    Opaque(OpaqueScalar),
 }
 
 impl Scalar {
@@ -237,6 +381,28 @@ impl Scalar {
             Scalar::BigInt(_) => 6,
             Scalar::BrokenStr(_) => 7,
             Scalar::Range(_) => 8,
+            Scalar::Regexp(_) => 9,
+            Scalar::Opaque(_) => 10,
+        }
+    }
+
+    /// The Ruby core class name of a value-pinned scalar for the reference's
+    /// `constant_class_name` / `CONSTANT_CLASSES` table (`receiver_predicates`):
+    /// only the eight scalar classes whose constants the reference's
+    /// `call.undefined-method` enumerates. `Regexp` / `Opaque` constants are
+    /// NOT in that table, so the reference treats them as non-enumerable
+    /// receivers and stays silent on them.
+    pub fn constant_class_name(&self) -> Option<&'static str> {
+        match self {
+            Scalar::Int(_) | Scalar::BigInt(_) => Some("Integer"),
+            Scalar::Str(_) | Scalar::BrokenStr(_) => Some("String"),
+            Scalar::Sym(_) => Some("Symbol"),
+            Scalar::Bool(true) => Some("TrueClass"),
+            Scalar::Bool(false) => Some("FalseClass"),
+            Scalar::Nil => Some("NilClass"),
+            Scalar::Float(_) => Some("Float"),
+            Scalar::Range(_) => Some("Range"),
+            Scalar::Regexp(_) | Scalar::Opaque(_) => None,
         }
     }
 
@@ -284,6 +450,8 @@ impl PartialEq for Scalar {
             // relation (required for hash-consing determinism).
             (Scalar::Float(a), Scalar::Float(b)) => a.to_bits() == b.to_bits(),
             (Scalar::Range(a), Scalar::Range(b)) => a == b,
+            (Scalar::Regexp(a), Scalar::Regexp(b)) => a == b,
+            (Scalar::Opaque(a), Scalar::Opaque(b)) => a == b,
             _ => false,
         }
     }
@@ -304,6 +472,8 @@ impl std::hash::Hash for Scalar {
             Scalar::Nil => {}
             Scalar::Float(v) => v.to_bits().hash(state),
             Scalar::Range(v) => v.hash(state),
+            Scalar::Regexp(v) => v.hash(state),
+            Scalar::Opaque(v) => v.hash(state),
         }
     }
 }
@@ -326,6 +496,8 @@ impl Ord for Scalar {
             (Scalar::Nil, Scalar::Nil) => Ordering::Equal,
             (Scalar::Float(a), Scalar::Float(b)) => a.to_bits().cmp(&b.to_bits()),
             (Scalar::Range(a), Scalar::Range(b)) => a.cmp(b),
+            (Scalar::Regexp(a), Scalar::Regexp(b)) => a.cmp(b),
+            (Scalar::Opaque(a), Scalar::Opaque(b)) => a.cmp(b),
             _ => self.tag().cmp(&other.tag()),
         }
     }

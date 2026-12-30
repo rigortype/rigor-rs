@@ -52,7 +52,7 @@ pub fn ruby_string_of(s: &Scalar) -> Option<String> {
         Scalar::Bool(b) => b.to_string(),
         Scalar::Nil => String::new(),
         Scalar::Float(f) => ruby_float_to_s(*f),
-        Scalar::Range(_) => return None,
+        Scalar::Range(_) | Scalar::Regexp(_) | Scalar::Opaque(_) => return None,
     })
 }
 

@@ -776,6 +776,12 @@ impl CoreIndex {
         self.data.qualified_ancestor_names(qname)
     }
 
+    /// Whether `qname`'s qualified instance ancestor chain resolves completely
+    /// (rigor-rs#1400). See [`rbs::CoreData::qualified_chain_complete`].
+    pub fn qualified_chain_complete(&self, qname: &str) -> bool {
+        self.data.qualified_chain_complete(qname)
+    }
+
     /// ADR-17 `pre_eval:` — the owners a class object's method lookup walks.
     /// See [`rbs::CoreData::singleton_ancestor_owners`].
     pub fn singleton_ancestor_owners(&self, class_name: &str) -> Option<Vec<(&'static str, bool)>> {
@@ -1264,6 +1270,8 @@ fn scalar_class(scalar: &Scalar) -> &'static str {
         Scalar::Nil => "NilClass",
         Scalar::Float(_) => "Float",
         Scalar::Range(_) => "Range",
+        Scalar::Regexp(_) => "Regexp",
+        Scalar::Opaque(o) => o.class,
     }
 }
 
