@@ -14965,6 +14965,78 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
     assert_eq!(rows[0].3, "undefined method `nope' for 1 | 2");
 }
 
+/// rigor-rs#1402: an interface alias in a class build resolves against the
+/// class's inherited surface (so `_Named`'s `alias describe inspect` builds
+/// and `User#i` still answers String), while an alias through an included
+/// interface fails the class build (so the reference is silent on `C#i`).
+#[test]
+fn interface_alias_in_class_build_parity() {
+    let named_rbs = "interface _Named\n  def label: () -> String\n  alias describe inspect\nend\nclass User\n  include _Named\n  def i: () -> String\nend\n";
+    let named_src = b"User.new.i.zork\nUser.new.i(1)\n";
+    let line_col = |off: usize| {
+        let before = &named_src[..off];
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        let col = before
+            .iter()
+            .rev()
+            .take_while(|&&b| b != b'\n')
+            .count()
+            + 1;
+        (line, col)
+    };
+    let named: Vec<_> = run_with_project_sig("issue1402-named", named_rbs, named_src)
+        .into_iter()
+        .map(|d| {
+            (
+                d.rule_id,
+                line_col(d.start_offset),
+                d.severity,
+                d.message,
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            (
+                CALL_UNDEFINED_METHOD,
+                (1, 12),
+                Severity::Error,
+                "undefined method `zork' for String".to_string()
+            ),
+            (
+                CALL_WRONG_ARITY,
+                (2, 10),
+                Severity::Error,
+                "wrong number of arguments to `i' on User (given 1, expected 0)".to_string()
+            ),
+        ]
+    );
+
+    let included_rbs = "interface _J\n  def m0: () -> String\nend\ninterface _I\n  include _J\n  alias m3 m0\nend\nclass C\n  include _I\n  def i: () -> String\nend\n";
+    let included = run_with_project_sig(
+        "issue1402-included",
+        included_rbs,
+        b"C.new.i.zork\nC.new.i(1)\n",
+    );
+    assert!(
+        included.is_empty(),
+        "the failed C build must be silent, got {included:?}"
+    );
+
+    let control_rbs = "interface _J\n  def m0: () -> String\nend\ninterface _I\n  include _J\n  alias m3 m0\nend\nmodule MS : _I\n  def i: () -> String\nend\nclass CM\n  include MS\nend\n";
+    let control = run_with_project_sig(
+        "issue1402-selftype-control",
+        control_rbs,
+        b"CM.new.i.zork\n",
+    );
+    assert_eq!(
+        control.iter().map(|d| d.rule_id).collect::<Vec<_>>(),
+        [CALL_UNDEFINED_METHOD],
+        "module self-type control must build, got {control:?}"
+    );
+}
+
 /// Issue #1449 — an exhaustive `case` whose arms all floor the same local
 /// keeps the reference's class-level read, as an `if` with both arms
 /// floored does. Every row below was measured on the v0.4.9 pin: a

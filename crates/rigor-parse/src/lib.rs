@@ -16,6 +16,9 @@ pub use depth::{parse_bounded, TooDeep, ANALYSIS_STACK_BYTES, MAX_NESTING_DEPTH}
 /// `OperandEffects` gate (`ast::operand_effects`, rigor-rs#361) and
 /// `rigor-infer`'s flow analysis.
 pub mod mutators;
+/// Generated selector tables resolved from the reference's
+/// `Rigor::Effects::ObjectEffects` projections (`harness/vendor_effects.py`).
+pub mod object_effects_tables;
 /// ADR-17 — the `pre_eval:` scanner (`ProjectPatchedScanner`'s walk).
 pub mod pre_eval;
 /// Shared line-start table (rigor-rs#642): one scan, O(log lines) per offset.
@@ -23,7 +26,7 @@ pub mod line_index;
 pub use line_index::LineIndex;
 
 pub use ast::{
-    lower, lower_with_key, AncestryFacts, BlockParamKind, ConstName, NameNode, NameTrie, GATED_FEATURES, HookExtendKind, MixinSide, OpenNamesMark, UnpositionedMixin, MIXIN_WILDCARD, MIXIN_UNNAMED, ConstElementStep, ConstMutation, ConstWrite, ConstWriteHashKey, ConstWriteLiteral, ElementReadStep, FileKey, HashKey, HashKeyTag,
+    lower, lower_with_key, AncestryFacts, BlockParamKind, ConstName, NameNode, NameTrie, EnvelopeMark, GATED_FEATURES, HookExtendKind, MixinSide, OpenNamesMark, UnpositionedMixin, MIXIN_WILDCARD, MIXIN_UNNAMED, ConstElementStep, ConstMutation, ConstWrite, ConstWriteHashKey, ConstWriteLiteral, ElementReadStep, FileKey, HashKey, HashKeyTag,
     Compound, IndexTargetKey, IndexWrites, IvarWrite, JumpKind, LoopKind, LoweredAst, MethodBody, MultiTarget, MultiTargets, Node,
     NodeId, OpWriteKind, ParamShape, RebindFacts, RebindReceiver, RebindSite, REBIND_METHOD_OBJECT_CALLS, RescueClause, RescueReference,
     Span, StatementsKind, Visibility,

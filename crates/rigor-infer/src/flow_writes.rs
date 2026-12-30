@@ -40,6 +40,11 @@ pub(crate) use rigor_parse::mutators::{
     ARRAY_MUTATORS, HASH_LOOKUP_MUTATORS, HASH_MUTATORS, STRING_MUTATOR_EMPTY_PRESERVING,
     STRING_MUTATORS, is_content_mutator, is_shape_mutator,
 };
+// The derived `SHAPE_MUTATORS` union and `CENSUS_RECEIVER_RESULTS` projection
+// from the generated object-effects tables (the reference's projections).
+pub(crate) use rigor_parse::object_effects_tables::{
+    CENSUS_RECEIVER_RESULTS as ALIAS_SELF_RETURNERS, SHAPE_MUTATORS as MUTATOR_METHODS,
+};
 
 /// The REBIND half of [`collect_flow_writes`] — local assignments only, with the
 /// in-place-mutation entries left out. The collection-shape pass needs the two
@@ -147,21 +152,13 @@ fn drop_blocked_writes(ast: &LoweredAst, writes: &mut Vec<(rigor_parse::Span, St
 }
 
 /// In-place mutator methods that invalidate a value-pinned literal carrier
-/// (`Tuple` / `HashShape` / a `Constant` String) bound to a local — the union of
-/// the reference's `MutationWidening::ARRAY_MUTATORS`, `HASH_MUTATORS` and
-/// `StringMutation::MUTATORS` (`reference/rigor/lib/rigor/inference/
-/// mutation_widening.rb:85-104`, `string_mutation.rb:25`), minus the
-/// `PURE_SELF_RETURNERS` (`freeze`/`dup`/`clone`/`itself`), which never appear
-/// here. A call `local.<m>(…)` for `m` in this set mutates `local`'s content, so
-/// the literal arity/pair-set/value the carrier tracked is no longer justified —
-/// the binding must widen (see [`collect_flow_writes`]).
+/// (`Tuple` / `HashShape` / a `Constant` String) bound to a local — the
+/// generated `SHAPE_MUTATORS` union of `ARRAY_MUTATORS`, `HASH_MUTATORS`,
+/// `HashLookupMutation::MUTATORS` and `StringMutation::MUTATORS`.
 ///
 /// The String half is upstream's `StringMutation.widen_constant`, which the port
 /// had never carried: `s = "ab"; s.upcase!; if s == "ab"` folded here and fired
-/// `flow.always-truthy-condition` where the oracle widens `s` to `String`. Pin
-/// `e59b7b89` grew the String table 26 -> 35 (`delete_prefix!`, `encode!`,
-/// `scrub!`, …), and v0.4.2 35 -> 42 (Ruby 4.1 bit operations, #1691), which
-/// turned more of the same shape into oracle silence.
+/// `flow.always-truthy-condition` where the oracle widens `s` to `String`.
 ///
 /// `HashLookupMutation::MUTATORS` (`default=` / `default_proc=` /
 /// `compare_by_identity`) belongs here too: those calls rewrite the carrier's
@@ -169,27 +166,6 @@ fn drop_blocked_writes(ast: &LoweredAst, writes: &mut Vec<(rigor_parse::Span, St
 /// `HashLookupMutation.widen_shape` — `default=` / `default_proc=` open the
 /// shape in place (present keys keep their values), while an identity-stable
 /// `compare_by_identity` changes nothing and answers `None` there.
-pub(crate) const MUTATOR_METHODS: &[&str] = &[
-    // ARRAY mutators
-    "<<", "push", "append", "prepend", "unshift", "concat", "insert", "pop", "shift", "delete",
-    "delete_at", "delete_if", "reject!", "clear", "compact!", "replace", "fill", "[]=", "map!",
-    "collect!", "select!", "filter!", "keep_if", "uniq!", "flatten!", "sort!", "sort_by!",
-    "reverse!", "rotate!", "shuffle!", "slice!",
-    // HASH mutators not already listed above
-    "store", "merge!", "update", "transform_keys!", "transform_values!",
-    // HASH lookup mutations (they change what a read answers, not the pair set)
-    "default=", "default_proc=", "compare_by_identity",
-    // STRING mutators not already listed above
-    "setbyte", "bytesplice", "append_as_bytes", "force_encoding", "sub!", "gsub!", "tr!",
-    "tr_s!", "delete!", "squeeze!", "succ!", "next!", "upcase!", "downcase!", "capitalize!",
-    "swapcase!", "strip!", "lstrip!", "rstrip!", "chomp!", "chop!", "delete_prefix!",
-    "delete_suffix!", "encode!", "scrub!", "unicode_normalize!",
-    // Upstream v0.4.2 (#1691): Ruby 4.1's bit operations, declared by the
-    // vendored `core_overlay/string.rbs` whatever Ruby runs the analysis.
-    "bit_set", "bit_clear", "bit_flip", "bitwise_not!", "bitwise_and!", "bitwise_or!",
-    "bitwise_xor!",
-];
-
 /// Collect every flow-write `(span, name)` in the arena, once, for
 /// span-containment widening in the flow passes. Orphan-proof: a write under a
 /// lossily-lowered wrapper is still found by its span. Records two kinds:
@@ -3759,9 +3735,9 @@ pub(crate) struct ElementReadMutation {
     pub method: String,
 }
 
-/// Calls whose result is their receiver — upstream #2677
-/// `AliasMutationFloor::SELF_RETURNERS` (`CalleeWriteCensus`'s reading).
-const ALIAS_SELF_RETURNERS: &[&str] = &["tap", "itself", "freeze", "to_a", "to_h", "to_s"];
+// Calls whose result is their receiver — upstream #2677
+// `AliasMutationFloor::SELF_RETURNERS` (`CalleeWriteCensus`'s reading),
+// generated as `CENSUS_RECEIVER_RESULTS`.
 
 /// Calls `send` / `public_send` / `__send__` spell —
 /// `AliasMutationFloor.literal_send_target` / `CalleeWriteCensus.

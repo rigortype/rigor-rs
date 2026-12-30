@@ -5,6 +5,7 @@
 
 use rigor_index::{OverloadSignature, RbsConstantShape, RetainedParamType};
 use rigor_parse::{LoweredAst, Node, NodeId};
+use rigor_parse::object_effects_tables::CONSTANT_SELF_RETURNERS;
 use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
 use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
@@ -635,7 +636,11 @@ impl<'i> Typer<'i> {
         // rule's view of a project constant changes. Any miss falls through
         // (Dynamic, silent) — a project constant still types Dynamic as before.
         if let Node::ConstantRead { name, dynamic_base: false, .. } = ast.get(receiver) {
-            if !name.is_empty() {
+            if !name.is_empty()
+                && !self
+                    .source
+                    .class_mixed_singleton_open(self.index, name, method)
+            {
                 // rigor-rs#450: a project-sig declaration answers ahead of
                 // the body fold, resolved lexically — `T.one` inside `module
                 // A` reads `A::T`'s signature, not a toplevel `T`'s fold.
@@ -1376,7 +1381,7 @@ impl<'i> Typer<'i> {
                 // `dup` / `clone` on a value-pinned receiver returns THE PIN
                 // — `"a".dup.zork` witnesses `for "a"` (rigor-rs#489).
                 if arg_scalars.is_empty()
-                    && matches!(method, "freeze" | "itself" | "dup" | "clone")
+                    && CONSTANT_SELF_RETURNERS.contains(&method)
                 {
                     return interner.intern(Type::Constant(scalar));
                 }

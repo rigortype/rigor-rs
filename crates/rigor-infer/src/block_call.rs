@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use rigor_index::RbsConstantShape;
+use rigor_parse::object_effects_tables::EXACTLY_ONCE_IMMEDIATE;
 use rigor_parse::{BlockParamKind, JumpKind, LoweredAst, Node, NodeId, StatementsKind};
 use rigor_types::{Interner, Scalar, Type, TypeId};
 
@@ -17,10 +18,16 @@ use crate::{shape_key_to_scalar, DefKind, TypeEnv, Typer};
 /// rigor-rs#140 (upstream rigor#1105): the `(owner, method)` catalogue of
 /// callees that invoke a literal block EXACTLY ONCE, immediately, and before
 /// returning — `Kernel#tap` / `#then` / `#yield_self`. Keyed by owner in the
-/// reference (`BlockCallTiming::EXACTLY_ONCE_IMMEDIATE`); here the name list is
-/// the cheap pre-gate and [`Typer::exactly_once_kernel_receiver`] proves the
-/// resolved declaration is Kernel's.
-const EXACTLY_ONCE_BLOCK_CALLS: &[&str] = &["tap", "then", "yield_self"];
+/// reference (`BlockCallTiming::EXACTLY_ONCE_IMMEDIATE`, generated as
+/// `EXACTLY_ONCE_IMMEDIATE`); here the Kernel row is the cheap pre-gate and
+/// [`Typer::exactly_once_kernel_receiver`] proves the resolved declaration is
+/// Kernel's.
+fn exactly_once_block_calls() -> &'static [&'static str] {
+    EXACTLY_ONCE_IMMEDIATE
+        .iter()
+        .find_map(|&(owner, calls)| (owner == "Kernel").then_some(calls))
+        .unwrap_or(&[])
+}
 
 /// rigor-rs#140: receiver-less (or `self.`/`Kernel.`-spelled) calls that never
 /// return normally — they raise, throw, or end the process
@@ -1091,7 +1098,7 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
     ) -> Option<TypeId> {
         // Cheap name-only pre-gate — `BlockCallTiming.candidate_name?`.
-        if !EXACTLY_ONCE_BLOCK_CALLS.contains(&method) {
+        if !exactly_once_block_calls().contains(&method) {
             return None;
         }
         // A literal `BlockNode` — `block_span` is `None` for a `&blk`

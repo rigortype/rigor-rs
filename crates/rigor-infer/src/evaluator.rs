@@ -25,6 +25,11 @@ use rigor_parse::{
     BlockParamKind, Compound, JumpKind, LoopKind, LoweredAst, MultiTarget, Node, NodeId, Span,
     StatementsKind,
 };
+use rigor_parse::object_effects_tables::{
+    ARRAY_NON_ESCAPING, CONSTRUCTION_BLOCK_READERS, CONSTRUCTION_ITERATORS, CONSTRUCTION_READERS,
+    HASH_NON_ESCAPING, INTEGER_NON_ESCAPING, IO_ITERATION, IO_SINGLETON_ITERATION,
+    OBJECT_NON_ESCAPING, RANGE_NON_ESCAPING,
+};
 use rigor_types::{Certainty, Interner, Scalar, Type, TypeId, subtype};
 
 use crate::{
@@ -6401,7 +6406,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             // Attribute / lookup mutations (`default=`) keep the outer
             // indexed record (rigor-rs#366). INDEX writes and collection
             // mutators (`<<`) rebind the root and drop it.
-            if matches!(method.as_str(), "default=" | "default_proc=" | "compare_by_identity") {
+            if crate::HASH_LOOKUP_MUTATORS.contains(&method.as_str()) {
                 continue;
             }
             if !content_captures.contains(&name)
@@ -7416,7 +7421,7 @@ fn classify_closure_escape(
 }
 
 fn object_non_escaping_method(method: &str) -> bool {
-    matches!(method, "tap" | "then" | "yield_self")
+    OBJECT_NON_ESCAPING.contains(&method)
 }
 
 /// Methods whose block is yielded the collection **element** (or Hash pair).
@@ -7526,36 +7531,17 @@ fn non_escaping_for(class: &str, method: &str) -> bool {
             | "zip"
     );
     match class {
-        "Array" => {
-            enumerable || matches!(method, "each_index" | "rfind" | "index" | "rindex")
-        }
-        "Hash" => {
-            enumerable
-                || matches!(
-                    method,
-                    "each_pair"
-                        | "each_key"
-                        | "each_value"
-                        | "transform_keys"
-                        | "transform_values"
-                        | "delete_if"
-                        | "keep_if"
-                )
-        }
-        "Range" => enumerable || method == "step",
+        "Array" => enumerable || ARRAY_NON_ESCAPING.contains(&method),
+        "Hash" => enumerable || HASH_NON_ESCAPING.contains(&method),
+        "Range" => enumerable || RANGE_NON_ESCAPING.contains(&method),
         "Set" | "Enumerator" | "Enumerator::Lazy" => enumerable,
-        "Integer" => matches!(method, "times" | "upto" | "downto"),
+        "Integer" => INTEGER_NON_ESCAPING.contains(&method),
         "IO" | "File" => {
             enumerable
-                || matches!(
-                    method,
-                    "each_line" | "each" | "each_byte" | "each_char" | "each_codepoint" | "foreach"
-                )
+                || IO_ITERATION.contains(&method)
+                || IO_SINGLETON_ITERATION.contains(&method)
         }
-        "StringIO" => {
-            enumerable
-                || matches!(method, "each_line" | "each" | "each_byte" | "each_char" | "each_codepoint")
-        }
+        "StringIO" => enumerable || IO_ITERATION.contains(&method),
         _ => false,
     }
 }
@@ -8306,43 +8292,20 @@ fn construction_escaped(
         class_name: &str,
         discarded: bool,
     ) -> bool {
-        let readers: &[&str] = match class_name {
-            "Array" => &[
-                "size", "length", "count", "empty?", "any?", "none?", "all?",
-                "include?", "first", "last", "[]", "dig", "fetch", "index",
-                "find_index", "sum", "min", "max", "join", "dup", "map",
-                "select", "filter", "reject", "sort", "sort_by", "uniq",
-                "compact", "flatten", "reverse", "take", "drop", "to_h",
-                "to_set", "==",
-            ],
-            "Hash" => &[
-                "size", "length", "count", "empty?", "any?", "include?",
-                "key?", "has_key?", "member?", "value?", "has_value?", "[]",
-                "dig", "fetch", "keys", "values", "dup", "map", "select",
-                "filter", "reject", "to_a", "==",
-            ],
-            "Set" => &[
-                "size", "length", "count", "empty?", "any?", "include?",
-                "member?", "first", "dup", "map", "select", "filter",
-                "reject", "to_a", "==",
-            ],
-            _ => &[],
+        let by_class_set_contains = |table: &[(&str, &[&str])], class: &str, name: &str| {
+            table
+                .iter()
+                .any(|&(owner, selectors)| owner == class && selectors.contains(&name))
         };
-        if readers.contains(&method) {
+        if by_class_set_contains(CONSTRUCTION_READERS, class_name, method)
+            || by_class_set_contains(CONSTRUCTION_BLOCK_READERS, class_name, method)
+        {
             return admitted(source, method);
         }
         if !discarded {
             return false;
         }
-        let iterators: &[&str] = match class_name {
-            "Array" => &["each", "each_with_index", "each_index", "reverse_each"],
-            "Hash" => &[
-                "each", "each_pair", "each_key", "each_value", "each_with_index",
-            ],
-            "Set" => &["each"],
-            _ => &[],
-        };
-        if iterators.contains(&method) {
+        if by_class_set_contains(CONSTRUCTION_ITERATORS, class_name, method) {
             return admitted(source, method);
         }
         match class_name {

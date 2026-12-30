@@ -64,7 +64,11 @@ use crate::ruby_prism::{self, Node as PrismNode, Visit};
 
 use super::constant_path;
 use super::constant_string;
+use super::mixin_marks::{collect_mixin_marks, EnvelopeMark};
 use crate::ast::{ConstPathChain, NameTrie};
+use crate::object_effects_tables::{
+    ARRAY_ITERATORS, HASH_ITERATORS, RECEIVERLESS_ITERATORS, SELF_KEEPING_ITERATORS,
+};
 
 /// The name an owner side lists when an edge was written that the port cannot
 /// hold (the reference's `MixinAccumulator::WILDCARD`).
@@ -350,6 +354,11 @@ pub struct AncestryFacts {
     /// contested (rigor-rs#976). `contest_envelope` only adds: a later certain
     /// `def` does not clear a row. Distinct from [`Self::possible_methods`].
     pub contested_envelopes: Vec<(String, String)>,
+    /// Upstream v0.5.1 (rigor#3732/#3769/#3771/#3895/#3567) — the per-owner
+    /// envelope marks the class-mixed mark and its discharges read: the
+    /// reference's `DiscoveryIndex#discovered_parameter_envelopes` surface,
+    /// with `<hook-reach>` and `<value-used>` as reserved owners.
+    pub envelopes: Vec<(String, EnvelopeMark)>,
 }
 
 /// `RequiredFeatures::VENDORED_DIRS`' keys: the features whose vendored gem
@@ -560,24 +569,10 @@ const SEND_NAMES: [&str; 3] = ["send", "public_send", "__send__"];
 const EVAL_CALLS: [&str; 6] =
     ["class_eval", "module_eval", "class_exec", "module_exec", "instance_eval", "instance_exec"];
 
-/// Upstream v0.4.8 (#3007, `MainSelfCalls::SELF_KEEPING_ITERATORS`): the core
-/// iterators whose block runs with the caller's `self`, entered on a literal
-/// receiver.
-const SELF_KEEPING_ITERATORS: [&str; 10] = [
-    "each",
-    "each_with_index",
-    "each_with_object",
-    "map",
-    "times",
-    "upto",
-    "downto",
-    "tap",
-    "then",
-    "loop",
-];
-/// The iterators entered without a receiver: `Kernel#loop`, and `tap` /
-/// `then` on `main` itself.
-const RECEIVERLESS_ITERATORS: [&str; 3] = ["tap", "then", "loop"];
+// Upstream v0.4.8 (#3007, `MainSelfCalls::SELF_KEEPING_ITERATORS`): the core
+// iterators whose block runs with the caller's `self`, entered on a literal
+// receiver; and `RECEIVERLESS_ITERATORS` (`Kernel#loop`, and `tap` / `then` on
+// `main` itself). Generated from `object_effects.yml`.
 
 /// The `MainSelfCalls::CONTROL_FLOW` kinds, listed once as `(predicate,
 /// type-specific child walker)` pairs. `main_self_control_flow` decides
@@ -686,7 +681,7 @@ fn main_self_literal(n: &PrismNode<'_>) -> bool {
 /// Every other kind keeps the depth==1 visitor — `CallNode` / `DefNode`
 /// / `ParametersNode` are not on the control-flow list, and emptying
 /// them dropped mixin-taint writes inside blocks (`send(m, …)`).
-fn compact_children<'pr>(n: &PrismNode<'pr>) -> Vec<PrismNode<'pr>> {
+pub(super) fn compact_children<'pr>(n: &PrismNode<'pr>) -> Vec<PrismNode<'pr>> {
     if main_self_control_flow(n) {
         struct Direct<'pr> {
             out: Vec<PrismNode<'pr>>,
@@ -805,7 +800,7 @@ fn recv_self_in_singleton(node: &ruby_prism::DefNode<'_>, singleton: bool) -> bo
     singleton && node.receiver().is_some_and(|r| r.as_self_node().is_some())
 }
 
-fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
+pub(super) fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
     let l = n.location();
     (l.start_offset(), l.end_offset())
 }
@@ -814,7 +809,7 @@ fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
 /// marker}` triple — POD, no `Drop` and no `Copy`/`Clone` impl — so a bitwise
 /// copy is a second handle to the same parse-owned node, exactly what
 /// `Node::as_node()` returns for the typed nodes.
-fn node_copy<'pr>(n: &PrismNode<'pr>) -> PrismNode<'pr> {
+pub(super) fn node_copy<'pr>(n: &PrismNode<'pr>) -> PrismNode<'pr> {
     // SAFETY: `Node` is an enum of raw pointers and `PhantomData` only; it
     // owns nothing (the parse result owns the arena), so duplicating it
     // bitwise cannot double-free or alias mutably.
@@ -978,9 +973,9 @@ fn iterated_element_names<'pr>(
     Some(Ok(names))
 }
 
-/// `ARRAY_ITERATORS` — the iterators whose first block parameter #3024 reads
-/// as the elements: `each`, `each_with_index`, `map`.
-const ARRAY_ITERATORS: [&str; 3] = ["each", "each_with_index", "map"];
+// `ARRAY_ITERATORS` — the iterators whose first block parameter #3024 reads
+// as the elements (`each`, `each_with_index`, `map`), generated from
+// `object_effects.yml`.
 
 /// `iterated_element_source(node, local, scope_nodes)` — `Some(Some(elements))`
 /// for the literal-element receiver, `Some(None)` (`:unknown`) for an
@@ -3031,12 +3026,12 @@ fn runs_body_block_once(name: &str, recv: Option<&PrismNode<'_>>, args: &[PrismN
     }
     let Some(r) = recv else { return false };
     if let Some(arr) = r.as_array_node() {
-        return matches!(name, "each" | "each_with_index" | "map")
+        return ARRAY_ITERATORS.contains(&name)
             && !arr.elements().is_empty()
             && arr.elements().iter().all(|e| e.as_splat_node().is_none());
     }
     if let Some(h) = r.as_hash_node() {
-        return matches!(name, "each" | "each_pair" | "each_key" | "each_value" | "map")
+        return HASH_ITERATORS.contains(&name)
             && !h.elements().is_empty()
             && h.elements().iter().all(|e| e.as_assoc_node().is_some());
     }
@@ -5472,6 +5467,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
     };
     c.visit(root);
     c.out.singleton_locals = super::singleton_locals::collect(root);
+    c.out.envelopes = collect_mixin_marks(root);
     c.out
 }
 

@@ -1920,6 +1920,12 @@ pub struct CoreData {
     /// qualified path the reference uses (`is_project_sig_class` is short-key
     /// and would miss `Outer::Inner`).
     qualified_project_sig_classes: HashSet<&'static str>,
+    /// Upstream v0.5.1 (#3769) — the classes/modules declared by Ruby core or
+    /// a stdlib library (`RbsLoader#core_or_stdlib_class?`), attributed by the
+    /// signature file they came from (the vendored `core/` + `stdlib/`, never
+    /// the rigor overlay or a project `sig/`). Read only by `same_definer?`'s
+    /// `core_answers?` discharge.
+    core_stdlib_classes: Arc<HashSet<&'static str>>,
     /// Issue #159: the members of `qualified_project_sig_classes` whose FIRST
     /// declaring file's glob spelling is under no configured signature path
     /// as SPELLED (`signature_paths: [Sig]` over `sig/`). The run-stats
@@ -2737,6 +2743,7 @@ impl CoreData {
                 }
             }
         }
+        let core_stdlib_classes = core_stdlib_classes_for(&source, core_root);
         if !classes.is_empty() {
             let mut data = Self {
                 source,
@@ -2747,6 +2754,7 @@ impl CoreData {
                 toplevel_classes,
                 project_sig_classes,
                 qualified_project_sig_classes,
+                core_stdlib_classes,
                 stats_unattributed_classes,
                 type_alias_defs,
                 type_alias_params,
@@ -3903,6 +3911,14 @@ impl CoreData {
     pub fn is_qualified_module(&self, qname: &str) -> bool {
         let qname = qname.strip_prefix("::").unwrap_or(qname);
         self.qualified.get(qname).is_some_and(|e| e.is_module)
+    }
+
+    /// Upstream v0.5.1 (#3769, `RbsLoader#core_or_stdlib_class?`): whether
+    /// `qname` is declared by Ruby core or a stdlib library (the vendored
+    /// `core/` + `stdlib/` files, never the overlay or a project `sig/`).
+    pub fn core_or_stdlib_class(&self, qname: &str) -> bool {
+        let qname = qname.strip_prefix("::").unwrap_or(qname);
+        self.core_stdlib_classes.contains(qname)
     }
 
     /// The subtyping relation of two RBS-known class names, a faithful port of
@@ -9227,6 +9243,40 @@ impl CoreData {
         self.type_names.contains(cur)
     }
 
+    /// rigor-rs#1402: resolve a class/module mixin clause written as an
+    /// interface name (`_Named`, `Ns::_I`), using the wider `type_names` set
+    /// (which includes interfaces, unlike the class/module-only
+    /// [`Self::resolve_written_ref`]). `None` for classes/modules/aliases or
+    /// missing names.
+    fn resolve_interface_written_ref(
+        &self,
+        written: &str,
+        ctx: &[&'static str],
+    ) -> Option<&'static str> {
+        let is_interface = |k: &str| {
+            k.rsplit("::").next().unwrap_or(k).starts_with('_')
+        };
+        if let Some(abs) = written.strip_prefix("::") {
+            return self
+                .type_names
+                .get(abs)
+                .copied()
+                .filter(|k| is_interface(k));
+        }
+        for scope in ctx.iter().rev() {
+            let cand = format!("{scope}::{written}");
+            if let Some(&k) = self.type_names.get(cand.as_str()) {
+                if is_interface(k) {
+                    return Some(k);
+                }
+            }
+        }
+        self.type_names
+            .get(written)
+            .copied()
+            .filter(|k| is_interface(k))
+    }
+
     /// Validate the users of a module whose standalone instance definition
     /// fails on an overloading-only member (`InvalidOverloadMethodError`,
     /// rigor-rs#1368). RBS only raises when the module's `define_instance` is
@@ -9508,6 +9558,19 @@ impl CoreData {
             let mut exacts: Vec<BuildStatus> = Vec::new();
             let mut unsupported = false;
 
+            // rigor-rs#1402: an interface alias that fails while importing the
+            // interface into this class/module reports the reference's
+            // `UnknownMethodAliasError` tuple (alias member file).
+            if let Some(failure) = tracking.interface_alias_failures.get(&(qual, singleton)) {
+                exacts.push(BuildStatus::Exact {
+                    error_class: failure.error_class,
+                    member: Some(failure.member),
+                    files: failure.files.clone(),
+                    unresolved: None,
+                    soft_module: false,
+                });
+            }
+
             // rigor-rs#1320: an unresolved project member reference on a
             // pre-existing class fails its build with `NoTypeFoundError`.
             // Instance side only: `validate_type_params` runs in
@@ -9692,7 +9755,13 @@ impl CoreData {
                 for clause in clauses {
                     match data.resolve_written_ref(clause.written, &clause.ctx) {
                         None => {
-                            if data.type_name_known(clause.written, &clause.ctx) {
+                            if data
+                                .resolve_interface_written_ref(clause.written, &clause.ctx)
+                                .is_some()
+                            {
+                                // Interface mixin: its build success/failure is
+                                // decided by the interface-alias pass above.
+                            } else if data.type_name_known(clause.written, &clause.ctx) {
                                 unsupported = true;
                             } else {
                                 exacts.push(BuildStatus::Exact {
@@ -10047,6 +10116,7 @@ impl CoreData {
         candidates.extend(tracking.unresolved_type_failures.keys().copied());
         candidates.extend(tracking.alias_failed_instance.iter().copied());
         candidates.extend(tracking.alias_failed_singleton.iter().copied());
+        candidates.extend(tracking.interface_alias_failures.keys().map(|&(q, _)| q));
 
         let mut facts = DefinitionBuildFacts::default();
         let mut memo = HashMap::new();
@@ -12774,6 +12844,7 @@ impl CoreData {
         // whole key set is the top-level set (defect 2: `knows_toplevel_class`
         // of a curated class is `true`, of an unknown name is `false`).
         let toplevel_classes: HashSet<&'static str> = classes.keys().copied().collect();
+        let core_stdlib_classes: Arc<HashSet<&'static str>> = Arc::new(classes.keys().copied().collect());
         Self {
             source: RbsSource::Stub,
             max_class_key_len: classes.keys().map(|k| k.len()).max().unwrap_or(0),
@@ -12783,6 +12854,7 @@ impl CoreData {
             toplevel_classes,
             project_sig_classes: HashSet::new(),
             qualified_project_sig_classes: HashSet::new(),
+            core_stdlib_classes,
             stats_unattributed_classes: HashSet::new(),
             // The stub models no type aliases or interfaces (the ATM substrate
             // needs the real embedded RBS); empty keeps the accessors inert.
@@ -12991,6 +13063,10 @@ struct RawInterface {
     own_methods: Vec<&'static str>,
     includes: Vec<(&'static str, Vec<&'static str>)>,
     aliases: Vec<(&'static str, &'static str)>,
+    /// `(new, old, file)` for each project-phase instance alias declaration,
+    /// so an `UnknownMethodAliasError` raised while importing the interface
+    /// into a class/module can name the alias's source file.
+    alias_files: Vec<(&'static str, &'static str, &'static str)>,
     /// rigor-rs#1385: declared type-parameter count and required (no-default)
     /// count, for `InvalidTypeApplicationError.check2!` on a module self-type.
     decl_type_params: usize,
@@ -13240,6 +13316,29 @@ struct TrackedTypeClause {
     file: &'static str,
 }
 
+/// rigor-rs#1402: the reference's `rbs.coverage.definition-build-failed` tuple
+/// for an interface alias that cannot resolve while a class/module is built.
+#[derive(Clone)]
+struct InterfaceAliasFailure {
+    error_class: &'static str,
+    member: &'static str,
+    files: Vec<&'static str>,
+}
+
+/// Why importing one interface into a class/module (or a module self-type)
+/// failed while simulating RBS's `import_methods` / `define_interface`.
+#[derive(Clone, Copy)]
+enum InterfaceImportFailure {
+    UnknownMethodAlias {
+        interface: &'static str,
+        new_name: &'static str,
+        old_name: &'static str,
+    },
+    AliasCycle,
+    RecursiveAncestor,
+    MissingInclude,
+}
+
 /// Issue #287: provenance the merged [`ClassEntry`] tables cannot retain.
 /// Only project/collection files are recorded; bundled declarations have no
 /// project-relative path the reference's row can print in the same form.
@@ -13281,6 +13380,11 @@ struct DefinitionTracking {
     /// or extender that supplies the original builds.
     alias_failed_instance: HashSet<&'static str>,
     alias_failed_singleton: HashSet<&'static str>,
+    /// rigor-rs#1402: `(class/module, singleton?)` whose build fails while
+    /// importing an interface's alias (`UnknownMethodAliasError`), with the
+    /// exact warning tuple the reference reports when the alias's project
+    /// file is known.
+    interface_alias_failures: HashMap<(&'static str, bool), InterfaceAliasFailure>,
     /// First project/collection declaration file of each class/module, and the
     /// first one carrying a superclass clause. `RBS::Environment::ClassEntry`
     /// picks `primary_decl` as the first declaration with a superclass (else
@@ -14142,50 +14246,40 @@ impl Builder {
         // own definition fails to build (unknown alias original, alias cycle,
         // unresolvable/cyclic include) fails the module too.
         let mut interface_memo = InterfaceMemo::default();
-        // rigor-rs#1385 section 4(b): a class/module that mixes in an interface
-        // whose own definition fails (`build_interface` raises on an unknown
-        // alias original, alias cycle or cyclic include) fails its definition
-        // build with it — an `include`/`prepend` takes the instance side,
-        // `extend` the singleton side. Resolve the written interface through
-        // the lexical/alias resolver (never a leaf fallback), so same-leaf
-        // interfaces in another namespace cannot supply an alias original.
-        let header_interface = |w: &str, ctx: &[&'static str]| -> Option<&'static str> {
-            let t = self.resolve_header_ref(w, ctx)?;
-            if self.qualified.contains_key(t) {
-                return None;
-            }
-            let leaf = t.rsplit("::").next().unwrap_or(t);
-            (leaf.starts_with('_') || self.interface_raw.contains_key(t)).then_some(t)
-        };
-        for (&qual, entry) in &self.qualified {
-            let mut instance_failed = false;
-            let mut singleton_failed = false;
-            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
-                if let Some(t) = header_interface(w, ctx) {
-                    if self.flatten_interface_methods(t, &mut interface_memo).is_none() {
-                        instance_failed = true;
-                    }
-                }
-            }
-            for (w, ctx) in &entry.extends_written {
-                if let Some(t) = header_interface(w, ctx) {
-                    if self.flatten_interface_methods(t, &mut interface_memo).is_none() {
-                        singleton_failed = true;
-                    }
-                }
-            }
-            if instance_failed {
+        let mut interface_alias_failures: HashMap<(&'static str, bool), InterfaceAliasFailure> =
+            HashMap::new();
+        // rigor-rs#1402 (replaces the per-interface `flatten_interface_methods`
+        // check of #1385 section 4(b)): RBS builds a class/module by importing
+        // its interface mixins into the definition being built, so an alias
+        // resolves against the receiver's accumulated methods (superclass,
+        // earlier included modules) and in `all_interfaces` order (the
+        // interface's own methods before its included interfaces' own methods).
+        // `include`/`prepend` takes the instance side, `extend` the singleton.
+        let mut quals: Vec<&'static str> = self.qualified.keys().copied().collect();
+        quals.sort_unstable();
+        for qual in quals {
+            if let Some(failure) =
+                self.interface_mixin_import_fails(qual, false, &mut interface_memo)
+            {
                 out.push((qual, false));
+                if let Some(exact) = self.interface_import_failure_exact(qual, failure) {
+                    interface_alias_failures.insert((qual, false), exact);
+                }
             }
-            if singleton_failed {
+            if let Some(failure) =
+                self.interface_mixin_import_fails(qual, true, &mut interface_memo)
+            {
                 out.push((qual, true));
+                if let Some(exact) = self.interface_import_failure_exact(qual, failure) {
+                    interface_alias_failures.insert((qual, true), exact);
+                }
             }
         }
         for (&qual, entry) in &self.qualified {
             if !entry.is_module {
                 continue;
             }
-            for (w, ctx) in &entry.self_types_written {
+            for (idx, (w, ctx)) in entry.self_types_written.iter().enumerate() {
                 let leaf = w.rsplit("::").next().unwrap_or(w);
                 match self.resolve_header_ref(w, ctx) {
                     Some(target) if self.qualified.contains_key(target) => {}
@@ -14193,12 +14287,43 @@ impl Builder {
                         if leaf.starts_with('_')
                             || self.interface_raw.contains_key(target) =>
                     {
-                        if self
-                            .flatten_interface_methods(target, &mut interface_memo)
-                            .is_none()
-                        {
+                        let earlier = &entry.self_types_written[..idx];
+                        let mut base_contains = |old: &'static str| {
+                            self.self_type_base_contains(earlier, old, &mut interface_memo)
+                        };
+                        if let Some(failure) = self.interface_definition_import_fails(
+                            target,
+                            &mut base_contains,
+                        ) {
                             out.push((qual, false));
-                            unsupported.insert((qual, false));
+                            match self.interface_import_failure_exact(qual, failure) {
+                                Some(exact) => {
+                                    interface_alias_failures.insert((qual, false), exact);
+                                }
+                                None => {
+                                    unsupported.insert((qual, false));
+                                }
+                            }
+                            break;
+                        }
+                        // `define_instance` also builds `self_type_methods`
+                        // with standalone `build_interface(target)`, so an
+                        // alias that only resolves against an earlier self-type
+                        // still fails the module on the interface's own build.
+                        let mut empty_base = |_old: &'static str| false;
+                        if let Some(failure) = self.interface_definition_import_fails(
+                            target,
+                            &mut empty_base,
+                        ) {
+                            out.push((qual, false));
+                            match self.interface_import_failure_exact(target, failure) {
+                                Some(exact) => {
+                                    interface_alias_failures.insert((qual, false), exact);
+                                }
+                                None => {
+                                    unsupported.insert((qual, false));
+                                }
+                            }
                             break;
                         }
                     }
@@ -14231,6 +14356,7 @@ impl Builder {
 
         tracking.alias_failed_instance = alias_failed_instance;
         tracking.alias_failed_singleton = alias_failed_singleton;
+        tracking.interface_alias_failures = interface_alias_failures;
         self.definition_tracking = tracking;
         self.definition_tracking.structural_unsupported.extend(unsupported);
         out
@@ -16057,6 +16183,15 @@ impl Builder {
                         if !raw.aliases.contains(&(new_name, old_name)) {
                             raw.aliases.push((new_name, old_name));
                         }
+                        if let Some(file) = self.current_definition_file() {
+                            if !raw
+                                .alias_files
+                                .iter()
+                                .any(|&(n, o, f)| n == new_name && o == old_name && f == file)
+                            {
+                                raw.alias_files.push((new_name, old_name, file));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -17526,6 +17661,391 @@ impl Builder {
         self.class_alias_targets
             .get_key_value(written)
             .map(|(&k, _)| k)
+    }
+
+    /// rigor-rs#1402: the interface a class/module header clause names, resolved
+    /// through the lexical/alias resolver (never a leaf fallback); `None` when
+    /// the target is a class/module or cannot be resolved.
+    fn header_interface_target(&self, w: &str, ctx: &[&'static str]) -> Option<&'static str> {
+        let t = self.resolve_header_ref(w, ctx)?;
+        if self.qualified.contains_key(t) {
+            return None;
+        }
+        let leaf = t.rsplit("::").next().unwrap_or(t);
+        (leaf.starts_with('_') || self.interface_raw.contains_key(t)).then_some(t)
+    }
+
+    /// rigor-rs#1402: RBS's `AncestorBuilder#interface_ancestors` order —
+    /// the interface itself, then each included interface's own subtree in
+    /// reverse declaration order. A cycle or an unresolvable include fails.
+    fn interface_sequence(
+        &self,
+        key: &'static str,
+        visiting: &mut Vec<&'static str>,
+        out: &mut Vec<&'static str>,
+    ) -> Result<(), InterfaceImportFailure> {
+        if visiting.contains(&key) {
+            return Err(InterfaceImportFailure::RecursiveAncestor);
+        }
+        visiting.push(key);
+        out.push(key);
+        let mut result = Ok(());
+        if let Some(raw) = self.interface_raw.get(key) {
+            for (w, ctx) in raw.includes.iter().rev() {
+                let leaf = w.rsplit("::").next().unwrap_or(w);
+                if !leaf.starts_with('_') {
+                    continue;
+                }
+                let Some(target) = self.resolve_interface_ref(w, ctx) else {
+                    result = Err(InterfaceImportFailure::MissingInclude);
+                    break;
+                };
+                if self.qualified.contains_key(target) {
+                    result = Err(InterfaceImportFailure::MissingInclude);
+                    break;
+                }
+                if let Err(e) = self.interface_sequence(target, visiting, out) {
+                    result = Err(e);
+                    break;
+                }
+            }
+        } else if self.qualified.contains_key(key) {
+            result = Err(InterfaceImportFailure::MissingInclude);
+        }
+        visiting.pop();
+        result
+    }
+
+    /// rigor-rs#1402: import one interface's OWN methods and aliases the way
+    /// RBS's `import_methods` does: an alias resolves against methods already
+    /// imported in this `new_methods` table (earlier interfaces in the
+    /// sequence, plus this interface's own methods ordered by `Sorter`), then
+    /// the receiver definition's accumulated methods (`base_contains`), then
+    /// (for module self-types) nothing else. Adding the names after validation
+    /// matches RBS's sorted own-method import.
+    fn import_interface_own_methods(
+        &self,
+        key: &'static str,
+        new_methods: &mut HashSet<&'static str>,
+        base_contains: &mut dyn FnMut(&'static str) -> bool,
+    ) -> Result<(), InterfaceImportFailure> {
+        let Some(raw) = self.interface_raw.get(key) else {
+            if self.qualified.contains_key(key) {
+                return Err(InterfaceImportFailure::MissingInclude);
+            }
+            return Ok(());
+        };
+        if alias_cycle_over_own_edges(raw.aliases.iter().copied()) {
+            return Err(InterfaceImportFailure::AliasCycle);
+        }
+        let own_contains = |name: &str| {
+            raw.own_methods.contains(&name)
+                || raw.aliases.iter().any(|&(new_name, _)| new_name == name)
+        };
+        for &(new_name, old_name) in &raw.aliases {
+            // A self-alias (`alias p p`) is a one-node SCC: RBS resolves its
+            // original only outside the alias's own name.
+            let resolved_inside = old_name != new_name && own_contains(old_name);
+            if !resolved_inside
+                && !new_methods.contains(old_name)
+                && !base_contains(old_name)
+            {
+                return Err(InterfaceImportFailure::UnknownMethodAlias {
+                    interface: key,
+                    new_name,
+                    old_name,
+                });
+            }
+        }
+        for &name in &raw.own_methods {
+            new_methods.insert(name);
+        }
+        for &(new_name, _) in &raw.aliases {
+            new_methods.insert(new_name);
+        }
+        Ok(())
+    }
+
+    /// rigor-rs#1402: a module self-type `: _I` is RBS's `define_interface`,
+    /// which imports `_I`'s included interfaces first (in
+    /// `interface_ancestors` order) and `_I`'s own methods last.
+    fn interface_definition_import_fails(
+        &self,
+        root: &'static str,
+        base_contains: &mut dyn FnMut(&'static str) -> bool,
+    ) -> Option<InterfaceImportFailure> {
+        let mut visiting = Vec::new();
+        let mut sequence = Vec::new();
+        if let Err(e) = self.interface_sequence(root, &mut visiting, &mut sequence) {
+            return Some(e);
+        }
+        let mut new_methods: HashSet<&'static str> = HashSet::new();
+        for iface in sequence[1..].iter().copied().chain(std::iter::once(root)) {
+            if let Err(e) =
+                self.import_interface_own_methods(iface, &mut new_methods, base_contains)
+            {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// rigor-rs#1402: a class/module `include`/`prepend`/`extend` of an
+    /// interface imports the direct interface and all its ancestors in RBS's
+    /// `define_instance` / `build_singleton0` order (`all_interfaces`:
+    /// interface own methods BEFORE its ancestors' own methods), resolving
+    /// each alias against the receiver's already-built surface too. This is
+    /// the reference's rule, not a per-interface check.
+    fn interface_mixin_import_fails(
+        &self,
+        qual: &'static str,
+        singleton: bool,
+        interface_memo: &mut InterfaceMemo,
+    ) -> Option<InterfaceImportFailure> {
+        let entry = self.qualified.get(qual)?;
+        let mut targets: Vec<&'static str> = Vec::new();
+        if singleton {
+            for (w, ctx) in &entry.extends_written {
+                if let Some(t) = self.header_interface_target(w, ctx) {
+                    targets.push(t);
+                }
+            }
+        } else {
+            for (w, ctx) in entry.includes_written.iter().chain(&entry.prepends_written) {
+                if let Some(t) = self.header_interface_target(w, ctx) {
+                    targets.push(t);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let mut new_methods: HashSet<&'static str> = HashSet::new();
+        for target in targets {
+            let mut visiting = Vec::new();
+            let mut sequence = Vec::new();
+            if let Err(e) = self.interface_sequence(target, &mut visiting, &mut sequence) {
+                return Some(e);
+            }
+            for iface in sequence {
+                let mut base_contains = |old: &'static str| {
+                    self.interface_base_contains(qual, singleton, old, interface_memo)
+                };
+                if let Err(e) =
+                    self.import_interface_own_methods(iface, &mut new_methods, &mut base_contains)
+                {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    }
+
+    /// rigor-rs#1402: the receiver's `definition.methods` at the point its
+    /// interface mixins are imported — superclass + earlier included modules
+    /// for the instance side (module self-types + earlier included modules for
+    /// a module), singleton superclass + earlier extended modules for the
+    /// singleton side. The definition's own members and prepends are defined
+    /// AFTER its interfaces, so they are deliberately absent.
+    fn interface_base_contains(
+        &self,
+        qual: &'static str,
+        singleton: bool,
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        let Some(entry) = self.qualified.get(qual) else {
+            return true;
+        };
+        if singleton {
+            if entry.is_module {
+                if self.build_instance_methods_contains(
+                    "Module",
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ) {
+                    return true;
+                }
+            } else if qual == "BasicObject" {
+                if self.build_instance_methods_contains(
+                    "Class",
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                ) {
+                    return true;
+                }
+            } else {
+                let sup = match &entry.superclass_written {
+                    Some((w, ctx)) => match self.resolve_header_ref(w, ctx) {
+                        Some(s) => s,
+                        None => return true,
+                    },
+                    None => match self.qualified.get_key_value("Object") {
+                        Some((&object, _)) => object,
+                        None => return true,
+                    },
+                };
+                if self.qualified.get(sup).is_some_and(|e| !e.is_module)
+                    && self.singleton_definition_surface_contains(
+                        sup,
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    )
+                {
+                    return true;
+                }
+            }
+            for (w, ctx) in &entry.extends_written {
+                if let Some(t) = self.resolve_header_ref(w, ctx) {
+                    if self.qualified.get(t).is_some_and(|e| e.is_module)
+                        && self.define_instance_surface_contains(
+                            t,
+                            old,
+                            interface_memo,
+                            &mut HashSet::new(),
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if entry.is_module {
+            if entry.self_types_written.is_empty() {
+                if let Some((&object, _)) = self.qualified.get_key_value("Object") {
+                    if self.build_instance_methods_contains(
+                        object,
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    ) {
+                        return true;
+                    }
+                }
+            } else {
+                for (w, ctx) in &entry.self_types_written {
+                    let leaf = w.rsplit("::").next().unwrap_or(w);
+                    match self.resolve_header_ref(w, ctx) {
+                        Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                            if self.interface_surface_contains(t, old, interface_memo) {
+                                return true;
+                            }
+                        }
+                        Some(t) if self.qualified.contains_key(t) => {
+                            if self.build_instance_methods_contains(
+                                t,
+                                old,
+                                interface_memo,
+                                &mut HashSet::new(),
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
+            }
+        } else if qual != "BasicObject" {
+            let sup = match &entry.superclass_written {
+                Some((w, ctx)) => match self.resolve_header_ref(w, ctx) {
+                    Some(s) => s,
+                    None => return true,
+                },
+                None => match self.qualified.get_key_value("Object") {
+                    Some((&object, _)) => object,
+                    None => return true,
+                },
+            };
+            if self.qualified.get(sup).is_some_and(|e| !e.is_module)
+                && self.build_instance_methods_contains(
+                    sup,
+                    old,
+                    interface_memo,
+                    &mut HashSet::new(),
+                )
+            {
+                return true;
+            }
+        }
+        for (w, ctx) in &entry.includes_written {
+            if let Some(t) = self.resolve_header_ref(w, ctx) {
+                if self.qualified.get(t).is_some_and(|e| e.is_module)
+                    && self.define_instance_surface_contains(
+                        t,
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// rigor-rs#1402: the accumulated `definition.methods` of a module's
+    /// earlier self-type clauses (RBS's `build_instance` pre-imports each
+    /// before `define_interface` validates the next).
+    fn self_type_base_contains(
+        &self,
+        earlier: &[(&'static str, Vec<&'static str>)],
+        old: &'static str,
+        interface_memo: &mut InterfaceMemo,
+    ) -> bool {
+        for (w, ctx) in earlier {
+            let leaf = w.rsplit("::").next().unwrap_or(w);
+            match self.resolve_header_ref(w, ctx) {
+                Some(t) if leaf.starts_with('_') || self.interface_raw.contains_key(t) => {
+                    if self.interface_surface_contains(t, old, interface_memo) {
+                        return true;
+                    }
+                }
+                Some(t) if self.qualified.contains_key(t) => {
+                    if self.define_instance_surface_contains(
+                        t,
+                        old,
+                        interface_memo,
+                        &mut HashSet::new(),
+                    ) {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// rigor-rs#1402: the exact `rbs.coverage.definition-build-failed` tuple
+    /// when the failure is an interface alias with a recorded project file.
+    fn interface_import_failure_exact(
+        &self,
+        qual: &'static str,
+        failure: InterfaceImportFailure,
+    ) -> Option<InterfaceAliasFailure> {
+        match failure {
+            InterfaceImportFailure::UnknownMethodAlias {
+                interface,
+                new_name,
+                old_name,
+            } => {
+                let raw = self.interface_raw.get(interface)?;
+                let file = raw.alias_files.iter().find_map(|&(n, o, f)| {
+                    (n == new_name && o == old_name).then_some(f)
+                })?;
+                Some(InterfaceAliasFailure {
+                    error_class: "RBS::UnknownMethodAliasError",
+                    member: intern(&format!("::{qual}")),
+                    files: vec![file],
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Flatten one interface's declared methods and aliases over its included
@@ -19330,6 +19850,94 @@ fn ingest_group(
 /// the index is identical to ingesting the vendored tree from disk. The embedded
 /// set is the whole `core/` ⊕ the `DEFAULT_LIBRARIES` stdlib closure already
 /// resolved at vendoring time, so no `manifest.yaml` walk is needed here.
+/// The core/stdlib provenance set for the active signature source: names
+/// declared by the vendored `core/` + `stdlib/` files (never the rigor
+/// overlay), or by a supplied `core_root` plus the embedded stdlib closure.
+fn embedded_core_stdlib_classes() -> Arc<HashSet<&'static str>> {
+    static CACHE: std::sync::OnceLock<Arc<HashSet<&'static str>>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut out = HashSet::new();
+            for (n, c) in EMBEDDED_RBS {
+                if !is_overlay(n) {
+                    for (q, _, _) in declared_arities(c) {
+                        out.insert(q);
+                    }
+                }
+            }
+            Arc::new(out)
+        })
+        .clone()
+}
+
+fn core_stdlib_classes_for(
+    source: &RbsSource,
+    core_root: Option<&std::path::Path>,
+) -> Arc<HashSet<&'static str>> {
+    let mut out = HashSet::new();
+    if let Some(dir) = core_root {
+        let mut found = Vec::new();
+        glob_rbs(dir, &mut found);
+        found.sort();
+        for f in found {
+            if let Ok(code) = std::fs::read_to_string(f) {
+                let code: &'static str = intern(&code);
+                for (q, _, _) in declared_arities(code) {
+                    out.insert(q);
+                }
+            }
+        }
+        for (n, c) in EMBEDDED_RBS {
+            if !is_overlay(n) && n.starts_with("stdlib/") {
+                for (q, _, _) in declared_arities(c) {
+                    out.insert(q);
+                }
+            }
+        }
+        return Arc::new(out);
+    }
+    match source {
+        RbsSource::Embedded => return embedded_core_stdlib_classes(),
+        RbsSource::Override(path) => {
+            let dir = std::path::Path::new(path);
+            let mut found = Vec::new();
+            glob_rbs(dir, &mut found);
+            if let Some(root) = dir.parent() {
+                let stdlib = root.join("stdlib");
+                let mut loaded: HashSet<String> = HashSet::new();
+                let mut queue: Vec<String> =
+                    DEFAULT_LIBRARIES.iter().map(|s| s.to_string()).collect();
+                while let Some(lib) = queue.pop() {
+                    if !loaded.insert(lib.clone()) {
+                        continue;
+                    }
+                    let lib_dir = stdlib.join(&lib).join("0");
+                    if !lib_dir.is_dir() {
+                        continue;
+                    }
+                    glob_rbs(&lib_dir, &mut found);
+                    for dep in manifest_deps(&lib_dir.join("manifest.yaml")) {
+                        if !loaded.contains(&dep) {
+                            queue.push(dep);
+                        }
+                    }
+                }
+            }
+            found.sort();
+            for f in found {
+                if let Ok(code) = std::fs::read_to_string(f) {
+                    let code: &'static str = intern(&code);
+                    for (q, _, _) in declared_arities(code) {
+                        out.insert(q);
+                    }
+                }
+            }
+        }
+        RbsSource::Stub => {}
+    }
+    Arc::new(out)
+}
+
 fn ingest_embedded(builder: &mut Builder) {
     // Upstream rbs (`core/`, `stdlib/`) first, the rigor-owned overlay LAST —
     // the reference's own load order (`rbs_loader.rb` adds `vendored_gem_sigs/`

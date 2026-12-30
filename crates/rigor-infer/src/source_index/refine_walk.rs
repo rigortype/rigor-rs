@@ -34,6 +34,7 @@ use std::collections::HashSet;
 use rigor_parse::ast::{
     LoweredAst, Node, NodeId, RefineOnlyDefReceiver, RefineOnlyKind, RefineOnlyScope, Span,
 };
+use rigor_parse::object_effects_tables::REFINE_SELF_ITERATORS as KEEPS_SELF_METHODS;
 
 use super::Refinement;
 
@@ -144,24 +145,12 @@ impl Ctx {
     }
 }
 
-/// `RefineSelf::CORE_ITERATORS` — the core iteration methods whose block
-/// keeps the caller's `self` when the receiver is a literal this file
-/// holds (`refine_self.rb`). The reference also keeps `self` for a
-/// literal-BOUND named receiver; the port cannot read that binding, so a
-/// named receiver declines to the wildcard context — the safe direction.
-const KEEPS_SELF_METHODS: &[&str] = &[
-    "each",
-    "each_with_index",
-    "each_with_object",
-    "each_pair",
-    "each_key",
-    "each_value",
-    "map",
-    "flat_map",
-    "times",
-    "select",
-    "reject",
-];
+// `RefineSelf::CORE_ITERATORS` — the core iteration methods whose block
+// keeps the caller's `self` when the receiver is a literal this file holds
+// (`refine_self.rb`), generated as `REFINE_SELF_ITERATORS`. The reference also
+// keeps `self` for a literal-BOUND named receiver; the port cannot read that
+// binding, so a named receiver declines to the wildcard context — the safe
+// direction.
 
 /// The calls whose block the walk cannot keep `self` through at all —
 /// `SELF_REBINDING_EVAL_CALLS` + `INSTANCE_EVAL_CALLS`.

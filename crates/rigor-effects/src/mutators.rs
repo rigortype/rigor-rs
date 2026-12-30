@@ -1,14 +1,15 @@
-//! The three by-reference mutator sets a catalogued class may name
-//! (`mutators: array | hash | string`) — ADR-0043 slice 2.
+//! The by-reference mutator sets a catalogued class may name
+//! (`mutators: array | hash | string | set`) — ADR-0043 slice 2, extended by
+//! #3594's `set` set.
 //!
 //! Upstream's `Catalog::MUTATOR_SETS` (`catalog.rb:43`) resolves the NAME to a
-//! Ruby `%i[…]` literal it keeps beside the widening rules, so the effect model
-//! and `Inference::MutationWidening` can never disagree about what mutates an
-//! `Array`. `core.yml` deliberately does not re-spell the lists — upstream's
-//! internal spec makes that normative — so the port cannot get them by copying
-//! a data file. `harness/vendor_effects.py` EXTRACTS the three literals from the
-//! pinned Ruby into `vendor/effects/mutators.yml`, and that file is graded by
-//! the same `--check` drift gate as the two verbatim copies.
+//! projection of `data/effects/object_effects.yml` (`Rigor::Effects::ObjectEffects`),
+//! so the effect model and `Inference::MutationWidening` can never disagree about
+//! what mutates a receiver. `core.yml` deliberately does not re-spell the lists —
+//! upstream's internal spec makes that normative — so the port cannot get them
+//! by copying a data file. `harness/vendor_effects.py` GENERATES
+//! `vendor/effects/mutators.yml` from the resolved projections, and that file is
+//! graded by the same `--check` drift gate as the verbatim copies.
 //!
 //! Slice 1 carried the set NAME only, so a posture-path answer under-claimed
 //! `mutates_receiver`. Slice 2 expands the name, because the expansion decides
@@ -100,21 +101,19 @@ mod tests {
     use crate::mutators;
 
     #[test]
-    fn the_three_sets_are_the_sizes_the_probe_measured() {
-        // Measured through the PINNED Ruby loader
-        // (`Rigor::Effects::Catalog::MUTATOR_SETS`, pin `e59b7b89`):
-        //   ARRAY=31 HASH=20 STRING=42
-        // (was 31 / 15 / 26 through `v0.3.9`: `495a7458` lists `Hash#shift`,
-        // `c6aba2c9` makes `hash` the classifier's union with
-        // `HashLookupMutation::MUTATORS` + `rehash`, and `4a6b43f6` makes
-        // `StringMutation::MUTATORS` the one String table.)
+    fn the_four_sets_are_the_sizes_the_probe_measured() {
+        // Measured through the pinned loader / `object_effects.yml`
+        // projections (`v0.5.1` for `set`; `v0.4.9` for the other three):
+        //   ARRAY=31 HASH=20 STRING=42 SET=19
+        // (`set` gained `compare_by_identity` and `reset` at #3594.)
         // A set that changes size under a re-pin is a semantic change to what
         // counts as a receiver mutation; `harness/vendor_effects.py` refuses to
         // write one silently and this fails without the submodule populated.
         assert_eq!(mutators().set(Some("array")).len(), 31);
         assert_eq!(mutators().set(Some("hash")).len(), 20);
         assert_eq!(mutators().set(Some("string")).len(), 42);
-        assert_eq!(mutators().names(), ["array", "hash", "string"]);
+        assert_eq!(mutators().set(Some("set")).len(), 19);
+        assert_eq!(mutators().names(), ["array", "hash", "set", "string"]);
         assert_eq!(mutators().schema(), 1);
     }
 
@@ -134,6 +133,8 @@ mod tests {
         assert!(mutators().set(Some("array")).contains("<<"));
         assert!(mutators().set(Some("hash")).contains("store"));
         assert!(mutators().set(Some("string")).contains("upcase!"));
+        assert!(mutators().set(Some("set")).contains("compare_by_identity"));
+        assert!(mutators().set(Some("set")).contains("reset"));
         for name in ["array", "hash", "string"] {
             assert!(mutators().set(Some(name)).contains("[]="), "{name} lost `[]=`");
         }
