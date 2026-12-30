@@ -54,11 +54,12 @@ pub const NARROWING_HANDLERS: &[&str] = &[
 ];
 
 /// The mutator sets a class may name, by reference (upstream's
-/// `Catalog::MUTATOR_SETS`, `catalog.rb:43`). The internal spec makes the
-/// by-reference rule normative — "The data file MUST NOT re-spell a selector
-/// list" — so `core.yml` carries only these names and the selectors arrive
-/// through [`crate::mutators`], extracted from the pinned Ruby.
-pub const MUTATOR_SETS: &[&str] = &["array", "hash", "string"];
+/// `Catalog::MUTATOR_SETS`, `catalog.rb:43`, which gains `"set"` at #3594).
+/// The internal spec makes the by-reference rule normative — "The data file
+/// MUST NOT re-spell a selector list" — so `core.yml` carries only these names
+/// and the selectors arrive through [`crate::mutators`], generated from the
+/// `object_effects.yml` projections.
+pub const MUTATOR_SETS: &[&str] = &["array", "hash", "string", "set"];
 
 // ---------------------------------------------------------------------------
 // The raw shapes, as the YAML spells them.

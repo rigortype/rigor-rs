@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
 
 use rigor_parse::{ElementReadStep, LoweredAst, Node, NodeId, StatementsKind};
+use rigor_parse::object_effects_tables::PURE_SELF_RETURNERS;
 use rigor_types::{Interner, Scalar, ShapeKey, Type, TypeId};
 
 use crate::{
@@ -7276,7 +7277,7 @@ impl<'i> Typer<'i> {
             // ShapeDispatch's pure self-returners preserve a Tuple/HashShape
             // carrier byte-for-byte (`dup`/`clone` copy the object, not its
             // immutable shape description).
-            if matches!(method.as_str(), "freeze" | "dup" | "clone" | "itself") {
+            if PURE_SELF_RETURNERS.contains(&method.as_str()) {
                 if let Some(chain) =
                     self.for_collection_chain(ast, env, receiver, interner, force_untyped, false)
                 {

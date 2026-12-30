@@ -2,10 +2,10 @@
 #
 # Source: crates/rigor-effects/vendor/effects/mutators.yml — the VENDORED
 # by-reference mutator sets, i.e. the bytes the measured binary compiles in
-# (array 31, hash 20, string 35), plus crates/rigor-effects/vendor/effects/core.yml
+# (array 31, hash 20, string 42, set 19), plus crates/rigor-effects/vendor/effects/core.yml
 # for the two catalogue-row control sections.
 #
-# The MUTATOR-SET coverage gate (issue #110). `mutators.yml` carries 86
+# The MUTATOR-SET coverage gate (issue #110). `mutators.yml` carries 112
 # (set, selector) pairs and the collector's mutation judgment is their only
 # consumer, yet the rest of harness/effects-corpus touches two of them. That is
 # the shape that shipped the posture over-claim (#106): a vendored data table
@@ -29,91 +29,117 @@
 # the ownership judgment.
 
 K_A_SHOVEL = []
-K_A_PUSH = []
+K_A_INDEX_SET = []
 K_A_APPEND = []
-K_A_PREPEND = []
-K_A_UNSHIFT = []
+K_A_CLEAR = []
+K_A_COLLECT_BANG = []
+K_A_COMPACT_BANG = []
 K_A_CONCAT = []
-K_A_INSERT = []
-K_A_POP = []
-K_A_SHIFT = []
 K_A_DELETE = []
 K_A_DELETE_AT = []
 K_A_DELETE_IF = []
-K_A_REJECT_BANG = []
-K_A_CLEAR = []
-K_A_COMPACT_BANG = []
-K_A_REPLACE = []
 K_A_FILL = []
-K_A_INDEX_SET = []
-K_A_MAP_BANG = []
-K_A_COLLECT_BANG = []
-K_A_SELECT_BANG = []
 K_A_FILTER_BANG = []
-K_A_KEEP_IF = []
-K_A_UNIQ_BANG = []
 K_A_FLATTEN_BANG = []
-K_A_SORT_BANG = []
-K_A_SORT_BY_BANG = []
+K_A_INSERT = []
+K_A_KEEP_IF = []
+K_A_MAP_BANG = []
+K_A_POP = []
+K_A_PREPEND = []
+K_A_PUSH = []
+K_A_REJECT_BANG = []
+K_A_REPLACE = []
 K_A_REVERSE_BANG = []
 K_A_ROTATE_BANG = []
+K_A_SELECT_BANG = []
+K_A_SHIFT = []
 K_A_SHUFFLE_BANG = []
 K_A_SLICE_BANG = []
+K_A_SORT_BANG = []
+K_A_SORT_BY_BANG = []
+K_A_UNIQ_BANG = []
+K_A_UNSHIFT = []
 K_H_INDEX_SET = {}
-K_H_STORE = {}
-K_H_SHIFT = {}
-K_H_DELETE = {}
-K_H_DELETE_IF = {}
-K_H_REJECT_BANG = {}
-K_H_SELECT_BANG = {}
-K_H_FILTER_BANG = {}
-K_H_KEEP_IF = {}
 K_H_CLEAR = {}
 K_H_COMPACT_BANG = {}
-K_H_MERGE_BANG = {}
-K_H_UPDATE = {}
-K_H_TRANSFORM_KEYS_BANG = {}
-K_H_TRANSFORM_VALUES_BANG = {}
-K_H_REPLACE = {}
+K_H_COMPARE_BY_IDENTITY = {}
 K_H_DEFAULT_SET = {}
 K_H_DEFAULT_PROC_SET = {}
-K_H_COMPARE_BY_IDENTITY = {}
+K_H_DELETE = {}
+K_H_DELETE_IF = {}
+K_H_FILTER_BANG = {}
+K_H_KEEP_IF = {}
+K_H_MERGE_BANG = {}
 K_H_REHASH = {}
+K_H_REJECT_BANG = {}
+K_H_REPLACE = {}
+K_H_SELECT_BANG = {}
+K_H_SHIFT = {}
+K_H_STORE = {}
+K_H_TRANSFORM_KEYS_BANG = {}
+K_H_TRANSFORM_VALUES_BANG = {}
+K_H_UPDATE = {}
 K_S_SHOVEL = +""
-K_S_CONCAT = +""
-K_S_INSERT = +""
-K_S_PREPEND = +""
-K_S_REPLACE = +""
-K_S_CLEAR = +""
 K_S_INDEX_SET = +""
-K_S_SLICE_BANG = +""
-K_S_SETBYTE = +""
-K_S_BYTESPLICE = +""
 K_S_APPEND_AS_BYTES = +""
-K_S_FORCE_ENCODING = +""
-K_S_SUB_BANG = +""
-K_S_GSUB_BANG = +""
-K_S_TR_BANG = +""
-K_S_TR_S_BANG = +""
-K_S_DELETE_BANG = +""
-K_S_SQUEEZE_BANG = +""
-K_S_SUCC_BANG = +""
-K_S_NEXT_BANG = +""
-K_S_UPCASE_BANG = +""
-K_S_DOWNCASE_BANG = +""
+K_S_BIT_CLEAR = +""
+K_S_BIT_FLIP = +""
+K_S_BIT_SET = +""
+K_S_BITWISE_AND_BANG = +""
+K_S_BITWISE_NOT_BANG = +""
+K_S_BITWISE_OR_BANG = +""
+K_S_BITWISE_XOR_BANG = +""
+K_S_BYTESPLICE = +""
 K_S_CAPITALIZE_BANG = +""
-K_S_SWAPCASE_BANG = +""
-K_S_REVERSE_BANG = +""
-K_S_STRIP_BANG = +""
-K_S_LSTRIP_BANG = +""
-K_S_RSTRIP_BANG = +""
 K_S_CHOMP_BANG = +""
 K_S_CHOP_BANG = +""
+K_S_CLEAR = +""
+K_S_CONCAT = +""
+K_S_DELETE_BANG = +""
 K_S_DELETE_PREFIX_BANG = +""
 K_S_DELETE_SUFFIX_BANG = +""
+K_S_DOWNCASE_BANG = +""
 K_S_ENCODE_BANG = +""
+K_S_FORCE_ENCODING = +""
+K_S_GSUB_BANG = +""
+K_S_INSERT = +""
+K_S_LSTRIP_BANG = +""
+K_S_NEXT_BANG = +""
+K_S_PREPEND = +""
+K_S_REPLACE = +""
+K_S_REVERSE_BANG = +""
+K_S_RSTRIP_BANG = +""
 K_S_SCRUB_BANG = +""
+K_S_SETBYTE = +""
+K_S_SLICE_BANG = +""
+K_S_SQUEEZE_BANG = +""
+K_S_STRIP_BANG = +""
+K_S_SUB_BANG = +""
+K_S_SUCC_BANG = +""
+K_S_SWAPCASE_BANG = +""
+K_S_TR_BANG = +""
+K_S_TR_S_BANG = +""
 K_S_UNICODE_NORMALIZE_BANG = +""
+K_S_UPCASE_BANG = +""
+K_SET_SHOVEL = Set.new
+K_SET_ADD = Set.new
+K_SET_ADD_P = Set.new
+K_SET_CLEAR = Set.new
+K_SET_COLLECT_BANG = Set.new
+K_SET_COMPARE_BY_IDENTITY = Set.new
+K_SET_DELETE = Set.new
+K_SET_DELETE_P = Set.new
+K_SET_DELETE_IF = Set.new
+K_SET_FILTER_BANG = Set.new
+K_SET_FLATTEN_BANG = Set.new
+K_SET_KEEP_IF = Set.new
+K_SET_MAP_BANG = Set.new
+K_SET_MERGE = Set.new
+K_SET_REJECT_BANG = Set.new
+K_SET_REPLACE = Set.new
+K_SET_RESET = Set.new
+K_SET_SELECT_BANG = Set.new
+K_SET_SUBTRACT = Set.new
 
 # The `TypeFree` constant receiver — one shared read; a constant carries no
 # per-site state.
@@ -121,7 +147,7 @@ K_TYPE_FREE = []
 
 # --- the PROVABLY-OWNED receiver ---------------------------------------------
 #
-# One method per vendored (set, selector) pair (86). The local is seeded by
+# One method per vendored (set, selector) pair (112). The local is seeded by
 # the set's own literal, so the reference's typer names the class the set
 # belongs to, and it never escapes, so `LocalOwnership#owned` proves it —
 # the one shape in which upstream proves `mutate.local` for a set member.
@@ -136,10 +162,10 @@ class Owned
     nil
   end
 
-  # array: push
-  def a_push
+  # array: []=
+  def a_index_set
     recv = []
-    recv.push
+    recv[0] = 1
     nil
   end
 
@@ -150,17 +176,24 @@ class Owned
     nil
   end
 
-  # array: prepend
-  def a_prepend
+  # array: clear
+  def a_clear
     recv = []
-    recv.prepend
+    recv.clear
     nil
   end
 
-  # array: unshift
-  def a_unshift
+  # array: collect!
+  def a_collect_bang
     recv = []
-    recv.unshift
+    recv.collect!
+    nil
+  end
+
+  # array: compact!
+  def a_compact_bang
+    recv = []
+    recv.compact!
     nil
   end
 
@@ -168,27 +201,6 @@ class Owned
   def a_concat
     recv = []
     recv.concat
-    nil
-  end
-
-  # array: insert
-  def a_insert
-    recv = []
-    recv.insert
-    nil
-  end
-
-  # array: pop
-  def a_pop
-    recv = []
-    recv.pop
-    nil
-  end
-
-  # array: shift
-  def a_shift
-    recv = []
-    recv.shift
     nil
   end
 
@@ -213,66 +225,10 @@ class Owned
     nil
   end
 
-  # array: reject!
-  def a_reject_bang
-    recv = []
-    recv.reject!
-    nil
-  end
-
-  # array: clear
-  def a_clear
-    recv = []
-    recv.clear
-    nil
-  end
-
-  # array: compact!
-  def a_compact_bang
-    recv = []
-    recv.compact!
-    nil
-  end
-
-  # array: replace
-  def a_replace
-    recv = []
-    recv.replace
-    nil
-  end
-
   # array: fill
   def a_fill
     recv = []
     recv.fill
-    nil
-  end
-
-  # array: []=
-  def a_index_set
-    recv = []
-    recv[0] = 1
-    nil
-  end
-
-  # array: map!
-  def a_map_bang
-    recv = []
-    recv.map!
-    nil
-  end
-
-  # array: collect!
-  def a_collect_bang
-    recv = []
-    recv.collect!
-    nil
-  end
-
-  # array: select!
-  def a_select_bang
-    recv = []
-    recv.select!
     nil
   end
 
@@ -283,20 +239,6 @@ class Owned
     nil
   end
 
-  # array: keep_if
-  def a_keep_if
-    recv = []
-    recv.keep_if
-    nil
-  end
-
-  # array: uniq!
-  def a_uniq_bang
-    recv = []
-    recv.uniq!
-    nil
-  end
-
   # array: flatten!
   def a_flatten_bang
     recv = []
@@ -304,17 +246,59 @@ class Owned
     nil
   end
 
-  # array: sort!
-  def a_sort_bang
+  # array: insert
+  def a_insert
     recv = []
-    recv.sort!
+    recv.insert
     nil
   end
 
-  # array: sort_by!
-  def a_sort_by_bang
+  # array: keep_if
+  def a_keep_if
     recv = []
-    recv.sort_by!
+    recv.keep_if
+    nil
+  end
+
+  # array: map!
+  def a_map_bang
+    recv = []
+    recv.map!
+    nil
+  end
+
+  # array: pop
+  def a_pop
+    recv = []
+    recv.pop
+    nil
+  end
+
+  # array: prepend
+  def a_prepend
+    recv = []
+    recv.prepend
+    nil
+  end
+
+  # array: push
+  def a_push
+    recv = []
+    recv.push
+    nil
+  end
+
+  # array: reject!
+  def a_reject_bang
+    recv = []
+    recv.reject!
+    nil
+  end
+
+  # array: replace
+  def a_replace
+    recv = []
+    recv.replace
     nil
   end
 
@@ -332,6 +316,20 @@ class Owned
     nil
   end
 
+  # array: select!
+  def a_select_bang
+    recv = []
+    recv.select!
+    nil
+  end
+
+  # array: shift
+  def a_shift
+    recv = []
+    recv.shift
+    nil
+  end
+
   # array: shuffle!
   def a_shuffle_bang
     recv = []
@@ -346,66 +344,38 @@ class Owned
     nil
   end
 
+  # array: sort!
+  def a_sort_bang
+    recv = []
+    recv.sort!
+    nil
+  end
+
+  # array: sort_by!
+  def a_sort_by_bang
+    recv = []
+    recv.sort_by!
+    nil
+  end
+
+  # array: uniq!
+  def a_uniq_bang
+    recv = []
+    recv.uniq!
+    nil
+  end
+
+  # array: unshift
+  def a_unshift
+    recv = []
+    recv.unshift
+    nil
+  end
+
   # hash: []=
   def h_index_set
     recv = {}
     recv[0] = 1
-    nil
-  end
-
-  # hash: store
-  def h_store
-    recv = {}
-    recv.store
-    nil
-  end
-
-  # hash: shift
-  def h_shift
-    recv = {}
-    recv.shift
-    nil
-  end
-
-  # hash: delete
-  def h_delete
-    recv = {}
-    recv.delete
-    nil
-  end
-
-  # hash: delete_if
-  def h_delete_if
-    recv = {}
-    recv.delete_if
-    nil
-  end
-
-  # hash: reject!
-  def h_reject_bang
-    recv = {}
-    recv.reject!
-    nil
-  end
-
-  # hash: select!
-  def h_select_bang
-    recv = {}
-    recv.select!
-    nil
-  end
-
-  # hash: filter!
-  def h_filter_bang
-    recv = {}
-    recv.filter!
-    nil
-  end
-
-  # hash: keep_if
-  def h_keep_if
-    recv = {}
-    recv.keep_if
     nil
   end
 
@@ -423,38 +393,10 @@ class Owned
     nil
   end
 
-  # hash: merge!
-  def h_merge_bang
+  # hash: compare_by_identity
+  def h_compare_by_identity
     recv = {}
-    recv.merge!
-    nil
-  end
-
-  # hash: update
-  def h_update
-    recv = {}
-    recv.update
-    nil
-  end
-
-  # hash: transform_keys!
-  def h_transform_keys_bang
-    recv = {}
-    recv.transform_keys!
-    nil
-  end
-
-  # hash: transform_values!
-  def h_transform_values_bang
-    recv = {}
-    recv.transform_values!
-    nil
-  end
-
-  # hash: replace
-  def h_replace
-    recv = {}
-    recv.replace
+    recv.compare_by_identity
     nil
   end
 
@@ -472,10 +414,38 @@ class Owned
     nil
   end
 
-  # hash: compare_by_identity
-  def h_compare_by_identity
+  # hash: delete
+  def h_delete
     recv = {}
-    recv.compare_by_identity
+    recv.delete
+    nil
+  end
+
+  # hash: delete_if
+  def h_delete_if
+    recv = {}
+    recv.delete_if
+    nil
+  end
+
+  # hash: filter!
+  def h_filter_bang
+    recv = {}
+    recv.filter!
+    nil
+  end
+
+  # hash: keep_if
+  def h_keep_if
+    recv = {}
+    recv.keep_if
+    nil
+  end
+
+  # hash: merge!
+  def h_merge_bang
+    recv = {}
+    recv.merge!
     nil
   end
 
@@ -486,45 +456,66 @@ class Owned
     nil
   end
 
-  # string: <<
-  def s_shovel
-    recv = +""
-    recv << 1
+  # hash: reject!
+  def h_reject_bang
+    recv = {}
+    recv.reject!
     nil
   end
 
-  # string: concat
-  def s_concat
-    recv = +""
-    recv.concat
-    nil
-  end
-
-  # string: insert
-  def s_insert
-    recv = +""
-    recv.insert
-    nil
-  end
-
-  # string: prepend
-  def s_prepend
-    recv = +""
-    recv.prepend
-    nil
-  end
-
-  # string: replace
-  def s_replace
-    recv = +""
+  # hash: replace
+  def h_replace
+    recv = {}
     recv.replace
     nil
   end
 
-  # string: clear
-  def s_clear
+  # hash: select!
+  def h_select_bang
+    recv = {}
+    recv.select!
+    nil
+  end
+
+  # hash: shift
+  def h_shift
+    recv = {}
+    recv.shift
+    nil
+  end
+
+  # hash: store
+  def h_store
+    recv = {}
+    recv.store
+    nil
+  end
+
+  # hash: transform_keys!
+  def h_transform_keys_bang
+    recv = {}
+    recv.transform_keys!
+    nil
+  end
+
+  # hash: transform_values!
+  def h_transform_values_bang
+    recv = {}
+    recv.transform_values!
+    nil
+  end
+
+  # hash: update
+  def h_update
+    recv = {}
+    recv.update
+    nil
+  end
+
+  # string: <<
+  def s_shovel
     recv = +""
-    recv.clear
+    recv << 1
     nil
   end
 
@@ -535,17 +526,59 @@ class Owned
     nil
   end
 
-  # string: slice!
-  def s_slice_bang
+  # string: append_as_bytes
+  def s_append_as_bytes
     recv = +""
-    recv.slice!
+    recv.append_as_bytes
     nil
   end
 
-  # string: setbyte
-  def s_setbyte
+  # string: bit_clear
+  def s_bit_clear
     recv = +""
-    recv.setbyte
+    recv.bit_clear
+    nil
+  end
+
+  # string: bit_flip
+  def s_bit_flip
+    recv = +""
+    recv.bit_flip
+    nil
+  end
+
+  # string: bit_set
+  def s_bit_set
+    recv = +""
+    recv.bit_set
+    nil
+  end
+
+  # string: bitwise_and!
+  def s_bitwise_and_bang
+    recv = +""
+    recv.bitwise_and!
+    nil
+  end
+
+  # string: bitwise_not!
+  def s_bitwise_not_bang
+    recv = +""
+    recv.bitwise_not!
+    nil
+  end
+
+  # string: bitwise_or!
+  def s_bitwise_or_bang
+    recv = +""
+    recv.bitwise_or!
+    nil
+  end
+
+  # string: bitwise_xor!
+  def s_bitwise_xor_bang
+    recv = +""
+    recv.bitwise_xor!
     nil
   end
 
@@ -556,129 +589,10 @@ class Owned
     nil
   end
 
-  # string: append_as_bytes
-  def s_append_as_bytes
-    recv = +""
-    recv.append_as_bytes
-    nil
-  end
-
-  # string: force_encoding
-  def s_force_encoding
-    recv = +""
-    recv.force_encoding
-    nil
-  end
-
-  # string: sub!
-  def s_sub_bang
-    recv = +""
-    recv.sub!
-    nil
-  end
-
-  # string: gsub!
-  def s_gsub_bang
-    recv = +""
-    recv.gsub!
-    nil
-  end
-
-  # string: tr!
-  def s_tr_bang
-    recv = +""
-    recv.tr!
-    nil
-  end
-
-  # string: tr_s!
-  def s_tr_s_bang
-    recv = +""
-    recv.tr_s!
-    nil
-  end
-
-  # string: delete!
-  def s_delete_bang
-    recv = +""
-    recv.delete!
-    nil
-  end
-
-  # string: squeeze!
-  def s_squeeze_bang
-    recv = +""
-    recv.squeeze!
-    nil
-  end
-
-  # string: succ!
-  def s_succ_bang
-    recv = +""
-    recv.succ!
-    nil
-  end
-
-  # string: next!
-  def s_next_bang
-    recv = +""
-    recv.next!
-    nil
-  end
-
-  # string: upcase!
-  def s_upcase_bang
-    recv = +""
-    recv.upcase!
-    nil
-  end
-
-  # string: downcase!
-  def s_downcase_bang
-    recv = +""
-    recv.downcase!
-    nil
-  end
-
   # string: capitalize!
   def s_capitalize_bang
     recv = +""
     recv.capitalize!
-    nil
-  end
-
-  # string: swapcase!
-  def s_swapcase_bang
-    recv = +""
-    recv.swapcase!
-    nil
-  end
-
-  # string: reverse!
-  def s_reverse_bang
-    recv = +""
-    recv.reverse!
-    nil
-  end
-
-  # string: strip!
-  def s_strip_bang
-    recv = +""
-    recv.strip!
-    nil
-  end
-
-  # string: lstrip!
-  def s_lstrip_bang
-    recv = +""
-    recv.lstrip!
-    nil
-  end
-
-  # string: rstrip!
-  def s_rstrip_bang
-    recv = +""
-    recv.rstrip!
     nil
   end
 
@@ -696,6 +610,27 @@ class Owned
     nil
   end
 
+  # string: clear
+  def s_clear
+    recv = +""
+    recv.clear
+    nil
+  end
+
+  # string: concat
+  def s_concat
+    recv = +""
+    recv.concat
+    nil
+  end
+
+  # string: delete!
+  def s_delete_bang
+    recv = +""
+    recv.delete!
+    nil
+  end
+
   # string: delete_prefix!
   def s_delete_prefix_bang
     recv = +""
@@ -710,10 +645,80 @@ class Owned
     nil
   end
 
+  # string: downcase!
+  def s_downcase_bang
+    recv = +""
+    recv.downcase!
+    nil
+  end
+
   # string: encode!
   def s_encode_bang
     recv = +""
     recv.encode!
+    nil
+  end
+
+  # string: force_encoding
+  def s_force_encoding
+    recv = +""
+    recv.force_encoding
+    nil
+  end
+
+  # string: gsub!
+  def s_gsub_bang
+    recv = +""
+    recv.gsub!
+    nil
+  end
+
+  # string: insert
+  def s_insert
+    recv = +""
+    recv.insert
+    nil
+  end
+
+  # string: lstrip!
+  def s_lstrip_bang
+    recv = +""
+    recv.lstrip!
+    nil
+  end
+
+  # string: next!
+  def s_next_bang
+    recv = +""
+    recv.next!
+    nil
+  end
+
+  # string: prepend
+  def s_prepend
+    recv = +""
+    recv.prepend
+    nil
+  end
+
+  # string: replace
+  def s_replace
+    recv = +""
+    recv.replace
+    nil
+  end
+
+  # string: reverse!
+  def s_reverse_bang
+    recv = +""
+    recv.reverse!
+    nil
+  end
+
+  # string: rstrip!
+  def s_rstrip_bang
+    recv = +""
+    recv.rstrip!
     nil
   end
 
@@ -724,10 +729,213 @@ class Owned
     nil
   end
 
+  # string: setbyte
+  def s_setbyte
+    recv = +""
+    recv.setbyte
+    nil
+  end
+
+  # string: slice!
+  def s_slice_bang
+    recv = +""
+    recv.slice!
+    nil
+  end
+
+  # string: squeeze!
+  def s_squeeze_bang
+    recv = +""
+    recv.squeeze!
+    nil
+  end
+
+  # string: strip!
+  def s_strip_bang
+    recv = +""
+    recv.strip!
+    nil
+  end
+
+  # string: sub!
+  def s_sub_bang
+    recv = +""
+    recv.sub!
+    nil
+  end
+
+  # string: succ!
+  def s_succ_bang
+    recv = +""
+    recv.succ!
+    nil
+  end
+
+  # string: swapcase!
+  def s_swapcase_bang
+    recv = +""
+    recv.swapcase!
+    nil
+  end
+
+  # string: tr!
+  def s_tr_bang
+    recv = +""
+    recv.tr!
+    nil
+  end
+
+  # string: tr_s!
+  def s_tr_s_bang
+    recv = +""
+    recv.tr_s!
+    nil
+  end
+
   # string: unicode_normalize!
   def s_unicode_normalize_bang
     recv = +""
     recv.unicode_normalize!
+    nil
+  end
+
+  # string: upcase!
+  def s_upcase_bang
+    recv = +""
+    recv.upcase!
+    nil
+  end
+
+  # set: <<
+  def set_shovel
+    recv = Set.new
+    recv << 1
+    nil
+  end
+
+  # set: add
+  def set_add
+    recv = Set.new
+    recv.add
+    nil
+  end
+
+  # set: add?
+  def set_add_p
+    recv = Set.new
+    recv.add?
+    nil
+  end
+
+  # set: clear
+  def set_clear
+    recv = Set.new
+    recv.clear
+    nil
+  end
+
+  # set: collect!
+  def set_collect_bang
+    recv = Set.new
+    recv.collect!
+    nil
+  end
+
+  # set: compare_by_identity
+  def set_compare_by_identity
+    recv = Set.new
+    recv.compare_by_identity
+    nil
+  end
+
+  # set: delete
+  def set_delete
+    recv = Set.new
+    recv.delete
+    nil
+  end
+
+  # set: delete?
+  def set_delete_p
+    recv = Set.new
+    recv.delete?
+    nil
+  end
+
+  # set: delete_if
+  def set_delete_if
+    recv = Set.new
+    recv.delete_if
+    nil
+  end
+
+  # set: filter!
+  def set_filter_bang
+    recv = Set.new
+    recv.filter!
+    nil
+  end
+
+  # set: flatten!
+  def set_flatten_bang
+    recv = Set.new
+    recv.flatten!
+    nil
+  end
+
+  # set: keep_if
+  def set_keep_if
+    recv = Set.new
+    recv.keep_if
+    nil
+  end
+
+  # set: map!
+  def set_map_bang
+    recv = Set.new
+    recv.map!
+    nil
+  end
+
+  # set: merge
+  def set_merge
+    recv = Set.new
+    recv.merge
+    nil
+  end
+
+  # set: reject!
+  def set_reject_bang
+    recv = Set.new
+    recv.reject!
+    nil
+  end
+
+  # set: replace
+  def set_replace
+    recv = Set.new
+    recv.replace
+    nil
+  end
+
+  # set: reset
+  def set_reset
+    recv = Set.new
+    recv.reset
+    nil
+  end
+
+  # set: select!
+  def set_select_bang
+    recv = Set.new
+    recv.select!
+    nil
+  end
+
+  # set: subtract
+  def set_subtract
+    recv = Set.new
+    recv.subtract
     nil
   end
 end
@@ -748,10 +956,10 @@ class Unowned
     recv
   end
 
-  # array: push
-  def a_push
+  # array: []=
+  def a_index_set
     recv = []
-    recv.push
+    recv[0] = 1
     recv
   end
 
@@ -762,17 +970,24 @@ class Unowned
     recv
   end
 
-  # array: prepend
-  def a_prepend
+  # array: clear
+  def a_clear
     recv = []
-    recv.prepend
+    recv.clear
     recv
   end
 
-  # array: unshift
-  def a_unshift
+  # array: collect!
+  def a_collect_bang
     recv = []
-    recv.unshift
+    recv.collect!
+    recv
+  end
+
+  # array: compact!
+  def a_compact_bang
+    recv = []
+    recv.compact!
     recv
   end
 
@@ -780,27 +995,6 @@ class Unowned
   def a_concat
     recv = []
     recv.concat
-    recv
-  end
-
-  # array: insert
-  def a_insert
-    recv = []
-    recv.insert
-    recv
-  end
-
-  # array: pop
-  def a_pop
-    recv = []
-    recv.pop
-    recv
-  end
-
-  # array: shift
-  def a_shift
-    recv = []
-    recv.shift
     recv
   end
 
@@ -825,66 +1019,10 @@ class Unowned
     recv
   end
 
-  # array: reject!
-  def a_reject_bang
-    recv = []
-    recv.reject!
-    recv
-  end
-
-  # array: clear
-  def a_clear
-    recv = []
-    recv.clear
-    recv
-  end
-
-  # array: compact!
-  def a_compact_bang
-    recv = []
-    recv.compact!
-    recv
-  end
-
-  # array: replace
-  def a_replace
-    recv = []
-    recv.replace
-    recv
-  end
-
   # array: fill
   def a_fill
     recv = []
     recv.fill
-    recv
-  end
-
-  # array: []=
-  def a_index_set
-    recv = []
-    recv[0] = 1
-    recv
-  end
-
-  # array: map!
-  def a_map_bang
-    recv = []
-    recv.map!
-    recv
-  end
-
-  # array: collect!
-  def a_collect_bang
-    recv = []
-    recv.collect!
-    recv
-  end
-
-  # array: select!
-  def a_select_bang
-    recv = []
-    recv.select!
     recv
   end
 
@@ -895,20 +1033,6 @@ class Unowned
     recv
   end
 
-  # array: keep_if
-  def a_keep_if
-    recv = []
-    recv.keep_if
-    recv
-  end
-
-  # array: uniq!
-  def a_uniq_bang
-    recv = []
-    recv.uniq!
-    recv
-  end
-
   # array: flatten!
   def a_flatten_bang
     recv = []
@@ -916,17 +1040,59 @@ class Unowned
     recv
   end
 
-  # array: sort!
-  def a_sort_bang
+  # array: insert
+  def a_insert
     recv = []
-    recv.sort!
+    recv.insert
     recv
   end
 
-  # array: sort_by!
-  def a_sort_by_bang
+  # array: keep_if
+  def a_keep_if
     recv = []
-    recv.sort_by!
+    recv.keep_if
+    recv
+  end
+
+  # array: map!
+  def a_map_bang
+    recv = []
+    recv.map!
+    recv
+  end
+
+  # array: pop
+  def a_pop
+    recv = []
+    recv.pop
+    recv
+  end
+
+  # array: prepend
+  def a_prepend
+    recv = []
+    recv.prepend
+    recv
+  end
+
+  # array: push
+  def a_push
+    recv = []
+    recv.push
+    recv
+  end
+
+  # array: reject!
+  def a_reject_bang
+    recv = []
+    recv.reject!
+    recv
+  end
+
+  # array: replace
+  def a_replace
+    recv = []
+    recv.replace
     recv
   end
 
@@ -944,6 +1110,20 @@ class Unowned
     recv
   end
 
+  # array: select!
+  def a_select_bang
+    recv = []
+    recv.select!
+    recv
+  end
+
+  # array: shift
+  def a_shift
+    recv = []
+    recv.shift
+    recv
+  end
+
   # array: shuffle!
   def a_shuffle_bang
     recv = []
@@ -958,66 +1138,38 @@ class Unowned
     recv
   end
 
+  # array: sort!
+  def a_sort_bang
+    recv = []
+    recv.sort!
+    recv
+  end
+
+  # array: sort_by!
+  def a_sort_by_bang
+    recv = []
+    recv.sort_by!
+    recv
+  end
+
+  # array: uniq!
+  def a_uniq_bang
+    recv = []
+    recv.uniq!
+    recv
+  end
+
+  # array: unshift
+  def a_unshift
+    recv = []
+    recv.unshift
+    recv
+  end
+
   # hash: []=
   def h_index_set
     recv = {}
     recv[0] = 1
-    recv
-  end
-
-  # hash: store
-  def h_store
-    recv = {}
-    recv.store
-    recv
-  end
-
-  # hash: shift
-  def h_shift
-    recv = {}
-    recv.shift
-    recv
-  end
-
-  # hash: delete
-  def h_delete
-    recv = {}
-    recv.delete
-    recv
-  end
-
-  # hash: delete_if
-  def h_delete_if
-    recv = {}
-    recv.delete_if
-    recv
-  end
-
-  # hash: reject!
-  def h_reject_bang
-    recv = {}
-    recv.reject!
-    recv
-  end
-
-  # hash: select!
-  def h_select_bang
-    recv = {}
-    recv.select!
-    recv
-  end
-
-  # hash: filter!
-  def h_filter_bang
-    recv = {}
-    recv.filter!
-    recv
-  end
-
-  # hash: keep_if
-  def h_keep_if
-    recv = {}
-    recv.keep_if
     recv
   end
 
@@ -1035,38 +1187,10 @@ class Unowned
     recv
   end
 
-  # hash: merge!
-  def h_merge_bang
+  # hash: compare_by_identity
+  def h_compare_by_identity
     recv = {}
-    recv.merge!
-    recv
-  end
-
-  # hash: update
-  def h_update
-    recv = {}
-    recv.update
-    recv
-  end
-
-  # hash: transform_keys!
-  def h_transform_keys_bang
-    recv = {}
-    recv.transform_keys!
-    recv
-  end
-
-  # hash: transform_values!
-  def h_transform_values_bang
-    recv = {}
-    recv.transform_values!
-    recv
-  end
-
-  # hash: replace
-  def h_replace
-    recv = {}
-    recv.replace
+    recv.compare_by_identity
     recv
   end
 
@@ -1084,10 +1208,38 @@ class Unowned
     recv
   end
 
-  # hash: compare_by_identity
-  def h_compare_by_identity
+  # hash: delete
+  def h_delete
     recv = {}
-    recv.compare_by_identity
+    recv.delete
+    recv
+  end
+
+  # hash: delete_if
+  def h_delete_if
+    recv = {}
+    recv.delete_if
+    recv
+  end
+
+  # hash: filter!
+  def h_filter_bang
+    recv = {}
+    recv.filter!
+    recv
+  end
+
+  # hash: keep_if
+  def h_keep_if
+    recv = {}
+    recv.keep_if
+    recv
+  end
+
+  # hash: merge!
+  def h_merge_bang
+    recv = {}
+    recv.merge!
     recv
   end
 
@@ -1098,45 +1250,66 @@ class Unowned
     recv
   end
 
-  # string: <<
-  def s_shovel
-    recv = +""
-    recv << 1
+  # hash: reject!
+  def h_reject_bang
+    recv = {}
+    recv.reject!
     recv
   end
 
-  # string: concat
-  def s_concat
-    recv = +""
-    recv.concat
-    recv
-  end
-
-  # string: insert
-  def s_insert
-    recv = +""
-    recv.insert
-    recv
-  end
-
-  # string: prepend
-  def s_prepend
-    recv = +""
-    recv.prepend
-    recv
-  end
-
-  # string: replace
-  def s_replace
-    recv = +""
+  # hash: replace
+  def h_replace
+    recv = {}
     recv.replace
     recv
   end
 
-  # string: clear
-  def s_clear
+  # hash: select!
+  def h_select_bang
+    recv = {}
+    recv.select!
+    recv
+  end
+
+  # hash: shift
+  def h_shift
+    recv = {}
+    recv.shift
+    recv
+  end
+
+  # hash: store
+  def h_store
+    recv = {}
+    recv.store
+    recv
+  end
+
+  # hash: transform_keys!
+  def h_transform_keys_bang
+    recv = {}
+    recv.transform_keys!
+    recv
+  end
+
+  # hash: transform_values!
+  def h_transform_values_bang
+    recv = {}
+    recv.transform_values!
+    recv
+  end
+
+  # hash: update
+  def h_update
+    recv = {}
+    recv.update
+    recv
+  end
+
+  # string: <<
+  def s_shovel
     recv = +""
-    recv.clear
+    recv << 1
     recv
   end
 
@@ -1147,17 +1320,59 @@ class Unowned
     recv
   end
 
-  # string: slice!
-  def s_slice_bang
+  # string: append_as_bytes
+  def s_append_as_bytes
     recv = +""
-    recv.slice!
+    recv.append_as_bytes
     recv
   end
 
-  # string: setbyte
-  def s_setbyte
+  # string: bit_clear
+  def s_bit_clear
     recv = +""
-    recv.setbyte
+    recv.bit_clear
+    recv
+  end
+
+  # string: bit_flip
+  def s_bit_flip
+    recv = +""
+    recv.bit_flip
+    recv
+  end
+
+  # string: bit_set
+  def s_bit_set
+    recv = +""
+    recv.bit_set
+    recv
+  end
+
+  # string: bitwise_and!
+  def s_bitwise_and_bang
+    recv = +""
+    recv.bitwise_and!
+    recv
+  end
+
+  # string: bitwise_not!
+  def s_bitwise_not_bang
+    recv = +""
+    recv.bitwise_not!
+    recv
+  end
+
+  # string: bitwise_or!
+  def s_bitwise_or_bang
+    recv = +""
+    recv.bitwise_or!
+    recv
+  end
+
+  # string: bitwise_xor!
+  def s_bitwise_xor_bang
+    recv = +""
+    recv.bitwise_xor!
     recv
   end
 
@@ -1168,129 +1383,10 @@ class Unowned
     recv
   end
 
-  # string: append_as_bytes
-  def s_append_as_bytes
-    recv = +""
-    recv.append_as_bytes
-    recv
-  end
-
-  # string: force_encoding
-  def s_force_encoding
-    recv = +""
-    recv.force_encoding
-    recv
-  end
-
-  # string: sub!
-  def s_sub_bang
-    recv = +""
-    recv.sub!
-    recv
-  end
-
-  # string: gsub!
-  def s_gsub_bang
-    recv = +""
-    recv.gsub!
-    recv
-  end
-
-  # string: tr!
-  def s_tr_bang
-    recv = +""
-    recv.tr!
-    recv
-  end
-
-  # string: tr_s!
-  def s_tr_s_bang
-    recv = +""
-    recv.tr_s!
-    recv
-  end
-
-  # string: delete!
-  def s_delete_bang
-    recv = +""
-    recv.delete!
-    recv
-  end
-
-  # string: squeeze!
-  def s_squeeze_bang
-    recv = +""
-    recv.squeeze!
-    recv
-  end
-
-  # string: succ!
-  def s_succ_bang
-    recv = +""
-    recv.succ!
-    recv
-  end
-
-  # string: next!
-  def s_next_bang
-    recv = +""
-    recv.next!
-    recv
-  end
-
-  # string: upcase!
-  def s_upcase_bang
-    recv = +""
-    recv.upcase!
-    recv
-  end
-
-  # string: downcase!
-  def s_downcase_bang
-    recv = +""
-    recv.downcase!
-    recv
-  end
-
   # string: capitalize!
   def s_capitalize_bang
     recv = +""
     recv.capitalize!
-    recv
-  end
-
-  # string: swapcase!
-  def s_swapcase_bang
-    recv = +""
-    recv.swapcase!
-    recv
-  end
-
-  # string: reverse!
-  def s_reverse_bang
-    recv = +""
-    recv.reverse!
-    recv
-  end
-
-  # string: strip!
-  def s_strip_bang
-    recv = +""
-    recv.strip!
-    recv
-  end
-
-  # string: lstrip!
-  def s_lstrip_bang
-    recv = +""
-    recv.lstrip!
-    recv
-  end
-
-  # string: rstrip!
-  def s_rstrip_bang
-    recv = +""
-    recv.rstrip!
     recv
   end
 
@@ -1308,6 +1404,27 @@ class Unowned
     recv
   end
 
+  # string: clear
+  def s_clear
+    recv = +""
+    recv.clear
+    recv
+  end
+
+  # string: concat
+  def s_concat
+    recv = +""
+    recv.concat
+    recv
+  end
+
+  # string: delete!
+  def s_delete_bang
+    recv = +""
+    recv.delete!
+    recv
+  end
+
   # string: delete_prefix!
   def s_delete_prefix_bang
     recv = +""
@@ -1322,10 +1439,80 @@ class Unowned
     recv
   end
 
+  # string: downcase!
+  def s_downcase_bang
+    recv = +""
+    recv.downcase!
+    recv
+  end
+
   # string: encode!
   def s_encode_bang
     recv = +""
     recv.encode!
+    recv
+  end
+
+  # string: force_encoding
+  def s_force_encoding
+    recv = +""
+    recv.force_encoding
+    recv
+  end
+
+  # string: gsub!
+  def s_gsub_bang
+    recv = +""
+    recv.gsub!
+    recv
+  end
+
+  # string: insert
+  def s_insert
+    recv = +""
+    recv.insert
+    recv
+  end
+
+  # string: lstrip!
+  def s_lstrip_bang
+    recv = +""
+    recv.lstrip!
+    recv
+  end
+
+  # string: next!
+  def s_next_bang
+    recv = +""
+    recv.next!
+    recv
+  end
+
+  # string: prepend
+  def s_prepend
+    recv = +""
+    recv.prepend
+    recv
+  end
+
+  # string: replace
+  def s_replace
+    recv = +""
+    recv.replace
+    recv
+  end
+
+  # string: reverse!
+  def s_reverse_bang
+    recv = +""
+    recv.reverse!
+    recv
+  end
+
+  # string: rstrip!
+  def s_rstrip_bang
+    recv = +""
+    recv.rstrip!
     recv
   end
 
@@ -1336,10 +1523,213 @@ class Unowned
     recv
   end
 
+  # string: setbyte
+  def s_setbyte
+    recv = +""
+    recv.setbyte
+    recv
+  end
+
+  # string: slice!
+  def s_slice_bang
+    recv = +""
+    recv.slice!
+    recv
+  end
+
+  # string: squeeze!
+  def s_squeeze_bang
+    recv = +""
+    recv.squeeze!
+    recv
+  end
+
+  # string: strip!
+  def s_strip_bang
+    recv = +""
+    recv.strip!
+    recv
+  end
+
+  # string: sub!
+  def s_sub_bang
+    recv = +""
+    recv.sub!
+    recv
+  end
+
+  # string: succ!
+  def s_succ_bang
+    recv = +""
+    recv.succ!
+    recv
+  end
+
+  # string: swapcase!
+  def s_swapcase_bang
+    recv = +""
+    recv.swapcase!
+    recv
+  end
+
+  # string: tr!
+  def s_tr_bang
+    recv = +""
+    recv.tr!
+    recv
+  end
+
+  # string: tr_s!
+  def s_tr_s_bang
+    recv = +""
+    recv.tr_s!
+    recv
+  end
+
   # string: unicode_normalize!
   def s_unicode_normalize_bang
     recv = +""
     recv.unicode_normalize!
+    recv
+  end
+
+  # string: upcase!
+  def s_upcase_bang
+    recv = +""
+    recv.upcase!
+    recv
+  end
+
+  # set: <<
+  def set_shovel
+    recv = Set.new
+    recv << 1
+    recv
+  end
+
+  # set: add
+  def set_add
+    recv = Set.new
+    recv.add
+    recv
+  end
+
+  # set: add?
+  def set_add_p
+    recv = Set.new
+    recv.add?
+    recv
+  end
+
+  # set: clear
+  def set_clear
+    recv = Set.new
+    recv.clear
+    recv
+  end
+
+  # set: collect!
+  def set_collect_bang
+    recv = Set.new
+    recv.collect!
+    recv
+  end
+
+  # set: compare_by_identity
+  def set_compare_by_identity
+    recv = Set.new
+    recv.compare_by_identity
+    recv
+  end
+
+  # set: delete
+  def set_delete
+    recv = Set.new
+    recv.delete
+    recv
+  end
+
+  # set: delete?
+  def set_delete_p
+    recv = Set.new
+    recv.delete?
+    recv
+  end
+
+  # set: delete_if
+  def set_delete_if
+    recv = Set.new
+    recv.delete_if
+    recv
+  end
+
+  # set: filter!
+  def set_filter_bang
+    recv = Set.new
+    recv.filter!
+    recv
+  end
+
+  # set: flatten!
+  def set_flatten_bang
+    recv = Set.new
+    recv.flatten!
+    recv
+  end
+
+  # set: keep_if
+  def set_keep_if
+    recv = Set.new
+    recv.keep_if
+    recv
+  end
+
+  # set: map!
+  def set_map_bang
+    recv = Set.new
+    recv.map!
+    recv
+  end
+
+  # set: merge
+  def set_merge
+    recv = Set.new
+    recv.merge
+    recv
+  end
+
+  # set: reject!
+  def set_reject_bang
+    recv = Set.new
+    recv.reject!
+    recv
+  end
+
+  # set: replace
+  def set_replace
+    recv = Set.new
+    recv.replace
+    recv
+  end
+
+  # set: reset
+  def set_reset
+    recv = Set.new
+    recv.reset
+    recv
+  end
+
+  # set: select!
+  def set_select_bang
+    recv = Set.new
+    recv.select!
+    recv
+  end
+
+  # set: subtract
+  def set_subtract
+    recv = Set.new
+    recv.subtract
     recv
   end
 end
@@ -1359,10 +1749,10 @@ class Ivar
     nil
   end
 
-  # array: push
-  def a_push
+  # array: []=
+  def a_index_set
     @recv = []
-    @recv.push
+    @recv[0] = 1
     nil
   end
 
@@ -1373,17 +1763,24 @@ class Ivar
     nil
   end
 
-  # array: prepend
-  def a_prepend
+  # array: clear
+  def a_clear
     @recv = []
-    @recv.prepend
+    @recv.clear
     nil
   end
 
-  # array: unshift
-  def a_unshift
+  # array: collect!
+  def a_collect_bang
     @recv = []
-    @recv.unshift
+    @recv.collect!
+    nil
+  end
+
+  # array: compact!
+  def a_compact_bang
+    @recv = []
+    @recv.compact!
     nil
   end
 
@@ -1391,27 +1788,6 @@ class Ivar
   def a_concat
     @recv = []
     @recv.concat
-    nil
-  end
-
-  # array: insert
-  def a_insert
-    @recv = []
-    @recv.insert
-    nil
-  end
-
-  # array: pop
-  def a_pop
-    @recv = []
-    @recv.pop
-    nil
-  end
-
-  # array: shift
-  def a_shift
-    @recv = []
-    @recv.shift
     nil
   end
 
@@ -1436,66 +1812,10 @@ class Ivar
     nil
   end
 
-  # array: reject!
-  def a_reject_bang
-    @recv = []
-    @recv.reject!
-    nil
-  end
-
-  # array: clear
-  def a_clear
-    @recv = []
-    @recv.clear
-    nil
-  end
-
-  # array: compact!
-  def a_compact_bang
-    @recv = []
-    @recv.compact!
-    nil
-  end
-
-  # array: replace
-  def a_replace
-    @recv = []
-    @recv.replace
-    nil
-  end
-
   # array: fill
   def a_fill
     @recv = []
     @recv.fill
-    nil
-  end
-
-  # array: []=
-  def a_index_set
-    @recv = []
-    @recv[0] = 1
-    nil
-  end
-
-  # array: map!
-  def a_map_bang
-    @recv = []
-    @recv.map!
-    nil
-  end
-
-  # array: collect!
-  def a_collect_bang
-    @recv = []
-    @recv.collect!
-    nil
-  end
-
-  # array: select!
-  def a_select_bang
-    @recv = []
-    @recv.select!
     nil
   end
 
@@ -1506,20 +1826,6 @@ class Ivar
     nil
   end
 
-  # array: keep_if
-  def a_keep_if
-    @recv = []
-    @recv.keep_if
-    nil
-  end
-
-  # array: uniq!
-  def a_uniq_bang
-    @recv = []
-    @recv.uniq!
-    nil
-  end
-
   # array: flatten!
   def a_flatten_bang
     @recv = []
@@ -1527,17 +1833,59 @@ class Ivar
     nil
   end
 
-  # array: sort!
-  def a_sort_bang
+  # array: insert
+  def a_insert
     @recv = []
-    @recv.sort!
+    @recv.insert
     nil
   end
 
-  # array: sort_by!
-  def a_sort_by_bang
+  # array: keep_if
+  def a_keep_if
     @recv = []
-    @recv.sort_by!
+    @recv.keep_if
+    nil
+  end
+
+  # array: map!
+  def a_map_bang
+    @recv = []
+    @recv.map!
+    nil
+  end
+
+  # array: pop
+  def a_pop
+    @recv = []
+    @recv.pop
+    nil
+  end
+
+  # array: prepend
+  def a_prepend
+    @recv = []
+    @recv.prepend
+    nil
+  end
+
+  # array: push
+  def a_push
+    @recv = []
+    @recv.push
+    nil
+  end
+
+  # array: reject!
+  def a_reject_bang
+    @recv = []
+    @recv.reject!
+    nil
+  end
+
+  # array: replace
+  def a_replace
+    @recv = []
+    @recv.replace
     nil
   end
 
@@ -1555,6 +1903,20 @@ class Ivar
     nil
   end
 
+  # array: select!
+  def a_select_bang
+    @recv = []
+    @recv.select!
+    nil
+  end
+
+  # array: shift
+  def a_shift
+    @recv = []
+    @recv.shift
+    nil
+  end
+
   # array: shuffle!
   def a_shuffle_bang
     @recv = []
@@ -1569,66 +1931,38 @@ class Ivar
     nil
   end
 
+  # array: sort!
+  def a_sort_bang
+    @recv = []
+    @recv.sort!
+    nil
+  end
+
+  # array: sort_by!
+  def a_sort_by_bang
+    @recv = []
+    @recv.sort_by!
+    nil
+  end
+
+  # array: uniq!
+  def a_uniq_bang
+    @recv = []
+    @recv.uniq!
+    nil
+  end
+
+  # array: unshift
+  def a_unshift
+    @recv = []
+    @recv.unshift
+    nil
+  end
+
   # hash: []=
   def h_index_set
     @recv = {}
     @recv[0] = 1
-    nil
-  end
-
-  # hash: store
-  def h_store
-    @recv = {}
-    @recv.store
-    nil
-  end
-
-  # hash: shift
-  def h_shift
-    @recv = {}
-    @recv.shift
-    nil
-  end
-
-  # hash: delete
-  def h_delete
-    @recv = {}
-    @recv.delete
-    nil
-  end
-
-  # hash: delete_if
-  def h_delete_if
-    @recv = {}
-    @recv.delete_if
-    nil
-  end
-
-  # hash: reject!
-  def h_reject_bang
-    @recv = {}
-    @recv.reject!
-    nil
-  end
-
-  # hash: select!
-  def h_select_bang
-    @recv = {}
-    @recv.select!
-    nil
-  end
-
-  # hash: filter!
-  def h_filter_bang
-    @recv = {}
-    @recv.filter!
-    nil
-  end
-
-  # hash: keep_if
-  def h_keep_if
-    @recv = {}
-    @recv.keep_if
     nil
   end
 
@@ -1646,38 +1980,10 @@ class Ivar
     nil
   end
 
-  # hash: merge!
-  def h_merge_bang
+  # hash: compare_by_identity
+  def h_compare_by_identity
     @recv = {}
-    @recv.merge!
-    nil
-  end
-
-  # hash: update
-  def h_update
-    @recv = {}
-    @recv.update
-    nil
-  end
-
-  # hash: transform_keys!
-  def h_transform_keys_bang
-    @recv = {}
-    @recv.transform_keys!
-    nil
-  end
-
-  # hash: transform_values!
-  def h_transform_values_bang
-    @recv = {}
-    @recv.transform_values!
-    nil
-  end
-
-  # hash: replace
-  def h_replace
-    @recv = {}
-    @recv.replace
+    @recv.compare_by_identity
     nil
   end
 
@@ -1695,10 +2001,38 @@ class Ivar
     nil
   end
 
-  # hash: compare_by_identity
-  def h_compare_by_identity
+  # hash: delete
+  def h_delete
     @recv = {}
-    @recv.compare_by_identity
+    @recv.delete
+    nil
+  end
+
+  # hash: delete_if
+  def h_delete_if
+    @recv = {}
+    @recv.delete_if
+    nil
+  end
+
+  # hash: filter!
+  def h_filter_bang
+    @recv = {}
+    @recv.filter!
+    nil
+  end
+
+  # hash: keep_if
+  def h_keep_if
+    @recv = {}
+    @recv.keep_if
+    nil
+  end
+
+  # hash: merge!
+  def h_merge_bang
+    @recv = {}
+    @recv.merge!
     nil
   end
 
@@ -1709,45 +2043,66 @@ class Ivar
     nil
   end
 
-  # string: <<
-  def s_shovel
-    @recv = +""
-    @recv << 1
+  # hash: reject!
+  def h_reject_bang
+    @recv = {}
+    @recv.reject!
     nil
   end
 
-  # string: concat
-  def s_concat
-    @recv = +""
-    @recv.concat
-    nil
-  end
-
-  # string: insert
-  def s_insert
-    @recv = +""
-    @recv.insert
-    nil
-  end
-
-  # string: prepend
-  def s_prepend
-    @recv = +""
-    @recv.prepend
-    nil
-  end
-
-  # string: replace
-  def s_replace
-    @recv = +""
+  # hash: replace
+  def h_replace
+    @recv = {}
     @recv.replace
     nil
   end
 
-  # string: clear
-  def s_clear
+  # hash: select!
+  def h_select_bang
+    @recv = {}
+    @recv.select!
+    nil
+  end
+
+  # hash: shift
+  def h_shift
+    @recv = {}
+    @recv.shift
+    nil
+  end
+
+  # hash: store
+  def h_store
+    @recv = {}
+    @recv.store
+    nil
+  end
+
+  # hash: transform_keys!
+  def h_transform_keys_bang
+    @recv = {}
+    @recv.transform_keys!
+    nil
+  end
+
+  # hash: transform_values!
+  def h_transform_values_bang
+    @recv = {}
+    @recv.transform_values!
+    nil
+  end
+
+  # hash: update
+  def h_update
+    @recv = {}
+    @recv.update
+    nil
+  end
+
+  # string: <<
+  def s_shovel
     @recv = +""
-    @recv.clear
+    @recv << 1
     nil
   end
 
@@ -1758,17 +2113,59 @@ class Ivar
     nil
   end
 
-  # string: slice!
-  def s_slice_bang
+  # string: append_as_bytes
+  def s_append_as_bytes
     @recv = +""
-    @recv.slice!
+    @recv.append_as_bytes
     nil
   end
 
-  # string: setbyte
-  def s_setbyte
+  # string: bit_clear
+  def s_bit_clear
     @recv = +""
-    @recv.setbyte
+    @recv.bit_clear
+    nil
+  end
+
+  # string: bit_flip
+  def s_bit_flip
+    @recv = +""
+    @recv.bit_flip
+    nil
+  end
+
+  # string: bit_set
+  def s_bit_set
+    @recv = +""
+    @recv.bit_set
+    nil
+  end
+
+  # string: bitwise_and!
+  def s_bitwise_and_bang
+    @recv = +""
+    @recv.bitwise_and!
+    nil
+  end
+
+  # string: bitwise_not!
+  def s_bitwise_not_bang
+    @recv = +""
+    @recv.bitwise_not!
+    nil
+  end
+
+  # string: bitwise_or!
+  def s_bitwise_or_bang
+    @recv = +""
+    @recv.bitwise_or!
+    nil
+  end
+
+  # string: bitwise_xor!
+  def s_bitwise_xor_bang
+    @recv = +""
+    @recv.bitwise_xor!
     nil
   end
 
@@ -1779,129 +2176,10 @@ class Ivar
     nil
   end
 
-  # string: append_as_bytes
-  def s_append_as_bytes
-    @recv = +""
-    @recv.append_as_bytes
-    nil
-  end
-
-  # string: force_encoding
-  def s_force_encoding
-    @recv = +""
-    @recv.force_encoding
-    nil
-  end
-
-  # string: sub!
-  def s_sub_bang
-    @recv = +""
-    @recv.sub!
-    nil
-  end
-
-  # string: gsub!
-  def s_gsub_bang
-    @recv = +""
-    @recv.gsub!
-    nil
-  end
-
-  # string: tr!
-  def s_tr_bang
-    @recv = +""
-    @recv.tr!
-    nil
-  end
-
-  # string: tr_s!
-  def s_tr_s_bang
-    @recv = +""
-    @recv.tr_s!
-    nil
-  end
-
-  # string: delete!
-  def s_delete_bang
-    @recv = +""
-    @recv.delete!
-    nil
-  end
-
-  # string: squeeze!
-  def s_squeeze_bang
-    @recv = +""
-    @recv.squeeze!
-    nil
-  end
-
-  # string: succ!
-  def s_succ_bang
-    @recv = +""
-    @recv.succ!
-    nil
-  end
-
-  # string: next!
-  def s_next_bang
-    @recv = +""
-    @recv.next!
-    nil
-  end
-
-  # string: upcase!
-  def s_upcase_bang
-    @recv = +""
-    @recv.upcase!
-    nil
-  end
-
-  # string: downcase!
-  def s_downcase_bang
-    @recv = +""
-    @recv.downcase!
-    nil
-  end
-
   # string: capitalize!
   def s_capitalize_bang
     @recv = +""
     @recv.capitalize!
-    nil
-  end
-
-  # string: swapcase!
-  def s_swapcase_bang
-    @recv = +""
-    @recv.swapcase!
-    nil
-  end
-
-  # string: reverse!
-  def s_reverse_bang
-    @recv = +""
-    @recv.reverse!
-    nil
-  end
-
-  # string: strip!
-  def s_strip_bang
-    @recv = +""
-    @recv.strip!
-    nil
-  end
-
-  # string: lstrip!
-  def s_lstrip_bang
-    @recv = +""
-    @recv.lstrip!
-    nil
-  end
-
-  # string: rstrip!
-  def s_rstrip_bang
-    @recv = +""
-    @recv.rstrip!
     nil
   end
 
@@ -1919,6 +2197,27 @@ class Ivar
     nil
   end
 
+  # string: clear
+  def s_clear
+    @recv = +""
+    @recv.clear
+    nil
+  end
+
+  # string: concat
+  def s_concat
+    @recv = +""
+    @recv.concat
+    nil
+  end
+
+  # string: delete!
+  def s_delete_bang
+    @recv = +""
+    @recv.delete!
+    nil
+  end
+
   # string: delete_prefix!
   def s_delete_prefix_bang
     @recv = +""
@@ -1933,10 +2232,80 @@ class Ivar
     nil
   end
 
+  # string: downcase!
+  def s_downcase_bang
+    @recv = +""
+    @recv.downcase!
+    nil
+  end
+
   # string: encode!
   def s_encode_bang
     @recv = +""
     @recv.encode!
+    nil
+  end
+
+  # string: force_encoding
+  def s_force_encoding
+    @recv = +""
+    @recv.force_encoding
+    nil
+  end
+
+  # string: gsub!
+  def s_gsub_bang
+    @recv = +""
+    @recv.gsub!
+    nil
+  end
+
+  # string: insert
+  def s_insert
+    @recv = +""
+    @recv.insert
+    nil
+  end
+
+  # string: lstrip!
+  def s_lstrip_bang
+    @recv = +""
+    @recv.lstrip!
+    nil
+  end
+
+  # string: next!
+  def s_next_bang
+    @recv = +""
+    @recv.next!
+    nil
+  end
+
+  # string: prepend
+  def s_prepend
+    @recv = +""
+    @recv.prepend
+    nil
+  end
+
+  # string: replace
+  def s_replace
+    @recv = +""
+    @recv.replace
+    nil
+  end
+
+  # string: reverse!
+  def s_reverse_bang
+    @recv = +""
+    @recv.reverse!
+    nil
+  end
+
+  # string: rstrip!
+  def s_rstrip_bang
+    @recv = +""
+    @recv.rstrip!
     nil
   end
 
@@ -1947,10 +2316,213 @@ class Ivar
     nil
   end
 
+  # string: setbyte
+  def s_setbyte
+    @recv = +""
+    @recv.setbyte
+    nil
+  end
+
+  # string: slice!
+  def s_slice_bang
+    @recv = +""
+    @recv.slice!
+    nil
+  end
+
+  # string: squeeze!
+  def s_squeeze_bang
+    @recv = +""
+    @recv.squeeze!
+    nil
+  end
+
+  # string: strip!
+  def s_strip_bang
+    @recv = +""
+    @recv.strip!
+    nil
+  end
+
+  # string: sub!
+  def s_sub_bang
+    @recv = +""
+    @recv.sub!
+    nil
+  end
+
+  # string: succ!
+  def s_succ_bang
+    @recv = +""
+    @recv.succ!
+    nil
+  end
+
+  # string: swapcase!
+  def s_swapcase_bang
+    @recv = +""
+    @recv.swapcase!
+    nil
+  end
+
+  # string: tr!
+  def s_tr_bang
+    @recv = +""
+    @recv.tr!
+    nil
+  end
+
+  # string: tr_s!
+  def s_tr_s_bang
+    @recv = +""
+    @recv.tr_s!
+    nil
+  end
+
   # string: unicode_normalize!
   def s_unicode_normalize_bang
     @recv = +""
     @recv.unicode_normalize!
+    nil
+  end
+
+  # string: upcase!
+  def s_upcase_bang
+    @recv = +""
+    @recv.upcase!
+    nil
+  end
+
+  # set: <<
+  def set_shovel
+    @recv = Set.new
+    @recv << 1
+    nil
+  end
+
+  # set: add
+  def set_add
+    @recv = Set.new
+    @recv.add
+    nil
+  end
+
+  # set: add?
+  def set_add_p
+    @recv = Set.new
+    @recv.add?
+    nil
+  end
+
+  # set: clear
+  def set_clear
+    @recv = Set.new
+    @recv.clear
+    nil
+  end
+
+  # set: collect!
+  def set_collect_bang
+    @recv = Set.new
+    @recv.collect!
+    nil
+  end
+
+  # set: compare_by_identity
+  def set_compare_by_identity
+    @recv = Set.new
+    @recv.compare_by_identity
+    nil
+  end
+
+  # set: delete
+  def set_delete
+    @recv = Set.new
+    @recv.delete
+    nil
+  end
+
+  # set: delete?
+  def set_delete_p
+    @recv = Set.new
+    @recv.delete?
+    nil
+  end
+
+  # set: delete_if
+  def set_delete_if
+    @recv = Set.new
+    @recv.delete_if
+    nil
+  end
+
+  # set: filter!
+  def set_filter_bang
+    @recv = Set.new
+    @recv.filter!
+    nil
+  end
+
+  # set: flatten!
+  def set_flatten_bang
+    @recv = Set.new
+    @recv.flatten!
+    nil
+  end
+
+  # set: keep_if
+  def set_keep_if
+    @recv = Set.new
+    @recv.keep_if
+    nil
+  end
+
+  # set: map!
+  def set_map_bang
+    @recv = Set.new
+    @recv.map!
+    nil
+  end
+
+  # set: merge
+  def set_merge
+    @recv = Set.new
+    @recv.merge
+    nil
+  end
+
+  # set: reject!
+  def set_reject_bang
+    @recv = Set.new
+    @recv.reject!
+    nil
+  end
+
+  # set: replace
+  def set_replace
+    @recv = Set.new
+    @recv.replace
+    nil
+  end
+
+  # set: reset
+  def set_reset
+    @recv = Set.new
+    @recv.reset
+    nil
+  end
+
+  # set: select!
+  def set_select_bang
+    @recv = Set.new
+    @recv.select!
+    nil
+  end
+
+  # set: subtract
+  def set_subtract
+    @recv = Set.new
+    @recv.subtract
     nil
   end
 end
@@ -1969,9 +2541,9 @@ class Konstant
     nil
   end
 
-  # array: push
-  def a_push
-    K_A_PUSH.push
+  # array: []=
+  def a_index_set
+    K_A_INDEX_SET[0] = 1
     nil
   end
 
@@ -1981,39 +2553,27 @@ class Konstant
     nil
   end
 
-  # array: prepend
-  def a_prepend
-    K_A_PREPEND.prepend
+  # array: clear
+  def a_clear
+    K_A_CLEAR.clear
     nil
   end
 
-  # array: unshift
-  def a_unshift
-    K_A_UNSHIFT.unshift
+  # array: collect!
+  def a_collect_bang
+    K_A_COLLECT_BANG.collect!
+    nil
+  end
+
+  # array: compact!
+  def a_compact_bang
+    K_A_COMPACT_BANG.compact!
     nil
   end
 
   # array: concat
   def a_concat
     K_A_CONCAT.concat
-    nil
-  end
-
-  # array: insert
-  def a_insert
-    K_A_INSERT.insert
-    nil
-  end
-
-  # array: pop
-  def a_pop
-    K_A_POP.pop
-    nil
-  end
-
-  # array: shift
-  def a_shift
-    K_A_SHIFT.shift
     nil
   end
 
@@ -2035,57 +2595,9 @@ class Konstant
     nil
   end
 
-  # array: reject!
-  def a_reject_bang
-    K_A_REJECT_BANG.reject!
-    nil
-  end
-
-  # array: clear
-  def a_clear
-    K_A_CLEAR.clear
-    nil
-  end
-
-  # array: compact!
-  def a_compact_bang
-    K_A_COMPACT_BANG.compact!
-    nil
-  end
-
-  # array: replace
-  def a_replace
-    K_A_REPLACE.replace
-    nil
-  end
-
   # array: fill
   def a_fill
     K_A_FILL.fill
-    nil
-  end
-
-  # array: []=
-  def a_index_set
-    K_A_INDEX_SET[0] = 1
-    nil
-  end
-
-  # array: map!
-  def a_map_bang
-    K_A_MAP_BANG.map!
-    nil
-  end
-
-  # array: collect!
-  def a_collect_bang
-    K_A_COLLECT_BANG.collect!
-    nil
-  end
-
-  # array: select!
-  def a_select_bang
-    K_A_SELECT_BANG.select!
     nil
   end
 
@@ -2095,33 +2607,57 @@ class Konstant
     nil
   end
 
-  # array: keep_if
-  def a_keep_if
-    K_A_KEEP_IF.keep_if
-    nil
-  end
-
-  # array: uniq!
-  def a_uniq_bang
-    K_A_UNIQ_BANG.uniq!
-    nil
-  end
-
   # array: flatten!
   def a_flatten_bang
     K_A_FLATTEN_BANG.flatten!
     nil
   end
 
-  # array: sort!
-  def a_sort_bang
-    K_A_SORT_BANG.sort!
+  # array: insert
+  def a_insert
+    K_A_INSERT.insert
     nil
   end
 
-  # array: sort_by!
-  def a_sort_by_bang
-    K_A_SORT_BY_BANG.sort_by!
+  # array: keep_if
+  def a_keep_if
+    K_A_KEEP_IF.keep_if
+    nil
+  end
+
+  # array: map!
+  def a_map_bang
+    K_A_MAP_BANG.map!
+    nil
+  end
+
+  # array: pop
+  def a_pop
+    K_A_POP.pop
+    nil
+  end
+
+  # array: prepend
+  def a_prepend
+    K_A_PREPEND.prepend
+    nil
+  end
+
+  # array: push
+  def a_push
+    K_A_PUSH.push
+    nil
+  end
+
+  # array: reject!
+  def a_reject_bang
+    K_A_REJECT_BANG.reject!
+    nil
+  end
+
+  # array: replace
+  def a_replace
+    K_A_REPLACE.replace
     nil
   end
 
@@ -2137,6 +2673,18 @@ class Konstant
     nil
   end
 
+  # array: select!
+  def a_select_bang
+    K_A_SELECT_BANG.select!
+    nil
+  end
+
+  # array: shift
+  def a_shift
+    K_A_SHIFT.shift
+    nil
+  end
+
   # array: shuffle!
   def a_shuffle_bang
     K_A_SHUFFLE_BANG.shuffle!
@@ -2149,57 +2697,33 @@ class Konstant
     nil
   end
 
+  # array: sort!
+  def a_sort_bang
+    K_A_SORT_BANG.sort!
+    nil
+  end
+
+  # array: sort_by!
+  def a_sort_by_bang
+    K_A_SORT_BY_BANG.sort_by!
+    nil
+  end
+
+  # array: uniq!
+  def a_uniq_bang
+    K_A_UNIQ_BANG.uniq!
+    nil
+  end
+
+  # array: unshift
+  def a_unshift
+    K_A_UNSHIFT.unshift
+    nil
+  end
+
   # hash: []=
   def h_index_set
     K_H_INDEX_SET[0] = 1
-    nil
-  end
-
-  # hash: store
-  def h_store
-    K_H_STORE.store
-    nil
-  end
-
-  # hash: shift
-  def h_shift
-    K_H_SHIFT.shift
-    nil
-  end
-
-  # hash: delete
-  def h_delete
-    K_H_DELETE.delete
-    nil
-  end
-
-  # hash: delete_if
-  def h_delete_if
-    K_H_DELETE_IF.delete_if
-    nil
-  end
-
-  # hash: reject!
-  def h_reject_bang
-    K_H_REJECT_BANG.reject!
-    nil
-  end
-
-  # hash: select!
-  def h_select_bang
-    K_H_SELECT_BANG.select!
-    nil
-  end
-
-  # hash: filter!
-  def h_filter_bang
-    K_H_FILTER_BANG.filter!
-    nil
-  end
-
-  # hash: keep_if
-  def h_keep_if
-    K_H_KEEP_IF.keep_if
     nil
   end
 
@@ -2215,33 +2739,9 @@ class Konstant
     nil
   end
 
-  # hash: merge!
-  def h_merge_bang
-    K_H_MERGE_BANG.merge!
-    nil
-  end
-
-  # hash: update
-  def h_update
-    K_H_UPDATE.update
-    nil
-  end
-
-  # hash: transform_keys!
-  def h_transform_keys_bang
-    K_H_TRANSFORM_KEYS_BANG.transform_keys!
-    nil
-  end
-
-  # hash: transform_values!
-  def h_transform_values_bang
-    K_H_TRANSFORM_VALUES_BANG.transform_values!
-    nil
-  end
-
-  # hash: replace
-  def h_replace
-    K_H_REPLACE.replace
+  # hash: compare_by_identity
+  def h_compare_by_identity
+    K_H_COMPARE_BY_IDENTITY.compare_by_identity
     nil
   end
 
@@ -2257,9 +2757,33 @@ class Konstant
     nil
   end
 
-  # hash: compare_by_identity
-  def h_compare_by_identity
-    K_H_COMPARE_BY_IDENTITY.compare_by_identity
+  # hash: delete
+  def h_delete
+    K_H_DELETE.delete
+    nil
+  end
+
+  # hash: delete_if
+  def h_delete_if
+    K_H_DELETE_IF.delete_if
+    nil
+  end
+
+  # hash: filter!
+  def h_filter_bang
+    K_H_FILTER_BANG.filter!
+    nil
+  end
+
+  # hash: keep_if
+  def h_keep_if
+    K_H_KEEP_IF.keep_if
+    nil
+  end
+
+  # hash: merge!
+  def h_merge_bang
+    K_H_MERGE_BANG.merge!
     nil
   end
 
@@ -2269,39 +2793,57 @@ class Konstant
     nil
   end
 
+  # hash: reject!
+  def h_reject_bang
+    K_H_REJECT_BANG.reject!
+    nil
+  end
+
+  # hash: replace
+  def h_replace
+    K_H_REPLACE.replace
+    nil
+  end
+
+  # hash: select!
+  def h_select_bang
+    K_H_SELECT_BANG.select!
+    nil
+  end
+
+  # hash: shift
+  def h_shift
+    K_H_SHIFT.shift
+    nil
+  end
+
+  # hash: store
+  def h_store
+    K_H_STORE.store
+    nil
+  end
+
+  # hash: transform_keys!
+  def h_transform_keys_bang
+    K_H_TRANSFORM_KEYS_BANG.transform_keys!
+    nil
+  end
+
+  # hash: transform_values!
+  def h_transform_values_bang
+    K_H_TRANSFORM_VALUES_BANG.transform_values!
+    nil
+  end
+
+  # hash: update
+  def h_update
+    K_H_UPDATE.update
+    nil
+  end
+
   # string: <<
   def s_shovel
     K_S_SHOVEL << 1
-    nil
-  end
-
-  # string: concat
-  def s_concat
-    K_S_CONCAT.concat
-    nil
-  end
-
-  # string: insert
-  def s_insert
-    K_S_INSERT.insert
-    nil
-  end
-
-  # string: prepend
-  def s_prepend
-    K_S_PREPEND.prepend
-    nil
-  end
-
-  # string: replace
-  def s_replace
-    K_S_REPLACE.replace
-    nil
-  end
-
-  # string: clear
-  def s_clear
-    K_S_CLEAR.clear
     nil
   end
 
@@ -2311,15 +2853,51 @@ class Konstant
     nil
   end
 
-  # string: slice!
-  def s_slice_bang
-    K_S_SLICE_BANG.slice!
+  # string: append_as_bytes
+  def s_append_as_bytes
+    K_S_APPEND_AS_BYTES.append_as_bytes
     nil
   end
 
-  # string: setbyte
-  def s_setbyte
-    K_S_SETBYTE.setbyte
+  # string: bit_clear
+  def s_bit_clear
+    K_S_BIT_CLEAR.bit_clear
+    nil
+  end
+
+  # string: bit_flip
+  def s_bit_flip
+    K_S_BIT_FLIP.bit_flip
+    nil
+  end
+
+  # string: bit_set
+  def s_bit_set
+    K_S_BIT_SET.bit_set
+    nil
+  end
+
+  # string: bitwise_and!
+  def s_bitwise_and_bang
+    K_S_BITWISE_AND_BANG.bitwise_and!
+    nil
+  end
+
+  # string: bitwise_not!
+  def s_bitwise_not_bang
+    K_S_BITWISE_NOT_BANG.bitwise_not!
+    nil
+  end
+
+  # string: bitwise_or!
+  def s_bitwise_or_bang
+    K_S_BITWISE_OR_BANG.bitwise_or!
+    nil
+  end
+
+  # string: bitwise_xor!
+  def s_bitwise_xor_bang
+    K_S_BITWISE_XOR_BANG.bitwise_xor!
     nil
   end
 
@@ -2329,111 +2907,9 @@ class Konstant
     nil
   end
 
-  # string: append_as_bytes
-  def s_append_as_bytes
-    K_S_APPEND_AS_BYTES.append_as_bytes
-    nil
-  end
-
-  # string: force_encoding
-  def s_force_encoding
-    K_S_FORCE_ENCODING.force_encoding
-    nil
-  end
-
-  # string: sub!
-  def s_sub_bang
-    K_S_SUB_BANG.sub!
-    nil
-  end
-
-  # string: gsub!
-  def s_gsub_bang
-    K_S_GSUB_BANG.gsub!
-    nil
-  end
-
-  # string: tr!
-  def s_tr_bang
-    K_S_TR_BANG.tr!
-    nil
-  end
-
-  # string: tr_s!
-  def s_tr_s_bang
-    K_S_TR_S_BANG.tr_s!
-    nil
-  end
-
-  # string: delete!
-  def s_delete_bang
-    K_S_DELETE_BANG.delete!
-    nil
-  end
-
-  # string: squeeze!
-  def s_squeeze_bang
-    K_S_SQUEEZE_BANG.squeeze!
-    nil
-  end
-
-  # string: succ!
-  def s_succ_bang
-    K_S_SUCC_BANG.succ!
-    nil
-  end
-
-  # string: next!
-  def s_next_bang
-    K_S_NEXT_BANG.next!
-    nil
-  end
-
-  # string: upcase!
-  def s_upcase_bang
-    K_S_UPCASE_BANG.upcase!
-    nil
-  end
-
-  # string: downcase!
-  def s_downcase_bang
-    K_S_DOWNCASE_BANG.downcase!
-    nil
-  end
-
   # string: capitalize!
   def s_capitalize_bang
     K_S_CAPITALIZE_BANG.capitalize!
-    nil
-  end
-
-  # string: swapcase!
-  def s_swapcase_bang
-    K_S_SWAPCASE_BANG.swapcase!
-    nil
-  end
-
-  # string: reverse!
-  def s_reverse_bang
-    K_S_REVERSE_BANG.reverse!
-    nil
-  end
-
-  # string: strip!
-  def s_strip_bang
-    K_S_STRIP_BANG.strip!
-    nil
-  end
-
-  # string: lstrip!
-  def s_lstrip_bang
-    K_S_LSTRIP_BANG.lstrip!
-    nil
-  end
-
-  # string: rstrip!
-  def s_rstrip_bang
-    K_S_RSTRIP_BANG.rstrip!
     nil
   end
 
@@ -2449,6 +2925,24 @@ class Konstant
     nil
   end
 
+  # string: clear
+  def s_clear
+    K_S_CLEAR.clear
+    nil
+  end
+
+  # string: concat
+  def s_concat
+    K_S_CONCAT.concat
+    nil
+  end
+
+  # string: delete!
+  def s_delete_bang
+    K_S_DELETE_BANG.delete!
+    nil
+  end
+
   # string: delete_prefix!
   def s_delete_prefix_bang
     K_S_DELETE_PREFIX_BANG.delete_prefix!
@@ -2461,9 +2955,69 @@ class Konstant
     nil
   end
 
+  # string: downcase!
+  def s_downcase_bang
+    K_S_DOWNCASE_BANG.downcase!
+    nil
+  end
+
   # string: encode!
   def s_encode_bang
     K_S_ENCODE_BANG.encode!
+    nil
+  end
+
+  # string: force_encoding
+  def s_force_encoding
+    K_S_FORCE_ENCODING.force_encoding
+    nil
+  end
+
+  # string: gsub!
+  def s_gsub_bang
+    K_S_GSUB_BANG.gsub!
+    nil
+  end
+
+  # string: insert
+  def s_insert
+    K_S_INSERT.insert
+    nil
+  end
+
+  # string: lstrip!
+  def s_lstrip_bang
+    K_S_LSTRIP_BANG.lstrip!
+    nil
+  end
+
+  # string: next!
+  def s_next_bang
+    K_S_NEXT_BANG.next!
+    nil
+  end
+
+  # string: prepend
+  def s_prepend
+    K_S_PREPEND.prepend
+    nil
+  end
+
+  # string: replace
+  def s_replace
+    K_S_REPLACE.replace
+    nil
+  end
+
+  # string: reverse!
+  def s_reverse_bang
+    K_S_REVERSE_BANG.reverse!
+    nil
+  end
+
+  # string: rstrip!
+  def s_rstrip_bang
+    K_S_RSTRIP_BANG.rstrip!
     nil
   end
 
@@ -2473,16 +3027,190 @@ class Konstant
     nil
   end
 
+  # string: setbyte
+  def s_setbyte
+    K_S_SETBYTE.setbyte
+    nil
+  end
+
+  # string: slice!
+  def s_slice_bang
+    K_S_SLICE_BANG.slice!
+    nil
+  end
+
+  # string: squeeze!
+  def s_squeeze_bang
+    K_S_SQUEEZE_BANG.squeeze!
+    nil
+  end
+
+  # string: strip!
+  def s_strip_bang
+    K_S_STRIP_BANG.strip!
+    nil
+  end
+
+  # string: sub!
+  def s_sub_bang
+    K_S_SUB_BANG.sub!
+    nil
+  end
+
+  # string: succ!
+  def s_succ_bang
+    K_S_SUCC_BANG.succ!
+    nil
+  end
+
+  # string: swapcase!
+  def s_swapcase_bang
+    K_S_SWAPCASE_BANG.swapcase!
+    nil
+  end
+
+  # string: tr!
+  def s_tr_bang
+    K_S_TR_BANG.tr!
+    nil
+  end
+
+  # string: tr_s!
+  def s_tr_s_bang
+    K_S_TR_S_BANG.tr_s!
+    nil
+  end
+
   # string: unicode_normalize!
   def s_unicode_normalize_bang
     K_S_UNICODE_NORMALIZE_BANG.unicode_normalize!
+    nil
+  end
+
+  # string: upcase!
+  def s_upcase_bang
+    K_S_UPCASE_BANG.upcase!
+    nil
+  end
+
+  # set: <<
+  def set_shovel
+    K_SET_SHOVEL << 1
+    nil
+  end
+
+  # set: add
+  def set_add
+    K_SET_ADD.add
+    nil
+  end
+
+  # set: add?
+  def set_add_p
+    K_SET_ADD_P.add?
+    nil
+  end
+
+  # set: clear
+  def set_clear
+    K_SET_CLEAR.clear
+    nil
+  end
+
+  # set: collect!
+  def set_collect_bang
+    K_SET_COLLECT_BANG.collect!
+    nil
+  end
+
+  # set: compare_by_identity
+  def set_compare_by_identity
+    K_SET_COMPARE_BY_IDENTITY.compare_by_identity
+    nil
+  end
+
+  # set: delete
+  def set_delete
+    K_SET_DELETE.delete
+    nil
+  end
+
+  # set: delete?
+  def set_delete_p
+    K_SET_DELETE_P.delete?
+    nil
+  end
+
+  # set: delete_if
+  def set_delete_if
+    K_SET_DELETE_IF.delete_if
+    nil
+  end
+
+  # set: filter!
+  def set_filter_bang
+    K_SET_FILTER_BANG.filter!
+    nil
+  end
+
+  # set: flatten!
+  def set_flatten_bang
+    K_SET_FLATTEN_BANG.flatten!
+    nil
+  end
+
+  # set: keep_if
+  def set_keep_if
+    K_SET_KEEP_IF.keep_if
+    nil
+  end
+
+  # set: map!
+  def set_map_bang
+    K_SET_MAP_BANG.map!
+    nil
+  end
+
+  # set: merge
+  def set_merge
+    K_SET_MERGE.merge
+    nil
+  end
+
+  # set: reject!
+  def set_reject_bang
+    K_SET_REJECT_BANG.reject!
+    nil
+  end
+
+  # set: replace
+  def set_replace
+    K_SET_REPLACE.replace
+    nil
+  end
+
+  # set: reset
+  def set_reset
+    K_SET_RESET.reset
+    nil
+  end
+
+  # set: select!
+  def set_select_bang
+    K_SET_SELECT_BANG.select!
+    nil
+  end
+
+  # set: subtract
+  def set_subtract
+    K_SET_SUBTRACT.subtract
     nil
   end
 end
 
 # --- TYPE-FREE: `[]=` and the attribute writer, on every receiver shape ------
 #
-# `[]=` is a member of all three vendored sets AND of upstream's
+# `[]=` is a member of the array, hash and string sets AND of upstream's
 # `UNIVERSAL_MUTATORS`, so it is claimed on every receiver with no class
 # needed; `slot=` is its twin through `ATTRIBUTE_WRITER`. Eight spellings
 # each: the two plain calls plus the six compound-write node types the

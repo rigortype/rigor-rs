@@ -1,0 +1,1473 @@
+# GENERATED — do not hand-edit. `python3 harness/vendor_effects.py`
+#
+# Every `Rigor::Effects::ObjectEffects` projection of the vendored
+# `object_effects.yml`, resolved by asking the reference's own reader at
+# tag `v0.5.1` (forward-staged while the pin is `v0.4.9`), plus the
+# lowercase row-selector vocabulary the source ratchet reads. Never parsed
+# out of the Ruby source (invariant I12).
+schema: 1
+ruby_version: "4.0.5"
+vocabulary:
+  - "!="
+  - "+"
+  - "+@"
+  - "-"
+  - "<<"
+  - "=="
+  - "[]"
+  - "[]="
+  - "add"
+  - "add?"
+  - "all?"
+  - "any?"
+  - "append"
+  - "append_as_bytes"
+  - "at"
+  - "bit_clear"
+  - "bit_flip"
+  - "bit_set"
+  - "bitwise_and!"
+  - "bitwise_not!"
+  - "bitwise_or!"
+  - "bitwise_xor!"
+  - "bytes"
+  - "bytesplice"
+  - "call"
+  - "capitalize"
+  - "capitalize!"
+  - "chars"
+  - "chomp!"
+  - "chop!"
+  - "chunk"
+  - "chunk_while"
+  - "clamp"
+  - "class"
+  - "class_exec"
+  - "clear"
+  - "clone"
+  - "codepoints"
+  - "collect"
+  - "collect!"
+  - "collect_concat"
+  - "combination"
+  - "compact"
+  - "compact!"
+  - "compare_by_identity"
+  - "concat"
+  - "count"
+  - "deconstruct"
+  - "deconstruct_keys"
+  - "default="
+  - "default_proc="
+  - "define_method"
+  - "define_singleton_method"
+  - "delete"
+  - "delete!"
+  - "delete?"
+  - "delete_at"
+  - "delete_if"
+  - "delete_prefix!"
+  - "delete_suffix!"
+  - "detect"
+  - "dig"
+  - "downcase!"
+  - "downto"
+  - "drop"
+  - "drop_while"
+  - "dup"
+  - "each"
+  - "each_byte"
+  - "each_char"
+  - "each_codepoint"
+  - "each_cons"
+  - "each_entry"
+  - "each_grapheme_cluster"
+  - "each_index"
+  - "each_key"
+  - "each_line"
+  - "each_pair"
+  - "each_slice"
+  - "each_value"
+  - "each_with_index"
+  - "each_with_object"
+  - "eager"
+  - "empty?"
+  - "encode!"
+  - "enum_for"
+  - "eql?"
+  - "equal?"
+  - "except"
+  - "extend"
+  - "fetch"
+  - "fetch_values"
+  - "fill"
+  - "filter"
+  - "filter!"
+  - "filter_map"
+  - "find"
+  - "find_all"
+  - "find_index"
+  - "first"
+  - "flat_map"
+  - "flatten"
+  - "flatten!"
+  - "force"
+  - "force_encoding"
+  - "foreach"
+  - "fork"
+  - "freeze"
+  - "frozen?"
+  - "grapheme_clusters"
+  - "grep"
+  - "grep_v"
+  - "group_by"
+  - "gsub!"
+  - "has_key?"
+  - "has_value?"
+  - "hash"
+  - "include?"
+  - "index"
+  - "inject"
+  - "insert"
+  - "inspect"
+  - "instance_exec"
+  - "instance_of?"
+  - "instance_variable_set"
+  - "is_a?"
+  - "itself"
+  - "join"
+  - "keep_if"
+  - "key"
+  - "key?"
+  - "keys"
+  - "kind_of?"
+  - "last"
+  - "lazy"
+  - "length"
+  - "lines"
+  - "loop"
+  - "lstrip!"
+  - "map"
+  - "map!"
+  - "max"
+  - "max_by"
+  - "member?"
+  - "merge"
+  - "merge!"
+  - "min"
+  - "min_by"
+  - "minmax_by"
+  - "module_exec"
+  - "new"
+  - "next!"
+  - "nil?"
+  - "none?"
+  - "one?"
+  - "partition"
+  - "permutation"
+  - "pop"
+  - "prepend"
+  - "product"
+  - "push"
+  - "reduce"
+  - "rehash"
+  - "reject"
+  - "reject!"
+  - "remove_instance_variable"
+  - "repeated_combination"
+  - "repeated_permutation"
+  - "replace"
+  - "reset"
+  - "respond_to?"
+  - "reverse"
+  - "reverse!"
+  - "reverse_each"
+  - "rfind"
+  - "rindex"
+  - "rotate!"
+  - "rstrip!"
+  - "scan"
+  - "scrub!"
+  - "select"
+  - "select!"
+  - "setbyte"
+  - "shift"
+  - "shuffle!"
+  - "size"
+  - "slice"
+  - "slice!"
+  - "slice_after"
+  - "slice_before"
+  - "slice_when"
+  - "sort"
+  - "sort!"
+  - "sort_by"
+  - "sort_by!"
+  - "split"
+  - "squeeze!"
+  - "start"
+  - "step"
+  - "store"
+  - "strip!"
+  - "sub!"
+  - "subtract"
+  - "succ!"
+  - "sum"
+  - "swapcase!"
+  - "take"
+  - "take_while"
+  - "tally"
+  - "tap"
+  - "then"
+  - "times"
+  - "to_a"
+  - "to_ary"
+  - "to_enum"
+  - "to_h"
+  - "to_hash"
+  - "to_s"
+  - "to_set"
+  - "to_str"
+  - "to_sym"
+  - "tr!"
+  - "tr_s!"
+  - "transform_keys"
+  - "transform_keys!"
+  - "transform_values"
+  - "transform_values!"
+  - "try_convert"
+  - "unicode_normalize"
+  - "unicode_normalize!"
+  - "uniq"
+  - "uniq!"
+  - "unshift"
+  - "upcase!"
+  - "update"
+  - "upto"
+  - "value?"
+  - "values"
+  - "values_at"
+  - "with_index"
+  - "yield_self"
+  - "zip"
+projections:
+  array_mutators:
+    constant: "Rigor::Inference::MutationWidening::ARRAY_MUTATORS"
+    shape: set
+    value:
+      - "<<"
+      - "[]="
+      - "append"
+      - "clear"
+      - "collect!"
+      - "compact!"
+      - "concat"
+      - "delete"
+      - "delete_at"
+      - "delete_if"
+      - "fill"
+      - "filter!"
+      - "flatten!"
+      - "insert"
+      - "keep_if"
+      - "map!"
+      - "pop"
+      - "prepend"
+      - "push"
+      - "reject!"
+      - "replace"
+      - "reverse!"
+      - "rotate!"
+      - "select!"
+      - "shift"
+      - "shuffle!"
+      - "slice!"
+      - "sort!"
+      - "sort_by!"
+      - "uniq!"
+      - "unshift"
+  hash_shape_mutators:
+    constant: "Rigor::Inference::MutationWidening::HASH_MUTATORS"
+    shape: set
+    value:
+      - "[]="
+      - "clear"
+      - "compact!"
+      - "delete"
+      - "delete_if"
+      - "filter!"
+      - "keep_if"
+      - "merge!"
+      - "reject!"
+      - "replace"
+      - "select!"
+      - "shift"
+      - "store"
+      - "transform_keys!"
+      - "transform_values!"
+      - "update"
+  hash_lookup_mutators:
+    constant: "Rigor::Inference::HashLookupMutation::MUTATORS"
+    shape: set
+    value:
+      - "compare_by_identity"
+      - "default="
+      - "default_proc="
+  hash_mutators:
+    constant: "Rigor::Effects::MutationClassifier::HASH_MUTATORS"
+    shape: set
+    value:
+      - "[]="
+      - "clear"
+      - "compact!"
+      - "compare_by_identity"
+      - "default="
+      - "default_proc="
+      - "delete"
+      - "delete_if"
+      - "filter!"
+      - "keep_if"
+      - "merge!"
+      - "rehash"
+      - "reject!"
+      - "replace"
+      - "select!"
+      - "shift"
+      - "store"
+      - "transform_keys!"
+      - "transform_values!"
+      - "update"
+  set_mutators:
+    constant: "Rigor::Inference::SetMutation::MUTATORS"
+    shape: set
+    value:
+      - "<<"
+      - "add"
+      - "add?"
+      - "clear"
+      - "collect!"
+      - "compare_by_identity"
+      - "delete"
+      - "delete?"
+      - "delete_if"
+      - "filter!"
+      - "flatten!"
+      - "keep_if"
+      - "map!"
+      - "merge"
+      - "reject!"
+      - "replace"
+      - "reset"
+      - "select!"
+      - "subtract"
+  string_mutators:
+    constant: "Rigor::Inference::StringMutation::MUTATORS"
+    shape: set
+    value:
+      - "<<"
+      - "[]="
+      - "append_as_bytes"
+      - "bit_clear"
+      - "bit_flip"
+      - "bit_set"
+      - "bitwise_and!"
+      - "bitwise_not!"
+      - "bitwise_or!"
+      - "bitwise_xor!"
+      - "bytesplice"
+      - "capitalize!"
+      - "chomp!"
+      - "chop!"
+      - "clear"
+      - "concat"
+      - "delete!"
+      - "delete_prefix!"
+      - "delete_suffix!"
+      - "downcase!"
+      - "encode!"
+      - "force_encoding"
+      - "gsub!"
+      - "insert"
+      - "lstrip!"
+      - "next!"
+      - "prepend"
+      - "replace"
+      - "reverse!"
+      - "rstrip!"
+      - "scrub!"
+      - "setbyte"
+      - "slice!"
+      - "squeeze!"
+      - "strip!"
+      - "sub!"
+      - "succ!"
+      - "swapcase!"
+      - "tr!"
+      - "tr_s!"
+      - "unicode_normalize!"
+      - "upcase!"
+  string_empty_preserving:
+    constant: "Rigor::Inference::StringMutation::EMPTY_PRESERVING"
+    shape: set
+    value:
+      - "<<"
+      - "append_as_bytes"
+      - "bit_clear"
+      - "bit_flip"
+      - "bit_set"
+      - "bitwise_and!"
+      - "bitwise_not!"
+      - "bitwise_or!"
+      - "bitwise_xor!"
+      - "capitalize!"
+      - "concat"
+      - "downcase!"
+      - "force_encoding"
+      - "insert"
+      - "next!"
+      - "prepend"
+      - "reverse!"
+      - "setbyte"
+      - "squeeze!"
+      - "succ!"
+      - "swapcase!"
+      - "unicode_normalize!"
+      - "upcase!"
+  string_translators:
+    constant: "Rigor::Inference::StringMutation::TRANSLATORS"
+    shape: set
+    value:
+      - "tr!"
+      - "tr_s!"
+  empty_preserving:
+    constant: "Rigor::Inference::RefinementMutation::EMPTY_PRESERVING"
+    shape: by_class_set
+    value:
+      "Array":
+        - "<<"
+        - "append"
+        - "collect!"
+        - "concat"
+        - "insert"
+        - "map!"
+        - "prepend"
+        - "push"
+        - "reverse!"
+        - "rotate!"
+        - "shuffle!"
+        - "sort!"
+        - "sort_by!"
+        - "unshift"
+      "Hash":
+        - "[]="
+        - "merge!"
+        - "store"
+        - "transform_keys!"
+        - "transform_values!"
+        - "update"
+  value_rewriting_mutators:
+    constant: "Rigor::Inference::MutationWidening::VALUE_REWRITING_MUTATORS"
+    shape: set
+    value:
+      - "[]="
+      - "collect!"
+      - "fill"
+      - "flatten!"
+      - "map!"
+      - "merge!"
+      - "replace"
+      - "store"
+      - "transform_values!"
+      - "update"
+  value_preserving:
+    constant: "Rigor::Inference::UnknownStoreWidening::VALUE_PRESERVING"
+    shape: set
+    value:
+      - "clear"
+      - "compact!"
+      - "delete"
+      - "delete_at"
+      - "delete_if"
+      - "filter!"
+      - "keep_if"
+      - "pop"
+      - "reject!"
+      - "reverse!"
+      - "rotate!"
+      - "select!"
+      - "shift"
+      - "shuffle!"
+      - "slice!"
+      - "sort!"
+      - "sort_by!"
+      - "uniq!"
+  nil_removers:
+    constant: "Rigor::Inference::MutationWidening::NIL_REMOVERS"
+    shape: set
+    value:
+      - "clear"
+      - "compact!"
+      - "delete_at"
+      - "delete_if"
+      - "filter!"
+      - "keep_if"
+      - "pop"
+      - "reject!"
+      - "select!"
+      - "shift"
+      - "slice!"
+      - "subtract"
+  argument_removers:
+    constant: "Rigor::Inference::MutationWidening::ARGUMENT_REMOVERS"
+    shape: set
+    value:
+      - "delete"
+      - "delete?"
+  synthesised_removers:
+    constant: "Rigor::Inference::MutationRejoin::SYNTHESISED_REMOVERS"
+    shape: set
+    value:
+      - "clear"
+      - "compact!"
+      - "delete"
+      - "delete?"
+      - "delete_at"
+      - "delete_if"
+      - "filter!"
+      - "keep_if"
+      - "pop"
+      - "reject!"
+      - "select!"
+      - "shift"
+      - "slice!"
+      - "subtract"
+  nil_rejectors:
+    constant: "Rigor::Inference::RemoverNarrowing::NIL_REJECTORS"
+    shape: set
+    value:
+      - "compact!"
+  nil_literal_deleters:
+    constant: "Rigor::Inference::RemoverNarrowing::NIL_LITERAL_DELETERS"
+    shape: set
+    value:
+      - "delete"
+      - "delete?"
+  falsey_keepers:
+    constant: "Rigor::Inference::RemoverNarrowing::FALSEY_KEEPERS"
+    shape: set
+    value:
+      - "delete_if"
+      - "reject!"
+  truthy_keepers:
+    constant: "Rigor::Inference::RemoverNarrowing::TRUTHY_KEEPERS"
+    shape: set
+    value:
+      - "filter!"
+      - "keep_if"
+      - "select!"
+  array_content_adders:
+    constant: "Rigor::Inference::ContentJoin::ARRAY_CONTENT_ADDERS"
+    shape: set
+    value:
+      - "<<"
+      - "[]="
+      - "append"
+      - "concat"
+      - "fill"
+      - "insert"
+      - "prepend"
+      - "push"
+      - "replace"
+      - "unshift"
+  hash_content_adders:
+    constant: "Rigor::Inference::ContentJoin::HASH_CONTENT_ADDERS"
+    shape: set
+    value:
+      - "[]="
+      - "store"
+  set_content_adders:
+    constant: "Rigor::Inference::SetMutation::CONTENT_ADDERS"
+    shape: set
+    value:
+      - "<<"
+      - "add"
+      - "add?"
+      - "merge"
+      - "replace"
+  rewrite_replaced:
+    constant: "Rigor::Inference::RewriteMutation::REPLACED"
+    shape: by_class_indexed
+    value:
+      "Array":
+        "collect!": [0]
+        "flatten!": [0]
+        "map!": [0]
+        "replace": [0]
+      "Hash":
+        "replace": [0, 1]
+        "transform_keys!": [0]
+        "transform_values!": [1]
+      "Set":
+        "collect!": [0]
+        "flatten!": [0]
+        "map!": [0]
+        "replace": [0]
+  rewrite_joined:
+    constant: "Rigor::Inference::RewriteMutation::JOINED"
+    shape: by_class_indexed
+    value:
+      "Array":
+        "fill": [0]
+      "Hash":
+        "merge!": [0, 1]
+        "update": [0, 1]
+  typed_carriers:
+    constant: "Rigor::Inference::RewriteMutation::TYPED_CARRIERS"
+    shape: by_class
+    value:
+      "Array":
+        - "map!"
+        - "collect!"
+        - "flatten!"
+      "Set":
+        - "map!"
+        - "collect!"
+  keepers:
+    constant: "Rigor::Inference::UnmodelledUse::KEEPERS"
+    shape: by_class_set
+    value:
+      "Array":
+        - "<<"
+        - "[]="
+        - "append"
+        - "fill"
+        - "insert"
+        - "prepend"
+        - "push"
+        - "unshift"
+      "Hash":
+        - "[]="
+        - "default="
+        - "default_proc="
+        - "store"
+      "Set":
+        - "<<"
+        - "add"
+        - "add?"
+  object_keepers:
+    constant: "Rigor::Inference::UnmodelledUse::OBJECT_KEEPERS"
+    shape: set
+    value:
+      - "enum_for"
+      - "instance_variable_set"
+      - "to_enum"
+  construction_readers:
+    constant: "Rigor::Inference::ConstructionEscape::READERS"
+    shape: by_class_set
+    value:
+      "Array":
+        - "=="
+        - "[]"
+        - "all?"
+        - "any?"
+        - "compact"
+        - "count"
+        - "dig"
+        - "drop"
+        - "dup"
+        - "empty?"
+        - "fetch"
+        - "first"
+        - "flatten"
+        - "include?"
+        - "join"
+        - "last"
+        - "length"
+        - "max"
+        - "min"
+        - "none?"
+        - "reverse"
+        - "size"
+        - "sort"
+        - "sum"
+        - "take"
+        - "to_h"
+        - "to_set"
+        - "uniq"
+      "Hash":
+        - "=="
+        - "[]"
+        - "any?"
+        - "count"
+        - "dig"
+        - "dup"
+        - "empty?"
+        - "fetch"
+        - "has_key?"
+        - "has_value?"
+        - "include?"
+        - "key?"
+        - "keys"
+        - "length"
+        - "member?"
+        - "size"
+        - "to_a"
+        - "value?"
+        - "values"
+      "Set":
+        - "=="
+        - "any?"
+        - "count"
+        - "dup"
+        - "empty?"
+        - "first"
+        - "include?"
+        - "length"
+        - "member?"
+        - "size"
+        - "to_a"
+  construction_block_readers:
+    constant: "Rigor::Inference::ConstructionEscape::BLOCK_READERS"
+    shape: by_class_set
+    value:
+      "Array":
+        - "filter"
+        - "find_index"
+        - "index"
+        - "map"
+        - "reject"
+        - "select"
+        - "sort_by"
+      "Hash":
+        - "filter"
+        - "map"
+        - "reject"
+        - "select"
+      "Set":
+        - "filter"
+        - "map"
+        - "reject"
+        - "select"
+  construction_iterators:
+    constant: "Rigor::Inference::ConstructionEscape::ITERATORS"
+    shape: by_class_set
+    value:
+      "Array":
+        - "each"
+        - "each_index"
+        - "each_with_index"
+        - "reverse_each"
+      "Hash":
+        - "each"
+        - "each_key"
+        - "each_pair"
+        - "each_value"
+        - "each_with_index"
+      "Set":
+        - "each"
+  self_conversions:
+    constant: "Rigor::Inference::RemoverHolderScan::SELF_CONVERSIONS"
+    shape: array
+    value:
+      - "to_a"
+      - "to_h"
+      - "to_set"
+  key_presence_predicates:
+    constant: "Rigor::Inference::KeyPresenceGuard::PREDICATES"
+    shape: set
+    value:
+      - "has_key?"
+      - "include?"
+      - "key?"
+      - "member?"
+  read_only_receiver_calls:
+    constant: "Rigor::Inference::KeyPresenceGuard::Scan::READ_ONLY_RECEIVER_CALLS"
+    shape: set
+    value:
+      - "!="
+      - "=="
+      - "[]"
+      - "any?"
+      - "clone"
+      - "count"
+      - "dig"
+      - "dup"
+      - "empty?"
+      - "eql?"
+      - "equal?"
+      - "fetch"
+      - "fetch_values"
+      - "frozen?"
+      - "has_key?"
+      - "hash"
+      - "include?"
+      - "inspect"
+      - "instance_of?"
+      - "is_a?"
+      - "key?"
+      - "keys"
+      - "kind_of?"
+      - "length"
+      - "member?"
+      - "nil?"
+      - "none?"
+      - "respond_to?"
+      - "size"
+      - "to_a"
+      - "to_s"
+      - "values"
+      - "values_at"
+  element_readers:
+    constant: "Rigor::Inference::ElementReadWidening::ELEMENT_READERS"
+    shape: set
+    value:
+      - "[]"
+      - "dig"
+      - "first"
+      - "last"
+  element_reads:
+    constant: "Rigor::Inference::AliasMutationFloor::ELEMENT_READS"
+    shape: set
+    value:
+      - "[]"
+      - "dig"
+      - "fetch"
+      - "first"
+      - "last"
+  guardable_lookups:
+    constant: "Rigor::Inference::DefReturnTyper::GUARDABLE_LOOKUPS"
+    shape: array
+    value:
+      - "[]"
+      - "first"
+      - "last"
+      - "dig"
+  element_census_readers:
+    constant: "Rigor::Inference::ScopeIndexer::MutatedElementCensus::READERS"
+    shape: arities
+    value:
+      "[]": "1..1"
+      "at": "1..1"
+      "dig": "1.."
+      "fetch": "1..2"
+      "first": "0..0"
+      "last": "0..0"
+  memo_reads:
+    constant: "Rigor::Effects::MemoShape::READS"
+    shape: set
+    value:
+      - "clone"
+      - "dup"
+      - "freeze"
+      - "frozen?"
+      - "hash"
+      - "inspect"
+      - "itself"
+      - "to_s"
+      - "to_str"
+      - "to_sym"
+  memo_value_readers:
+    constant: "Rigor::Inference::StatementEvaluator::MEMO_VALUE_READERS"
+    shape: set
+    value:
+      - "!="
+      - "=="
+      - "[]"
+      - "[]="
+      - "any?"
+      - "class"
+      - "clone"
+      - "count"
+      - "delete"
+      - "dig"
+      - "dup"
+      - "empty?"
+      - "eql?"
+      - "equal?"
+      - "fetch"
+      - "fetch_values"
+      - "first"
+      - "frozen?"
+      - "has_key?"
+      - "has_value?"
+      - "hash"
+      - "include?"
+      - "inspect"
+      - "instance_of?"
+      - "is_a?"
+      - "join"
+      - "key"
+      - "key?"
+      - "keys"
+      - "kind_of?"
+      - "last"
+      - "length"
+      - "max"
+      - "member?"
+      - "min"
+      - "nil?"
+      - "none?"
+      - "pop"
+      - "respond_to?"
+      - "shift"
+      - "size"
+      - "store"
+      - "sum"
+      - "to_s"
+      - "value?"
+      - "values"
+      - "values_at"
+  pure_self_returners:
+    constant: "Rigor::Inference::MutationWidening::PURE_SELF_RETURNERS"
+    shape: array
+    value:
+      - "freeze"
+      - "dup"
+      - "clone"
+      - "itself"
+  constant_self_returners:
+    constant: "Rigor::Inference::MethodDispatcher::ConstantFolding::CONSTANT_SELF_RETURNERS"
+    shape: set
+    value:
+      - "clone"
+      - "dup"
+      - "freeze"
+      - "itself"
+  receiver_results:
+    constant: "Rigor::Inference::CalleeWriteCensus::RECEIVER_RESULTS"
+    shape: groups
+    value:
+      "always":
+        - "+@"
+        - "capitalize"
+        - "clamp"
+        - "deconstruct"
+        - "deconstruct_keys"
+        - "extend"
+        - "freeze"
+        - "itself"
+        - "tap"
+        - "to_a"
+        - "to_ary"
+        - "to_h"
+        - "to_hash"
+        - "to_s"
+        - "to_set"
+        - "to_str"
+        - "unicode_normalize"
+      "with_block":
+        - "bytes"
+        - "chars"
+        - "codepoints"
+        - "combination"
+        - "each"
+        - "each_byte"
+        - "each_char"
+        - "each_codepoint"
+        - "each_cons"
+        - "each_entry"
+        - "each_grapheme_cluster"
+        - "each_index"
+        - "each_key"
+        - "each_line"
+        - "each_pair"
+        - "each_slice"
+        - "each_value"
+        - "each_with_index"
+        - "grapheme_clusters"
+        - "lines"
+        - "permutation"
+        - "product"
+        - "repeated_combination"
+        - "repeated_permutation"
+        - "reverse_each"
+        - "scan"
+        - "split"
+        - "upto"
+  argument_results:
+    constant: "Rigor::Inference::CalleeWriteCensus::ARGUMENT_RESULTS"
+    shape: indexed
+    value:
+      "Array": [0]
+      "Hash": [0]
+      "String": [0]
+      "clamp": [0, 1]
+      "each_with_object": [0]
+      "fetch": [1]
+      "inject": [0]
+      "reduce": [0]
+      "sum": [0]
+      "tally": [0]
+      "try_convert": [0]
+  identity_results:
+    constant: "Rigor::Inference::CalleeWriteCensus::IDENTITY_RESULTS"
+    shape: set
+    value:
+      - "freeze"
+      - "itself"
+      - "tap"
+  census_receiver_results:
+    constant: "Rigor::Inference::CalleeWriteCensus::CENSUS_RECEIVER_RESULTS"
+    shape: set
+    value:
+      - "freeze"
+      - "itself"
+      - "tap"
+      - "to_a"
+      - "to_h"
+      - "to_s"
+  self_yielders:
+    constant: "Rigor::Inference::CalleeWriteCensus::SELF_YIELDERS"
+    shape: set
+    value:
+      - "tap"
+      - "then"
+      - "yield_self"
+  immediate_block_calls:
+    constant: "Rigor::Inference::RemoverHolderScan::IMMEDIATE_BLOCK_CALLS"
+    shape: set
+    value:
+      - "tap"
+      - "then"
+      - "yield_self"
+  block_returners:
+    constant: "Rigor::Inference::CalleeWriteCensus::BLOCK_RETURNERS"
+    shape: set
+    value:
+      - "then"
+      - "yield_self"
+  memo_first:
+    constant: "Rigor::Inference::CalleeWriteCensus::MEMO_FIRST"
+    shape: set
+    value:
+      - "inject"
+      - "reduce"
+  memo_returners:
+    constant: "Rigor::Inference::CalleeWriteCensus::MEMO_RETURNERS"
+    shape: set
+    value:
+      - "each_with_object"
+      - "inject"
+      - "reduce"
+  slicers:
+    constant: "Rigor::Inference::CalleeWriteCensus::SLICERS"
+    shape: set
+    value:
+      - "each_cons"
+      - "each_slice"
+  argument_copiers:
+    constant: "Rigor::Inference::CalleeWriteCensus::ARGUMENT_COPIERS"
+    shape: set
+    value:
+      - "first"
+      - "last"
+      - "max"
+      - "min"
+  fresh_string_calls:
+    constant: "Rigor::Inference::AliasMutationFloor::ForeignLocals::FRESH_STRING_CALLS"
+    shape: set
+    value:
+      - "+@"
+      - "clone"
+      - "dup"
+  literal_copies:
+    constant: "Rigor::LanguageServer::InlayHintProvider::Collector::COPYING_CALLS"
+    shape: set
+    value:
+      - "+@"
+      - "-@"
+      - "dup"
+  copies:
+    constant: "Rigor::Inference::CensusForeignBlock::COPIES"
+    shape: set
+    value:
+      - "clone"
+      - "dup"
+      - "itself"
+  copying_selectors:
+    constant: "Rigor::Effects::LocalOwnership::COPYING_SELECTORS"
+    shape: set
+    value:
+      - "clone"
+      - "dup"
+  fresh_duplicators:
+    constant: "Rigor::Inference::StatementEvaluator::FRESH_DUPLICATORS"
+    shape: set
+    value:
+      - "clone"
+      - "dup"
+  fresh_copiers:
+    constant: "Rigor::Inference::StatementEvaluator::FRESH_COPIERS"
+    shape: set
+    value:
+      - "+"
+      - "-"
+      - "collect"
+      - "map"
+      - "merge"
+      - "reject"
+      - "select"
+  fresh_operators:
+    constant: "Rigor::Inference::StatementEvaluator::FRESH_OPERATORS"
+    shape: set
+    value:
+      - "+"
+      - "-"
+  census_copiers:
+    constant: "Rigor::Inference::StatementEvaluator::CENSUS_COPIERS"
+    shape: set
+    value:
+      - "collect_concat"
+      - "compact"
+      - "drop"
+      - "except"
+      - "filter"
+      - "filter_map"
+      - "flat_map"
+      - "flatten"
+      - "group_by"
+      - "inspect"
+      - "keys"
+      - "partition"
+      - "reverse"
+      - "slice"
+      - "sort"
+      - "sort_by"
+      - "take"
+      - "transform_keys"
+      - "transform_values"
+      - "uniq"
+      - "values"
+      - "zip"
+  fresh_results:
+    constant: "Rigor::Inference::StatementEvaluator::FRESH_RESULTS"
+    shape: set
+    value:
+      - "+"
+      - "-"
+      - "clone"
+      - "collect"
+      - "dup"
+      - "join"
+      - "map"
+      - "merge"
+      - "reject"
+      - "select"
+  element_exposing_calls:
+    constant: "Rigor::Inference::ReceiverAlias::ELEMENT_EXPOSING_CALLS"
+    shape: set
+    value:
+      - "clone"
+      - "dup"
+      - "each"
+      - "each_with_index"
+      - "map"
+      - "values"
+      - "with_index"
+  object_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::OBJECT_NON_ESCAPING"
+    shape: array
+    value:
+      - "tap"
+      - "then"
+      - "yield_self"
+  enumerable_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::ENUMERABLE_NON_ESCAPING"
+    shape: array
+    value:
+      - "each"
+      - "reverse_each"
+      - "map"
+      - "collect"
+      - "flat_map"
+      - "collect_concat"
+      - "select"
+      - "filter"
+      - "reject"
+      - "filter_map"
+      - "find"
+      - "detect"
+      - "find_index"
+      - "find_all"
+      - "any?"
+      - "all?"
+      - "none?"
+      - "one?"
+      - "count"
+      - "sum"
+      - "inject"
+      - "reduce"
+      - "each_with_index"
+      - "each_with_object"
+      - "min_by"
+      - "max_by"
+      - "sort_by"
+      - "minmax_by"
+      - "partition"
+      - "group_by"
+      - "take_while"
+      - "drop_while"
+      - "zip"
+  lazy_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::LAZY_NON_ESCAPING"
+    shape: array
+    value:
+      - "each"
+      - "reverse_each"
+      - "find"
+      - "detect"
+      - "find_index"
+      - "any?"
+      - "all?"
+      - "none?"
+      - "one?"
+      - "count"
+      - "sum"
+      - "inject"
+      - "reduce"
+      - "each_with_index"
+      - "each_with_object"
+      - "min_by"
+      - "max_by"
+      - "sort_by"
+      - "minmax_by"
+      - "partition"
+      - "group_by"
+      - "zip"
+  array_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::ARRAY_EXTRA"
+    shape: array
+    value:
+      - "each_index"
+      - "rfind"
+      - "index"
+      - "rindex"
+  hash_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::HASH_EXTRA"
+    shape: array
+    value:
+      - "each_pair"
+      - "each_key"
+      - "each_value"
+      - "transform_keys"
+      - "transform_values"
+      - "delete_if"
+      - "keep_if"
+      - "any?"
+      - "all?"
+      - "none?"
+      - "one?"
+  range_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::RANGE_EXTRA"
+    shape: array
+    value:
+      - "step"
+  integer_non_escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::INTEGER_EXTRA"
+    shape: array
+    value:
+      - "times"
+      - "upto"
+      - "downto"
+  io_iteration:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::IO_ITERATION"
+    shape: array
+    value:
+      - "each_line"
+      - "each"
+      - "each_byte"
+      - "each_char"
+      - "each_codepoint"
+  io_singleton_iteration:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::IO_SINGLETON_ITERATION"
+    shape: array
+    value:
+      - "foreach"
+  deferred_enumerators:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::DEFERRED_ENUMERATOR_METHODS"
+    shape: array
+    value:
+      - "chunk"
+      - "chunk_while"
+      - "slice_when"
+      - "slice_before"
+      - "slice_after"
+  escaping:
+    constant: "Rigor::Inference::ClosureEscapeAnalyzer::ESCAPING"
+    shape: by_class
+    value:
+      "Class":
+        - "define_method"
+      "Fiber":
+        - "new"
+      "Module":
+        - "define_method"
+      "Proc":
+        - "new"
+      "Thread":
+        - "new"
+        - "start"
+        - "fork"
+  exactly_once_immediate:
+    constant: "Rigor::Inference::BlockCallTiming::EXACTLY_ONCE_IMMEDIATE"
+    shape: by_class
+    value:
+      "Kernel":
+        - "tap"
+        - "then"
+        - "yield_self"
+  refine_self_iterators:
+    constant: "Rigor::Inference::RefineSelf::CORE_ITERATORS"
+    shape: set
+    value:
+      - "each"
+      - "each_key"
+      - "each_pair"
+      - "each_value"
+      - "each_with_index"
+      - "each_with_object"
+      - "flat_map"
+      - "map"
+      - "reject"
+      - "select"
+      - "times"
+  block_value_discarding:
+    constant: "Rigor::Inference::ExpressionTyper::BLOCK_VALUE_DISCARDING"
+    shape: set
+    value:
+      - "downto"
+      - "each"
+      - "each_byte"
+      - "each_char"
+      - "each_codepoint"
+      - "each_cons"
+      - "each_entry"
+      - "each_index"
+      - "each_key"
+      - "each_line"
+      - "each_pair"
+      - "each_slice"
+      - "each_value"
+      - "each_with_index"
+      - "each_with_object"
+      - "reverse_each"
+      - "step"
+      - "times"
+      - "upto"
+  memo_block_value_dropping:
+    constant: "Rigor::Inference::StatementEvaluator::MEMO_BLOCK_VALUE_DROPPING"
+    shape: set
+    value:
+      - "downto"
+      - "each"
+      - "each_byte"
+      - "each_char"
+      - "each_cons"
+      - "each_entry"
+      - "each_index"
+      - "each_key"
+      - "each_line"
+      - "each_pair"
+      - "each_slice"
+      - "each_value"
+      - "each_with_index"
+      - "loop"
+      - "reverse_each"
+      - "step"
+      - "times"
+      - "upto"
+  opaque_sinks:
+    constant: "Rigor::Inference::StatementEvaluator::OPAQUE_SINKS"
+    shape: set
+    value:
+      - "call"
+      - "class_exec"
+      - "instance_exec"
+      - "module_exec"
+  opaque_arguments:
+    constant: "Rigor::Inference::CalleeWriteCensus::OPAQUE_ARGUMENTS"
+    shape: set
+    value:
+      - "call"
+      - "class_exec"
+      - "instance_exec"
+      - "module_exec"
+  type_preserving_mutators:
+    constant: "Rigor::Inference::MethodDispatcher::SelfSubstitute::TYPE_PRESERVING"
+    shape: set
+    value:
+      - "clear"
+      - "compact!"
+      - "compare_by_identity"
+      - "delete"
+      - "delete?"
+      - "delete_if"
+      - "filter!"
+      - "keep_if"
+      - "rehash"
+      - "reject!"
+      - "reset"
+      - "reverse!"
+      - "rotate!"
+      - "select!"
+      - "shuffle!"
+      - "sort!"
+      - "sort_by!"
+      - "subtract"
+      - "uniq!"
+  element_adders:
+    constant: "Rigor::Inference::MethodDispatcher::SelfSubstitute::ELEMENT_ADDERS"
+    shape: set
+    value:
+      - "<<"
+      - "add"
+      - "add?"
+      - "append"
+      - "prepend"
+      - "push"
+      - "unshift"
+  collection_adders:
+    constant: "Rigor::Inference::MethodDispatcher::SelfSubstitute::COLLECTION_ADDERS"
+    shape: set
+    value:
+      - "concat"
+      - "merge"
+      - "merge!"
+      - "update"
+  array_iterators:
+    constant: "Rigor::Inference::ScopeIndexer::ARRAY_ITERATORS"
+    shape: array
+    value:
+      - "each"
+      - "each_with_index"
+      - "map"
+  hash_iterators:
+    constant: "Rigor::Inference::ScopeIndexer::HASH_ITERATORS"
+    shape: array
+    value:
+      - "each"
+      - "each_pair"
+      - "each_key"
+      - "each_value"
+      - "map"
+  self_keeping_iterators:
+    constant: "Rigor::Inference::ScopeIndexer::MainSelfCalls::SELF_KEEPING_ITERATORS"
+    shape: array
+    value:
+      - "each"
+      - "each_with_index"
+      - "each_with_object"
+      - "map"
+      - "times"
+      - "upto"
+      - "downto"
+      - "tap"
+      - "then"
+      - "loop"
+  receiverless_iterators:
+    constant: "Rigor::Inference::ScopeIndexer::MainSelfCalls::RECEIVERLESS_ITERATORS"
+    shape: array
+    value:
+      - "tap"
+      - "then"
+      - "loop"
