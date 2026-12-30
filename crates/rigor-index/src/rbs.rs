@@ -1384,6 +1384,12 @@ struct ClassEntry {
     /// witness/completion and duplicate-admission paths were built on. It is
     /// not the type carrier.
     attr_methods: HashSet<&'static str>,
+    /// Instance-side member name -> whether EVERY declaration of that name on
+    /// this class entry sits outside the rbs gem's `core/` and `stdlib/` trees
+    /// and outside Rigor's `core_overlay/` (a project, plugin, gem or
+    /// collection signature). Read by the receiver floor's
+    /// `instance_method_declared_outside_core?`.
+    instance_source_outside_core: HashMap<&'static str, bool>,
     /// The SINGLETON twin of [`Self::attr_methods`] (`attr_reader self.x`).
     singleton_attr_methods: HashSet<&'static str>,
     /// Upstream v0.4.2 (#1662): the instance variables this declaration
@@ -1693,6 +1699,15 @@ impl ClassEntry {
     fn is_overloading_only_singleton(&self, name: &str) -> bool {
         self.overloading_declared_singletons.contains(name)
             && !self.original_declared_singletons.contains(name)
+    }
+
+    /// Record one instance-side member declaration's provenance: `true` when
+    /// the declaration sits outside core/stdlib and Rigor's core overlay (a
+    /// project, plugin, gem or collection signature). A name is
+    /// "declared outside core" only when EVERY declaration of it is.
+    fn record_instance_source(&mut self, name: &'static str, outside_core: bool) {
+        let slot = self.instance_source_outside_core.entry(name).or_insert(true);
+        *slot = *slot && outside_core;
     }
 
     /// upstream #2438 — the surface test of `memberless_project_class?`
@@ -2021,6 +2036,12 @@ pub struct CoreData {
     /// the plugin's file stands down (issue #170): both gates ask whether
     /// the plugin or overlay is loaded, not whether its declaration built.
     open_receivers: Vec<&'static str>,
+    /// Issue #3541 — the receiver floor's per-loader cache: class name -> the
+    /// instance method names whose declarations all sit outside core/stdlib
+    /// and the core overlay. Mirrors `ReceiverSurface`'s
+    /// `@receiver_surface_cache`; the ancestor list it caches beside is
+    /// already memoised by `ancestors_memo`.
+    receiver_surface_memo: Mutex<HashMap<&'static str, HashSet<&'static str>>>,
 }
 
 /// A module's completed method surface; `None` for a cyclic or unresolved one
@@ -2179,10 +2200,10 @@ impl CoreData {
             let mut found = Vec::new();
             glob_rbs(dir, &mut found);
             found.sort();
-            let sources: Vec<(Option<conformance::Origin>, &'static str)> = found
+            let sources: Vec<(Option<conformance::Origin>, &'static str, bool)> = found
                 .iter()
                 .filter_map(|f| std::fs::read_to_string(f).ok())
-                .map(|code| (None, intern(&code)))
+                .map(|code| (None, intern(&code), false))
                 .collect();
             ingest_group(&mut builder, sources.into_iter());
             // The supplied core must be closed on its own: every type its
@@ -2201,7 +2222,7 @@ impl CoreData {
                     .iter()
                     .filter(|(n, _)| !is_overlay(n) && !n.starts_with("core/"))
                     .chain(EMBEDDED_RBS.iter().filter(|(n, _)| is_overlay(n)))
-                    .map(|(_, c)| (None, *c)),
+                    .map(|(n, c)| (None, *c, embedded_outside_core(n))),
             );
             if let Some(h) = builder.core_health.as_deref_mut() {
                 h.core_gap = gap;
@@ -2246,7 +2267,7 @@ impl CoreData {
         let mut accepted: HashMap<&'static str, usize> = HashMap::new();
         // All plugin files resolve their names against ONE complete name set
         // (core + every plugin), exactly as the project group does.
-        let mut plugin_sources: Vec<(Option<conformance::Origin>, &'static str)> = Vec::new();
+        let mut plugin_sources: Vec<(Option<conformance::Origin>, &'static str, bool)> = Vec::new();
         for (plugin, ruby_side) in plugins {
             for (name, contents) in plugin.rbs {
                 let declared = declared_arities(contents);
@@ -2266,7 +2287,7 @@ impl CoreData {
                     // their selectors on the reference.
                     if let (true, Some(rbs)) = (*ruby_side, plugin.ruby_tier_rbs) {
                         let key = intern(&format!("plugin:{}:ruby-tier", plugin.id));
-                        plugin_sources.push((Some(conformance::Origin::Plugin(key)), rbs));
+                        plugin_sources.push((Some(conformance::Origin::Plugin(key)), rbs, true));
                     }
                     continue;
                 }
@@ -2274,7 +2295,7 @@ impl CoreData {
                     accepted.entry(q).or_insert(arity);
                 }
                 let key = intern(&format!("plugin:{}:{name}", plugin.id));
-                plugin_sources.push((Some(conformance::Origin::Plugin(key)), *contents));
+                plugin_sources.push((Some(conformance::Origin::Plugin(key)), *contents, true));
             }
         }
         ingest_group(&mut builder, plugin_sources.into_iter());
@@ -2730,6 +2751,7 @@ impl CoreData {
                     .iter()
                     .flat_map(|(p, _)| p.open_receivers.iter().copied())
                     .collect(),
+                receiver_surface_memo: Mutex::new(HashMap::new()),
             };
             if !soft_overloads.is_empty() {
                 data.apply_soft_overload_failures(&soft_overloads, &mut definition_tracking);
@@ -2760,11 +2782,11 @@ impl CoreData {
         // names against the complete env, so a forward reference across
         // files resolves here too (rigor-rs#811). Gather order is ingest
         // order, unchanged: core dir, then the stdlib closure, overlay last.
-        let mut sources: Vec<(Option<conformance::Origin>, &'static str)> = Vec::new();
+        let mut sources: Vec<(Option<conformance::Origin>, &'static str, bool)> = Vec::new();
 
         // 1) The WHOLE core dir (~62 files), not a curated subset — so every
         //    core class + its full ancestor chain is loaded.
-        collect_rbs_sources(dir, &mut sources);
+        collect_rbs_sources(dir, &mut sources, &|_| false);
 
         // 2) The DEFAULT_LIBRARIES stdlib set, rooted at `<core>/../stdlib`,
         //    transitively closed over each lib's `manifest.yaml` deps (the
@@ -2785,7 +2807,7 @@ impl CoreData {
                 if !lib_dir.is_dir() {
                     continue; // ships RBS elsewhere / not in this tree ⇒ skip.
                 }
-                collect_rbs_sources(&lib_dir, &mut sources);
+                collect_rbs_sources(&lib_dir, &mut sources, &|_| false);
                 // Enqueue manifest dependencies (transitive closure).
                 for dep in manifest_deps(&lib_dir.join("manifest.yaml")) {
                     if !loaded.contains(&dep) {
@@ -2802,7 +2824,12 @@ impl CoreData {
         //    `RIGOR_RBS_CORE_DIR` refresh from silently re-opening the
         //    `DidYouMean.formatter` class of false positive.
         if let Some(root) = dir.parent() {
-            collect_rbs_sources(&root.join("overlay"), &mut sources);
+            let overlay = root.join("overlay");
+            collect_rbs_sources(&overlay, &mut sources, &|p| {
+                !p.strip_prefix(&overlay)
+                    .ok()
+                    .is_some_and(|rel| rel.starts_with("core_overlay"))
+            });
         }
 
         ingest_group(builder, sources.into_iter());
@@ -12521,6 +12548,7 @@ impl CoreData {
                     overloading_singletons: Vec::new(),
                     overload_pending: HashMap::new(),
                     overload_only_instance: HashSet::new(),
+                    instance_source_outside_core: HashMap::new(),
                 },
             );
         };
@@ -12769,6 +12797,7 @@ impl CoreData {
             method_memo: Mutex::new(HashMap::new()),
             extended_surface_memo: Mutex::default(),
             open_receivers: Vec::new(),
+            receiver_surface_memo: Mutex::new(HashMap::new()),
         }
     }
 
@@ -12831,6 +12860,84 @@ impl CoreData {
     /// Issue #287: the reconstructed definition-build failure facts.
     pub fn definition_build_facts(&self) -> &DefinitionBuildFacts {
         &self.definition_build_facts
+    }
+
+    /// Issue #3541 — the instance ancestor chain `instance_declaration`
+    /// resolves through (the qualified chain for a project-sig class), with
+    /// the class itself included; empty for an unknown or unbuildable class.
+    pub fn instance_ancestor_names(&self, class_name: &str) -> Vec<&'static str> {
+        let bare = class_name.strip_prefix("::").unwrap_or(class_name);
+        if self.prefers_qualified_return(bare) {
+            let (chain, complete) = self.qualified_ancestors(bare);
+            if complete {
+                chain
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.ancestor_names(bare).unwrap_or_default()
+        }
+    }
+
+    /// Issue #3541 (ADR-135 WD4) — true when `class_name`'s instance method
+    /// `method` is declared WHOLE by signatures outside the rbs gem's
+    /// `core/`/`stdlib/` trees and outside Rigor's `core_overlay/` (a
+    /// project, plugin, gem or collection signature). False for a method the
+    /// class does not answer. Mirrors `RbsLoader::ReceiverSurface`.
+    pub fn instance_method_declared_outside_core(&self, class_name: &str, method: &str) -> bool {
+        let bare = class_name.strip_prefix("::").unwrap_or(class_name);
+        if let Some(kept) = self.receiver_surface_memo.lock().unwrap().get(bare) {
+            return kept.contains(method);
+        }
+        let built = self.build_outside_core_methods(bare);
+        let contains = built.contains(method);
+        self.receiver_surface_memo
+            .lock()
+            .unwrap()
+            .insert(intern(bare), built);
+        contains
+    }
+
+    fn build_outside_core_methods(&self, class_name: &str) -> HashSet<&'static str> {
+        let mut names = HashSet::new();
+        // Resolve through the same chain/table pair as `instance_declaration`:
+        // a project-sig class uses the qualified table, a core class the
+        // short-key table.
+        let (chain, complete, table) = if self.prefers_qualified_return(class_name) {
+            let (chain, complete) = self.qualified_ancestors(class_name);
+            (chain, complete, &self.qualified)
+        } else {
+            let (chain, complete) = self.ancestors(class_name);
+            (chain, complete, &self.classes)
+        };
+        if !complete {
+            return names;
+        }
+        // MRO-first: the FIRST ancestor declaring a name is the effective
+        // definition owner (as `instance_declaration` resolves it). Its
+        // declaration-source attribution decides whether the method counts as
+        // declared outside core.
+        let mut resolved: HashSet<&'static str> = HashSet::new();
+        for anc in chain {
+            let Some(entry) = table.get(anc) else {
+                continue;
+            };
+            for name in entry
+                .methods
+                .keys()
+                .chain(entry.aliases.keys())
+                .chain(entry.attr_methods.iter())
+                .copied()
+            {
+                if !resolved.insert(name) {
+                    continue;
+                }
+                if entry.instance_source_outside_core.get(&name).copied() == Some(true) {
+                    names.insert(name);
+                }
+            }
+        }
+        names
     }
 
     /// How many distinct classes the loaded RBS surface registered. A coarse
@@ -13141,6 +13248,11 @@ struct Builder {
     /// Which load phase the members being ingested belong to — the
     /// duplicate-member and plugin stand-down bookkeeping below keys on it.
     member_phase: MemberPhase,
+    /// Issue #3541 — whether the source currently being ingested sits OUTSIDE
+    /// the rbs gem's `core/` and `stdlib/` trees and outside Rigor's
+    /// `core_overlay/` (a project, plugin, gem or collection signature). Stamped
+    /// onto each instance member's declaration provenance.
+    decl_source_outside_core: bool,
     /// Upstream v0.4.7 (#2424): the `(class, method, singleton?)` keys the
     /// project's own `signature_paths:` files declare. A bundled plugin's
     /// member with one of these keys STANDS DOWN (is not ingested): the
@@ -16307,6 +16419,7 @@ impl Builder {
         }
 
         let mut record = |method: &'static str, writer_half: bool| {
+            entry.record_instance_source(method, b.decl_source_outside_core);
             entry.original_declared_methods.insert(method);
             entry.attr_methods.insert(method);
             if ret_void && !entry.methods.contains_key(method) {
@@ -16522,6 +16635,7 @@ impl Builder {
                         MethodDefinitionKind::Instance
                             | MethodDefinitionKind::SingletonInstance
                     ) {
+                        entry.record_instance_source(mname, self.decl_source_outside_core);
                         // rigor-rs#482: an overloading reopen's flat slot goes
                         // aside (`overloading_methods`) and is COMBINED with the
                         // original's at the merge; its block / tuple returns
@@ -16961,6 +17075,7 @@ impl Builder {
                     }
                     match a.kind() {
                         AliasKind::Instance => {
+                            entry.record_instance_source(new_name, self.decl_source_outside_core);
                             entry.original_declared_methods.insert(new_name);
                             entry.aliases.entry(new_name).or_insert(old_name);
                         }
@@ -17165,6 +17280,9 @@ impl Builder {
         // Attribute members are pure existence, so a reopen simply unions them.
         slot.attr_methods.extend(entry.attr_methods);
         slot.singleton_attr_methods.extend(entry.singleton_attr_methods);
+        for (k, v) in entry.instance_source_outside_core {
+            *slot.instance_source_outside_core.entry(k).or_insert(true) &= v;
+        }
         for (ivar, ty) in entry.ivar_types {
             slot.ivar_types.entry(ivar).or_insert(ty);
         }
@@ -17403,6 +17521,9 @@ impl Builder {
         // Attribute members are pure existence, so a reopen simply unions them.
         slot.attr_methods.extend(entry.attr_methods);
         slot.singleton_attr_methods.extend(entry.singleton_attr_methods);
+        for (k, v) in entry.instance_source_outside_core {
+            *slot.instance_source_outside_core.entry(k).or_insert(true) &= v;
+        }
         for (ivar, ty) in entry.ivar_types {
             slot.ivar_types.entry(ivar).or_insert(ty);
         }
@@ -17750,7 +17871,8 @@ impl Builder {
 /// only their file (ADR-0016); the parse itself happens in [`ingest_group`].
 fn collect_rbs_sources(
     dir: &std::path::Path,
-    sources: &mut Vec<(Option<conformance::Origin>, &'static str)>,
+    sources: &mut Vec<(Option<conformance::Origin>, &'static str, bool)>,
+    outside_core: &dyn Fn(&std::path::Path) -> bool,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -17758,10 +17880,10 @@ fn collect_rbs_sources(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_rbs_sources(&path, sources);
+            collect_rbs_sources(&path, sources, outside_core);
         } else if path.extension().is_some_and(|e| e == "rbs") {
             if let Ok(code) = std::fs::read_to_string(&path) {
-                sources.push((None, intern(&code)));
+                sources.push((None, intern(&code), outside_core(&path)));
             }
         }
     }
@@ -18003,6 +18125,7 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
             conformance::Phase::Project => conformance::Origin::Project(key),
         };
         builder.conformance.set_origin(Some(origin));
+        builder.decl_source_outside_core = true;
         let walked = builder.conformance.walks();
         // `RunStats.partition_classes`: `File.absolute_path(file)` starts
         // with `File.absolute_path(path) + "/"` for some loaded signature
@@ -18020,6 +18143,7 @@ fn ingest_project_dirs(builder: &mut Builder, sig_dirs: &[PathBuf], collection_d
             builder.conformance.block();
         }
         builder.ingest_sig(code, &sig, Some(&ctx));
+        builder.decl_source_outside_core = false;
         if let Some(before) = unattributed {
             let new: Vec<&'static str> =
                 builder.qualified.keys().copied().filter(|k| !before.contains(k)).collect();
@@ -19073,20 +19197,26 @@ fn expand_path(path: &std::path::Path) -> std::path::PathBuf {
 /// both passes exactly as before.
 fn ingest_group(
     builder: &mut Builder,
-    sources: impl Iterator<Item = (Option<conformance::Origin>, &'static str)>,
+    sources: impl Iterator<Item = (Option<conformance::Origin>, &'static str, bool)>,
 ) {
-    let mut parsed: Vec<(Option<conformance::Origin>, &'static str, SignatureNode<'static>)> =
-        Vec::new();
-    for (origin, code) in sources {
+    let mut parsed: Vec<(
+        Option<conformance::Origin>,
+        &'static str,
+        bool,
+        SignatureNode<'static>,
+    )> = Vec::new();
+    for (origin, code, outside_core) in sources {
         if let Ok(sig) = parse(code) {
             collect_decl_names_inner(sig.declarations().iter(), &[], builder);
-            parsed.push((origin, code, sig));
+            parsed.push((origin, code, outside_core, sig));
         }
     }
-    for (origin, code, sig) in parsed {
+    for (origin, code, outside_core, sig) in parsed {
         builder.conformance.set_origin(origin);
+        builder.decl_source_outside_core = outside_core;
         builder.ingest_sig(code, &sig, None);
     }
+    builder.decl_source_outside_core = false;
     builder.conformance.set_origin(None);
 }
 
@@ -19111,7 +19241,7 @@ fn ingest_embedded(builder: &mut Builder) {
             .iter()
             .filter(|(n, _)| !is_overlay(n))
             .chain(EMBEDDED_RBS.iter().filter(|(n, _)| is_overlay(n)))
-            .map(|(_, c)| (None, *c)),
+            .map(|(n, c)| (None, *c, embedded_outside_core(n))),
     );
 }
 
@@ -19119,6 +19249,17 @@ fn ingest_embedded(builder: &mut Builder) {
 /// (`vendor/rbs/overlay/…`) rather than the upstream rbs gem's `core`/`stdlib`.
 fn is_overlay(rel_path: &str) -> bool {
     rel_path.starts_with("overlay/")
+}
+
+/// Issue #3541 — whether an embedded RBS entry sits outside the rbs gem's
+/// `core/`/`stdlib/` trees and outside Rigor's `core_overlay/` (the reference's
+/// `declared_outside_core_stdlib?` minus `core_overlay_method?`). The overlay's
+/// `vendored_gem_sigs/` and `rbs_shims/` are gem signatures, so they count as
+/// outside core; `core_overlay/` is core by another route.
+fn embedded_outside_core(rel_path: &str) -> bool {
+    !(rel_path.starts_with("core/")
+        || rel_path.starts_with("stdlib/")
+        || rel_path.starts_with("overlay/core_overlay/"))
 }
 
 /// Parse the `dependencies:` list out of an RBS stdlib `manifest.yaml`, returning

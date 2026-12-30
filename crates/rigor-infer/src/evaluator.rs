@@ -1515,6 +1515,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut current = scope.clone();
         for &stmt in body {
             let (ty, post) = self.evaluate(stmt, &current);
+            // ADR-135 S3 (#3541, #3578) — the unmodelled uses the statement
+            // holds where no post-call effect runs.
+            let post =
+                self.typer
+                    .unmodelled_after_statement(self.ast, self.interner, stmt, &post);
             if !self.raise_frames.is_empty() {
                 let frames = self.raise_frames.clone();
                 exception_flow::record_raise_points(&frames, stmt, &post);
@@ -3669,7 +3674,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 }
                 scope
             }
-            MultiTarget::Ivar { .. } | MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {
+            MultiTarget::Ivar { .. }
+            | MultiTarget::Index { .. }
+            | MultiTarget::Ignored { .. }
+            | MultiTarget::CallTarget { .. } => {
                 self.defer(node, DeferredKind::NonLocalWrites);
                 scope
             }
@@ -5578,6 +5586,12 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // would outlive the mutation (the consumer walk serves this path,
         // `eval_default` keeps the non-shadow walk in step).
         self.widen_mutated_slot(node, &mut post_scope);
+
+        // ADR-135 S3 (#3541, #3578) — a receiver call nothing models, and
+        // frame access.
+        post_scope = self
+            .typer
+            .unmodelled_floor(self.ast, self.interner, node, &post_scope);
 
         // `rebind_statement_specials` (statement_evaluator.rb:4903), the
         // frame-local specials' half: the match globals forgotten when the

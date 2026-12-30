@@ -3895,7 +3895,8 @@ fn multi_target_alias_links(
             }
             rigor_parse::MultiTarget::Ivar { .. }
             | rigor_parse::MultiTarget::Index { .. }
-            | rigor_parse::MultiTarget::Ignored { .. } => {}
+            | rigor_parse::MultiTarget::Ignored { .. }
+            | rigor_parse::MultiTarget::CallTarget { .. } => {}
         }
     }
 }

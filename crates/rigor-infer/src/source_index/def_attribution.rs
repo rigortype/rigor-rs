@@ -876,6 +876,45 @@ fn file_call_methods(
             }
         }
     }
+    // Issue #3541 — upstream #3653 `record_sent_constant_define_method`:
+    // `Other.send(:define_method, :x) { }` is `Other.define_method(:x) { }`
+    // under a literal send, and records `Other#x` the same way. Only a
+    // constant receiver records; the `self` form is handled below.
+    if matches!(method, "send" | "__send__" | "public_send")
+        && args.len() > 1
+        && args
+            .first()
+            .and_then(|&a| literal_method_name(ast, a))
+            .as_deref()
+            == Some("define_method")
+    {
+        if let (
+            Some(Node::ConstantRead {
+                name,
+                dynamic_base: false,
+                rooted,
+                ..
+            }),
+            Some(nm),
+        ) = (
+            receiver.map(|r| ast.get(r)),
+            args.get(1).and_then(|&a| literal_method_name(ast, a)),
+        ) {
+            let raw = name.strip_prefix("::").unwrap_or(name);
+            if !raw.is_empty() {
+                let mut keys = vec![raw.to_string()];
+                if !*rooted {
+                    for i in 1..=cx.lexical.len() {
+                        keys.push(format!("{}::{raw}", cx.lexical[..i].join("::")));
+                    }
+                }
+                for key in keys {
+                    tables.macro_methods.entry(key.clone()).or_default().insert(nm.clone());
+                    tables.file_methods.entry(key).or_default().insert(nm.clone());
+                }
+            }
+        }
+    }
     let owner: &[String] = match &cx.owner {
         Some(o) if o.is_empty() => return,
         Some(o) => o,

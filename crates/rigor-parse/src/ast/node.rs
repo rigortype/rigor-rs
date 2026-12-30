@@ -608,6 +608,13 @@ pub enum Node {
         /// singleton) from `class << <expr>` (a singleton nothing names),
         /// mirroring the reference's `singleton_class_prefix` (fb781023).
         singleton_operand: Option<NodeId>,
+        /// For a receiver-bearing `def recv.name` (Prism `DefNode#receiver`),
+        /// the lowered receiver expression — `None` for a plain `def`, a
+        /// `def self.name` and a `class << expr` body. The receiver was
+        /// already lowered into the arena (so dead-assignment sees its reads);
+        /// this links it for walks that need the expression itself
+        /// (`UnmodelledUse.per_object_definition_floor`).
+        receiver_expr: Option<NodeId>,
         body: Vec<NodeId>,
         span: Span,
     },
@@ -887,6 +894,13 @@ pub enum Node {
         /// The lowered key nodes of every `AssocNode` (a hash key is data, not
         /// a `:refine` method-name literal — rigor-rs#1346).
         assoc_keys: Vec<NodeId>,
+        /// `true` for a bare keyword-argument hash (Prism `KeywordHashNode`),
+        /// `false` for a braced `HashNode`. The lowering shares one node shape;
+        /// `UnmodelledUse.binding_argument?` needs the distinction.
+        keyword: bool,
+        /// The lowered VALUE nodes of every `AssocNode` in a keyword hash (in
+        /// source order; empty for a braced literal).
+        keyword_values: Vec<NodeId>,
         span: Span,
     },
     /// A range (`a..b` / `a...b`). Both bounds (when present) lowered and

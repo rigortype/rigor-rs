@@ -274,6 +274,8 @@ impl<'src> Builder<'src> {
                 all_assoc,
                 dup_keys,
                 assoc_keys,
+                keyword: false,
+                keyword_values: Vec::new(),
                 span: span_of(&hash.location()),
             });
         }
@@ -308,6 +310,7 @@ impl<'src> Builder<'src> {
             let dup_keys = self.hash_keys_of(&khash.elements());
             let mut elements = Vec::new();
             let mut assoc_keys = Vec::new();
+            let mut keyword_values = Vec::new();
             // Keyword arguments are `type_of` operands too (rigor-rs#343) —
             // gated per element on `OperandEffects.any?` (rigor-rs#361).
             self.typed_depth += 1;
@@ -316,7 +319,9 @@ impl<'src> Builder<'src> {
                     let key = self.lower_typed_operand(&assoc.key());
                     assoc_keys.push(key);
                     elements.push(key);
-                    elements.push(self.lower_typed_operand(&assoc.value()));
+                    let value = self.lower_typed_operand(&assoc.value());
+                    keyword_values.push(value);
+                    elements.push(value);
                 } else {
                     elements.push(self.lower_typed_operand(&el));
                 }
@@ -329,6 +334,8 @@ impl<'src> Builder<'src> {
                 all_assoc: false,
                 dup_keys,
                 assoc_keys,
+                keyword: true,
+                keyword_values,
                 span: span_of(&khash.location()),
             });
         }

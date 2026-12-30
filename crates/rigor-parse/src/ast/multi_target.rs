@@ -78,11 +78,20 @@ pub enum MultiTarget {
         span: Span,
         key: Option<IndexTargetKey>,
     },
-    /// A target with no observable local binding (ivar / constant / call /
+    /// A target with no observable local binding (ivar / constant /
     /// const-path target, an implicit rest `a, = …`, an anonymous `*`).
     /// `last_line` / `match_data`: the target is the `$_` / `$~` global
     /// (`LastLine::WRITES`, `MatchRebinding::GLOBAL_WRITES`).
     Ignored { span: Span, last_line: bool, match_data: bool },
+    /// A `CallTargetNode` attribute write (`a.zz, b = 1, 2`): the setter
+    /// call `zz=` on `receiver`. `receiver` keeps the bare local read's name
+    /// and Prism depth when the receiver is one (the receiver expression is
+    /// also lowered into the owner's `target_exprs` for structural walks).
+    CallTarget {
+        receiver: Option<(String, u32)>,
+        method: String,
+        span: Span,
+    },
 }
 
 impl MultiTarget {
@@ -91,7 +100,9 @@ impl MultiTarget {
         match self {
             MultiTarget::Local { name_span, .. } | MultiTarget::Ivar { name_span, .. } => *name_span,
             MultiTarget::Nested(t) => t.span,
-            MultiTarget::Index { span, .. } | MultiTarget::Ignored { span, .. } => *span,
+            MultiTarget::Index { span, .. }
+            | MultiTarget::Ignored { span, .. }
+            | MultiTarget::CallTarget { span, .. } => *span,
         }
     }
 
@@ -120,7 +131,10 @@ impl MultiTarget {
         match self {
             MultiTarget::Local { name, name_span } => out.push((name.clone(), *name_span)),
             MultiTarget::Nested(t) => t.collect_bound_names(out),
-            MultiTarget::Ivar { .. } | MultiTarget::Index { .. } | MultiTarget::Ignored { .. } => {}
+            MultiTarget::Ivar { .. }
+            | MultiTarget::Index { .. }
+            | MultiTarget::Ignored { .. }
+            | MultiTarget::CallTarget { .. } => {}
         }
     }
 
@@ -143,7 +157,10 @@ impl MultiTarget {
                 out.extend(receivers.iter().map(|r| (r.clone(), *span, key.clone())));
             }
             MultiTarget::Nested(t) => t.collect_index_writes(out),
-            MultiTarget::Local { .. } | MultiTarget::Ivar { .. } | MultiTarget::Ignored { .. } => {}
+            MultiTarget::Local { .. }
+            | MultiTarget::Ivar { .. }
+            | MultiTarget::Ignored { .. }
+            | MultiTarget::CallTarget { .. } => {}
         }
     }
 }
@@ -201,7 +218,9 @@ impl MultiTargets {
     /// them as writes outside its local environment.
     pub fn has_unmodeled_target(&self) -> bool {
         let slot = |t: &MultiTarget| match t {
-            MultiTarget::Ignored { .. } | MultiTarget::Ivar { .. } => true,
+            MultiTarget::Ignored { .. }
+            | MultiTarget::Ivar { .. }
+            | MultiTarget::CallTarget { .. } => true,
             MultiTarget::Nested(n) => n.has_unmodeled_target(),
             MultiTarget::Local { .. } | MultiTarget::Index { .. } => false,
         };
@@ -351,6 +370,25 @@ fn lower_multi_target<'pr>(
             receivers: mutated_variable_reads(&t.receiver(), 0),
             span: span_of(&t.location()),
             key: index_target_key(&t),
+        };
+    }
+    if let Some(t) = node.as_call_target_node() {
+        recovered.extend(collect_recoverable_children(
+            node,
+            ScopeMarks {
+                blocked: true,
+                iterative,
+                ..ScopeMarks::default()
+            },
+        ));
+        let receiver = t
+            .receiver()
+            .as_local_variable_read_node()
+            .map(|lv| (constant_string(lv.name().as_slice()), lv.depth()));
+        return MultiTarget::CallTarget {
+            receiver,
+            method: constant_string(t.name().as_slice()),
+            span: span_of(&t.location()),
         };
     }
     // A non-local target can still EMBED expressions that READ locals or CALL
