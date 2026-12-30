@@ -508,6 +508,7 @@ def render_rust(payload, object_effects_sha, projections_sha):
             lines.append("];")
         elif kind == "by_class_indexed":
             entries = value["entries"]
+            lines.append("#[allow(clippy::type_complexity)]")
             lines.append(
                 f"pub const {const_name}: &[(&str, &[(&str, &[usize])])] = &["
             )

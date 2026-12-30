@@ -131,7 +131,7 @@ assertions below, and a drift against the source fails
   absent/unconsumed ones), `SELECTOR_VOCABULARY`, `PROJECTION_NAMES`,
   `PROJECTION_CONSTANTS`, digests, and the derived unions `SHAPE_MUTATORS` (72)
   and `CONTENT_ADDERS` (11). `sha256`
-  `1aa7000c8cbeb857d1092371e978c70bde1bec18a27c6d83990897a81653173e`.
+  `e227b5ec49b13bbbcb9fccd9637cf36d3d5543a4c82f0b522c1d76fb31798caa`.
   `--check` compares its bytes too, so a hand-edit fails.
 
 ### `mutators.yml` — the by-reference mutator sets (GENERATED)

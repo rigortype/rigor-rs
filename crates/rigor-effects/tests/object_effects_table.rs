@@ -534,6 +534,7 @@ fn render_generated_rust(table: &Value, projections: &Value) -> String {
                 lines.push("];".into());
             }
             "by_class_indexed" => {
+                lines.push("#[allow(clippy::type_complexity)]".into());
                 lines.push(format!(
                     "pub const {const_name}: &[(&str, &[(&str, &[usize])])] = &["
                 ));

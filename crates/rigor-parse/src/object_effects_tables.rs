@@ -783,6 +783,7 @@ pub const SET_CONTENT_ADDERS: &[&str] = &[
 ];
 
 /// `rewrite_replaced` — `Rigor::Inference::RewriteMutation::REPLACED` (by_class_indexed).
+#[allow(clippy::type_complexity)]
 pub const REWRITE_REPLACED: &[(&str, &[(&str, &[usize])])] = &[
     ("Array", &[
         ("collect!", &[0]),
@@ -804,6 +805,7 @@ pub const REWRITE_REPLACED: &[(&str, &[(&str, &[usize])])] = &[
 ];
 
 /// `rewrite_joined` — `Rigor::Inference::RewriteMutation::JOINED` (by_class_indexed).
+#[allow(clippy::type_complexity)]
 pub const REWRITE_JOINED: &[(&str, &[(&str, &[usize])])] = &[
     ("Array", &[
         ("fill", &[0]),
