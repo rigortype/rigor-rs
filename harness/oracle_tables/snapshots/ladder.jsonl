@@ -1,8 +1,12 @@
-{"kind":"call_ladder","defined":false}
-{"kind":"tier_array","name":"PRECISE_TIERS_HEAD","defined":true,"length":3}
-{"index":0,"entry":"Rigor::Inference::MethodDispatcher::ConstantFolding","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
-{"index":1,"entry":"Rigor::Inference::MethodDispatcher::LiteralStringFolding","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
-{"index":2,"entry":"Rigor::Inference::MethodDispatcher::ShapeDispatch","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
+{"kind":"call_ladder","defined":true}
+{"kind":"call_ladder_const","name":"ENTRIES","defined":false}
+{"kind":"call_ladder_const","name":"RUNGS","defined":false}
+{"kind":"call_ladder_const","name":"EXCEPTIONS","defined":false}
+{"kind":"tier_array","name":"PRECISE_TIERS_HEAD","defined":true,"length":4}
+{"index":0,"entry":"Rigor::Inference::MethodDispatcher::MetaIntrospection","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
+{"index":1,"entry":"Rigor::Inference::MethodDispatcher::ConstantFolding","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
+{"index":2,"entry":"Rigor::Inference::MethodDispatcher::LiteralStringFolding","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
+{"index":3,"entry":"Rigor::Inference::MethodDispatcher::ShapeDispatch","kind":"tier_array_entry","array":"PRECISE_TIERS_HEAD"}
 {"kind":"tier_array","name":"STDLIB_SINGLETON_FOLDERS","defined":true,"length":11}
 {"index":0,"key":"File","entry":"Rigor::Inference::MethodDispatcher::FileFolding","kind":"tier_array_entry","array":"STDLIB_SINGLETON_FOLDERS"}
 {"index":1,"key":"Shellwords","entry":"Rigor::Inference::MethodDispatcher::ShellwordsFolding","kind":"tier_array_entry","array":"STDLIB_SINGLETON_FOLDERS"}
