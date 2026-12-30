@@ -9,7 +9,7 @@
 
 use super::*;
 use rigor_index::CoreIndex;
-use rigor_parse::{lower, parse};
+use rigor_parse::{lower, parse_bounded};
 use rigor_types::Interner;
 
 fn line_col(src: &[u8], offset: usize) -> (usize, usize) {
@@ -47,7 +47,7 @@ fn run_single(label: &str, src: &[u8]) -> (i32, Vec<Row>) {
     std::fs::create_dir_all(&dir).expect("temp project dir");
     std::fs::write(dir.join("a.rb"), src).expect("write source");
     let index = CoreIndex::new();
-    let ast = lower(&parse(src));
+    let ast = lower(&parse_bounded(src).expect("test source within depth bound"));
     let source = rigor_infer::SourceIndex::build_project(&[&ast], &index);
     let mut interner = Interner::new();
     let diags = analyze_with_source(&ast, &mut interner, &index, &source);
