@@ -63,6 +63,46 @@ fn const_mutation_census_records_the_three_mutating_shapes() {
 }
 
 #[test]
+fn const_mutation_census_records_element_steps() {
+    use super::element_mutation::ConstElementStep as S;
+    let steps = |src: &str| -> Option<Vec<ConstElementStep>> {
+        let ast = lower(&crate::parse(src.as_bytes()));
+        let m = ast
+            .const_mutations()
+            .iter()
+            .find(|m| m.method.as_deref().is_none_or(crate::mutators::is_shape_mutator))?
+            .clone();
+        Some(m.element_steps.unwrap_or_default())
+    };
+    assert_eq!(steps("S[0] << \"b\"\n"), Some(vec![S::Index(0)]));
+    assert_eq!(steps("W[0][0] = 2\n"), Some(vec![S::Index(0)]));
+    assert_eq!(steps("W[0][0] << 2\n"), Some(vec![S::Index(0), S::Index(0)]));
+    assert_eq!(steps("H[:a] << \"y\"\n"), Some(vec![S::Sym("a".into())]));
+    assert_eq!(steps("H[\"a\"] << \"y\"\n"), Some(vec![S::Str("a".into())]));
+    assert_eq!(steps("H.fetch(:a).upcase!\n"), Some(vec![S::Sym("a".into())]));
+    assert_eq!(steps("H.fetch(:a, nil).upcase!\n"), Some(vec![S::Sym("a".into())]));
+    assert_eq!(steps("H.dig(:a, 0) << 1\n"), Some(vec![S::Sym("a".into()), S::Index(0)]));
+    assert_eq!(steps("S.first << \"b\"\n"), Some(vec![S::First]));
+    assert_eq!(steps("S.last << \"b\"\n"), Some(vec![S::Last]));
+    assert_eq!(steps("S.at(0) << \"b\"\n"), Some(vec![S::Index(0)]));
+    assert_eq!(steps("S[-1] << \"b\"\n"), Some(vec![S::Index(-1)]));
+    assert_eq!(steps("S[k] << \"b\"\n"), Some(vec![S::All]));
+    assert_eq!(
+        steps("S[100000000000000000000] << \"b\"\n"),
+        Some(vec![S::BigInt("100000000000000000000".into())])
+    );
+    assert_eq!(steps("(S[0]) << \"b\"\n"), Some(vec![S::Index(0)]));
+    // Not element paths: wrong arity, unknown reader, a receiver that is not
+    // a constant after the chain, and a whole-name mutation.
+    assert!(steps("S[0, 1] << \"b\"\n").is_none());
+    assert!(steps("S.first(1) << \"b\"\n").is_none());
+    assert!(steps("S.dig << \"b\"\n").is_none());
+    assert!(steps("S.fetch(1, 2, 3) << \"b\"\n").is_none());
+    assert!(steps("S[0].foo << \"b\"\n").is_none());
+    assert_eq!(steps("S << \"b\"\n"), Some(Vec::new()));
+}
+
+#[test]
 fn const_mutation_census_tracks_only_the_lexical_prefix() {
     // Scope-INSENSITIVE below the class/module level: a method body, a block
     // and the top level all record the same prefix.

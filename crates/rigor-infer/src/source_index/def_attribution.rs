@@ -189,6 +189,11 @@ pub(crate) struct DefTables {
     pub(crate) file_methods: HashMap<String, HashSet<String>>,
     pub(crate) file_toplevel: HashSet<String>,
     pub(crate) singleton_methods: HashMap<String, HashSet<String>>,
+    /// Named `module_function :m` copies the reference writes only to its
+    /// singleton def-node table (`record_module_function_names`), never to
+    /// `discovered_methods`. Consulted by the project-sidecar suppression
+    /// (`project_sidecar_owns_method?`, rigor-rs#735 / #186).
+    pub(crate) module_function_singletons: HashMap<String, HashSet<String>>,
     pub(crate) def_sites: HashMap<String, HashMap<String, Vec<(usize, usize)>>>,
     pub(crate) pending_aliases: Vec<(String, String, String, usize)>,
 }
@@ -326,6 +331,9 @@ pub(crate) fn walk_defs(
                 return;
             }
             let inner = decl_body_cx(cx, name, *rooted, *self_anchored);
+            let statements =
+                body_direct_statements(ast, body, ast.get(node).span().0);
+            file_named_module_function_copies(ast, &inner, &statements, tables);
             for &child in body {
                 walk_defs(ast, declared, tables, visited, child, &inner);
             }
@@ -357,6 +365,9 @@ pub(crate) fn walk_defs(
                 // oracle `oss`/`ois`).
                 defs_side: DefsSide::Singleton,
             };
+            let statements =
+                body_direct_statements(ast, body, ast.get(node).span().0);
+            file_named_module_function_copies(ast, &inner, &statements, tables);
             for &child in body {
                 walk_defs(ast, declared, tables, visited, child, &inner);
             }
@@ -440,6 +451,12 @@ pub(crate) fn walk_defs(
                     singleton_cref: cx.singleton_cref,
                     defs_side,
                 };
+                // The reference's `walk_eval_singleton_defs` runs
+                // `walk_singleton_body` only for a `StatementsNode` block
+                // body; an implicit `begin` body (one lowered `BeginRescue`
+                // statement) is walked child-by-child and sees no named
+                // `module_function`. Passing `block_body` as-is keeps that.
+                file_named_module_function_copies(ast, &inner, block_body, tables);
                 for &child in block_body {
                     walk_defs(ast, declared, tables, visited, child, &inner);
                 }
@@ -519,6 +536,12 @@ pub(crate) fn walk_defs(
                     singleton_cref: cx.singleton_cref,
                     defs_side: DefsSide::Instance,
                 };
+                let owner_start = match ast.get(call_id) {
+                    Node::Call { block_span: Some(span), .. } => span.0,
+                    _ => ast.get(call_id).span().0,
+                };
+                let statements = body_direct_statements(ast, block_body, owner_start);
+                file_named_module_function_copies(ast, &inner, &statements, tables);
                 for &child in block_body {
                     walk_defs(ast, declared, tables, visited, child, &inner);
                 }
@@ -786,6 +809,208 @@ pub(crate) fn literal_method_name(ast: &LoweredAst, id: NodeId) -> Option<String
     match ast.get(id) {
         Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => Some(value.clone()),
         _ => None,
+    }
+}
+
+/// The direct statements of a class-ish body, flattening an IMPLICIT
+/// `begin`/`rescue` body the way the reference's `statements_of(BeginNode)`
+/// does. An explicit `begin` is a statement of its own and is not flattened:
+/// its lowered `BeginRescue` span starts at the `begin` keyword, later than
+/// the enclosing construct's start.
+fn body_direct_statements(
+    ast: &LoweredAst,
+    body: &[NodeId],
+    owner_start: usize,
+) -> Vec<NodeId> {
+    if body.len() == 1 {
+        let only = body[0];
+        if let Node::BeginRescue {
+            body: flat,
+            main_body,
+            ensure_body,
+            clauses,
+            ..
+        } = ast.get(only)
+        {
+            if ast.get(only).span().0 == owner_start {
+                let mut out = main_body.clone();
+                for clause in clauses {
+                    out.extend_from_slice(&clause.body);
+                }
+                let consumed = main_body.len()
+                    + clauses
+                        .iter()
+                        .map(|c| c.exceptions.len() + c.body.len())
+                        .sum::<usize>();
+                let end = flat.len().saturating_sub(ensure_body.len());
+                if consumed <= end {
+                    out.extend_from_slice(&flat[consumed..end]);
+                }
+                out.extend_from_slice(ensure_body);
+                return out;
+            }
+        }
+    }
+    body.to_vec()
+}
+
+/// Calls that may define, alias or remove an instance method of the
+/// receiverless module — the reference's `ModuleFunctionState::REBINDING_CALLS`.
+const MODULE_FUNCTION_REBINDING_CALLS: &[&str] = &[
+    "alias_method",
+    "define_method",
+    "attr",
+    "attr_reader",
+    "attr_writer",
+    "attr_accessor",
+    "remove_method",
+    "undef_method",
+];
+
+/// Port of `ScopeIndexer#record_module_function_names` /
+/// `ModuleFunctionState.each_singleton_copy`: a receiverless named
+/// `module_function :m` copies the last receiverless `def m` written earlier
+/// among the body's direct statements onto the owner's singleton, unless an
+/// intervening statement may rebind `m`. The reference writes these only to
+/// its singleton def-node table (not `discovered_methods`), so they live in
+/// `module_function_singletons` for the project-sidecar suppression.
+fn file_named_module_function_copies(
+    ast: &LoweredAst,
+    cx: &DefCx,
+    statements: &[NodeId],
+    tables: &mut DefTables,
+) {
+    if cx.defs_side == DefsSide::Unnameable {
+        return;
+    }
+    let owner = cx.self_prefix();
+    if owner.is_empty() || (owner.len() == 1 && owner[0] == ANONYMOUS_META_OWNER) {
+        return;
+    }
+    let key = owner.join("::");
+    let mut copies: Vec<String> = Vec::new();
+    for &stmt in statements {
+        let Node::Call {
+            receiver: None,
+            method,
+            args,
+            ..
+        } = ast.get(stmt)
+        else {
+            continue;
+        };
+        if method != "module_function" || args.is_empty() {
+            continue;
+        }
+        let call_start = ast.get(stmt).span().0;
+        let mut in_effect: HashMap<String, bool> = HashMap::new();
+        let mut any_name = false;
+        for &prior in statements {
+            if ast.get(prior).span().1 > call_start {
+                continue;
+            }
+            match ast.get(prior) {
+                Node::Definition {
+                    name: Some(def_name),
+                    is_singleton_class: false,
+                    ..
+                } => {
+                    in_effect.insert(def_name.clone(), true);
+                }
+                // `def self.x` / `def C.x` / `class <<` do not rebind the
+                // receiverless instance method name.
+                Node::Definition { .. } => {}
+                _ => each_module_function_rebound_name(ast, prior, &mut in_effect, &mut any_name),
+            }
+        }
+        if any_name {
+            continue;
+        }
+        for &arg in args {
+            let Some(name) = literal_method_name(ast, arg) else {
+                continue;
+            };
+            if in_effect.get(&name) == Some(&true) {
+                copies.push(name);
+            }
+        }
+    }
+    if !copies.is_empty() {
+        tables
+            .module_function_singletons
+            .entry(key)
+            .or_default()
+            .extend(copies);
+    }
+}
+
+/// `ModuleFunctionState.each_rebound_name`: every instance-method name a
+/// statement may rebind on the module, or `any_name` for a non-literal one.
+/// Stops at nested class/module/`class <<` bodies and method bodies; a
+/// receiverless `def` inside control flow or a block still rebinds.
+fn each_module_function_rebound_name(
+    ast: &LoweredAst,
+    id: NodeId,
+    in_effect: &mut HashMap<String, bool>,
+    any_name: &mut bool,
+) {
+    match ast.get(id) {
+        Node::ClassDef { .. } | Node::ModuleDef { .. } => {}
+        Node::Definition {
+            is_singleton_class: true,
+            ..
+        } => {}
+        Node::Definition {
+            name: Some(name), ..
+        } => {
+            in_effect.insert(name.clone(), false);
+        }
+        Node::Definition { .. } => {}
+        Node::Alias { new_name, .. } => match literal_method_name(ast, *new_name) {
+            Some(name) => {
+                in_effect.insert(name, false);
+            }
+            None => *any_name = true,
+        },
+        Node::Call {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let self_or_none = receiver
+                .is_none_or(|r| matches!(ast.get(r), Node::SelfExpr { .. }));
+            if self_or_none && MODULE_FUNCTION_REBINDING_CALLS.contains(&method.as_str()) {
+                let considered = if matches!(method.as_str(), "alias_method" | "define_method") {
+                    &args[..args.len().min(1)]
+                } else {
+                    &args[..]
+                };
+                for &arg in considered {
+                    match literal_method_name(ast, arg) {
+                        Some(name) => {
+                            in_effect.insert(name.clone(), false);
+                            if method.starts_with("attr") {
+                                in_effect.insert(format!("{name}="), false);
+                            }
+                        }
+                        None => *any_name = true,
+                    }
+                }
+            }
+            let mut children = Vec::new();
+            def_walk_children(ast.get(id), &mut children);
+            for child in children {
+                each_module_function_rebound_name(ast, child, in_effect, any_name);
+            }
+        }
+        node => {
+            let mut children = Vec::new();
+            def_walk_children(node, &mut children);
+            for child in children {
+                each_module_function_rebound_name(ast, child, in_effect, any_name);
+            }
+        }
     }
 }
 

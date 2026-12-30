@@ -132,6 +132,9 @@ impl SourceIndex {
     /// applied. The call site interns the result as a `Type::Constant`.
     pub fn const_singleton_literal(&self, receiver_name: &str, method: &str) -> Option<Scalar> {
         let owner = receiver_name.strip_prefix("::").unwrap_or(receiver_name);
+        if self.inline_rbs_declined(owner, method) {
+            return None;
+        }
         self.literal_returns
             .get(&(owner.to_string(), method.to_string(), DefKind::Singleton))
             .cloned()
@@ -638,6 +641,9 @@ impl SourceIndex {
     /// (probed on both engines: `zz9 for 42` fires), so an on-walk patch must
     /// not decline it.
     pub fn toplevel_def_literal(&self, method: &str, arg_count: usize) -> Option<Scalar> {
+        if self.inline_rbs_declined(TOPLEVEL_FOLD_OWNER, method) {
+            return None;
+        }
         // The call must satisfy SOME def site's arity — `format("%d", 2)`
         // against `def format(x)` keeps `Kernel#format` on the reference.
         let arity_ok = self
@@ -780,6 +786,12 @@ impl SourceIndex {
         closures: &mut AncestorClosures,
     ) -> Option<Scalar> {
         let sites = defs.get(key)?;
+        // N9 inline-RBS decline (issue #1465): a declined last site still owns
+        // its def slot — decline the key instead of letting an earlier
+        // same-named def win.
+        if sites.last().is_some_and(|s| s.inline_rbs_declined) {
+            return None;
+        }
         // Within ONE file a later `def`/reopen wins (Ruby's redefinition, and
         // the reference's def table's last writer); across files a
         // disagreement is load order the port declines.
@@ -1418,18 +1430,25 @@ pub(crate) fn walk_fold_defs(
                     body: def_body,
                     has_explicit_return,
                     param_shape,
+                    span,
                     ..
                 } = ast.get(child)
                 {
+                    let declined = ast.inline_rbs_declined_def(*span);
                     // A bare TOPLEVEL `def` — the `<toplevel>` slot the
                     // reference's `def_nodes` files these under, so a call in
                     // ANOTHER file can fold its tail (rigor-rs#462: a
                     // cross-file `def format(x) = 42` types `format(1)` to
                     // `42`, shadowing `Kernel#format` — both engines silent
-                    // at top level and inside a `def`).
-                    let tail = def_body
-                        .last()
-                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    // at top level and inside a `def`). A declined site stays
+                    // in the table so it still owns the key.
+                    let tail = if declined {
+                        FoldTail::Decline
+                    } else {
+                        def_body
+                            .last()
+                            .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0))
+                    };
                     out.push(HarvestedFoldDef {
                         owner: TOPLEVEL_FOLD_OWNER.to_string(),
                         method: method.clone(),
@@ -1439,6 +1458,7 @@ pub(crate) fn walk_fold_defs(
                         arity: fold_arity(param_shape),
                         params: param_shape.clone(),
                         from_singleton_class: false,
+                        inline_rbs_declined: declined,
                     });
                 } else {
                     walk_fold_defs(ast, child, parent_qual, written, out);
@@ -1511,8 +1531,10 @@ pub(crate) fn walk_fold_defs(
                         body: def_body,
                         has_explicit_return,
                         param_shape,
+                        span,
                         ..
                     } => {
+                        let declined = ast.inline_rbs_declined_def(*span);
                         let entry = match (name, singleton_name) {
                             (Some(m), _) => Some((m.clone(), DefKind::Instance)),
                             (None, Some(m)) => Some((m.clone(), DefKind::Singleton)),
@@ -1533,9 +1555,13 @@ pub(crate) fn walk_fold_defs(
                             },
                         };
                         if let Some((method, kind)) = entry {
-                            let tail = def_body
-                                .last()
-                                .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                            let tail = if declined {
+                                FoldTail::Decline
+                            } else {
+                                def_body
+                                    .last()
+                                    .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0))
+                            };
                             out.push(HarvestedFoldDef {
                                 owner: qualified.clone(),
                                 method,
@@ -1548,6 +1574,7 @@ pub(crate) fn walk_fold_defs(
                                 arity: fold_arity(param_shape),
                                 params: param_shape.clone(),
                                 from_singleton_class: false,
+                                inline_rbs_declined: declined,
                             });
                         }
                     }
@@ -1624,12 +1651,18 @@ fn walk_synthetic_block_fold_defs(
                             body: def_body,
                             has_explicit_return,
                             param_shape,
+                            span,
                             ..
                         } = ast.get(child)
                         {
-                            let tail = def_body
-                                .last()
-                                .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                            let declined = ast.inline_rbs_declined_def(*span);
+                            let tail = if declined {
+                                FoldTail::Decline
+                            } else {
+                                def_body
+                                    .last()
+                                    .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0))
+                            };
                             out.push(HarvestedFoldDef {
                                 owner: owner.to_string(),
                                 method: method.clone(),
@@ -1639,6 +1672,7 @@ fn walk_synthetic_block_fold_defs(
                                 arity: fold_arity(param_shape),
                                 params: param_shape.clone(),
                                 from_singleton_class: false,
+                                inline_rbs_declined: declined,
                             });
                         }
                     }
@@ -1651,8 +1685,10 @@ fn walk_synthetic_block_fold_defs(
                 body: def_body,
                 has_explicit_return,
                 param_shape,
+                span,
                 ..
             } => {
+                let declined = ast.inline_rbs_declined_def(*span);
                 let method = match mode {
                     SyntheticBlockDefs::ClassMethods
                         if receiver_def_name.is_none() && singleton_name.is_none() =>
@@ -1667,9 +1703,13 @@ fn walk_synthetic_block_fold_defs(
                     _ => None,
                 };
                 if let Some(method) = method {
-                    let tail = def_body
-                        .last()
-                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    let tail = if declined {
+                        FoldTail::Decline
+                    } else {
+                        def_body
+                            .last()
+                            .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0))
+                    };
                     out.push(HarvestedFoldDef {
                         owner: owner.to_string(),
                         method,
@@ -1679,6 +1719,7 @@ fn walk_synthetic_block_fold_defs(
                         arity: fold_arity(param_shape),
                         params: param_shape.clone(),
                         from_singleton_class: false,
+                        inline_rbs_declined: declined,
                     });
                 }
             }
@@ -2715,8 +2756,10 @@ fn walk_singleton_fold_defs(
                 body: def_body,
                 has_explicit_return,
                 param_shape,
+                span,
                 ..
             } => {
+                let declined = ast.inline_rbs_declined_def(*span);
                 // `def self.x` (`singleton_name`) is not filed. `def_side`
                 // returns nil for a SelfNode when `in_singleton_class == true`
                 // (rigor-rs #975; the #490 reading that every `def` here files
@@ -2726,9 +2769,13 @@ fn walk_singleton_fold_defs(
                 // the owner.
                 let method = name.as_ref().or(receiver_def_name.as_ref()).cloned();
                 if let Some(method) = method {
-                    let tail = def_body
-                        .last()
-                        .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
+                    let tail = if declined {
+                        FoldTail::Decline
+                    } else {
+                        def_body
+                            .last()
+                            .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0))
+                    };
                     out.push(HarvestedFoldDef {
                         owner: owner.to_string(),
                         method,
@@ -2738,6 +2785,7 @@ fn walk_singleton_fold_defs(
                         arity: fold_arity(param_shape),
                         params: param_shape.clone(),
                         from_singleton_class: true,
+                        inline_rbs_declined: declined,
                     });
                 }
             }

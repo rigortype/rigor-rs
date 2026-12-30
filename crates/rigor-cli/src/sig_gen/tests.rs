@@ -2150,8 +2150,8 @@ fn def_local_env_declines_a_call_the_port_does_not_fold() {
     // as the RBS nominal (`String`) — a shared-method byte mismatch the def-local
     // env exposed through locals (a literal receiver, `1.5.to_s`, is the pre-
     // existing gap master shares). A call on a def-local constant carrier whose
-    // result is a scalar / array / hash nominal declines; a folded `Constant`
-    // result is kept.
+    // result is a scalar / array nominal declines; a folded `Constant` result is
+    // kept, and a HashShape `size` folds to its literal count like the reference.
     // Rows marked `match` are byte-identical to the reference's `sig-gen --print`
     // (oracle-probed); rows marked `decline` the reference emits (or skips) and the
     // port declines — a coverage loss, never a wrong signature.
@@ -2173,7 +2173,7 @@ def ft11(c); a = {a: 1}; a[:a]; end
     );
     assert!(!rows.contains_key("ft1"), "ft1 must decline: {rows:?}");
     assert!(!rows.contains_key("ft2"), "ft2 must decline: {rows:?}");
-    assert!(!rows.contains_key("ft3"), "ft3 must decline: {rows:?}");
+    assert_eq!(rows["ft3"], r##"def ft3: (untyped) -> 1"##);
     assert!(!rows.contains_key("ft4"), "ft4 must decline: {rows:?}");
     assert!(!rows.contains_key("ft5"), "ft5 must decline: {rows:?}");
     assert_eq!(rows["ft6"], r##"def ft6: (untyped) -> "1""##);

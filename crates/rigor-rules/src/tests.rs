@@ -5696,6 +5696,142 @@ fn return_in_ensure_no_return_is_silent() {
     assert!(ret(b"def m\n  work\nensure\n  cleanup\nend\n").is_empty());
 }
 
+const RETURN_IN_ENSURE_MESSAGE: &str =
+    "`return' inside `ensure' discards the method's in-flight return value and swallows any in-flight exception";
+
+/// The rule's measured reference tuple: CLI exit code (1 only when a row is an
+/// error; warning-only rows exit 0) plus `(line, column, severity, message)`
+/// per row, in emit order.
+fn ret_tuple(src: &str) -> (i32, Vec<(usize, usize, Severity, String)>) {
+    let bytes = src.as_bytes();
+    let diags = ret(bytes);
+    let exit = if diags.iter().any(|d| d.severity == Severity::Error) { 1 } else { 0 };
+    let rows = diags
+        .into_iter()
+        .map(|d| {
+            let (line, col) = line_col(bytes, d.start_offset);
+            (line, col, d.severity, d.message)
+        })
+        .collect();
+    (exit, rows)
+}
+
+fn assert_ret(src: &str, expected: &[(usize, usize)]) {
+    let want: Vec<_> = expected
+        .iter()
+        .map(|&(line, col)| {
+            (line, col, Severity::Warning, RETURN_IN_ENSURE_MESSAGE.to_string())
+        })
+        .collect();
+    let (exit, rows) = ret_tuple(src);
+    assert_eq!((exit, rows), (0, want), "source:\n{src}");
+}
+
+/// v0.5.1 `ReturnInEnsureCollector` frame barriers (upstream #3950, #3972;
+/// reference `method_defining_call?` / `lambda_call?` / `kernel_receiver?`).
+/// At the v0.4.9 pin the oracle still fires on most of these rows — the port
+/// declining them is a disclosed coverage loss (strict zero-FP subset).
+#[test]
+fn return_in_ensure_v051_method_defining_and_lambda_barriers_are_silent() {
+    for stmt in [
+        "self.class.define_method(:x) { return 1 }",
+        "define_method(:x) { return 1 }",
+        "define_singleton_method(:y) { return 2 }",
+        "self.define_singleton_method(:y) { return 2 }",
+        "send(:define_singleton_method, :w) { return 1 }",
+        "__send__(:define_singleton_method, :w) { return 1 }",
+        "public_send(:define_singleton_method, :w) { return 1 }",
+        "self.public_send(:define_singleton_method, :w) { return 1 }",
+        "send(\"define_singleton_method\", :w) { return 1 }",
+        "self.lambda { return 1 }",
+        "self.send(:lambda) { return 1 }",
+        "self.__send__(:lambda) { return 1 }",
+        "self.send(\"lambda\") { return 1 }",
+        "send(:lambda) { return 1 }",
+        "__send__(:lambda) { return 1 }",
+        "send(\"lambda\") { return 1 }",
+        "Kernel.lambda { return 1 }",
+        "::Kernel.lambda { return 1 }",
+        "Kernel::lambda { return 1 }",
+        "Object::Kernel.lambda { return 1 }",
+        // Existing v0.4.9 barrier (stays silent at both pins).
+        "send(:define_method, :w) { return 1 }",
+    ] {
+        let src = format!("def t\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[]);
+    }
+    for stmt in [
+        "other.send(:lambda) { return 1 }",
+        "other.__send__(\"lambda\") { return 1 }",
+    ] {
+        let src = format!("def t(other)\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[]);
+    }
+}
+
+/// Must-still-fire controls for the v0.5.1 barriers: same line/column,
+/// severity, message and exit code as the reference on both pins.
+#[test]
+fn return_in_ensure_v051_barrier_controls_still_fire() {
+    for (stmt, col) in [
+        ("return 1", 3),
+        ("[1].each { return }", 14),
+        ("proc { return 1 }", 10),
+        ("instance_exec { return 1 }", 19),
+        ("tap { return 1 }", 9),
+        ("self.public_send(:lambda) { return 1 }", 31),
+        ("other.lambda { return 1 }", 18),
+        ("self.send(meth) { return 1 }", 21),
+        ("other.public_send(:lambda) { return 1 }", 32),
+    ] {
+        let src = format!("def t(other, meth)\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[(4, col)]);
+    }
+    // Only the bare `return 2` fires; the lambda block's `return 1` is walled.
+    assert_ret(
+        "def t\n  1\nensure\n  self.lambda { return 1 }; return 2\nend\n",
+        &[(4, 29)],
+    );
+}
+
+/// Computed / splat / interpolated `send` names are not read as literals and
+/// keep firing, mirroring `Source::Literals.symbol_or_string`.
+#[test]
+fn return_in_ensure_v051_computed_reflective_names_still_fire() {
+    for (stmt, col) in [
+        ("send(name) { return 1 }", 16),
+        ("send(*[:define_method], :w) { return 1 }", 33),
+        ("send(*[:define_singleton_method], :w) { return 1 }", 43),
+        ("send(*[:lambda]) { return 1 }", 22),
+        ("send(:\"define_#{1}\", :w) { return 1 }", 30),
+        ("send(\"define_singleton_method#{1}\", :w) { return 1 }", 45),
+        ("send(\"lambda#{1}\") { return 1 }", 24),
+        ("send(:\"#{:lambda}\") { return 1 }", 25),
+        ("public_send(name) { return 1 }", 23),
+        ("self.send(name) { return 1 }", 21),
+    ] {
+        let src = format!("def t(name)\n  1\nensure\n  {stmt}\nend\n");
+        assert_ret(&src, &[(4, col)]);
+    }
+}
+
+/// Only the block of a barrier call is walled off: a `return` in its receiver
+/// or arguments still belongs to the enclosing method and fires.
+#[test]
+fn return_in_ensure_v051_barrier_receiver_and_args_still_descend() {
+    for (src, col) in [
+        ("def t\n  1\nensure\n  self.tap { return 1 }.send(:lambda) { return 2 }\nend\n", 14),
+        ("def t\n  1\nensure\n  send(:lambda, proc { return 1 }) { return 2 }\nend\n", 24),
+        (
+            "def t\n  1\nensure\n  self.class.define_method(:x, proc { return 1 }) { return 2 }\nend\n",
+            39,
+        ),
+        ("def t\n  1\nensure\n  self.tap { return 1 }.define_method(:x) { return 2 }\nend\n", 14),
+    ] {
+        assert_ret(src, &[(4, col)]);
+    }
+}
+
 #[test]
 fn return_in_ensure_descends_through_a_multi_write() {
     // PR #46 review nit: `node_children` needs a `MultiWrite` arm, or the
@@ -9227,6 +9363,231 @@ fn reopened_rbs_module_function_bare_extends_self() {
         assert_eq!(diags.len(), 1, "expected one diagnostic on {diags:?}");
         assert_eq!(diags[0].message, msg);
     }
+}
+
+/// rigor-rs#186 — full tuple + exit code helpers for the singleton-def table
+/// rows (measured against the pinned v0.4.9 oracle).
+type SingletonDefRow = (&'static str, usize, usize, Severity, String);
+
+fn singleton_def_rows(src: &[u8], diags: Vec<Diagnostic>) -> (i32, Vec<SingletonDefRow>) {
+    let exit = i32::from(diags.iter().any(|d| d.severity == Severity::Error));
+    let rows = diags
+        .into_iter()
+        .map(|d| {
+            let (line, col) = line_col(src, d.start_offset);
+            (d.rule_id, line, col, d.severity, d.message)
+        })
+        .collect();
+    (exit, rows)
+}
+
+fn undefined_for(line: usize, col: usize, method: &str, receiver: &str) -> SingletonDefRow {
+    (
+        CALL_UNDEFINED_METHOD,
+        line,
+        col,
+        Severity::Error,
+        format!("undefined method `{method}' for {receiver}"),
+    )
+}
+
+/// rigor-rs#186 — the singleton-side def table on the core index:
+/// `X.instance_eval` / `instance_exec`, module accessor macros,
+/// `define_singleton_method` and `singleton_class.class_eval` answer on the
+/// owner's singleton, while the must-still-fire controls keep firing.
+#[test]
+fn singleton_def_table_186_core_rows() {
+    for (label, src) in [
+        (
+            "instance_eval",
+            &b"String.instance_eval do\n  def str_singleton_def = 1\nend\nString.str_singleton_def\n"[..],
+        ),
+        (
+            "instance_exec",
+            &b"String.instance_exec { def str_singleton_exec = 1 }\nString.str_singleton_exec\n"[..],
+        ),
+        (
+            "nested",
+            &b"class D\n  String.instance_eval do\n    def nested_singleton_def = 1\n  end\nend\nString.nested_singleton_def\n"[..],
+        ),
+        (
+            "module-macros",
+            &b"class String\n  mattr_accessor :foo\n  cattr_accessor :bar\n  class_attribute :baz\nend\nString.foo\nString.bar\nString.baz?\n"[..],
+        ),
+        (
+            "bare-module-function",
+            &b"module Comparable\n  module_function\n  def q = 1\nend\nComparable.q\n"[..],
+        ),
+        (
+            "define-singleton-method",
+            &b"String.define_singleton_method(:dsm) { 1 }\nString.dsm\n"[..],
+        ),
+        (
+            "singleton-class-eval",
+            &b"String.singleton_class.class_eval { def scm = 1 }\nString.scm\n"[..],
+        ),
+    ] {
+        let (exit, rows) = singleton_def_rows(src, run(src));
+        assert_eq!((exit, rows), (0, vec![]), "{label}");
+    }
+
+    for (label, src, expected) in [
+        (
+            "other-name",
+            &b"String.instance_eval { def a = 1 }\nString.b\n"[..],
+            undefined_for(2, 8, "b", "singleton(String)"),
+        ),
+        (
+            "instance-side",
+            &b"String.instance_eval { def str_singleton_def = 1 }\n\"x\".str_singleton_def\n"[..],
+            undefined_for(2, 5, "str_singleton_def", "\"x\""),
+        ),
+        (
+            "class-eval-instance-side",
+            &b"String.class_eval { def m = 1 }\nString.m\n"[..],
+            undefined_for(2, 8, "m", "singleton(String)"),
+        ),
+        (
+            "define-method-instance-side",
+            &b"String.instance_eval { define_method(:m) { 1 } }\nString.m\n"[..],
+            undefined_for(2, 8, "m", "singleton(String)"),
+        ),
+        (
+            "defined-plus-other",
+            &b"String.instance_eval { def a = 1 }\nString.a\nString.nope\n"[..],
+            undefined_for(3, 8, "nope", "singleton(String)"),
+        ),
+        (
+            "core-named-module-function-still-fires",
+            &b"module Comparable\n  def q = 1\n  module_function :q\nend\nComparable.q\n"[..],
+            undefined_for(5, 12, "q", "singleton(Comparable)"),
+        ),
+    ] {
+        let (exit, rows) = singleton_def_rows(src, run(src));
+        assert_eq!((exit, rows), (1, vec![expected]), "{label}");
+    }
+}
+
+/// rigor-rs#186 — the same rows with a project `sig/` declaring the class or
+/// module: the sidecar makes the class witnessable, the singleton-side def
+/// table silences the defined method, and named `module_function :m` copies
+/// only a `def m` written earlier in the same body (unless rebound).
+#[test]
+fn singleton_def_table_186_project_sig_rows() {
+    let rbs = "class C\n  def existing: () -> Integer\nend\nmodule M\n  def existing_m: () -> Integer\nend\n";
+    for (label, src) in [
+        (
+            "instance_eval",
+            &b"class C; end\nC.instance_eval { def m = 1 }\nC.m\n"[..],
+        ),
+        (
+            "instance_exec",
+            &b"class C; end\nC.instance_exec { def m = 1 }\nC.m\n"[..],
+        ),
+        (
+            "module-macros",
+            &b"class C\n  mattr_accessor :foo\n  cattr_accessor :bar\nend\nC.foo\nC.bar\n"[..],
+        ),
+        (
+            "bare-module-function",
+            &b"module M\n  module_function\n  def mf = 1\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-after-def",
+            &b"module M\n  def mf = 1\n  module_function :mf\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-string",
+            &b"module M\n  def mf = 1\n  module_function \"mf\"\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-implicit-rescue",
+            &b"module M\n  def mf = 1\n  module_function :mf\nrescue\nend\nM.mf\n"[..],
+        ),
+        (
+            "named-module-function-extra-arg",
+            &b"module M\n  def mf = 1\n  module_function :mf, 1\nend\nM.mf\n"[..],
+        ),
+    ] {
+        let (exit, rows) = singleton_def_rows(src, run_with_project_sig(label, rbs, src));
+        assert_eq!((exit, rows), (0, vec![]), "{label}");
+    }
+
+    for (label, src, expected) in [
+        (
+            "instance-eval-plus-other",
+            &b"class C; end\nC.instance_eval { def m = 1 }\nC.m\nC.nope\n"[..],
+            undefined_for(4, 3, "nope", "singleton(C)"),
+        ),
+        (
+            "class-eval-instance-side",
+            &b"class C; end\nC.class_eval { def m = 1 }\nC.m\n"[..],
+            undefined_for(3, 3, "m", "singleton(C)"),
+        ),
+        (
+            "instance-eval-instance-side",
+            &b"class C; end\nC.instance_eval { def m = 1 }\nC.new.m\n"[..],
+            undefined_for(3, 7, "m", "C"),
+        ),
+        (
+            "named-module-function-before-def",
+            &b"module M\n  module_function :mf\n  def mf = 1\nend\nM.mf\n"[..],
+            undefined_for(5, 3, "mf", "singleton(M)"),
+        ),
+        (
+            "named-module-function-rebound",
+            &b"module M\n  def mf = 1\n  attr_reader :mf\n  module_function :mf\nend\nM.mf\n"[..],
+            undefined_for(6, 3, "mf", "singleton(M)"),
+        ),
+        (
+            "named-module-function-other-name",
+            &b"module M\n  def mf = 1\n  module_function :mf\nend\nM.nope\n"[..],
+            undefined_for(5, 3, "nope", "singleton(M)"),
+        ),
+        (
+            "named-module-function-modifier-form",
+            &b"module M\n  module_function def mf = 1\nend\nM.mf\n"[..],
+            undefined_for(4, 3, "mf", "singleton(M)"),
+        ),
+    ] {
+        let (exit, rows) =
+            singleton_def_rows(src, run_with_project_sig(label, rbs, src));
+        assert_eq!((exit, rows), (1, vec![expected]), "{label}");
+    }
+}
+
+/// rigor-rs#186 — cross-file: a singleton def or named `module_function` copy
+/// in `a.rb` answers a call in `b.rb`; an undefined singleton method still
+/// fires in `b.rb`.
+#[test]
+fn singleton_def_table_186_cross_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "rigor-rules-singleton-def-186-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp project dir");
+    std::fs::write(
+        dir.join("t.rbs"),
+        "class C\n  def existing: () -> Integer\nend\nmodule M\n  def existing_m: () -> Integer\nend\n",
+    )
+    .expect("write sig");
+    let a = b"module M\n  def mf = 1\n  module_function :mf\nend\nclass C; end\nC.instance_eval { def ie = 1 }\n";
+    let b = b"M.mf\nC.ie\nC.nope\n";
+    std::fs::write(dir.join("a.rb"), a).expect("write a");
+    std::fs::write(dir.join("b.rb"), b).expect("write b");
+    let index = CoreIndex::for_project(&[], std::slice::from_ref(&dir));
+    let asts = [lower(&parse(a)), lower(&parse(b))];
+    let refs: Vec<&_> = asts.iter().collect();
+    let source = rigor_infer::SourceIndex::build_project(&refs, &index);
+    let mut interner = Interner::new();
+    let diags = analyze_with_source(&asts[1], &mut interner, &index, &source);
+    let _ = std::fs::remove_dir_all(&dir);
+    let (exit, rows) = singleton_def_rows(b, diags);
+    assert_eq!(
+        (exit, rows),
+        (1, vec![undefined_for(3, 3, "nope", "singleton(C)")])
+    );
 }
 
 /// The hook edges an included module's `included`/`prepended` body and a
@@ -14460,6 +14821,385 @@ fn phase24_floored_local_feeds_typed_call_arity_and_decisions_silently() {
     let control = run(b"a = \"s\"\nif a\n  1\nend\n");
     assert_eq!(control.len(), 1, "{control:?}");
     assert_eq!(control[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
+}
+
+/// Issue #1449 — an exhaustive `case` whose arms all floor the same local
+/// keeps the reference's class-level read, as an `if` with both arms
+/// floored does. Every row below was measured on the v0.4.9 pin: a
+/// non-empty diagnostic list is exit 1, an empty one exit 0.
+#[test]
+fn issue1449_case_all_arms_floor_keeps_class() {
+    let rows: &[Issue1413Row] = &[
+        // Both `when` and `else` floor `o` -> class-level `Array[...]` kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Three arms all floor -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  when 2 then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (8, 5))],
+        ),
+        // Multiple values in one `when` still one arm -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1, 2 then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Subjectless `case` joins the same way -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case\n  when c then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // `case/in` with both arms floored -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  in Integer then yield o\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Nested exhaustive `case` floors its arm on every path -> kept.
+        (
+            b"def m(c, d)\n  o = [1, 2]\n  case c\n  when 1\n    case d\n    when 1 then yield o\n    else yield o\n    end\n  else\n    yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (12, 5))],
+        ),
+        // A floor in a `when` condition runs before the body -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when (yield o) then 1\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        // Pre-existing `if` both-arms-floor control -> kept.
+        (
+            b"def m(c)\n  o = [1, 2]\n  if c\n    yield o\n  else\n    yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (8, 5))],
+        ),
+        // No `else`: implicit nil arm does not floor -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Only one arm floors -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else 1\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Explicit empty `else` does not floor -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Empty `when` arm does not floor -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // A sibling arm whose floor is itself conditional does not floor
+        // every path -> conditional (silent).
+        (
+            b"def m(c, d)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else\n    if d\n      yield o\n    end\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // A rebind after the floor in the sibling arm replaces it ->
+        // conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else\n    yield o\n    o = [3, 4]\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Pre-existing `if` one-arm control -> conditional (silent).
+        (
+            b"def m(c)\n  o = [1, 2]\n  if c\n    yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Round-1 review: a closure floor in one arm is not the yield
+        // arm's floor state -> conditional (silent).
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then -> { o.send(x) }\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then -> { o << 3 }\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else -> { o.send(x) }\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then yield o\n  else -> { o << 3 }\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Round-1 review: an opaque-callee argument floor is the top floor
+        // state, not the yield arm's -> conditional (silent).
+        (
+            b"def m(c, pr)\n  o = [1, 2]\n  case c\n  when 1 then pr.call(o)\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, obj)\n  o = [1, 2]\n  case c\n  when 1 then obj.method(:poke).call(o)\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  in Integer then -> { o.send(x) }\n  else yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        (
+            b"def m(c, d, x)\n  o = [1, 2]\n  case c\n  when 1\n    case d\n    when 1 then -> { o.send(x) }\n    else yield o\n    end\n  else\n    yield o\n  end\n  o.zork\nend\n",
+            &[],
+        ),
+        // Controls: same floor state in both arms still keeps the class.
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then -> { o.send(x) }\n  else -> { o.send(x) }\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c)\n  o = [1, 2]\n  case c\n  when 1 then -> { o << 3 }\n  else -> { o << 3 }\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c, pr)\n  o = [1, 2]\n  case c\n  when 1 then pr.call(o)\n  else pr.call(o)\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c, obj)\n  o = [1, 2]\n  case c\n  when 1 then obj.method(:poke).call(o)\n  else obj.method(:poke).call(o)\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+        (
+            b"def m(c, x)\n  o = [1, 2]\n  case c\n  when 1 then o.send(x)\n  else yield o\n  end\n  o.zork\nend\n",
+            &[(CALL_UNDEFINED_METHOD, (7, 5))],
+        ),
+    ];
+    for (src, expected) in rows {
+        let got: Vec<Issue1413Diag> = run(src)
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset)))
+            .collect();
+        assert_eq!(&got, expected, "source: {}", String::from_utf8_lossy(src));
+    }
+}
+
+
+/// Issue #1455 — the #3446 exhaustive-case decline's non-local and
+/// dynamic-subject rows, measured against the `v0.4.9` oracle. Every row
+/// below is a full `(rule, line, col, severity, message)` tuple plus exit
+/// code (1 when an error diagnostic is emitted, 0 otherwise). Controls are
+/// the exhaustive class / integer / range / Symbol / ivar / global / constant
+/// cases, `else` present, multiple `when` values, `case`/`in`, and the
+/// reference-silent `Array#sample` / `bool` subject declines.
+type Issue1455Diag = (String, (usize, usize), Severity, String);
+type Issue1455Row = (&'static [u8], Vec<Issue1455Diag>);
+
+const PNR_1455: &str = "possible nil receiver: `upcase' is undefined on NilClass";
+
+fn issue1455_diags(src: &[u8], diags: &[Diagnostic]) -> Vec<Issue1455Diag> {
+    diags
+        .iter()
+        .map(|d| {
+            let (line, col) = line_col(src, d.start_offset);
+            (
+                d.rule_id.to_string(),
+                (line, col),
+                d.severity,
+                d.message.clone(),
+            )
+        })
+        .collect()
+}
+
+fn issue1455_exit(diags: &[Diagnostic]) -> i32 {
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        1
+    } else {
+        0
+    }
+}
+
+#[test]
+fn issue1455_exhaustive_case_residuals_match_the_oracle() {
+    let pnr = |line, col| {
+        vec![(
+            CALL_POSSIBLE_NIL_RECEIVER.to_string(),
+            (line, col),
+            Severity::Error,
+            PNR_1455.to_string(),
+        )]
+    };
+    let rows: Vec<Issue1455Row> = vec![
+        // Confirmed row 1: a local the port reads Dynamic under class conditions.
+        (
+            b"def m(o)\n  x = o.kind\n  r = case x when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Confirmed row 2: a def-local union with a clause missing.
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  case x when 1 then z = \"i\" end\n  z.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Dynamic local under Integer conditions.
+        (
+            b"def m(o)\n  x = o.kind\n  r = case x when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Dynamic local under Symbol conditions.
+        (
+            b"def m(o)\n  x = o.kind\n  r = case x when :a then \"i\" when :b then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Ivar subject under Symbol conditions (untyped ctor write).
+        (
+            b"class C\n  def initialize(k)\n    @k = k\n  end\n  def m\n    r = case @k when :a then \"i\" when :b then \"s\" end\n    r.upcase\n  end\nend\n",
+            pnr(7, 7),
+        ),
+        // Ivar union left uncovered.
+        (
+            b"class C\n  def initialize(s)\n    @k = s ? 1 : \"a\"\n  end\n  def m\n    r = case @k when Integer then \"i\" end\n    r.upcase\n  end\nend\n",
+            pnr(7, 7),
+        ),
+        // An unwritten ivar has no slot on the reference: the nil arm stays.
+        (
+            b"class C\n  def m\n    r = case @k when Integer then \"i\" when String then \"s\" end\n    r.upcase\n  end\nend\n",
+            pnr(4, 7),
+        ),
+        // Class and String conditions mixed.
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when \"s\" then \"x\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Frozen/String mix (a non-class condition).
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when \"s\".freeze then \"x\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A constant that is not a class as a condition.
+        (
+            b"C = 1\ndef m(o)\n  x = o.kind\n  r = case x when C then \"i\" end\n  r.upcase\nend\n",
+            pnr(5, 5),
+        ),
+        // An empty else is a present nil arm.
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when String then \"s\" else end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  r = case x when 1 then \"i\" when 2 then \"s\" else end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A Symbol union with a missing clause.
+        (
+            b"def m(s)\n  x = s ? :a : :c\n  r = case x when :a then \"i\" when :b then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A global union with a missing clause.
+        (
+            b"$g = rand(1..3)\ndef m\n  r = case $g when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // Regexp / String-range conditions never exhaust and keep the nil arm.
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when /x/ then \"s\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        (
+            b"def m(s)\n  x = s ? \"a\" : \"b\"\n  r = case x when \"a\"..\"m\" then \"low\" end\n  r.upcase\nend\n",
+            pnr(4, 5),
+        ),
+        // A call subject and an untyped parameter are never exhausted.
+        (
+            b"def m(o)\n  r = case o.kind when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            pnr(3, 5),
+        ),
+        (
+            b"def m(x)\n  r = case x when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            pnr(3, 5),
+        ),
+    ];
+    for (src, expected) in &rows {
+        let diags = run(src);
+        let got = issue1455_diags(src, &diags);
+        let expected_exit = if expected.is_empty() { 0 } else { 1 };
+        assert_eq!(
+            issue1455_exit(&diags),
+            expected_exit,
+            "exit: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(&got, expected, "source: {}", String::from_utf8_lossy(src));
+    }
+
+    let controls: Vec<Issue1455Row> = vec![
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" when String then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  r = case x when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  r = case x when 1..1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? :a : :b\n  r = case x when :a then \"i\" when :b then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"class C\n  def initialize(s)\n    @k = s ? 1 : \"a\"\n  end\n  def m\n    r = case @k when Integer then \"i\" when String then \"s\" end\n    r.upcase\n  end\nend\n",
+            vec![],
+        ),
+        (
+            b"$g = rand(1..2)\ndef m\n  r = case $g when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"C = rand(1..2)\ndef m\n  r = case C when 1 then \"i\" when 2 then \"s\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer then \"i\" else \"o\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x when Integer, String then \"i\" end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : \"a\"\n  r = case x\n  in Integer then \"i\"\n  in String then \"s\"\n  end\n  r.upcase\nend\n",
+            vec![],
+        ),
+        (
+            b"def m(s)\n  x = s ? 1 : 2\n  case x when 1 then z = \"i\" when 2 then z = \"s\" end\n  z.upcase\nend\n",
+            vec![],
+        ),
+        // Reference-silent subjects the port declines (kept silent, no FP).
+        (
+            b"t1 = [1, \"a\"].sample\nr = case t1 when Integer then \"i\" when String then \"s\" end\nr.upcase\n",
+            vec![],
+        ),
+        (
+            b"t2 = ARGV.empty?\nr = case t2 when true then \"a\" when false then \"b\" end\nr.upcase\n",
+            vec![],
+        ),
+        // The CI-subset regressions (#1455 follow-up): a seeded class ivar
+        // must not fold a method-body predicate. `@flag ||= 1` leaves the
+        // reference's seed `false | 1`, and a read-before-write ivar gets the
+        // census's `nil` member; both conditions stay non-constant.
+        (
+            b"class C\n  def initialize\n    @flag = false\n  end\n  def m\n    if @flag\n      1\n    end\n  end\n  def set\n    @flag ||= 1\n  end\nend\n",
+            vec![],
+        ),
+        (
+            b"class C\n  def m\n    return if @warned\n    @warned = true\n  end\nend\n",
+            vec![],
+        ),
+    ];
+    for (src, expected) in &controls {
+        let diags = run(src);
+        let got = issue1455_diags(src, &diags);
+        assert_eq!(
+            issue1455_exit(&diags),
+            0,
+            "control exit: {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(&got, expected, "control: {}", String::from_utf8_lossy(src));
+    }
 }
 
 // -- issue #1468: optimistic-origin certainty gate ---------------------

@@ -10,7 +10,7 @@ use rigor_parse::{FileKey, LoweredAst, Node};
 use super::{
     collect_declared_names, collect_literal_constants, collect_meta_new_writes,
     collect_override_classes, def_root_cx, qualify, DefKind,
-    file_orphan_defs, infer_method_returns, invert_definers, mutated_constant_names, walk_defs,
+    constant_mutations, file_orphan_defs, infer_method_returns, invert_definers, walk_defs,
     walk_fold_defs, ConstLit, DefTables, FileDefs, FoldDefs, FoldSite, FoldTail, Harvest, HarvestedClass,
     HarvestedFoldDef, SourceIndex, WrittenChain,
 };
@@ -242,10 +242,13 @@ impl SourceIndex {
             })
             .collect();
         h.singleton_methods = std::mem::take(&mut tables.singleton_methods);
+        h.module_function_singletons =
+            std::mem::take(&mut tables.module_function_singletons);
         h.file_defs = FileDefs {
             toplevel: std::mem::take(&mut tables.file_toplevel),
             methods: std::mem::take(&mut tables.file_methods),
         };
+        h.inline_rbs_declined_members = ast.inline_rbs_declined_members().to_vec();
 
         // rigor-rs#140: EVERY def name this file defines in any `def` form —
         // instance, `def self.x`, receiver-bearing — flattened with no
@@ -310,15 +313,15 @@ impl SourceIndex {
         // count is what lets it see an INTRA-file duplicate too.
         let mut seen_writes: HashMap<String, usize> = HashMap::new();
         // Issue #540 — the file's OWN mutation census, consulted as each write is
-        // recorded (see `mutated_constant_names`).
-        let mutated = mutated_constant_names(ast);
+        // recorded (see `constant_mutations`).
+        let mutations = constant_mutations(ast);
         collect_literal_constants(
             ast,
             ast.root(),
             &[],
             &mut h.constant_writes,
             &mut seen_writes,
-            &mutated,
+            &mutations,
         );
         // Stage 2b: every constant this file ASSIGNS, by bare name — recorded
         // BEFORE the merge's C5 gates drop the non-literal / multiply-assigned
@@ -399,6 +402,7 @@ impl SourceIndex {
                     arity: d.arity,
                     params: d.params.clone(),
                     from_singleton_class: d.from_singleton_class,
+                    inline_rbs_declined: d.inline_rbs_declined,
                 })
                 .collect();
             h.fold_defs.extend(adoptions);
@@ -471,6 +475,18 @@ impl SourceIndex {
             let h = h.borrow();
             for c in &h.source_classes {
                 idx.add_source(&c.name, c.superclass.clone(), &c.methods);
+            }
+        }
+
+        // N9 inline-RBS decline (issue #1465): union each file's annotated
+        // `(owner, member)` pairs so call dispatch and the arity/argument/nil
+        // gates can decline their body-derived contract.
+        for (h, _) in files {
+            for (owner, method) in &h.borrow().inline_rbs_declined_members {
+                idx.inline_rbs_declined_members
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(method.clone());
             }
         }
 
@@ -561,9 +577,9 @@ impl SourceIndex {
         // only ever under-emits the fold it gates).
         let mut scalars = super::constants::ScalarWrites::default();
         for (_, ast) in files {
-            let mutated_constants = mutated_constant_names(ast);
+            let mutations = constant_mutations(ast);
             for w in ast.const_writes() {
-                scalars.record(w, ast.file_key(), &mutated_constants);
+                scalars.record(w, ast.file_key(), &mutations);
                 if !w.plain || w.dynamic {
                     continue;
                 }
@@ -646,6 +662,12 @@ impl SourceIndex {
             }
             for (owner, methods) in &h.singleton_methods {
                 idx.singleton_methods
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(methods.iter().cloned());
+            }
+            for (owner, methods) in &h.module_function_singletons {
+                idx.module_function_singletons
                     .entry(owner.clone())
                     .or_default()
                     .extend(methods.iter().cloned());
@@ -852,7 +874,7 @@ impl SourceIndex {
                     namespace: w.namespace.clone(),
                     file: ast.file_key().clone(),
                     values: w.values.clone(),
-                    mutated: w.mutated,
+                    mutation: w.mutation.clone(),
                 };
                 idx.typed_const_writes
                     .entry(bare)
@@ -968,6 +990,7 @@ impl SourceIndex {
                         arity: d.arity,
                         file,
                         from_singleton_class: d.from_singleton_class,
+                        inline_rbs_declined: d.inline_rbs_declined,
                     },
                 );
             }

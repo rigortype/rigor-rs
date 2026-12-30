@@ -218,11 +218,9 @@ fn zero_call_sites_prints_no_percentage() {
 
 #[test]
 fn issue_sample_call_site_total_matches_reference() {
-    // Issue #1408's sample: both engines count 4 call sites. The dynamic call
-    // count still differs (reference 2, port 3) because the reference types
-    // the implicit-self `puts` call as `Constant[nil]` via its RBS literal
-    // return while the port leaves it `Dynamic[top]`; that second half is
-    // disclosed on #1408 and not changed here.
+    // Issue #1408's sample: both engines count 4 call sites, and after issue
+    // #1454 both type the implicit-self `puts` as `Constant[nil]` via the RBS
+    // literal return, so the dynamic call count matches too.
     let dir = TempDir::new("cov-issue-sample");
     fs::write(
         dir.path().join("a.rb"),
@@ -232,5 +230,29 @@ fn issue_sample_call_site_total_matches_reference() {
     let (stdout, stderr, code) = coverage(dir.path(), &["a.rb"]);
     assert_eq!(code, 0, "stderr={stderr:?}");
     assert_eq!(stderr, "");
+    assert!(stdout.contains("  precise:              6 (60.0%)\n"));
     assert!(stdout.contains("  call sites:           4\n"));
+    assert!(stdout.contains("  dynamic call sites:   2 (50.0%)\n"));
+}
+
+#[test]
+fn rbs_literal_returns_and_string_new_match_reference() {
+    // Issue #1454's rows (excluding the must-still-match controls): every
+    // expression is precise on the pinned v0.4.9 oracle — 13 constant + 4
+    // nominal, 8 call sites, 0 dynamic call sites.
+    let dir = TempDir::new("cov-issue-1454");
+    fs::write(
+        dir.path().join("a.rb"),
+        "puts 1\nputs\nprint 1\nwarn 1\nprintf \"%s\", 1\nKernel.puts 1\nsrand(1)\nString.new\n",
+    )
+    .unwrap();
+    let (stdout, stderr, code) = coverage(dir.path(), &["a.rb"]);
+    assert_eq!(code, 0, "stderr={stderr:?}");
+    assert_eq!(stderr, "");
+    assert!(stdout.contains("  expressions typed:    17\n"));
+    assert!(stdout.contains("  precise:              17 (100.0%)\n"));
+    assert!(stdout.contains("  call sites:           8\n"));
+    assert!(stdout.contains("  dynamic call sites:   0 (0.0%)\n"));
+    assert!(stdout.contains("  constant                                  13 (76.5%)\n"));
+    assert!(stdout.contains("  nominal                                    4 (23.5%)\n"));
 }

@@ -21,6 +21,41 @@
       "column": 9,
       "severity": "error",
       "message": "undefined method `zork' for \"a\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 50,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 53,
+      "column": 19,
+      "severity": "error",
+      "message": "undefined method `nope' for \"B\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 54,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `zzz' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 55,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `zzz' for nil"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 56,
+      "column": 6,
+      "severity": "error",
+      "message": "undefined method `zork' for [Dynamic[String]]"
     }
   ]
 }

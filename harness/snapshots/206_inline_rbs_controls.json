@@ -1,0 +1,33 @@
+{
+  "fixture": "harness/corpus/206_inline_rbs_controls.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 7,
+      "column": 26,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 15,
+      "column": 33,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 16,
+      "column": 33,
+      "severity": "error",
+      "message": "undefined method `nope' for 2"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 23,
+      "column": 34,
+      "severity": "error",
+      "message": "undefined method `nope' for 1"
+    }
+  ]
+}
