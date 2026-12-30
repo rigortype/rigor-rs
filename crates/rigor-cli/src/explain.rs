@@ -1097,7 +1097,7 @@ pub fn cmd_explain(args: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for item in items {
         match item {
-            Item::Positional(p) => positional.push(p),
+            Item::Positional(p) => positional.push(p.as_str().to_string()),
             Item::Opt { key: "format", value, .. } => {
                 format = value.unwrap().as_str().to_string();
             }

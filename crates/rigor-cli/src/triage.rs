@@ -157,7 +157,7 @@ pub fn cmd_triage(args: &[String]) -> ExitCode {
 
     for item in items {
         match item {
-            Item::Positional(p) => paths.push(p),
+            Item::Positional(p) => paths.push(p.as_str().to_string()),
             Item::Opt { key, value, .. } => match key {
                 "config" => match crate::config::checked_config_path(value.unwrap().as_str()) {
                     Ok(path) => explicit_config = Some(path),

@@ -10382,16 +10382,20 @@ impl<'i> Typer<'i> {
                 // rigor-rs#368 — a same-file TOPLEVEL `def helper = true`
                 // folds `helper` the same way (the `definer`-keyed table
                 // never sees it — `walk_fold_defs` harvests class/module
-                // children only). The overridable degrade is applied inside
+                // children only). Explicit `self.helper` never binds a
+                // top-level `def` (#1403), so only the implicit spelling
+                // takes this fold. The overridable degrade is applied inside
                 // `file_def_literal`. Only this CALL shape may reach-fold:
                 // locals/comparisons take the env answer — a reach-pin past
                 // a mutator (`upcased.upcase!`) or a block-carried binding
                 // would fold a predicate the oracle does not (fixture 111's
                 // `if upcased == "ab"`).
-                if let Some(scalar) =
-                    self.file_def_literal(ast, &method, ast.get(predicate).span(), &mut Vec::new())
-                {
-                    return interner.intern(Type::Constant(scalar));
+                if implicit_receiver {
+                    if let Some(scalar) =
+                        self.file_def_literal(ast, &method, ast.get(predicate).span(), &mut Vec::new())
+                    {
+                        return interner.intern(Type::Constant(scalar));
+                    }
                 }
             }
         }
