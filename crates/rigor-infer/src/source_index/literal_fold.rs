@@ -1418,9 +1418,13 @@ pub(crate) fn walk_fold_defs(
                     body: def_body,
                     has_explicit_return,
                     param_shape,
+                    span,
                     ..
                 } = ast.get(child)
                 {
+                    if ast.inline_rbs_declined_def(*span) {
+                        continue;
+                    }
                     // A bare TOPLEVEL `def` — the `<toplevel>` slot the
                     // reference's `def_nodes` files these under, so a call in
                     // ANOTHER file can fold its tail (rigor-rs#462: a
@@ -1511,8 +1515,12 @@ pub(crate) fn walk_fold_defs(
                         body: def_body,
                         has_explicit_return,
                         param_shape,
+                        span,
                         ..
                     } => {
+                        if ast.inline_rbs_declined_def(*span) {
+                            continue;
+                        }
                         let entry = match (name, singleton_name) {
                             (Some(m), _) => Some((m.clone(), DefKind::Instance)),
                             (None, Some(m)) => Some((m.clone(), DefKind::Singleton)),
@@ -1624,9 +1632,13 @@ fn walk_synthetic_block_fold_defs(
                             body: def_body,
                             has_explicit_return,
                             param_shape,
+                            span,
                             ..
                         } = ast.get(child)
                         {
+                            if ast.inline_rbs_declined_def(*span) {
+                                continue;
+                            }
                             let tail = def_body
                                 .last()
                                 .map_or(FoldTail::Decline, |&tail| capture_fold_tail(ast, tail, 0));
@@ -1651,8 +1663,12 @@ fn walk_synthetic_block_fold_defs(
                 body: def_body,
                 has_explicit_return,
                 param_shape,
+                span,
                 ..
             } => {
+                if ast.inline_rbs_declined_def(*span) {
+                    continue;
+                }
                 let method = match mode {
                     SyntheticBlockDefs::ClassMethods
                         if receiver_def_name.is_none() && singleton_name.is_none() =>
@@ -2715,8 +2731,12 @@ fn walk_singleton_fold_defs(
                 body: def_body,
                 has_explicit_return,
                 param_shape,
+                span,
                 ..
             } => {
+                if ast.inline_rbs_declined_def(*span) {
+                    continue;
+                }
                 // `def self.x` (`singleton_name`) is not filed. `def_side`
                 // returns nil for a SelfNode when `in_singleton_class == true`
                 // (rigor-rs #975; the #490 reading that every `def` here files

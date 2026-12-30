@@ -246,6 +246,7 @@ impl SourceIndex {
             toplevel: std::mem::take(&mut tables.file_toplevel),
             methods: std::mem::take(&mut tables.file_methods),
         };
+        h.inline_rbs_declined_members = ast.inline_rbs_declined_members().to_vec();
 
         // rigor-rs#140: EVERY def name this file defines in any `def` form —
         // instance, `def self.x`, receiver-bearing — flattened with no
@@ -471,6 +472,18 @@ impl SourceIndex {
             let h = h.borrow();
             for c in &h.source_classes {
                 idx.add_source(&c.name, c.superclass.clone(), &c.methods);
+            }
+        }
+
+        // N9 inline-RBS decline (issue #1465): union each file's annotated
+        // `(owner, member)` pairs so call dispatch and the arity/argument/nil
+        // gates can decline their body-derived contract.
+        for (h, _) in files {
+            for (owner, method) in &h.borrow().inline_rbs_declined_members {
+                idx.inline_rbs_declined_members
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(method.clone());
             }
         }
 

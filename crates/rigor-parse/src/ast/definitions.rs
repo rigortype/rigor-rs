@@ -31,6 +31,9 @@ pub struct MethodBody {
     /// `Some(plain positional param names in order)`, or `None` to DECLINE
     /// param binding for this method (splat/post/kwargs/block/optional present).
     pub params: Option<Vec<String>>,
+    /// The `def` node's source span, used by the N9 inline-RBS decline
+    /// (issue #1465) to recognise an annotated member.
+    pub span: crate::Span,
 }
 
 /// The RBS-relevant STRUCTURE of a method's parameter list — the counts + flags
@@ -121,12 +124,14 @@ impl<'src> Builder<'src> {
                     has_explicit_return,
                     params,
                     body,
+                    span,
                     ..
                 } => Some(MethodBody {
                     name: name.clone(),
                     body: body.clone(),
                     has_explicit_return: *has_explicit_return,
                     params: params.clone(),
+                    span: *span,
                 }),
                 _ => None,
             })

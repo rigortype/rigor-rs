@@ -285,6 +285,23 @@ impl<'i> Typer<'i> {
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
 
+        // N9 inline-RBS decline (issue #1465): a member carrying an inline
+        // annotation (or a member of a class-level annotated class/module) is
+        // declared-but-unread — its return is `Dynamic` and no body-derived
+        // contract applies at the call site.
+        if let Some(declined_class) = match interner.get(recv_ty) {
+            Type::Nominal { class, .. } | Type::Singleton(class) => self
+                .source
+                .class_name_for_id(*class)
+                .or_else(|| self.index.class_name_for_id(*class))
+                .map(str::to_string),
+            _ => None,
+        } {
+            if self.source.inline_rbs_declined(&declined_class, method) {
+                return interner.untyped();
+            }
+        }
+
         // rigor-rs#1353: the reference's meta-introspection `:class` arm
         // (`try_meta_introspection` -> `meta_class` -> `constant_metaclass`,
         // `method_dispatcher.rb:1347-1372, 1805-1820`) runs in

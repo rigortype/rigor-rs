@@ -509,6 +509,10 @@ pub struct Harvest {
     /// `project_constant_write_names` (today's set is the bare names of every
     /// qualified write key, i.e. exactly this union).
     constant_write_bare_names: HashSet<String>,
+    /// N9 inline-RBS decline (issue #1465): `(owner, member)` pairs whose
+    /// source member carries an inline annotation (or lives in a class-level
+    /// annotated class/module), so its body-derived contract is declined.
+    inline_rbs_declined_members: Vec<(String, String)>,
 
     // --- ordered replay ----------------------------------------------------
     /// Pass 1, in `ast.iter()` order.
@@ -985,6 +989,9 @@ pub struct SourceIndex {
     /// rebuild the chain per call, rigor-rs#1318 finding 3). A pure function
     /// of the frozen discovery tables; built lazily and never mutated after.
     singleton_chains: SingletonChainCache,
+    /// N9 inline-RBS decline (issue #1465): owner class/module name -> the
+    /// member names whose inline annotation is declared-but-unread.
+    inline_rbs_declined_members: HashMap<String, HashSet<String>>,
 }
 
 /// ADR-0023 tier-4b call-site param-binding descriptor (see
