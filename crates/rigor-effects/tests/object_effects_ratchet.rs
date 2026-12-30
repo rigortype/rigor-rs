@@ -41,9 +41,12 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/flow_writes.rs", 7),
     ("crates/rigor-infer/src/folding.rs", 26),
     ("crates/rigor-infer/src/loop_edges.rs", 4),
+    // LoopStoreSites rewriter names (#1457); not an object-effects projection.
+    ("crates/rigor-infer/src/loop_store_sites.rs", 1),
     ("crates/rigor-infer/src/match_globals.rs", 2),
     ("crates/rigor-infer/src/match_rebinding.rs", 9),
-    ("crates/rigor-infer/src/mutation_content.rs", 3),
+    // Mutation-content method names (#1457); not an object-effects projection.
+    ("crates/rigor-infer/src/mutation_content.rs", 5),
     ("crates/rigor-infer/src/narrowing.rs", 4),
     ("crates/rigor-infer/src/nilable.rs", 1),
     // Equality operators for `nil_question_operand` (#1473): a narrowing rule,
@@ -794,8 +797,8 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 186, "the pinned ratchet total moved");
-    assert_eq!(measured.len(), 41, "the pinned ratchet file count moved");
+    assert_eq!(total, 189, "the pinned ratchet total moved");
+    assert_eq!(measured.len(), 42, "the pinned ratchet file count moved");
 }
 
 #[test]

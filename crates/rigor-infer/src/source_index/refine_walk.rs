@@ -448,6 +448,7 @@ fn walk(
                 operand,
                 body,
                 param_defaults,
+                ..
             } => {
                 walk_refine_only_scope(
                     ast,
@@ -460,6 +461,11 @@ fn walk(
                     scan,
                     seen,
                 );
+            }
+            RefineOnlyKind::LocalWrite { value, .. } => {
+                if let Some(value) = value {
+                    walk(ast, *value, ctx, prefix, scan, seen);
+                }
             }
             RefineOnlyKind::StringLit { .. }
             | RefineOnlyKind::InterpolatedString { .. }
@@ -536,6 +542,7 @@ fn call_parts<'a>(ast: &'a LoweredAst, id: NodeId) -> Option<CallParts<'a>> {
                     block_param_defaults,
                     has_block,
                     block_span,
+                    ..
                 },
             ..
         } => Some(CallParts {
@@ -1528,6 +1535,9 @@ pub(super) fn child_ids(n: &Node, out: &mut Vec<NodeId>) {
                 out.extend(operand.iter().copied());
                 out.extend_from_slice(param_defaults);
                 out.extend_from_slice(body);
+            }
+            RefineOnlyKind::LocalWrite { value, .. } => {
+                out.extend(value.iter().copied());
             }
             RefineOnlyKind::Symbol { .. }
             | RefineOnlyKind::StringLit { .. }

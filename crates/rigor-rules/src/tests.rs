@@ -14709,6 +14709,260 @@ fn issue1413_opaque_mutation_residuals_match_the_oracle() {
             .collect();
         assert_eq!(&got, expected, "control: {}", String::from_utf8_lossy(src));
     }
+
+}
+
+/// Issue #1457 / upstream #3341 (`LoopStoreSites`) — a store in a
+/// `while` / `until` body is typed in the scope the loop's rebind fixpoint
+/// leaves there, not in the continuation join. Every row below was probed on
+/// the pinned v0.4.9 oracle with a fresh cwd (`harness/probe.py`), full tuple
+/// including message and exit code: an error row exits 1, a silent control 0.
+#[test]
+fn issue_1457_loop_store_site_scopes_match_the_oracle() {
+    type DiagRow = (&'static str, (usize, usize), Severity, String);
+    let run_full = |src: &[u8]| -> (Vec<DiagRow>, i32) {
+        let diags = run(src);
+        let exit = if diags.iter().any(|d| d.severity == Severity::Error) {
+            1
+        } else {
+            0
+        };
+        let rows = diags
+            .into_iter()
+            .map(|d| (d.rule_id, line_col(src, d.start_offset), d.severity, d.message))
+            .collect();
+        (rows, exit)
+    };
+    type Row = (&'static str, (usize, usize), Severity, &'static str);
+    type Case = (&'static [u8], &'static [Row]);
+    let rows: &[Case] = &[
+        // The issue's confirmed row: the store reads the loop-carried `i` at
+        // its settled `Integer`, so the collected element is `Integer`.
+        (
+            b"xs = []\ni = 0\nwhile i < 2\n  xs << i\n  i += 1\nend\nxs[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (7, 7),
+                Severity::Error,
+                "undefined method `nope' for Integer",
+            )],
+        ),
+        // A body-first local the body always assigns a String: the store
+        // never ran on the zero-iteration path whose `nil` seed the
+        // continuation join carries.
+        (
+            b"out = []\ni = 0\nwhile i < 3\n  s = \"a\"\n  out << s\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+        // A rebind AFTER the store is not what the store pushed.
+        (
+            b"out = []\ni = 0\nwhile i < 3\n  s = \"a\"\n  out << s\n  s = nil\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (9, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+        // Stored before the body's assignment: the first iteration pushes
+        // the pre-loop `nil`, so the continuation binding stays.
+        (
+            b"first = nil\nout = []\ni = 0\nwhile i < 2\n  out << first\n  first = \"a\"\n  i += 1\nend\nout.nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (9, 5),
+                Severity::Error,
+                "undefined method `nope' for Array[String?]",
+            )],
+        ),
+        // A guarded store narrows its argument to String.
+        (
+            b"out = []\ni = 0\nwhile i < 3\n  g = rand > 0.5 ? \"a\" : nil\n  out << g if g\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+        // A conditional write is not an assignment the store follows; the
+        // continuation binding (and the value an earlier iteration left) joins.
+        (
+            b"out = []\ni = 0\nwhile i < 3\n  if rand > 0.5 then c = 1 end\n  out << c\n  c = \"x\"\n  i += 1\nend\nout.nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (9, 5),
+                Severity::Error,
+                "undefined method `nope' for Array[Integer | String | nil]",
+            )],
+        ),
+        // A capped fixpoint widens the binding at the store; the store keeps
+        // the loop-carried counter at `Integer`.
+        (
+            b"out = []\ni = 0\nwhile i < 3\n  n = i\n  out << n\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 8),
+                Severity::Error,
+                "undefined method `nope' for Integer",
+            )],
+        ),
+        // `until` and the `begin … end while` body share the seam.
+        (
+            b"out = []\ni = 0\nuntil i >= 3\n  s = \"a\"\n  out << s\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+        (
+            b"out = []\ni = 0\nbegin\n  s = \"a\"\n  out << s\n  i += 1\nend while i < 3\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+        // Hash `store` / `[]=` stores the same way.
+        (
+            b"h = {}\ni = 0\nwhile i < 3\n  s = \"a\"\n  h.store(s, i)\n  i += 1\nend\nh.nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 3),
+                Severity::Error,
+                "undefined method `nope' for Hash[String, Integer]",
+            )],
+        ),
+        // Nested loops share the outer table.
+        (
+            b"out = []\ni = 0\nwhile i < 3\n  j = 0\n  while j < 2\n    inner = \"a\"\n    out << inner\n    j += 1\n  end\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (12, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+        // A stored collection the body goes on mutating joins the non-nil
+        // part of the continuation binding.
+        (
+            b"rows = []\ni = 0\nwhile i < 2\n  row = [1]\n  rows << row\n  row << 2\n  i += 1\nend\nrows.nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (9, 6),
+                Severity::Error,
+                "undefined method `nope' for Array[Array[1 | Dynamic[top] | Integer] | [1]]",
+            )],
+        ),
+        // Array-or-String seed joins member by member.
+        (
+            b"text_or_list = rand > 0.5 ? [] : +\"ab\"\ni = 0\nwhile i < 3\n  s = \"a\"\n  text_or_list << s\n  i += 1\nend\ntext_or_list.nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (8, 14),
+                Severity::Error,
+                "undefined method `nope' for Array[String] | String",
+            )],
+        ),
+        // A store in a block parameter default is non-overlaid and typed at
+        // `post_loop` (review round 1, `scan` traversal fix).
+        (
+            b"out = [\"a\"]\ni = 0\nwhile i < 2\n  [1].each { |x = (out << 1)| x }\n  i += 1\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (7, 8),
+                Severity::Error,
+                "undefined method `nope' for \"a\" | 1",
+            )],
+        ),
+        // Must-still-fire shadow control: a superclass block writing its OWN
+        // parameter is depth 0, not a closure write of the loop local `s`.
+        (
+            b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (proc { |s| s = :sym }.call)\nend\nout[0].nope\n",
+            &[(
+                CALL_UNDEFINED_METHOD,
+                (12, 8),
+                Severity::Error,
+                "undefined method `nope' for String",
+            )],
+        ),
+    ];
+    for (src, expected) in rows {
+        let want: Vec<_> = expected
+            .iter()
+            .map(|&(rule, loc, severity, message)| (rule, loc, severity, message.to_string()))
+            .collect();
+        let (got, exit) = run_full(src);
+        assert_eq!(got, want, "row: {}", String::from_utf8_lossy(src));
+        assert_eq!(exit, 1, "expected exit 1 for {}", String::from_utf8_lossy(src));
+    }
+
+    // Controls: stores in bodies that run later/again keep the continuation
+    // binding, so their elements stay nilable/Dynamic and the diagnostic the
+    // precise store would draw stays silent on both engines.
+    for src in [
+        // Block body inside the loop.
+        &b"out = []\ni = 0\nwhile i < 2\n  s = \"a\"\n  [1, 2].each { out << s; s = 5 }\n  i += 1\nend\nout[0].upcase\n"[..],
+        // `for` body has no rebind fixpoint.
+        &b"out = []\ni = 0\nwhile i < 2\n  s = \"a\"\n  for x in [1, 2]\n    out << s\n    s = 5\n  end\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Rescue / ensure clause store.
+        &b"out = []\ni = 0\nwhile i < 2\n  n = 1\n  begin\n    n = \"s\"\n    Integer(\"z\") if i.zero?\n    n = :t\n  rescue ArgumentError\n    out << n\n  ensure\n    out << n\n  end\n  i += 1\nend\nout[0].upcase\n"[..],
+        // A closure that writes the local anywhere in the frame.
+        &b"out = []\ni = 0\ns = nil\nf = -> { s = :sym }\nwhile i < 2\n  s = \"a\"\n  f.call\n  out << s\n  i += 1\nend\nout[0].upcase\n"[..],
+        // A conditional store argument stays nilable.
+        &b"out = []\ni = 0\nwhile i < 3\n  s = \"a\" if rand > 0.5\n  out << s\n  i += 1\nend\nout[0].nope\n"[..],
+        // Round-1 review counterexample 1a: a lambda parameter-default
+        // rewrite (`map!`) is re-applied by `local_rewrites`.
+        &b"out = [1]\ni = 0\nwhile i < 2\n  f = ->(x = out.map!(&:to_s)) { x }\n  out << 1\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Counterexample 1b: the same rewrite in a block parameter default.
+        &b"out = [1]\ni = 0\nwhile i < 2\n  [1].each { |x = out.map!(&:to_s)| x }\n  out << 1\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Counterexample 2a: `closure_written` sees a write in a block
+        // parameter default (the proc runs in the frame).
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\n[1].each { |x = (proc { s = :sym }.call)| x }\nout[0].nope\n"[..],
+        // Counterexample 2b: a class superclass expression reflective write
+        // (`binding`) joins every store in the frame.
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (binding)\nend\nout[0].nope\n"[..],
+        // Counterexample 2c (g8): the reflective write in a block parameter
+        // default inside a method frame.
+        &b"def f\n  out = []\n  i = 0\n  s = nil\n  while i < 2\n    s = \"a\"\n    out << s\n    s = 5\n    i += 1\n  end\n  [1].each { |x = binding.local_variable_set(:s, :sym)| x }\n  out[0].nope\nend\n"[..],
+        // Counterexample 3: a store in a block parameter default is scanned
+        // as a non-overlaid store typed at `post_loop`.
+        &b"out = [1]\ni = 0\nwhile i < 2\n  [1].each { |x = (out << gets)| x }\n  i += 1\nend\nout[0].upcase\n"[..],
+        // Round-2 g10: a closure write inside a class superclass expression
+        // (lowered refine-only tree) joins the loop stores.
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (proc { s = :sym }.call)\nend\nout[0].nope\n"[..],
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\nclass C < (-> { s = :sym }.call)\nend\nout[0].nope\n"[..],
+        // Round-2 receiver-bearing `def`: reflective call and closure write in
+        // the receiver expression are visible to `closure_written`.
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\ndef (binding).m\nend\nout[0].nope\n"[..],
+        &b"out = []\ni = 0\ns = nil\nwhile i < 2\n  s = \"a\"\n  out << s\n  s = 5\n  i += 1\nend\ndef (proc { s = :sym }.call).m\nend\nout[0].nope\n"[..],
+    ] {
+        let (rows, exit) = run_full(src);
+        assert!(
+            rows.is_empty(),
+            "expected silence (exit 0), got {rows:?} for {}",
+            String::from_utf8_lossy(src)
+        );
+        assert_eq!(exit, 0, "expected exit 0 for {}", String::from_utf8_lossy(src));
+    }
+
+    // Must-still-fire control: a loop with no content store keeps its own
+    // fixpoint answer.
+    let src = b"x = 1\nc = gets\nwhile c\n  x = 2\nend\nx.nope\n";
+    let (rows, exit) = run_full(src);
+    assert_eq!(exit, 1, "expected exit 1");
+    assert_eq!(rows.len(), 1, "expected one diagnostic, got {rows:?}");
+    assert_eq!(rows[0].0, CALL_UNDEFINED_METHOD);
+    assert_eq!(rows[0].2, Severity::Error);
+    assert_eq!(rows[0].3, "undefined method `nope' for 1 | 2");
 }
 
 /// rigor-rs#1402: an interface alias in a class build resolves against the
