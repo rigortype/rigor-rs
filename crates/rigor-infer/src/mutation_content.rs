@@ -21,7 +21,8 @@
 //! the call's arguments (`widen_mutated_slot`, the nilable replay) asks
 //! for.
 
-use rigor_types::{Algebra, Interner, ShapeKey, ShapeMember, Type, TypeId};
+use rigor_parse::ConstElementStep;
+use rigor_types::{Algebra, Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
 
 use crate::folding::scalar_class;
 use crate::Typer;
@@ -1302,5 +1303,374 @@ impl Typer<'_> {
             Type::Union(members) => members.iter().any(|&m| Self::literal_carrier(interner, m)),
             _ => false,
         }
+    }
+
+    // ----------------------------------------------------------------
+    // Upstream #3264 — `MutatedCarrierWidening` / `MutatedElementCensus`
+    // applied to a typed constant table entry.
+    // ----------------------------------------------------------------
+
+    /// `MutatedCarrierWidening.widen_mutated_constants`: whole-name mutations
+    /// floor the carrier first (`census_mutated_type`), then each element path
+    /// widens only the element it reaches (`MutatedElementCensus.widen`),
+    /// shallowest path first. The mutation info's paths are already ordered by
+    /// the file census.
+    pub(crate) fn apply_const_mutation(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        mutation: &crate::source_index::ConstMutationInfo,
+    ) -> TypeId {
+        if mutation.is_empty() {
+            return ty;
+        }
+        let mut current = ty;
+        if mutation.whole {
+            current = self.census_mutated_type(interner, current);
+        }
+        for steps in &mutation.elements {
+            if let Some(updated) = self.census_widen(interner, current, steps) {
+                current = updated;
+            }
+        }
+        current
+    }
+
+    /// `Type::Combinator.dynamic` (idempotent on an existing `Dynamic` facet,
+    /// `Dynamic[top]` for `Top`).
+    fn dynamic_facet(&self, interner: &mut Interner, facet: TypeId) -> TypeId {
+        match interner.get(facet) {
+            Type::Top => interner.untyped(),
+            Type::Dynamic(_) => facet,
+            _ => interner.intern(Type::Dynamic(facet)),
+        }
+    }
+
+    /// `MutatedCarrierWidening.census_mutated_type`: each member carrier stops
+    /// claiming its contents are complete, then the union is wrapped in
+    /// `Dynamic`.
+    fn census_mutated_type(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let base = match interner.get(ty) {
+            Type::Dynamic(facet) => *facet,
+            _ => ty,
+        };
+        let members: Vec<TypeId> = match interner.get(base) {
+            Type::Union(members) => members.clone(),
+            _ => vec![base],
+        };
+        let mapped: Vec<TypeId> = members
+            .iter()
+            .map(|&member| self.census_unpinned_carrier(interner, member))
+            .collect();
+        let union = Algebra::union(interner, &mapped);
+        self.dynamic_facet(interner, union)
+    }
+
+    /// `MutatedCarrierWidening.census_unpinned_carrier`.
+    fn census_unpinned_carrier(&self, interner: &mut Interner, member: TypeId) -> TypeId {
+        let ty = interner.get(member).clone();
+        match ty {
+            Type::HashShape(_, _) => {
+                let u = inner_untyped(interner);
+                self.nominal_args(interner, "Hash", vec![u, u]).unwrap_or(u)
+            }
+            Type::Tuple(_) => {
+                let u = inner_untyped(interner);
+                self.nominal_args(interner, "Array", vec![u]).unwrap_or(u)
+            }
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => {
+                self.nominal_or_untyped("String", interner)
+            }
+            Type::Nominal { .. } => {
+                let pinned = self.census_value_pinned_collection(interner, member);
+                let unpinned = self.census_unpinned_content(interner, member);
+                if pinned {
+                    self.gradual_content(interner, unpinned)
+                } else {
+                    unpinned
+                }
+            }
+            Type::Difference { base, .. } => self.census_unpinned_carrier(interner, base),
+            Type::Refined { base, .. } => self.census_unpinned_carrier(interner, base),
+            _ => member,
+        }
+    }
+
+    /// `UnknownStoreWidening.value_pinned_collection?`.
+    fn census_value_pinned_collection(&self, interner: &mut Interner, ty: TypeId) -> bool {
+        let current = interner.get(ty).clone();
+        match current {
+            Type::Union(members) => members
+                .iter()
+                .any(|&member| self.census_value_pinned_collection(interner, member)),
+            Type::Difference { base, .. } => {
+                self.census_value_pinned_collection(interner, base)
+            }
+            Type::Nominal { class, args } => {
+                matches!(self.index.class_name_for_id(class), Some("Array" | "Hash"))
+                    && args
+                        .iter()
+                        .any(|&arg| self.widen_value_pinned(arg, interner) != arg)
+            }
+            _ => false,
+        }
+    }
+
+    /// `MutatedCarrierWidening.census_unpinned_content`.
+    fn census_unpinned_content(&self, interner: &mut Interner, nominal: TypeId) -> TypeId {
+        let Type::Nominal { class, args } = interner.get(nominal).clone() else {
+            return nominal;
+        };
+        if !matches!(self.index.class_name_for_id(class), Some("Array" | "Hash"))
+            || args.is_empty()
+        {
+            return nominal;
+        }
+        let mapped: Vec<TypeId> = args
+            .iter()
+            .map(|&arg| self.census_unpinned_argument(interner, arg))
+            .collect();
+        if mapped == args {
+            nominal
+        } else {
+            interner.intern(Type::Nominal {
+                class,
+                args: mapped,
+            })
+        }
+    }
+
+    /// `MutatedCarrierWidening.census_unpinned_argument`.
+    fn census_unpinned_argument(&self, interner: &mut Interner, arg: TypeId) -> TypeId {
+        let current = interner.get(arg).clone();
+        match current {
+            Type::Tuple(_) | Type::HashShape(_, _) => {
+                self.census_unpinned_carrier(interner, arg)
+            }
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => {
+                self.nominal_or_untyped("String", interner)
+            }
+            Type::Nominal { .. } => self.census_unpinned_content(interner, arg),
+            Type::Union(members) => {
+                let mapped: Vec<TypeId> = members
+                    .iter()
+                    .map(|&member| self.census_unpinned_argument(interner, member))
+                    .collect();
+                if mapped == members {
+                    arg
+                } else {
+                    Algebra::union(interner, &mapped)
+                }
+            }
+            _ => arg,
+        }
+    }
+
+    /// `MutatedElementCensus.mutable?`.
+    fn census_mutable(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Constant(s) => matches!(s, Scalar::Str(_) | Scalar::BrokenStr(_)),
+            Type::Tuple(_)
+            | Type::HashShape(_, _)
+            | Type::Dynamic(_)
+            | Type::Difference { .. }
+            | Type::Refined { .. } => true,
+            Type::Nominal { class, .. } => {
+                !CENSUS_IMMUTABLE_CLASSES
+                    .contains(&self.index.class_name_for_id(*class).unwrap_or(""))
+            }
+            Type::Union(members) | Type::Intersection(members) => {
+                members.iter().any(|&member| self.census_mutable(interner, member))
+            }
+            _ => false,
+        }
+    }
+
+    /// `MutatedElementCensus.leaf`.
+    fn census_leaf(&self, interner: &mut Interner, ty: TypeId) -> Option<TypeId> {
+        if !self.census_mutable(interner, ty) {
+            return None;
+        }
+        let after = self.census_mutated_type(interner, ty);
+        (after != ty).then_some(after)
+    }
+
+    /// `MutatedElementCensus.widen`.
+    fn census_widen(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        steps: &[ConstElementStep],
+    ) -> Option<TypeId> {
+        if steps.is_empty() {
+            return self.census_leaf(interner, ty);
+        }
+        let current = interner.get(ty).clone();
+        let rest = &steps[1..];
+        match current {
+            Type::Tuple(elems) => {
+                let mut out = elems.clone();
+                let mut widened_any = false;
+                for position in census_tuple_positions(elems.len(), &steps[0]) {
+                    if let Some(inner) = self.census_widen(interner, elems[position], rest) {
+                        out[position] = inner;
+                        widened_any = true;
+                    }
+                }
+                widened_any.then(|| interner.intern(Type::Tuple(out)))
+            }
+            Type::HashShape(members, open) => {
+                let targets = census_hash_targets(&members, steps);
+                let mut out = members.clone();
+                let mut widened_any = false;
+                for (key, remaining) in targets {
+                    if let Some(index) =
+                        out.iter().position(|member| member.key == key)
+                    {
+                        if let Some(inner) =
+                            self.census_widen(interner, out[index].value, &remaining)
+                        {
+                            out[index].value = inner;
+                            widened_any = true;
+                        }
+                    }
+                }
+                widened_any.then(|| interner.intern(Type::HashShape(out, open)))
+            }
+            Type::Union(members) => {
+                let mut widened_any = false;
+                let rebuilt: Vec<TypeId> = members
+                    .iter()
+                    .map(|&member| match self.census_widen(interner, member, steps) {
+                        Some(widened) => {
+                            widened_any = true;
+                            widened
+                        }
+                        None => member,
+                    })
+                    .collect();
+                widened_any.then(|| Algebra::union(interner, &rebuilt))
+            }
+            Type::Dynamic(facet) => self
+                .census_widen(interner, facet, steps)
+                .map(|inner| self.dynamic_facet(interner, inner)),
+            Type::Difference { base, removed } => self
+                .census_widen(interner, base, steps)
+                .map(|inner| Algebra::difference(interner, inner, removed)),
+            Type::Nominal { .. } => {
+                let updated = self.census_unpinned_content(interner, ty);
+                (updated != ty).then_some(updated)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `MutatedElementCensus::IMMUTABLE_CLASSES`.
+const CENSUS_IMMUTABLE_CLASSES: &[&str] = &[
+    "Integer",
+    "Float",
+    "Rational",
+    "Complex",
+    "Symbol",
+    "TrueClass",
+    "FalseClass",
+    "NilClass",
+    "Range",
+];
+
+fn inner_untyped(interner: &mut Interner) -> TypeId {
+    interner.untyped()
+}
+
+fn census_tuple_positions(size: usize, step: &ConstElementStep) -> Vec<usize> {
+    match step {
+        ConstElementStep::All
+        | ConstElementStep::Sym(_)
+        | ConstElementStep::Str(_)
+        | ConstElementStep::BrokenStr(_) => (0..size).collect(),
+        ConstElementStep::First => {
+            if size == 0 {
+                Vec::new()
+            } else {
+                vec![0]
+            }
+        }
+        ConstElementStep::Last => {
+            if size == 0 {
+                Vec::new()
+            } else {
+                vec![size - 1]
+            }
+        }
+        ConstElementStep::Index(index) => {
+            let position = if *index < 0 { *index + size as i64 } else { *index };
+            if position >= 0 && (position as usize) < size {
+                vec![position as usize]
+            } else {
+                Vec::new()
+            }
+        }
+        ConstElementStep::BigInt(_) => Vec::new(),
+    }
+}
+
+fn census_hash_target(
+    key: ShapeKey,
+    members: &[ShapeMember],
+    rest: &[ConstElementStep],
+) -> Vec<(ShapeKey, Vec<ConstElementStep>)> {
+    if members.iter().any(|member| member.key == key) {
+        vec![(key, rest.to_vec())]
+    } else {
+        Vec::new()
+    }
+}
+
+fn census_hash_targets(
+    members: &[ShapeMember],
+    steps: &[ConstElementStep],
+) -> Vec<(ShapeKey, Vec<ConstElementStep>)> {
+    let rest = &steps[1..];
+    match &steps[0] {
+        ConstElementStep::All => members
+            .iter()
+            .map(|member| (member.key.clone(), rest.to_vec()))
+            .collect(),
+        ConstElementStep::Sym(sym) => {
+            census_hash_target(ShapeKey::Sym(sym.clone()), members, rest)
+        }
+        ConstElementStep::Str(s) => {
+            census_hash_target(ShapeKey::Str(s.clone()), members, rest)
+        }
+        ConstElementStep::BrokenStr(bytes) => {
+            census_hash_target(ShapeKey::BrokenStr(bytes.clone()), members, rest)
+        }
+        ConstElementStep::Index(index) => {
+            census_hash_target(ShapeKey::Int(*index), members, rest)
+        }
+        ConstElementStep::BigInt(digits) => {
+            census_hash_target(ShapeKey::BigInt(digits.clone()), members, rest)
+        }
+        ConstElementStep::First => {
+            let reaches_value = matches!(
+                rest.first(),
+                Some(
+                    ConstElementStep::Index(1)
+                        | ConstElementStep::Index(-1)
+                        | ConstElementStep::Last
+                        | ConstElementStep::All
+                )
+            );
+            if !reaches_value {
+                return Vec::new();
+            }
+            let remaining = rest[1..].to_vec();
+            members
+                .iter()
+                .map(|member| (member.key.clone(), remaining.clone()))
+                .collect()
+        }
+        ConstElementStep::Last => Vec::new(),
     }
 }

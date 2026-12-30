@@ -154,6 +154,22 @@ impl<'i> Typer<'i> {
             // class is unregistered, which is silent.
             ConstLit::BareArray => self.nominal_or_untyped("Array", interner),
             ConstLit::BareHash => self.nominal_or_untyped("Hash", interner),
+            // Mutation widening's nominal carriers (`String`,
+            // `Array[Dynamic[top]]`, `Hash[Dynamic[top], Dynamic[top]]`).
+            ConstLit::Nominal { class, args } => {
+                let ids: Vec<TypeId> =
+                    args.iter().map(|arg| self.intern_const_lit(arg, interner)).collect();
+                match self.index.class_id(class) {
+                    Some(class_id) => interner.intern(Type::Nominal { class: class_id, args: ids }),
+                    None => interner.untyped(),
+                }
+            }
+            ConstLit::Untyped => interner.untyped(),
+            ConstLit::Union(members) => {
+                let ids: Vec<TypeId> =
+                    members.iter().map(|member| self.intern_const_lit(member, interner)).collect();
+                rigor_types::Algebra::union(interner, &ids)
+            }
             // Issue #540 (`fc3b8b42`) — a literal shape the file itself mutates.
             // `Type::Combinator.dynamic(literal)` in the reference: the class
             // survives for dispatch, the SHAPE stops licensing the negative
@@ -348,6 +364,28 @@ impl<'i> Typer<'i> {
     }
 
     fn type_of_uncached(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> TypeId {
+        if !matches!(ast.get(id), Node::Call { .. }) {
+            return self.type_of_dispatch(ast, id, env, interner);
+        }
+        let prior = self.optimistic_call_flag.replace(false);
+        let ty = self.type_of_dispatch(ast, id, env, interner);
+        let optimistic = self.optimistic_call_flag.replace(prior);
+        if optimistic {
+            self.optimistic_calls.borrow_mut().insert(
+                (ast.uid() as usize, id),
+                crate::optimistic_origin::OptimisticCause::ImplicitlyReturnsNil,
+            );
+        }
+        ty
+    }
+
+    fn type_of_dispatch(
         &self,
         ast: &LoweredAst,
         id: NodeId,
@@ -1295,10 +1333,18 @@ impl<'i> Typer<'i> {
     /// the reference's — so they decline the `nil` arm on this answer
     /// instead of deciding it.
     pub(crate) fn case_may_exhaust_subject(&self, ast: &LoweredAst, case: NodeId) -> bool {
-        let Node::Case { predicate: Some(subject), branches, else_body, .. } = ast.get(case) else {
+        let Node::Case {
+            predicate: Some(subject),
+            branches,
+            else_body,
+            has_else,
+            ..
+        } = ast.get(case)
+        else {
             return false;
         };
-        if !else_body.is_empty()
+        if *has_else
+            || !else_body.is_empty()
             || branches.is_empty()
             || !branches.iter().all(|&b| matches!(ast.get(b), Node::When { .. }))
             || !case_conditions_can_narrow(ast, case)
@@ -1404,10 +1450,9 @@ impl<'i> Typer<'i> {
     /// `RbsDispatch.shape_key_read?` (upstream #3328 / #3320): the union
     /// read whose `Tuple` / `HashShape` members are each offered to the
     /// shape tier before their `Hash[K, V]` / `Array[E]` projection. The key
-    /// position — the first argument of `[]` / `fetch` — must be a
-    /// value-pinned `Constant` or a union of them; `first` / `last` always
-    /// qualify. Upstream's third arm, `dig` with every argument literal, is
-    /// asked as `[]` by `union_element_read`'s one-key `dig`.
+    /// position — the first argument of `[]` / `fetch`, and EVERY argument
+    /// of `dig` — must be a value-pinned `Constant` or a union of them;
+    /// `first` / `last` always qualify.
     fn shape_key_read(
         &self,
         method: &str,
@@ -1418,19 +1463,38 @@ impl<'i> Typer<'i> {
     ) -> bool {
         match method {
             "first" | "last" => true,
+            "dig" => {
+                !args.is_empty()
+                    && args
+                        .iter()
+                        .all(|&arg| self.literal_key_arg(ast, arg, env, interner))
+            }
             "[]" | "fetch" => {
                 let Some(&first) = args.first() else {
                     return false;
                 };
-                let arg_ty = self.type_of(ast, first, env, interner);
-                match interner.get(arg_ty) {
-                    Type::Constant(_) => true,
-                    Type::Union(members) => members
-                        .iter()
-                        .all(|&m| matches!(interner.get(m), Type::Constant(_))),
-                    _ => false,
-                }
+                self.literal_key_arg(ast, first, env, interner)
             }
+            _ => false,
+        }
+    }
+
+    /// `RbsDispatch.literal_key?`: a `Constant` or a union of them (the
+    /// shape-key restriction is applied later by `hash_dig_step`'s
+    /// `literal_keys`).
+    fn literal_key_arg(
+        &self,
+        ast: &LoweredAst,
+        arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> bool {
+        let arg_ty = self.type_of(ast, arg, env, interner);
+        match interner.get(arg_ty) {
+            Type::Constant(_) => true,
+            Type::Union(members) => members
+                .iter()
+                .all(|&m| matches!(interner.get(m), Type::Constant(_))),
             _ => false,
         }
     }
@@ -1444,9 +1508,11 @@ impl<'i> Typer<'i> {
     /// - `Tuple`: `first` / `last` (no argument) read the end element
     ///   (`Constant[nil]` when empty); `[]` / `fetch` with one in-bounds
     ///   `Constant` Integer read that slot (`tuple_single_index`). An
-    ///   out-of-range or non-Integer key declines.
-    /// - `HashShape` (`[]` / `fetch` only — `first` / `last` are not key
-    ///   reads there): `hash_lookup` over `hash_dig_step`. Literal keys the
+    ///   out-of-range or non-Integer key declines. `dig` answers the whole
+    ///   chain through `tuple_dig` / `chain_dig`.
+    /// - `HashShape` (`[]` / `fetch` / `dig` — `first` / `last` are not key
+    ///   reads there): `hash_lookup` over `hash_dig_step`; `dig` answers the
+    ///   whole chain through `hash_dig` / `chain_dig`. Literal keys the
     ///   shape all declares (or a single literal key) answer the union of
     ///   their `static_key_step`s; any other key on a closed non-empty shape
     ///   answers every value plus `nil`; an open or empty shape declines.
@@ -1483,6 +1549,9 @@ impl<'i> Typer<'i> {
                     let (i, len) = (*i, elems.len() as i64);
                     let real = if i < 0 { len + i } else { i };
                     (0..len).contains(&real).then(|| elems[real as usize])
+                }
+                ("dig", n) if n >= 1 => {
+                    self.tuple_dig(&elems, ast, args, env, interner)
                 }
                 _ => None,
             },
@@ -1530,6 +1599,9 @@ impl<'i> Typer<'i> {
                     }
                 }
                 Some(step)
+            }
+            Type::HashShape(members, open) if method == "dig" && !args.is_empty() => {
+                self.hash_dig(&members, open, ast, args, env, interner)
             }
             _ => None,
         }
@@ -1730,36 +1802,16 @@ impl<'i> Typer<'i> {
             return Some(rigor_types::Algebra::join(interner, t, f));
         }
 
-        // Upstream #3328 — `dig` with one literal key: every member must be
-        // a shape that answers the step itself (`tuple_dig_step` /
-        // `hash_dig_step`; an out-of-range Tuple index is `Constant[nil]`).
-        // A member left to the projection answers `Array#dig` / `Hash#dig`'s
-        // `untyped`, which makes the whole read `Dynamic` — the decline.
-        // Longer chains decline too (the port does not chain per member).
-        if method == "dig" && args.len() == 1 {
-            if !self.shape_key_read("[]", args, ast, env, interner) {
-                return None;
-            }
+        // Upstream #3328 — `dig` with every argument a literal key: each
+        // `Tuple` / `HashShape` member answers the whole chain itself
+        // (`tuple_dig` / `hash_dig` -> `chain_dig`; an out-of-range Tuple
+        // index is `Constant[nil]`). A member that declines leaves the union
+        // read to the projection (`Array#dig` / `Hash#dig` answer `untyped`),
+        // which makes the whole read `Dynamic` — decline as before.
+        if method == "dig" && self.shape_key_read("dig", args, ast, env, interner) {
             let mut parts = Vec::with_capacity(members.len());
             for &m in &members {
-                let part = match interner.get(m).clone() {
-                    Type::Tuple(elems) => {
-                        let idx_ty = self.type_of(ast, args[0], env, interner);
-                        let Type::Constant(Scalar::Int(i)) = interner.get(idx_ty) else {
-                            return None;
-                        };
-                        let (i, len) = (*i, elems.len() as i64);
-                        let real = if i < 0 { len + i } else { i };
-                        if (0..len).contains(&real) {
-                            elems[real as usize]
-                        } else {
-                            interner.intern(Type::Constant(Scalar::Nil))
-                        }
-                    }
-                    Type::HashShape(..) => self.shape_member_read("[]", args, m, ast, env, interner)?,
-                    _ => return None,
-                };
-                parts.push(part);
+                parts.push(self.shape_member_read("dig", args, m, ast, env, interner)?);
             }
             return Some(self.union_members(parts, interner));
         }
@@ -2413,11 +2465,7 @@ impl<'i> Typer<'i> {
         self.const_rvalue_typing
             .set(self.const_rvalue_typing.get() - 1);
         let ty = rigor_types::Algebra::union(interner, &members);
-        if w.mutated {
-            interner.intern(Type::Dynamic(ty))
-        } else {
-            ty
-        }
+        self.apply_const_mutation(interner, ty, &w.mutation)
     }
 
     /// rigor-rs#910 — `EmptySeed.erase` (`scope_indexer/empty_seed.rb`): a
@@ -2787,11 +2835,7 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
     ) -> TypeId {
         let ty = self.intern_const_write_literal_at(&write.literal, true, interner);
-        if write.mutated {
-            interner.intern(Type::Dynamic(ty))
-        } else {
-            ty
-        }
+        self.apply_const_mutation(interner, ty, &write.mutation)
     }
 
     fn intern_const_write_literal_at(
@@ -3824,6 +3868,9 @@ impl<'i> Typer<'i> {
                 self.intern_rbs_dispatchless_truthiness(false, interner)
             }
             rigor_index::RbsConcreteReturn::Optimistic(inner) => {
+                // Record the mark for every carrier; the type-level wrapper
+                // stays Nominal-only so the typing readers are unchanged.
+                self.note_optimistic_call();
                 let ty = self.intern_rbs_concrete_return(*inner, interner);
                 if matches!(interner.get(ty), Type::Nominal { .. }) {
                     interner.intern(Type::Refined {
@@ -4604,6 +4651,11 @@ impl<'i> Typer<'i> {
                 let sorted: Vec<TypeId> = order.into_iter().map(|i| elems[i]).collect();
                 Some(interner.intern(Type::Tuple(sorted)))
             }
+            // `t.dig(i, ...)` — reference `tuple_dig`: each step recurses
+            // through the resolved member (`chain_dig`), an out-of-range
+            // index short-circuits to `Constant[nil]`, and a non-Integer key
+            // or a non-shape intermediate declines.
+            "dig" if !args.is_empty() => self.tuple_dig(&elems, ast, args, env, interner),
             // `tuple_star`'s repetition half: `t * n` on a `Constant`
             // Integer `n` repeats the elements — `n == 0` is `[]`, a
             // negative `n` (an `ArgumentError`) or a result past
@@ -4744,6 +4796,149 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// `ShapeDispatch.literal_keys`: the value-pinned scalar keys an argument
+    /// can take — one for a `Constant`, one per member for a union of them —
+    /// or `None` when any member is not a static shape key.
+    fn literal_shape_keys(
+        &self,
+        ast: &LoweredAst,
+        arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Vec<ShapeKey>> {
+        let arg_ty = self.type_of(ast, arg, env, interner);
+        let members: Vec<TypeId> = match interner.get(arg_ty) {
+            Type::Union(ms) => ms.clone(),
+            _ => vec![arg_ty],
+        };
+        members
+            .iter()
+            .map(|&m| match interner.get(m) {
+                Type::Constant(s) => scalar_to_shape_key(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `ShapeDispatch.hash_dig_step`: the per-step value type for a
+    /// `HashShape` lookup, or `None` when the projection answer applies.
+    fn hash_dig_step(
+        &self,
+        members: &[ShapeMember],
+        open: bool,
+        ast: &LoweredAst,
+        arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if let Some(keys) = self.literal_shape_keys(ast, arg, env, interner) {
+            let declared = |key: &ShapeKey| members.iter().any(|m| &m.key == key);
+            if keys.len() == 1 || keys.iter().all(declared) {
+                let steps: Vec<TypeId> = keys
+                    .iter()
+                    .map(|key| self.hash_read_step(members, open, key, interner))
+                    .collect();
+                return Some(self.union_members(steps, interner));
+            }
+        }
+        if open || members.is_empty() {
+            return None;
+        }
+        let mut values: Vec<TypeId> = members.iter().map(|m| m.value).collect();
+        values.push(interner.intern(Type::Constant(Scalar::Nil)));
+        Some(self.union_members(values, interner))
+    }
+
+    /// `ShapeDispatch.tuple_dig_step`: the element at a pinned Integer index
+    /// (`Constant[nil]` when statically out of range), or `None` when the
+    /// argument is not a pinned Integer.
+    fn tuple_dig_step(
+        &self,
+        elems: &[TypeId],
+        ast: &LoweredAst,
+        arg: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let arg_ty = self.type_of(ast, arg, env, interner);
+        match interner.get(arg_ty) {
+            Type::Constant(Scalar::Int(i)) => {
+                let (i, len) = (*i, elems.len() as i64);
+                let real = if i < 0 { len + i } else { i };
+                if (0..len).contains(&real) {
+                    Some(elems[real as usize])
+                } else {
+                    Some(interner.intern(Type::Constant(Scalar::Nil)))
+                }
+            }
+            // Reference `normalise_index` on a bignum is out of range for
+            // every representable tuple.
+            Type::Constant(Scalar::BigInt(_)) => {
+                Some(interner.intern(Type::Constant(Scalar::Nil)))
+            }
+            _ => None,
+        }
+    }
+
+    /// `ShapeDispatch.tuple_dig`: one step then `chain_dig` through the rest
+    /// of the literal key chain.
+    fn tuple_dig(
+        &self,
+        elems: &[TypeId],
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let (&first, rest) = args.split_first()?;
+        let step = self.tuple_dig_step(elems, ast, first, env, interner)?;
+        self.chain_dig(step, ast, rest, env, interner)
+    }
+
+    /// `ShapeDispatch.hash_dig`: one step then `chain_dig` through the rest
+    /// of the literal key chain.
+    fn hash_dig(
+        &self,
+        members: &[ShapeMember],
+        open: bool,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let (&first, rest) = args.split_first()?;
+        let step = self.hash_dig_step(members, open, ast, first, env, interner)?;
+        self.chain_dig(step, ast, rest, env, interner)
+    }
+
+    /// `ShapeDispatch.chain_dig`: continue a `dig` chain after its first
+    /// step. A `Tuple` / `HashShape` member re-dispatches; a `Constant[nil]`
+    /// short-circuits (Ruby's `dig` stops on nil); an `untyped` step keeps
+    /// the chain untyped; anything else declines to the projection answer.
+    fn chain_dig(
+        &self,
+        receiver: TypeId,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if args.is_empty() {
+            return Some(receiver);
+        }
+        match interner.get(receiver).clone() {
+            Type::Tuple(elems) => self.tuple_dig(&elems, ast, args, env, interner),
+            Type::HashShape(members, open) => {
+                self.hash_dig(&members, open, ast, args, env, interner)
+            }
+            Type::Constant(Scalar::Nil) => {
+                Some(interner.intern(Type::Constant(Scalar::Nil)))
+            }
+            Type::Dynamic(_) => Some(interner.untyped()),
+            _ => None,
+        }
+    }
+
     /// Fold a static-key access / projection on a value-pinned `HashShape`
     /// receiver to its precise member type — a faithful port of the reference
     /// `ShapeDispatch`'s HashShape catalogue (the subset spec'd for this slice:
@@ -4784,6 +4979,17 @@ impl<'i> Typer<'i> {
         };
 
         match method {
+            // `h.size` / `h.length` / `h.count` — a closed shape with no
+            // optional keys has a statically known pair count (reference
+            // ShapeDispatch#hash_size).
+            "size" | "length" | "count"
+                if args.is_empty()
+                    && !open
+                    && !members.iter().any(|m| m.optional) =>
+            {
+                Some(interner.intern(Type::Constant(Scalar::Int(members.len() as i64))))
+            }
+
             // `h[k]` / `h.fetch(k)` — a single static scalar key. `[]` surfaces
             // `Constant[nil]` for a missing key; `fetch` declines on a miss (it
             // would raise `KeyError`).
@@ -4798,32 +5004,11 @@ impl<'i> Typer<'i> {
 
             // `h.dig(k, …)` — a chain of static keys. Each step reads the key
             // (missing → `Constant[nil]`, Ruby's `Hash#dig` short-circuits on
-            // nil); an intermediate `HashShape` recurses, a `Constant[nil]`
-            // ends the chain, anything else declines.
+            // nil); an intermediate `HashShape` / `Tuple` recurses through
+            // `chain_dig`, a `Constant[nil]` ends the chain, an `untyped` step
+            // keeps it untyped, anything else declines.
             "dig" if !args.is_empty() => {
-                let key = self.hash_arg_key(ast, args[0], env, interner)?;
-                let step = self.hash_read_step(&members, open, &key, interner);
-                if args.len() == 1 {
-                    return Some(step);
-                }
-                if matches!(interner.get(step), Type::HashShape(_, _)) {
-                    return self.fold_hash_shape_projection(
-                        step,
-                        "dig",
-                        ast,
-                        &args[1..],
-                        false,
-                        env,
-                        interner,
-                    );
-                }
-                if matches!(interner.get(step), Type::Constant(Scalar::Nil)) {
-                    return Some(step);
-                }
-                if matches!(interner.get(step), Type::Dynamic(_)) {
-                    return Some(step);
-                }
-                None
+                self.hash_dig(&members, open, ast, args, env, interner)
             }
 
             // `h.has_key?(k)` (and aliases) — folds to a precise bool from the
@@ -5412,11 +5597,15 @@ impl<'i> Typer<'i> {
         // block overload answers `m { ... }`). Own-surface only inside
         // `implicit_self_literal`; `None` for unresolvable names falls through
         // to the Kernel folds.
+        let mut unmodelled_self = false;
         if let Some(span) = span {
             let (qual, kind) = match self.call_self(ast, span) {
                 crate::dead::CallSelf::Singleton(q) => (q, DefKind::Singleton),
                 crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
-                crate::dead::CallSelf::Unmodelled => (String::new(), DefKind::Instance),
+                crate::dead::CallSelf::Unmodelled => {
+                    unmodelled_self = true;
+                    (String::new(), DefKind::Instance)
+                }
             };
             if let Some(ty) = self.project_sig_union_implicit_self_return(
                 &qual, kind, method, args, has_block, interner,
@@ -5523,6 +5712,51 @@ impl<'i> Typer<'i> {
             "format" | "sprintf" | "String" | "Hash" | "Integer" | "Float" | "Array" | "rand"
         );
         if !is_printer && !is_kernel_fold {
+            // Reference `call_receiver_type_for` / `implicit_top_level_self`:
+            // an unmodelled self (file top level, a toplevel `def`, a
+            // receiver-bearing `def`) dispatches as `Nominal[Object]` through
+            // `RbsDispatch`. KernelDispatch's intrinsic names keep the folds
+            // above; every other Kernel/Object name (`puts`, `print`, `warn`,
+            // `printf`, `srand`, …) answers its RBS return translated through
+            // `RbsTypeTranslator` — literal `nil`/`bool`/scalars and concrete
+            // classes alike.
+            if unmodelled_self && !self.file_defines_method(ast, method) {
+                let plain_args = args
+                    .iter()
+                    .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));
+                let arg_count = plain_args.then_some(args.len());
+                let arg_classes = self.rbs_arg_classes(ast, args, env, interner);
+                let arg_shapes = self.rbs_arg_shapes(ast, args, env, interner);
+                let arg_refs: Option<Vec<&str>> =
+                    arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                let arg_binding_permitted =
+                    self.arg_binding_permitted("Object", method, DefKind::Instance);
+                if let Some(ty) =
+                    self.rbs_literal_return("Object", method, false, has_block, interner)
+                {
+                    return Some(ty);
+                }
+                if let Some(answer) = self.source.implicit_self_answer_for_call(
+                    self.index,
+                    "Object",
+                    DefKind::Instance,
+                    method,
+                    arg_count,
+                    has_block,
+                    arg_refs.as_deref(),
+                    arg_shapes.as_deref(),
+                    arg_binding_permitted,
+                ) {
+                    return Some(match answer {
+                        crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
+                            interner.intern(Type::Constant(scalar))
+                        }
+                        crate::source_index::ImplicitSelfAnswer::Rbs(ret) => {
+                            self.intern_rbs_concrete_return(ret, interner)
+                        }
+                    });
+                }
+            }
             return None;
         }
         // User-redefinition guard (conservative file-wide substitute for the

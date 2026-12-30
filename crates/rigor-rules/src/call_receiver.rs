@@ -412,6 +412,17 @@ pub(crate) fn check_call(
         if typer.source().class_mixed_singleton_open(index, name, method) {
             return None;
         }
+        // Reference #735 `project_sidecar_owns_method?` for a named
+        // `module_function :m` copy: the reference files that copy only in
+        // `discovered_singleton_def_nodes`, so only a project `sig/`-declared
+        // class's sidecar owns it (a core reopen keeps firing).
+        if (index.is_project_sig_class(name) || index.is_qualified_project_sig_class(name))
+            && typer
+                .source()
+                .project_declares_module_function_singleton(name, method)
+        {
+            return None;
+        }
         // rigor-rs#813 — `open_names_through_ancestors?` for the singleton
         // kind: a sideless Forwardable open delegation or a computed
         // singleton definer anywhere on the class object's project chain
