@@ -195,8 +195,58 @@ fn kernel_explicit_receiver_folds_like_implicit_self() {
     // Conversion + format folds, same envelope as implicit self.
     assert_eq!(last_call_ty(b"Kernel.format(\"%d\", 1)\n"), "Constant[\"1\"]");
     assert_eq!(last_call_ty(b"Kernel.String(42)\n"), "Constant[\"42\"]");
-    // A non-fold Kernel method is not a fold target → Dynamic (RBS answers).
-    assert_eq!(last_call_ty(b"Kernel.puts(\"x\")\n"), "Dynamic[top]");
+    // A non-fold Kernel method is answered by RBS: `Kernel#puts -> nil`
+    // translates through the reference RbsTypeTranslator (issue #1454).
+    assert_eq!(last_call_ty(b"Kernel.puts(\"x\")\n"), "nil");
+}
+
+/// Issue #1454 — RBS literal-return translation through `RbsTypeTranslator`
+/// (`rbs_type_translator.rb`): the implicit-self `Kernel#puts` / `#print` /
+/// `#warn` / `#printf` literal `nil` returns, `srand -> Integer`, and core
+/// literal/bool/optional returns (`Integer#denominator -> 1`,
+/// `String#empty? -> bool`, `Kernel#<=> -> 0?`, `Dir.chdir -> 0`). The
+/// must-still-match controls keep their reference answers.
+#[test]
+fn rbs_literal_return_translation_matches_reference() {
+    let index = CoreIndex::new();
+    let last_call_ty = |src: &[u8]| -> String {
+        let ast = lower_src(src);
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let mut i = Interner::new();
+        let env = TypeEnv::new();
+        let call_id = ast
+            .iter()
+            .filter_map(|(id, n)| matches!(n, Node::Call { .. }).then_some(id))
+            .last()
+            .unwrap();
+        let ty = typer.type_of(&ast, call_id, &env, &mut i);
+        rigor_types::describe(&i, ty)
+    };
+    // The issue's rows.
+    assert_eq!(last_call_ty(b"puts 1\n"), "nil");
+    assert_eq!(last_call_ty(b"puts\n"), "nil");
+    assert_eq!(last_call_ty(b"print 1\n"), "nil");
+    assert_eq!(last_call_ty(b"warn 1\n"), "nil");
+    assert_eq!(last_call_ty(b"printf \"%s\", 1\n"), "nil");
+    assert_eq!(last_call_ty(b"Kernel.puts 1\n"), "nil");
+    assert_eq!(last_call_ty(b"srand(1)\n"), "Class<1>");
+    assert_eq!(last_call_ty(b"String.new\n"), "Class<0>");
+    // Must-still-match controls.
+    assert_eq!(last_call_ty(b"self.puts 1\n"), "Dynamic[top]");
+    assert_eq!(last_call_ty(b"def puts; \"x\"; end; puts 1\n"), "Dynamic[top]");
+    // Other core literal / bool / optional returns.
+    assert_eq!(last_call_ty(b"Object.new <=> 1\n"), "Constant[0] | nil");
+    // Inherited Kernel#<=> widens to the reference `SPACESHIP_ENVELOPE`
+    // (`Integer | nil`), never `0?` (Hash routinely overrides `<=>`).
+    assert_eq!(last_call_ty(b"Hash.new <=> 1\n"), "Class<1> | nil");
+    assert_eq!(last_call_ty(b"String.new.empty?\n"), "bool");
+    // An optimistic `%a{implicitly-returns-nil}` carrier (`ARGV.first`) must
+    // widen the folded `nil?` constant back to `bool` (reference issue #1172).
+    assert_eq!(last_call_ty(b"ARGV.first.nil?\n"), "bool");
+    assert_eq!(last_call_ty(b"Integer.sqrt(4).denominator\n"), "Constant[1]");
+    assert_eq!(last_call_ty(b"Dir.chdir\n"), "Constant[0]");
+    assert_eq!(last_call_ty(b"File.link(\"a\", \"b\")\n"), "Constant[0]");
 }
 
 /// rigor-rs#1403: explicit `self.name` never binds a top-level `def name`

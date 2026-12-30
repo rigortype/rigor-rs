@@ -1333,10 +1333,18 @@ impl<'i> Typer<'i> {
     /// the reference's — so they decline the `nil` arm on this answer
     /// instead of deciding it.
     pub(crate) fn case_may_exhaust_subject(&self, ast: &LoweredAst, case: NodeId) -> bool {
-        let Node::Case { predicate: Some(subject), branches, else_body, .. } = ast.get(case) else {
+        let Node::Case {
+            predicate: Some(subject),
+            branches,
+            else_body,
+            has_else,
+            ..
+        } = ast.get(case)
+        else {
             return false;
         };
-        if !else_body.is_empty()
+        if *has_else
+            || !else_body.is_empty()
             || branches.is_empty()
             || !branches.iter().all(|&b| matches!(ast.get(b), Node::When { .. }))
             || !case_conditions_can_narrow(ast, case)
@@ -5589,11 +5597,15 @@ impl<'i> Typer<'i> {
         // block overload answers `m { ... }`). Own-surface only inside
         // `implicit_self_literal`; `None` for unresolvable names falls through
         // to the Kernel folds.
+        let mut unmodelled_self = false;
         if let Some(span) = span {
             let (qual, kind) = match self.call_self(ast, span) {
                 crate::dead::CallSelf::Singleton(q) => (q, DefKind::Singleton),
                 crate::dead::CallSelf::Instance(q) => (q, DefKind::Instance),
-                crate::dead::CallSelf::Unmodelled => (String::new(), DefKind::Instance),
+                crate::dead::CallSelf::Unmodelled => {
+                    unmodelled_self = true;
+                    (String::new(), DefKind::Instance)
+                }
             };
             if let Some(ty) = self.project_sig_union_implicit_self_return(
                 &qual, kind, method, args, has_block, interner,
@@ -5700,6 +5712,51 @@ impl<'i> Typer<'i> {
             "format" | "sprintf" | "String" | "Hash" | "Integer" | "Float" | "Array" | "rand"
         );
         if !is_printer && !is_kernel_fold {
+            // Reference `call_receiver_type_for` / `implicit_top_level_self`:
+            // an unmodelled self (file top level, a toplevel `def`, a
+            // receiver-bearing `def`) dispatches as `Nominal[Object]` through
+            // `RbsDispatch`. KernelDispatch's intrinsic names keep the folds
+            // above; every other Kernel/Object name (`puts`, `print`, `warn`,
+            // `printf`, `srand`, …) answers its RBS return translated through
+            // `RbsTypeTranslator` — literal `nil`/`bool`/scalars and concrete
+            // classes alike.
+            if unmodelled_self && !self.file_defines_method(ast, method) {
+                let plain_args = args
+                    .iter()
+                    .all(|&a| !matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }));
+                let arg_count = plain_args.then_some(args.len());
+                let arg_classes = self.rbs_arg_classes(ast, args, env, interner);
+                let arg_shapes = self.rbs_arg_shapes(ast, args, env, interner);
+                let arg_refs: Option<Vec<&str>> =
+                    arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                let arg_binding_permitted =
+                    self.arg_binding_permitted("Object", method, DefKind::Instance);
+                if let Some(ty) =
+                    self.rbs_literal_return("Object", method, false, has_block, interner)
+                {
+                    return Some(ty);
+                }
+                if let Some(answer) = self.source.implicit_self_answer_for_call(
+                    self.index,
+                    "Object",
+                    DefKind::Instance,
+                    method,
+                    arg_count,
+                    has_block,
+                    arg_refs.as_deref(),
+                    arg_shapes.as_deref(),
+                    arg_binding_permitted,
+                ) {
+                    return Some(match answer {
+                        crate::source_index::ImplicitSelfAnswer::Literal(scalar) => {
+                            interner.intern(Type::Constant(scalar))
+                        }
+                        crate::source_index::ImplicitSelfAnswer::Rbs(ret) => {
+                            self.intern_rbs_concrete_return(ret, interner)
+                        }
+                    });
+                }
+            }
             return None;
         }
         // User-redefinition guard (conservative file-wide substitute for the

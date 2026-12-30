@@ -93,6 +93,21 @@ impl SourceIndex {
             .is_some_and(|m| m.contains(method))
     }
 
+    /// Whether the project's source has a named `module_function :method`
+    /// copy on `class_name`'s singleton (the reference's
+    /// `record_module_function_names`, written to
+    /// `discovered_singleton_def_nodes` only — not `discovered_methods`).
+    pub fn project_declares_module_function_singleton(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> bool {
+        let key = class_name.strip_prefix("::").unwrap_or(class_name);
+        self.module_function_singletons
+            .get(key)
+            .is_some_and(|m| m.contains(method))
+    }
+
     /// Whether SOME project method named `method` mutates its positional
     /// parameter at `index` in place. See [`Self::mutated_params`].
     pub fn method_mutates_param(&self, method: &str, index: usize) -> bool {

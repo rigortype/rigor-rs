@@ -1679,13 +1679,22 @@ fn class_narrowing_case_falsey_edge_matrix() {
             "x = 1\ncase x\nwhen 2\n  1\nelse\n  x.frobnicate_zzz\nend\n",
             false,
         ),
-        // An integer RANGE is not `fully_narrowable` (the complement is
-        // two-piece): the falsey edge keeps the carrier wholesale —
-        // `when Integer` after `when 1..3` still witnesses on the reference.
+        // An integer RANGE narrows its falsey edge too (`CaseLiterals
+        // .integer_outside_range`): `1` lies inside `1..3`, so the edge is
+        // `Bot` and the later `when Integer` arm is unreachable — the
+        // reference emits only `flow.unreachable-clause` there, never the
+        // call row.
         (
-            "must_fire_int_range_then_class",
+            "dead_after_int_range_then_class",
             "frobnicate_zzz",
             "x = 1\ncase x\nwhen 1..3\n  1\nwhen Integer\n  x.frobnicate_zzz\nend\n",
+            true,
+        ),
+        // A value outside the range keeps the later class arm alive.
+        (
+            "must_fire_outside_int_range_then_class",
+            "frobnicate_zzz",
+            "x = 5\ncase x\nwhen 1..3\n  1\nwhen Integer\n  x.frobnicate_zzz\nend\n",
             false,
         ),
         // `case`/`in` — a bare class pattern narrows like a `when`, on both

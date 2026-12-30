@@ -194,10 +194,12 @@ impl<'src> Builder<'src> {
                     }
                 })
                 .unwrap_or_default();
+            let has_else = case_node.else_clause().is_some();
             return self.push(Node::Case {
                 predicate,
                 branches,
                 else_body,
+                has_else,
                 span: span_of(&case_node.location()),
             });
         }
@@ -239,10 +241,12 @@ impl<'src> Builder<'src> {
                     }
                 })
                 .unwrap_or_default();
+            let has_else = case_match.else_clause().is_some();
             return self.push(Node::Case {
                 predicate,
                 branches,
                 else_body,
+                has_else,
                 span: span_of(&case_match.location()),
             });
         }
