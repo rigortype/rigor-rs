@@ -1452,6 +1452,7 @@ impl<'pr> Collector<'pr> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // the reference's `record_def_body` signature
     fn class_mixin_record_def(
         &mut self,
         def_node: &PrismNode<'pr>,
