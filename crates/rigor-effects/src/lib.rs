@@ -32,17 +32,15 @@
 //! two standing (see `vendor/effects/PROVENANCE.md`):
 //!
 //! 1. ~~Mutator sets.~~ **Closed.** A class names
-//!    `mutators: array | hash | string` and upstream resolves the name to
-//!    `MutationWidening::ARRAY_MUTATORS` (31) /
-//!    `MutationClassifier::HASH_MUTATORS` (20 — the widening's `HASH_MUTATORS`
-//!    ∪ `HashLookupMutation::MUTATORS` ∪ `rehash`, since the `e59b7b89` pin) /
-//!    `StringMutation::MUTATORS` (42). Upstream keeps those as Ruby
-//!    literals and its internal spec forbids `core.yml` re-spelling them, so
-//!    `harness/vendor_effects.py` EXTRACTS them into
-//!    `vendor/effects/mutators.yml` ([`mutators`]) and [`Catalog`] expands the
-//!    name on both paths upstream does: an instance ROW in its class's set, and
-//!    the posture entry for such a selector. The set NAME is still readable
-//!    ([`ClassEntry::mutator_set`]).
+//!    `mutators: array | hash | string | set` and upstream resolves the name to
+//!    a `Rigor::Effects::ObjectEffects` projection of `object_effects.yml`:
+//!    `array_mutators` (31) / `hash_mutators` (20) / `string_mutators` (42) /
+//!    `set_mutators` (19, #3594). Upstream's internal spec forbids `core.yml`
+//!    re-spelling them, so `harness/vendor_effects.py` GENERATES
+//!    `vendor/effects/mutators.yml` ([`mutators`]) from the resolved
+//!    projections and [`Catalog`] expands the name on both paths upstream does:
+//!    an instance ROW in its class's set, and the posture entry for such a
+//!    selector. The set NAME is still readable ([`ClassEntry::mutator_set`]).
 //! 2. **Narrowing handler BODIES.** A row's `narrow:` names one of the seven
 //!    handlers in upstream's `Effects::Narrowing::HANDLERS`; the name is
 //!    validated against [`catalog::NARROWING_HANDLERS`] and otherwise stays

@@ -12,7 +12,7 @@ see it.
 
 **Generated, not hand-written**, for the reason
 `harness/gen_effects_posture_corpus.py` is: the sets move with the pin (they are
-extracted from upstream's `%i[…]` literals by `harness/vendor_effects.py`), and a
+generated from upstream's `object_effects.yml` projections by `harness/vendor_effects.py`), and a
 hand-list would freeze today's set and go quietly stale. Nothing here encodes what
 either engine ANSWERS — every selector in the vendored file gets the same five
 probes and the differential reports the verdict.
