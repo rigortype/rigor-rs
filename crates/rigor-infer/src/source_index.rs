@@ -194,6 +194,10 @@ pub(crate) struct FoldSite<'a> {
     /// Index of the declaring file in the merge's `files` slice.
     file: usize,
     from_singleton_class: bool,
+    /// N9 inline-RBS decline (issue #1465): this site carries an inline
+    /// annotation (or lives in a class-level annotated class), so its
+    /// body-derived return is declined and it still wins the def slot.
+    inline_rbs_declined: bool,
 }
 
 /// The merged def table Pass 4b folds: `(qualified owner, method, kind) -> every
@@ -423,6 +427,10 @@ pub(crate) struct HarvestedFoldDef {
     /// reference files those as possible/contested rather than a plain
     /// same-file redefinition).
     from_singleton_class: bool,
+    /// N9 inline-RBS decline (issue #1465): the `def` carries an inline
+    /// annotation (or lives in a class-level annotated class), so this site
+    /// must poison its key instead of disappearing from the fold table.
+    inline_rbs_declined: bool,
 }
 
 /// One file's slice of the def-attribution tables — the reference's per-file
@@ -523,6 +531,10 @@ pub struct Harvest {
     /// `project_constant_write_names` (today's set is the bare names of every
     /// qualified write key, i.e. exactly this union).
     constant_write_bare_names: HashSet<String>,
+    /// N9 inline-RBS decline (issue #1465): `(owner, member)` pairs whose
+    /// source member carries an inline annotation (or lives in a class-level
+    /// annotated class/module), so its body-derived contract is declined.
+    inline_rbs_declined_members: Vec<(String, String)>,
 
     // --- ordered replay ----------------------------------------------------
     /// Pass 1, in `ast.iter()` order.
@@ -1005,6 +1017,9 @@ pub struct SourceIndex {
     /// rebuild the chain per call, rigor-rs#1318 finding 3). A pure function
     /// of the frozen discovery tables; built lazily and never mutated after.
     singleton_chains: SingletonChainCache,
+    /// N9 inline-RBS decline (issue #1465): owner class/module name -> the
+    /// member names whose inline annotation is declared-but-unread.
+    inline_rbs_declined_members: HashMap<String, HashSet<String>>,
 }
 
 /// ADR-0023 tier-4b call-site param-binding descriptor (see

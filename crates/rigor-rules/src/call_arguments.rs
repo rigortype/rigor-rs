@@ -86,6 +86,9 @@ pub(crate) fn check_wrong_arity(
         _ => concrete_class_name(interner, index, source, recv_ty)?,
     };
     let bare = strip_root(&class_name);
+    if source.inline_rbs_declined(&class_name, method) || source.inline_rbs_declined(bare, method) {
+        return None;
+    }
 
     // The reference's `rbs_class_known?` reads the isolated RBS registry; the
     // short-key map merges every same-leaf declaration (`Status` collides with
@@ -1054,6 +1057,11 @@ pub(crate) fn check_argument_type_mismatch(
             };
             (name, ov.to_vec())
         };
+    if source.inline_rbs_declined(&class_name, method)
+        || source.inline_rbs_declined(strip_root(&class_name), method)
+    {
+        return None;
+    }
     if overloads.is_empty() {
         return None;
     }

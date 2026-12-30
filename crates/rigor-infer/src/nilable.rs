@@ -962,6 +962,9 @@ impl<'i> Typer<'i> {
                 .map(str::to_string)
         })?;
         let cls = cls_name.as_str();
+        if self.source.inline_rbs_declined(cls, &method) {
+            return None;
+        }
         let project_sig = self.index.is_qualified_project_sig_class(cls);
         if project_sig
             && (!self.index.project_sig_chain_ok(cls) || self.index.is_synthesized_stub(cls))
