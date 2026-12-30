@@ -154,6 +154,22 @@ impl<'i> Typer<'i> {
             // class is unregistered, which is silent.
             ConstLit::BareArray => self.nominal_or_untyped("Array", interner),
             ConstLit::BareHash => self.nominal_or_untyped("Hash", interner),
+            // Mutation widening's nominal carriers (`String`,
+            // `Array[Dynamic[top]]`, `Hash[Dynamic[top], Dynamic[top]]`).
+            ConstLit::Nominal { class, args } => {
+                let ids: Vec<TypeId> =
+                    args.iter().map(|arg| self.intern_const_lit(arg, interner)).collect();
+                match self.index.class_id(class) {
+                    Some(class_id) => interner.intern(Type::Nominal { class: class_id, args: ids }),
+                    None => interner.untyped(),
+                }
+            }
+            ConstLit::Untyped => interner.untyped(),
+            ConstLit::Union(members) => {
+                let ids: Vec<TypeId> =
+                    members.iter().map(|member| self.intern_const_lit(member, interner)).collect();
+                rigor_types::Algebra::union(interner, &ids)
+            }
             // Issue #540 (`fc3b8b42`) — a literal shape the file itself mutates.
             // `Type::Combinator.dynamic(literal)` in the reference: the class
             // survives for dispatch, the SHAPE stops licensing the negative
@@ -2435,11 +2451,7 @@ impl<'i> Typer<'i> {
         self.const_rvalue_typing
             .set(self.const_rvalue_typing.get() - 1);
         let ty = rigor_types::Algebra::union(interner, &members);
-        if w.mutated {
-            interner.intern(Type::Dynamic(ty))
-        } else {
-            ty
-        }
+        self.apply_const_mutation(interner, ty, &w.mutation)
     }
 
     /// rigor-rs#910 — `EmptySeed.erase` (`scope_indexer/empty_seed.rb`): a
@@ -2809,11 +2821,7 @@ impl<'i> Typer<'i> {
         interner: &mut Interner,
     ) -> TypeId {
         let ty = self.intern_const_write_literal_at(&write.literal, true, interner);
-        if write.mutated {
-            interner.intern(Type::Dynamic(ty))
-        } else {
-            ty
-        }
+        self.apply_const_mutation(interner, ty, &write.mutation)
     }
 
     fn intern_const_write_literal_at(
@@ -4809,6 +4817,17 @@ impl<'i> Typer<'i> {
         };
 
         match method {
+            // `h.size` / `h.length` / `h.count` — a closed shape with no
+            // optional keys has a statically known pair count (reference
+            // ShapeDispatch#hash_size).
+            "size" | "length" | "count"
+                if args.is_empty()
+                    && !open
+                    && !members.iter().any(|m| m.optional) =>
+            {
+                Some(interner.intern(Type::Constant(Scalar::Int(members.len() as i64))))
+            }
+
             // `h[k]` / `h.fetch(k)` — a single static scalar key. `[]` surfaces
             // `Constant[nil]` for a missing key; `fetch` declines on a miss (it
             // would raise `KeyError`).

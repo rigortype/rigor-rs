@@ -102,24 +102,158 @@ pub enum ElementReadStep {
 /// [`super::LoweredAst::element_read_path`].
 pub(crate) type ElementReadPath = (Span, String, Vec<ElementReadStep>);
 
-/// `index_step`: an `IntegerNode` is its value, a `SymbolNode` /
-/// `StringNode` a key (decoded as the lowering decodes it, so the key
-/// matches a `HashShape` built from the same literal), anything else `:all`.
-fn index_step(node: &PrismNode<'_>) -> ElementReadStep {
+/// One step of upstream #3264's `MutatedElementCensus.path` read chain —
+/// `S[0] << "b"` reaches `0`, `H.fetch(:a).upcase!` reaches `:a`, `H.dig(:a,
+/// 0)` reaches both. Unlike [`ElementReadStep`] (the local element-read
+/// widening, which folds `first` / `last` to `0` / `-1`), `first` and `last`
+/// stay distinct because a `HashShape` answers them differently; a Bignum
+/// index keeps its exact decimal spelling so it can still name a
+/// `ShapeKey::BigInt` hash key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstElementStep {
+    /// An Integer literal position (negative counts from the end).
+    Index(i64),
+    /// An Integer literal outside `i64` (a Ruby Bignum), carried as its
+    /// signed decimal spelling (mirroring `ShapeKey::BigInt`).
+    BigInt(String),
+    /// `first` with no argument.
+    First,
+    /// `last` with no argument.
+    Last,
+    /// A literal Symbol key (`h[:a]`).
+    Sym(String),
+    /// A literal String key (`h["a"]`).
+    Str(String),
+    /// A literal String key whose bytes are not valid UTF-8 (`h["\xFF"]`).
+    BrokenStr(Vec<u8>),
+    /// Any other index expression — `:all` in the reference, which widens
+    /// every position/key of the carrier.
+    All,
+}
+
+/// The literal-index atom both element-read parsers share. `first` / `last`
+/// and arity are the call parser's business.
+enum LiteralStep {
+    Int(i64),
+    BigInt(String),
+    Sym(String),
+    Str(String),
+    BrokenStr(Vec<u8>),
+    All,
+}
+
+/// `MutatedElementCensus.step_of` / `ElementReadWidening.index_step`: an
+/// `IntegerNode` is its value (Bignum keeps its decimal spelling), a
+/// `SymbolNode` / `StringNode` a key, anything else `:all`.
+fn literal_step(node: &PrismNode<'_>) -> LiteralStep {
     if let Some(int) = node.as_integer_node() {
-        ElementReadStep::Index(super::builder::integer_value(&int.value()))
-    } else if let Some(sym) = node.as_symbol_node() {
-        ElementReadStep::Sym(String::from_utf8_lossy(sym.unescaped()).into_owned())
-    } else if let Some(s) = node.as_string_node() {
+        let value = int.value();
+        return match super::builder::integer_value(&value) {
+            Some(v) => LiteralStep::Int(v),
+            None => LiteralStep::BigInt(super::builder::integer_decimal(&value)),
+        };
+    }
+    if let Some(sym) = node.as_symbol_node() {
+        // Match the lowering's `SymbolLit.raw` so the step names the same
+        // `ShapeKey::Sym` the hash literal built.
+        let raw = match sym.value_loc() {
+            Some(loc) => String::from_utf8_lossy(loc.as_slice()).into_owned(),
+            None => String::from_utf8_lossy(sym.unescaped()).into_owned(),
+        };
+        return LiteralStep::Sym(raw);
+    }
+    if let Some(s) = node.as_string_node() {
         // Invalid UTF-8 keeps its exact bytes: a lossy decode would merge
         // distinct keys (rigor-rs#280).
-        match std::str::from_utf8(s.unescaped()) {
-            Ok(key) => ElementReadStep::Str(key.to_owned()),
-            Err(_) => ElementReadStep::BrokenStr(s.unescaped().to_vec()),
-        }
-    } else {
-        ElementReadStep::All
+        return match std::str::from_utf8(s.unescaped()) {
+            Ok(key) => LiteralStep::Str(key.to_owned()),
+            Err(_) => LiteralStep::BrokenStr(s.unescaped().to_vec()),
+        };
     }
+    LiteralStep::All
+}
+
+/// `ElementReadWidening.index_step`: the local element-read widening's step
+/// for one argument (a Bignum selects no Tuple position).
+fn index_step(node: &PrismNode<'_>) -> ElementReadStep {
+    match literal_step(node) {
+        LiteralStep::Int(v) => ElementReadStep::Index(Some(v)),
+        LiteralStep::BigInt(_) => ElementReadStep::Index(None),
+        LiteralStep::Sym(s) => ElementReadStep::Sym(s),
+        LiteralStep::Str(s) => ElementReadStep::Str(s),
+        LiteralStep::BrokenStr(b) => ElementReadStep::BrokenStr(b),
+        LiteralStep::All => ElementReadStep::All,
+    }
+}
+
+/// `MutatedElementCensus.step_of`: one `ConstElementStep` for an argument.
+fn const_step_of(node: &PrismNode<'_>) -> ConstElementStep {
+    match literal_step(node) {
+        LiteralStep::Int(v) => ConstElementStep::Index(v),
+        LiteralStep::BigInt(d) => ConstElementStep::BigInt(d),
+        LiteralStep::Sym(s) => ConstElementStep::Sym(s),
+        LiteralStep::Str(s) => ConstElementStep::Str(s),
+        LiteralStep::BrokenStr(b) => ConstElementStep::BrokenStr(b),
+        LiteralStep::All => ConstElementStep::All,
+    }
+}
+
+/// `MutatedElementCensus.unparenthesized`: unwrap parentheses around a
+/// single-statement body; any other parentheses node is returned as-is.
+fn const_unparenthesized<'pr>(mut node: PrismNode<'pr>) -> PrismNode<'pr> {
+    while let Some(parens) = node.as_parentheses_node() {
+        let Some(body) = parens.body() else { break };
+        let Some(statements) = body.as_statements_node() else { break };
+        let mut only = statements.body().iter();
+        match (only.next(), only.next()) {
+            (Some(inner), None) => node = inner,
+            _ => break,
+        }
+    }
+    node
+}
+
+/// `MutatedElementCensus.call_steps`: the steps one element-read call
+/// selects, or `None` when the call is not a one-element reader or has the
+/// wrong arity / no receiver.
+fn const_call_steps(call: &crate::ruby_prism::CallNode<'_>) -> Option<Vec<ConstElementStep>> {
+    call.receiver()?;
+    let args: Vec<PrismNode<'_>> = call
+        .arguments()
+        .map_or_else(Vec::new, |a| a.arguments().iter().collect());
+    match call.name().as_slice() {
+        b"first" if args.is_empty() => Some(vec![ConstElementStep::First]),
+        b"last" if args.is_empty() => Some(vec![ConstElementStep::Last]),
+        b"dig" if !args.is_empty() => {
+            Some(args.iter().map(const_step_of).collect())
+        }
+        b"[]" | b"at" if args.len() == 1 => Some(vec![const_step_of(&args[0])]),
+        b"fetch" if (1..=2).contains(&args.len()) => {
+            Some(vec![const_step_of(&args[0])])
+        }
+        _ => None,
+    }
+}
+
+/// `MutatedElementCensus.path`: `[root, steps]` for a chain of single-element
+/// reads down to its root, or `None` when `node` is not such a chain. The
+/// steps are outermost-first; `[]` / `at` take one argument, `first` / `last`
+/// none, `fetch` one or two, `dig` at least one.
+pub(crate) fn const_element_path<'pr>(
+    node: PrismNode<'pr>,
+) -> Option<(PrismNode<'pr>, Vec<ConstElementStep>)> {
+    let mut cursor = const_unparenthesized(node);
+    let mut chunks: Vec<Vec<ConstElementStep>> = Vec::new();
+    while let Some(call) = cursor.as_call_node() {
+        let steps = const_call_steps(&call)?;
+        chunks.push(steps);
+        cursor = const_unparenthesized(call.receiver()?);
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    let steps = chunks.into_iter().rev().flatten().collect();
+    Some((cursor, steps))
 }
 
 /// Upstream v0.4.7 (#2395, `ElementReadWidening.element_read_path`): the
