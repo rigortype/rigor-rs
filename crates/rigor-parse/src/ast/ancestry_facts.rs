@@ -64,6 +64,7 @@ use crate::ruby_prism::{self, Node as PrismNode, Visit};
 
 use super::constant_path;
 use super::constant_string;
+use super::mixin_marks::{collect_mixin_marks, EnvelopeMark};
 use crate::ast::{ConstPathChain, NameTrie};
 
 /// The name an owner side lists when an edge was written that the port cannot
@@ -350,6 +351,11 @@ pub struct AncestryFacts {
     /// contested (rigor-rs#976). `contest_envelope` only adds: a later certain
     /// `def` does not clear a row. Distinct from [`Self::possible_methods`].
     pub contested_envelopes: Vec<(String, String)>,
+    /// Upstream v0.5.1 (rigor#3732/#3769/#3771/#3895/#3567) — the per-owner
+    /// envelope marks the class-mixed mark and its discharges read: the
+    /// reference's `DiscoveryIndex#discovered_parameter_envelopes` surface,
+    /// with `<hook-reach>` and `<value-used>` as reserved owners.
+    pub envelopes: Vec<(String, EnvelopeMark)>,
 }
 
 /// `RequiredFeatures::VENDORED_DIRS`' keys: the features whose vendored gem
@@ -686,7 +692,7 @@ fn main_self_literal(n: &PrismNode<'_>) -> bool {
 /// Every other kind keeps the depth==1 visitor — `CallNode` / `DefNode`
 /// / `ParametersNode` are not on the control-flow list, and emptying
 /// them dropped mixin-taint writes inside blocks (`send(m, …)`).
-fn compact_children<'pr>(n: &PrismNode<'pr>) -> Vec<PrismNode<'pr>> {
+pub(super) fn compact_children<'pr>(n: &PrismNode<'pr>) -> Vec<PrismNode<'pr>> {
     if main_self_control_flow(n) {
         struct Direct<'pr> {
             out: Vec<PrismNode<'pr>>,
@@ -805,7 +811,7 @@ fn recv_self_in_singleton(node: &ruby_prism::DefNode<'_>, singleton: bool) -> bo
     singleton && node.receiver().is_some_and(|r| r.as_self_node().is_some())
 }
 
-fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
+pub(super) fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
     let l = n.location();
     (l.start_offset(), l.end_offset())
 }
@@ -814,7 +820,7 @@ fn span_key(n: &PrismNode<'_>) -> (usize, usize) {
 /// marker}` triple — POD, no `Drop` and no `Copy`/`Clone` impl — so a bitwise
 /// copy is a second handle to the same parse-owned node, exactly what
 /// `Node::as_node()` returns for the typed nodes.
-fn node_copy<'pr>(n: &PrismNode<'pr>) -> PrismNode<'pr> {
+pub(super) fn node_copy<'pr>(n: &PrismNode<'pr>) -> PrismNode<'pr> {
     // SAFETY: `Node` is an enum of raw pointers and `PhantomData` only; it
     // owns nothing (the parse result owns the arena), so duplicating it
     // bitwise cannot double-free or alias mutably.
@@ -5472,6 +5478,7 @@ pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
     };
     c.visit(root);
     c.out.singleton_locals = super::singleton_locals::collect(root);
+    c.out.envelopes = collect_mixin_marks(root);
     c.out
 }
 

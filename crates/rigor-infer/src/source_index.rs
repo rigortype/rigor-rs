@@ -51,6 +51,7 @@ mod refinement_reach;
 mod cruby_definers;
 mod refine_walk;
 mod resolution_chain;
+mod class_mixed;
 mod ruby_library_roots;
 mod pre_eval;
 pub(crate) use resolution_chain::{AncestryIndex, ConstantScopeWorlds};
@@ -614,6 +615,13 @@ pub struct SourceIndex {
     /// Upstream v0.4.1 (ADR-119): the merged ancestry facts the
     /// direct-statement harvest cannot vouch for — see [`AncestryIndex`].
     ancestry: AncestryIndex,
+    /// Upstream v0.5.1 (#3831): the `:class_mixed` view memo, keyed on the
+    /// `CoreIndex` identity (its RBS module surface decides listability).
+    class_mixed_view: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<usize, std::sync::Arc<class_mixed::ClassMixedView>>>,
+    >,
+    /// Per-owner `every_name?` memo for the class-mixed mark.
+    class_mixed_every: std::sync::OnceLock<std::sync::Mutex<HashMap<String, bool>>>,
     /// PROJECT-WIDE toplevel method names, for `call.unresolved-toplevel` (ref
     /// ADR-34). A name is here iff SOME analyzed file declares it OUTSIDE any
     /// class/module — a toplevel `def foo` (Object private method), or an

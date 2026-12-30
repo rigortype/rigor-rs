@@ -1909,6 +1909,12 @@ pub struct CoreData {
     /// qualified path the reference uses (`is_project_sig_class` is short-key
     /// and would miss `Outer::Inner`).
     qualified_project_sig_classes: HashSet<&'static str>,
+    /// Upstream v0.5.1 (#3769) — the classes/modules declared by Ruby core or
+    /// a stdlib library (`RbsLoader#core_or_stdlib_class?`), attributed by the
+    /// signature file they came from (the vendored `core/` + `stdlib/`, never
+    /// the rigor overlay or a project `sig/`). Read only by `same_definer?`'s
+    /// `core_answers?` discharge.
+    core_stdlib_classes: Arc<HashSet<&'static str>>,
     /// Issue #159: the members of `qualified_project_sig_classes` whose FIRST
     /// declaring file's glob spelling is under no configured signature path
     /// as SPELLED (`signature_paths: [Sig]` over `sig/`). The run-stats
@@ -2700,6 +2706,7 @@ impl CoreData {
                 }
             }
         }
+        let core_stdlib_classes = core_stdlib_classes_for(&source, core_root);
         if !classes.is_empty() {
             let mut data = Self {
                 source,
@@ -2710,6 +2717,7 @@ impl CoreData {
                 toplevel_classes,
                 project_sig_classes,
                 qualified_project_sig_classes,
+                core_stdlib_classes,
                 stats_unattributed_classes,
                 type_alias_defs,
                 type_alias_params,
@@ -3864,6 +3872,14 @@ impl CoreData {
     pub fn is_qualified_module(&self, qname: &str) -> bool {
         let qname = qname.strip_prefix("::").unwrap_or(qname);
         self.qualified.get(qname).is_some_and(|e| e.is_module)
+    }
+
+    /// Upstream v0.5.1 (#3769, `RbsLoader#core_or_stdlib_class?`): whether
+    /// `qname` is declared by Ruby core or a stdlib library (the vendored
+    /// `core/` + `stdlib/` files, never the overlay or a project `sig/`).
+    pub fn core_or_stdlib_class(&self, qname: &str) -> bool {
+        let qname = qname.strip_prefix("::").unwrap_or(qname);
+        self.core_stdlib_classes.contains(qname)
     }
 
     /// The subtyping relation of two RBS-known class names, a faithful port of
@@ -12711,6 +12727,7 @@ impl CoreData {
         // whole key set is the top-level set (defect 2: `knows_toplevel_class`
         // of a curated class is `true`, of an unknown name is `false`).
         let toplevel_classes: HashSet<&'static str> = classes.keys().copied().collect();
+        let core_stdlib_classes: Arc<HashSet<&'static str>> = Arc::new(classes.keys().copied().collect());
         Self {
             source: RbsSource::Stub,
             max_class_key_len: classes.keys().map(|k| k.len()).max().unwrap_or(0),
@@ -12720,6 +12737,7 @@ impl CoreData {
             toplevel_classes,
             project_sig_classes: HashSet::new(),
             qualified_project_sig_classes: HashSet::new(),
+            core_stdlib_classes,
             stats_unattributed_classes: HashSet::new(),
             // The stub models no type aliases or interfaces (the ATM substrate
             // needs the real embedded RBS); empty keeps the accessors inert.
@@ -19072,6 +19090,94 @@ fn ingest_group(
 /// the index is identical to ingesting the vendored tree from disk. The embedded
 /// set is the whole `core/` ⊕ the `DEFAULT_LIBRARIES` stdlib closure already
 /// resolved at vendoring time, so no `manifest.yaml` walk is needed here.
+/// The core/stdlib provenance set for the active signature source: names
+/// declared by the vendored `core/` + `stdlib/` files (never the rigor
+/// overlay), or by a supplied `core_root` plus the embedded stdlib closure.
+fn embedded_core_stdlib_classes() -> Arc<HashSet<&'static str>> {
+    static CACHE: std::sync::OnceLock<Arc<HashSet<&'static str>>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut out = HashSet::new();
+            for (n, c) in EMBEDDED_RBS {
+                if !is_overlay(n) {
+                    for (q, _, _) in declared_arities(c) {
+                        out.insert(q);
+                    }
+                }
+            }
+            Arc::new(out)
+        })
+        .clone()
+}
+
+fn core_stdlib_classes_for(
+    source: &RbsSource,
+    core_root: Option<&std::path::Path>,
+) -> Arc<HashSet<&'static str>> {
+    let mut out = HashSet::new();
+    if let Some(dir) = core_root {
+        let mut found = Vec::new();
+        glob_rbs(dir, &mut found);
+        found.sort();
+        for f in found {
+            if let Ok(code) = std::fs::read_to_string(f) {
+                let code: &'static str = intern(&code);
+                for (q, _, _) in declared_arities(code) {
+                    out.insert(q);
+                }
+            }
+        }
+        for (n, c) in EMBEDDED_RBS {
+            if !is_overlay(n) && n.starts_with("stdlib/") {
+                for (q, _, _) in declared_arities(c) {
+                    out.insert(q);
+                }
+            }
+        }
+        return Arc::new(out);
+    }
+    match source {
+        RbsSource::Embedded => return embedded_core_stdlib_classes(),
+        RbsSource::Override(path) => {
+            let dir = std::path::Path::new(path);
+            let mut found = Vec::new();
+            glob_rbs(dir, &mut found);
+            if let Some(root) = dir.parent() {
+                let stdlib = root.join("stdlib");
+                let mut loaded: HashSet<String> = HashSet::new();
+                let mut queue: Vec<String> =
+                    DEFAULT_LIBRARIES.iter().map(|s| s.to_string()).collect();
+                while let Some(lib) = queue.pop() {
+                    if !loaded.insert(lib.clone()) {
+                        continue;
+                    }
+                    let lib_dir = stdlib.join(&lib).join("0");
+                    if !lib_dir.is_dir() {
+                        continue;
+                    }
+                    glob_rbs(&lib_dir, &mut found);
+                    for dep in manifest_deps(&lib_dir.join("manifest.yaml")) {
+                        if !loaded.contains(&dep) {
+                            queue.push(dep);
+                        }
+                    }
+                }
+            }
+            found.sort();
+            for f in found {
+                if let Ok(code) = std::fs::read_to_string(f) {
+                    let code: &'static str = intern(&code);
+                    for (q, _, _) in declared_arities(code) {
+                        out.insert(q);
+                    }
+                }
+            }
+        }
+        RbsSource::Stub => {}
+    }
+    Arc::new(out)
+}
+
 fn ingest_embedded(builder: &mut Builder) {
     // Upstream rbs (`core/`, `stdlib/`) first, the rigor-owned overlay LAST —
     // the reference's own load order (`rbs_loader.rb` adds `vendored_gem_sigs/`

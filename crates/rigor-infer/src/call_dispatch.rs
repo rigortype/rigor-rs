@@ -635,7 +635,11 @@ impl<'i> Typer<'i> {
         // rule's view of a project constant changes. Any miss falls through
         // (Dynamic, silent) — a project constant still types Dynamic as before.
         if let Node::ConstantRead { name, dynamic_base: false, .. } = ast.get(receiver) {
-            if !name.is_empty() {
+            if !name.is_empty()
+                && !self
+                    .source
+                    .class_mixed_singleton_open(self.index, name, method)
+            {
                 // rigor-rs#450: a project-sig declaration answers ahead of
                 // the body fold, resolved lexically — `T.one` inside `module
                 // A` reads `A::T`'s signature, not a toplevel `T`'s fold.

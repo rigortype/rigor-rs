@@ -106,6 +106,7 @@ mod overload_type_args_1361_tests;
 mod explicit_self_1394_tests;
 #[cfg(test)]
 mod explicit_self_1403_tests;
+mod mixin_marks_1478_tests;
 #[cfg(test)]
 mod meta_new_self_1404_tests;
 
