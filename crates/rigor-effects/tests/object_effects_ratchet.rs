@@ -39,7 +39,8 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/expr_type.rs", 13),
     ("crates/rigor-infer/src/flow_eval.rs", 6),
     ("crates/rigor-infer/src/flow_writes.rs", 7),
-    ("crates/rigor-infer/src/folding.rs", 26),
+    // Constant<Regexp> reader names (#1400); not an object-effects projection.
+    ("crates/rigor-infer/src/folding.rs", 27),
     ("crates/rigor-infer/src/loop_edges.rs", 4),
     ("crates/rigor-infer/src/match_globals.rs", 2),
     ("crates/rigor-infer/src/match_rebinding.rs", 9),
@@ -794,7 +795,7 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 186, "the pinned ratchet total moved");
+    assert_eq!(total, 187, "the pinned ratchet total moved");
     assert_eq!(measured.len(), 41, "the pinned ratchet file count moved");
 }
 
