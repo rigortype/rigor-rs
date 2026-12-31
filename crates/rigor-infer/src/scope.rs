@@ -1,7 +1,12 @@
 //! The immutable flow scope from ADR-0047. Production readers consume it
 //! through the snapshot derivation in `scope_readers.rs`.
 
-use std::{cell::RefCell, hash::Hash, rc::Rc};
+use std::{
+    cell::RefCell,
+    hash::Hash,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+};
 
 use imbl::{HashMap, HashSet, Vector};
 use rigor_parse::NodeId;
@@ -12,7 +17,45 @@ use crate::optimistic_origin::{
 };
 use crate::LocalKey as Name;
 
+mod field_policy;
+
 type Bindings<K = Name> = HashMap<K, TypeId>;
+type StampMap<K = Name> = HashMap<K, WriteStamp>;
+
+/// The next [`WriteStamp`] minted process-wide (the `NEXT_UID` pattern,
+/// `crates/rigor-types/src/interner.rs:11`).
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+/// Identity of one write transition's entry or table — the port's analogue of
+/// the reference's Ruby object identity (`equal?`, ADR-139 R2 / plan I1).
+/// Equality-only: never ordered, rendered, or persisted (I11). Minted only
+/// inside `Scope`'s transition methods; nothing reads a stamp at the pin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteStamp(u64);
+
+impl WriteStamp {
+    /// The shared initial empty-table stamp (upstream's frozen empty tables
+    /// are shared objects too); never minted by a transition.
+    const INITIAL: Self = Self(0);
+
+    /// Mint a fresh stamp for one write transition.
+    fn next() -> Self {
+        Self(NEXT_STAMP.fetch_add(1, AtomicOrdering::Relaxed))
+    }
+}
+
+impl Default for WriteStamp {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl std::fmt::Debug for WriteStamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render the counter: stamps are equality-only (I11).
+        f.write_str("WriteStamp(..)")
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Var {
@@ -233,11 +276,15 @@ pub(crate) fn is_match_data_global(name: &str) -> bool {
 #[derive(Debug, Default)]
 struct AdvisoryTables {
     dynamic_origins: HashMap<NodeId, DynamicOrigin>,
+    dynamic_origins_stamp: WriteStamp,
     void_origins: HashMap<NodeId, VoidOrigin>,
+    void_origins_stamp: WriteStamp,
     plugin_typed_calls: HashSet<NodeId>,
+    plugin_typed_calls_stamp: WriteStamp,
     // Reference `Scope#record_optimistic_origin` mutates the shared table in
     // place; interior mutability keeps that shared-across-clones identity.
     optimistic_origins: RefCell<HashMap<NodeId, OptimisticCause>>,
+    optimistic_origins_stamp: RefCell<WriteStamp>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -312,6 +359,72 @@ struct ScopeFields {
     // provenance, not a reference Scope field; the join rule is conservative
     // union, matching `declined`'s one-poisoned-edge semantics.
     declined_locals: HashSet<Name>,
+    // Write stamps (ADR-139 R2 / plan I1): per-entry stamps for the binding
+    // and narrowing tables, per-table stamps for the nine mark tables and
+    // advisory's four. Equality-only, never rendered or persisted; no reader
+    // at the pin (Phase 1.5 is neutral).
+    local_stamps: StampMap,
+    ivar_stamps: StampMap,
+    cvar_stamps: StampMap,
+    global_stamps: StampMap,
+    indexed_narrowing_stamps: StampMap<IndexedKey>,
+    method_chain_narrowing_stamps: StampMap<ChainKey>,
+    constant_narrowing_stamps: StampMap,
+    declaration_sourced_stamp: WriteStamp,
+    published_constant_sourced_stamp: WriteStamp,
+    repeated_or_writes_stamp: WriteStamp,
+    optimistic_locals_stamp: WriteStamp,
+    optimistic_ivars_stamp: WriteStamp,
+    local_origins_stamp: WriteStamp,
+    ivar_origins_stamp: WriteStamp,
+    guard_records_stamp: WriteStamp,
+    construction_facts_stamp: WriteStamp,
+}
+
+impl ScopeFields {
+    /// Every field of `ScopeFields`, for the `FieldPolicy::check` contract
+    /// test. Rust cannot reflect over struct fields, so this list's sync with
+    /// the struct is by convention + review; the direction that matters (a
+    /// field with no row) is closed once the name is listed here.
+    pub(crate) const FIELD_NAMES: &'static [&'static str] = &[
+        "locals",
+        "ivars",
+        "cvars",
+        "globals",
+        "fact_store",
+        "self_type",
+        "indexed_narrowings",
+        "method_chain_narrowings",
+        "declaration_sourced",
+        "published_constant_sourced",
+        "struct_fold_safe_locals",
+        "opaque_block_self",
+        "block_self_unknown",
+        "singleton_class_body",
+        "lexical_nesting",
+        "advisory",
+        "local_origins",
+        "ivar_origins",
+        "optimistic_locals",
+        "optimistic_ivars",
+        "construction_facts",
+        "collection_classes",
+        "repeated_or_writes",
+        "match_frame",
+        "declared_refinements",
+        "constant_narrowings",
+        "guard_records",
+        "bot_guard_classes",
+        "class_narrowings",
+        "class_assertions",
+        "chain_class_narrowings",
+        "chain_class_origins",
+        "chain_class_guards",
+        "class_narrowing_origins",
+        "widened_class_guards",
+        "declined",
+        "declined_locals",
+    ];
 }
 
 #[derive(Clone, Debug)]
@@ -457,7 +570,9 @@ impl Scope {
         }
         let mut fields = (*self.fields).clone();
         for (name, ty) in bindings {
-            fields.locals.insert(Name::from(name.as_str()), *ty);
+            let name = Name::from(name.as_str());
+            fields.locals.insert(name.clone(), *ty);
+            fields.local_stamps.insert(name, WriteStamp::next());
         }
         Self {
             interner_uid: self.interner_uid,
@@ -548,6 +663,7 @@ impl Scope {
             .entry(name.into())
             .or_default()
             .insert(fact);
+        fields.construction_facts_stamp = WriteStamp::next();
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -592,7 +708,8 @@ impl Scope {
             &names,
             keep_marks,
         );
-        fields.locals.insert(name, ty);
+        fields.locals.insert(name.clone(), ty);
+        fields.local_stamps.insert(name, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -621,13 +738,28 @@ impl Scope {
             key.receiver != var
                 && !matches!(&key.index, Index::KeyExpr { root, .. } if *root == var)
         });
+        fields.indexed_narrowing_stamps.retain(|key, _| {
+            key.receiver != var
+                && !matches!(&key.index, Index::KeyExpr { root, .. } if *root == var)
+        });
         fields
             .method_chain_narrowings
             .retain(|key, _| key.receiver != var);
-        fields.declaration_sourced.sourced.remove(&var);
-        fields.published_constant_sourced.remove(&var);
-        fields.ivar_origins.remove(&name);
-        fields.optimistic_ivars.remove(&name);
+        fields
+            .method_chain_narrowing_stamps
+            .retain(|key, _| key.receiver != var);
+        if fields.declaration_sourced.sourced.remove(&var).is_some() {
+            fields.declaration_sourced_stamp = WriteStamp::next();
+        }
+        if fields.published_constant_sourced.remove(&var).is_some() {
+            fields.published_constant_sourced_stamp = WriteStamp::next();
+        }
+        if fields.ivar_origins.remove(&name).is_some() {
+            fields.ivar_origins_stamp = WriteStamp::next();
+        }
+        if fields.optimistic_ivars.remove(&name).is_some() {
+            fields.optimistic_ivars_stamp = WriteStamp::next();
+        }
         fields
             .bot_guard_classes
             .remove(&BotGuardKey::Guard(GuardKey::Ivar(name.clone())));
@@ -636,9 +768,11 @@ impl Scope {
                 fields
                     .guard_records
                     .insert(GuardKey::Ivar(name.clone()), pre_guard);
+                fields.guard_records_stamp = WriteStamp::next();
             }
         }
-        fields.ivars.insert(name, ty);
+        fields.ivars.insert(name.clone(), ty);
+        fields.ivar_stamps.insert(name, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -650,7 +784,9 @@ impl Scope {
     /// record for the same variable; a guard edge uses `with_guarded_global`.
     pub(crate) fn with_cvar(&self, name: &str, ty: TypeId) -> Self {
         let mut fields = (*self.fields).clone();
-        fields.cvars.insert(name.into(), ty);
+        let name: Name = name.into();
+        fields.cvars.insert(name.clone(), ty);
+        fields.cvar_stamps.insert(name, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -660,14 +796,26 @@ impl Scope {
     pub(crate) fn with_global(&self, name: &str, ty: TypeId) -> Self {
         let mut fields = (*self.fields).clone();
         let name: Name = name.into();
-        fields.declaration_sourced.sourced.remove(&Var::Global(name.clone()));
-        fields
+        if fields
+            .declaration_sourced
+            .sourced
+            .remove(&Var::Global(name.clone()))
+            .is_some()
+        {
+            fields.declaration_sourced_stamp = WriteStamp::next();
+        }
+        if fields
             .guard_records
-            .remove(&GuardKey::Global(name.clone()));
+            .remove(&GuardKey::Global(name.clone()))
+            .is_some()
+        {
+            fields.guard_records_stamp = WriteStamp::next();
+        }
         fields
             .bot_guard_classes
             .remove(&BotGuardKey::Guard(GuardKey::Global(name.clone())));
-        fields.globals.insert(name, ty);
+        fields.globals.insert(name.clone(), ty);
+        fields.global_stamps.insert(name, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -687,6 +835,11 @@ impl Scope {
             .optimistic_origins
             .borrow_mut()
             .insert(node, cause);
+        *self
+            .fields
+            .advisory
+            .optimistic_origins_stamp
+            .borrow_mut() = WriteStamp::next();
     }
 
     /// `Scope#optimistic_local` / `optimistic_ivar` (scope.rb:535–536).
@@ -721,6 +874,7 @@ impl Scope {
         let mark = bound_mark(cause, miss);
         let mut fields = (*self.fields).clone();
         fields.optimistic_locals.insert(name.into(), mark);
+        fields.optimistic_locals_stamp = WriteStamp::next();
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -740,6 +894,7 @@ impl Scope {
         let mark = bound_mark(cause, miss);
         let mut fields = (*self.fields).clone();
         fields.optimistic_ivars.insert(name.into(), mark);
+        fields.optimistic_ivars_stamp = WriteStamp::next();
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -756,6 +911,7 @@ impl Scope {
         }
         let mut fields = (*self.fields).clone();
         fields.globals.remove(name);
+        fields.global_stamps.remove(name);
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -806,6 +962,9 @@ impl Scope {
         }
         let mut fields = (*self.fields).clone();
         fields.globals.retain(|name, _| !is_match_data_global(name));
+        fields
+            .global_stamps
+            .retain(|name, _| !is_match_data_global(name));
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -821,10 +980,15 @@ impl Scope {
         }
         let untyped = types.untyped();
         let mut fields = (*self.fields).clone();
-        for (name, ty) in fields.globals.iter_mut() {
-            if is_match_data_global(name) {
-                *ty = untyped;
-            }
+        let stamped: Vec<Name> = fields
+            .globals
+            .keys()
+            .filter(|name| is_match_data_global(name))
+            .cloned()
+            .collect();
+        for name in stamped {
+            fields.globals.insert(name.clone(), untyped);
+            fields.global_stamps.insert(name, WriteStamp::next());
         }
         Self {
             interner_uid: self.interner_uid,
@@ -853,8 +1017,10 @@ impl Scope {
         let untyped = types.untyped();
         let mut fields = (*self.fields).clone();
         for name in names {
-            if fields.globals.contains_key(*name) {
-                fields.globals.insert((*name).into(), untyped);
+            let key: Name = (*name).into();
+            if fields.globals.contains_key(&key) {
+                fields.globals.insert(key.clone(), untyped);
+                fields.global_stamps.insert(key, WriteStamp::next());
             }
         }
         Self {
@@ -921,6 +1087,7 @@ impl Scope {
         }
         let mut fields = (*self.fields).clone();
         fields.guard_records.remove(&key);
+        fields.guard_records_stamp = WriteStamp::next();
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -952,24 +1119,28 @@ impl Scope {
                 GuardKey::Global(name) => {
                     if let Some(&current) = fields.globals.get(&name) {
                         let joined = rigor_types::Algebra::union(types, &[pre_guard, current]);
-                        fields.globals.insert(name, joined);
+                        fields.globals.insert(name.clone(), joined);
+                        fields.global_stamps.insert(name, WriteStamp::next());
                     }
                 }
                 GuardKey::Constant(name) => {
                     if let Some(&current) = fields.constant_narrowings.get(&name) {
                         let joined = rigor_types::Algebra::union(types, &[pre_guard, current]);
-                        fields.constant_narrowings.insert(name, joined);
+                        fields.constant_narrowings.insert(name.clone(), joined);
+                        fields.constant_narrowing_stamps.insert(name, WriteStamp::next());
                     }
                 }
                 GuardKey::Ivar(name) => {
                     if let Some(&current) = fields.ivars.get(&name) {
                         let joined = rigor_types::Algebra::union(types, &[pre_guard, current]);
-                        fields.ivars.insert(name, joined);
+                        fields.ivars.insert(name.clone(), joined);
+                        fields.ivar_stamps.insert(name, WriteStamp::next());
                     }
                 }
             }
         }
         fields.guard_records.clear();
+        fields.guard_records_stamp = WriteStamp::next();
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -987,19 +1158,28 @@ impl Scope {
     ) -> Self {
         let mut fields = (*self.fields).clone();
         let name: Name = name.into();
-        fields.declaration_sourced.sourced.remove(&Var::Global(name.clone()));
+        if fields
+            .declaration_sourced
+            .sourced
+            .remove(&Var::Global(name.clone()))
+            .is_some()
+        {
+            fields.declaration_sourced_stamp = WriteStamp::next();
+        }
         let key = GuardKey::Global(name.clone());
         if record {
             if !fields.guard_records.contains_key(&key) {
                 fields.guard_records.insert(key.clone(), pre_guard);
+                fields.guard_records_stamp = WriteStamp::next();
             }
-        } else {
-            fields.guard_records.remove(&key);
+        } else if fields.guard_records.remove(&key).is_some() {
+            fields.guard_records_stamp = WriteStamp::next();
         }
         fields
             .bot_guard_classes
             .remove(&BotGuardKey::Guard(key));
-        fields.globals.insert(name, ty);
+        fields.globals.insert(name.clone(), ty);
+        fields.global_stamps.insert(name, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1014,11 +1194,13 @@ impl Scope {
         let guard = GuardKey::Constant(key.clone());
         if !fields.guard_records.contains_key(&guard) {
             fields.guard_records.insert(guard.clone(), pre_guard);
+            fields.guard_records_stamp = WriteStamp::next();
         }
         fields
             .bot_guard_classes
             .remove(&BotGuardKey::Guard(guard));
-        fields.constant_narrowings.insert(key, ty);
+        fields.constant_narrowings.insert(key.clone(), ty);
+        fields.constant_narrowing_stamps.insert(key, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1477,13 +1659,14 @@ impl Scope {
         ty: TypeId,
     ) -> Self {
         let mut fields = (*self.fields).clone();
-        fields.method_chain_narrowings.insert(
-            ChainKey {
-                receiver: receiver_kind.var(receiver_name),
-                method: method_name.into(),
-            },
-            ty,
-        );
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        fields.method_chain_narrowings.insert(key.clone(), ty);
+        fields
+            .method_chain_narrowing_stamps
+            .insert(key, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1511,6 +1694,9 @@ impl Scope {
             .method_chain_narrowings
             .retain(|key, _| key.receiver != receiver);
         fields
+            .method_chain_narrowing_stamps
+            .retain(|key, _| key.receiver != receiver);
+        fields
             .chain_class_narrowings
             .retain(|key, _| key.receiver != receiver);
         Self {
@@ -1529,9 +1715,11 @@ impl Scope {
         ty: TypeId,
     ) -> Self {
         let mut fields = (*self.fields).clone();
+        let key = IndexedKey::new(receiver_kind, receiver_name, key);
+        fields.indexed_narrowings.insert(key.clone(), ty);
         fields
-            .indexed_narrowings
-            .insert(IndexedKey::new(receiver_kind, receiver_name, key), ty);
+            .indexed_narrowing_stamps
+            .insert(key, WriteStamp::next());
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1554,6 +1742,7 @@ impl Scope {
         }
         let mut fields = (*self.fields).clone();
         fields.indexed_narrowings.remove(&lookup);
+        fields.indexed_narrowing_stamps.remove(&lookup);
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1579,6 +1768,9 @@ impl Scope {
         let mut fields = (*self.fields).clone();
         fields
             .indexed_narrowings
+            .retain(|key, _| key.receiver != receiver);
+        fields
+            .indexed_narrowing_stamps
             .retain(|key, _| key.receiver != receiver);
         Self {
             interner_uid: self.interner_uid,
@@ -1642,6 +1834,14 @@ impl Scope {
                 .iter()
                 .all(|point| point.fields.method_chain_narrowings.get(key) == Some(ty))
         });
+        let kept_indexed = &fields.indexed_narrowings;
+        fields
+            .indexed_narrowing_stamps
+            .retain(|key, _| kept_indexed.contains_key(key));
+        let kept_chains = &fields.method_chain_narrowings;
+        fields
+            .method_chain_narrowing_stamps
+            .retain(|key, _| kept_chains.contains_key(key));
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1765,14 +1965,60 @@ impl ScopeFields {
     /// scope.rb:2815. Each field is named explicitly so a new field must be
     /// assigned a join rule, not silently inherited from one edge.
     fn build_joined_scope(&self, other: &Self, types: &mut Interner) -> Self {
-        let ivars = join_bindings(&self.ivars, &other.ivars, types);
-        let mut globals = join_bindings(&self.globals, &other.globals, types);
+        let (ivars, ivar_stamps) = join_bindings(
+            &self.ivars,
+            &other.ivars,
+            &self.ivar_stamps,
+            &other.ivar_stamps,
+            types,
+        );
+        let (mut globals, mut global_stamps) = join_bindings(
+            &self.globals,
+            &other.globals,
+            &self.global_stamps,
+            &other.global_stamps,
+            types,
+        );
         // `unbind_split_last_line` (scope.rb:2684).
         if globals.contains_key("$_") && self.globals.get("$_") != other.globals.get("$_") {
             globals.remove("$_");
+            global_stamps.remove("$_");
         }
-        let constant_narrowings =
-            join_bindings(&self.constant_narrowings, &other.constant_narrowings, types);
+        let (constant_narrowings, constant_narrowing_stamps) = join_bindings(
+            &self.constant_narrowings,
+            &other.constant_narrowings,
+            &self.constant_narrowing_stamps,
+            &other.constant_narrowing_stamps,
+            types,
+        );
+        let (locals, local_stamps) = join_bindings(
+            &self.locals,
+            &other.locals,
+            &self.local_stamps,
+            &other.local_stamps,
+            types,
+        );
+        let (cvars, cvar_stamps) = join_bindings(
+            &self.cvars,
+            &other.cvars,
+            &self.cvar_stamps,
+            &other.cvar_stamps,
+            types,
+        );
+        let (indexed_narrowings, indexed_narrowing_stamps) = join_bindings(
+            &self.indexed_narrowings,
+            &other.indexed_narrowings,
+            &self.indexed_narrowing_stamps,
+            &other.indexed_narrowing_stamps,
+            types,
+        );
+        let (method_chain_narrowings, method_chain_narrowing_stamps) = join_bindings(
+            &self.method_chain_narrowings,
+            &other.method_chain_narrowings,
+            &self.method_chain_narrowing_stamps,
+            &other.method_chain_narrowing_stamps,
+            types,
+        );
         let guard_records = join_guard_records(
             &self.guard_records,
             &other.guard_records,
@@ -1784,22 +2030,14 @@ impl ScopeFields {
             },
         );
         Self {
-            locals: join_bindings(&self.locals, &other.locals, types),
+            locals,
             ivars,
-            cvars: join_bindings(&self.cvars, &other.cvars, types),
+            cvars,
             globals,
             fact_store: join_facts(&self.fact_store, &other.fact_store),
             self_type: self.self_type.filter(|_| self.self_type == other.self_type),
-            indexed_narrowings: join_bindings(
-                &self.indexed_narrowings,
-                &other.indexed_narrowings,
-                types,
-            ),
-            method_chain_narrowings: join_bindings(
-                &self.method_chain_narrowings,
-                &other.method_chain_narrowings,
-                types,
-            ),
+            indexed_narrowings,
+            method_chain_narrowings,
             declaration_sourced: self.declaration_sourced.join(&other.declaration_sourced),
             published_constant_sourced: union_set(
                 &self.published_constant_sourced,
@@ -1889,6 +2127,40 @@ impl ScopeFields {
             ),
             declined: self.declined || other.declined,
             declined_locals: union_set(&self.declined_locals, &other.declined_locals),
+            local_stamps,
+            ivar_stamps,
+            cvar_stamps,
+            global_stamps,
+            indexed_narrowing_stamps,
+            method_chain_narrowing_stamps,
+            constant_narrowing_stamps,
+            declaration_sourced_stamp: joined_stamp(
+                self.declaration_sourced_stamp,
+                other.declaration_sourced_stamp,
+            ),
+            published_constant_sourced_stamp: joined_stamp(
+                self.published_constant_sourced_stamp,
+                other.published_constant_sourced_stamp,
+            ),
+            repeated_or_writes_stamp: joined_stamp(
+                self.repeated_or_writes_stamp,
+                other.repeated_or_writes_stamp,
+            ),
+            optimistic_locals_stamp: joined_stamp(
+                self.optimistic_locals_stamp,
+                other.optimistic_locals_stamp,
+            ),
+            optimistic_ivars_stamp: joined_stamp(
+                self.optimistic_ivars_stamp,
+                other.optimistic_ivars_stamp,
+            ),
+            local_origins_stamp: joined_stamp(self.local_origins_stamp, other.local_origins_stamp),
+            ivar_origins_stamp: joined_stamp(self.ivar_origins_stamp, other.ivar_origins_stamp),
+            guard_records_stamp: joined_stamp(self.guard_records_stamp, other.guard_records_stamp),
+            construction_facts_stamp: joined_stamp(
+                self.construction_facts_stamp,
+                other.construction_facts_stamp,
+            ),
         }
     }
 
@@ -1907,7 +2179,8 @@ impl ScopeFields {
         // through the same helper a single local write uses.
         Self::invalidate_rebound_locals(&mut augmented, &missing, &names, false);
         for name in names {
-            augmented.locals.insert(name, nil);
+            augmented.locals.insert(name.clone(), nil);
+            augmented.local_stamps.insert(name, WriteStamp::next());
         }
         augmented
     }
@@ -1933,8 +2206,15 @@ impl ScopeFields {
             !missing_var(&key.receiver)
                 && !matches!(&key.index, Index::KeyExpr { root, .. } if missing_var(root))
         });
+        fields.indexed_narrowing_stamps.retain(|key, _| {
+            !missing_var(&key.receiver)
+                && !matches!(&key.index, Index::KeyExpr { root, .. } if missing_var(root))
+        });
         fields
             .method_chain_narrowings
+            .retain(|key, _| !missing_var(&key.receiver));
+        fields
+            .method_chain_narrowing_stamps
             .retain(|key, _| !missing_var(&key.receiver));
         fields
             .chain_class_narrowings
@@ -1950,16 +2230,27 @@ impl ScopeFields {
             if !keep_marks {
                 let had_declaration_mark = fields.declaration_sourced.sourced.contains(&local)
                     || fields.declaration_sourced.gradual_narrowings.contains(name);
-                fields.declaration_sourced.sourced.remove(&local);
-                fields.declaration_sourced.gradual_narrowings.remove(name);
+                let mut declaration_changed = false;
+                declaration_changed |=
+                    fields.declaration_sourced.sourced.remove(&local).is_some();
+                declaration_changed |=
+                    fields.declaration_sourced.gradual_narrowings.remove(name).is_some();
                 // scope.rb:3153 — `[:global_copy, name, …]` records sit beside a
                 // declaration mark, so they drop only when such a mark was there.
                 if had_declaration_mark {
-                    fields.declaration_sourced.global_copies.remove(name);
+                    declaration_changed |=
+                        fields.declaration_sourced.global_copies.remove(name).is_some();
                 }
-                fields.construction_facts.remove(name);
+                if declaration_changed {
+                    fields.declaration_sourced_stamp = WriteStamp::next();
+                }
+                if fields.construction_facts.remove(name).is_some() {
+                    fields.construction_facts_stamp = WriteStamp::next();
+                }
                 fields.collection_classes.remove(name);
-                fields.optimistic_locals.remove(name);
+                if fields.optimistic_locals.remove(name).is_some() {
+                    fields.optimistic_locals_stamp = WriteStamp::next();
+                }
                 // A fresh write can re-establish exact evidence for the new
                 // binding. The evaluator re-marks the name when the RHS itself
                 // depended on poisoned evidence or the write carrier was only
@@ -1970,8 +2261,12 @@ impl ScopeFields {
                 fields.widened_class_guards.remove(name);
                 fields.class_assertions.remove(name);
             }
-            fields.published_constant_sourced.remove(&local);
-            fields.local_origins.remove(name);
+            if fields.published_constant_sourced.remove(&local).is_some() {
+                fields.published_constant_sourced_stamp = WriteStamp::next();
+            }
+            if fields.local_origins.remove(name).is_some() {
+                fields.local_origins_stamp = WriteStamp::next();
+            }
             fields
                 .bot_guard_classes
                 .remove(&BotGuardKey::Local(name.clone()));
@@ -2076,12 +2371,44 @@ fn intersect_map<K: Clone + Eq + Hash, V: Clone>(
 
 /// scope.rb:2798. Only keys on both edges survive, but their types need not
 /// agree. `Type::Combinator.union` does not apply the port's Dynamic algebra.
+/// A joined entry keeps its stamp only where both edges hold the identical
+/// write; a freshly unioned entry gets a fresh stamp.
 fn join_bindings<K: Clone + Eq + Hash>(
     left: &Bindings<K>,
     right: &Bindings<K>,
+    left_stamps: &StampMap<K>,
+    right_stamps: &StampMap<K>,
     types: &mut Interner,
-) -> Bindings<K> {
-    intersect_map(left, right, |&a, &b| Some(union(types, a, b)))
+) -> (Bindings<K>, StampMap<K>) {
+    if left.ptr_eq(right) && left_stamps.ptr_eq(right_stamps) {
+        return (left.clone(), left_stamps.clone());
+    }
+    if left.is_empty() || right.is_empty() {
+        return (HashMap::new(), HashMap::new());
+    }
+    let mut joined = HashMap::new();
+    let mut stamps = HashMap::new();
+    for (key, &a) in left.iter() {
+        let Some(&b) = right.get(key) else { continue };
+        let ty = union(types, a, b);
+        joined.insert(key.clone(), ty);
+        let stamp = match (left_stamps.get(key), right_stamps.get(key)) {
+            (Some(ls), Some(rs)) if ls == rs && a == b => *ls,
+            _ => WriteStamp::next(),
+        };
+        stamps.insert(key.clone(), stamp);
+    }
+    (joined, stamps)
+}
+
+/// A mark table's join keeps its stamp where both edges hold the same table;
+/// a freshly built join table gets a fresh stamp.
+fn joined_stamp(left: WriteStamp, right: WriteStamp) -> WriteStamp {
+    if left == right {
+        left
+    } else {
+        WriteStamp::next()
+    }
 }
 
 /// fact_store.rb:113. Keep the left order as well as full fact equality.

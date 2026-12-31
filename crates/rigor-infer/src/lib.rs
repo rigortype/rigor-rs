@@ -64,6 +64,7 @@ mod class_narrowing;
 mod class_operand;
 mod collection_support;
 mod const_preempt;
+mod control_flow_edges;
 mod dead;
 mod def_local_marks;
 mod deferred_capture_writes;
