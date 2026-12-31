@@ -553,6 +553,10 @@ impl<'src> Builder<'src> {
                     .reference()
                     .and_then(|reference| reference.as_local_variable_target_node())
                     .map(|target| constant_string(target.name().as_slice()));
+                let bound_name_span = r
+                    .reference()
+                    .and_then(|reference| reference.as_local_variable_target_node())
+                    .map(|target| span_of(&target.location()));
                 // `rescue => h[:e]` stores the exception through `[]=` on `h`
                 // (rigor-rs#134); a non-index reference contributes nothing.
                 let index_writes = r
@@ -589,6 +593,7 @@ impl<'src> Builder<'src> {
                     exceptions,
                     body: clause_body,
                     bound_name,
+                    bound_name_span,
                     reference,
                     sets_last_line: r.reference().as_ref().is_some_and(is_last_line_target),
                     index_writes,

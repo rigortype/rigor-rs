@@ -53,6 +53,10 @@ pub struct RescueClause {
     /// `String → C` drift. Populated only from a real `BeginNode` rescue chain
     /// (empty for the reused carriers).
     pub bound_name: Option<String>,
+    /// The byte span of the local target name in `rescue => e` (Prism
+    /// `LocalVariableTargetNode` location), when `bound_name` is present.
+    /// `DeferredCaptureWrites` uses its end offset as the write's end offset.
+    pub bound_name_span: Option<Span>,
     /// The non-local target shape of `=>`, when one is present. Kept additive
     /// beside `bound_name` (the local special case existing consumers read) so
     /// exception flow can bind ivar/global/cvar captures with the reference's

@@ -235,6 +235,23 @@ pub struct Typer<'i> {
     /// keyed by AST uid — read by the `OpaqueMutation.yielded` floor.
     pub(crate) statement_yields:
         RefCell<Option<(usize, std::rc::Rc<std::collections::HashSet<rigor_parse::Span>>)>>,
+    /// `DeferredCaptureWrites.LAST_WRITES` (upstream #3884, rigor-rs#422):
+    /// the latest write end offset per local in a frame body, memoized per
+    /// `(AST uid, first body statement, body length)`. The body's first
+    /// `NodeId` is unique to its parent frame, so the key is O(1) and no
+    /// per-closure body clone is made.
+    pub(crate) deferred_capture_last_writes: RefCell<
+        std::collections::HashMap<
+            (usize, Option<rigor_parse::NodeId>, usize),
+            std::rc::Rc<std::collections::HashMap<String, usize>>,
+        >,
+    >,
+    /// The enclosing frame nodes (`Program`, `Definition`, `ClassDef`,
+    /// `ModuleDef`) of an AST, built once per file so the legacy
+    /// `closure_entry` path finds its frame body in O(frames), not O(nodes)
+    /// per closure.
+    pub(crate) deferred_frame_owners:
+        RefCell<Option<(usize, std::rc::Rc<Vec<(rigor_parse::Span, rigor_parse::NodeId)>>)>>,
 }
 
 type LexicalScopes = std::rc::Rc<Vec<(rigor_parse::Span, Vec<String>)>>;
@@ -285,7 +302,7 @@ impl<'i> Typer<'i> {
         source: &'i SourceIndex,
         folder: Option<&'i (dyn folding::RubyFolder + Sync)>,
     ) -> Self {
-        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), operand_type_overrides: RefCell::new(None), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), file_refinement_memo: RefCell::new(None), own_header_nestings: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false), optimistic_call_flag: Cell::new(false), optimistic_calls: RefCell::new(std::collections::HashMap::new()), proof_frame: RefCell::new(None), statement_yields: RefCell::new(None) }
+        Typer { index, source, folder, lexical_scopes: EMPTY_LEXICAL_SCOPES, file_key: None, dead_cache: RefCell::new(None), dead_in_flight: Cell::new(false), dead_partial: RefCell::new(std::rc::Rc::new(crate::dead::DeadPositions::default())), truthy_memo: RefCell::new(std::collections::HashMap::new()), truthy_landed: RefCell::new(std::collections::HashMap::new()), truthy_in_flight: RefCell::new(std::collections::HashSet::new()), truthy_provisional: RefCell::new(std::collections::HashSet::new()), reach_index: RefCell::new(None), def_marks: RefCell::new(None), def_scope: Cell::new(None), loop_pass: Cell::new(false), reach_memo: RefCell::new(crate::reach_memo::ReachMemo::default()), reach_frames: RefCell::new(crate::reach_memo::MemoFrames::default()), stale_locals: RefCell::new(None), sigilled_writes: RefCell::new(None), consumer_evaluations: RefCell::new(std::collections::HashMap::new()), operand_type_overrides: RefCell::new(None), last_line_scans: RefCell::new(None), own_lexical_scopes: RefCell::new(None), file_refinement_memo: RefCell::new(None), own_header_nestings: RefCell::new(None), const_ancestor_scopes: RefCell::new(std::collections::HashMap::new()), path_marks: RefCell::new(Vec::new()), clause_census: RefCell::new(std::collections::HashMap::new()), const_rvalue_typing: Cell::new(0), scope_flow_exact: Cell::new(false), optimistic_call_flag: Cell::new(false), optimistic_calls: RefCell::new(std::collections::HashMap::new()), proof_frame: RefCell::new(None), statement_yields: RefCell::new(None), deferred_capture_last_writes: RefCell::new(std::collections::HashMap::new()), deferred_frame_owners: RefCell::new(None) }
     }
 
     /// C1: attach the CURRENT FILE's lexical class/module scopes (from
