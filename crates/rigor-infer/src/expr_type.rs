@@ -2157,6 +2157,7 @@ impl<'i> Typer<'i> {
     /// `None` (decline) for every other method or arity — the count forms
     /// (`first(n)`, `min(n)`, `sample(n)`) answer arrays — and whenever a
     /// member contributes nothing.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn union_element_read(
         &self,
         ast: &LoweredAst,

@@ -3302,11 +3302,11 @@ impl<'i> Typer<'i> {
     /// static keyword hash for a keyword call (`Widget.with_kw(x: 1)` still
     /// selects the one overload and keeps its union return), and `None` for a
     /// splat/forwarded argument whose positional correspondence is unknown.
-    fn project_sig_call_args<'a>(
-        args: &'a [NodeId],
+    fn project_sig_call_args(
+        args: &[NodeId],
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
-    ) -> (&'a [NodeId], Option<usize>) {
+    ) -> (&[NodeId], Option<usize>) {
         if args_plain_positional && !args_static_kwhash_tail {
             (args, Some(args.len()))
         } else if args_static_kwhash_tail {
@@ -5648,17 +5648,14 @@ impl crate::Typer<'_> {
         let mut arg_classes: Vec<String> = Vec::with_capacity(args.len());
         for &a in args {
             let mut arg_ty = self.type_of(ast, a, env, interner);
-            loop {
-                match interner.get(arg_ty) {
-                    // A refinement/difference (e.g. `ARGV[0]`'s optimistic
-                    // nil-free String) and a Dynamic static facet dispatch by
-                    // their base/class, the same way `dispatch_class_name`
-                    // reads the receiver.
-                    Type::Refined { base, .. }
-                    | Type::Difference { base, .. }
-                    | Type::Dynamic(base) => arg_ty = *base,
-                    _ => break,
-                }
+            // A refinement/difference (e.g. `ARGV[0]`'s optimistic nil-free
+            // String) and a Dynamic static facet dispatch by their base/class,
+            // the same way `dispatch_class_name` reads the receiver.
+            while let Type::Refined { base, .. }
+            | Type::Difference { base, .. }
+            | Type::Dynamic(base) = interner.get(arg_ty)
+            {
+                arg_ty = *base;
             }
             let class = match interner.get(arg_ty) {
                 Type::Constant(s) => folding::scalar_class(s).to_string(),
