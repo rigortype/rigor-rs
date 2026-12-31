@@ -742,6 +742,68 @@ mod tests {
     }
 
     #[test]
+    fn deferred_recognises_lambda_proc_immediate_and_iterator_timing() {
+        let src = "def m\n  h = 1\n  f = -> { h.upcase }\n  g = proc { h.upcase }\n  1.tap { h }\n  [1].each { |x| x }\n  e = [1].lazy.map { |x| x }\nend\n";
+        let (ast, typer) = fixture(src);
+        let mut interner = Interner::new();
+        let scope = Scope::new(&interner);
+        let lambda = ast
+            .iter()
+            .find_map(|(id, node)| matches!(node, Node::Lambda { .. }).then_some(id))
+            .unwrap();
+        assert!(deferred(
+            &typer,
+            &ast,
+            &mut interner,
+            lambda,
+            ReceiverEnv::Scope(&scope)
+        ));
+        let block_call = |method: &str| {
+            ast.iter()
+                .find_map(|(id, node)| match node {
+                    Node::Call {
+                        method: m,
+                        block_span: Some(_),
+                        ..
+                    } if m == method => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(deferred(
+            &typer,
+            &ast,
+            &mut interner,
+            block_call("proc"),
+            ReceiverEnv::Scope(&scope)
+        ));
+        // `tap` is an immediate block call.
+        assert!(!deferred(
+            &typer,
+            &ast,
+            &mut interner,
+            block_call("tap"),
+            ReceiverEnv::Scope(&scope)
+        ));
+        // Eager Array#each is non-escaping.
+        assert!(!deferred(
+            &typer,
+            &ast,
+            &mut interner,
+            block_call("each"),
+            ReceiverEnv::Scope(&scope)
+        ));
+        // A lazy receiver the port types `Dynamic` leaves `map` deferred.
+        assert!(deferred(
+            &typer,
+            &ast,
+            &mut interner,
+            block_call("map"),
+            ReceiverEnv::Scope(&scope)
+        ));
+    }
+
+    #[test]
     fn entry_scope_widens_deferred_bodies_only() {
         let src = "def m\n  h = 1\n  f = -> { h.upcase }\n  h = \"s\"\nend\n";
         let (ast, typer) = fixture(src);
