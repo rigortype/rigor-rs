@@ -4006,6 +4006,49 @@ impl SlotMask {
 
 /// `stable_chain_address` as a free helper so the evaluator's shadow
 /// expression-type shim can read the same table the analyser writes.
+/// Whether `Narrowing.narrow_falsey(ty)` is `Bot`: the fact's type admits no
+/// `nil` or `false`, so an or-write (`o.r ||= v`) cannot fire on it. Mirrors
+/// the method's match exactly; the class-name lookup needs the typer.
+pub(crate) fn narrow_falsey_is_bottom(
+    typer: Option<&crate::Typer<'_>>,
+    interner: &Interner,
+    ty: TypeId,
+) -> bool {
+    let class_name = |class: rigor_types::ClassId| -> Option<String> {
+        let typer = typer?;
+        typer
+            .index
+            .class_name_for_id(class)
+            .or_else(|| typer.source.class_name_for_id(class))
+            .map(str::to_string)
+    };
+    match interner.get(ty) {
+        Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => false,
+        Type::Constant(_) => true,
+        Type::Refined { refinement, .. }
+            if *refinement == rigor_types::RefinementId::RBS_TRUTHY
+                || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
+        {
+            true
+        }
+        Type::Refined { refinement, .. }
+            if *refinement == rigor_types::RefinementId::RBS_FALSEY
+                || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
+        {
+            false
+        }
+        Type::Nominal { class, .. } => !matches!(
+            class_name(*class).as_deref(),
+            Some("NilClass" | "FalseClass")
+        ),
+        Type::Union(members) => members
+            .iter()
+            .all(|&member| narrow_falsey_is_bottom(typer, interner, member)),
+        Type::Singleton(_) | Type::Tuple(_) | Type::HashShape(_, _) | Type::Bottom => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn stable_chain_address(
     ast: &LoweredAst,
     chain: NodeId,

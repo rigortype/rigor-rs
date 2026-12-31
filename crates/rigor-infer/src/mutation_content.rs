@@ -1944,7 +1944,7 @@ impl Typer<'_> {
 
     /// `UnknownStoreWidening.widen_store` at #3653: `widen_for_mutator`
     /// followed by the gradual arm on every site that can store.
-    fn widen_store(
+    pub(crate) fn widen_store(
         &self,
         interner: &mut Interner,
         ty: TypeId,
@@ -1976,7 +1976,7 @@ impl Typer<'_> {
 
     /// `UnknownStoreWidening.value_pinned_collection?`: an `Array` / `Hash`
     /// nominal with a value-pinned type argument.
-    fn value_pinned_collection(&self, interner: &mut Interner, ty: TypeId) -> bool {
+    pub(crate) fn value_pinned_collection(&self, interner: &mut Interner, ty: TypeId) -> bool {
         match interner.get(ty) {
             Type::Union(members) => {
                 let members = members.clone();

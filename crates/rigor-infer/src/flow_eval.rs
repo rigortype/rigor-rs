@@ -696,10 +696,12 @@ impl<'i> Typer<'i> {
                         self.replay_statements(ast, env, ensure_body, interner, returns);
                     }
                 } else {
-                    let mut stale = crate::def_local_marks::body_span(ast, main_body)
-                        .map(|sp| marks.changed_within(sp))
-                        .unwrap_or_default();
-                    stale.extend(self.rescue_entry_forgets(ast, stmt, env, interner));
+                    // ADR-139 R2 (upstream #3992) — the plain recording
+                    // (`at_raise_edge_facts`): a clause keeps the entry's
+                    // bindings (only the raise-entry forgets apply), the
+                    // check path's floored entry is served by the evaluator's
+                    // Scope splice.
+                    let stale = self.rescue_entry_forgets(ast, stmt, env, interner);
                     let error_info = Self::error_info(env);
                     let mut arms: Vec<(&[NodeId], &[String])> = vec![(main_body.as_slice(), &[])];
                     arms.extend(clauses.iter().map(|c| (c.body.as_slice(), stale.as_slice())));
