@@ -62,7 +62,7 @@ pub use rbs::{ruby_glob_root, GlobRootCache};
 // the carrier for nominal round-tripping in the current slice (ADR-0004). It is
 // the surface the inference engine mints `Nominal { class }` ids against, so it
 // only lists the concrete value classes a return type can resolve TO.
-const CORE_CLASSES: [&str; 24] = [
+const CORE_CLASSES: [&str; 25] = [
     "String",
     "Integer",
     "Float",
@@ -104,6 +104,11 @@ const CORE_CLASSES: [&str; 24] = [
     // module (`Dynamic[Class]`, rigor-rs#1342). Appended so every earlier
     // ClassId keeps its number.
     "Class",
+    // The `Module` nominal an RBS `-> Module` return materializes as, so the
+    // `rejects_beyond_class_objects?` guard can strip the unparameterised
+    // `Class` / `Module` nominal instead of reading a truthy-refined Dynamic
+    // (rigor-rs#812). Appended so every earlier ClassId keeps its number.
+    "Module",
 ];
 
 /// A real, RBS-backed core index. For each loaded class it holds the resolved
