@@ -1595,13 +1595,19 @@ impl Typer<'_> {
     /// holding one. A tuple's `Array[Dynamic[top]]` is not precise, so it is
     /// returned as it is rather than wrapped in an outer `Dynamic`.
     pub(crate) fn precise_floor(&self, interner: &Interner, ty: TypeId) -> bool {
-        match interner.get(ty) {
-            Type::Union(members) => members
-                .iter()
-                .any(|&member| self.precise_floor(interner, member)),
-            Type::Nominal { args, .. } => args.is_empty(),
-            _ => false,
+        let mut pending = vec![ty];
+        while let Some(current) = pending.pop() {
+            match interner.get(current) {
+                Type::Union(members) => pending.extend(members.iter().copied()),
+                Type::Nominal { args, .. } => {
+                    if args.is_empty() {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
         }
+        false
     }
 
     /// `AliasMutationFloor.gradual_floor` (`reach.rb:152`): a floor through
@@ -2652,26 +2658,27 @@ impl Typer<'_> {
 /// `__ENCODING__`); the port has no dedicated lowered node for those (they
 /// lower through the generic recovery carrier), so they decline here.
 pub(crate) fn new_object_literal(ast: &LoweredAst, node_id: NodeId) -> bool {
-    match ast.get(node_id) {
+    matches!(
+        ast.get(node_id),
         Node::IntegerLit { .. }
-        | Node::FloatLit { .. }
-        | Node::RationalLit { .. }
-        | Node::ImaginaryLit { .. }
-        | Node::SymbolLit { .. }
-        | Node::StringLit { .. }
-        | Node::InterpolatedString { .. }
-        | Node::InterpolatedSymbol { .. }
-        | Node::RegexpLit { .. }
-        | Node::NilLit { .. }
-        | Node::TrueLit { .. }
-        | Node::FalseLit { .. }
-        | Node::SelfExpr { .. }
-        | Node::ArrayLit { .. } => true,
-        Node::HashLit {
-            keyword: false, ..
-        } => true,
-        _ => false,
-    }
+            | Node::FloatLit { .. }
+            | Node::RationalLit { .. }
+            | Node::ImaginaryLit { .. }
+            | Node::SymbolLit { .. }
+            | Node::StringLit { .. }
+            | Node::InterpolatedString { .. }
+            | Node::InterpolatedSymbol { .. }
+            | Node::RegexpLit { .. }
+            | Node::NilLit { .. }
+            | Node::TrueLit { .. }
+            | Node::FalseLit { .. }
+            | Node::SelfExpr { .. }
+            | Node::ArrayLit { .. }
+            | Node::HashLit {
+                keyword: false,
+                ..
+            }
+    )
 }
 
 /// `MutatedElementCensus::IMMUTABLE_CLASSES`.

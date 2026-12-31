@@ -15254,9 +15254,8 @@ fn phase26_unique_borrow_floor_guard_rows() {
         format!("{twice}def ub\n  a = [1]\n  twice(a, a).bytesize\nend\n"),
         format!("{with_block}def ub2\n  a = [1]\n  with_block(a) {{ a << \"s\" }}.bytesize\nend\n"),
         format!("{twice}a = [1]\nb = a\ntwice(a, b).bytesize\n"),
-        format!(
-            "def kw(x:, y:)\n  y << \"s\"\n  x.last\nend\na = [1]\nkw(x: a, y: a).bytesize\n"
-        ),
+        "def kw(x:, y:)\n  y << \"s\"\n  x.last\nend\na = [1]\nkw(x: a, y: a).bytesize\n"
+            .to_string(),
         format!("{twice}a = [1]\ntwice(a, b = a).bytesize\n"),
         format!("{twice}a = [1]\ntwice(*[a, a]).bytesize\n"),
         "module Poke\n  refine Array do\n    def push_then_last(x)\n      self << \"s\"\n      x.last\n    end\n  end\nend\nusing Poke\na = [1]\na.push_then_last(a).bytesize\n".to_string(),

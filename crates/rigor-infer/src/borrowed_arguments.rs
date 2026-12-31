@@ -190,7 +190,7 @@ impl Typer<'_> {
                 };
             }
         };
-        let keys = self.shared_keyword_keys(ast, interner, elements, &members, shared);
+        let keys = self.shared_keyword_keys(ast, elements, &members, shared);
         if keys.is_empty() {
             return ty;
         }
@@ -212,7 +212,6 @@ impl Typer<'_> {
     pub(crate) fn shared_keyword_keys(
         &self,
         ast: &LoweredAst,
-        interner: &Interner,
         elements: &[KeywordElement],
         members: &[ShapeMember],
         shared: &HashSet<NodeId>,
@@ -252,7 +251,6 @@ impl Typer<'_> {
                             .collect();
                         for key in self.shared_keyword_keys(
                             ast,
-                            interner,
                             &inner_elements,
                             members,
                             shared,
