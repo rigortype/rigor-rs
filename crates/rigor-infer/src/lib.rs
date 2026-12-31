@@ -53,6 +53,7 @@ pub mod version_guard;
 mod array_conversion;
 mod block_call;
 mod body_fixpoint;
+mod borrowed_arguments;
 mod callee_returns;
 mod loop_store_sites;
 mod call_dispatch;
