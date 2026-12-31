@@ -711,3 +711,637 @@ fn with_construction_fact_stamps_after_a_write() {
     assert!(!rebound.construction_fact("a", ConstructionFact::Synthesised));
     assert!(!rebound.construction_fact("a", ConstructionFact::Grown));
 }
+
+// ---------------------------------------------------------------------------
+// v0.5.1 Phase 1.5 (N1, first half): FieldPolicy contract + write stamps.
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::field_policy::{
+    self, FailClosed, FieldClass, PortField, RunPointPolicy, FAIL_CLOSED, ROWS,
+    RUN_POINT_POLICIES,
+};
+
+#[derive(Debug, PartialEq)]
+struct ParsedFieldRow {
+    class: String,
+    fail_closed: String,
+    run_point: String,
+    deferred_entry: String,
+    reason: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct ParsedFieldPolicy {
+    rows: Vec<(String, ParsedFieldRow)>,
+    fail_closed: BTreeMap<String, String>,
+    run_point_policies: Vec<String>,
+}
+
+struct RubyCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> RubyCursor<'a> {
+    fn new(src: &'a str, pos: usize) -> Self {
+        Self { src, pos }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_trivia(&mut self) {
+        loop {
+            let trimmed = self.rest().trim_start();
+            self.pos = self.src.len() - trimmed.len();
+            if self.rest().starts_with('#') {
+                match self.rest().find('\n') {
+                    Some(newline) => self.pos += newline + 1,
+                    None => self.pos = self.src.len(),
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        if self.rest().starts_with(s) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, s: &str) {
+        assert!(
+            self.eat(s),
+            "expected {s:?} at {:?}",
+            &self.rest()[..self.rest().len().min(40)]
+        );
+    }
+
+    fn ident(&mut self) -> String {
+        let start = self.pos;
+        while let Some(c) = self.rest().chars().next() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(self.pos > start, "expected an identifier at {:?}", self.rest());
+        self.src[start..self.pos].to_string()
+    }
+
+    fn symbol(&mut self) -> String {
+        self.expect(":");
+        self.ident()
+    }
+
+    fn ruby_string(&mut self) -> String {
+        self.expect("\"");
+        let start = self.pos;
+        while let Some(c) = self.rest().chars().next() {
+            if c == '"' {
+                let out = self.src[start..self.pos].to_string();
+                self.pos += 1;
+                return out;
+            }
+            assert_ne!(c, '\\', "unexpected escape in a field_policy reason");
+            self.pos += c.len_utf8();
+        }
+        panic!("unterminated Ruby string");
+    }
+}
+
+fn parse_field_policy(src: &str) -> ParsedFieldPolicy {
+    let rows_start = src.find("ROWS = {").expect("ROWS = { in field_policy.rb");
+    let mut c = RubyCursor::new(src, rows_start + "ROWS = {".len());
+    let mut rows = Vec::new();
+    loop {
+        c.skip_trivia();
+        if c.eat("}") {
+            break;
+        }
+        if c.eat(",") {
+            continue;
+        }
+        let name = c.ident();
+        c.expect(":");
+        c.skip_trivia();
+        c.expect("{");
+        let mut row = ParsedFieldRow {
+            class: String::new(),
+            fail_closed: String::new(),
+            run_point: String::new(),
+            deferred_entry: String::new(),
+            reason: String::new(),
+        };
+        loop {
+            c.skip_trivia();
+            if c.eat("}") {
+                break;
+            }
+            let key = c.ident();
+            c.expect(":");
+            c.skip_trivia();
+            match key.as_str() {
+                "class" => row.class = c.symbol(),
+                "fail_closed" => row.fail_closed = c.symbol(),
+                "run_point" => row.run_point = c.symbol(),
+                "deferred_entry" => row.deferred_entry = c.symbol(),
+                "reason" => {
+                    let mut reason = String::new();
+                    loop {
+                        reason.push_str(&c.ruby_string());
+                        c.skip_trivia();
+                        if c.eat("\\") {
+                            c.skip_trivia();
+                        } else {
+                            break;
+                        }
+                    }
+                    row.reason = reason;
+                }
+                other => panic!("unexpected field_policy row key {other:?}"),
+            }
+            c.skip_trivia();
+            c.eat(",");
+        }
+        rows.push((name, row));
+        c.skip_trivia();
+        c.eat(",");
+    }
+
+    let fc_start = src
+        .find("FAIL_CLOSED = {")
+        .expect("FAIL_CLOSED = { in field_policy.rb");
+    let mut c = RubyCursor::new(src, fc_start + "FAIL_CLOSED = {".len());
+    let mut fail_closed = BTreeMap::new();
+    loop {
+        c.skip_trivia();
+        if c.eat("}") {
+            break;
+        }
+        if c.eat(",") {
+            continue;
+        }
+        let class = c.ident();
+        c.expect(":");
+        c.skip_trivia();
+        let value = c.symbol();
+        fail_closed.insert(class, value);
+        c.skip_trivia();
+        c.eat(",");
+    }
+
+    let rp_start = src
+        .find("RUN_POINT_POLICIES = %i[")
+        .expect("RUN_POINT_POLICIES = %i[ in field_policy.rb");
+    let rp = &src[rp_start + "RUN_POINT_POLICIES = %i[".len()..];
+    let end = rp.find(']').expect("closing ] of RUN_POINT_POLICIES");
+    let run_point_policies = rp[..end]
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    ParsedFieldPolicy {
+        rows,
+        fail_closed,
+        run_point_policies,
+    }
+}
+
+fn field_class_from_symbol(sym: &str) -> FieldClass {
+    match sym {
+        "binding" => FieldClass::Binding,
+        "fact" => FieldClass::Fact,
+        "mark" => FieldClass::Mark,
+        "frame" => FieldClass::Frame,
+        "side_table" => FieldClass::SideTable,
+        "environment" => FieldClass::Environment,
+        other => panic!("unknown field class {other:?}"),
+    }
+}
+
+fn fail_closed_from_symbol(sym: &str) -> FailClosed {
+    match sym {
+        "dynamic_top" => FailClosed::DynamicTop,
+        "absent" => FailClosed::Absent,
+        "own_join" => FailClosed::OwnJoin,
+        "entry" => FailClosed::Entry,
+        "shared" => FailClosed::Shared,
+        other => panic!("unknown fail_closed value {other:?}"),
+    }
+}
+
+fn policy_from_symbol(sym: &str) -> RunPointPolicy {
+    match sym {
+        "keep" => RunPointPolicy::Keep,
+        "restore" => RunPointPolicy::Restore,
+        "floor" => RunPointPolicy::Floor,
+        "reset" => RunPointPolicy::Reset,
+        other => panic!("unknown run-point policy {other:?}"),
+    }
+}
+
+fn committed_field_policy() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/v051/field_policy.rb"
+    ))
+    .expect("committed v0.5.1 field_policy.rb copy")
+}
+
+// Test (a): the committed v0.5.1 copy parses in Rust (no Ruby) and the port
+// table matches row-for-row — a missing or extra row fails.
+#[test]
+fn field_policy_rows_match_the_committed_v051_copy() {
+    let parsed = parse_field_policy(&committed_field_policy());
+
+    let upstream: Vec<_> = ROWS.iter().filter(|row| row.upstream).collect();
+    assert_eq!(upstream.len(), 33, "33 upstream rows");
+    assert_eq!(parsed.rows.len(), 33, "33 parsed rows");
+    let rust_names: BTreeSet<&str> = upstream.iter().map(|row| row.field).collect();
+    let parsed_names: BTreeSet<&str> = parsed.rows.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        rust_names, parsed_names,
+        "missing or extra upstream FieldPolicy row"
+    );
+
+    for (name, expected) in &parsed.rows {
+        let row = upstream
+            .iter()
+            .find(|row| row.field == name)
+            .unwrap_or_else(|| panic!("no Rust row for {name}"));
+        assert_eq!(row.class, field_class_from_symbol(&expected.class), "{name}");
+        assert_eq!(
+            row.fail_closed,
+            fail_closed_from_symbol(&expected.fail_closed),
+            "{name}"
+        );
+        assert_eq!(
+            row.run_point,
+            policy_from_symbol(&expected.run_point),
+            "{name}"
+        );
+        assert_eq!(
+            row.deferred_entry,
+            policy_from_symbol(&expected.deferred_entry),
+            "{name}"
+        );
+        assert_eq!(row.reason, expected.reason, "{name}");
+    }
+
+    let port_internal: BTreeSet<&str> = ROWS
+        .iter()
+        .filter(|row| !row.upstream)
+        .map(|row| row.field)
+        .collect();
+    // The ten port-internal fields with no upstream row.
+    let expected_internal: BTreeSet<&str> = [
+        "collection_classes",
+        "class_narrowings",
+        "class_assertions",
+        "chain_class_narrowings",
+        "chain_class_origins",
+        "chain_class_guards",
+        "class_narrowing_origins",
+        "widened_class_guards",
+        "declined",
+        "declined_locals",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(port_internal, expected_internal);
+
+    assert_eq!(parsed.fail_closed.len(), 6);
+    for (class, fail_closed) in FAIL_CLOSED {
+        let symbol = match class {
+            FieldClass::Binding => "binding",
+            FieldClass::Fact => "fact",
+            FieldClass::Mark => "mark",
+            FieldClass::Frame => "frame",
+            FieldClass::SideTable => "side_table",
+            FieldClass::Environment => "environment",
+        };
+        let value = match fail_closed {
+            FailClosed::DynamicTop => "dynamic_top",
+            FailClosed::Absent => "absent",
+            FailClosed::OwnJoin => "own_join",
+            FailClosed::Entry => "entry",
+            FailClosed::Shared => "shared",
+        };
+        assert_eq!(
+            parsed.fail_closed.get(symbol).map(String::as_str),
+            Some(value),
+            "FAIL_CLOSED[{symbol}]"
+        );
+    }
+    assert_eq!(
+        RUN_POINT_POLICIES.to_vec(),
+        parsed
+            .run_point_policies
+            .iter()
+            .map(|sym| policy_from_symbol(sym))
+            .collect::<Vec<_>>()
+    );
+}
+
+// The FAIL_CLOSED = f(class) invariant (upstream field_policy_spec.rb line c),
+// plus every row's policy membership and non-empty reason.
+#[test]
+fn field_policy_fail_closed_is_a_function_of_class() {
+    assert_eq!(FAIL_CLOSED.len(), FieldClass::ALL.len());
+    for (class, fail_closed) in FAIL_CLOSED {
+        assert_eq!(class.fail_closed(), fail_closed);
+    }
+    for row in ROWS {
+        assert_eq!(
+            row.fail_closed,
+            row.class.fail_closed(),
+            "row {} fail_closed must follow its class",
+            row.field
+        );
+        assert!(
+            RUN_POINT_POLICIES.contains(&row.run_point),
+            "row {} run_point {:?} not in RUN_POINT_POLICIES",
+            row.field,
+            row.run_point
+        );
+        assert!(
+            RUN_POINT_POLICIES.contains(&row.deferred_entry),
+            "row {} deferred_entry {:?} not in RUN_POINT_POLICIES",
+            row.field,
+            row.deferred_entry
+        );
+        assert!(!row.reason.trim().is_empty(), "row {} has no reason", row.field);
+    }
+    let unmodelled: Vec<&str> = ROWS
+        .iter()
+        .filter(|row| matches!(row.port, PortField::Unmodelled))
+        .map(|row| row.field)
+        .collect();
+    assert_eq!(unmodelled, vec!["source_path", "environment", "discovery"]);
+}
+
+// Test (b): the port analogue of FieldPolicy.check!, both directions.
+#[test]
+fn field_policy_check_covers_every_scope_fields_field_both_directions() {
+    assert_eq!(ScopeFields::FIELD_NAMES.len(), 37);
+    let unique: BTreeSet<&str> = ScopeFields::FIELD_NAMES.iter().copied().collect();
+    assert_eq!(unique.len(), ScopeFields::FIELD_NAMES.len());
+    field_policy::check(ScopeFields::FIELD_NAMES)
+        .unwrap_or_else(|err| panic!("ScopeFields::FIELD_NAMES must pass check: {err}"));
+
+    let mut with_new = ScopeFields::FIELD_NAMES.to_vec();
+    with_new.push("new_field");
+    let err = field_policy::check(&with_new).expect_err("a field without a row must fail");
+    assert!(err.contains("new_field"), "{err}");
+
+    let without_locals: Vec<&str> = ScopeFields::FIELD_NAMES
+        .iter()
+        .copied()
+        .filter(|field| *field != "locals")
+        .collect();
+    let err = field_policy::check(&without_locals).expect_err("a row naming no field must fail");
+    assert!(err.contains("locals"), "{err}");
+
+    for row in ROWS {
+        if let PortField::Modelled(name) = row.port {
+            assert!(
+                ScopeFields::FIELD_NAMES.contains(&name),
+                "row {} names unknown port field {name}",
+                row.field
+            );
+        }
+    }
+}
+
+// Submodule equality check: absent at the v0.4.9 pin (skip loudly), armed once
+// the pin carries the v0.5.1 file.
+#[test]
+fn field_policy_committed_copy_matches_the_submodule_when_present() {
+    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../reference/rigor");
+    let path = reference.join("lib/rigor/scope/field_policy.rb");
+    if !path.is_file() {
+        eprintln!(
+            "skipping field-policy submodule check: {} absent — the v0.4.9 pin \
+             predates the file; the v0.5.1 pin bump arms it",
+            path.display()
+        );
+        return;
+    }
+    let committed = committed_field_policy();
+    let pinned = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+    let a = parse_field_policy(&committed);
+    let b = parse_field_policy(&pinned);
+    assert_eq!(
+        a, b,
+        "committed field_policy.rb copy desynced from the pinned reference"
+    );
+}
+
+// --- Write stamps (plan I1): unit tests only, no reader. -------------------
+
+#[test]
+fn write_stamps_are_fresh_per_write_and_stable_across_clone() {
+    let mut t = Interner::new();
+    let ty = t.int(1);
+    let base = Scope::new(&t);
+    assert!(base.fields.local_stamps.is_empty());
+    let a = base.with_local("x", ty);
+    let cloned = a.clone();
+    assert_eq!(
+        a.fields.local_stamps.get("x"),
+        cloned.fields.local_stamps.get("x"),
+        "clone keeps the entry's stamp"
+    );
+    // Two writes of the SAME TypeId are different writes (I1: identity, not
+    // structural type equality).
+    let b = a.with_local("x", ty);
+    assert_ne!(
+        a.fields.local_stamps.get("x"),
+        b.fields.local_stamps.get("x")
+    );
+    // An unrelated ivar write leaves the local's stamp alone.
+    let c = b.with_ivar("@i", ty);
+    assert_eq!(
+        b.fields.local_stamps.get("x"),
+        c.fields.local_stamps.get("x")
+    );
+    assert!(c.fields.ivar_stamps.contains_key("@i"));
+    let d = c.with_ivar("@i", ty);
+    assert_ne!(
+        c.fields.ivar_stamps.get("@i"),
+        d.fields.ivar_stamps.get("@i")
+    );
+    let e = d.with_cvar("@@c", ty);
+    assert_ne!(
+        d.fields.cvar_stamps.get("@@c"),
+        e.fields.cvar_stamps.get("@@c")
+    );
+    let f = e.with_global("$g", ty);
+    assert_ne!(
+        e.fields.global_stamps.get("$g"),
+        f.fields.global_stamps.get("$g")
+    );
+}
+
+#[test]
+fn narrowing_write_stamps_are_fresh_even_when_the_type_is_equal() {
+    let mut t = Interner::new();
+    let ty = t.int(1);
+    let key = Scalar::Sym("a".into());
+    let base = Scope::new(&t);
+    let a = base.with_indexed_narrowing(ChainReceiverKind::Local, "h", &key, ty);
+    let b = a.with_indexed_narrowing(ChainReceiverKind::Local, "h", &key, ty);
+    let indexed_key = IndexedKey::new(ChainReceiverKind::Local, "h", &key);
+    assert_ne!(
+        a.fields.indexed_narrowing_stamps.get(&indexed_key),
+        b.fields.indexed_narrowing_stamps.get(&indexed_key)
+    );
+    let c = b.with_method_chain_narrowing(ChainReceiverKind::Local, "h", "first", ty);
+    let d = c.with_method_chain_narrowing(ChainReceiverKind::Local, "h", "first", ty);
+    let chain_key = ChainKey {
+        receiver: Var::Local("h".into()),
+        method: "first".into(),
+    };
+    assert_ne!(
+        c.fields.method_chain_narrowing_stamps.get(&chain_key),
+        d.fields.method_chain_narrowing_stamps.get(&chain_key)
+    );
+    let e = d.with_constant_narrowing("LIM", ty, t.nil());
+    let f = e.with_constant_narrowing("LIM", ty, t.nil());
+    assert_ne!(
+        e.fields.constant_narrowing_stamps.get("LIM"),
+        f.fields.constant_narrowing_stamps.get("LIM")
+    );
+    // An unrelated write does not disturb a narrowing entry's stamp.
+    let g = f.with_ivar("@i", ty);
+    assert_eq!(
+        f.fields.constant_narrowing_stamps.get("LIM"),
+        g.fields.constant_narrowing_stamps.get("LIM")
+    );
+}
+
+#[test]
+fn mark_table_stamps_bump_only_for_their_own_transition() {
+    let mut t = Interner::new();
+    let ty = t.int(1);
+    let base = Scope::new(&t);
+    let local = base.with_local("x", ty);
+
+    let optimistic =
+        local.with_optimistic_local("x", Some(OptimisticCause::Copied), None);
+    assert_ne!(
+        local.fields.optimistic_locals_stamp,
+        optimistic.fields.optimistic_locals_stamp
+    );
+    assert_eq!(
+        local.fields.optimistic_ivars_stamp,
+        optimistic.fields.optimistic_ivars_stamp
+    );
+    assert_eq!(
+        local.fields.construction_facts_stamp,
+        optimistic.fields.construction_facts_stamp
+    );
+
+    let ivar = optimistic.with_ivar("@i", ty);
+    assert_eq!(
+        optimistic.fields.optimistic_locals_stamp,
+        ivar.fields.optimistic_locals_stamp,
+        "an unrelated ivar write leaves the optimistic_locals table stamp alone"
+    );
+
+    let optimistic_ivar =
+        ivar.with_optimistic_ivar("@i", Some(OptimisticCause::Copied), None);
+    assert_ne!(
+        ivar.fields.optimistic_ivars_stamp,
+        optimistic_ivar.fields.optimistic_ivars_stamp
+    );
+    assert_eq!(
+        ivar.fields.optimistic_locals_stamp,
+        optimistic_ivar.fields.optimistic_locals_stamp
+    );
+
+    let constructed = optimistic_ivar.with_construction_fact("x", ConstructionFact::Synthesised);
+    assert_ne!(
+        optimistic_ivar.fields.construction_facts_stamp,
+        constructed.fields.construction_facts_stamp
+    );
+    assert_eq!(
+        optimistic_ivar.fields.optimistic_ivars_stamp,
+        constructed.fields.optimistic_ivars_stamp
+    );
+
+    // A guard-record insert bumps guard_records' stamp only.
+    let narrowed = constructed.with_constant_narrowing("LIM", ty, t.nil());
+    assert_ne!(
+        constructed.fields.guard_records_stamp,
+        narrowed.fields.guard_records_stamp
+    );
+    assert_eq!(
+        constructed.fields.optimistic_locals_stamp,
+        narrowed.fields.optimistic_locals_stamp
+    );
+    let forgotten = narrowed.forget_guard_narrowings(&mut t);
+    assert_ne!(
+        narrowed.fields.guard_records_stamp,
+        forgotten.fields.guard_records_stamp
+    );
+
+    // A local write drops the optimistic_locals mark and bumps that table's
+    // stamp, while leaving the optimistic_ivars stamp alone.
+    let rebound = narrowed.with_local("x", ty);
+    assert_ne!(
+        narrowed.fields.optimistic_locals_stamp,
+        rebound.fields.optimistic_locals_stamp
+    );
+    assert_eq!(
+        narrowed.fields.optimistic_ivars_stamp,
+        rebound.fields.optimistic_ivars_stamp
+    );
+
+    // Advisory optimistic_origins: shared interior mutation bumps its stamp.
+    let before = *base.fields.advisory.optimistic_origins_stamp.borrow();
+    base.record_optimistic_origin(NodeId(1), OptimisticCause::Copied);
+    let after = *base.fields.advisory.optimistic_origins_stamp.borrow();
+    assert_ne!(before, after);
+    let shared_clone = base.clone();
+    assert_eq!(
+        *shared_clone.fields.advisory.optimistic_origins_stamp.borrow(),
+        after,
+        "advisory stamps are shared across clones"
+    );
+}
+
+#[test]
+fn join_keeps_identical_entry_stamps_and_freshens_a_union() {
+    let mut t = Interner::new();
+    let (one, two) = (t.int(1), t.int(2));
+    let base = Scope::new(&t);
+    let a = base.with_local("x", one);
+    let same = a.join(&a.clone(), &mut t);
+    assert_eq!(
+        same.fields.local_stamps.get("x"),
+        a.fields.local_stamps.get("x")
+    );
+    let b = base.with_local("x", two);
+    let joined = a.join(&b, &mut t);
+    assert_ne!(
+        joined.fields.local_stamps.get("x"),
+        a.fields.local_stamps.get("x")
+    );
+    assert_ne!(
+        joined.fields.local_stamps.get("x"),
+        b.fields.local_stamps.get("x")
+    );
+}
