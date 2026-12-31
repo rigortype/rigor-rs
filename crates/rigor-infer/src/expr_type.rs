@@ -4001,6 +4001,47 @@ impl<'i> Typer<'i> {
             R::Literal(scalar) => {
                 ShapeWalk::Static(interner.intern(Type::Constant(scalar.clone())))
             }
+            R::Bool => {
+                let t = interner.intern(Type::Constant(Scalar::Bool(true)));
+                let f = interner.intern(Type::Constant(Scalar::Bool(false)));
+                ShapeWalk::Static(self.union_members(vec![t, f], interner))
+            }
+            R::Singleton(name) => {
+                let class = self
+                    .index
+                    .class_id(name)
+                    .or_else(|| self.source.class_id(name));
+                match class {
+                    Some(class) => ShapeWalk::Static(interner.intern(Type::Singleton(class))),
+                    None => ShapeWalk::Static(self.intern_static_truthiness(
+                        true,
+                        Some(name),
+                        true,
+                        interner,
+                    )),
+                }
+            }
+            R::Record(_) => ShapeWalk::Static(self.intern_static_truthiness(
+                true,
+                None,
+                false,
+                interner,
+            )),
+            R::Proc(_) => match self
+                .index
+                .class_id("Proc")
+                .or_else(|| self.source.class_id("Proc"))
+            {
+                Some(class) => ShapeWalk::Static(
+                    interner.intern(Type::Nominal { class, args: vec![] }),
+                ),
+                None => ShapeWalk::Static(self.intern_static_truthiness(
+                    true,
+                    Some("Proc"),
+                    false,
+                    interner,
+                )),
+            },
             R::Other(text) => {
                 let s = text.trim();
                 match s {

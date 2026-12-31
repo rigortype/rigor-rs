@@ -3026,7 +3026,14 @@ impl<'i> Typer<'i> {
                 args.iter().any(|a| Self::param_mentions_variable(a, name))
             }
             RetainedParamType::Optional(inner) => Self::param_mentions_variable(inner, name),
-            RetainedParamType::Other(_) | RetainedParamType::Literal(_) => false,
+            RetainedParamType::Record(fields) => fields
+                .iter()
+                .any(|(_, t, _)| Self::param_mentions_variable(t, name)),
+            RetainedParamType::Bool
+            | RetainedParamType::Singleton(_)
+            | RetainedParamType::Proc(_)
+            | RetainedParamType::Other(_)
+            | RetainedParamType::Literal(_) => false,
         }
     }
 
@@ -5394,9 +5401,23 @@ impl crate::Typer<'_> {
             RetainedParamType::Literal(scalar) => {
                 Some(interner.intern(Type::Constant(scalar.clone())))
             }
+            RetainedParamType::Bool => {
+                let t = interner.true_();
+                let f = interner.false_();
+                Some(rigor_types::Algebra::join(interner, t, f))
+            }
+            RetainedParamType::Singleton(name) => {
+                let class = self
+                    .index
+                    .class_id(name)
+                    .or_else(|| self.source.class_id(name))?;
+                Some(interner.intern(Type::Singleton(class)))
+            }
             RetainedParamType::Alias(_, _)
             | RetainedParamType::Interface(_, _)
-            | RetainedParamType::Intersection(_) => None,
+            | RetainedParamType::Intersection(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_) => None,
         }
     }
 
@@ -5608,9 +5629,17 @@ impl crate::Typer<'_> {
                 }
                 _ => None,
             },
+            RetainedParamType::Bool => {
+                let t = interner.true_();
+                let f = interner.false_();
+                Some(rigor_types::Algebra::join(interner, t, f))
+            }
             RetainedParamType::Alias(_, _)
             | RetainedParamType::Interface(_, _)
-            | RetainedParamType::Intersection(_) => None,
+            | RetainedParamType::Intersection(_)
+            | RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_) => None,
         }
     }
 

@@ -6699,6 +6699,172 @@ fn atm_module_object_base_surface_method_defined_fires() {
     assert!(atm_diags(b"Math.method_defined?(:x)\n").is_empty());
 }
 
+/// rigor-rs#812: Range endpoint covariance and generic container element
+/// covariance in the single-overload channel. A `Range[Integer]` parameter
+/// (directly or through a generic alias) refutes a `Constant<Range>` whose
+/// endpoints are Float; an `Array[Integer]` parameter refutes an array literal
+/// carrying a String element. Correct endpoints/elements stay silent.
+#[test]
+fn atm_range_endpoint_and_generic_element_covariance() {
+    let sig = "\
+type myrange[T] = Range[T]
+type myarr[T] = Array[T]
+type pair_arr[T] = Array[T]
+class Rng
+  def take_alias_generic: (myrange[Integer] x) -> void
+  def take_range_integer: (Range[Integer] x) -> void
+  def take_range_numeric: (Range[Numeric] x) -> void
+  def take_myarr: (myarr[Integer] x) -> void
+  def take_pair_arr: (pair_arr[Integer] x) -> void
+  def take_opt_in_array: (Array[String?] x) -> void
+end
+module Ret
+  def self.range_int: () -> Range[Integer]
+end
+";
+    let fire = atm_messages_with_sig(
+        "812-range-elements",
+        sig,
+        b"Rng.new.take_alias_generic(1.0..2.0)\nRng.new.take_range_integer(1.0..2.0)\nRng.new.take_myarr([\"x\"])\nRng.new.take_pair_arr([\"x\"])\nRng.new.take_opt_in_array([1])\n",
+    );
+    assert_eq!(
+        fire,
+        vec![
+            "argument type mismatch at parameter `x' of `take_alias_generic' on Rng: expected Range[Integer], got 1.0..2.0".to_string(),
+            "argument type mismatch at parameter `x' of `take_range_integer' on Rng: expected Range[Integer], got 1.0..2.0".to_string(),
+            "argument type mismatch at parameter `x' of `take_myarr' on Rng: expected Array[Integer], got [\"x\"]".to_string(),
+            "argument type mismatch at parameter `x' of `take_pair_arr' on Rng: expected Array[Integer], got [\"x\"]".to_string(),
+            "argument type mismatch at parameter `x' of `take_opt_in_array' on Rng: expected Array[String?], got [1]".to_string(),
+        ]
+    );
+    assert!(atm_messages_with_sig(
+        "812-range-elements-ok",
+        sig,
+        b"Rng.new.take_range_numeric(1.0..2.0)\nRng.new.take_range_integer(1..2)\nRng.new.take_range_numeric(Ret.range_int)\nRng.new.take_range_integer(Ret.range_int)\nRng.new.take_myarr([1])\n",
+    )
+    .is_empty());
+}
+
+/// rigor-rs#812: the structural parameter heads — `tuple`, `record`, `proc`,
+/// `singleton(C)` and `bool`, directly and through a `type` alias — now decide
+/// in the single-overload non-nil channel. Each wrong scalar/structural
+/// argument fires with the reference's translated `describe(:short)` label;
+/// correct arguments stay silent.
+#[test]
+fn atm_structural_heads_fire_directly_and_through_aliases() {
+    let sig = "\
+type s = singleton(String)
+type pair_t = [String, Integer]
+type rec = { a: Integer }
+type proc_t = ^(Integer) -> void
+type bool_alias = bool
+class S
+  def take_singleton_alias: (s x) -> void
+  def take_singleton: (singleton(String) x) -> void
+  def take_tuple_alias: (pair_t x) -> void
+  def take_tuple: ([String, Integer] x) -> void
+  def take_record_alias: (rec x) -> void
+  def take_record: ({ a: Integer } x) -> void
+  def take_proc_alias: (proc_t x) -> void
+  def take_proc: (^(Integer) -> void x) -> void
+  def take_bool_alias: (bool_alias x) -> void
+  def take_bool: (bool x) -> void
+end
+";
+    let fire = atm_messages_with_sig(
+        "812-structural",
+        sig,
+        b"S.new.take_singleton_alias(1)\nS.new.take_singleton(1)\nS.new.take_tuple_alias(1)\nS.new.take_tuple([1, \"x\"])\nS.new.take_record_alias(1)\nS.new.take_record({ a: \"x\" })\nS.new.take_proc_alias(1)\nS.new.take_proc(1)\nS.new.take_bool_alias(1)\nS.new.take_bool(1)\n",
+    );
+    assert_eq!(
+        fire,
+        vec![
+            "argument type mismatch at parameter `x' of `take_singleton_alias' on S: expected singleton(String), got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_singleton' on S: expected singleton(String), got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_tuple_alias' on S: expected [String, Integer], got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_tuple' on S: expected [String, Integer], got [1, \"x\"]".to_string(),
+            "argument type mismatch at parameter `x' of `take_record_alias' on S: expected { a: Integer }, got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_record' on S: expected { a: Integer }, got { a: \"x\" }".to_string(),
+            "argument type mismatch at parameter `x' of `take_proc_alias' on S: expected Proc, got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_proc' on S: expected Proc, got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_bool_alias' on S: expected bool, got 1".to_string(),
+            "argument type mismatch at parameter `x' of `take_bool' on S: expected bool, got 1".to_string(),
+        ]
+    );
+    assert!(atm_messages_with_sig(
+        "812-structural-ok",
+        sig,
+        b"S.new.take_singleton(String)\nS.new.take_tuple([\"x\", 1])\nS.new.take_record({ a: 1 })\nS.new.take_proc(->(x) { x })\nS.new.take_bool(true)\n",
+    )
+    .is_empty());
+}
+
+/// rigor-rs#812 round-1 review: an RBS `-> Module` / `-> ::Module` return now
+/// materializes as `Nominal[Module]` (`Module` registered in `CORE_CLASSES`),
+/// so the `rejects_beyond_class_objects?` guard withholds it against a
+/// `singleton(X)` param just as the reference does. `-> Class` / `-> ::Class`
+/// are silent too, while a literal `Class`/`Module` class object still fires
+/// `got singleton(Class/Module)`. The same registration fixes the `got Module`
+/// label and closes the `take_alias`/`take_proc`/`take_myarr`/
+/// `take_range_integer` coverage rows on `T3.mod`.
+#[test]
+fn atm_rbs_returned_module_singleton_guard_and_got_label() {
+    let sig = "\
+type mystring = String
+type myarr[T] = Array[T]
+type myrange[T] = Range[T]
+module T3
+  def self.mod: () -> Module
+  def self.mod_root: () -> ::Module
+  def self.klass: () -> Class
+  def self.klass_root: () -> ::Class
+end
+class S
+  def take_singleton: (singleton(String) x) -> void
+  def take_bool: (bool x) -> void
+  def take_tuple: ([String, Integer] x) -> void
+  def take_alias: (mystring x) -> void
+  def take_proc: (^(Integer) -> void x) -> void
+  def take_myarr: (myarr[Integer] x) -> void
+  def take_range_integer: (myrange[Integer] x) -> void
+end
+";
+    assert!(atm_messages_with_sig(
+        "812-module-singleton-silent",
+        sig,
+        b"S.new.take_singleton(T3.mod)\nS.new.take_singleton(T3.mod_root)\nS.new.take_singleton(T3.klass)\nS.new.take_singleton(T3.klass_root)\n",
+    )
+    .is_empty());
+    let fire = atm_messages_with_sig(
+        "812-module-got-label",
+        sig,
+        b"S.new.take_bool(T3.mod)\nS.new.take_tuple(T3.mod)\nS.new.take_alias(T3.mod)\nS.new.take_proc(T3.mod)\nS.new.take_myarr(T3.mod)\nS.new.take_range_integer(T3.mod)\n",
+    );
+    assert_eq!(
+        fire,
+        vec![
+            "argument type mismatch at parameter `x' of `take_bool' on S: expected bool, got Module".to_string(),
+            "argument type mismatch at parameter `x' of `take_tuple' on S: expected [String, Integer], got Module".to_string(),
+            "argument type mismatch at parameter `x' of `take_alias' on S: expected String, got Module".to_string(),
+            "argument type mismatch at parameter `x' of `take_proc' on S: expected Proc, got Module".to_string(),
+            "argument type mismatch at parameter `x' of `take_myarr' on S: expected Array[Integer], got Module".to_string(),
+            "argument type mismatch at parameter `x' of `take_range_integer' on S: expected Range[Integer], got Module".to_string(),
+        ]
+    );
+    let class_objects = atm_messages_with_sig(
+        "812-class-object-literals",
+        sig,
+        b"S.new.take_singleton(Class)\nS.new.take_singleton(Module)\n",
+    );
+    assert_eq!(
+        class_objects,
+        vec![
+            "argument type mismatch at parameter `x' of `take_singleton' on S: expected singleton(String), got singleton(Class)".to_string(),
+            "argument type mismatch at parameter `x' of `take_singleton' on S: expected singleton(String), got singleton(Module)".to_string(),
+        ]
+    );
+}
+
 #[test]
 fn atm_silent_non_plain_positional_args() {
     // A splat / bare-keyword argument makes the call non-plain-positional;
