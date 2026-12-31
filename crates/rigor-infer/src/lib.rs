@@ -47,6 +47,8 @@ pub mod const_resolver;
 pub mod folding;
 pub mod kernel_fold;
 pub mod multi_target_binder;
+pub mod slot_demand;
+pub mod slot_landing;
 pub mod source_index;
 pub mod version_guard;
 
