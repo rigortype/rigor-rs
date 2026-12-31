@@ -166,6 +166,32 @@ when the recorded tuple implies a receiver binding or metasyntactic literal the
 issue itself omits, the row adds only that minimum and says so in its header,
 otherwise the row is skipped rather than measuring the wrong input.
 
+## Oracle-row corpus (imported)
+
+`harness/clusters/oracle/` holds 485 parity rows generated from upstream's
+CRuby-oracle matrices (`spec/fixtures/oracle_rows/*.yml`, H-F0 #3554). The five
+input files are vendored verbatim under `oracle/yml/` from a `git archive`
+export of upstream `v0.5.1` (`39fb67d80b97d044312c47961a9985a312dd8eba`); they do
+not exist at the `v0.4.9` pin, which is unchanged. `slot_landing_sites.yml` is
+vendored but not imported (`witness: kernel`, no programs; Phase 1.6 / I6).
+
+`oracle/import.py` deterministically expands the yml into 168 per-cell
+`edge/` files, 227 `mut/` files, 90 `run_point/` files, 5 `projects/<id>/` sig
+projects and `manifest.json`. `import.py --check` regenerates into a temp dir
+and requires byte-identity (the pin-bump gate); `--witness` runs each program
+under Ruby 4.0.5 from a temp cwd and requires it to finish.
+
+`oracle/run.py` probes each row through `harness/probe.py` and judges the
+filtered tuples itself (never probe.py's exit code), filtering `dump.type`
+tuples off the reference side and failing loudly if the port ever emits one.
+Verdicts: `match`, `ref-only` (reference fires, port silent; FP-safe, **never
+coverage** — I14), `future-fp` (`stale(#N)` rows where the port fires; parity
+today, scheduled FP at the bump), `gap` (`control: must-report` rows where the
+port is silent), `drift` (both fire, tuples differ), `fp` (port fires where the
+pin reference is silent — exit 1, the hard bar), `harness-error` (exit 2). See
+[clusters/oracle/README.md](clusters/oracle/README.md) for the layout, verdict
+table and regeneration recipe.
+
 ## Divergence registry
 
 `harness/divergence-registry.yml` lists excused `extra` entries per ADR-0011.

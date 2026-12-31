@@ -1,0 +1,4 @@
+bundler:
+  auto_detect: false
+rbs_collection:
+  auto_detect: false
