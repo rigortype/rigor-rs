@@ -5360,6 +5360,21 @@ impl<'i> Typer<'i> {
                 Some(interner.intern(Type::Constant(Scalar::Int(members.len() as i64))))
             }
 
+            // `h.default` / `h.default_proc` — reference ShapeDispatch
+            // `hash_default`: a closed literal HashShape carries no default
+            // value or proc, so both fold to `Constant[nil]` (an optional key
+            // argument still returns the default). An open shape's `default`
+            // is untyped; `default_proc` defers.
+            "default" | "default_proc" if args.len() <= 1 => {
+                if !open {
+                    Some(interner.nil())
+                } else if method == "default" {
+                    Some(interner.untyped())
+                } else {
+                    None
+                }
+            }
+
             // `h[k]` / `h.fetch(k)` — a single static scalar key. `[]` surfaces
             // `Constant[nil]` for a missing key; `fetch` declines on a miss (it
             // would raise `KeyError`).

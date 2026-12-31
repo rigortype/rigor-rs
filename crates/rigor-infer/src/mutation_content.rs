@@ -22,7 +22,9 @@
 //! for.
 
 use rigor_parse::ConstElementStep;
-use rigor_types::{Algebra, Interner, Scalar, ShapeKey, ShapeMember, Type, TypeId};
+use rigor_types::{
+    Algebra, Interner, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId,
+};
 
 use crate::folding::scalar_class;
 use crate::Typer;
@@ -1420,8 +1422,21 @@ impl Typer<'_> {
             // `Unrepresentable` (untyped) on v0.4.9 (`folding.rs`), so keeping
             // a `Dynamic[String]` facet here would let the RBS `String` return
             // witness a chained typo v0.4.9 never emits. Floor it fully gradual
-            // (`Dynamic[top]`) so the pin stays a strict zero-FP subset.
-            Type::Constant(Scalar::BrokenStr(_)) => interner.untyped(),
+            // (`Dynamic[top]`) so the pin stays a strict zero-FP subset; the
+            // `BROKEN_STRING_FLOOR` marker keeps that gradual base while
+            // letting `valid_encoding?` answer its pin-safe `bool`.
+            Type::Constant(Scalar::BrokenStr(_)) => {
+                let base = interner.untyped();
+                interner.intern(Type::Refined {
+                    base,
+                    refinement: RefinementId::BROKEN_STRING_FLOOR,
+                })
+            }
+            Type::Refined { refinement, .. }
+                if *refinement == RefinementId::BROKEN_STRING_FLOOR =>
+            {
+                ty
+            }
             _ => self.mutable_gradual_floor(interner, ty),
         }
     }

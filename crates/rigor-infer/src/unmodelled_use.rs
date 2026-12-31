@@ -1245,8 +1245,13 @@ mod tests {
     fn broken_string_floor_is_fully_gradual() {
         let (i, _idx, ty) = local_type("s = \"\\xff\"\ns.frob!\n", "s");
         assert!(
-            matches!(i.get(ty), Type::Dynamic(facet) if *facet == i.top()),
-            "broken String floors to untyped, got {}",
+            matches!(
+                i.get(ty),
+                Type::Refined { base, refinement }
+                    if *refinement == rigor_types::RefinementId::BROKEN_STRING_FLOOR
+                        && matches!(i.get(*base), Type::Dynamic(facet) if *facet == i.top())
+            ),
+            "broken String floors to untyped behind the pin-safety marker, got {}",
             rigor_types::display::describe(&i, ty)
         );
     }

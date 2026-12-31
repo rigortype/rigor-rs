@@ -61,6 +61,13 @@ impl RefinementId {
     /// Internal falsey-only twin of [`Self::STATIC_TRUTHY`] (rigor-rs#1381).
     pub const STATIC_FALSEY: Self = Self(5);
 
+    /// Internal marker for a broken-UTF-8 String literal the Phase 2.4 floor
+    /// made fully gradual (`Dynamic[top]`). Its base is `untyped`, so it
+    /// dispatches nothing; the one pin-safe answer (`String#valid_encoding?`)
+    /// is gated on the marker in `call_dispatch` so the broken-String
+    /// pin-safety guard keeps every fold method silent.
+    pub const BROKEN_STRING_FLOOR: Self = Self(6);
+
     /// The reference's `Refined::CANONICAL_NAMES` — a registered
     /// `(base class name, predicate)` pair prints its kebab-case name
     /// through `describe`; unregistered pairs fall back to the
