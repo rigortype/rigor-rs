@@ -379,7 +379,7 @@ fn evaluate_program_with_shadow(
         table: ScopeTable::default(),
         indexed: crate::flow_writes::collect_indexed_flow(ast),
         flow_writes: crate::flow_writes::collect_flow_writes(ast),
-        callee_floors: crate::flow_writes::argument_floor_writes(ast, typer.source()),
+        callee_floors: crate::flow_writes::direct_argument_floor_writes(ast, typer.source()),
         deferred: Vec::new(),
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
@@ -6294,13 +6294,26 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `widen_mutated_receivers`) so `def` bodies floor too.
         let call_span = self.ast.get(node).span();
         if !self.callee_floors.is_empty() {
+            let gradual_string = match self.ast.get(node) {
+                Node::Call { receiver, method, .. } => {
+                    receiver.is_some()
+                        || !self.typer.source.unique_project_body(method)
+                }
+                _ => true,
+            };
             let untyped = self.interner.untyped();
             for (wspan, name) in &self.callee_floors {
                 if *wspan == call_span
                     && !name.starts_with('@')
                     && !name.starts_with('$')
                 {
-                    post_scope = post_scope.with_mutated_local(name, untyped);
+                    let current = post_scope.local(name).unwrap_or(untyped);
+                    if let Some(floored) = self
+                        .typer
+                        .callee_argument_floor(self.interner, current, gradual_string)
+                    {
+                        post_scope = post_scope.with_mutated_local(name, floored);
+                    }
                 }
             }
         }
@@ -8779,7 +8792,7 @@ mod tests {
             table: ScopeTable::default(),
             indexed: crate::flow_writes::collect_indexed_flow(&ast),
             flow_writes: crate::flow_writes::collect_flow_writes(&ast),
-            callee_floors: crate::flow_writes::argument_floor_writes(&ast, typer.source()),
+            callee_floors: crate::flow_writes::direct_argument_floor_writes(&ast, typer.source()),
             deferred: Vec::new(),
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),

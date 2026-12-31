@@ -86,6 +86,15 @@ impl<'i> crate::Typer<'i> {
             None,
         );
         let selector = self.sent_selector(ast, call_id, method);
+        let scope = self.opaque_receiver_floor(
+            ast,
+            interner,
+            call_id,
+            scope,
+            0,
+            &empty,
+            None,
+        );
         let after_receiver = self.receiver_floor(
             ast,
             interner,
@@ -333,6 +342,15 @@ impl<'i> crate::Typer<'i> {
                     class_entry,
                 );
                 let selector = self.sent_selector(ast, node_id, method);
+                scope = self.opaque_receiver_floor(
+                    ast,
+                    interner,
+                    node_id,
+                    scope,
+                    nesting,
+                    shadowed,
+                    class_entry,
+                );
                 scope = self.receiver_floor(
                     ast,
                     interner,
@@ -803,9 +821,13 @@ impl<'i> crate::Typer<'i> {
             }
             Node::Statements {
                 kind: rigor_parse::StatementsKind::Inert,
+                span,
                 body,
                 ..
             } => {
+                if self.statement_yields(ast).contains(span) {
+                    scope = self.yielded_floor(ast, interner, *span, scope);
+                }
                 if ast.hand_off(node_id).is_some() {
                     scope = self.argument_floor(
                         ast,
@@ -1226,6 +1248,46 @@ impl<'i> crate::Typer<'i> {
 
     /// `UnmodelledUse.receiver_floor`: the local `receiver` reads floored when
     /// nothing models a call of `selector` for the class the local holds.
+    #[allow(clippy::too_many_arguments)]
+    /// `OpaqueMutation.floor`: the receiver local of an opaque form
+    /// (`o.send(name)`, `o.method(name).call`, `o.instance_eval` running
+    /// code) takes `AliasMutationFloor.callee_floor` (the class kept:
+    /// `[1]` -> `Array[Dynamic[top]]`), before `UnmodelledUse.receiver_floor`.
+    #[allow(clippy::too_many_arguments)]
+    fn opaque_receiver_floor(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        call_id: NodeId,
+        scope: Scope,
+        nesting: usize,
+        shadowed: &HashSet<String>,
+        class_entry: Option<usize>,
+    ) -> Scope {
+        let node = ast.get(call_id);
+        let Node::Call { receiver: Some(receiver), .. } = node else {
+            return scope;
+        };
+        let names = crate::flow_writes::opaque_receiver_locals(ast, node);
+        if names.is_empty() {
+            return scope;
+        }
+        let Some(name) = self.local_read_name(ast, Some(*receiver), shadowed, class_entry) else {
+            return scope;
+        };
+        if !names.iter().any(|n| n == name) {
+            return scope;
+        }
+        let _ = nesting;
+        let Some(ty) = scope.local(name) else {
+            return scope;
+        };
+        let Some(floored) = self.callee_floor(interner, ty) else {
+            return scope;
+        };
+        scope.with_mutated_local(name, floored)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn receiver_floor(
         &self,
@@ -1660,6 +1722,48 @@ impl<'i> crate::Typer<'i> {
             .any(|child| Self::reads_local(ast, child))
     }
 
+    /// Memoized `flow_writes::statement_yield_spans` for this AST.
+    fn statement_yields(
+        &self,
+        ast: &LoweredAst,
+    ) -> Rc<HashSet<rigor_parse::Span>> {
+        let key = ast.uid() as usize;
+        if let Some((cached_key, set)) = self.statement_yields.borrow().as_ref() {
+            if *cached_key == key {
+                return set.clone();
+            }
+        }
+        let set = Rc::new(crate::flow_writes::statement_yield_spans(ast));
+        *self.statement_yields.borrow_mut() = Some((key, set.clone()));
+        set
+    }
+
+    /// `OpaqueMutation.yielded`: floor each local a statement `yield` hands
+    /// bare with `AliasMutationFloor.callee_floor` (the class kept, no
+    /// gradual top wrapper), before `argument_floor` sees the hand-off.
+    fn yielded_floor(
+        &self,
+        ast: &LoweredAst,
+        interner: &mut Interner,
+        span: rigor_parse::Span,
+        scope: Scope,
+    ) -> Scope {
+        let Some((_, locals)) = ast.yield_spans().iter().find(|(s, _)| *s == span) else {
+            return scope;
+        };
+        let mut scope = scope;
+        for name in locals {
+            let Some(ty) = scope.local(name) else {
+                continue;
+            };
+            let Some(floored) = self.callee_floor(interner, ty) else {
+                continue;
+            };
+            scope = scope.with_mutated_local(name, floored);
+        }
+        scope
+    }
+
     /// `UnmodelledUse.floor_local`: rebind the local to its mutable-value
     /// floor through `Scope::with_mutated_local`.
     fn floor_local(
@@ -1980,6 +2084,36 @@ mod tests {
     fn local_ty(src: &str, name: &str) -> (Interner, TypeId) {
         let (i, _idx, ty) = local_type(src, name);
         (i, ty)
+    }
+
+    #[test]
+    fn yield_statement_floor_keeps_class() {
+        let ast = lower(&parse(b"def j\n  s = \"x\"\n  yield s\n  s.upcas\nend\n"));
+        assert_eq!(ast.yield_spans().len(), 1, "yield span recorded");
+        assert_eq!(ast.yield_spans()[0].1, vec!["s".to_string()]);
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let mut i = Interner::new();
+        let str_ty = i.intern(Type::Constant(Scalar::Str("x".into())));
+        let scope = Scope::new(&i).with_local("s", str_ty);
+        let yield_id = ast
+            .iter()
+            .find_map(|(id, n)| {
+                (matches!(n, Node::Statements { kind: rigor_parse::StatementsKind::Inert, .. })
+                    && n.span() == ast.yield_spans()[0].0)
+                    .then_some(id)
+            })
+            .expect("yield carrier");
+        let after = typer.unmodelled_after_statement(&ast, &mut i, yield_id, &scope, &scope);
+        let ty = after.local("s").expect("s bound");
+        assert_eq!(
+            rigor_types::describe_named(&i, ty, &|c| {
+                index.class_name_for_id(c).map(str::to_string)
+            }),
+            "String",
+            "yield floor keeps class"
+        );
     }
 
     #[test]

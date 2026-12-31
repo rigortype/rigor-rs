@@ -1426,6 +1426,179 @@ impl Typer<'_> {
         }
     }
 
+    /// `AliasMutationFloor.callee_floor`: one unknown store for a local
+    /// holding a literal shape, without the gradual top wrapper
+    /// (`OpaqueMutation.yielded` keeps the class: `"x"` reads `String`, a
+    /// tuple `Array[Dynamic[top]]`).
+    pub(crate) fn callee_floor(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+    ) -> Option<TypeId> {
+        if !self.literal_shape(interner, ty) {
+            return None;
+        }
+        let floored = match interner.get(ty) {
+            Type::Constant(Scalar::BrokenStr(_)) => interner.untyped(),
+            _ => self.callee_block_floor(interner, ty, true),
+        };
+        (floored != ty).then_some(floored)
+    }
+
+    /// `StatementEvaluator#content_floor_for` + `callee_gradual_floor`:
+    /// the callee-mutation floor of a handed local, keeping its carrier class
+    /// (`[1]` -> `Array[Dynamic[top]]`, `"x"` -> `String`, a hash shape ->
+    /// `Hash[Dynamic[top], Dynamic[top]]`). An over-approximating callee (an
+    /// opaque sink, several defs) turns a String carrier gradual.
+    pub(crate) fn callee_argument_floor(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        gradual_string: bool,
+    ) -> Option<TypeId> {
+        let floored = self.callee_content_floor(interner, ty)?;
+        let floored = if gradual_string && self.has_string_carrier(interner, floored) {
+            self.mutable_gradual_floor(interner, floored)
+        } else {
+            floored
+        };
+        (floored != ty).then_some(floored)
+    }
+
+    fn callee_content_floor(&self, interner: &mut Interner, ty: TypeId) -> Option<TypeId> {
+        if let Type::Union(members) = interner.get(ty) {
+            let members = members.clone();
+            if members
+                .iter()
+                .any(|&m| self.callee_carrier_class(interner, m) == Some("String"))
+            {
+                let mut changed = false;
+                let out: Vec<TypeId> = members
+                    .iter()
+                    .map(|&m| match self.callee_carrier_floor(interner, m) {
+                        Some(f) => {
+                            changed = true;
+                            f
+                        }
+                        None => m,
+                    })
+                    .collect();
+                return changed.then(|| self.content_union(interner, &out));
+            }
+        }
+        self.callee_carrier_floor(interner, ty)
+    }
+
+    fn callee_carrier_floor(&self, interner: &mut Interner, ty: TypeId) -> Option<TypeId> {
+        if self.callee_carrier_class(interner, ty) == Some("String") {
+            return self.nominal_carrier(interner, "String", 0);
+        }
+        if self.callee_is_hashish(interner, ty) {
+            return self.nominal_carrier(interner, "Hash", 2);
+        }
+        if self.callee_is_arrayish(interner, ty) {
+            return self.nominal_carrier(interner, "Array", 1);
+        }
+        if self.callee_is_setish(interner, ty) {
+            return self.nominal_carrier(interner, "Set", 1);
+        }
+        None
+    }
+
+    fn callee_carrier_class(
+        &self,
+        interner: &Interner,
+        ty: TypeId,
+    ) -> Option<&'static str> {
+        match interner.get(ty) {
+            Type::Tuple(_) => Some("Array"),
+            Type::HashShape(_, _) => Some("Hash"),
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => Some("String"),
+            Type::Nominal { class, .. } => match self.index.class_name_for_id(*class) {
+                Some(c @ ("Array" | "Hash" | "String" | "Set")) => Some(c),
+                _ => None,
+            },
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                self.callee_carrier_class(interner, *base)
+            }
+            Type::Intersection(members) => members
+                .iter()
+                .find_map(|&m| self.callee_carrier_class(interner, m)),
+            _ => None,
+        }
+    }
+
+    fn callee_is_hashish(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::HashShape(_, _) => true,
+            Type::Nominal { class, .. } => {
+                self.index.class_name_for_id(*class) == Some("Hash")
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| self.callee_is_hashish(interner, m)),
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                self.callee_is_hashish(interner, *base)
+            }
+            _ => false,
+        }
+    }
+
+    fn callee_is_arrayish(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Tuple(_) => true,
+            Type::Nominal { class, .. } => {
+                self.index.class_name_for_id(*class) == Some("Array")
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| self.callee_is_arrayish(interner, m)),
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                self.callee_is_arrayish(interner, *base)
+            }
+            _ => false,
+        }
+    }
+
+    fn callee_is_setish(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Nominal { class, .. } => {
+                self.index.class_name_for_id(*class) == Some("Set")
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| self.callee_is_setish(interner, m)),
+            Type::Difference { base, .. } | Type::Refined { base, .. } => {
+                self.callee_is_setish(interner, *base)
+            }
+            _ => false,
+        }
+    }
+
+    fn has_string_carrier(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Nominal { class, .. } => {
+                self.index.class_name_for_id(*class) == Some("String")
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| self.has_string_carrier(interner, m)),
+            _ => false,
+        }
+    }
+
+    fn nominal_carrier(
+        &self,
+        interner: &mut Interner,
+        name: &str,
+        arity: usize,
+    ) -> Option<TypeId> {
+        let class = self.index.class_id(name)?;
+        let u = interner.untyped();
+        let args = vec![u; arity];
+        Some(interner.intern(Type::Nominal { class, args }))
+    }
+
     /// `UnknownStoreWidening.union_floor` (v0.5.1 / 31c68195b): floor each
     /// member, dropping a gradual floor of a literal whose class nominal the
     /// union already holds (`String | "a"` reads `String`).

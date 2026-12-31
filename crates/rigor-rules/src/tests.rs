@@ -436,6 +436,11 @@ fn disjoint_guard_suppresses_the_guarded_local() {
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    while false\n      0\n    end\n    h.frobnicate_zzz\n  end\nend\n"[..],
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    begin\n      0\n    rescue\n      0\n    end\n    h.frobnicate_zzz\n  end\nend\n"[..],
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    h.push(3)\n    h.frobnicate_zzz\n  end\nend\n"[..],
+        // v0.5.1 argument floor: `Enumerable === h` hands the local to the
+        // `===` call, flooring it to `Dynamic[Array[...]]` so the later
+        // `frobnicate_zzz` is silent on the reference (v0.4.9 fired for
+        // `[1, 2]`; the port follows the v0.5.1 port).
+        &b"def f\n  h = [1, 2]\n  if Enumerable === h\n    h.frobnicate_zzz\n  end\nend\n"[..],
         // S3 (2026-08-08): a SHAPED carrier collapses under any guard the
         // ordering does not make it a subclass of — `Unknown` included,
         // because `narrow_shape_to_class` asks `subclass_of?` rather than
@@ -505,7 +510,6 @@ fn disjoint_guard_suppression_does_not_over_reach() {
         (&b"def f\n  h = [1, 2]\n  h.frobnicate_zzz if h.is_a?(Object)\nend\n"[..], "[1, 2]"),
         (&b"def f\n  h = [1, 2]\n  h.frobnicate_zzz if h.kind_of?(Enumerable)\nend\n"[..], "[1, 2]"),
         (&b"def f\n  h = [1, 2]\n  h.frobnicate_zzz if h.instance_of?(Array)\nend\n"[..], "[1, 2]"),
-        (&b"def f\n  h = [1, 2]\n  if Enumerable === h\n    h.frobnicate_zzz\n  end\nend\n"[..], "[1, 2]"),
         (&b"def f\n  h = { a: 1 }\n  h.frobnicate_zzz if h.is_a?(Enumerable)\nend\n"[..], "{ a: 1 }"),
         // (The two `ClassOrdering::Unknown`-on-a-NOMINAL rows that used to
         // sit here moved to the silence test at the `v0.3.8` re-pin —
@@ -8386,6 +8390,10 @@ fn issue_681_loop_entry_narrowing_stays_silent_on_unnarrowable_predicates() {
         // … or the domain holds an untrusted member (`1 | 2.0` under
         // `== 1`: `1.0 == 1` can be true, so `2.0` survives).
         &b"y = gets ? 1 : 2.0\nx = 0\nwhile y == 1; x = y; end\nx.nan?\n"[..],
+        // v0.5.1 argument floor: `Integer === y` in an `until` predicate
+        // floors `y` through the call, making the later read silent (v0.4.9
+        // fired `"s" | 0`; the port follows v0.5.1).
+        &b"y = gets ? 1 : \"s\"\nx = 0\nuntil Integer === y; x = y; end\nx.zz\n"[..],
     ] {
         let diags = run(src);
         assert!(
@@ -8422,11 +8430,7 @@ fn issue_681_loop_entry_narrowing_keeps_firing() {
         ),
         (
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile Integer === y; x = y; end\nx.zz\n"[..],
-            "undefined method `zz' for 0 | 1",
-        ),
-        (
-            &b"y = gets ? 1 : \"s\"\nx = 0\nuntil Integer === y; x = y; end\nx.zz\n"[..],
-            "undefined method `zz' for \"s\" | 0",
+            "undefined method `zz' for 0 | 1 | Integer",
         ),
         (
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile y != 1; x = y; end\nx.zz\n"[..],
@@ -14897,7 +14901,7 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
                 CALL_UNDEFINED_METHOD,
                 (9, 6),
                 Severity::Error,
-                "undefined method `nope' for Array[Array[1 | Dynamic[top] | Integer] | [1]]",
+                "undefined method `nope' for Array[Dynamic[Array[Dynamic[top]]] | [1]]",
             )],
         ),
         // Array-or-String seed joins member by member.

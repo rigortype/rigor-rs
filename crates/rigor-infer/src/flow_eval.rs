@@ -2924,6 +2924,74 @@ impl<'i> Typer<'i> {
                 } else {
                     (HashSet::new(), std::collections::HashMap::new())
                 };
+            let floor_names_by_def = {
+                let defs = crate::method_body_spans(ast);
+                let mut map: std::collections::HashMap<
+                    rigor_parse::Span,
+                    HashSet<String>,
+                > = std::collections::HashMap::new();
+                if !defs.is_empty() {
+                    let def_of = |span: rigor_parse::Span| {
+                        defs.iter()
+                            .filter(|d| d.0 <= span.0 && span.1 <= d.1)
+                            .min_by_key(|d| d.1 - d.0)
+                            .copied()
+                    };
+                    for (span, locals) in ast.yield_spans() {
+                        if let Some(def) = def_of(*span) {
+                            map.entry(def).or_default().extend(locals.iter().cloned());
+                        }
+                    }
+                    for (span, name) in
+                        crate::flow_writes::direct_argument_floor_writes(ast, self.source)
+                    {
+                        if let Some(def) = def_of(span) {
+                            map.entry(def).or_default().insert(name);
+                        }
+                    }
+                    for (_, n) in ast.iter() {
+                        let Node::Call { span, .. } = n else {
+                            continue;
+                        };
+                        let names = crate::flow_writes::opaque_receiver_locals(ast, n);
+                        if !names.is_empty() {
+                            if let Some(def) = def_of(*span) {
+                                map.entry(def).or_default().extend(names);
+                            }
+                        }
+                    }
+                    loop {
+                        let mut updates: Vec<(rigor_parse::Span, String)> = Vec::new();
+                        for (_, n) in ast.iter() {
+                            let Node::LocalVariableWrite { name, value, span, .. } = n else {
+                                continue;
+                            };
+                            let Some(def) = def_of(*span) else {
+                                continue;
+                            };
+                            let Some(set) = map.get(&def) else {
+                                continue;
+                            };
+                            if set.contains(name) {
+                                continue;
+                            }
+                            if crate::evaluator::local_read_names_in(ast, *value)
+                                .iter()
+                                .any(|read| set.contains(read))
+                            {
+                                updates.push((def, name.clone()));
+                            }
+                        }
+                        if updates.is_empty() {
+                            break;
+                        }
+                        for (def, name) in updates {
+                            map.entry(def).or_default().insert(name);
+                        }
+                    }
+                }
+                map
+            };
             let use_mutations = !mutation_names.is_empty();
             let binder_names = if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
                 scope_binder_names(ast, &effects)
@@ -2994,6 +3062,7 @@ impl<'i> Typer<'i> {
                     names,
                     mutation_names: served_mutations,
                     mutation_names_by_def: mutations_by_def,
+                    floor_names_by_def,
                     exception_names: if use_exceptions {
                         exceptions.names
                     } else {
@@ -11145,6 +11214,13 @@ pub(crate) struct LoopScopes {
     /// (fixture 90's chain-guard collapse).
     mutation_names_by_def:
         std::collections::HashMap<rigor_parse::Span, std::collections::HashSet<String>>,
+    /// Locals the Phase 2.5 floors touch (a statement `yield`'s bare locals,
+    /// a direct callee-floor argument, an opaque receiver) and locals derived
+    /// from them, keyed by the innermost `def` span. The evaluator floors
+    /// them to their class, so the def-body check-env splice serves them
+    /// despite the nominal bar.
+    floor_names_by_def:
+        std::collections::HashMap<rigor_parse::Span, std::collections::HashSet<String>>,
     /// Exception-carried names: locals/ivars/cvars/globals a real
     /// begin/rescue/ensure or rescue modifier writes or mutates, plus the
     /// error-info/last-line slots exception evaluation restores. These are
@@ -12311,10 +12387,23 @@ impl CheckFlow {
                 .mutation_names_by_def
                 .get(&def)
                 .is_some_and(|names| names.contains(&name));
-            if !mutation_name && scopes.names.contains(&name) {
+            let floor_name = scopes
+                .floor_names_by_def
+                .get(&def)
+                .is_some_and(|names| names.contains(&name));
+            if !mutation_name && !floor_name && scopes.names.contains(&name) {
                 continue;
             }
-            if mutation_name {
+            if floor_name {
+                // The Phase 2.5 floors keep the class: serve their result
+                // (and locals derived from it) despite the nominal bar.
+                if let rigor_types::Type::Constant(
+                    rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
+                ) = interner.get(ty)
+                {
+                    continue;
+                }
+            } else if mutation_name {
                 if !crate::Typer::content_evidenced(interner, ty) {
                     continue;
                 }
