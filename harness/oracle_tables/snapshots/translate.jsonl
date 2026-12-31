@@ -29,6 +29,7 @@
 {"method_type":"() -> (::Integer | ::Float | nil)","translated":"() -> Float | Integer | nil"}
 {"method_type":"() -> (::Integer | ::Float)","translated":"() -> Float | Integer"}
 {"method_type":"() -> (::Integer | ::Float)?","translated":"() -> Float | Integer | nil"}
+{"method_type":"() -> (::Integer | ::String)","translated":"() -> Integer | String"}
 {"method_type":"() -> (::Integer | bool)","translated":"() -> bool | Integer"}
 {"method_type":"() -> (::Integer | nil)","translated":"() -> Integer?"}
 {"method_type":"() -> (::Logger::_Formatter | nil)","translated":"() -> Dynamic[top]?"}
@@ -421,7 +422,10 @@
 {"method_type":"() -> ::JSON::options","translated":"() -> Dynamic[top]"}
 {"method_type":"() -> ::JSON::parser","translated":"() -> Dynamic[top]"}
 {"method_type":"() -> ::JSON::state","translated":"() -> Dynamic[top]"}
+{"method_type":"() -> ::K","translated":"() -> K"}
 {"method_type":"() -> ::K0","translated":"() -> K0"}
+{"method_type":"() -> ::KOpt","translated":"() -> KOpt"}
+{"method_type":"() -> ::KReq","translated":"() -> KReq"}
 {"method_type":"() -> ::L","translated":"() -> L"}
 {"method_type":"() -> ::Logger::Formatter","translated":"() -> Logger::Formatter"}
 {"method_type":"() -> ::Logger::_WriteCloser","translated":"() -> Dynamic[top]"}
@@ -467,6 +471,7 @@
 {"method_type":"() -> ::OptionParser","translated":"() -> OptionParser"}
 {"method_type":"() -> ::OptionParser::List","translated":"() -> OptionParser::List"}
 {"method_type":"() -> ::OptionParser::List?","translated":"() -> OptionParser::List?"}
+{"method_type":"() -> ::Ov","translated":"() -> Ov"}
 {"method_type":"() -> ::PG::BasicTypeRegistry","translated":"() -> PG::BasicTypeRegistry"}
 {"method_type":"() -> ::PG::Connection?","translated":"() -> PG::Connection?"}
 {"method_type":"() -> ::PG::Result","translated":"() -> PG::Result"}
@@ -550,6 +555,8 @@
 {"method_type":"() -> ::Set[untyped]","translated":"() -> Set[Dynamic[top]]"}
 {"method_type":"() -> ::Socket","translated":"() -> Socket"}
 {"method_type":"() -> ::Socket::Ifaddr","translated":"() -> Socket::Ifaddr"}
+{"method_type":"() -> ::Sp","translated":"() -> Sp"}
+{"method_type":"() -> ::Src","translated":"() -> Src"}
 {"method_type":"() -> ::String","translated":"() -> String"}
 {"method_type":"() -> ::String?","translated":"() -> String?"}
 {"method_type":"() -> ::Sub","translated":"() -> Sub"}
@@ -829,6 +836,8 @@
 {"method_type":"() { (::Integer) -> void } -> ::Array[::Integer]","translated":"() -> Array[Integer] { (Integer) -> top }"}
 {"method_type":"() { (::Integer) -> void } -> ::Integer","translated":"() -> Integer { (Integer) -> top }"}
 {"method_type":"() { (::Integer) -> void } -> nil","translated":"() -> nil { (Integer) -> top }"}
+{"method_type":"() { (::Integer, ?::Integer, k: ::String) -> void } -> void","translated":"() -> top { (Integer, ?Integer, k: String) -> top }"}
+{"method_type":"() { (::Integer, k: ::String) -> void } -> void","translated":"() -> top { (Integer, k: String) -> top }"}
 {"method_type":"() { (::Integer?) -> void } -> ::String","translated":"() -> String { (Integer?) -> top }"}
 {"method_type":"() { (::Nokogiri::HTML::Builder) -> untyped } -> ::Nokogiri::XML::Node","translated":"() -> Nokogiri::XML::Node { (Nokogiri::HTML::Builder) -> Dynamic[top] }"}
 {"method_type":"() { (::Nokogiri::XML::Node arg0) -> (::Comparable | ::Array[untyped]) } -> ::Array[::Nokogiri::XML::Node]","translated":"() -> Array[Nokogiri::XML::Node] { (Nokogiri::XML::Node arg0) -> Array[Dynamic[top]] | Comparable }"}
@@ -937,6 +946,7 @@
 {"method_type":"() { (::Thread::Backtrace::Location) -> void } -> nil","translated":"() -> nil { (Thread::Backtrace::Location) -> top }"}
 {"method_type":"() { (?) -> untyped } -> ::Proc","translated":"() -> Proc { (...) -> Dynamic[top] }"}
 {"method_type":"() { (?) -> untyped } -> instance","translated":"() -> Dynamic[top] { (...) -> Dynamic[top] }"}
+{"method_type":"() { (?::Integer, k: ::String) -> void } -> void","translated":"() -> top { (?Integer, k: String) -> top }"}
 {"method_type":"() { (?nil) -> void } -> void","translated":"() -> top { (?nil) -> top }"}
 {"method_type":"() { (A arg0) -> (::Comparable | ::Array[untyped]) } -> ::Array[A]","translated":"() -> Array[Dynamic[top]] { (Dynamic[top] arg0) -> Array[Dynamic[top]] | Comparable }"}
 {"method_type":"() { (A arg0) -> (::Comparable | ::Array[untyped]) } -> A?","translated":"() -> Dynamic[top]? { (Dynamic[top] arg0) -> Array[Dynamic[top]] | Comparable }"}
@@ -1486,6 +1496,7 @@
 {"method_type":"(::Float) -> ::Numeric","translated":"(Float) -> Numeric"}
 {"method_type":"(::Float) -> [ ::Integer, ::Float ]","translated":"(Float) -> [Integer, Float]"}
 {"method_type":"(::Float) { () -> void } -> nil","translated":"(Float) -> nil { () -> top }"}
+{"method_type":"(::Float) { (::Float) -> void } -> :r1","translated":"(Float) -> :r1 { (Float) -> top }"}
 {"method_type":"(::Float? n) -> ::Float","translated":"(Float? n) -> Float"}
 {"method_type":"(::Gem::ConfigFile config) -> ::Gem::ConfigFile","translated":"(Gem::ConfigFile config) -> Gem::ConfigFile"}
 {"method_type":"(::Gem::Requirement requirement) -> ::Gem::Requirement","translated":"(Gem::Requirement requirement) -> Gem::Requirement"}
@@ -1797,14 +1808,18 @@
 {"method_type":"(::Integer) -> ::Rational","translated":"(Integer) -> Rational"}
 {"method_type":"(::Integer) -> ::String","translated":"(Integer) -> String"}
 {"method_type":"(::Integer) -> ::string","translated":"(Integer) -> Dynamic[top]"}
+{"method_type":"(::Integer) -> :int","translated":"(Integer) -> :int"}
 {"method_type":"(::Integer) -> [ ::Integer, ::Integer ]","translated":"(Integer) -> [Integer, Integer]"}
 {"method_type":"(::Integer) -> self","translated":"(Integer) -> Dynamic[top]"}
 {"method_type":"(::Integer) -> untyped","translated":"(Integer) -> Dynamic[top]"}
 {"method_type":"(::Integer) -> void","translated":"(Integer) -> top"}
 {"method_type":"(::Integer) { () -> void } -> ::Integer","translated":"(Integer) -> Integer { () -> top }"}
 {"method_type":"(::Integer) { () -> void } -> ::Symbol","translated":"(Integer) -> Symbol { () -> top }"}
+{"method_type":"(::Integer) { (::Integer) -> void } -> :r0","translated":"(Integer) -> :r0 { (Integer) -> top }"}
 {"method_type":"(::Integer, *::Integer) { () -> void } -> nil","translated":"(Integer, *Integer) -> nil { () -> top }"}
+{"method_type":"(::Integer, ::Hash[::Symbol, ::Integer]) -> ::String","translated":"(Integer, Hash[Symbol, Integer]) -> String"}
 {"method_type":"(::Integer, ::Integer) -> ::String","translated":"(Integer, Integer) -> String"}
+{"method_type":"(::Integer, k: ::Integer) -> ::Float","translated":"(Integer, k: Integer) -> Float"}
 {"method_type":"(::JSON::generator generator) -> void","translated":"(Dynamic[top] generator) -> top"}
 {"method_type":"(::JSON::options) -> ::JSON::options","translated":"(Dynamic[top]) -> Dynamic[top]"}
 {"method_type":"(::JSON::parser parser) -> void","translated":"(Dynamic[top] parser) -> top"}
@@ -1893,6 +1908,7 @@
 {"method_type":"(::Numeric, ?in: ::String | ::Integer | nil) -> ::Time","translated":"(Numeric, ?in: Integer | String | nil) -> Time"}
 {"method_type":"(::Object obj) -> untyped","translated":"(Object obj) -> Dynamic[top]"}
 {"method_type":"(::Object secret) -> bool","translated":"(Object secret) -> bool"}
+{"method_type":"(::Object) { (::Symbol) -> void } -> :r2","translated":"(Object) -> :r2 { (Symbol) -> top }"}
 {"method_type":"(::Open3::env, *::String, ?stdin_data: ::String, ?binmode: ::boolish) -> [ ::String, ::Process::Status ]","translated":"(Dynamic[top], *String, ?stdin_data: String, ?binmode: Dynamic[top]) -> [String, Process::Status]"}
 {"method_type":"(::Open3::env, *::String, ?stdin_data: ::String, ?binmode: ::boolish) -> [ ::String, ::String, ::Process::Status ]","translated":"(Dynamic[top], *String, ?stdin_data: String, ?binmode: Dynamic[top]) -> [String, String, Process::Status]"}
 {"method_type":"(::Open3::env, *::String, ?unsetenv_others: bool, ?pgroup: true | ::Integer, ?umask: ::Integer, ?close_others: bool, ?chdir: ::String) -> [ ::IO, ::IO, ::IO, ::Process::Waiter ]","translated":"(Dynamic[top], *String, ?unsetenv_others: bool, ?pgroup: Integer | true, ?umask: Integer, ?close_others: bool, ?chdir: String) -> [IO, IO, IO, Process::Waiter]"}
@@ -2439,12 +2455,15 @@
 {"method_type":"(::String) -> ::String","translated":"(String) -> String"}
 {"method_type":"(::String) -> ::String?","translated":"(String) -> String?"}
 {"method_type":"(::String) -> ::string?","translated":"(String) -> Dynamic[top]?"}
+{"method_type":"(::String) -> :str","translated":"(String) -> :str"}
 {"method_type":"(::String) -> bool","translated":"(String) -> bool"}
 {"method_type":"(::String) -> nil","translated":"(String) -> nil"}
 {"method_type":"(::String) -> self","translated":"(String) -> Dynamic[top]"}
 {"method_type":"(::String) -> untyped","translated":"(String) -> Dynamic[top]"}
 {"method_type":"(::String) -> void","translated":"(String) -> top"}
 {"method_type":"(::String) { () -> void } -> ::Integer","translated":"(String) -> Integer { () -> top }"}
+{"method_type":"(::String) { (::Integer) -> void } -> :r1","translated":"(String) -> :r1 { (Integer) -> top }"}
+{"method_type":"(::String) { (::String) -> void } -> :r1","translated":"(String) -> :r1 { (String) -> top }"}
 {"method_type":"(::String, *::Integer) { () -> void } -> ::Integer","translated":"(String, *Integer) -> Integer { () -> top }"}
 {"method_type":"(::String, *::String) -> void","translated":"(String, *String) -> top"}
 {"method_type":"(::String, ::String) -> ::Integer","translated":"(String, String) -> Integer"}
@@ -4506,6 +4525,7 @@
 {"method_type":"[T] (T) -> ::Array[T]","translated":"[T] (Dynamic[top]) -> Array[Dynamic[top]]"}
 {"method_type":"[T] (T) -> ::Box[T]","translated":"[T] (Dynamic[top]) -> Box[Dynamic[top]]"}
 {"method_type":"[T] (T) -> T","translated":"[T] (Dynamic[top]) -> Dynamic[top]"}
+{"method_type":"[T] (T, ?::Hash[::Symbol, untyped]) -> T","translated":"[T] (Dynamic[top], ?Hash[Symbol, Dynamic[top]]) -> Dynamic[top]"}
 {"method_type":"[T] (T, T) -> T","translated":"[T] (Dynamic[top], Dynamic[top]) -> Dynamic[top]"}
 {"method_type":"[T] (^() -> T ifnone) -> ::Enumerator[::Array[::Mysql2::row_value_type], ::Array[::Mysql2::row_value_type] | T]","translated":"[T] (Proc ifnone) -> Enumerator[Array[Dynamic[top]], Array[Dynamic[top]] | Dynamic[top]]"}
 {"method_type":"[T] (^() -> T ifnone) -> ::Enumerator[::Array[::String], ::Array[::String] | T]","translated":"[T] (Proc ifnone) -> Enumerator[Array[String], Array[String] | Dynamic[top]]"}

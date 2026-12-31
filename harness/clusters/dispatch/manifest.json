@@ -1,6 +1,6 @@
 {
   "cluster": "dispatch",
-  "source": "D0a rigor-rs#1414. Still-open findings transcribed from the issue bodies and comments of #1372 (finding 9 only), #1374, #1382, #1388, #1390, #1391 and #1395. Frozen against those texts at pin v0.4.8 (bbea1bac4). Subcluster names are the RFC section 4.2 set; the issue-to-subcluster mapping is in the D0a PR body.",
+  "source": "D0a rigor-rs#1414. Still-open findings transcribed from the issue bodies and comments of #1372 (finding 9 only), #1374, #1382, #1388, #1390, #1391 and #1395. Frozen against those texts at pin v0.4.8 (bbea1bac4). Subcluster names are the RFC section 4.2 set; the issue-to-subcluster mapping is in the D0a PR body. Plus the Phase 2.11 dispatch-retraction probe rows from rigor-rs#1486 (upstream rigortype/rigor #3718, #3746, #3754, #3783, #3852, #4047; survey-phase211.md 2026-12-30; pin v0.4.9).",
   "issues": [
     {
       "number": 1372,
@@ -29,6 +29,30 @@
     {
       "number": 1395,
       "subcluster": "ladder"
+    },
+    {
+      "number": 3718,
+      "subcluster": "decline"
+    },
+    {
+      "number": 3746,
+      "subcluster": "decline"
+    },
+    {
+      "number": 3754,
+      "subcluster": "decline"
+    },
+    {
+      "number": 3783,
+      "subcluster": "decline"
+    },
+    {
+      "number": 3852,
+      "subcluster": "decline"
+    },
+    {
+      "number": 4047,
+      "subcluster": "decline"
     }
   ],
   "skipped": {

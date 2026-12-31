@@ -13,6 +13,11 @@ probe.
 `--repeat N` probes each row N times. A row whose tuples or exit code disagree
 across those runs is marked unstable and the process exits 2. Without the
 flag each row is probed once and the report is unchanged.
+
+A leading `# v0.5.1-silent` marker marks a retraction row that the v0.4.9 pin
+oracle still reports while the port is silent (expected-diverge until the pin
+flip). It is only excused in that ref-fires/port-silent direction; a port-only
+diagnostic stays `diverges`.
 """
 import argparse
 import concurrent.futures
@@ -26,7 +31,7 @@ SCRIPT = Path(__file__).resolve()
 REPO_ROOT = SCRIPT.parents[2]
 PROBE = REPO_ROOT / "harness" / "probe.py"
 
-ROW_RE = re.compile(r"^(\d+)(?:-(\d+))?\.rb$")
+ROW_RE = re.compile(r"^(\d+)(?:-([A-Za-z0-9]+))?\.rb$")
 RESULT_RE = re.compile(r"^    (both|ref|port)\s+exit=(-?\d+)\s+(.*)$")
 
 
@@ -76,12 +81,14 @@ def parse_row_header(text):
     as a.rb. This is how rows that need project sig/, config, or support files
     are represented without hand-rolling engine invocations.
     """
-    meta = {}
+    meta = {"markers": set()}
     for line in text.splitlines():
         if line.startswith("#"):
             body = line[1:].strip()
             if body.startswith("probe-project:"):
                 meta["project"] = body.split(":", 1)[1].strip()
+            elif body == "v0.5.1-silent":
+                meta["markers"].add("v0.5.1-silent")
             continue
         if line.strip() == "":
             continue
@@ -149,6 +156,14 @@ def probe_row(cluster_dir, path):
     if "(no JSON)" in r.stdout and result["status"] != "harness-error":
         result["status"] = "harness-error"
         result["error"] = "probe.py reported no parseable JSON"
+    markers = sorted(meta.get("markers", ()))
+    if markers:
+        result["markers"] = markers
+    if result["status"] == "diverges" and "v0.5.1-silent" in markers:
+        ref = result.get("reference") or {}
+        port = result.get("port") or {}
+        if ref.get("rendered") not in (None, "silent") and port.get("rendered") == "silent":
+            result["status"] = "expected-diverge"
     if result["status"] == "harness-error":
         # probe.py's ordinary resolution note is noise in the epic JSON; keep stderr
         # and stdout only where they explain a harness failure.
@@ -196,6 +211,8 @@ def issue_status(row_results, manifest_skips):
     # A match on only the measured subset is not evidence for issue closure.
     if manifest_skips or any(r["status"] == "skipped" for r in row_results):
         return "skipped"
+    if any(r["status"] == "expected-diverge" for r in row_results):
+        return "expected-diverge"
     return "all-match"
 
 
@@ -264,7 +281,7 @@ def run_cluster(cluster, selected, jobs, repeat=None):
                         }
 
     issue_reports = []
-    counts = {"all-match": 0, "diverges": 0, "no-row": 0, "skipped": 0, "harness-error": 0}
+    counts = {"all-match": 0, "diverges": 0, "expected-diverge": 0, "no-row": 0, "skipped": 0, "harness-error": 0}
     if repeat is not None:
         counts["unstable"] = 0
     for n in issue_numbers:
@@ -277,8 +294,9 @@ def run_cluster(cluster, selected, jobs, repeat=None):
         counts[status] += 1
         if status == "harness-error":
             harness_errors.extend(r for r in rows if r["status"] == "harness-error")
-        measured = [r for r in rows if r["status"] in ("match", "diverges")]
+        measured = [r for r in rows if r["status"] in ("match", "diverges", "expected-diverge")]
         matched = sum(1 for r in measured if r["status"] == "match")
+        expected = sum(1 for r in measured if r["status"] == "expected-diverge")
         row_file_skips = sum(1 for r in rows if r["status"] == "skipped")
         issue_reports.append({
             "issue": n,
@@ -287,6 +305,7 @@ def run_cluster(cluster, selected, jobs, repeat=None):
             "rows": len(rows),
             "measured_rows": len(measured),
             "rows_matching_oracle": matched,
+            "rows_expected_diverge": expected,
             "skipped_rows": row_file_skips + len(manifest_skips),
             "manifest_skipped": manifest_skips,
             "results": rows,
@@ -320,12 +339,28 @@ def print_table(report):
     summary = (
         "summary: "
         f"all-match={s['all-match']} diverges={s['diverges']} "
+        f"expected-diverge={s['expected-diverge']} "
         f"no-row={s['no-row']} skipped={s['skipped']} harness-error={s['harness-error']}"
     )
     if "unstable" in s:
         summary += f" unstable={s['unstable']}"
     print(summary)
     print(f"row files: {report['row_files']}")
+    marked = [
+        row
+        for issue in report["issues"]
+        for row in issue["results"]
+        if row["status"] == "expected-diverge"
+    ]
+    if marked:
+        print(f"expected-diverge rows (v0.5.1-silent): {len(marked)}")
+        for row in sorted(marked, key=lambda r: r["path"]):
+            ref = row.get("reference") or {}
+            port = row.get("port") or {}
+            print(
+                f"  {row['path']}  ref exit={ref.get('exit')} {ref.get('rendered')} "
+                f"| port exit={port.get('exit')} {port.get('rendered')}"
+            )
     if report.get("repeat"):
         unstable = [r for issue in report["issues"] for r in issue["results"] if r.get("unstable")]
         print(f"repeat: {report['repeat']}")

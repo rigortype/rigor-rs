@@ -1,0 +1,7 @@
+class KOpt
+  def each: () { (?Integer, k: String) -> void } -> void
+  def lead: () { (Integer, ?Integer, k: String) -> void } -> void
+end
+class KReq
+  def each: () { (Integer, k: String) -> void } -> void
+end

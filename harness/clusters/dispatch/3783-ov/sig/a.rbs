@@ -1,0 +1,9 @@
+class Ov
+  def num: (Integer) { (Integer) -> void } -> :r0
+         | (Float) { (Float) -> void } -> :r1
+         | (Object) { (Symbol) -> void } -> :r2
+  def only: (Object) { (Symbol) -> void } -> :r2
+end
+class Src
+  def numeric: () -> Numeric
+end
