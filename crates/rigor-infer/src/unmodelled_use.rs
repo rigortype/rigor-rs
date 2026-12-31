@@ -2132,8 +2132,19 @@ mod tests {
             "def own(x) = x.size\na = [1]\nown(a)\n",
             "a",
         );
-        // The returned-parameter callee floors (`sink` FP fix).
-        assert_dynamic("def sink(a) = a\na = [1]\nsink(a)\n", "a");
+        // The returned-parameter callee floors the carrier class (`sink` FP
+        // fix): `[1]` -> `Array[Dynamic[top]]`, keeping the Array class.
+        let (mut i, index, ty) = local_type("def sink(a) = a\na = [1]\nsink(a)\n", "a");
+        let untyped = i.untyped();
+        let Type::Nominal { class, args } = i.get(ty) else {
+            panic!(
+                "sink floor keeps the Array carrier, got {}",
+                rigor_types::display::describe(&i, ty)
+            );
+        };
+        assert_eq!(index.class_name_for_id(*class), Some("Array"));
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0], untyped);
         // A closed hash shape keeps its keys and presence.
         let (i, ty) = local_ty("h = { a: \"x\" }\nputs h\n", "h");
         let Type::HashShape(members, false) = i.get(ty) else {
