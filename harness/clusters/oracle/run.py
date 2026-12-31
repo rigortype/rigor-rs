@@ -13,7 +13,10 @@ probe.py diverge on almost every row).
 Structural exclusion: `dump.type` tuples are filtered off the reference side
 (the port has no `dump.type` emitter and no `Rigor::Testing` universe). If the
 port ever emits a `dump.type` row the run fails loudly, so the exclusion cannot
-silently rot.
+silently rot. On mut/run_point rows the sentinel line (`call.wrong-arity` from
+`def __matrix_sentinel = 1.succ(1)`) is verified on the port as an anti-vacuity
+control and then stripped from both sides' findings (upstream rejects it from
+`reported` the same way); a missing port sentinel is a harness error.
 
 Verdicts:
   match         filtered tuple sets equal (including both silent)
@@ -39,7 +42,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
 ORACLE_DIR = SCRIPT.parent
-REPO_ROOT = SCRIPT.parents[2]
+REPO_ROOT = SCRIPT.parents[3]
 PROBE = REPO_ROOT / "harness" / "probe.py"
 MANIFEST = ORACLE_DIR / "manifest.json"
 
@@ -229,42 +232,54 @@ def probe_row(row):
 
     try:
         ref_raw = parse_tuples(ref_line["rendered"])
-        port_tuples = parse_tuples(port_line["rendered"])
+        port_raw = parse_tuples(port_line["rendered"])
     except HarnessError as exc:
         return {**result, "status": "harness-error", "error": str(exc)}
 
-    if any(tuple_[0] == "dump.type" for tuple_ in port_tuples):
+    if any(tuple_[0] == "dump.type" for tuple_ in port_raw):
         return {
             **result,
             "status": "harness-error",
             "error": "port emitted dump.type; re-visit the structural exclusion",
             "port": {
                 "exit": port_line["exit"],
-                "rendered": fmt_tuples(port_tuples),
-                "tuples": [list(item) for item in sort_tuples(port_tuples)],
+                "rendered": fmt_tuples(port_raw),
+                "tuples": [list(item) for item in sort_tuples(port_raw)],
             },
         }
 
-    ref_tuples = [tuple_ for tuple_ in ref_raw if tuple_[0] != "dump.type"]
-    filtered_dump_count = len(ref_raw) - len(ref_tuples)
-
+    sentinel = None
     if row.get("sentinel"):
-        line = sentinel_line(text)
-        if line is None:
+        sentinel = sentinel_line(text)
+        if sentinel is None:
             return {
                 **result,
                 "status": "harness-error",
                 "error": "sentinel row has no sentinel line at the end",
             }
         if not any(
-            tuple_[0] == "call.wrong-arity" and tuple_[1] == line
-            for tuple_ in port_tuples
+            tuple_[0] == "call.wrong-arity" and tuple_[1] == sentinel
+            for tuple_ in port_raw
         ):
             return {
                 **result,
                 "status": "harness-error",
-                "error": f"port reports no sentinel call.wrong-arity on line {line}",
+                "error": f"port reports no sentinel call.wrong-arity on line {sentinel}",
             }
+
+    # The reference's dump.type info rows are the structural exclusion. The
+    # sentinel line is the anti-vacuity control, not a row finding (upstream
+    # rejects it from `reported` the same way), so strip it from both sides
+    # after checking the port reported it.
+    ref_tuples = [
+        tuple_
+        for tuple_ in ref_raw
+        if tuple_[0] != "dump.type" and (sentinel is None or tuple_[1] != sentinel)
+    ]
+    port_tuples = [
+        tuple_ for tuple_ in port_raw if sentinel is None or tuple_[1] != sentinel
+    ]
+    filtered_dump_count = sum(1 for tuple_ in ref_raw if tuple_[0] == "dump.type")
 
     ref_set = set(ref_tuples)
     port_set = set(port_tuples)
@@ -391,12 +406,11 @@ def print_table(report):
     print("  ".join(f"{header:<13}" for header in headers))
     for harness in sorted(report["by_harness"]):
         counts = report["by_harness"][harness]
-        row_count = sum(counts.get(s, 0) for s in STATUSES if s != "harness-error")
-        row_count += counts.get("harness-error", 0)
-        values = [harness, str(row_count)] + [str(counts.get(s, 0)) for s in STATUSES[1:]]
+        row_count = sum(counts.get(status, 0) for status in STATUSES)
+        values = [harness, str(row_count)] + [str(counts.get(s, 0)) for s in STATUSES]
         print("  ".join(f"{value:<13}" for value in values))
     summary = report["summary"]
-    values = ["total", str(report["row_count"])] + [str(summary.get(s, 0)) for s in STATUSES[1:]]
+    values = ["total", str(report["row_count"])] + [str(summary.get(s, 0)) for s in STATUSES]
     print("  ".join(f"{value:<13}" for value in values))
     print(
         "summary: "

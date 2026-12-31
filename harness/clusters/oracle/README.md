@@ -44,6 +44,9 @@ enforced against the engines.
 not key on probe.py's exit code. The reference side drops `dump.type` tuples
 (the structural exclusion: the port has no `dump.type` emitter and no
 `Rigor::Testing` universe); the runner fails loudly if the port ever emits one.
+On mut/run_point rows the sentinel line is checked on the port as the
+anti-vacuity control and then stripped from both sides' findings; a missing
+port sentinel is a `harness-error`.
 
 | Status | Condition | Exit effect |
 |---|---|---|
