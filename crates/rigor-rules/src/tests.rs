@@ -438,8 +438,9 @@ fn disjoint_guard_suppresses_the_guarded_local() {
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    h.push(3)\n    h.frobnicate_zzz\n  end\nend\n"[..],
         // v0.5.1 argument floor: `Enumerable === h` hands the local to the
         // `===` call, flooring it to `Dynamic[Array[...]]` so the later
-        // `frobnicate_zzz` is silent on the reference (v0.4.9 fired for
-        // `[1, 2]`; the port follows the v0.5.1 port).
+        // `frobnicate_zzz` is silent at v0.5.1. Disclosed coverage loss at
+        // the v0.4.9 pin, which still fires `call.undefined-method@4:7
+        // [error] undefined method `frobnicate_zzz' for [1, 2]`.
         &b"def f\n  h = [1, 2]\n  if Enumerable === h\n    h.frobnicate_zzz\n  end\nend\n"[..],
         // S3 (2026-08-08): a SHAPED carrier collapses under any guard the
         // ordering does not make it a subclass of — `Unknown` included,
@@ -8391,8 +8392,10 @@ fn issue_681_loop_entry_narrowing_stays_silent_on_unnarrowable_predicates() {
         // `== 1`: `1.0 == 1` can be true, so `2.0` survives).
         &b"y = gets ? 1 : 2.0\nx = 0\nwhile y == 1; x = y; end\nx.nan?\n"[..],
         // v0.5.1 argument floor: `Integer === y` in an `until` predicate
-        // floors `y` through the call, making the later read silent (v0.4.9
-        // fired `"s" | 0`; the port follows v0.5.1).
+        // floors `y` through the call, making the later read silent at
+        // v0.5.1. Disclosed coverage loss at the v0.4.9 pin, which still
+        // fires `call.undefined-method@4:3 [error] undefined method `zz'
+        // for "s" | 0`.
         &b"y = gets ? 1 : \"s\"\nx = 0\nuntil Integer === y; x = y; end\nx.zz\n"[..],
     ] {
         let diags = run(src);
@@ -8428,6 +8431,8 @@ fn issue_681_loop_entry_narrowing_keeps_firing() {
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile y == 1; x = y; end\nx.zz\n"[..],
             "undefined method `zz' for 0 | 1",
         ),
+        // Message drift: the v0.4.9 pin fires the same key/position with
+        // `for 0 | 1`; the port reports `for 0 | 1 | Integer` (disclosed).
         (
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile Integer === y; x = y; end\nx.zz\n"[..],
             "undefined method `zz' for 0 | 1 | Integer",
@@ -14894,7 +14899,9 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
             )],
         ),
         // A stored collection the body goes on mutating joins the non-nil
-        // part of the continuation binding.
+        // part of the continuation binding. Message drift: the v0.4.9 pin
+        // emits the same key/position with `Array[Array[1 | Dynamic[top] |
+        // Integer] | [1]]` (disclosed).
         (
             b"rows = []\ni = 0\nwhile i < 2\n  row = [1]\n  rows << row\n  row << 2\n  i += 1\nend\nrows.nope\n",
             &[(
