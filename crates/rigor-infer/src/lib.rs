@@ -64,6 +64,7 @@ mod collection_support;
 mod const_preempt;
 mod dead;
 mod def_local_marks;
+mod deferred_capture_writes;
 mod evaluator;
 mod exception_flow;
 mod exits;

@@ -27,8 +27,8 @@ use rigor_parse::{
 };
 use rigor_parse::object_effects_tables::{
     ARRAY_NON_ESCAPING, CONSTRUCTION_BLOCK_READERS, CONSTRUCTION_ITERATORS, CONSTRUCTION_READERS,
-    HASH_NON_ESCAPING, INTEGER_NON_ESCAPING, IO_ITERATION, IO_SINGLETON_ITERATION,
-    OBJECT_NON_ESCAPING, RANGE_NON_ESCAPING,
+    ENUMERABLE_NON_ESCAPING, HASH_NON_ESCAPING, INTEGER_NON_ESCAPING, IO_ITERATION,
+    IO_SINGLETON_ITERATION, LAZY_NON_ESCAPING, OBJECT_NON_ESCAPING, RANGE_NON_ESCAPING,
 };
 use rigor_types::{Certainty, Interner, Scalar, Type, TypeId, subtype};
 
@@ -147,6 +147,11 @@ const BEGIN_WALK_BUDGET: usize = 64;
 #[derive(Clone, Debug, Default)]
 pub struct ScopeTable {
     entries: HashMap<NodeId, Scope>,
+    /// #3884: the deferred body entry for a Call-with-block creation node,
+    /// keyed by the call node with the block's span. `method_body_env` serves
+    /// it only for sites inside the block; the call's own receiver, arguments
+    /// and method token keep the creation scope.
+    deferred_blocks: HashMap<NodeId, (Span, Scope)>,
 }
 
 impl ScopeTable {
@@ -171,6 +176,17 @@ impl ScopeTable {
 
     pub fn get(&self, node: NodeId) -> Option<&Scope> {
         self.entries.get(&node)
+    }
+
+    pub(crate) fn record_deferred_block(&mut self, node: NodeId, block_span: Span, scope: &Scope) {
+        self.deferred_blocks
+            .insert(node, (block_span, scope.clone()));
+    }
+
+    pub(crate) fn deferred_block(&self, node: NodeId) -> Option<(Span, &Scope)> {
+        self.deferred_blocks
+            .get(&node)
+            .map(|(span, scope)| (*span, scope))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Scope)> {
@@ -931,7 +947,32 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             scope.clone()
         };
         let scope = &entry;
-        self.record_entry(node, scope);
+        // #3884: the recorded Lambda / Call-with-block creation scope serves
+        // def-body sites through `method_body_env`; widen the deferred body
+        // entry there, never the frame continuation. Call-with-block body
+        // statements are recorded from `block_entry_scope`, which applies the
+        // same entry rule.
+        let widened_entry = if matches!(self.ast.get(node), Node::Lambda { .. })
+            || matches!(self.ast.get(node), Node::Call { block_span: Some(_), .. })
+        {
+            crate::deferred_capture_writes::entry_scope(
+                self.typer,
+                self.ast,
+                scope,
+                node,
+                self.interner,
+            )
+        } else {
+            None
+        };
+        match (&widened_entry, self.ast.get(node)) {
+            (Some(widened), Node::Call { block_span: Some(block_span), .. }) => {
+                self.record_entry(node, scope);
+                self.table.record_deferred_block(node, *block_span, widened);
+            }
+            (Some(widened), Node::Lambda { .. }) => self.record_entry(node, widened),
+            _ => self.record_entry(node, scope),
+        }
         if let Some(table) = self.store_sites.clone() {
             if let Some(slot) = table
                 .borrow_mut()
@@ -6612,10 +6653,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         method: &str,
     ) -> Scope {
         let mut entry = if MATCH_FRAME_SWITCH_DEFAULT {
+            // #3884: `MatchRebinding.block_entry` starts from
+            // `DeferredCaptureWrites.entry(scope, block_node, call_node)`, so
+            // a deferred block's later-written captures enter as
+            // `Dynamic[top]`; the frame continuation keeps its binding.
+            let block_outer = crate::deferred_capture_writes::entry_scope(
+                self.typer,
+                self.ast,
+                outer,
+                node,
+                self.interner,
+            )
+            .unwrap_or_else(|| outer.clone());
             crate::match_rebinding::block_entry(
                 self.ast,
                 node,
-                outer.clone(),
+                block_outer,
                 outer.match_frame(),
                 self.typer,
                 self.interner,
@@ -7463,7 +7516,7 @@ fn captured_block_rebind_names(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ClosureEscape {
+pub(crate) enum ClosureEscape {
     NonEscaping,
     Unknown,
 }
@@ -7471,7 +7524,7 @@ enum ClosureEscape {
 /// `ClosureEscapeAnalyzer.classify` catalogue half. Ancestry of a project
 /// class is left `:unknown` — writing back a method the project defined is
 /// the likely mis-implementation the slice names.
-fn classify_closure_escape(
+pub(crate) fn classify_closure_escape(
     interner: &Interner,
     typer: &Typer<'_>,
     recv_ty: Option<TypeId>,
@@ -7554,64 +7607,32 @@ fn block_yields_collection_element(class: Option<&str>, method: &str) -> bool {
     }
 }
 
-fn non_escaping_for(class: &str, method: &str) -> bool {
+pub(crate) fn non_escaping_for(class: &str, method: &str) -> bool {
     if object_non_escaping_method(method) {
         return true;
     }
-    let enumerable = matches!(
-        method,
-        "each"
-            | "reverse_each"
-            | "map"
-            | "collect"
-            | "flat_map"
-            | "collect_concat"
-            | "select"
-            | "filter"
-            | "reject"
-            | "filter_map"
-            | "find"
-            | "detect"
-            | "find_index"
-            | "find_all"
-            | "any?"
-            | "all?"
-            | "none?"
-            | "one?"
-            | "count"
-            | "tally"
-            | "sum"
-            | "inject"
-            | "reduce"
-            | "each_with_index"
-            | "each_with_object"
-            | "min_by"
-            | "max_by"
-            | "sort_by"
-            | "minmax_by"
-            | "partition"
-            | "group_by"
-            | "chunk"
-            | "chunk_while"
-            | "slice_when"
-            | "slice_before"
-            | "slice_after"
-            | "take_while"
-            | "drop_while"
-            | "zip"
-    );
+    // v0.5.1 catalogue (#3815/#3744): the staged `object_effects_tables`
+    // constants, so `chunk`/`chunk_while`/`slice_*`/`tally` are deferred and
+    // `Enumerator::Lazy` keeps only its eager methods non-escaping.
     match class {
-        "Array" => enumerable || ARRAY_NON_ESCAPING.contains(&method),
-        "Hash" => enumerable || HASH_NON_ESCAPING.contains(&method),
-        "Range" => enumerable || RANGE_NON_ESCAPING.contains(&method),
-        "Set" | "Enumerator" | "Enumerator::Lazy" => enumerable,
+        "Array" => {
+            ENUMERABLE_NON_ESCAPING.contains(&method) || ARRAY_NON_ESCAPING.contains(&method)
+        }
+        "Hash" => ENUMERABLE_NON_ESCAPING.contains(&method) || HASH_NON_ESCAPING.contains(&method),
+        "Range" => {
+            ENUMERABLE_NON_ESCAPING.contains(&method) || RANGE_NON_ESCAPING.contains(&method)
+        }
+        "Set" | "Enumerator" => ENUMERABLE_NON_ESCAPING.contains(&method),
+        "Enumerator::Lazy" => LAZY_NON_ESCAPING.contains(&method),
         "Integer" => INTEGER_NON_ESCAPING.contains(&method),
         "IO" | "File" => {
-            enumerable
+            ENUMERABLE_NON_ESCAPING.contains(&method)
                 || IO_ITERATION.contains(&method)
                 || IO_SINGLETON_ITERATION.contains(&method)
         }
-        "StringIO" => enumerable || IO_ITERATION.contains(&method),
+        "StringIO" => {
+            ENUMERABLE_NON_ESCAPING.contains(&method) || IO_ITERATION.contains(&method)
+        }
         _ => false,
     }
 }

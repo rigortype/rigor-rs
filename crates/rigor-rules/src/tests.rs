@@ -8146,11 +8146,188 @@ fn issue_473_closure_reads_binding_at_the_closure() {
         undefined(b"y = 1; [1].map { y.upcase }; y = [1]\n"),
         vec!["undefined method `upcase' for 1".to_string()]
     );
-    // CONTROLS — a later write never hides the captured binding, and a
-    // block that rebinds the captured local itself still declines.
+    // CONTROLS — an immediate block keeps its captured binding, and a block
+    // that rebinds the captured local itself still declines. The deferred
+    // lambda's later-write row is silent from #3884 (`DeferredCaptureWrites`):
+    // a disclosed coverage loss against the v0.4.9 pin (the reference retracted
+    // it at v0.5.0).
     assert_eq!(undefined(b"y = 1\n[1].each { y.upcase }\ny = \"s\"\n").len(), 1);
-    assert_eq!(undefined(b"y = 1\nl = -> { y.upcase }\ny = \"s\"\nl.call\n").len(), 1);
+    assert!(undefined(b"y = 1\nl = -> { y.upcase }\ny = \"s\"\nl.call\n").is_empty());
     assert!(undefined(b"y = 1\n[1].each { y.upcase; y = \"s\" }\n").is_empty());
+}
+
+/// Phase 2.7 (#3884, #3815, #3744): deferred body entry and lazy/chunk-family
+/// block timing. Non-nil constants are used for the port's rows (nil constants
+/// are not served in def bodies — a pre-existing coverage gap recorded as
+/// reference rows only).
+#[test]
+fn phase27_deferred_body_entry_stays_silent() {
+    let undefined = |src: &[u8]| -> Vec<String> {
+        run(src)
+            .into_iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .map(|d| d.message)
+            .collect()
+    };
+    // Fixture 165:45 shape: top-level lambda with a later write.
+    assert!(undefined(b"i = 1\nl = -> { i.upcase }\ni = \"s\"\nl.call\n").is_empty());
+    // Def-body lambda / lambda keyword / proc.
+    assert!(undefined(
+        b"def m\n  h = 1\n  f = -> { h.upcase }\n  h = \"s\"\n  f.call\nend\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        b"def m\n  h = 1\n  f = lambda { h.upcase }\n  h = \"s\"\n  f.call\nend\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        b"def m\n  h = 1\n  f = proc { h.upcase }\n  h = \"s\"\n  f.call\nend\n"
+    )
+    .is_empty());
+    // Top-level proc.
+    assert!(undefined(b"h = 1\nf = proc { h.upcase }\nh = \"s\"\nf.call\n").is_empty());
+    // Deferred project call (def body and top level).
+    assert!(undefined(
+        b"def register(&blk) = blk\ndef m\n  h = 1\n  register { h.upcase }\n  h = \"s\"\nend\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        b"def run_now = yield\ndef m\n  h = 1\n  run_now { h.upcase }\n  h = \"s\"\nend\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        b"def register(&blk) = blk\nh = 1\nregister { h.upcase }\nh = \"s\"\n"
+    )
+    .is_empty());
+    // Lazy chaining block capture.
+    assert!(undefined(
+        b"def m\n  h = 1\n  e = [1].lazy.map { h.upcase }\n  h = \"s\"\n  e.to_a\nend\n"
+    )
+    .is_empty());
+    // Lowered write forms: multiple assignment target and rescue reference.
+    assert!(undefined(
+        b"def m\n  cb = 1\n  run = proc { cb.upcase }\n  cb, other = 1, 2\n  [run, other]\nend\n"
+    )
+    .is_empty());
+    assert!(undefined(
+        b"def m\n  e = 1\n  show = -> { e.upcase }\n  begin\n    raise \"x\"\n  rescue => e\n    show\n  end\nend\n"
+    )
+    .is_empty());
+}
+
+#[test]
+fn phase27_deferred_controls_still_fire() {
+    let undefined = |src: &[u8]| -> Vec<String> {
+        run(src)
+            .into_iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .map(|d| d.message)
+            .collect()
+    };
+    // Immediate block with a later write keeps the creation-time binding.
+    assert_eq!(
+        undefined(b"def m\n  h = 1\n  [1].each { h.upcase }\n  h = \"s\"\nend\n"),
+        vec!["undefined method `upcase' for 1".to_string()]
+    );
+    assert_eq!(
+        undefined(b"y = 1\n[1].each { y.upcase }\ny = \"s\"\n"),
+        vec!["undefined method `upcase' for 1".to_string()]
+    );
+    // No later write: the deferred closure keeps the captured binding.
+    assert_eq!(
+        undefined(b"def m\n  h = 1\n  f = -> { h.upcase }\n  f.call\nend\n"),
+        vec!["undefined method `upcase' for 1".to_string()]
+    );
+    // A write in a nested def is another frame's local.
+    assert_eq!(
+        undefined(b"def m\n  h = 1\n  f = -> { h.upcase }\n  def inner\n    h = \"x\"\n  end\n  f.call\nend\n"),
+        vec!["undefined method `upcase' for 1".to_string()]
+    );
+    // The frame continuation is not widened by the deferred body entry.
+    assert_eq!(
+        undefined(b"def m\n  h = \"s\"\n  f = -> { h.upcase }\n  h = 1\n  h.upcase\nend\n"),
+        vec!["undefined method `upcase' for 1".to_string()]
+    );
+}
+
+#[test]
+fn phase27_lazy_and_chunk_family_timing_rows_stay_silent() {
+    let always_falsey = |src: &[u8]| -> usize {
+        run(src)
+            .into_iter()
+            .filter(|d| d.rule_id == FLOW_ALWAYS_TRUTHY_CONDITION)
+            .count()
+    };
+    // Lazy map / select with `hit = armed` (already silent on master because
+    // the port lacks an `Enumerator::Lazy` core carrier; kept as a guard).
+    assert_eq!(
+        always_falsey(b"def probe\n  armed = false\n  hit = false\n  e = [1, 2, 3].lazy.map { |_l| hit = armed; 1 }\n  armed = true\n  e.to_a\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+    assert_eq!(
+        always_falsey(b"def probe\n  armed = false\n  hit = false\n  e = [1, 2, 3].lazy.select { |_l| hit = armed; true }\n  armed = true\n  e.to_a\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+    // Chunk family and tally are deferred: no always-falsey fold.
+    assert_eq!(
+        always_falsey(b"def c\n  armed = false\n  hit = false\n  %w[a b c].chunk { |_l| hit = armed }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+    assert_eq!(
+        always_falsey(b"def c\n  armed = false\n  hit = false\n  [1, 2].chunk_while { |a, b| hit = armed; a == b }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+    assert_eq!(
+        always_falsey(b"def c\n  armed = false\n  hit = false\n  { a: 1, b: 2 }.slice_when { |_x, _y| hit = armed }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+    assert_eq!(
+        always_falsey(b"def c\n  armed = false\n  hit = false\n  %w[a b].slice_before { |_l| hit = armed }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+    assert_eq!(
+        always_falsey(b"def c\n  armed = false\n  hit = false\n  %w[a b].tally { |_l| hit = armed }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        0
+    );
+}
+
+#[test]
+fn phase27_timing_controls_still_fire() {
+    let always_falsey = |src: &[u8]| -> usize {
+        run(src)
+            .into_iter()
+            .filter(|d| d.rule_id == FLOW_ALWAYS_TRUTHY_CONDITION)
+            .count()
+    };
+    // Eager map.
+    assert_eq!(
+        always_falsey(b"def probe\n  armed = false\n  hit = false\n  [1, 2, 3].map { |_l| hit = armed; 1 }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        1
+    );
+    // Eager each_with_index.
+    assert_eq!(
+        always_falsey(b"def probe\n  armed = false\n  hit = false\n  %w[a b c].each_with_index { |_l, _i| hit = armed }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        1
+    );
+    // Eager Enumerator#each (the Enumerator carrier exists in the port;
+    // `[1,2,3].lazy...each` is already silent — a pre-existing coverage gap
+    // recorded in the PR body).
+    assert_eq!(
+        always_falsey(b"def probe\n  armed = false\n  hit = false\n  e = Enumerator.new { |y| y << 1 }\n  e.each { |_l| hit = armed }\n  armed = true\n  hit ? :yes : :no\nend\n"),
+        1
+    );
+}
+
+#[test]
+fn phase27_already_silent_guards() {
+    // The plan's proc nil probe.
+    assert!(run(b"def pr\n  cb = nil\n  run = proc { cb.call }\n  cb = -> { :ok }\n  run.call\nend\n").is_empty());
+    // Lazy each_slice / each_with_index result (no LazyEnumeratorResult lift).
+    assert!(run(b"def lz2\n  [1, 2].lazy.each_slice(2).force\n  [1, 2].lazy.each_with_index.map { |x, i| x }.first(1)\nend\n").is_empty());
+    // delete_at (no remover narrowing).
+    assert!(run(b"def f(n)\n  a = Array.new(n, \"a\")\n  a << nil\n  a.delete_at(-1)\n  a.each { |s| s.upcase }\nend\n").is_empty());
+    // Optimistic case (flow.unreachable-clause has no emitter).
+    assert!(run(b"def probe\n  xs = [:a]\n  xs.shift\n  x = xs.shift\n  case x\n  when Symbol then :sym\n  when NilClass then :none\n  end\nend\n").is_empty());
 }
 
 // --- call.argument-type-mismatch: `describe(:short)` expected labels (#384) --

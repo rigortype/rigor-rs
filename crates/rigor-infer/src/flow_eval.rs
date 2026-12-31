@@ -3498,7 +3498,7 @@ impl<'i> Typer<'i> {
             }
             return Cow::Owned(env);
         }
-        let Some(scope) = loop_scopes.scope_at(site) else {
+        let Some((scope, _)) = loop_scopes.scope_at(site) else {
             return base;
         };
         let untyped = interner.untyped();
@@ -4511,6 +4511,18 @@ impl<'i> Typer<'i> {
             ErrorInfoClosureEntry::Same => {}
         }
         self.apply_subtree_effects(ast, closure, site, false, env, flow, interner);
+        // #3884: a deferred closure's captured locals that the enclosing
+        // frame body writes at or after the closure enter as `Dynamic[top]`
+        // (the legacy replay path: top-level lambdas and any site the
+        // evaluator table does not splice). The frame continuation is not
+        // widened.
+        let frame_body =
+            crate::deferred_capture_writes::enclosing_frame_body(self, ast, closure);
+        if let Some(names) = crate::deferred_capture_writes::entry_env_names(
+            self, ast, env, frame_body, closure, interner,
+        ) {
+            crate::deferred_capture_writes::widen_env(env, &names, interner);
+        }
     }
 
     /// How a literal block or lambda's error-info frame relates to the
@@ -11616,11 +11628,15 @@ impl LoopScopes {
     /// sorted by start and a parent's span never begins after its child's,
     /// so scanning backward from the greatest start ≤ `site.0` finds the
     /// innermost container first; anything earlier is a disjoint sibling.
-    fn scope_at(&self, site: rigor_parse::Span) -> Option<&crate::Scope> {
+    fn scope_at(&self, site: rigor_parse::Span) -> Option<(&crate::Scope, NodeId)> {
         let idx = self.spans.partition_point(|(s, _)| s.0 <= site.0);
         for (span, id) in self.spans[..idx].iter().rev() {
             if span.1 >= site.1 {
-                return self.evaluation.table.get(*id);
+                return self
+                    .evaluation
+                    .table
+                    .get(*id)
+                    .map(|scope| (scope, *id));
             }
         }
         None
@@ -12327,7 +12343,7 @@ impl CheckFlow {
         let scopes = self.loop_scopes.as_ref()?;
         let def = def?;
         let names = scopes.mutation_names_by_def.get(&def)?;
-        let scope = scopes.scope_at(site)?;
+        let (scope, _) = scopes.scope_at(site)?;
         let mut env = TypeEnv::new();
         for name in names {
             if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
@@ -12374,7 +12390,17 @@ impl CheckFlow {
         }
         let scopes = self.loop_scopes.as_ref()?;
         let def = def?;
-        let scope = scopes.scope_at(site)?;
+        let (scope, node) = scopes.scope_at(site)?;
+        // #3884: a site inside a deferred Call-with-block reads the widened
+        // block-entry scope recorded on the call node; the call's own
+        // receiver/arguments/method token keep the creation scope.
+        let scope = scopes
+            .evaluation
+            .table
+            .deferred_block(node)
+            .filter(|(block_span, _)| block_span.0 <= site.0 && site.1 <= block_span.1)
+            .map(|(_, scope)| scope)
+            .unwrap_or(scope);
         let mut env = TypeEnv::new();
         for (name, ty) in scope.local_entries() {
             if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
@@ -12487,7 +12513,7 @@ impl CheckFlow {
         if !exception_site {
             return None;
         }
-        scopes.scope_at(site)
+        scopes.scope_at(site).map(|(scope, _)| scope)
     }
 
     /// Whether `name` is one of the exception-carried bindings the Scope

@@ -35,7 +35,7 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/const_resolver/nesting.rs", 1),
     ("crates/rigor-infer/src/dead.rs", 2),
     ("crates/rigor-infer/src/def_local_marks.rs", 2),
-    ("crates/rigor-infer/src/evaluator.rs", 7),
+    ("crates/rigor-infer/src/evaluator.rs", 6),
     ("crates/rigor-infer/src/expr_type.rs", 13),
     ("crates/rigor-infer/src/flow_eval.rs", 6),
     ("crates/rigor-infer/src/flow_writes.rs", 7),
@@ -801,7 +801,7 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 192, "the pinned ratchet total moved");
+    assert_eq!(total, 191, "the pinned ratchet total moved");
     assert_eq!(measured.len(), 43, "the pinned ratchet file count moved");
 }
 
