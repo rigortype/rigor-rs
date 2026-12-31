@@ -15238,6 +15238,77 @@ fn phase25_argument_floor_frozen_local_and_element_floor() {
     assert_eq!(diags[0].message, "undefined method `no_such' for nil");
 }
 
+// --- v0.5.1 Phase 2.6 (N2): unique-borrow floor guard (#3628) ---
+// Neutral guard at the v0.4.9 pin: the port has no callee-body argument
+// binding, so the unique-borrow rows are already silent; these tests keep
+// them silent when a later precision slice (ADR-135 S5) lands, beside the
+// must-still-fire frame controls and the Phase 2.5 boundary rows.
+
+#[test]
+fn phase26_unique_borrow_floor_guard_rows() {
+    let twice = "def twice(x, y)\n  y << \"s\"\n  x.last\nend\n";
+    let with_block = "def with_block(x)\n  yield\n  x.last\nend\n";
+    // UB1, UB2, C3, C4, C12, C13, C14: shared-slot / unique-borrow rows are
+    // silent at v0.5.1 and must stay silent.
+    let shared_rows = [
+        format!("{twice}def ub\n  a = [1]\n  twice(a, a).bytesize\nend\n"),
+        format!("{with_block}def ub2\n  a = [1]\n  with_block(a) {{ a << \"s\" }}.bytesize\nend\n"),
+        format!("{twice}a = [1]\nb = a\ntwice(a, b).bytesize\n"),
+        "def kw(x:, y:)\n  y << \"s\"\n  x.last\nend\na = [1]\nkw(x: a, y: a).bytesize\n"
+            .to_string(),
+        format!("{twice}a = [1]\ntwice(a, b = a).bytesize\n"),
+        format!("{twice}a = [1]\ntwice(*[a, a]).bytesize\n"),
+        "module Poke\n  refine Array do\n    def push_then_last(x)\n      self << \"s\"\n      x.last\n    end\n  end\nend\nusing Poke\na = [1]\na.push_then_last(a).bytesize\n".to_string(),
+    ];
+    for src in &shared_rows {
+        let diags = run(src.as_bytes());
+        assert!(
+            diags.is_empty(),
+            "expected silent shared-slot row, got {diags:?} for {src}"
+        );
+    }
+
+    // C6, C7, C7b: the non-borrowed / deep-frozen controls keep firing.
+    for (src, want) in [
+        (
+            "def own(x) = x.size\na = [1]\nown(a)\na.first.upcase\n",
+            "undefined method `upcase' for 1",
+        ),
+        (
+            "# frozen_string_literal: true\ndef sink(x) = x.size\nt = [\"a\", \"b\"].freeze\nsink(t)\nt.first.nope\n",
+            "undefined method `nope' for \"a\"",
+        ),
+        (
+            "# frozen_string_literal: true\nt = [\"a\", \"b\"].freeze\nputs t\nt.first.nope\n",
+            "undefined method `nope' for \"a\"",
+        ),
+    ] {
+        let diags = run(src.as_bytes());
+        let undefined: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .collect();
+        assert_eq!(undefined.len(), 1, "{undefined:?} for {src}");
+        assert_eq!(undefined[0].message, want);
+    }
+
+    // C9 / C10b: the Phase 2.5 argument / frozen-container boundary rows
+    // stay silent.
+    for src in [
+        "t = [\"a\", \"b\"]\nputs t\nt.first.nope\n",
+        "t = [\"a\", \"b\"].freeze\nputs t\nt.first.nope\n",
+    ] {
+        let diags = run(src.as_bytes());
+        assert!(
+            diags.is_empty(),
+            "expected Phase 2.5 boundary row silent, got {diags:?} for {src}"
+        );
+    }
+    // C1/C2/C5/C11 (the reference's live precision rows) are a pre-existing
+    // callee-side coverage gap of the port and are deliberately not asserted
+    // here: they fire on both pins, and this slice does not close them.
+}
+
 /// rigor-rs#1400 finding 1: a union return whose member class failed to build
 /// still keeps `.class` dispatchless (silent on `.class.to_s.nope` /
 /// `.class.nil?.nope`), while a failed MODULE member keeps `nil?` through the

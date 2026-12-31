@@ -21,7 +21,7 @@
 //! the call's arguments (`widen_mutated_slot`, the nilable replay) asks
 //! for.
 
-use rigor_parse::ConstElementStep;
+use rigor_parse::{ConstElementStep, LoweredAst, Node, NodeId};
 use rigor_types::{
     Algebra, Interner, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId,
 };
@@ -1480,6 +1480,177 @@ impl Typer<'_> {
         (floored != ty).then_some(floored)
     }
 
+    // ----------------------------------------------------------------
+    // ADR-135 S5 / upstream #3628 — the unique-borrow floor
+    // ----------------------------------------------------------------
+
+    /// `AliasMutationFloor.borrowable?` (upstream #3628): whether
+    /// [`Self::borrow_floor`] could change `ty` — a literal shape, a nominal
+    /// whose type argument is one (`Hash[String, [1]]`, what `{ k => a }`
+    /// types as under a key that is no literal), or a union with such a
+    /// member.
+    pub(crate) fn borrowable(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Nominal { args, .. } => args
+                .iter()
+                .any(|&argument| self.borrowable(interner, argument)),
+            Type::Union(members) => members
+                .iter()
+                .any(|&member| self.borrowable(interner, member)),
+            _ => self.literal_shape(interner, ty),
+        }
+    }
+
+    /// `AliasMutationFloor.borrow_floor` (upstream #3628): the callee floor
+    /// of a shared argument's type with its gradual arm
+    /// (`gradual_callee_floor(type, true)`), so the callee body reads what
+    /// the argument held or anything. What a shape holds is floored first
+    /// (`floor_held`), because the other route reaches the elements too
+    /// (`first_last([a], a)`).
+    pub(crate) fn borrow_floor(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let held = self.floor_held(interner, ty);
+        self.gradual_callee_floor(interner, held, true)
+            .unwrap_or(held)
+    }
+
+    /// `AliasMutationFloor.floor_held`: `ty` with each element, value or type
+    /// argument [`Self::borrowable`] accepts at its [`Self::borrow_floor`],
+    /// or `ty` itself when it holds none. Member-wise on a `Union`.
+    pub(crate) fn floor_held(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        match interner.get(ty) {
+            Type::Tuple(_) => self.floor_held_elements(interner, ty),
+            Type::HashShape(_, _) => self.floor_held_values(interner, ty),
+            Type::Nominal { .. } => self.floor_held_arguments(interner, ty),
+            Type::Union(members) => {
+                let members = members.clone();
+                let floored: Vec<TypeId> = members
+                    .iter()
+                    .map(|&member| self.floor_held(interner, member))
+                    .collect();
+                self.content_union(interner, &floored)
+            }
+            _ => ty,
+        }
+    }
+
+    fn floor_held_elements(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let held = match interner.get(ty) {
+            Type::Tuple(held) => held.clone(),
+            _ => return ty,
+        };
+        if !held
+            .iter()
+            .any(|&element| self.borrowable(interner, element))
+        {
+            return ty;
+        }
+        let floored: Vec<TypeId> = held
+            .iter()
+            .map(|&element| self.borrow_floor(interner, element))
+            .collect();
+        interner.intern(Type::Tuple(floored))
+    }
+
+    fn floor_held_arguments(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let (class, held) = match interner.get(ty) {
+            Type::Nominal { class, args } => (*class, args.clone()),
+            _ => return ty,
+        };
+        if !held
+            .iter()
+            .any(|&argument| self.borrowable(interner, argument))
+        {
+            return ty;
+        }
+        let floored: Vec<TypeId> = held
+            .iter()
+            .map(|&argument| self.borrow_floor(interner, argument))
+            .collect();
+        interner.intern(Type::Nominal {
+            class,
+            args: floored,
+        })
+    }
+
+    fn floor_held_values(&self, interner: &mut Interner, ty: TypeId) -> TypeId {
+        let (members, open) = match interner.get(ty) {
+            Type::HashShape(members, open) => (members.clone(), *open),
+            _ => return ty,
+        };
+        if !members
+            .iter()
+            .any(|member| self.borrowable(interner, member.value))
+        {
+            return ty;
+        }
+        let values: Vec<TypeId> = members
+            .iter()
+            .map(|member| self.borrow_floor(interner, member.value))
+            .collect();
+        self.same_keys(interner, &members, open, &values)
+    }
+
+    /// `AliasMutationFloor.precise_floor?` (`reach.rb:158`): a floor that
+    /// names one class (a `Nominal` with no type arguments), or a `Union`
+    /// holding one. A tuple's `Array[Dynamic[top]]` is not precise, so it is
+    /// returned as it is rather than wrapped in an outer `Dynamic`.
+    pub(crate) fn precise_floor(&self, interner: &Interner, ty: TypeId) -> bool {
+        let mut pending = vec![ty];
+        while let Some(current) = pending.pop() {
+            match interner.get(current) {
+                Type::Union(members) => pending.extend(members.iter().copied()),
+                Type::Nominal { args, .. } => {
+                    if args.is_empty() {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `AliasMutationFloor.gradual_floor` (`reach.rb:152`): a floor through
+    /// a may-alias. Only a precise floor takes the gradual top arm; `current`
+    /// joins with `Dynamic[top]` (`"r"` -> `"r" | Dynamic[top]`). Named apart
+    /// from the content join's `gradual_floor` in this module.
+    fn borrow_gradual_floor(
+        &self,
+        interner: &mut Interner,
+        floored: TypeId,
+        current: TypeId,
+    ) -> TypeId {
+        if !self.precise_floor(interner, floored) {
+            return floored;
+        }
+        let untyped = interner.untyped();
+        self.content_union(interner, &[current, untyped])
+    }
+
+    /// `AliasMutationFloor.gradual_callee_floor` (`reach.rb:166`): 2.5's
+    /// [`Self::callee_floor`] with the gradual arm when `gradual`; `None`
+    /// when `ty` is no literal shape (the reference's nil).
+    pub(crate) fn gradual_callee_floor(
+        &self,
+        interner: &mut Interner,
+        ty: TypeId,
+        gradual: bool,
+    ) -> Option<TypeId> {
+        let floored = match self.callee_floor(interner, ty) {
+            Some(floored) => floored,
+            // 2.5's `callee_floor` answers `None` when the floor leaves the
+            // type unchanged; the reference's `callee_floor` still answers the
+            // type, so keep the gradual arm's `precise_floor?` check on it.
+            None if self.literal_shape(interner, ty) => ty,
+            None => return None,
+        };
+        if gradual {
+            Some(self.borrow_gradual_floor(interner, floored, ty))
+        } else {
+            Some(floored)
+        }
+    }
+
     fn callee_content_floor(&self, interner: &mut Interner, ty: TypeId) -> Option<TypeId> {
         if let Type::Union(members) = interner.get(ty) {
             let members = members.clone();
@@ -2478,6 +2649,36 @@ impl Typer<'_> {
             _ => None,
         }
     }
+}
+
+/// `AliasMutationFloor.new_object_literal?` (upstream #3628): whether `node`
+/// writes a new object no binding holds — a scalar literal or a container
+/// literal. The reference's `SCALAR_LITERALS` list also names `XString`,
+/// interpolated regexp and the source-magic nodes (`__FILE__`, `__LINE__`,
+/// `__ENCODING__`); the port has no dedicated lowered node for those (they
+/// lower through the generic recovery carrier), so they decline here.
+pub(crate) fn new_object_literal(ast: &LoweredAst, node_id: NodeId) -> bool {
+    matches!(
+        ast.get(node_id),
+        Node::IntegerLit { .. }
+            | Node::FloatLit { .. }
+            | Node::RationalLit { .. }
+            | Node::ImaginaryLit { .. }
+            | Node::SymbolLit { .. }
+            | Node::StringLit { .. }
+            | Node::InterpolatedString { .. }
+            | Node::InterpolatedSymbol { .. }
+            | Node::RegexpLit { .. }
+            | Node::NilLit { .. }
+            | Node::TrueLit { .. }
+            | Node::FalseLit { .. }
+            | Node::SelfExpr { .. }
+            | Node::ArrayLit { .. }
+            | Node::HashLit {
+                keyword: false,
+                ..
+            }
+    )
 }
 
 /// `MutatedElementCensus::IMMUTABLE_CLASSES`.
