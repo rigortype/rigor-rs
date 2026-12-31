@@ -1149,6 +1149,7 @@ impl<'i> crate::Typer<'i> {
                 .class_name_for_id(*class)
                 .or_else(|| self.source.class_name_for_id(*class))?,
             Type::IntegerRange { .. } => "Integer",
+            Type::FloatRange(_) => "Float",
             Type::Difference { base, .. } | Type::Refined { base, .. } => {
                 return self.value_class(interner, *base);
             }

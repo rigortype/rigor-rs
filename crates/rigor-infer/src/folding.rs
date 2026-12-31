@@ -126,6 +126,7 @@ pub fn fold_outcome(receiver: &Scalar, method: &str, args: &[Scalar]) -> FoldOut
         // not a pinned scalar declines (the reference answers the RBS `bool`
         // there — a carrier the port's flat return slot cannot yet mint).
         ("between?", [lo, hi]) => return fold_between(receiver, lo, hi),
+        ("clamp", _) => return fold_clamp(receiver, args),
         _ => {}
     }
     // A `Rational` / `Complex` constant the port's `Scalar` cannot hold —
@@ -218,12 +219,12 @@ pub fn is_foldable(class: &str, method: &str) -> bool {
                 // receiver folds the same family since rigor-rs#893.
                 | "~" | "bit_length" | "next" | "magnitude" | "to_i" | "to_int"
                 | "to_f" | "nonzero?" | "finite?" | "infinite?" | "inspect"
-                | "abs2" | "to_r" | "to_c" | "rationalize" | "between?"
+                | "abs2" | "to_r" | "to_c" | "rationalize" | "between?" | "clamp"
         ),
         "Float" => matches!(
             method,
             "+" | "-" | "*" | "<" | "<=" | ">" | ">=" | "==" | "abs" | "<=>"
-                | "+@" | "-@" | "between?"
+                | "+@" | "-@" | "between?" | "clamp"
         ),
         "TrueClass" | "FalseClass" => matches!(method, "!" | "&" | "|" | "=="),
         "NilClass" => matches!(method, "!" | "&" | "|" | "=="),
@@ -540,6 +541,116 @@ fn fold_between(receiver: &Scalar, lo: &Scalar, hi: &Scalar) -> FoldOutcome {
         )),
         _ => FoldOutcome::Declined,
     }
+}
+
+/// `Comparable#clamp` on a value-pinned numeric receiver (rigor-rs#130): the
+/// reference's `ConstantFolding` executes the real `clamp` on a `Constant`
+/// receiver and folds its result. `clamp(range)` accepts an open or closed
+/// non-reversed bracket without an exclusive end; `clamp(min, max)` accepts
+/// nil one-sided bounds and mixed Integer/Float bounds. Every shape Ruby
+/// raises (exclusive end, reversed bracket, NaN bound) declines so the RBS
+/// fallback shape answers instead.
+fn fold_clamp(receiver: &Scalar, args: &[Scalar]) -> FoldOutcome {
+    #[derive(Clone, Copy)]
+    enum Num {
+        Int(i128),
+        Float(f64),
+    }
+    fn num(s: &Scalar) -> Option<Num> {
+        match s {
+            Scalar::Int(v) => Some(Num::Int(i128::from(*v))),
+            Scalar::Float(f) if !f.is_nan() => Some(Num::Float(*f)),
+            _ => None,
+        }
+    }
+    fn ord(a: Num, b: Num) -> Option<std::cmp::Ordering> {
+        match (a, b) {
+            (Num::Int(x), Num::Int(y)) => Some(x.cmp(&y)),
+            _ => {
+                let to_f = |n: Num| -> Option<f64> {
+                    match n {
+                        Num::Float(f) => Some(f),
+                        Num::Int(i) => {
+                            // 2^53 — the last f64-exact integer magnitude.
+                            (i.unsigned_abs() <= (1u128 << 53)).then_some(i as f64)
+                        }
+                    }
+                };
+                to_f(a)?.partial_cmp(&to_f(b)?)
+            }
+        }
+    }
+    type Bound<'a> = Option<(&'a Scalar, Num)>;
+    let recv = match receiver {
+        Scalar::Int(v) => Num::Int(i128::from(*v)),
+        Scalar::Float(f) if !f.is_nan() => Num::Float(*f),
+        _ => return FoldOutcome::Declined,
+    };
+    let (lower, upper): (Bound<'_>, Bound<'_>) = match args {
+        [Scalar::Range(r)] => {
+            if r.exclude_end() && r.end().is_some() {
+                return FoldOutcome::Declined;
+            }
+            let lower = match r.begin() {
+                Some(s) => match num(s) {
+                    Some(n) => Some((s, n)),
+                    None => return FoldOutcome::Declined,
+                },
+                None => None,
+            };
+            let upper = match r.end() {
+                Some(s) => match num(s) {
+                    Some(n) => Some((s, n)),
+                    None => return FoldOutcome::Declined,
+                },
+                None => None,
+            };
+            if let (Some((_, lo)), Some((_, hi))) = (lower, upper) {
+                if ord(lo, hi) == Some(std::cmp::Ordering::Greater) {
+                    return FoldOutcome::Declined;
+                }
+            }
+            (lower, upper)
+        }
+        [lo_s, hi_s] => {
+            let lower = match lo_s {
+                Scalar::Nil => None,
+                _ => match num(lo_s) {
+                    Some(n) => Some((lo_s, n)),
+                    None => return FoldOutcome::Declined,
+                },
+            };
+            let upper = match hi_s {
+                Scalar::Nil => None,
+                _ => match num(hi_s) {
+                    Some(n) => Some((hi_s, n)),
+                    None => return FoldOutcome::Declined,
+                },
+            };
+            if let (Some((_, lo)), Some((_, hi))) = (lower, upper) {
+                if ord(lo, hi) == Some(std::cmp::Ordering::Greater) {
+                    return FoldOutcome::Declined;
+                }
+            }
+            (lower, upper)
+        }
+        _ => return FoldOutcome::Declined,
+    };
+    if let Some((bound, lo)) = lower {
+        match ord(recv, lo) {
+            Some(std::cmp::Ordering::Less) => return FoldOutcome::Value(bound.clone()),
+            Some(_) => {}
+            None => return FoldOutcome::Declined,
+        }
+    }
+    if let Some((bound, hi)) = upper {
+        match ord(recv, hi) {
+            Some(std::cmp::Ordering::Greater) => return FoldOutcome::Value(bound.clone()),
+            Some(_) => {}
+            None => return FoldOutcome::Declined,
+        }
+    }
+    FoldOutcome::Value(receiver.clone())
 }
 
 // --- Integer ----------------------------------------------------------------
@@ -5201,6 +5312,46 @@ mod tests {
         assert_eq!(fold(&float_begin, "size", &[]), None);
         // An unbuildable range never constructs a `RangeScalar`.
         assert!(RangeScalar::new(Some(Scalar::Int(1)), Some(Scalar::Str("a".into())), false).is_none());
+    }
+
+    #[test]
+    fn folds_clamp_on_value_pinned_numeric_receivers() {
+        let i = |v: i64| Scalar::Int(v);
+        let f = |v: f64| Scalar::Float(v);
+        let range = |lo: Option<Scalar>, hi: Option<Scalar>, excl: bool| {
+            Scalar::Range(RangeScalar::new(lo, hi, excl).unwrap())
+        };
+        assert_eq!(fold(&i(5), "clamp", &[i(1), i(9)]), Some(i(5)));
+        assert_eq!(fold(&i(5), "clamp", &[i(6), i(9)]), Some(i(6)));
+        assert_eq!(fold(&i(5), "clamp", &[f(1.0), f(9.0)]), Some(i(5)));
+        assert_eq!(fold(&i(5), "clamp", &[i(1), f(9.0)]), Some(i(5)));
+        assert_eq!(fold(&i(5), "clamp", &[Scalar::Nil, i(9)]), Some(i(5)));
+        assert_eq!(fold(&i(5), "clamp", &[i(1), i(9)]), Some(i(5)));
+        assert_eq!(
+            fold(&i(5), "clamp", &[range(Some(i(1)), Some(i(9)), false)]),
+            Some(i(5))
+        );
+        assert_eq!(
+            fold(&i(5), "clamp", &[range(Some(i(1)), None, false)]),
+            Some(i(5))
+        );
+        assert_eq!(fold(&f(5.0), "clamp", &[f(1.0), f(9.0)]), Some(f(5.0)));
+        assert_eq!(fold(&i(5), "clamp", &[i(1), f(9.0)]), Some(i(5)));
+        assert_eq!(fold(&i(5), "clamp", &[f(6.0), f(9.0)]), Some(f(6.0)));
+        // Ruby raises for an exclusive end or a reversed bracket: decline.
+        assert_eq!(
+            fold_outcome(&i(5), "clamp", &[range(Some(i(1)), Some(i(9)), true)]),
+            FoldOutcome::Declined
+        );
+        assert_eq!(
+            fold_outcome(&i(5), "clamp", &[range(Some(i(9)), Some(i(1)), false)]),
+            FoldOutcome::Declined
+        );
+        assert_eq!(fold_outcome(&i(5), "clamp", &[i(9), i(1)]), FoldOutcome::Declined);
+        assert_eq!(
+            fold_outcome(&i(5), "clamp", &[f(f64::NAN), i(9)]),
+            FoldOutcome::Declined
+        );
     }
 }
 

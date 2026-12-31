@@ -340,6 +340,7 @@ pub(crate) fn concrete_class_name(
         Type::HashShape(_, _) => Some("Hash".to_string()),
         Type::Constant(scalar) => scalar.constant_class_name().map(str::to_string),
         Type::IntegerRange { .. } => Some("Integer".to_string()),
+        Type::FloatRange(_) => Some("Float".to_string()),
         Type::Refined { base, .. } | Type::Difference { base, .. } => {
             concrete_class_name(interner, index, source, *base)
         }

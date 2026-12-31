@@ -47,3 +47,29 @@ Re-probed with `harness/probe.py -e`, 3 identical runs per row:
 The standing-set gap census has no bounded-range row (prior slices measured
 0 gaps); expect **0 standing-set gaps closed** and 0 FP, with the new rows
 pinned in a synthetic fixture.
+
+## Landed
+
+- `folding::fold_clamp`: value-pinned `Integer` / `Float` receiver clamp
+  (`5.clamp(1, 9)`, `5.clamp(1..9)`, mixed/nil bounds, constant folding to the
+  clamped value); exclusive/reversed/NaN brackets decline to the RBS fallback.
+- `range_fold`: `IntegerRange` and `FloatRange` receiver clamp intersection
+  (pair and range brackets), the `FloatRange` carrier for `rand(a..b)` /
+  `clamp(a..b)` / `clamp(a, b)` / `FloatRange#clamp`, and the RBS
+  `self | A | B` / `self | A` fallback shapes for declined brackets.
+- `Random#rand` instance dispatch selects the Integer/Float overload from the
+  argument class or literal Range endpoints.
+- `Type::FloatRange(FloatRangeScalar)` in `rigor-types` with reference
+  `Float[...]` display, erasure to `Float`, and the scalar/flow/mutation arms.
+- Fixture `harness/corpus/209_bounded_ranges_stage2.rb` pins 66 shared firing
+  rows, silent controls, and 4 recorded reference-only gaps (F1 guard, union
+  dispatch). Existing fixture 186/189 gaps in the covered families now match.
+
+Measured outcome: `gap_census.py --sweep` **0 gaps closed** (741 before and
+after, identical dump), **0 FP**; clippy 1.88 clean.
+
+Deferred (measured, stay gaps / pre-existing FP): union receiver dispatch
+(`ENV.fetch(...).to_i.clamp(...)`, `Integer | Constant`, `String | Integer`
+`to_i`), F1 `is_a?` guard shapes (#1074), Float/Integer comparison narrowing
+and dead-branch suppression on bounded carriers (port fires inside `x.zero?` /
+`v < 0` branches where the reference is silent).

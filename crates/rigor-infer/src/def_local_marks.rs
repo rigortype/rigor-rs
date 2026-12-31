@@ -947,6 +947,7 @@ fn mutation_stable(interner: &Interner, ty: TypeId) -> bool {
         Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_)) => false,
         Type::Constant(_)
         | Type::IntegerRange { .. }
+        | Type::FloatRange(_)
         | Type::Singleton(_)
         | Type::Bottom
         | Type::Top

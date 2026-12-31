@@ -592,6 +592,7 @@ impl<'i> Typer<'i> {
                 self.nominal_or_untyped(crate::folding::scalar_class(&s), interner)
             }
             Type::IntegerRange { .. } => self.nominal_or_untyped("Integer", interner),
+            Type::FloatRange(_) => self.nominal_or_untyped("Float", interner),
             _ => ty,
         }
     }
@@ -6865,6 +6866,7 @@ fn type_is_interner_free(ty: &Type, interner: &Interner) -> bool {
         | Type::Bottom
         | Type::Constant(_)
         | Type::IntegerRange { .. }
+        | Type::FloatRange(_)
         | Type::Singleton(_)
         | Type::Void
         | Type::SelfType

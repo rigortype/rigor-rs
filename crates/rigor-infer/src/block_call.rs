@@ -435,7 +435,7 @@ impl<'i> Typer<'i> {
             }
             Type::Tuple(_) | Type::HashShape(_, _) | Type::Singleton(_) => true,
             Type::Constant(s) => !matches!(s, Scalar::Nil | Scalar::Bool(false)),
-            Type::IntegerRange { .. } => true,
+            Type::IntegerRange { .. } | Type::FloatRange(_) => true,
             _ => false,
         }
     }
@@ -2019,9 +2019,9 @@ impl<'i> Typer<'i> {
                 };
                 (class, false, args)
             }
-            Type::Constant(_) | Type::IntegerRange { .. } => {
+            Type::Constant(_) | Type::IntegerRange { .. } | Type::FloatRange(_) => {
                 // `value.class.name` — the descriptor hands a Constant /
-                // bounded-integer receiver its class's RAW nominal.
+                // bounded-number receiver its class's RAW nominal.
                 let Some(class) = self
                     .index
                     .class_name_of(interner, ty)
