@@ -1118,6 +1118,12 @@ impl CoreIndex {
         self.data.param_accepts_arg_class(t, arg_class)
     }
 
+    /// The name-keyed twin of [`Self::param_accepts_arg_class`]'s class head
+    /// (rigor-rs#812).
+    pub fn param_name_accepts_arg_class(&self, param_name: &str, arg_class: &str) -> bool {
+        self.data.param_name_accepts_arg_class(param_name, arg_class)
+    }
+
     /// rigor-rs#775 — the reference `ProvenOverload` `disjoint_param?` leaf:
     /// `param_name` is a declared class proven disjoint from `arg_class`
     /// under BOTH the host-mirror and the RBS-loader orderings. See

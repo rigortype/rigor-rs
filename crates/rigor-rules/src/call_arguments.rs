@@ -280,13 +280,18 @@ fn argument_check_eligible(ov: &OverloadSignature) -> bool {
 /// declining there is outcome-equal).
 fn is_faithful_param(t: &RetainedParamType) -> bool {
     match t {
-        RetainedParamType::ClassInstance(..) | RetainedParamType::Alias(..) => true,
+        RetainedParamType::ClassInstance(..)
+        | RetainedParamType::Alias(..)
+        | RetainedParamType::Tuple(_)
+        | RetainedParamType::Bool
+        | RetainedParamType::Singleton(_)
+        | RetainedParamType::Record(_)
+        | RetainedParamType::Proc(_) => true,
         RetainedParamType::Union(members) => members.iter().all(is_faithful_param),
         RetainedParamType::Optional(inner) => is_faithful_param(inner),
         RetainedParamType::Interface(..)
         | RetainedParamType::Variable(_)
         | RetainedParamType::Intersection(_)
-        | RetainedParamType::Tuple(_)
         | RetainedParamType::Literal(_)
         | RetainedParamType::Other(_) => false,
     }
@@ -378,9 +383,86 @@ fn render_tos_level(t: &RetainedParamType, level: usize) -> String {
             "[ {} ]",
             members.iter().map(render_tos).collect::<Vec<_>>().join(", ")
         ),
+        RetainedParamType::Bool => "bool".to_string(),
+        RetainedParamType::Singleton(name) => format!(
+            "singleton(::{})",
+            name.strip_prefix("::").unwrap_or(name)
+        ),
+        RetainedParamType::Record(fields) if fields.is_empty() => "{}".to_string(),
+        RetainedParamType::Record(fields) => format!(
+            "{{ {} }}",
+            fields
+                .iter()
+                .map(|(k, t, opt)| format!(
+                    "{} {}",
+                    render_record_key(k, *opt),
+                    render_tos(t)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        RetainedParamType::Proc(written) => written.clone(),
         RetainedParamType::Literal(scalar) => rigor_types::scalar_inspect(scalar),
         RetainedParamType::Other(s) => s.clone(),
     }
+}
+
+/// The reference `HashShape#key_prefix` spelling of one record key, shared by
+/// the RBS `to_s` and `describe(:short)` renderings (rigor-rs#812).
+fn render_record_key(key: &rigor_types::ShapeKey, optional: bool) -> String {
+    let prefix = if optional { "?" } else { "" };
+    match key {
+        rigor_types::ShapeKey::Sym(s) if is_bare_record_key(s) => {
+            format!("{prefix}{s}:")
+        }
+        rigor_types::ShapeKey::Sym(s) => format!(
+            "{prefix}{} =>",
+            rigor_types::scalar_inspect(&rigor_types::Scalar::Sym(s.clone()))
+        ),
+        rigor_types::ShapeKey::Str(s) => {
+            format!("{prefix}{} =>", rigor_types::scalar_inspect(&rigor_types::Scalar::Str(s.clone())))
+        }
+        rigor_types::ShapeKey::BrokenStr(bytes) => format!(
+            "{prefix}{} =>",
+            rigor_types::scalar_inspect(&rigor_types::Scalar::BrokenStr(bytes.clone()))
+        ),
+        rigor_types::ShapeKey::Int(n) => {
+            format!("{prefix}{} =>", rigor_types::scalar_inspect(&rigor_types::Scalar::Int(*n)))
+        }
+        rigor_types::ShapeKey::BigInt(d) => format!(
+            "{prefix}{} =>",
+            rigor_types::scalar_inspect(&rigor_types::Scalar::BigInt(d.clone()))
+        ),
+        rigor_types::ShapeKey::Float(bits) => format!(
+            "{prefix}{} =>",
+            rigor_types::scalar_inspect(&rigor_types::Scalar::Float(f64::from_bits(*bits)))
+        ),
+        rigor_types::ShapeKey::Bool(b) => format!(
+            "{prefix}{} =>",
+            rigor_types::scalar_inspect(&rigor_types::Scalar::Bool(*b))
+        ),
+        rigor_types::ShapeKey::Nil => format!(
+            "{prefix}{} =>",
+            rigor_types::scalar_inspect(&rigor_types::Scalar::Nil)
+        ),
+        rigor_types::ShapeKey::Other => format!("{prefix}? =>"),
+    }
+}
+
+/// The reference `HashShape::BARE_RECORD_KEY` test: `\A[A-Za-z_][A-Za-z0-9_]*[?!]?\z`.
+fn is_bare_record_key(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    let mut rest: Vec<char> = chars.collect();
+    if matches!(rest.last(), Some('?') | Some('!')) {
+        rest.pop();
+    }
+    rest.iter().all(|c| c.is_ascii_alphanumeric() || *c == '_')
 }
 
 /// The written-form label of a parameter type (reference
@@ -458,6 +540,25 @@ fn render_describe(t: &RetainedParamType, index: &CoreIndex, depth: usize) -> St
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        RetainedParamType::Bool => "bool".to_string(),
+        RetainedParamType::Singleton(name) => format!(
+            "singleton({})",
+            name.strip_prefix("::").unwrap_or(name)
+        ),
+        RetainedParamType::Record(fields) if fields.is_empty() => "{}".to_string(),
+        RetainedParamType::Record(fields) => format!(
+            "{{ {} }}",
+            fields
+                .iter()
+                .map(|(k, t, opt)| format!(
+                    "{} {}",
+                    render_record_key(k, *opt),
+                    render_describe(t, index, depth)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        RetainedParamType::Proc(_) => "Proc".to_string(),
         RetainedParamType::Literal(scalar) => rigor_types::scalar_inspect(scalar),
         RetainedParamType::Other(s) => match s.as_str() {
             "untyped" | "self" | "instance" | "class" => "Dynamic[top]".to_string(),
@@ -521,6 +622,10 @@ fn describe_union_members(
                 Some(expanded) => describe_union_members(&expanded, index, depth + 1, out),
                 None => out.push("Dynamic[top]".to_string()),
             }
+        }
+        RetainedParamType::Bool => {
+            out.push("true".to_string());
+            out.push("false".to_string());
         }
         _ => out.push(render_describe(t, index, depth)),
     }
@@ -635,7 +740,8 @@ fn stub_typed_param(index: &CoreIndex, param: &RetainedParamType, depth: usize) 
                 None => false,
             }
         }
-        RetainedParamType::ClassInstance(name, _) => {
+        RetainedParamType::ClassInstance(name, _)
+        | RetainedParamType::Singleton(name) => {
             // The oracle resolves the written name to its absolute form and
             // consults `env.class_decls ∪ env.class_alias_decls`
             // (`undefined_param_class?` → `rbs_class_known?`). `knows_class` is
@@ -653,6 +759,9 @@ fn stub_typed_param(index: &CoreIndex, param: &RetainedParamType, depth: usize) 
         | RetainedParamType::Variable(_)
         | RetainedParamType::Intersection(_)
         | RetainedParamType::Tuple(_)
+        | RetainedParamType::Bool
+        | RetainedParamType::Record(_)
+        | RetainedParamType::Proc(_)
         | RetainedParamType::Literal(_)
         | RetainedParamType::Other(_) => false,
     }
@@ -698,15 +807,639 @@ fn single_concrete_arg_class(
     Some(class_name)
 }
 
+/// A translated parameter type for the single-overload acceptance walk
+/// (reference `RbsTypeTranslator` → `Inference::Acceptance`, rigor-rs#812).
+/// `Dynamic` and `Other` both admit every argument conservatively; only a
+/// proven `no` from [`atm_accepts`] lets the channel fire.
+#[derive(Clone, Debug)]
+enum AtmParamType {
+    Nominal(String, Vec<AtmParamType>),
+    Singleton(String),
+    Constant(rigor_types::Scalar),
+    Tuple(Vec<AtmParamType>),
+    HashShape(Vec<(rigor_types::ShapeKey, AtmParamType, bool)>),
+    Union(Vec<AtmParamType>),
+    Dynamic,
+    Other,
+}
+
+/// An argument type in the same translated vocabulary, converted from the
+/// interned [`Type`] carrier the typer produced.
+#[derive(Clone, Debug)]
+enum AtmArgType {
+    Dynamic,
+    Other,
+    Nominal(String, Vec<AtmArgType>),
+    Singleton(String),
+    Constant(rigor_types::Scalar),
+    Tuple(Vec<AtmArgType>),
+    HashShape(Vec<(rigor_types::ShapeKey, AtmArgType, bool)>, bool),
+    IntegerRange,
+    Union(Vec<AtmArgType>),
+    Refined(Box<AtmArgType>),
+    Difference(Box<AtmArgType>),
+}
+
+fn translate_atm_param(
+    param: &RetainedParamType,
+    index: &CoreIndex,
+    depth: usize,
+) -> AtmParamType {
+    match param {
+        RetainedParamType::ClassInstance(name, args) => AtmParamType::Nominal(
+            name.to_string(),
+            args.iter()
+                .map(|a| translate_atm_param(a, index, depth))
+                .collect(),
+        ),
+        RetainedParamType::Alias(name, args) => {
+            if depth >= 8 {
+                return AtmParamType::Dynamic;
+            }
+            match expand_alias(name, args, index) {
+                Some(expanded) => translate_atm_param(&expanded, index, depth + 1),
+                None => AtmParamType::Dynamic,
+            }
+        }
+        RetainedParamType::Interface(..) | RetainedParamType::Variable(_) => {
+            AtmParamType::Dynamic
+        }
+        RetainedParamType::Union(members) => AtmParamType::Union(
+            members
+                .iter()
+                .map(|m| translate_atm_param(m, index, depth))
+                .collect(),
+        ),
+        RetainedParamType::Optional(inner) => AtmParamType::Union(vec![
+            translate_atm_param(inner, index, depth),
+            AtmParamType::Constant(rigor_types::Scalar::Nil),
+        ]),
+        RetainedParamType::Intersection(_) | RetainedParamType::Literal(_) => {
+            AtmParamType::Other
+        }
+        RetainedParamType::Tuple(members) => AtmParamType::Tuple(
+            members
+                .iter()
+                .map(|m| translate_atm_param(m, index, depth))
+                .collect(),
+        ),
+        RetainedParamType::Bool => AtmParamType::Union(vec![
+            AtmParamType::Constant(rigor_types::Scalar::Bool(true)),
+            AtmParamType::Constant(rigor_types::Scalar::Bool(false)),
+        ]),
+        RetainedParamType::Singleton(name) => AtmParamType::Singleton(name.to_string()),
+        RetainedParamType::Record(fields) => AtmParamType::HashShape(
+            fields
+                .iter()
+                .map(|(k, t, opt)| {
+                    (k.clone(), translate_atm_param(t, index, depth), *opt)
+                })
+                .collect(),
+        ),
+        RetainedParamType::Proc(_) => {
+            AtmParamType::Nominal("Proc".to_string(), Vec::new())
+        }
+        // An interface, an unbound variable and every opaque `Other` leaf
+        // translate to the reference translator's `Dynamic[top]` (or a shape
+        // the port declines conservatively) and admit everything.
+        RetainedParamType::Other(_) => AtmParamType::Dynamic,
+    }
+}
+
+fn atm_class_name(
+    index: &CoreIndex,
+    source: &rigor_infer::SourceIndex,
+    class: rigor_types::ClassId,
+) -> Option<String> {
+    index
+        .class_name_for_id(class)
+        .map(str::to_string)
+        .or_else(|| source.class_name_for_id(class).map(str::to_string))
+}
+
+fn atm_arg_type(
+    interner: &Interner,
+    index: &CoreIndex,
+    source: &rigor_infer::SourceIndex,
+    ty: rigor_types::TypeId,
+    depth: usize,
+) -> AtmArgType {
+    if depth >= 16 {
+        return AtmArgType::Other;
+    }
+    match interner.get(ty) {
+        Type::Dynamic(_) | Type::Top | Type::Bottom => AtmArgType::Dynamic,
+        Type::Nominal { class, args } => match atm_class_name(index, source, *class) {
+            Some(name) => AtmArgType::Nominal(
+                name,
+                args.iter()
+                    .map(|a| atm_arg_type(interner, index, source, *a, depth + 1))
+                    .collect(),
+            ),
+            None => AtmArgType::Other,
+        },
+        Type::Singleton(class) => match atm_class_name(index, source, *class) {
+            Some(name) => AtmArgType::Singleton(name),
+            None => AtmArgType::Other,
+        },
+        Type::Constant(scalar) => AtmArgType::Constant(scalar.clone()),
+        Type::Tuple(elems) => AtmArgType::Tuple(
+            elems
+                .iter()
+                .map(|e| atm_arg_type(interner, index, source, *e, depth + 1))
+                .collect(),
+        ),
+        Type::HashShape(members, open) => AtmArgType::HashShape(
+            members
+                .iter()
+                .map(|m| {
+                    (
+                        m.key.clone(),
+                        atm_arg_type(interner, index, source, m.value, depth + 1),
+                        m.optional,
+                    )
+                })
+                .collect(),
+            *open,
+        ),
+        Type::IntegerRange { .. } => AtmArgType::IntegerRange,
+        Type::Union(members) => AtmArgType::Union(
+            members
+                .iter()
+                .map(|m| atm_arg_type(interner, index, source, *m, depth + 1))
+                .collect(),
+        ),
+        Type::Refined { base, .. } => AtmArgType::Refined(Box::new(atm_arg_type(
+            interner,
+            index,
+            source,
+            *base,
+            depth + 1,
+        ))),
+        Type::Difference { base, .. } => AtmArgType::Difference(Box::new(atm_arg_type(
+            interner,
+            index,
+            source,
+            *base,
+            depth + 1,
+        ))),
+        _ => AtmArgType::Other,
+    }
+}
+
+/// Whether `param` accepts `arg` (reference `Inference::Acceptance.accepts` in
+/// gradual mode, collapsed to "not proven `no`": a `maybe` accepts).
+fn atm_accepts(index: &CoreIndex, param: &AtmParamType, arg: &AtmArgType) -> bool {
+    // `accepts` checks the OTHER side's combinators first: a union argument is
+    // rejected iff ANY member is rejected.
+    match arg {
+        AtmArgType::Dynamic | AtmArgType::Other => return true,
+        AtmArgType::Union(members) => {
+            return members
+                .iter()
+                .all(|m| atm_accepts(index, param, m));
+        }
+        _ => {}
+    }
+    match param {
+        AtmParamType::Dynamic | AtmParamType::Other => true,
+        AtmParamType::Union(members) => members
+            .iter()
+            .any(|m| atm_accepts(index, m, arg)),
+        AtmParamType::Nominal(name, args) => {
+            atm_nominal_accepts(index, name, args, arg)
+        }
+        AtmParamType::Singleton(name) => atm_singleton_accepts(index, name, arg),
+        AtmParamType::Constant(scalar) => atm_constant_accepts(scalar, arg),
+        AtmParamType::Tuple(elems) => atm_tuple_accepts(index, elems, arg),
+        AtmParamType::HashShape(fields) => {
+            atm_hash_shape_accepts(index, fields, arg)
+        }
+    }
+}
+
+fn atm_nominal_accepts(
+    index: &CoreIndex,
+    name: &str,
+    args: &[AtmParamType],
+    arg: &AtmArgType,
+) -> bool {
+    match arg {
+        AtmArgType::Constant(scalar) => {
+            let Some(arg_class) = scalar.constant_class_name() else {
+                return true;
+            };
+            if !index.param_name_accepts_arg_class(name, arg_class) {
+                return false;
+            }
+            if args.is_empty() {
+                return true;
+            }
+            // Issue #833 (`accepts_range_constant_type_arg`): a
+            // `Constant<Range>` pins its endpoints, so a `Range[T]` parameter
+            // is refuted when an endpoint is rejected by `T`.
+            if let rigor_types::Scalar::Range(range) = scalar {
+                if args.len() == 1 {
+                    let endpoints: Vec<&rigor_types::Scalar> =
+                        [range.begin(), range.end()].into_iter().flatten().collect();
+                    if endpoints.is_empty() {
+                        return true;
+                    }
+                    for endpoint in endpoints {
+                        if !atm_accepts(
+                            index,
+                            &args[0],
+                            &AtmArgType::Constant(endpoint.clone()),
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        AtmArgType::Nominal(other_name, other_args) => {
+            if !index.param_name_accepts_arg_class(name, other_name) {
+                return false;
+            }
+            let projected = project_nominal_args(name, args, other_name, other_args);
+            let other_args: &[AtmArgType] = projected.as_deref().unwrap_or(other_args);
+            if args.is_empty() || other_args.is_empty() {
+                return true;
+            }
+            if args.len() != other_args.len() {
+                return false;
+            }
+            args.iter()
+                .zip(other_args)
+                .all(|(p, a)| atm_accepts(index, p, a))
+        }
+        AtmArgType::Tuple(elems) => {
+            let projected = if elems.is_empty() {
+                AtmArgType::Nominal("Array".to_string(), Vec::new())
+            } else {
+                AtmArgType::Nominal(
+                    "Array".to_string(),
+                    vec![AtmArgType::Union(elems.clone())],
+                )
+            };
+            atm_nominal_accepts(index, name, args, &projected)
+        }
+        AtmArgType::HashShape(members, _) => {
+            let projected = project_hash_shape(members);
+            atm_nominal_accepts(index, name, args, &projected)
+        }
+        AtmArgType::IntegerRange => {
+            if !args.is_empty() {
+                return false;
+            }
+            matches!(
+                strip_root(name),
+                "Integer" | "Numeric" | "Comparable" | "Object" | "BasicObject"
+            )
+        }
+        AtmArgType::Singleton(_) => matches!(
+            strip_root(name),
+            "Module" | "Class" | "Object" | "Kernel" | "BasicObject"
+        ),
+        AtmArgType::Refined(base) | AtmArgType::Difference(base) => {
+            atm_nominal_accepts(index, name, args, base)
+        }
+        AtmArgType::Dynamic | AtmArgType::Other | AtmArgType::Union(_) => true,
+    }
+}
+
+fn atm_singleton_accepts(index: &CoreIndex, name: &str, arg: &AtmArgType) -> bool {
+    match arg {
+        AtmArgType::Singleton(other) => index.param_name_accepts_arg_class(name, other),
+        _ => false,
+    }
+}
+
+fn atm_constant_accepts(scalar: &rigor_types::Scalar, arg: &AtmArgType) -> bool {
+    match arg {
+        AtmArgType::Constant(other) => scalar == other,
+        AtmArgType::Nominal(name, args) if args.is_empty() => matches!(
+            (scalar, strip_root(name)),
+            (rigor_types::Scalar::Bool(true), "TrueClass")
+                | (rigor_types::Scalar::Bool(false), "FalseClass")
+                | (rigor_types::Scalar::Nil, "NilClass")
+        ),
+        _ => false,
+    }
+}
+
+fn atm_tuple_accepts(
+    index: &CoreIndex,
+    elems: &[AtmParamType],
+    arg: &AtmArgType,
+) -> bool {
+    match arg {
+        AtmArgType::Tuple(other_elems) => {
+            elems.len() == other_elems.len()
+                && elems
+                    .iter()
+                    .zip(other_elems)
+                    .all(|(p, a)| atm_accepts(index, p, a))
+        }
+        AtmArgType::Nominal(name, args) if strip_root(name) == "Array" => {
+            if let Some(element) = args.first() {
+                let members: Vec<&AtmArgType> = match element {
+                    AtmArgType::Union(ms) => ms.iter().collect(),
+                    other => vec![other],
+                };
+                for formal in elems {
+                    if members
+                        .iter()
+                        .all(|m| !atm_accepts(index, formal, m))
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        AtmArgType::Difference(base) => atm_tuple_accepts(index, elems, base),
+        _ => false,
+    }
+}
+
+fn hash_is_gradual(args: &[AtmArgType]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    args.iter().any(|a| match a {
+        AtmArgType::Dynamic => true,
+        AtmArgType::Union(ms) => ms
+            .iter()
+            .any(|m| matches!(m, AtmArgType::Dynamic)),
+        _ => false,
+    })
+}
+
+fn shape_key_to_scalar(key: &rigor_types::ShapeKey) -> Option<rigor_types::Scalar> {
+    use rigor_types::ShapeKey;
+    Some(match key {
+        ShapeKey::Sym(s) => rigor_types::Scalar::Sym(s.clone()),
+        ShapeKey::Str(s) => rigor_types::Scalar::Str(s.clone()),
+        ShapeKey::BrokenStr(b) => rigor_types::Scalar::BrokenStr(b.clone()),
+        ShapeKey::Int(n) => rigor_types::Scalar::Int(*n),
+        ShapeKey::BigInt(d) => rigor_types::Scalar::BigInt(d.clone()),
+        ShapeKey::Float(bits) => {
+            rigor_types::Scalar::Float(f64::from_bits(*bits))
+        }
+        ShapeKey::Bool(b) => rigor_types::Scalar::Bool(*b),
+        ShapeKey::Nil => rigor_types::Scalar::Nil,
+        ShapeKey::Other => return None,
+    })
+}
+
+/// Re-read an argument-side carrier as a parameter-side one, for the one
+/// reversed query the reference makes (`key_type.accepts(Constant[key])` in
+/// `gradual_hash_verdict`). Shapes with no parameter twin stay conservative.
+fn atm_arg_as_param(arg: &AtmArgType, depth: usize) -> AtmParamType {
+    if depth >= 16 {
+        return AtmParamType::Other;
+    }
+    match arg {
+        AtmArgType::Dynamic | AtmArgType::Other | AtmArgType::IntegerRange => {
+            AtmParamType::Dynamic
+        }
+        AtmArgType::Nominal(name, args) => AtmParamType::Nominal(
+            name.clone(),
+            args.iter()
+                .map(|a| atm_arg_as_param(a, depth + 1))
+                .collect(),
+        ),
+        AtmArgType::Singleton(name) => AtmParamType::Singleton(name.clone()),
+        AtmArgType::Constant(scalar) => AtmParamType::Constant(scalar.clone()),
+        AtmArgType::Tuple(elems) => AtmParamType::Tuple(
+            elems
+                .iter()
+                .map(|e| atm_arg_as_param(e, depth + 1))
+                .collect(),
+        ),
+        AtmArgType::HashShape(members, _) => AtmParamType::HashShape(
+            members
+                .iter()
+                .map(|(k, v, opt)| {
+                    (k.clone(), atm_arg_as_param(v, depth + 1), *opt)
+                })
+                .collect(),
+        ),
+        AtmArgType::Union(members) => AtmParamType::Union(
+            members
+                .iter()
+                .map(|m| atm_arg_as_param(m, depth + 1))
+                .collect(),
+        ),
+        AtmArgType::Refined(base) | AtmArgType::Difference(base) => {
+            atm_arg_as_param(base, depth + 1)
+        }
+    }
+}
+
+fn project_hash_shape(
+    members: &[(rigor_types::ShapeKey, AtmArgType, bool)],
+) -> AtmArgType {
+    if members.is_empty() {
+        return AtmArgType::Nominal("Hash".to_string(), Vec::new());
+    }
+    let mut keys = Vec::with_capacity(members.len());
+    let mut values = Vec::with_capacity(members.len());
+    for (key, value, _) in members {
+        let Some(scalar) = shape_key_to_scalar(key) else {
+            return AtmArgType::Other;
+        };
+        keys.push(AtmArgType::Constant(scalar));
+        values.push(value.clone());
+    }
+    let key_type = if keys.len() == 1 {
+        keys.pop().expect("one key")
+    } else {
+        AtmArgType::Union(keys)
+    };
+    let value_type = if values.len() == 1 {
+        values.pop().expect("one value")
+    } else {
+        AtmArgType::Union(values)
+    };
+    AtmArgType::Nominal("Hash".to_string(), vec![key_type, value_type])
+}
+
+fn project_nominal_args(
+    param_name: &str,
+    param_args: &[AtmParamType],
+    other_name: &str,
+    other_args: &[AtmArgType],
+) -> Option<Vec<AtmArgType>> {
+    if param_args.len() == other_args.len()
+        || param_args.is_empty()
+        || other_args.is_empty()
+    {
+        return None;
+    }
+    if strip_root(param_name) == "Enumerable"
+        && strip_root(other_name) == "Hash"
+        && param_args.len() == 1
+        && other_args.len() == 2
+    {
+        return Some(vec![AtmArgType::Tuple(other_args.to_vec())]);
+    }
+    if strip_root(param_name) == "Enumerator"
+        && strip_root(other_name) == "Enumerator::ArithmeticSequence"
+        && param_args.len() == 2
+        && other_args.len() == 1
+    {
+        return Some(vec![other_args[0].clone(), AtmArgType::Dynamic]);
+    }
+    None
+}
+
+fn atm_hash_shape_accepts(
+    index: &CoreIndex,
+    fields: &[(rigor_types::ShapeKey, AtmParamType, bool)],
+    arg: &AtmArgType,
+) -> bool {
+    match arg {
+        AtmArgType::HashShape(other_fields, _other_open) => {
+            for (key, _, optional) in fields {
+                if !*optional {
+                    let Some((_, _, other_optional)) = other_fields
+                        .iter()
+                        .find(|(other_key, _, _)| other_key == key)
+                    else {
+                        return false;
+                    };
+                    if *other_optional {
+                        return false;
+                    }
+                }
+            }
+            for (other_key, _, _) in other_fields {
+                if !fields.iter().any(|(key, _, _)| key == other_key) {
+                    return false;
+                }
+            }
+            for (key, formal, _) in fields {
+                if let Some((_, actual, _)) = other_fields
+                    .iter()
+                    .find(|(other_key, _, _)| other_key == key)
+                {
+                    if !atm_accepts(index, formal, actual) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        AtmArgType::Nominal(name, args)
+            if strip_root(name) == "Hash" && hash_is_gradual(args) =>
+        {
+            if let Some(key_type) = args.first() {
+                if !hash_is_gradual(std::slice::from_ref(key_type)) {
+                    for (key, _, optional) in fields {
+                        if *optional {
+                            continue;
+                        }
+                        let Some(scalar) = shape_key_to_scalar(key) else {
+                            continue;
+                        };
+                        if !atm_accepts(
+                            index,
+                            &atm_arg_as_param(key_type, 0),
+                            &AtmArgType::Constant(scalar),
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if let Some(value_type) = args.get(1) {
+                if !hash_is_gradual(std::slice::from_ref(value_type)) {
+                    let members: Vec<&AtmArgType> = match value_type {
+                        AtmArgType::Union(ms) => ms.iter().collect(),
+                        other => vec![other],
+                    };
+                    for (_, formal, optional) in fields {
+                        if *optional {
+                            continue;
+                        }
+                        if members
+                            .iter()
+                            .all(|m| !atm_accepts(index, formal, m))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        AtmArgType::Difference(base) => {
+            atm_hash_shape_accepts(index, fields, base)
+        }
+        _ => false,
+    }
+}
+
+fn admits_class_objects(param: &AtmParamType) -> bool {
+    match param {
+        AtmParamType::Singleton(_) => true,
+        AtmParamType::Union(members) => members.iter().any(admits_class_objects),
+        _ => false,
+    }
+}
+
+fn is_class_or_module_nominal(arg: &AtmArgType) -> bool {
+    matches!(
+        arg,
+        AtmArgType::Nominal(name, args)
+            if args.is_empty() && matches!(strip_root(name), "Class" | "Module")
+    )
+}
+
+fn atm_param_rejects(index: &CoreIndex, param: &AtmParamType, arg: &AtmArgType) -> bool {
+    if atm_accepts(index, param, arg) {
+        return false;
+    }
+    if !admits_class_objects(param) {
+        return true;
+    }
+    // Issue #2855 (`rejects_beyond_class_objects?`): an unparameterised
+    // `Class` / `Module` nominal against a `singleton(X)`-admitting param is a
+    // class object whose identity inference was lost — withhold that member.
+    let members: Vec<&AtmArgType> = match arg {
+        AtmArgType::Union(ms) => ms.iter().collect(),
+        other => vec![other],
+    };
+    let rest: Vec<AtmArgType> = members
+        .iter()
+        .filter(|m| !is_class_or_module_nominal(m))
+        .map(|m| (*m).clone())
+        .collect();
+    if rest.len() == members.len() {
+        return true;
+    }
+    if rest.is_empty() {
+        return false;
+    }
+    let rest_arg = if rest.len() == 1 {
+        rest[0].clone()
+    } else {
+        AtmArgType::Union(rest)
+    };
+    !atm_accepts(index, param, &rest_arg)
+}
+
 /// Whether a FAITHFUL parameter provably rejects the (non-nil) argument type —
-/// the single-overload non-nil channel's class-level acceptance. Fires iff SOME
-/// member of the argument (its union arms, or the arg itself) types to a concrete
-/// class the param provably rejects (`class_ordering == Disjoint`, surfaced by
-/// `!param_accepts_arg_class` on a faithful param). A `Dynamic`/`Top` member — or
-/// a member with no concrete class — is a gradual `maybe`, never a proven
-/// rejection, so `d | 42` still fires (on `42`) while `d | e` (both dynamic)
-/// stays silent, matching the reference's union acceptance (`.no?` iff ANY member
-/// is definitely rejected).
+/// the single-overload non-nil channel's acceptance (reference
+/// `translate_param_type` → `Inference::Acceptance.accepts` →
+/// `argument_genuinely_mismatches?`, rigor-rs#812). The parameter translates
+/// through alias expansion, `Optional`/`bool` unions, tuples, records, procs
+/// and `singleton(C)`, and the argument keeps its generic arguments, tuple /
+/// record structure and static range endpoints so covariance and endpoint
+/// refutation are decided on the translated pair.
 fn faithful_param_rejects_arg(
     interner: &Interner,
     index: &CoreIndex,
@@ -714,88 +1447,9 @@ fn faithful_param_rejects_arg(
     arg_ty: rigor_types::TypeId,
     param: &RetainedParamType,
 ) -> bool {
-    let members: Vec<rigor_types::TypeId> = match interner.get(arg_ty) {
-        Type::Union(ms) => ms.clone(),
-        _ => vec![arg_ty],
-    };
-    members.iter().any(|&m| {
-        if arg_is_dynamic_or_top(interner, m) {
-            return false;
-        }
-        // A `Singleton[C]` argument is a class object: the reference's
-        // `Acceptance.accepts_nominal_from_singleton` accepts it for the
-        // class-object nominals (`Class`/`Module`/`Object`/`Kernel`/
-        // `BasicObject`) and rejects every other nominal. Model it as the
-        // `Class` class for the single-overload acceptance walk.
-        if matches!(interner.get(m), Type::Singleton(_)) {
-            return !translated_param_accepts(index, param, "Class");
-        }
-        match concrete_class_name(interner, index, source, m) {
-            Some(class_name) => !translated_param_accepts(index, param, &class_name),
-            None => false,
-        }
-    })
-}
-
-/// The SINGLE-overload channel's acceptance: the reference hands the param's
-/// TRANSLATED type to `Inference::Acceptance.accepts` (`check_rules.rb:3078`
-/// `translate_param_type` → `argument_genuinely_mismatches?`), which differs
-/// from the substrate's `param_accepts_arg_class` (the multi-overload
-/// `rbs_type_accepts_arg?` port) in exactly one arm — `Optional(T)` translates
-/// to `union(T, nil)`, so a non-nil arg is decided by `T` alone while a
-/// NilClass arg is admitted by the nil member. `Union` members are checked
-/// under the same translation recursively so a `T?` union member sees its
-/// real acceptance rather than the multi-channel's conservative admit.
-fn translated_param_accepts(
-    index: &CoreIndex,
-    param: &RetainedParamType,
-    arg_class: &str,
-) -> bool {
-    translated_param_accepts_depth(index, param, arg_class, 0)
-}
-/// The depth-bounded worker for [`translated_param_accepts`]. This is the
-/// single-overload channel's translation semantics, not the multi-overload
-/// `rbs_type_accepts_arg?` walk: a `type` alias expands (with its generic
-/// arguments substituted, matching the reference loader's `expand_type_alias`),
-/// while an `Interface` translates to `untyped` and therefore accepts. That
-/// distinction is load-bearing — `type mine = String` rejects `1`, while core
-/// `string`/`int` keep their interface arm gradual and do not (rigor-rs#812).
-fn translated_param_accepts_depth(
-    index: &CoreIndex,
-    param: &RetainedParamType,
-    arg_class: &str,
-    depth: usize,
-) -> bool {
-    match param {
-        RetainedParamType::Optional(inner) => {
-            arg_class == "NilClass" || translated_param_accepts_depth(index, inner, arg_class, depth)
-        }
-        RetainedParamType::Union(members) => members
-            .iter()
-            .any(|m| translated_param_accepts_depth(index, m, arg_class, depth)),
-        RetainedParamType::Alias(name, args) => {
-            if depth >= 8 {
-                return true;
-            }
-            match expand_alias(name, args, index) {
-                Some(expanded) => {
-                    translated_param_accepts_depth(index, &expanded, arg_class, depth + 1)
-                }
-                None => true,
-            }
-        }
-        RetainedParamType::ClassInstance(..) => index.param_accepts_arg_class(param, arg_class),
-        // Still-conservative shapes: an interface is the reference translator's
-        // `untyped`; tuple/record/proc/singleton/bool heads are #812's remaining
-        // structural-acceptance slice and must keep admitting here until they
-        // are modeled rather than borrowing the multi-overload class walk.
-        RetainedParamType::Interface(..)
-        | RetainedParamType::Variable(_)
-        | RetainedParamType::Intersection(_)
-        | RetainedParamType::Tuple(_)
-        | RetainedParamType::Literal(_)
-        | RetainedParamType::Other(_) => true,
-    }
+    let translated = translate_atm_param(param, index, 0);
+    let arg = atm_arg_type(interner, index, source, arg_ty, 0);
+    atm_param_rejects(index, &translated, &arg)
 }
 
 /// One resolved argument-type mismatch: the argument node to anchor on, the

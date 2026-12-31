@@ -676,11 +676,22 @@ pub enum RetainedParamType {
     /// `Hash[[K, V], Integer]` renders faithfully; semantically conservative
     /// like `Other` (the acceptance walks admit it).
     Tuple(Vec<RetainedParamType>),
+    /// RBS `bool` (`true | false`, rigor-rs#812).
+    Bool,
+    /// RBS `singleton(C)` — the class object of `C` (rigor-rs#812).
+    Singleton(&'static str),
+    /// RBS record `{ a: T, ?b: U }` — a closed symbol-keyed `HashShape`
+    /// (rigor-rs#812). Each entry is `(key, value, optional)`.
+    Record(Vec<(rigor_types::ShapeKey, RetainedParamType, bool)>),
+    /// RBS proc type `^(...) -> T`; the string is the verbatim written form for
+    /// label rendering. The reference translator maps it to `Nominal[Proc]`
+    /// (rigor-rs#812).
+    Proc(String),
     /// A literal type argument substituted into a generic alias (rigor-rs#1372).
     Literal(rigor_types::Scalar),
-    /// Any other type shape (base types `bool`/`nil`/`untyped`/`void`/`self`,
-    /// literals, records, procs, singletons, …). The `String`
-    /// is the verbatim written form sliced from the RBS source.
+    /// Any other type shape (base types `nil`/`untyped`/`void`/`self`,
+    /// literals, …). The `String` is the verbatim written form sliced from
+    /// the RBS source.
     Other(String),
 }
 
@@ -729,7 +740,17 @@ impl RetainedParamType {
             RetainedParamType::Optional(inner) => {
                 RetainedParamType::Optional(Box::new(inner.substitute_vars(subst)))
             }
-            RetainedParamType::Other(_) | RetainedParamType::Literal(_) => self.clone(),
+            RetainedParamType::Record(fields) => RetainedParamType::Record(
+                fields
+                    .iter()
+                    .map(|(k, t, opt)| (k.clone(), t.substitute_vars(subst), *opt))
+                    .collect(),
+            ),
+            RetainedParamType::Bool
+            | RetainedParamType::Singleton(_)
+            | RetainedParamType::Proc(_)
+            | RetainedParamType::Other(_)
+            | RetainedParamType::Literal(_) => self.clone(),
         }
     }
 }
@@ -1828,6 +1849,20 @@ fn retained_param_to_const_shape(t: &RetainedParamType) -> RbsConstantShape {
         RetainedParamType::Tuple(members) => S::Tuple(
             members.iter().map(retained_param_to_const_shape).collect(),
         ),
+        RetainedParamType::Bool => S::Bool,
+        RetainedParamType::Singleton(name) => S::ClassSingleton(name),
+        RetainedParamType::Record(fields) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for (k, t, opt) in fields {
+                let key = match k {
+                    rigor_types::ShapeKey::Sym(s) | rigor_types::ShapeKey::Str(s) => intern(s),
+                    _ => return S::Unknown,
+                };
+                out.push((key, retained_param_to_const_shape(t), *opt));
+            }
+            S::Record(out)
+        }
+        RetainedParamType::Proc(_) => S::Proc,
         RetainedParamType::Literal(scalar) => S::Literal(scalar.clone()),
         RetainedParamType::Other(text) => match text.trim() {
             "nil" => S::Nil,
@@ -5926,6 +5961,10 @@ impl CoreData {
             RetainedParamType::ClassInstance(_, _)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
+            | RetainedParamType::Bool
+            | RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_)
             | RetainedParamType::Literal(_) => true,
         }
     }
@@ -6115,6 +6154,16 @@ impl CoreData {
                 }
                 _ => SelectorAcceptance::Maybe,
             },
+            RetainedParamType::Bool => {
+                if matches!(arg, "TrueClass" | "FalseClass") {
+                    SelectorAcceptance::Yes
+                } else {
+                    SelectorAcceptance::No
+                }
+            }
+            RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_) => SelectorAcceptance::Maybe,
             RetainedParamType::Other(written) => match written.trim() {
                 "untyped" => SelectorAcceptance::Yes,
                 "nil" => {
@@ -6553,6 +6602,10 @@ impl CoreData {
                     .map(|m| self.retained_evidence_depth(m, depth, type_vars)),
             ),
             RetainedParamType::Tuple(_) => RbsEvidence::Static(Some(true)),
+            RetainedParamType::Bool => RbsEvidence::Static(None),
+            RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_) => RbsEvidence::Static(Some(true)),
             RetainedParamType::Literal(scalar) => RbsEvidence::Static(Some(!matches!(
                 scalar,
                 rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false)
@@ -6692,6 +6745,12 @@ impl CoreData {
                 )
             }
             RetainedParamType::Tuple(_) => RbsConcreteShape::Unsupported,
+            RetainedParamType::Bool => {
+                RbsConcreteShape::Concrete(RbsConcreteReturn::Bool)
+            }
+            RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_) => RbsConcreteShape::Unsupported,
             RetainedParamType::Literal(scalar) => {
                 RbsConcreteShape::Concrete(RbsConcreteReturn::Literal(scalar.clone()))
             }
@@ -11140,6 +11199,10 @@ impl CoreData {
             | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
+            | RetainedParamType::Bool
+            | RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_)
             | RetainedParamType::Other(_) => true,
         }
     }
@@ -11206,6 +11269,20 @@ impl CoreData {
         self.param_accepts_arg_class_depth(t, arg_class, 0)
     }
 
+    /// The name-keyed twin of [`Self::param_accepts_arg_class`]'s
+    /// `ClassInstance` arm: does a parameter naming `param_name` accept a
+    /// non-nil argument of class `arg_class`? Used by the translated
+    /// single-overload acceptance walk, where the class head is already
+    /// expanded out of its alias (rigor-rs#812).
+    pub fn param_name_accepts_arg_class(&self, param_name: &str, arg_class: &str) -> bool {
+        match self.param_accepts_ordering(arg_class, param_name) {
+            ClassOrdering::Disjoint | ClassOrdering::Superclass => {
+                !host_resolvable_class(arg_class)
+            }
+            ClassOrdering::Equal | ClassOrdering::Subclass | ClassOrdering::Unknown => true,
+        }
+    }
+
     fn param_accepts_arg_class_depth(
         &self,
         t: &RetainedParamType,
@@ -11248,6 +11325,10 @@ impl CoreData {
             | RetainedParamType::Intersection(_)
             | RetainedParamType::Variable(_)
             | RetainedParamType::Tuple(_)
+            | RetainedParamType::Bool
+            | RetainedParamType::Singleton(_)
+            | RetainedParamType::Record(_)
+            | RetainedParamType::Proc(_)
             | RetainedParamType::Other(_) => true,
         }
     }
@@ -20994,17 +21075,26 @@ fn shape_to_retained(shape: &RbsConstantShape) -> RetainedParamType {
             name,
             args.iter().map(shape_to_retained).collect(),
         ),
-        RbsConstantShape::ClassSingleton(name) => {
-            RetainedParamType::Other(format!("singleton({name})"))
-        }
-        RbsConstantShape::Proc => RetainedParamType::Other("^".to_string()),
+        RbsConstantShape::ClassSingleton(name) => RetainedParamType::Singleton(name),
+        RbsConstantShape::Proc => RetainedParamType::Proc("^".to_string()),
         RbsConstantShape::Tuple(items) => {
             RetainedParamType::Tuple(items.iter().map(shape_to_retained).collect())
         }
-        RbsConstantShape::Record(_) => RetainedParamType::Other("{".to_string()),
+        RbsConstantShape::Record(fields) => RetainedParamType::Record(
+            fields
+                .iter()
+                .map(|(k, t, opt)| {
+                    (
+                        rigor_types::ShapeKey::Sym((*k).to_string()),
+                        shape_to_retained(t),
+                        *opt,
+                    )
+                })
+                .collect(),
+        ),
         RbsConstantShape::Literal(scalar) => RetainedParamType::Literal(scalar.clone()),
         RbsConstantShape::Nil => RetainedParamType::Other("nil".to_string()),
-        RbsConstantShape::Bool => RetainedParamType::Other("bool".to_string()),
+        RbsConstantShape::Bool => RetainedParamType::Bool,
         RbsConstantShape::SelfType => RetainedParamType::Other("self".to_string()),
         RbsConstantShape::InstanceType => RetainedParamType::Other("instance".to_string()),
         RbsConstantShape::Optional(inner) => {
@@ -21295,6 +21385,45 @@ fn retained_param_type(
                 .map(|e| retained_param_type(&e, code, ctx, enclosing, b))
                 .collect(),
         ),
+        Node::ClassSingletonType(t) => match written_ref_ctx(ctx, &t.name()) {
+            Some(written) => {
+                let stripped = written.strip_prefix("::").unwrap_or(written);
+                let name = if ctx.is_some_and(|c| c.root_only) {
+                    stripped
+                } else {
+                    resolve_lexical_name(written, enclosing, b).unwrap_or(stripped)
+                };
+                RetainedParamType::Singleton(name)
+            }
+            None => RetainedParamType::Other(node_written_form(node, code)),
+        },
+        Node::BoolType(_) => RetainedParamType::Bool,
+        Node::ProcType(_) => RetainedParamType::Proc(node_written_form(node, code)),
+        Node::RecordType(r) => {
+            let mut fields = Vec::new();
+            for (k, f) in r.all_fields().iter() {
+                let key = match &k {
+                    Node::Symbol(s) => {
+                        rigor_types::ShapeKey::Sym(s.as_str().to_string())
+                    }
+                    Node::String(s) => {
+                        rigor_types::ShapeKey::Str(s.string().as_str().to_string())
+                    }
+                    _ => {
+                        return RetainedParamType::Other(node_written_form(node, code));
+                    }
+                };
+                let Node::RecordFieldType(rf) = f else {
+                    return RetainedParamType::Other(node_written_form(node, code));
+                };
+                fields.push((
+                    key,
+                    retained_param_type(&rf.type_(), code, ctx, enclosing, b),
+                    !rf.required(),
+                ));
+            }
+            RetainedParamType::Record(fields)
+        }
         other => RetainedParamType::Other(node_written_form(other, code)),
     }
 }
