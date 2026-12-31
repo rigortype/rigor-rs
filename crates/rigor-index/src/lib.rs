@@ -1089,6 +1089,27 @@ impl CoreIndex {
         )
     }
 
+    /// Call-shape-aware selection over the merged instance overloads. See
+    /// [`rbs::CoreData::select_instance_overloads_for_call`].
+    pub fn select_instance_overloads_for_call(
+        &self,
+        qname: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
+    ) -> Option<Vec<OverloadSignature>> {
+        self.data.select_instance_overloads_for_call(
+            qname,
+            method,
+            arg_count,
+            has_block,
+            arg_classes,
+            arg_shapes,
+        )
+    }
+
     /// The declared type-parameter names of `class` in order (`Array` ⇒
     /// `["E"]`, `Hash` ⇒ `["K", "V"]`), or `None` when unknown/non-generic.
     /// Used to instantiate a generic receiver's method-return type variables.

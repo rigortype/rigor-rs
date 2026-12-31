@@ -3,4 +3,19 @@ class Widget
   def self.multi: () -> (Array[Integer] | Array[String])
                 | (Integer) -> Array[Integer]
   def self.opt: (?Integer) -> (Array[Integer] | Array[String])
+  def self.with_kw: (?x: Integer) -> (Array[Integer] | Array[String])
+  def self.with_req_kw: (x: Integer) -> (Array[Integer] | Array[String])
+  def self.with_kw_and_arg: (Integer, ?x: Integer) -> (Array[Integer] | Array[String])
+  def self.two: () -> (Array[Integer] | Array[String])
+              | () -> Array[Symbol]
+  def self.optional: () -> ((Array[Integer] | Array[String])?)
+end
+
+class Maker
+  def make: () -> (Array[Integer] | Array[String])
+  def two: () -> (Array[Integer] | Array[String])
+         | () -> Array[Symbol]
+  def optional: () -> ((Array[Integer] | Array[String])?)
+  def with_kw: (?x: Integer) -> (Array[Integer] | Array[String])
+  def with_req_kw: (x: Integer) -> (Array[Integer] | Array[String])
 end

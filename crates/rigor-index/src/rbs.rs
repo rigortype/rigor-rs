@@ -9226,6 +9226,38 @@ impl CoreData {
         Some(selected.into_iter().cloned().collect())
     }
 
+    /// The instance-method twin of [`Self::select_singleton_overloads_for_call`]:
+    /// select the overloads of `qname#method` that admit this call shape through
+    /// the same `select_overloads_for_shape` the instance return path already
+    /// uses. A project-`sig/` union or optional-union return keeps its selected
+    /// overload's retained shape (including a keyword-bearing call's positional
+    /// count) instead of collapsing in the flat slot.
+    pub fn select_instance_overloads_for_call(
+        &self,
+        qname: &str,
+        method: &str,
+        arg_count: Option<usize>,
+        has_block: bool,
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
+    ) -> Option<Vec<OverloadSignature>> {
+        let overloads = if self.qualified.contains_key(qname) {
+            self.qualified_method_overloads(qname, method)?
+        } else {
+            self.method_overloads(qname, method)?
+        };
+        let selected = self.select_overloads_for_shape(
+            qname,
+            &overloads,
+            arg_count,
+            has_block,
+            arg_classes,
+            arg_shapes,
+            self.project_sig_owns_instance_method(qname, method),
+        );
+        Some(selected.into_iter().cloned().collect())
+    }
+
     // -- Issue #168: project-signature receiver dispatch --------------------
 
     /// Whether `name` is a type the missing-referenced-type pass SYNTHESIZED
