@@ -56,6 +56,28 @@ u14[0].zzz                   # for 1 | Integer
 a15 = c ? [1] : [2]
 a15[ARGV[0]].zzz             # for 1 | 2
 
+# rigor-rs#863 residuals: a nominal Integer member, an Integer-only union
+# bit-fold, block forms, and the optional `random:` keyword.
+m14 = c ? [1] : ARGV.size
+m14[0].zzz                   # for 1 | Integer
+
+b15 = c ? 1 : 2
+b15[0].zzz                   # for 0 | 1 — reference ConstantFolding bit fold
+b15[1].zzz                   # for 0 | 1
+
+a16 = c ? [1] : [2, 3]
+a16.first { |x| x }.zzz      # for 1 | 2 | 3 — ShapeDispatch declines a block
+a16.last { }.zzz             # for 1 | 2 | 3
+a16.at(0) { }.zzz            # for 1 | 2 | 3
+a16.min { }.zzz              # for 1 | 2 | 3
+a16.fetch(0) { 9 }.zzz       # for 1 | 2 | 3 | 9 — block overload joins T
+a16.fetch(0, 9) { 8 }.zzz    # for 1 | 2 | 3 | 9 — 2-arg overload ignores block
+a16.sample(random: Random.new(1)).zzz # for 1 | 2 | 3
+
+h16 = c ? { a: 1 } : { b: 2 }
+h16.fetch(:z) { 9 }.zzz      # for 1 | 2 | 9
+h16.fetch(:z) { |k| k }.zzz  # silent both sides — block param untyped
+
 # --- declines ----------------------------------------------------------------
 
 # The count / pair / slice forms answer arrays, not the element.

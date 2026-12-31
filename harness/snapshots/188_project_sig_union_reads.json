@@ -2,6 +2,20 @@
   "fixture": "harness/corpus/188_project_sig_union_reads.rb",
   "diagnostics": [
     {
+      "rule": "call.possible-nil-receiver",
+      "line": 47,
+      "column": 4,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 63,
+      "column": 4,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
       "rule": "call.undefined-method",
       "line": 7,
       "column": 7,
@@ -54,6 +68,76 @@
       "rule": "call.undefined-method",
       "line": 30,
       "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 35,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 38,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 41,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 44,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 47,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 51,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 54,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 57,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 60,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `zzz' for Integer | String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 63,
+      "column": 8,
       "severity": "error",
       "message": "undefined method `zzz' for Integer | String"
     }

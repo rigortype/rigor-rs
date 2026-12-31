@@ -220,6 +220,73 @@ impl<'i> Typer<'i> {
         )
     }
 
+    /// rigor-rs#863 — the block-bearing twin of [`Self::union_element_read`].
+    /// A literal block does not defeat a union element read: `first { }` /
+    /// `last { }` / `at(i) { }` / `min { }` ignore the block (no block overload
+    /// in RBS), `fetch(k) { ... }` takes the block overload `-> Elem | T` and
+    /// joins the block's tail type, and `sample(random:) { }` keeps its
+    /// optional keyword call. A block-pass (`&blk`) or a block with a
+    /// block-level jump declines to the pre-existing block cascade.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn union_block_element_read(
+        &self,
+        ast: &LoweredAst,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        recv_ty: TypeId,
+        block_body: &[NodeId],
+        block_span: Option<rigor_parse::Span>,
+        block_params: &[(String, BlockParamKind)],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !matches!(interner.get(recv_ty), Type::Union(_)) {
+            return None;
+        }
+        let span = block_span?;
+        let (pos_args, kw_tail) = if args_plain_positional && !args_static_kwhash_tail {
+            (args, false)
+        } else if args_static_kwhash_tail {
+            (&args[..args.len().saturating_sub(1)], true)
+        } else {
+            return None;
+        };
+        if kw_tail && method != "sample" {
+            return None;
+        }
+        // ShapeDispatch declines a block-bearing call (ADR-78 WD1), so the
+        // member keeps its erased `dispatch_one` answer: `first { }` reads the
+        // full element envelope, not each Tuple's first slot.
+        let base =
+            self.union_element_read(ast, method, pos_args, recv_ty, false, env, interner)?;
+        if method != "fetch" || pos_args.len() != 1 {
+            return Some(base);
+        }
+        if !self.block_level_jumps(ast, span).is_empty() {
+            return None;
+        }
+        let tail_offset = block_body
+            .last()
+            .map(|&t| ast.get(t).span().0)
+            .unwrap_or(0);
+        let benv = self.block_entry_env(
+            ast,
+            block_body,
+            tail_offset,
+            block_params,
+            recv_ty,
+            env,
+            interner,
+        );
+        let tail = match block_body.last() {
+            Some(&tail) => self.stmt_value_type(ast, tail, &benv, interner),
+            None => interner.intern(Type::Constant(Scalar::Nil)),
+        };
+        Some(self.union_members(vec![base, tail], interner))
+    }
+
     /// The block-overload dispatch shared by the plain and `&.` paths of
     /// [`Self::type_block_call`]: the receiver class's `block_required` RBS
     /// return plus the rigor-rs#140 exactly-once/break-arm adjustment, then

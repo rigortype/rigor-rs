@@ -923,6 +923,23 @@ impl<'i> Typer<'i> {
                         .flatten();
                     let arg_refs: Option<Vec<&str>> =
                         arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    if !safe_nav {
+                        if let Some(ty) = self.union_block_element_read(
+                            ast,
+                            &method,
+                            &args,
+                            args_plain_positional,
+                            args_static_kwhash_tail,
+                            recv_ty,
+                            &block_body,
+                            block_span,
+                            &block_params,
+                            env,
+                            interner,
+                        ) {
+                            return self.attribute_write_value(ast, id, ty, env, interner);
+                        }
+                    }
                     if let Some(ty) = self.type_explicit_self_call(
                         ast,
                         r,
@@ -1729,6 +1746,48 @@ impl<'i> Typer<'i> {
             return None;
         };
         let members = members.clone();
+        // Reference `ConstantFolding` (`numeric_set_of` -> `try_fold_binary_set`)
+        // runs ahead of RbsDispatch for a receiver union whose EVERY member is a
+        // `Constant`. An Integer-only union therefore folds the bit reference
+        // (`1 | 2` at index 0 is `0 | 1`) instead of joining each member's RBS
+        // `Integer#[] -> Integer`. A union holding any non-Constant member skips
+        // the fold and keeps the memberwise RBS envelope (`[1] | 2` reads
+        // `1 | Integer`), as the oracle measures. A declined fold (non-scalar
+        // argument, or a receiver/argument pair the Ruby call would raise on)
+        // falls through to the member envelope below.
+        if members.iter().all(|&m| {
+            matches!(
+                interner.get(m),
+                Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
+            )
+        }) && let Some(arg_scalars) = self.pin_arg_scalars(ast, &[arg], env, interner)
+        {
+            let mut folded_parts = Vec::with_capacity(members.len());
+            let mut folded_all = true;
+            for &m in &members {
+                let Type::Constant(scalar) = interner.get(m).clone() else {
+                    folded_all = false;
+                    break;
+                };
+                match crate::folding::fold_outcome(&scalar, "[]", &arg_scalars) {
+                    crate::folding::FoldOutcome::Value(folded) => {
+                        folded_parts.push(interner.intern(Type::Constant(folded)));
+                    }
+                    crate::folding::FoldOutcome::Widened(class) => {
+                        folded_parts.push(self.nominal_or_untyped(class, interner));
+                    }
+                    crate::folding::FoldOutcome::Tuple(_)
+                    | crate::folding::FoldOutcome::Unrepresentable
+                    | crate::folding::FoldOutcome::Declined => {
+                        folded_all = false;
+                        break;
+                    }
+                }
+            }
+            if folded_all && !folded_parts.is_empty() {
+                return Some(self.union_members(folded_parts, interner));
+            }
+        }
         if members
             .iter()
             .any(|&m| self.index_read_arrayish_member(m, interner))
@@ -2104,6 +2163,7 @@ impl<'i> Typer<'i> {
         method: &str,
         args: &[NodeId],
         ty: TypeId,
+        allow_shape_read: bool,
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
@@ -2143,7 +2203,10 @@ impl<'i> Typer<'i> {
         // index is `Constant[nil]`). A member that declines leaves the union
         // read to the projection (`Array#dig` / `Hash#dig` answer `untyped`),
         // which makes the whole read `Dynamic` — decline as before.
-        if method == "dig" && self.shape_key_read("dig", args, ast, env, interner) {
+        if allow_shape_read
+            && method == "dig"
+            && self.shape_key_read("dig", args, ast, env, interner)
+        {
             let mut parts = Vec::with_capacity(members.len());
             for &m in &members {
                 parts.push(self.shape_member_read("dig", args, m, ast, env, interner)?);
@@ -2171,7 +2234,8 @@ impl<'i> Typer<'i> {
         }
         // Upstream #3328: on a literal key read each shape member answers
         // for itself first; the erased projection is the fallback.
-        let shape_read = self.shape_key_read(method, args, ast, env, interner);
+        let shape_read =
+            allow_shape_read && self.shape_key_read(method, args, ast, env, interner);
         let mut parts = Vec::with_capacity(members.len() + 1);
         for &m in &members {
             if shape_read {
@@ -2310,6 +2374,20 @@ impl<'i> Typer<'i> {
                 } else {
                     rigor_types::Algebra::union(interner, &values)
                 })
+            }
+            // The reference dispatches `Integer#[]` on ANY Integer member, not
+            // only a scalar literal: `[1] | ARGV.size` reads `1 | Integer`, and
+            // a project-`sig/` `Integer | Array[String]` reads
+            // `Integer | String`.
+            Type::Nominal { class, .. }
+                if method == "[]"
+                    && (self.index.class_name_for_id(*class) == Some("Integer")
+                        || self.source.class_name_for_id(*class) == Some("Integer")) =>
+            {
+                Some(self.nominal_or_untyped("Integer", interner))
+            }
+            Type::IntegerRange { .. } if method == "[]" => {
+                Some(self.nominal_or_untyped("Integer", interner))
             }
             Type::Nominal { class, args } => {
                 let name = self

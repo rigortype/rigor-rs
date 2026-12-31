@@ -1014,9 +1014,20 @@ impl<'i> Typer<'i> {
         // `max`): the same `dispatch_union` erasure answers the element /
         // value envelope. A splat, keyword or forwarded argument hides the
         // arity that selects the overload, so only plain positionals reach
-        // it; block calls never get here (`type_block_call`).
-        if args_plain_positional {
-            if let Some(ty) = self.union_element_read(ast, method, args, recv_ty, env, interner) {
+        // it; the one keyword-bearing member is `Array#sample`'s optional
+        // `random:` (a static keyword tail with zero positionals). Block
+        // calls never get here (`union_block_element_read` owns them).
+        let union_pos_args = if args_plain_positional && !args_static_kwhash_tail {
+            Some(args)
+        } else if args_static_kwhash_tail && method == "sample" {
+            Some(&args[..args.len().saturating_sub(1)])
+        } else {
+            None
+        };
+        if let Some(pos_args) = union_pos_args {
+            if let Some(ty) =
+                self.union_element_read(ast, method, pos_args, recv_ty, true, env, interner)
+            {
                 return ty;
             }
         }
@@ -1209,14 +1220,17 @@ impl<'i> Typer<'i> {
                 if self.index.is_qualified_project_sig_class(class_name)
                     && self.index.project_sig_chain_ok(class_name)
                 {
-                    let arg_count = (args_plain_positional && !args_static_kwhash_tail)
-                        .then_some(args.len());
+                    let (pos_args, arg_count) = Self::project_sig_call_args(
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                    );
                     if let Some(ty) = self.project_sig_singleton_answer(
                         class_name,
                         method,
                         arg_count,
                         ast,
-                        args,
+                        pos_args,
                         env,
                         interner,
                     ) {
@@ -1809,6 +1823,32 @@ impl<'i> Typer<'i> {
                     }
                     return interner.untyped();
                 }
+                // rigor-rs#863 — a non-union generic `Hash[K, V]` receiver
+                // reads its RBS type arguments on the single-receiver path:
+                // `{k => 1}.values` is `Array[1]`, `.keys` `Array[String]`,
+                // `[]` / `fetch` `V`, `to_a` `Array[[K, V]]`. The flat return
+                // slot erased them to a bare head, so reuse the block-free
+                // overload selector/translator (it binds the receiver's class
+                // type parameters). A receiver with no type arguments keeps the
+                // existing flat answer.
+                if class_name == "Hash"
+                    && matches!(interner.get(recv_ty), Type::Nominal { args, .. } if args.len() == 2)
+                {
+                    if let Some(ty) = self.block_free_overload_return(
+                        class_name,
+                        recv_ty,
+                        method,
+                        ast,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        args_unknown_correspondence,
+                        env,
+                        interner,
+                    ) {
+                        return ty;
+                    }
+                }
                 // #521 in the GENERIC dispatch (issue #118). The flat return
                 // slot answers a BARE `Nominal[C]`; the reference answers what
                 // the surviving overloads actually join to. When those differ —
@@ -2064,10 +2104,12 @@ impl<'i> Typer<'i> {
                 } else if let Some(ty) = self.project_sig_union_instance_return(
                     &src_name,
                     method,
-                    args.len(),
+                    ast,
+                    args,
                     args_plain_positional,
                     args_static_kwhash_tail,
                     args_unknown_correspondence,
+                    env,
                     interner,
                 ) {
                     return ty;
@@ -3255,6 +3297,26 @@ impl<'i> Typer<'i> {
         Some(class_name)
     }
 
+    /// The positional slice and count a project-`sig/` overload selection
+    /// reads: all args for a plain positional call, all but the trailing
+    /// static keyword hash for a keyword call (`Widget.with_kw(x: 1)` still
+    /// selects the one overload and keeps its union return), and `None` for a
+    /// splat/forwarded argument whose positional correspondence is unknown.
+    fn project_sig_call_args<'a>(
+        args: &'a [NodeId],
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+    ) -> (&'a [NodeId], Option<usize>) {
+        if args_plain_positional && !args_static_kwhash_tail {
+            (args, Some(args.len()))
+        } else if args_static_kwhash_tail {
+            let n = args.len().saturating_sub(1);
+            (&args[..n], Some(n))
+        } else {
+            (args, None)
+        }
+    }
+
     /// rigor-rs#450: the project-`sig/` return of a `Const.method` singleton
     /// call whose receiver constant names a class or module the PROJECT
     /// declares — the singleton twin of tier 4b's project-sig arm, in the
@@ -3304,14 +3366,14 @@ impl<'i> Typer<'i> {
         if self.refined_class_object_method(ast, site, &qualified, method, false) {
             return None;
         }
-        let arg_count = (args_plain_positional && !args_static_kwhash_tail)
-            .then_some(args.len());
+        let (pos_args, arg_count) =
+            Self::project_sig_call_args(args, args_plain_positional, args_static_kwhash_tail);
         self.project_sig_singleton_answer(
             &qualified,
             method,
             arg_count,
             ast,
-            args,
+            pos_args,
             env,
             interner,
         )
@@ -3366,36 +3428,66 @@ impl<'i> Typer<'i> {
         }
     }
 
-    /// A project-`sig/` instance method whose one admitting overload returns a
-    /// union (`def k: () -> (Integer | String)`): the flat return slot drops a
-    /// union to `None`, and the concrete-return selector keeps only its
-    /// truthiness marker. Translate the retained return shape so a local bound
-    /// from the call carries the union the reference sees — the exhaustive
-    /// `case`/`when` subject needs both members to drop its `nil` arm
-    /// (issue #1412). Gated like the generic return arm and restricted to
-    /// `Union` shapes without type variables.
+    /// A project-`sig/` instance method whose selected overload returns a
+    /// union (`def k: () -> (Integer | String)`) or a nilable union
+    /// (`Optional(Union)`): the flat return slot drops a union to `None`, and
+    /// the concrete-return selector keeps only its truthiness marker. Select
+    /// the call-shape-admitting overload through the same
+    /// `select_overloads_for_shape` the singleton arm uses (so a keyword call
+    /// counts its positional slice, a required keyword does not defeat the
+    /// no-argument call, and two compatible no-arg overloads answer the first),
+    /// then translate the retained return shape so a local bound from the call
+    /// carries the union the reference sees — the exhaustive `case`/`when`
+    /// subject needs both members to drop its `nil` arm (issue #1412). Gated
+    /// like the generic return arm and restricted to union / optional-union
+    /// shapes without type variables.
     #[allow(clippy::too_many_arguments)]
     fn project_sig_union_instance_return(
         &self,
         class_name: &str,
         method: &str,
-        argc: usize,
+        ast: &LoweredAst,
+        args: &[NodeId],
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
         args_unknown_correspondence: bool,
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        let ov = self.project_sig_single_admitting_overload(
+        if !self.project_sig_instance_shape_gated(
             class_name,
             method,
-            argc,
             args_plain_positional,
             args_static_kwhash_tail,
             args_unknown_correspondence,
+        ) {
+            return None;
+        }
+        let (pos_args, arg_count) =
+            Self::project_sig_call_args(args, args_plain_positional, args_static_kwhash_tail);
+        let argc = arg_count?;
+        let arg_classes = self.rbs_arg_classes(ast, pos_args, env, interner);
+        let arg_shapes = self.rbs_arg_shapes(ast, pos_args, env, interner);
+        let arg_refs: Option<Vec<&str>> =
+            arg_classes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+        let selected = self.index.select_instance_overloads_for_call(
+            class_name,
+            method,
+            Some(argc),
+            false,
+            arg_refs.as_deref(),
+            arg_shapes.as_deref(),
         )?;
-        if !matches!(ov.return_shape, RbsConstantShape::Union(_))
-            || const_shape_has_variable(&ov.return_shape)
-        {
+        let [ov] = selected.as_slice() else {
+            return None;
+        };
+        let is_union = matches!(&ov.return_shape, RbsConstantShape::Union(_));
+        let is_optional_union = matches!(
+            &ov.return_shape,
+            RbsConstantShape::Optional(inner)
+                if matches!(inner.as_ref(), RbsConstantShape::Union(_))
+        );
+        if !(is_union || is_optional_union) || const_shape_has_variable(&ov.return_shape) {
             return None;
         }
         let ty = self.intern_method_return_shape(&ov.return_shape, interner, &[], class_name, false);
@@ -3403,6 +3495,28 @@ impl<'i> Typer<'i> {
             self.note_optimistic_call();
         }
         ty
+    }
+
+    /// The positional-correspondence gate for a project-`sig/` instance return
+    /// whose retained shape carries a union / optional union: plain positional
+    /// or a static keyword tail (positional count excludes the keyword hash),
+    /// never a splat / forwarded argument; the method must be the project-sig
+    /// class's own declaration and not a Ruby `def` in the file.
+    fn project_sig_instance_shape_gated(
+        &self,
+        class_name: &str,
+        method: &str,
+        args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+    ) -> bool {
+        (args_plain_positional || args_static_kwhash_tail)
+            && !args_unknown_correspondence
+            && self.index.is_qualified_project_sig_class(class_name)
+            && self.index.instance_declared_own(class_name, method)
+            && !self
+                .source
+                .project_declares_method(self.file_key, class_name, method)
     }
 
     /// The implicit-self twin of [`Self::project_sig_union_instance_return`]:
@@ -5332,11 +5446,12 @@ impl crate::Typer<'_> {
     }
 
     /// Translate one block-free overload's retained return shape with the
-    /// receiver's class type parameters bound to its descriptor arguments.
-    /// A method-level type parameter stays unbound (decline), an unbound
-    /// class parameter erases to `Dynamic[top]`, and `self` follows the
-    /// reference's `SelfSubstitute` (the receiver's projected nominal, bare
-    /// when the call is a mutator).
+    /// receiver's class type parameters bound to its descriptor arguments and
+    /// its method-level type parameters bound from the call's argument shapes
+    /// (`fetch(k, default)`'s `[X] (K, X) -> (V | X)`). An unbound method
+    /// parameter declines, an unbound class parameter erases to
+    /// `Dynamic[top]`, and `self` follows the reference's `SelfSubstitute`
+    /// (the receiver's projected nominal, bare when the call is a mutator).
     #[allow(clippy::too_many_arguments)]
     fn translate_block_free_return(
         &self,
@@ -5347,6 +5462,7 @@ impl crate::Typer<'_> {
         method: &str,
         params: &[&'static str],
         receiver_args: &[TypeId],
+        method_vars: &[(&'static str, RbsConstantShape)],
         interner: &mut Interner,
         depth: usize,
     ) -> Option<TypeId> {
@@ -5371,6 +5487,7 @@ impl crate::Typer<'_> {
                             method,
                             params,
                             receiver_args,
+                            method_vars,
                             interner,
                             depth + 1,
                         )
@@ -5380,7 +5497,8 @@ impl crate::Typer<'_> {
             }
             RetainedParamType::Variable(name) => {
                 if ov.type_param_names.contains(name) {
-                    return None;
+                    let (_, bound) = method_vars.iter().find(|(n, _)| *n == *name)?;
+                    return self.intern_const_shape(bound, interner);
                 }
                 Some(
                     params
@@ -5402,6 +5520,7 @@ impl crate::Typer<'_> {
                     method,
                     params,
                     receiver_args,
+                    method_vars,
                     interner,
                     depth + 1,
                 )?;
@@ -5420,6 +5539,7 @@ impl crate::Typer<'_> {
                             method,
                             params,
                             receiver_args,
+                            method_vars,
                             interner,
                             depth + 1,
                         )
@@ -5439,6 +5559,7 @@ impl crate::Typer<'_> {
                             method,
                             params,
                             receiver_args,
+                            method_vars,
                             interner,
                             depth + 1,
                         )
@@ -5526,7 +5647,19 @@ impl crate::Typer<'_> {
         }
         let mut arg_classes: Vec<String> = Vec::with_capacity(args.len());
         for &a in args {
-            let arg_ty = self.type_of(ast, a, env, interner);
+            let mut arg_ty = self.type_of(ast, a, env, interner);
+            loop {
+                match interner.get(arg_ty) {
+                    // A refinement/difference (e.g. `ARGV[0]`'s optimistic
+                    // nil-free String) and a Dynamic static facet dispatch by
+                    // their base/class, the same way `dispatch_class_name`
+                    // reads the receiver.
+                    Type::Refined { base, .. }
+                    | Type::Difference { base, .. }
+                    | Type::Dynamic(base) => arg_ty = *base,
+                    _ => break,
+                }
+            }
             let class = match interner.get(arg_ty) {
                 Type::Constant(s) => folding::scalar_class(s).to_string(),
                 Type::Nominal { class, args } if args.is_empty() => self
@@ -5597,6 +5730,39 @@ impl crate::Typer<'_> {
         let params: &[&'static str] =
             self.index.class_type_param_names(class_name).unwrap_or(&[]);
         let receiver_args = self.dispatch_receiver_args(interner, recv_ty);
+        let mut method_vars: Vec<(&'static str, RbsConstantShape)> = Vec::new();
+        if !first.type_param_names.is_empty()
+            && class_name == "Hash"
+            && !receiver_args.is_empty()
+            && self.arg_binding_permitted(class_name, method, DefKind::Instance)
+        {
+            let arg_shapes: Vec<RbsConstantShape> = args
+                .iter()
+                .map(|&a| {
+                    let ty = self.type_of(ast, a, env, interner);
+                    self.rbs_shape_for_type(ty, interner)
+                })
+                .collect();
+            for (param, shape) in first
+                .required_positionals
+                .iter()
+                .chain(first.optional_positionals.iter())
+                .zip(arg_shapes.iter())
+            {
+                if let RetainedParamType::Variable(name) = param {
+                    if first.type_param_names.contains(name) {
+                        if let Some(entry) =
+                            method_vars.iter_mut().find(|(n, _)| *n == *name)
+                        {
+                            entry.1 =
+                                RbsConstantShape::union_of([entry.1.clone(), shape.clone()]);
+                        } else {
+                            method_vars.push((*name, shape.clone()));
+                        }
+                    }
+                }
+            }
+        }
         let ty = self.translate_block_free_return(
             &first.return_type,
             first,
@@ -5605,6 +5771,7 @@ impl crate::Typer<'_> {
             method,
             params,
             &receiver_args,
+            &method_vars,
             interner,
             0,
         )?;
