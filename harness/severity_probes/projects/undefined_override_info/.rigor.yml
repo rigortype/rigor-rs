@@ -1,0 +1,2 @@
+severity_overrides:
+  call.undefined-method: info

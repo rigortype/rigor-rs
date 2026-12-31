@@ -8,10 +8,16 @@ Usage:
   harness/probe.py --dir PROJ -- ARGS...        # raw mode: any subcommand
 
 Snippet mode writes each source to `a.rb` in a fresh directory per engine, runs
-`check --format json a.rb`, and compares the full diagnostic tuples
+`check --format json [--check-arg ...] a.rb`, and compares the full diagnostic tuples
 (rule, line, column, severity, message) plus the exit code. With `--dir`, each probe
 directory starts as a copy of PROJ, which is how to probe project `sig/` and
 `.rigor.yml` behaviour that the fixture harness and the sweep cannot see.
+
+`--check-arg=ARG` (repeatable, snippet mode only) inserts `ARG` into both engines'
+`check` argv before `a.rb`, so `--fail-on=warning` / `--fail-on=info` exit-code rows
+can be compared (use the `=` form: `--check-arg=--fail-on=warning`). It is not
+available in raw mode: `check --format json` prints an object on the reference and a
+bare array on the port, so raw mode cannot compare it.
 
 Raw mode copies PROJ into a fresh directory per engine, runs `rigor ARGS` there
 on both engines, and compares stdout, stderr and the exit code byte for byte.
@@ -101,7 +107,7 @@ def fmt(rows):
     return "; ".join(f"{r}@{l}:{c} [{s}] {m}" for r, l, c, s, m in rows)
 
 
-def probe_snippet(rs, label, src, root, base):
+def probe_snippet(rs, label, src, root, base, check_args):
     results = {}
     for eng in ("ref", "port"):
         d = os.path.join(root, eng)
@@ -111,7 +117,7 @@ def probe_snippet(rs, label, src, root, base):
             os.makedirs(d)
         with open(os.path.join(d, "a.rb"), "w") as f:
             f.write(src if src.endswith("\n") else src + "\n")
-        args = ["check", "--format", "json", "a.rb"]
+        args = ["check", "--format", "json", *check_args, "a.rb"]
         cmd = ref_cmd(args) if eng == "ref" else [rs] + args
         code, out, err = run(cmd, d)
         results[eng] = (code, diagnostics(out), err)
@@ -176,6 +182,10 @@ def main():
                     help="Ruby file to probe (repeatable)")
     ap.add_argument("--dir", help="project directory copied into each probe directory "
                     "(with -e/-f: the snippet runs inside it; with -- ARGS: raw mode)")
+    ap.add_argument("--check-arg", dest="check_args", action="append", default=[],
+                    metavar="ARG",
+                    help="snippet mode: insert ARG into both engines' `check` argv "
+                         "before a.rb (repeatable; use --check-arg=--fail-on=warning)")
     ap.add_argument("--ignore-stderr", action="store_true",
                     help="raw mode: compare exit code and stdout only")
     ap.add_argument("--keep", action="store_true",
@@ -190,6 +200,8 @@ def main():
         ap.error("rigor arguments after -- are raw mode; drop -e/-f to use them")
     if not snippet_mode and not (ns.dir and raw_args):
         ap.error("nothing to probe: give -e/-f, or --dir PROJ -- ARGS")
+    if ns.check_args and not snippet_mode:
+        ap.error("--check-arg is snippet mode only (with -e/-f)")
 
     with contextlib.redirect_stdout(sys.stderr):
         rs = fp_audit.resolve_rs()
@@ -208,7 +220,8 @@ def main():
                     probes.append((os.path.basename(path), f.read()))
             for i, (label, src) in enumerate(probes):
                 outcomes.append(probe_snippet(rs, label, src, os.path.join(root, f"{i + 1:03d}"),
-                                              os.path.abspath(ns.dir) if ns.dir else None))
+                                              os.path.abspath(ns.dir) if ns.dir else None,
+                                              ns.check_args))
     finally:
         if ns.keep:
             print(f"probe dirs: {root}", file=sys.stderr)

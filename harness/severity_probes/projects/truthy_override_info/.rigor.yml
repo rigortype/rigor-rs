@@ -1,0 +1,2 @@
+severity_overrides:
+  flow.always-truthy-condition: info
