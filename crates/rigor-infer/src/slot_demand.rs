@@ -116,10 +116,10 @@ pub fn of_block(parameters_node: Option<&BlockParametersNode<'_>>, strict: bool)
         None => false,
     };
     Demand {
-        required: params.requireds().iter().count(),
-        optional: params.optionals().iter().count(),
+        required: params.requireds().len(),
+        optional: params.optionals().len(),
         rest: rest_declared,
-        post: params.posts().iter().count(),
+        post: params.posts().len(),
         keywords: keywords_of(&params),
     }
 }
@@ -179,7 +179,7 @@ fn keywords_of(params: &rigor_parse::ruby_prism::ParametersNode<'_>) -> KeywordD
         return KeywordDemand::Forbidden;
     }
 
-    if params.keywords().iter().count() == 0 && keyword_rest.is_none() {
+    if params.keywords().is_empty() && keyword_rest.is_none() {
         KeywordDemand::None
     } else {
         KeywordDemand::Declared

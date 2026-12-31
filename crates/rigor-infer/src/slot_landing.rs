@@ -223,7 +223,7 @@ pub fn range(
 /// nor that supply.
 pub fn auto_splat(required: usize, optional: usize, rest: bool, post: usize) -> bool {
     let mandatory = required + post;
-    if !(mandatory > 0 || optional > 1) {
+    if mandatory == 0 && optional <= 1 {
         return false;
     }
 
@@ -302,6 +302,8 @@ fn slot_index(
     Some(post_start + (offset - optional))
 }
 
+// The Ruby source carries the same `Metrics/ParameterLists` disable here.
+#[allow(clippy::too_many_arguments)]
 fn range_slot(
     slot: usize,
     min: usize,

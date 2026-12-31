@@ -284,7 +284,12 @@ fn block_source(kind: &str, list: Option<&str>, body: &str) -> String {
 // ---------------------------------------------------------------------------
 
 type Demand4 = (usize, usize, bool, usize);
-type Spelled = (Vec<(Vec<usize>, bool)>, Option<Vec<usize>>);
+
+#[derive(Debug, PartialEq)]
+struct Spelled {
+    slots: Vec<(Vec<usize>, bool)>,
+    rest: Option<Vec<usize>>,
+}
 
 fn demand4(json: &Json) -> Demand4 {
     let values = json.arr();
@@ -488,7 +493,7 @@ fn spelled_bounded(answer: Option<RangeLanding>) -> Result<Option<Spelled>, Stri
             return Err("endless rest in a bounded range".to_string());
         }
     };
-    Ok(Some((slots, rest)))
+    Ok(Some(Spelled { slots, rest }))
 }
 
 fn decode_spelled(json: &Json) -> Result<Option<Spelled>, String> {
@@ -511,7 +516,7 @@ fn decode_spelled(json: &Json) -> Result<Option<Spelled>, String> {
     } else {
         Some(values[1].arr().iter().map(|value| value.i64() as usize).collect())
     };
-    Ok(Some((slots, rest)))
+    Ok(Some(Spelled { slots, rest }))
 }
 
 #[derive(Debug, PartialEq)]
@@ -543,12 +548,22 @@ fn decode_observed(json: &Json) -> Option<Observed> {
     Some(Observed { slots, rest })
 }
 
+#[derive(Debug, PartialEq)]
+struct UnboundedSlot {
+    seen: Vec<usize>,
+    missing: bool,
+    endless: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct UnboundedAnswer {
+    slots: Vec<UnboundedSlot>,
+    rest: Option<(Vec<usize>, bool)>,
+}
+
 /// The v0.5.1 `Range.unbounded_answer` helper: an unbounded answer's indices
 /// cut to the near horizon, with whether each is endless.
-fn unbounded_answer(
-    answer: &RangeLanding,
-    near: Option<&Observed>,
-) -> (Vec<(Vec<usize>, bool, bool)>, Option<(Vec<usize>, bool)>) {
+fn unbounded_answer(answer: &RangeLanding, near: Option<&Observed>) -> UnboundedAnswer {
     let near_slots = near.map_or(&[][..], |observed| observed.slots.as_slice());
     let slots = answer
         .slots
@@ -568,7 +583,7 @@ fn unbounded_answer(
                     (range.clone().take(near_len).collect(), true)
                 }
             };
-            (seen, *missing, endless)
+            UnboundedSlot { seen, missing: *missing, endless }
         })
         .collect();
     let near_rest_len = near.and_then(|observed| observed.rest.as_ref()).map_or(0, Vec::len);
@@ -576,29 +591,30 @@ fn unbounded_answer(
         RestRange::Bounded(range) => (range.clone().take(near_rest_len).collect(), false),
         RestRange::Endless(range) => (range.clone().take(near_rest_len).collect(), true),
     });
-    (slots, rest)
+    UnboundedAnswer { slots, rest }
 }
 
 /// The v0.5.1 `Range.unbounded_observation` helper: whether each near slot
 /// or rest grew by the far horizon.
-fn unbounded_observation(
-    near: &Observed,
-    far: &Observed,
-) -> (Vec<(Vec<usize>, bool, bool)>, Option<(Vec<usize>, bool)>) {
+fn unbounded_observation(near: &Observed, far: &Observed) -> UnboundedAnswer {
     let slots = near
         .slots
         .iter()
         .enumerate()
         .map(|(slot, (seen, missing))| {
             let far_len = far.slots.get(slot).map_or(0, |(seen, _)| seen.len());
-            (seen.clone(), *missing, far_len > seen.len())
+            UnboundedSlot {
+                seen: seen.clone(),
+                missing: *missing,
+                endless: far_len > seen.len(),
+            }
         })
         .collect();
     let rest = near.rest.as_ref().map(|seen| {
         let far_len = far.rest.as_ref().map_or(0, Vec::len);
         (seen.clone(), far_len > seen.len())
     });
-    (slots, rest)
+    UnboundedAnswer { slots, rest }
 }
 
 fn dimension_for(kind: &str) -> &'static str {
@@ -1104,8 +1120,8 @@ fn auto_splat_rules() {
     assert!(!auto_splat(0, 0, false, 1));
     assert!(auto_splat(1, 0, false, 1));
     // Lambdas never spread; `|a,|` does not count as a rest for one.
-    assert_eq!(project_source("proc { |a,| a }", false).rest, true);
-    assert_eq!(project_source("lambda { |a,| a }", true).rest, false);
+    assert!(project_source("proc { |a,| a }", false).rest);
+    assert!(!project_source("lambda { |a,| a }", true).rest);
 }
 
 #[test]
