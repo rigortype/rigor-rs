@@ -354,9 +354,11 @@ populated reference submodule), and locally before ready on a harness change; it
 is not a CI job (a live two-engine probe needs both the reference and the built
 binary). The pin's one expected-gap row is `17_unreachable_clause_info.rb`
 (`flow.unreachable-clause` has no port emitter; the reference fires it at `info`
-under `balanced`). Rows 02–04, 06 and 16 are the `suppression.unused` gate for
+under `balanced`). Rows 02–04 and 16 are the `suppression.unused` gate for
 the v0.5.1 pin: they match silently at the pin and must match once the rule
-lands.
+lands. Row 06 is the pin-flip row: at the pin both engines emit
+`suppression.unknown-rule@1:7 [warning]` (the token matches no known rule
+there), and at v0.5.1 the token becomes known so the row must match silent.
 
 ## Module splits
 
