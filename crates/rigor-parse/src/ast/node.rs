@@ -1170,6 +1170,11 @@ pub enum RefineOnlyKind {
         param_defaults: Vec<NodeId>,
         locals: Vec<String>,
     },
+    /// A keyword `undef` (`UndefNode`) recovered into the main tree. Only the
+    /// refine census reads it: `record_undef` records each literal symbol name
+    /// as a bodiless definer and marks the body incomplete when any name is
+    /// not a symbol literal.
+    Undef { names: Vec<String>, non_literal: bool },
 }
 
 /// The context boundary a [`RefineOnlyKind::Scope`] node carries.

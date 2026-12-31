@@ -22,7 +22,8 @@ use super::{
     literal_truthiness, unconditional_exit,
     meta_new_write_name, param_shape_of, plain_positional_params,
     span_of, Compound, ConstName, ConstPathChain, JumpKind, Node,
-    NodeId, ParamShape, Recovered, RescueClause, ScopeMarks, Span, StatementsKind,
+    NodeId, ParamShape, Recovered, RefineOnlyKind, RescueClause, ScopeMarks, Span,
+    StatementsKind,
 };
 
 /// What a family method of [`Builder::lower_node`] returns for a node that is
@@ -381,11 +382,29 @@ impl<'src> Builder<'src> {
         // each into the arena, linked under a `Statements` carrier (Dynamic-typed;
         // purely a reachability handle). This also keeps a CALL inside such a
         // wrapper reachable for the existing call rules — a strict improvement.
+        let undef = node.as_undef_node().map(|undef| {
+            let mut names = Vec::new();
+            let mut non_literal = false;
+            for name in undef.names().iter() {
+                if name.as_symbol_node().is_some() {
+                    match super::literal_symbol_or_string_name(&name) {
+                        Some(lit) => names.push(lit),
+                        None => non_literal = true,
+                    }
+                } else {
+                    non_literal = true;
+                }
+            }
+            RefineOnlyKind::Undef { names, non_literal }
+        });
         let recovered = collect_recoverable_children(node, self.recovery_marks());
-        if recovered.is_empty() {
+        if recovered.is_empty() && undef.is_none() {
             return self.push(Node::Other { span, jump: None });
         }
-        let body: Vec<NodeId> = self.lower_recovered(recovered);
+        let mut body: Vec<NodeId> = self.lower_recovered(recovered);
+        if let Some(kind) = undef {
+            body.push(self.push(Node::RefineOnly { kind, span }));
+        }
         let rescue_modifier = node.as_rescue_modifier_node();
         let id = self.push(Node::Statements { body, span, kind: StatementsKind::Recovered });
         if let Some(modifier) = rescue_modifier {
