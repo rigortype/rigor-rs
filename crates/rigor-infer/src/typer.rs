@@ -240,18 +240,12 @@ pub struct Typer<'i> {
     /// `(AST uid, first body statement, body length)`. The body's first
     /// `NodeId` is unique to its parent frame, so the key is O(1) and no
     /// per-closure body clone is made.
-    pub(crate) deferred_capture_last_writes: RefCell<
-        std::collections::HashMap<
-            (usize, Option<rigor_parse::NodeId>, usize),
-            std::rc::Rc<std::collections::HashMap<String, usize>>,
-        >,
-    >,
+    pub(crate) deferred_capture_last_writes: RefCell<DeferredCaptureLastWrites>,
     /// The enclosing frame nodes (`Program`, `Definition`, `ClassDef`,
     /// `ModuleDef`) of an AST, built once per file so the legacy
     /// `closure_entry` path finds its frame body in O(frames), not O(nodes)
     /// per closure.
-    pub(crate) deferred_frame_owners:
-        RefCell<Option<(usize, std::rc::Rc<Vec<(rigor_parse::Span, rigor_parse::NodeId)>>)>>,
+    pub(crate) deferred_frame_owners: RefCell<Option<DeferredFrameOwnersMemo>>,
 }
 
 type LexicalScopes = std::rc::Rc<Vec<(rigor_parse::Span, Vec<String>)>>;
@@ -268,6 +262,18 @@ pub(crate) type ClauseCensus = std::rc::Rc<(
 /// The memoized [`crate::flow_writes::sigilled_flow_writes`] table (see
 /// [`Typer::sigilled_writes`]).
 type SigilledWrites = std::rc::Rc<Vec<(rigor_parse::Span, String)>>;
+
+/// `DeferredCaptureWrites.LAST_WRITES` memo table (see
+/// [`Typer::deferred_capture_last_writes`]).
+type DeferredCaptureLastWrites = std::collections::HashMap<
+    (usize, Option<rigor_parse::NodeId>, usize),
+    std::rc::Rc<std::collections::HashMap<String, usize>>,
+>;
+
+/// The frame owners of one AST, keyed by AST uid (see
+/// [`Typer::deferred_frame_owners`]).
+type DeferredFrameOwnersMemo =
+    (usize, std::rc::Rc<Vec<(rigor_parse::Span, rigor_parse::NodeId)>>);
 
 /// One [`Typer::path_marks`] LRU entry: `(AST identity, replay root)` ->
 /// the shared `path_*` answers one DFS recorded for that root

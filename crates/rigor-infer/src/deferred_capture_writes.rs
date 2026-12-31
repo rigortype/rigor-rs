@@ -398,11 +398,11 @@ fn each_child(_ast: &LoweredAst, node: &Node, mut visit: impl FnMut(NodeId)) {
         | Node::VariableWrite { value, .. }
         | Node::InstanceVariableWrite { value, .. }
         | Node::ConstantWrite { value, .. } => visit(*value),
-        Node::UnmodeledWrite { ivar_write, .. } => {
-            if let Some(write) = ivar_write {
-                visit(write.value);
-            }
-        }
+        Node::UnmodeledWrite {
+            ivar_write: Some(write),
+            ..
+        } => visit(write.value),
+        Node::UnmodeledWrite { .. } => {}
         Node::MultiWrite {
             value, target_exprs, ..
         } => {
