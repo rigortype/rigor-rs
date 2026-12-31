@@ -194,6 +194,9 @@ struct CarrierSpans {
     /// The spans of the inert carriers that are a `yield`
     /// ([`LoweredAst::yield_spans`]).
     yields: Vec<(Span, Vec<String>)>,
+    /// Argument shapes of calls / `super` / `yield`, sorted by node id
+    /// ([`LoweredAst::hand_off`]).
+    hand_offs: Vec<super::HandOff>,
     /// The spans of `__FILE__` (`SourceFileNode`) leaves, which lower to
     /// `Node::Other` like the rest of the unowned long tail (rigor-rs#1311).
     source_files: Vec<Span>,
@@ -569,6 +572,16 @@ impl LoweredAst {
         &self.carrier_spans.yields
     }
 
+    /// The argument shape of the hand-off at `node` (a `Node::Call` or a
+    /// `super`/`yield` `Statements{Inert}` carrier), when it hands anything.
+    pub fn hand_off(&self, node: NodeId) -> Option<&super::HandOff> {
+        self.carrier_spans
+            .hand_offs
+            .binary_search_by_key(&node, |h| h.node)
+            .ok()
+            .map(|i| &self.carrier_spans.hand_offs[i])
+    }
+
     /// Whether `span` is exactly a bare-regexp condition's (`if /re/`,
     /// `MatchLastLineNode` / `InterpolatedMatchLastLineNode`): a match
     /// against `$_` that rebinds the frame's match globals.
@@ -816,6 +829,7 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         closure_depth: 0,
         scanned_inert_spans: Vec::new(),
         yield_spans: Vec::new(),
+        hand_offs: Vec::new(),
         blocked_spans: Vec::new(),
         discarded_spans: Vec::new(),
         blocked_iterative_spans: Vec::new(),
@@ -872,6 +886,11 @@ pub fn lower_with_key(result: &ParseResult<'_>, file_key: FileKey) -> LoweredAst
         inert: inert_spans,
         scanned_inert: builder.scanned_inert_spans,
         yields: builder.yield_spans,
+        hand_offs: {
+            let mut v = builder.hand_offs;
+            v.sort_unstable_by_key(|h| h.node);
+            v
+        },
         source_files: collect_source_file_spans(&root_prism),
         blocked: builder.blocked_spans,
         iterative_blocked: builder.blocked_iterative_spans,

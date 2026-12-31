@@ -1390,6 +1390,26 @@ pub(crate) fn argument_floor_writes(
     ast: &LoweredAst,
     source: &SourceIndex,
 ) -> Vec<(rigor_parse::Span, String)> {
+    argument_floor_writes_impl(ast, source, true)
+}
+
+/// The direct-local half of [`argument_floor_writes`]: only a local read
+/// handed as a positional argument, a splat, a keyword value or `**h`
+/// (`ast.hand_off`), plus a `tap`/`itself` receiver. A local nested in a
+/// literal argument (`blk.call([xs])`) is not passed to the callee's
+/// parameter slot, so the evaluator callee floor leaves it alone.
+pub(crate) fn direct_argument_floor_writes(
+    ast: &LoweredAst,
+    source: &SourceIndex,
+) -> Vec<(rigor_parse::Span, String)> {
+    argument_floor_writes_impl(ast, source, false)
+}
+
+fn argument_floor_writes_impl(
+    ast: &LoweredAst,
+    source: &SourceIndex,
+    nested: bool,
+) -> Vec<(rigor_parse::Span, String)> {
     use std::collections::HashMap;
     let mut out = Vec::new();
     // Which locals each local may hold: `y = <expr>` and the content
@@ -1462,7 +1482,7 @@ pub(crate) fn argument_floor_writes(
     let inside = |o: rigor_parse::Span, i: rigor_parse::Span| o.0 <= i.0 && i.1 <= o.1;
     // Built on the first call that can have an exempt position.
     let mut readonly: Option<ReadonlyPositions> = None;
-    for (_, n) in ast.iter() {
+    for (call_id, n) in ast.iter() {
         let Node::Call { receiver, method, args, span, .. } = n else {
             continue;
         };
@@ -1483,9 +1503,33 @@ pub(crate) fn argument_floor_writes(
             HashSet::new()
         };
         let mut passed = Vec::new();
-        for (i, &a) in args.iter().enumerate() {
-            if !exempt.contains(&i) {
-                passed_locals(ast, a, &mut passed);
+        if nested {
+            for (i, &a) in args.iter().enumerate() {
+                if !exempt.contains(&i) {
+                    passed_locals(ast, a, &mut passed);
+                }
+            }
+        } else {
+            let exempt_nodes: HashSet<NodeId> = exempt
+                .iter()
+                .filter_map(|&i| args.get(i).copied())
+                .collect();
+            if let Some(hand) = ast.hand_off(call_id) {
+                for arg in &hand.args {
+                    if exempt_nodes.contains(&arg.node) {
+                        continue;
+                    }
+                    if let Node::LocalVariableRead { name, .. } = ast.get(arg.node) {
+                        passed.push(name.clone());
+                    }
+                }
+            }
+            if method == "tap" || method == "itself" {
+                if let Some(r) = receiver {
+                    if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
+                        passed.push(name.clone());
+                    }
+                }
             }
         }
         // The transitive closure over `holds`.
@@ -1556,7 +1600,7 @@ pub(crate) fn argument_floor_writes(
 /// computed name. Also the receiver of a LITERAL `send` of a mutator, which
 /// the straight-line walk reads at the call but a `rescue` entry must be
 /// told about (`call_reads`).
-fn opaque_receiver_locals(ast: &LoweredAst, call: &Node) -> Vec<String> {
+pub(crate) fn opaque_receiver_locals(ast: &LoweredAst, call: &Node) -> Vec<String> {
     let Node::Call { receiver: Some(r), method, args, block_body, block_span, .. } = call else {
         return Vec::new();
     };
@@ -1695,6 +1739,44 @@ pub(crate) struct UnspelledMutation {
     kind: FloorKind,
 }
 
+/// The `yield` carriers whose yield runs as a STATEMENT
+/// (`OpaqueMutation.yielded` / `reset_ivars_past_unknown_code` skips
+/// `@in_operand`): `foo(yield o)`, `return yield(o)` and `yield(o) && bar`
+/// are operands; an assignment's value (`x = yield(f)`) is evaluated as a
+/// statement there.
+pub(crate) fn statement_yield_spans(
+    ast: &LoweredAst,
+) -> HashSet<rigor_parse::Span> {
+    let yields = ast.yield_spans();
+    if yields.is_empty() || yields.iter().all(|(_, l)| l.is_empty()) {
+        return HashSet::new();
+    }
+    let mut out: HashSet<rigor_parse::Span> =
+        yields.iter().map(|(span, _)| *span).collect();
+    for (_, parent) in ast.iter() {
+        for child in crate::evaluator::children_of(parent) {
+            let Node::Statements { span, kind: StatementsKind::Inert, .. } = ast.get(child)
+            else {
+                continue;
+            };
+            if !out.contains(span) {
+                continue;
+            }
+            let operand = match parent {
+                Node::Return { .. } | Node::Logical { .. } => true,
+                Node::Call { receiver, args, .. } => {
+                    *receiver == Some(child) || args.contains(&child)
+                }
+                _ => false,
+            };
+            if operand {
+                out.remove(span);
+            }
+        }
+    }
+    out
+}
+
 /// Upstream #3347 (v0.4.9) — the content mutations a call site does not
 /// spell as `local.<mutator>`, as an FP-safe over-approximation of
 /// `OpaqueMutation`, `ClauseWidening.content_entry` and the closure half of
@@ -1732,41 +1814,7 @@ pub(crate) struct UnspelledMutation {
 pub(crate) fn unspelled_mutation_writes(ast: &LoweredAst) -> Vec<UnspelledMutation> {
     let yields: std::collections::HashMap<rigor_parse::Span, &Vec<String>> =
         ast.yield_spans().iter().map(|(span, locals)| (*span, locals)).collect();
-    // A `yield` floors only as a STATEMENT (`reset_ivars_past_unknown_code`
-    // returns early `@in_operand`): `foo(yield o)`, `return yield(o)` and
-    // `yield(o) && bar` leave `o` alone. The parent says which; any other
-    // parent counts as a statement (the decline).
-    let statement_yields: HashSet<rigor_parse::Span> = if yields.values().all(|l| l.is_empty()) {
-        HashSet::new()
-    } else {
-        let mut out: HashSet<rigor_parse::Span> = yields.keys().copied().collect();
-        for (_, parent) in ast.iter() {
-            for child in crate::evaluator::children_of(parent) {
-                let Node::Statements { span, kind: StatementsKind::Inert, .. } = ast.get(child)
-                else {
-                    continue;
-                };
-                if !yields.contains_key(span) {
-                    continue;
-                }
-                // Only the positions probed against v0.4.9: a call's
-                // receiver or argument, a `return` value, an `&&` / `||`
-                // operand. An assignment's value is evaluated as a
-                // statement there (`x = yield(f)` floors `f`).
-                let operand = match parent {
-                    Node::Return { .. } | Node::Logical { .. } => true,
-                    Node::Call { receiver, args, .. } => {
-                        *receiver == Some(child) || args.contains(&child)
-                    }
-                    _ => false,
-                };
-                if operand {
-                    out.remove(span);
-                }
-            }
-        }
-        out
-    };
+    let statement_yields = statement_yield_spans(ast);
     let is_mutator =
         |method: &str| is_shape_mutator(method) || FLOOR_STORE_METHODS.contains(&method);
     let alias_links = toplevel_alias_links(ast);
@@ -3302,9 +3350,21 @@ impl<'a> ReadonlyPositions<'a> {
     /// the call passes; `None` when no call of it has any.
     fn def_readonly_params(&self, def_id: NodeId) -> Option<HashSet<usize>> {
         let ast = self.ast;
-        let Node::Definition { params: Some(names), span: dspan, .. } = ast.get(def_id) else {
+        let Node::Definition {
+            name: def_name,
+            params: Some(names),
+            body: def_body,
+            span: dspan,
+            ..
+        } = ast.get(def_id)
+        else {
             return None;
         };
+        let returned = def_name
+            .as_deref()
+            .filter(|name| crate::callee_returns::returns_counted(name))
+            .map(|_| crate::callee_returns::returned_local_names(ast, def_body))
+            .unwrap_or_default();
         // The def itself sits at the top level: no scope node encloses it.
         if self.def_scopes.strictly_covers(*dspan) {
             return None;
@@ -3386,7 +3446,7 @@ impl<'a> ReadonlyPositions<'a> {
         };
         let mut out = HashSet::new();
         for (i, p) in names.iter().enumerate() {
-            if rebound(p) {
+            if rebound(p) || returned.contains(p) {
                 continue;
             }
             if reads(p).into_iter().all(|id| read_only_receiver(id) || held_by_store(id, p)) {

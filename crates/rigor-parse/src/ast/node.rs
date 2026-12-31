@@ -71,6 +71,38 @@ pub struct RescueClause {
     pub span: Span,
 }
 
+/// What kind of node hands arguments to other code (`UnmodelledUse::HAND_OFFS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandOffKind {
+    Call,
+    Super,
+    Yield,
+}
+
+/// One bare-local candidate an argument hand-off passes: the lowered node of
+/// the expression (a `LocalVariableRead` when it is one) and whether the call
+/// copies what it holds (`*a` / `**h` build a new container).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandOffArg {
+    pub node: NodeId,
+    pub copied: bool,
+}
+
+/// The argument shape of a call / `super` / `yield`, keyed by the hand-off's
+/// own arena id (the `Node::Call` id or the `Statements{Inert}` carrier id).
+/// `UnmodelledUse.argument_floor` reads it; the generic AST otherwise flattens
+/// splats and keyword hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandOff {
+    pub node: NodeId,
+    pub kind: HandOffKind,
+    pub args: Vec<HandOffArg>,
+    /// The lowered `&expr` block-pass expression, when the hand-off has one.
+    pub block_pass: Option<NodeId>,
+    /// Byte offset the hand-off's span ends at (`read_ahead?`'s limit).
+    pub end_offset: usize,
+}
+
 /// One owned node. Mirrors a minimal Prism subset (ADR-0012); every variant
 /// carries the byte [`Span`] needed to key a diagnostic (ADR-0030).
 #[derive(Clone, Debug)]
@@ -262,7 +294,15 @@ pub enum Node {
     /// decode, fit only for name-shaped reads that cannot match it anyway.
     /// Value reads (typing, folding, hash-key identity) must use the bytes:
     /// the lossy text makes `"\xFF" == "\xFE"` (rigor-rs#280).
-    StringLit { value: String, broken: Option<Box<[u8]>>, span: Span },
+    StringLit {
+        value: String,
+        broken: Option<Box<[u8]>>,
+        /// Prism `StringNode#is_frozen`: `true` for a literal in a file with
+        /// `# frozen_string_literal: true` (or a chilled literal's opposite).
+        /// `FrozenLocal` reads this; a plain literal is not frozen.
+        frozen: bool,
+        span: Span,
+    },
     /// An interpolated string or heredoc (`"a#{x}b"`, `<<~SQL ... #{t} ... SQL`).
     /// Types as a `String` *instance* (a `Nominal { String }`): an interpolated
     /// string literal is always a `String` regardless of the interpolated

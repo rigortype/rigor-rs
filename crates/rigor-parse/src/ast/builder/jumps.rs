@@ -14,8 +14,8 @@ use crate::ruby_prism::Node as PrismNode;
 
 use super::{
     collect_defined_operand_children, collect_recoverable_children, constant_string,
-    is_unmodeled_write, meta_new_write_name, pattern_bound_locals, Builder, JumpKind, Node,
-    NodeId, ScopeMarks, Span, StatementsKind, UNMATCHED,
+    is_unmodeled_write, meta_new_write_name, pattern_bound_locals, span_of, Builder, HandOff,
+    HandOffArg, HandOffKind, JumpKind, Node, NodeId, ScopeMarks, Span, StatementsKind, UNMATCHED,
 };
 
 impl<'src> Builder<'src> {
@@ -267,6 +267,84 @@ impl<'src> Builder<'src> {
                     }
                 }
                 self.yield_spans.push((span, locals));
+            }
+            // `UnmodelledUse.argument_floor`'s hand-off shape for `super` and
+            // `yield`: the lowered bare-local argument reads, splat and
+            // keyword-splat marked copied, plus `super(&blk)`'s block-pass.
+            let hand_off_kind = if node.as_super_node().is_some() {
+                Some(HandOffKind::Super)
+            } else if node.as_yield_node().is_some() {
+                Some(HandOffKind::Yield)
+            } else {
+                None
+            };
+            if let Some(kind) = hand_off_kind {
+                let arguments = if let Some(s) = node.as_super_node() {
+                    s.arguments()
+                } else {
+                    node.as_yield_node().and_then(|y| y.arguments())
+                };
+                let mut hand_args: Vec<HandOffArg> = Vec::new();
+                if let Some(arguments) = arguments {
+                    for argument in arguments.arguments().iter() {
+                        if let Some(splat) = argument.as_splat_node() {
+                            if let Some(expr) = splat.expression() {
+                                if let Some(read) =
+                                    self.recovered_read_in_span(&body, span_of(&expr.location()))
+                                {
+                                    hand_args.push(HandOffArg { node: read, copied: true });
+                                }
+                            }
+                        } else if let Some(kh) = argument.as_keyword_hash_node() {
+                            for el in kh.elements().iter() {
+                                if let Some(assoc) = el.as_assoc_node() {
+                                    let value = assoc.value();
+                                    let value = match value.as_implicit_node() {
+                                        Some(implicit) => implicit.value(),
+                                        None => value,
+                                    };
+                                    if let Some(read) = self
+                                        .recovered_read_in_span(&body, span_of(&value.location()))
+                                    {
+                                        hand_args.push(HandOffArg { node: read, copied: false });
+                                    }
+                                } else if let Some(splat) = el.as_assoc_splat_node() {
+                                    if let Some(value) = splat.value() {
+                                        if let Some(read) = self
+                                            .recovered_read_in_span(&body, span_of(&value.location()))
+                                        {
+                                            hand_args.push(HandOffArg { node: read, copied: true });
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(read) =
+                            self.recovered_read_in_span(&body, span_of(&argument.location()))
+                        {
+                            hand_args.push(HandOffArg { node: read, copied: false });
+                        }
+                    }
+                }
+                let block_pass = node
+                    .as_super_node()
+                    .and_then(|s| s.block())
+                    .and_then(|b| b.as_block_argument_node())
+                    .and_then(|ba| ba.expression())
+                    .and_then(|e| {
+                        self.recovered_read_in_span(&body, span_of(&e.location()))
+                    });
+                if !hand_args.is_empty() || block_pass.is_some() {
+                    let id = self.push(Node::Statements { body, span, kind: StatementsKind::Inert });
+                    self.hand_offs.push(HandOff {
+                        node: id,
+                        kind,
+                        args: hand_args,
+                        block_pass,
+                        end_offset: span.1,
+                    });
+                    return id;
+                }
+                return self.push(Node::Statements { body, span, kind: StatementsKind::Inert });
             }
             return self.push(Node::Statements { body, span, kind: StatementsKind::Inert });
         }

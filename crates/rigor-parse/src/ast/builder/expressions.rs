@@ -150,6 +150,7 @@ impl<'src> Builder<'src> {
             return self.push(Node::StringLit {
                 value,
                 broken,
+                frozen: s.is_frozen(),
                 span: span_of(&s.location()),
             });
         }

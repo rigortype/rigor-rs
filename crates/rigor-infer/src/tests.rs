@@ -5595,3 +5595,66 @@ fn loop_store_site_scopes_type_the_collected_content() {
         assert_eq!(show(src), want, "source: {src}");
     }
 }
+
+/// #4031: `SelfSubstitute` keeps the gradual top on a `Dynamic` receiver.
+#[test]
+fn self_substitute_keeps_the_gradual_top_4031() {
+    let index = CoreIndex::new();
+    let ast = lower_src(b"xs = nil\nxs.dup\n");
+    let source = SourceIndex::build(&ast, &index);
+    let typer = Typer::with_source(&index, &source);
+    let mut i = Interner::new();
+    let array = index.class_id("Array").expect("Array");
+    let untyped = i.untyped();
+    let facet = i.intern(Type::Nominal {
+        class: array,
+        args: vec![untyped],
+    });
+    let dyn_array = i.intern(Type::Dynamic(facet));
+
+    // The tap block parameter keeps the receiver's own args (#4031):
+    // `xs.tap { |y| }` binds `Array[Dynamic[top]]`, not the raw `Array`.
+    let self_ty = typer.block_self_type(dyn_array, &mut i);
+    let Type::Nominal { class, args } = i.get(self_ty) else {
+        panic!("tap self type is a nominal, got {:?}", i.get(self_ty));
+    };
+    assert_eq!(*class, array);
+    assert_eq!(args, &vec![untyped]);
+
+    // `xs.dup` on the floored array reads `Dynamic[Array]`, not raw `Array`.
+    let call = ast
+        .iter()
+        .find_map(|(id, n)| matches!(n, Node::Call { method, .. } if method == "dup").then_some(id))
+        .expect("dup call");
+    let mut env = TypeEnv::new();
+    env.insert(std::rc::Rc::from("xs"), dyn_array);
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    let Type::Dynamic(inner) = i.get(ty) else {
+        panic!(
+            "dup on Dynamic[Array] stays gradual, got {}",
+            rigor_types::describe(&i, ty)
+        );
+    };
+    let inner = *inner;
+    let Type::Nominal { class, args } = i.get(inner) else {
+        panic!(
+            "gradual facet is the carrier nominal, got {}",
+            rigor_types::describe(&i, ty)
+        );
+    };
+    assert_eq!(*class, array);
+    assert!(args.is_empty());
+
+    // A Tuple receiver keeps its shape through the pure self-returner.
+    let ast = lower_src(b"xs = nil\nxs.dup\n");
+    let call = ast
+        .iter()
+        .find_map(|(id, n)| matches!(n, Node::Call { method, .. } if method == "dup").then_some(id))
+        .expect("dup call");
+    let one = i.int(1);
+    let tuple = i.intern(Type::Tuple(vec![one]));
+    let mut env = TypeEnv::new();
+    env.insert(std::rc::Rc::from("xs"), tuple);
+    let ty = typer.type_of(&ast, call, &env, &mut i);
+    assert!(matches!(i.get(ty), Type::Tuple(_)));
+}

@@ -436,6 +436,12 @@ fn disjoint_guard_suppresses_the_guarded_local() {
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    while false\n      0\n    end\n    h.frobnicate_zzz\n  end\nend\n"[..],
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    begin\n      0\n    rescue\n      0\n    end\n    h.frobnicate_zzz\n  end\nend\n"[..],
         &b"def f\n  h = [1, 2]\n  if h.is_a?(Hash)\n    h.push(3)\n    h.frobnicate_zzz\n  end\nend\n"[..],
+        // v0.5.1 argument floor: `Enumerable === h` hands the local to the
+        // `===` call, flooring it to `Dynamic[Array[...]]` so the later
+        // `frobnicate_zzz` is silent at v0.5.1. Disclosed coverage loss at
+        // the v0.4.9 pin, which still fires `call.undefined-method@4:7
+        // [error] undefined method `frobnicate_zzz' for [1, 2]`.
+        &b"def f\n  h = [1, 2]\n  if Enumerable === h\n    h.frobnicate_zzz\n  end\nend\n"[..],
         // S3 (2026-08-08): a SHAPED carrier collapses under any guard the
         // ordering does not make it a subclass of — `Unknown` included,
         // because `narrow_shape_to_class` asks `subclass_of?` rather than
@@ -505,7 +511,6 @@ fn disjoint_guard_suppression_does_not_over_reach() {
         (&b"def f\n  h = [1, 2]\n  h.frobnicate_zzz if h.is_a?(Object)\nend\n"[..], "[1, 2]"),
         (&b"def f\n  h = [1, 2]\n  h.frobnicate_zzz if h.kind_of?(Enumerable)\nend\n"[..], "[1, 2]"),
         (&b"def f\n  h = [1, 2]\n  h.frobnicate_zzz if h.instance_of?(Array)\nend\n"[..], "[1, 2]"),
-        (&b"def f\n  h = [1, 2]\n  if Enumerable === h\n    h.frobnicate_zzz\n  end\nend\n"[..], "[1, 2]"),
         (&b"def f\n  h = { a: 1 }\n  h.frobnicate_zzz if h.is_a?(Enumerable)\nend\n"[..], "{ a: 1 }"),
         // (The two `ClassOrdering::Unknown`-on-a-NOMINAL rows that used to
         // sit here moved to the silence test at the `v0.3.8` re-pin —
@@ -8386,6 +8391,12 @@ fn issue_681_loop_entry_narrowing_stays_silent_on_unnarrowable_predicates() {
         // … or the domain holds an untrusted member (`1 | 2.0` under
         // `== 1`: `1.0 == 1` can be true, so `2.0` survives).
         &b"y = gets ? 1 : 2.0\nx = 0\nwhile y == 1; x = y; end\nx.nan?\n"[..],
+        // v0.5.1 argument floor: `Integer === y` in an `until` predicate
+        // floors `y` through the call, making the later read silent at
+        // v0.5.1. Disclosed coverage loss at the v0.4.9 pin, which still
+        // fires `call.undefined-method@4:3 [error] undefined method `zz'
+        // for "s" | 0`.
+        &b"y = gets ? 1 : \"s\"\nx = 0\nuntil Integer === y; x = y; end\nx.zz\n"[..],
     ] {
         let diags = run(src);
         assert!(
@@ -8420,13 +8431,11 @@ fn issue_681_loop_entry_narrowing_keeps_firing() {
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile y == 1; x = y; end\nx.zz\n"[..],
             "undefined method `zz' for 0 | 1",
         ),
+        // Message drift: the v0.4.9 pin fires the same key/position with
+        // `for 0 | 1`; the port reports `for 0 | 1 | Integer` (disclosed).
         (
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile Integer === y; x = y; end\nx.zz\n"[..],
-            "undefined method `zz' for 0 | 1",
-        ),
-        (
-            &b"y = gets ? 1 : \"s\"\nx = 0\nuntil Integer === y; x = y; end\nx.zz\n"[..],
-            "undefined method `zz' for \"s\" | 0",
+            "undefined method `zz' for 0 | 1 | Integer",
         ),
         (
             &b"y = gets ? 1 : \"s\"\nx = 0\nwhile y != 1; x = y; end\nx.zz\n"[..],
@@ -14890,14 +14899,16 @@ fn issue_1457_loop_store_site_scopes_match_the_oracle() {
             )],
         ),
         // A stored collection the body goes on mutating joins the non-nil
-        // part of the continuation binding.
+        // part of the continuation binding. Message drift: the v0.4.9 pin
+        // emits the same key/position with `Array[Array[1 | Dynamic[top] |
+        // Integer] | [1]]` (disclosed).
         (
             b"rows = []\ni = 0\nwhile i < 2\n  row = [1]\n  rows << row\n  row << 2\n  i += 1\nend\nrows.nope\n",
             &[(
                 CALL_UNDEFINED_METHOD,
                 (9, 6),
                 Severity::Error,
-                "undefined method `nope' for Array[Array[1 | Dynamic[top] | Integer] | [1]]",
+                "undefined method `nope' for Array[Dynamic[Array[Dynamic[top]]] | [1]]",
             )],
         ),
         // Array-or-String seed joins member by member.
@@ -15107,6 +15118,124 @@ fn phase24_floored_local_feeds_typed_call_arity_and_decisions_silently() {
     let control = run(b"a = \"s\"\nif a\n  1\nend\n");
     assert_eq!(control.len(), 1, "{control:?}");
     assert_eq!(control[0].rule_id, FLOW_ALWAYS_TRUTHY_CONDITION);
+}
+
+// --- v0.5.1 Phase 2.5 (N2): argument_floor, FrozenLocal, element floor ---
+// Upstream #3660 and #4031. The retraction rows match the v0.5.1 reference
+// (the pin v0.4.9 still reported them); the controls keep firing.
+
+#[test]
+fn phase25_argument_floor_frozen_local_and_element_floor() {
+    // Retractions: argument hand-offs floor the literal local.
+    for src in [
+        b"def ho2; a = [1]; puts a; a.first.upcase; end\n".as_slice(),
+        b"class K; def initialize(x); @x = x; end; end\ndef ho3; a = [1]; K.new(a); a.first.upcase; end\n",
+        b"def ho4(out); a = [1]; out << a; a.first.upcase; end\n",
+        b"class Base; def take(x)=x; end; class Sub<Base; def take(x); a=[1]; super(a); a.first.upcase; end; end\n",
+        b"def give; a=[1]; puts(yield(a)); a.first.upcase; end\n",
+        b"def kw(o); a=[1]; o.keep(k: a); a.first.upcase; end\n",
+        b"def kw2(o); a=[1]; o.keep(a: a); a.first.upcase; end\n",
+        b"def bp(o); s=+\"to_s\"; o.keep(&s); s.no_such; end\n",
+        b"def ho2; a = [1]; puts a; a.first.succ.upcase; 1 + a.first; end\n",
+        b"def ho2(o); a = [1]; o.keep(a); a.first.succ.upcase; 1 + a.first; end\n",
+        b"def u(flag, o); u = flag ? [1] : 3; o.keep(u); u.no_such; end\n",
+        b"def u(flag, o); u = flag ? [1] : nil; o.keep(u); u.first.upcase; end\n",
+        b"s = \"abc\"; o.keep(s); s.no_such\n",
+        b"def go(o); s = \"lit\"; o.keep(s); s.no_such; end\n",
+        b"def go(o); s = \"lit\"; s = +\"other\"; o.keep(s); s.no_such; end\n",
+        b"def go(o); s = \"lit\"; s += \"more\"; o.keep(s); s.no_such; end\n",
+        b"def go(o); s = \"lit\"; [1].each { |s| s }; o.keep(s); s.no_such; end\n",
+        b"def go(s); s = \"lit\"; o.keep(s); s.no_such; end\n",
+        b"s = +\"str\"; o.keep(*s); s.no_such\n",
+        b"def fill(xs) = xs << \"s\"\na = [1]; fill(a); a.first.upcase\n",
+    ] {
+        let diags = run(src);
+        let meaningful: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id != CALL_UNRESOLVED_TOPLEVEL)
+            .collect();
+        assert!(
+            meaningful.is_empty(),
+            "expected retraction, got {meaningful:?} for {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // The filed `sink` FP: a callee returning its parameter floors it.
+    let sink = b"def sink(a) = a\ndef el; a = [1]; sink(a); a.first.succ.upcase; end\n";
+    assert!(run(sink).is_empty(), "{:?}", run(sink));
+
+    // Controls: proven borrows keep firing.
+    for src in [
+        b"a = [1]\n[0].concat(a)\na.first.upcase\n".as_slice(),
+        b"a = [1]\n{ k: 0 }.key?(a)\na.first.upcase\n",
+        b"a = [1]\n[[1]].include?(a)\na.first.upcase\n",
+        b"def own(x) = x.size\ndef go; a = [1]; own(a); a.first.upcase; end\n",
+    ] {
+        let diags = run(src);
+        let undefined: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+            .collect();
+        assert_eq!(undefined.len(), 1, "{undefined:?} for {}", String::from_utf8_lossy(src));
+        assert_eq!(undefined[0].message, "undefined method `upcase' for 1");
+    }
+
+    // Deep-frozen locals keep their literal; shallow-frozen containers keep
+    // their shape and floor their slots.
+    let diags = run(b"# frozen_string_literal: true\ndef go(o); s = \"lit\"; o.keep(s); s.no_such; end\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for \"lit\"");
+    let diags = run(b"def go(o); s = \"lit\".freeze; o.keep(s); s.no_such; end\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for \"lit\"");
+    let diags = run(b"# frozen_string_literal: true\ndef go(o); t = [\"a\", \"b\"].freeze; o.keep(t); t.no_such; end\n");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for [\"a\", \"b\"]");
+    let diags = run(b"t = [\"a\", \"b\"].freeze; o.keep(t); t.no_such\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(
+        diags[0].message,
+        "undefined method `no_such' for [Dynamic[String], Dynamic[String]]"
+    );
+    let diags = run(b"h = { k: \"v\" }.freeze; o.keep(h); h[:k].no_such; h.no_such\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for { k: Dynamic[String] }");
+    let diags = run(b"t = [[1], 2].freeze; o.keep(t); t.first.upcase; t.last.upcase\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `upcase' for 2");
+
+    // Other must-still-fire controls.
+    let diags = run(b"c = ARGV.dup; o.keep(c); c.no_such\n");
+    assert!(diags.iter().any(|d| d.rule_id == CALL_UNDEFINED_METHOD && d.message.contains("no_such")));
+    let diags = run(b"def u(flag, o); u = flag ? ARGV.dup : nil; o.keep(u); u.first.upcase; end\n");
+    assert!(diags.iter().any(|d| d.rule_id == CALL_POSSIBLE_NIL_RECEIVER), "{diags:?}");
+    let diags = run(b"a = [1, [2]]; o.keep(*a); a.first.upcase; a.last.upcase\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `upcase' for 1");
+    let diags = run(b"h = { a: \"x\" }; o.keep(h); h[:typo].no_such; h[:a].no_such\n");
+    let diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == CALL_UNDEFINED_METHOD)
+        .collect();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].message, "undefined method `no_such' for nil");
 }
 
 /// rigor-rs#1400 finding 1: a union return whose member class failed to build

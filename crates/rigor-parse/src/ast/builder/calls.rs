@@ -5,8 +5,8 @@ use crate::ruby_prism::Node as PrismNode;
 
 use super::operand_effects;
 use super::{
-    block_param_names, constant_list_names, constant_string, span_of, Builder, Compound, Node,
-    NodeId, Span, UNMATCHED,
+    block_param_names, constant_list_names, constant_string, span_of, Builder, Compound, HandOff,
+    HandOffArg, HandOffKind, Node, NodeId, Span, UNMATCHED,
 };
 
 impl<'src> Builder<'src> {
@@ -453,7 +453,51 @@ impl<'src> Builder<'src> {
                 .message_loc()
                 .map(|l| span_of(&l))
                 .unwrap_or(span);
-            return self.push(Node::Call {
+            // `UnmodelledUse.argument_floor`'s argument shape: the lowered
+            // local-read candidates in source order, splat/keyword-splat
+            // marked copied, and the `&expr` block-pass. Recorded only when
+            // the call hands something.
+            let mut hand_args: Vec<HandOffArg> = Vec::new();
+            for (prism_arg, &lowered) in arg_nodes.iter().zip(args.iter()) {
+                if prism_arg.as_splat_node().is_some() {
+                    if let Some(read) = self.unwrap_hand_off_read(lowered) {
+                        hand_args.push(HandOffArg { node: read, copied: true });
+                    }
+                } else if let Some(kh) = prism_arg.as_keyword_hash_node() {
+                    let elements = match self.nodes.get(lowered.0 as usize) {
+                        Some(Node::HashLit { elements, .. }) => elements.clone(),
+                        _ => Vec::new(),
+                    };
+                    let mut ei = 0usize;
+                    for el in kh.elements().iter() {
+                        if el.as_assoc_node().is_some() {
+                            if let Some(&value_id) = elements.get(ei + 1) {
+                                if let Some(read) = self.unwrap_hand_off_read(value_id) {
+                                    hand_args.push(HandOffArg { node: read, copied: false });
+                                }
+                            }
+                            ei += 2;
+                        } else if el.as_assoc_splat_node().is_some() {
+                            if let Some(&value_id) = elements.get(ei) {
+                                if let Some(read) = self.unwrap_hand_off_read(value_id) {
+                                    hand_args.push(HandOffArg { node: read, copied: true });
+                                }
+                            }
+                            ei += 1;
+                        } else {
+                            ei += 1;
+                        }
+                    }
+                } else if let Some(read) = self.unwrap_hand_off_read(lowered) {
+                    hand_args.push(HandOffArg { node: read, copied: false });
+                }
+            }
+            let block_pass = call
+                .block()
+                .and_then(|b| b.as_block_argument_node().map(|_| block_body.first().copied()))
+                .flatten();
+            let call_span = span_of(&call.location());
+            let id = self.push(Node::Call {
                 receiver,
                 method,
                 args,
@@ -483,8 +527,18 @@ impl<'src> Builder<'src> {
                 args_static_kwhash_tail,
                 args_literal_empty_double_splat_tail,
                 args_unknown_correspondence,
-                span: span_of(&call.location()),
+                span: call_span,
             });
+            if !hand_args.is_empty() || block_pass.is_some() {
+                self.hand_offs.push(HandOff {
+                    node: id,
+                    kind: HandOffKind::Call,
+                    args: hand_args,
+                    block_pass,
+                    end_offset: call_span.1,
+                });
+            }
+            return id;
         }
 
         UNMATCHED

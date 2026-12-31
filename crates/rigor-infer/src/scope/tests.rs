@@ -445,6 +445,17 @@ fn shares_the_first_present_match_frame() {
     ));
 }
 
+#[test]
+fn match_frame_carries_parameter_names() {
+    let frame = MatchFrame::new_with_parameters(
+        Vec::new(),
+        Vec::new(),
+        vec!["a".to_string(), "b".to_string()],
+    );
+    assert_eq!(frame.parameter_names(), ["a", "b"]);
+    assert!(MatchFrame::new(Vec::new()).parameter_names().is_empty());
+}
+
 // scope.rb:2901 — ordered first-occurrence union of refinement modules/unknown.
 #[test]
 fn unions_declared_refinements_in_order() {

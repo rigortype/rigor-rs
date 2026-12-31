@@ -379,6 +379,7 @@ fn evaluate_program_with_shadow(
         table: ScopeTable::default(),
         indexed: crate::flow_writes::collect_indexed_flow(ast),
         flow_writes: crate::flow_writes::collect_flow_writes(ast),
+        callee_floors: crate::flow_writes::direct_argument_floor_writes(ast, typer.source()),
         deferred: Vec::new(),
         dead: HashSet::new(),
         declined_interiors: HashSet::new(),
@@ -604,6 +605,10 @@ struct Evaluator<'a, 'i> {
     /// sites rather than to every re-entered begin pass.
     indexed: IndexedFlow,
     flow_writes: Vec<(Span, String)>,
+    /// `flow_writes::argument_floor_writes` — the old ADR-127 callee floor
+    /// (including #3660's returned-parameter arm), applied per call so a
+    /// project callee's hand-off floors the local inside `def` bodies too.
+    callee_floors: Vec<(Span, String)>,
     deferred: Vec<DeferredStep>,
     /// Roots of arms a decidable predicate proved dead. Propagation must not
     /// synthesize scopes for them: in the reference they are never evaluated
@@ -1655,12 +1660,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut result = self.interner.nil();
         let mut current = scope.clone();
         for &stmt in body {
+            let entered = current.clone();
             let (ty, post) = self.evaluate(stmt, &current);
             // ADR-135 S3 (#3541, #3578) — the unmodelled uses the statement
             // holds where no post-call effect runs.
-            let post =
-                self.typer
-                    .unmodelled_after_statement(self.ast, self.interner, stmt, &post);
+            let post = self.typer.unmodelled_after_statement(
+                self.ast,
+                self.interner,
+                stmt,
+                &post,
+                &entered,
+            );
             if !self.raise_frames.is_empty() {
                 let frames = self.raise_frames.clone();
                 exception_flow::record_raise_points(&frames, stmt, &post);
@@ -5930,6 +5940,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             seed = seed.with_match_frame(crate::match_rebinding::MatchFrame::new_with_parameters(
                 body.to_vec(),
                 param_defaults.to_vec(),
+                param_names.to_vec(),
             ));
         }
         let previous_ivars =
@@ -6270,11 +6281,42 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // `eval_default` keeps the non-shadow walk in step).
         self.widen_mutated_slot(node, &mut post_scope);
 
-        // ADR-135 S3 (#3541, #3578) — a receiver call nothing models, and
-        // frame access.
+        // ADR-135 S3 (#3541, #3578) — a receiver call nothing models, an
+        // argument hand-off, and frame access.
         post_scope = self
             .typer
-            .unmodelled_floor(self.ast, self.interner, node, &post_scope);
+            .unmodelled_floor(self.ast, self.interner, node, &post_scope, &entry_scope);
+
+        // Upstream ADR-127 callee floor (with #3660's returned-parameter arm):
+        // a local this call hands to a project callee that writes or returns
+        // it floors. Applied here (after `UnmodelledUse.floor`, as upstream
+        // `widen_callee_escaped_argument_captures` runs after
+        // `widen_mutated_receivers`) so `def` bodies floor too.
+        let call_span = self.ast.get(node).span();
+        if !self.callee_floors.is_empty() {
+            let gradual_string = match self.ast.get(node) {
+                Node::Call { receiver, method, .. } => {
+                    receiver.is_some()
+                        || !self.typer.source.unique_project_body(method)
+                }
+                _ => true,
+            };
+            let untyped = self.interner.untyped();
+            for (wspan, name) in &self.callee_floors {
+                if *wspan == call_span
+                    && !name.starts_with('@')
+                    && !name.starts_with('$')
+                {
+                    let current = post_scope.local(name).unwrap_or(untyped);
+                    if let Some(floored) = self
+                        .typer
+                        .callee_argument_floor(self.interner, current, gradual_string)
+                    {
+                        post_scope = post_scope.with_mutated_local(name, floored);
+                    }
+                }
+            }
+        }
 
         // `rebind_statement_specials` (statement_evaluator.rb:4903), the
         // frame-local specials' half: the match globals forgotten when the
@@ -8750,6 +8792,7 @@ mod tests {
             table: ScopeTable::default(),
             indexed: crate::flow_writes::collect_indexed_flow(&ast),
             flow_writes: crate::flow_writes::collect_flow_writes(&ast),
+            callee_floors: crate::flow_writes::direct_argument_floor_writes(&ast, typer.source()),
             deferred: Vec::new(),
             dead: HashSet::new(),
             declined_interiors: HashSet::new(),

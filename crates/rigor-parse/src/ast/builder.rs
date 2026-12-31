@@ -21,7 +21,7 @@ use super::{
     case_arm_exits, has_targeted_break, has_targeted_next, has_targeted_retry,
     literal_truthiness, unconditional_exit,
     meta_new_write_name, param_shape_of, plain_positional_params,
-    span_of, Compound, ConstName, ConstPathChain, JumpKind, Node,
+    span_of, Compound, ConstName, ConstPathChain, HandOff, HandOffArg, HandOffKind, JumpKind, Node,
     NodeId, ParamShape, Recovered, RescueClause, ScopeMarks, Span, StatementsKind,
 };
 
@@ -182,6 +182,10 @@ pub(crate) struct Builder<'src> {
     ///
     /// [`LoweredAst::yield_spans`]: crate::ast::LoweredAst::yield_spans
     pub(crate) yield_spans: Vec<(Span, Vec<String>)>,
+    /// Argument shapes of every call / `super` / `yield` that hands at least
+    /// one argument or a block-pass (`UnmodelledUse::HAND_OFFS`). Sorted by
+    /// node id in [`LoweredAst::hand_off`].
+    pub(crate) hand_offs: Vec<super::HandOff>,
     /// The spans of recovered children the walk reached inside a position
     /// whose post-scope the reference DISCARDS or never evaluates
     /// ([`Recovered::blocked`]: a `when`/`in` condition or guard, an
@@ -286,6 +290,31 @@ impl<'src> Builder<'src> {
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(node);
         id
+    }
+
+    /// Unwrap a lowered expression node to the bare `LocalVariableRead` it is
+    /// (through a single-child recovery carrier an `ImplicitNode` or `*splat`
+    /// lowers to), or `None` for any other shape.
+    pub(crate) fn unwrap_hand_off_read(&self, id: NodeId) -> Option<NodeId> {
+        match self.nodes.get(id.0 as usize)? {
+            Node::LocalVariableRead { .. } => Some(id),
+            Node::Statements { body, .. } if body.len() == 1 => {
+                self.unwrap_hand_off_read(body[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// The bare local read a recovered `super`/`yield` operand spans, if any.
+    pub(crate) fn recovered_read_in_span(&self, body: &[NodeId], span: Span) -> Option<NodeId> {
+        body.iter().copied().find_map(|id| {
+            let node_span = self.nodes.get(id.0 as usize)?.span();
+            if node_span.0 >= span.0 && node_span.1 <= span.1 {
+                self.unwrap_hand_off_read(id)
+            } else {
+                None
+            }
+        })
     }
 
     /// The 1-based source line of a byte offset (binary search over line starts).

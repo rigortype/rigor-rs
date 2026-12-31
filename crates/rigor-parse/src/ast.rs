@@ -73,8 +73,9 @@ pub use element_mutation::{ConstElementStep, ElementReadStep};
 pub use inline_rbs::InlineRbsFacts;
 pub use lowered_ast::{lower, lower_with_key, FileKey, LoweredAst};
 pub use node::{
-    Compound, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind, RefineOnlyDefReceiver,
-    RefineOnlyKind, RefineOnlyScope, RescueClause, RescueReference, StatementsKind,
+    Compound, HandOff, HandOffArg, HandOffKind, IvarWrite, JumpKind, LoopKind, Node, OpWriteKind,
+    RefineOnlyDefReceiver, RefineOnlyKind, RefineOnlyScope, RescueClause, RescueReference,
+    StatementsKind,
 };
 pub(crate) use builder::*;
 

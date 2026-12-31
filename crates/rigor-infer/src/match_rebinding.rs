@@ -1488,6 +1488,9 @@ pub(crate) fn block_entry(
 pub(crate) struct MatchFrame {
     body: Vec<NodeId>,
     parameters: Vec<NodeId>,
+    /// The frame's parameter NAMES (`FrozenLocal.binds?`: any parameter form
+    /// binds the name, so the frozen proof declines).
+    parameter_names: Vec<String>,
     answers: RefCell<FrameAnswers>,
 }
 
@@ -1501,15 +1504,25 @@ struct FrameAnswers {
 
 impl MatchFrame {
     pub(crate) fn new(body: Vec<NodeId>) -> Rc<Self> {
-        Self::new_with_parameters(body, Vec::new())
+        Self::new_with_parameters(body, Vec::new(), Vec::new())
     }
 
-    pub(crate) fn new_with_parameters(body: Vec<NodeId>, parameters: Vec<NodeId>) -> Rc<Self> {
+    pub(crate) fn new_with_parameters(
+        body: Vec<NodeId>,
+        parameters: Vec<NodeId>,
+        parameter_names: Vec<String>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             body,
             parameters,
+            parameter_names,
             answers: RefCell::default(),
         })
+    }
+
+    /// The parameter names this frame binds (`FrozenLocal.proof`).
+    pub(crate) fn parameter_names(&self) -> &[String] {
+        &self.parameter_names
     }
 
     /// The body this frame runs, which issue #2555's escape scan reads

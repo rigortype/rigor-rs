@@ -2586,3 +2586,105 @@ fn hash_literal_invalid_utf8_keys_stay_distinct() {
         ]
     );
 }
+
+#[test]
+fn string_lit_records_the_frozen_flag() {
+    let ast = lower(&crate::parse(
+        b"# frozen_string_literal: true\na = \"lit\"\nb = +\"chill\"\n",
+    ));
+    let frozen: Vec<(String, bool)> = ast
+        .iter()
+        .filter_map(|(_, n)| match n {
+            Node::StringLit { value, frozen, .. } => Some((value.clone(), *frozen)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        frozen,
+        vec![("lit".to_string(), true), ("chill".to_string(), true)]
+    );
+    // Without the magic comment a literal is not frozen.
+    let ast = lower(&crate::parse(b"a = \"lit\"\n"));
+    assert!(ast.iter().any(|(_, n)| matches!(
+        n,
+        Node::StringLit { value, frozen: false, .. } if value == "lit"
+    )));
+    // `+"chill"` is a `+@` call node (FrozenLocal declines it), not a bare
+    // frozen String literal.
+    let ast = lower(&crate::parse(b"b = +\"chill\"\n"));
+    assert!(ast.iter().any(|(_, n)| matches!(
+        n,
+        Node::Call { method, .. } if method == "+@"
+    )));
+}
+
+#[test]
+fn call_hand_off_records_argument_shapes_and_block_pass() {
+    let ast = lower(&crate::parse(
+        b"a = b = c = d = e = f = 1\no.keep(a, *b, k: c, d:, **e, &f)\n",
+    ));
+    let (call_id, _) = ast
+        .iter()
+        .find(|(_, n)| matches!(n, Node::Call { method, .. } if method == "keep"))
+        .expect("keep call");
+    let hand = ast.hand_off(call_id).expect("hand-off record");
+    assert_eq!(hand.kind, HandOffKind::Call);
+    let mut got: Vec<(String, bool)> = hand
+        .args
+        .iter()
+        .map(|arg| match ast.get(arg.node) {
+            Node::LocalVariableRead { name, .. } => (name.clone(), arg.copied),
+            other => panic!("expected local read, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("a".into(), false),
+            ("b".into(), true),
+            ("c".into(), false),
+            ("d".into(), false),
+            ("e".into(), true),
+        ]
+    );
+    let block_pass = hand.block_pass.expect("block pass");
+    assert!(matches!(
+        ast.get(block_pass),
+        Node::LocalVariableRead { name, .. } if name == "f"
+    ));
+    got.clear();
+}
+
+#[test]
+fn super_and_yield_hand_offs_record_their_arguments() {
+    let ast = lower(&crate::parse(
+        b"def f(a, b)\n  super(a, *b, k: a)\n  yield(a, k: a)\nend\n",
+    ));
+    let mut seen: Vec<(HandOffKind, Vec<(String, bool)>)> = Vec::new();
+    for (id, _) in ast.iter() {
+        if let Some(hand) = ast.hand_off(id) {
+            let args = hand
+                .args
+                .iter()
+                .map(|arg| match ast.get(arg.node) {
+                    Node::LocalVariableRead { name, .. } => (name.clone(), arg.copied),
+                    other => panic!("expected local read, got {other:?}"),
+                })
+                .collect();
+            seen.push((hand.kind, args));
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (
+                HandOffKind::Super,
+                vec![("a".into(), false), ("b".into(), true), ("a".into(), false)]
+            ),
+            (
+                HandOffKind::Yield,
+                vec![("a".into(), false), ("a".into(), false)]
+            ),
+        ]
+    );
+}
