@@ -219,5 +219,4 @@ pub(crate) fn edges(node: &Node) -> &'static [EdgeKind] {
 }
 
 #[cfg(test)]
-#[path = "control_flow_edges_tests.rs"]
 mod tests;

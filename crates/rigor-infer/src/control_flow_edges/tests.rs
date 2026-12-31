@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rigor_parse::ast::RefineOnlyKind;
-use rigor_parse::{lower, parse, Node};
+use rigor_parse::{lower, parse_bounded, Node};
 
 use super::*;
 
@@ -124,7 +124,7 @@ fn upstream_edges(parsed: &ParsedEdges, class: &str) -> Vec<EdgeKind> {
 }
 
 fn find_node(src: &str, pred: impl Fn(&Node) -> bool) -> Node {
-    let parsed = parse(src.as_bytes());
+    let parsed = parse_bounded(src.as_bytes()).expect("test source is within the nesting bound");
     let ast = lower(&parsed);
     ast.iter()
         .find_map(|(_, node)| pred(node).then(|| node.clone()))
