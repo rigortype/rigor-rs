@@ -1,0 +1,3 @@
+class Copier
+  def m: (Array[Integer]) -> String
+end

@@ -1,0 +1,6 @@
+class P
+  def m: (Array[Integer?]) -> void
+end
+class Q < P
+  def m: (Array[Integer?]) -> void
+end

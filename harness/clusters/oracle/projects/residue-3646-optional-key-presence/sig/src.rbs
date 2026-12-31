@@ -1,0 +1,3 @@
+class Src
+  def self.rec: () -> { name: String, ?age: Integer }
+end
