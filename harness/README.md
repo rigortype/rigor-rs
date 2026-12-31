@@ -16,7 +16,9 @@ Both apply the IDENTICAL gate semantics (shared in `harness/lib.rb`): a
 fail, missing diagnostics are coverage gaps, and the divergence registry
 excuses specific extras. `run_snapshot.rb` differs only in WHERE the expected
 reference diagnostics come from (a committed JSON snapshot vs. a live reference
-run) — it never touches `REFERENCE_RIGOR_DIR`.
+run) — it never touches `REFERENCE_RIGOR_DIR`. The fixture gate stays
+error/warning; the [all-severity probes](#all-severity-probes) below are the
+every-severity parity surface.
 
 ### Ruby: the harness needs the reference's version
 
@@ -342,6 +344,47 @@ It exits 1 on any difference.
 `gate.sh` is the quick gate before each push: `docs_check.py`, `cargo test -p`
 for the crates the branch changed, and `run_snapshot.rb`. It prints one line per
 step and the tail of the first failure. The rest runs in CI on the draft PR.
+
+## All-severity probes
+
+```sh
+mise exec ruby@4.0.5 -- python3 harness/severity_probes.py
+```
+
+`harness/severity_probes.py` runs the fixed rows in `harness/severity_probes/*.rb`
+(sorted) through `harness/probe.py -f`, so each row compares the full diagnostic
+tuple `(rule, line, column, severity, message)` **and** the exit code, with every
+severity — `info` included. The fixture gate (`lib.rb` `PARITY_SEVERITIES`) and
+the sweep (`fp_audit.py` `PARITY`) stay error/warning; this set is the
+every-severity surface that gates `info` rows such as `suppression.unused`.
+
+Row metadata lives in comment lines (kept after the source so the row's line
+numbers stay identical to the standalone program):
+
+- `# probe-project: <dir>` — a project directory under
+  `harness/severity_probes/projects/`, passed to `probe.py` as `--dir` (it holds
+  a `.rigor.yml` with `severity_profile:` / `severity_overrides:`).
+- `# check-arg: <arg>` — repeatable; passed to `probe.py --check-arg` (in the
+  `--check-arg=<arg>` form), which inserts it into both engines' `check` argv
+  before `a.rb`, e.g. `--fail-on=warning`.
+- `# expected-gap: <reason>` — marks a known ref-fires/port-silent divergence.
+  Only that direction is excused (reference rendered not `silent`, port
+  `silent`). A port-only row is always a failure, and a marker on a row that
+  starts matching is a stale expected-gap and fails too, so the ratchet
+  self-retires. The runner exits 0 when every row is `match` or an excused
+  `expected-gap`, 1 on any divergence or stale marker, and 2 on a harness error
+  (no JSON, missing project, unstable `--repeat N`).
+
+It runs in the bump gate list (with a fresh `cargo build --release` and the
+populated reference submodule), and locally before ready on a harness change; it
+is not a CI job (a live two-engine probe needs both the reference and the built
+binary). The pin's one expected-gap row is `17_unreachable_clause_info.rb`
+(`flow.unreachable-clause` has no port emitter; the reference fires it at `info`
+under `balanced`). Rows 02–04 and 16 are the `suppression.unused` gate for
+the v0.5.1 pin: they match silently at the pin and must match once the rule
+lands. Row 06 is the pin-flip row: at the pin both engines emit
+`suppression.unknown-rule@1:7 [warning]` (the token matches no known rule
+there), and at v0.5.1 the token becomes known so the row must match silent.
 
 ## Module splits
 
