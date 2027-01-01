@@ -127,7 +127,7 @@ mod tests {
         let post_ty = i.intern(rigor_types::Type::Constant(Scalar::Str("s".into())));
         let entry = scope_with_slot(&mut i, entry_ty);
         let acc = scope_with_slot(&mut i, current_ty);
-        let post = Scope::new(&mut i);
+        let post = Scope::new(&i);
         let ast = lower(&parse(b"other += 1\n"));
         let arm = ast
             .iter()
@@ -150,7 +150,7 @@ mod tests {
         let current_ty = i.int(0);
         let entry = scope_with_slot(&mut i, entry_ty);
         let acc = scope_with_slot(&mut i, current_ty);
-        let post = Scope::new(&mut i);
+        let post = Scope::new(&i);
         let ast = lower(&parse(b"h = {}\nh[:k] = 1\n"));
         let arm = ast
             .iter()
@@ -200,7 +200,7 @@ mod tests {
         let current_ty = i.int(0);
         let entry = scope_with_slot(&mut i, entry_ty);
         let acc = scope_with_slot(&mut i, current_ty);
-        let post = Scope::new(&mut i);
+        let post = Scope::new(&i);
         let ast = lower(&parse(b"h[:k] += 1\n"));
         let (out, changed) = absorb(acc, &post, &entry, None, &ast, i.untyped(), |_, _, _, _| None);
         assert!(!changed);

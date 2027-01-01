@@ -235,6 +235,7 @@ fn join_member_bindings(types: &[TypeId], interner: &mut Interner, soften: bool)
 /// Reference `decompose`: tuples decompose element-wise, `Array[T]` types
 /// decompose by element, conversion-free scalars wrap as `[rhs]`, and other
 /// opaque carriers collapse to `Dynamic[top]` per slot.
+#[allow(clippy::too_many_arguments)]
 fn decompose(
     rhs_type: TypeId,
     front_count: usize,

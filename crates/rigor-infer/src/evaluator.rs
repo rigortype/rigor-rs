@@ -9022,11 +9022,10 @@ fn loop_cvar_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
                     }
                 }
             }
-            Node::Loop { index_target, .. } => {
-                if let Some(MultiTarget::ClassVariable { name, .. }) = index_target {
-                    push(out, name);
-                }
-            }
+            Node::Loop {
+                index_target: Some(MultiTarget::ClassVariable { name, .. }),
+                ..
+            } => push(out, name),
             _ => {}
         }
         for child in children_of(ast.get(node)) {
