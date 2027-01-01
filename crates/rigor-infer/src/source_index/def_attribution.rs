@@ -402,8 +402,7 @@ pub(crate) fn walk_defs(
                 receiver_def_name.as_deref(),
                 singleton_name.as_deref(),
                 def_receiver_path.as_deref(),
-                def_site(ast, node),
-                Some(reader),
+                (def_site(ast, node), Some(reader)),
                 tables,
             );
         }
@@ -597,17 +596,16 @@ fn def_site(ast: &LoweredAst, id: NodeId) -> (usize, usize) {
     (start, ast.line_index().line(start))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn file_def(
     cx: &DefCx,
     name: Option<&str>,
     receiver_def_name: Option<&str>,
     singleton_name: Option<&str>,
     def_receiver_path: Option<&str>,
-    site: (usize, usize),
-    reader: Option<bool>,
+    site_and_reader: ((usize, usize), Option<bool>),
     tables: &mut DefTables,
 ) {
+    let (site, reader) = site_and_reader;
     if cx.defs_side == DefsSide::Unnameable {
         return;
     }
@@ -1901,8 +1899,7 @@ pub(crate) fn file_orphan_defs(
             receiver_def_name.as_deref(),
             singleton_name.as_deref(),
             def_receiver_path.as_deref(),
-            def_site(ast, id),
-            Some(reader),
+            (def_site(ast, id), Some(reader)),
             tables,
         );
     }

@@ -4628,34 +4628,27 @@ type HeldAndForeign = (
     HashSet<String>,
 );
 
-#[allow(clippy::type_complexity)]
 fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
-    #[allow(clippy::match_like_matches_macro)]
     fn reflective(method: &str) -> bool {
-        match method {
-            "send" => true,
-            "public_send" => true,
-            "__send__" => true,
-            "instance_eval" => true,
-            "instance_exec" => true,
-            "tap" => true,
-            "then" => true,
-            "yield_self" => true,
-            "itself" => true,
-            "method" => true,
-            "define_singleton_method" => true,
-            _ => false,
-        }
+        if method == "send" { return true; }
+        if method == "public_send" { return true; }
+        if method == "__send__" { return true; }
+        if method == "instance_eval" { return true; }
+        if method == "instance_exec" { return true; }
+        if method == "tap" { return true; }
+        if method == "then" { return true; }
+        if method == "yield_self" { return true; }
+        if method == "itself" { return true; }
+        if method == "method" { return true; }
+        if method == "define_singleton_method" { return true; }
+        false
     }
-    #[allow(clippy::match_like_matches_macro)]
     fn frame_any(method: &str) -> bool {
-        match method {
-            "binding" => true,
-            "eval" => true,
-            "local_variable_get" => true,
-            "local_variable_set" => true,
-            _ => false,
-        }
+        if method == "binding" { return true; }
+        if method == "eval" { return true; }
+        if method == "local_variable_get" { return true; }
+        if method == "local_variable_set" { return true; }
+        false
     }
     let program_span = ast.get(ast.root()).span();
     let defs: Vec<rigor_parse::Span> = ast

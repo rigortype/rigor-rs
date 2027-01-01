@@ -81,7 +81,7 @@ fn typer_source<'a>(typer: &'a Typer<'_>) -> &'a crate::SourceIndex {
 /// reopening of the class defines the name or `each`, or a project subclass
 /// defines either.
 fn project_answers(typer: &Typer<'_>, class_name: &str, name: &str, owner: &str) -> bool {
-    let source = &typer.source;
+    let source = typer.source;
     let names: Vec<&str> = if owner == "Enumerable" { vec![name, "each"] } else { vec![name] };
     if owner == "Enumerable" && source.project_defines_instance_on_chain(class_name, "each") {
         return true;
