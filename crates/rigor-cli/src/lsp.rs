@@ -1157,9 +1157,6 @@ fn document_file_key(canonical: Option<&Path>) -> FileKey {
 /// right answer for a file that was deleted.
 fn lower_one(path: &str) -> Option<LoweredAst> {
     let source = std::fs::read(path).ok()?;
-    if rigor_parse::looks_like_erb_template(&source) {
-        return None;
-    }
     // Issue #102: the held AST carries the file's canonical-path identity, the
     // same one a buffer's lowering of that file gets — so the REPLACE swap in
     // `overlay_source_index` preserves the per-file constant gate's answer.
@@ -2990,14 +2987,6 @@ fn compute_diagnostics(
         return (Vec::new(), None, None);
     }
     let bytes = text.as_bytes().to_vec();
-    // Skip ERB templates (matches `check` + the reference's ErbTemplateDetector):
-    // Prism's error recovery over a `<%= … %>` template yields a garbage AST.
-    // `check` runs the same `rigor_parse::looks_like_erb_template` on the file's
-    // bytes; the LSP runs it on the BUFFER's, which is the same predicate over the
-    // content the user is actually editing.
-    if rigor_parse::looks_like_erb_template(&bytes) {
-        return (Vec::new(), None, None);
-    }
     let analysed = panic::catch_unwind(AssertUnwindSafe(|| {
         // Past the depth bound (rigor-rs#412) the buffer is not analysed; it
         // publishes the `internal-error` refusal `check` reports for the file.

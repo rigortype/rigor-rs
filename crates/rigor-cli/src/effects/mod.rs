@@ -563,9 +563,6 @@ fn printed(row: &Row, full: bool) -> bool {
 fn scan_file(path: &str) -> std::collections::BTreeMap<String, Summary> {
     let empty = std::collections::BTreeMap::new();
     let Ok(source) = std::fs::read(path) else { return empty };
-    if rigor_parse::looks_like_erb_template(&source) {
-        return empty;
-    }
     let Ok(result) = rigor_parse::parse_bounded(&source) else { return empty };
     if result.errors().next().is_some() {
         return empty;

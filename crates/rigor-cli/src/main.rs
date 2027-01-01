@@ -2431,7 +2431,6 @@ fn analyze_files_impl<P: PathText>(
     // mutates shared state — it returns a self-contained outcome that the serial
     // drain below turns into the same eprintln / push the serial loop did.
     enum Stage1 {
-        Excluded,
         IncompleteDiscovery,
         /// The lowered file plus its per-file [`rigor_infer::Harvest`], kept
         /// side by side so the serial drain can fill the two index-aligned Vecs.
@@ -2618,13 +2617,6 @@ fn analyze_files_impl<P: PathText>(
                     };
                 }
             };
-            // Skip ERB templates (`.rb` generator templates using `<%= … %>`):
-            // Prism's error recovery yields a garbage AST the structural rules
-            // over-fire on. Matches the reference's ErbTemplateDetector (real-
-            // corpus FP audit: jbuilder/redmine generator templates).
-            if rigor_parse::looks_like_erb_template(source.as_bytes()) {
-                return Stage1::Excluded;
-            }
             let source_bytes = source.as_bytes().to_vec();
             let lowered = panic::catch_unwind(AssertUnwindSafe(|| {
                 // The depth bound comes first, before any walker and before
@@ -2654,6 +2646,12 @@ fn analyze_files_impl<P: PathText>(
                 // Without them `rigor check` answered `[]` and exited 0 on a
                 // file it could not read, which a CI gate reads as clean.
                 if result.errors().next().is_some() {
+                    // Upstream `ErbTemplateDetector.template?` is consulted
+                    // only on the parse-error path: a parse-valid Ruby file
+                    // that merely contains `%>` (a string) is analysed.
+                    if rigor_parse::looks_like_erb_template(&source_bytes) {
+                        return Lowered::Unparseable(Vec::new());
+                    }
                     return Lowered::Unparseable(parse_diagnostics(&result));
                 }
                 // Issue #102: the AST carries the file's CANONICAL-path identity,
@@ -2760,10 +2758,10 @@ fn analyze_files_impl<P: PathText>(
     for outcome in stage1 {
         incomplete_discovery |= !matches!(
             outcome,
-            Stage1::Excluded | Stage1::Prepared(..) | Stage1::Discovery { .. }
+            Stage1::Prepared(..) | Stage1::Discovery { .. }
         );
         match outcome {
-            Stage1::Excluded | Stage1::IncompleteDiscovery => {}
+            Stage1::IncompleteDiscovery => {}
             Stage1::Prepared(p, h, t) => {
                 pl_cpu += t.parse_lower;
                 hv_cpu += t.harvest;

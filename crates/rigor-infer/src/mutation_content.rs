@@ -1277,7 +1277,12 @@ impl Typer<'_> {
     ) -> Option<TypeId> {
         match interner.get(ty) {
             Type::Tuple(elems) if crate::ARRAY_MUTATORS.contains(&method) => {
-                let elems = elems.clone();
+                let mut elems = elems.clone();
+                if method == "compact!" {
+                    elems.retain(|&e| {
+                        !matches!(interner.get(e), Type::Constant(Scalar::Nil))
+                    });
+                }
                 let keep = !VALUE_REWRITING_MUTATORS.contains(&method)
                     || rewrite_keeps_values("Array", method);
                 let args = self.widen_tuple_args(interner, &elems, keep);
