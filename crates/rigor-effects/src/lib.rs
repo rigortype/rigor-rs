@@ -184,6 +184,10 @@ pub enum Error {
     /// A label that is not well-formed under [`label::valid`]. Upstream's
     /// `LabelSet.new` raises `ArgumentError` here.
     InvalidLabel { context: String, label: String },
+    /// A label an extender may not open (`Registry::OwnershipError`): a
+    /// non-project extender opening a root it does not own, or any label at or
+    /// under a retired spelling.
+    Ownership { message: String },
     /// A class names a `posture:` the `defaults:` table does not declare.
     UnknownPosture { class: String, posture: String },
     /// A class names a `mutators:` set the loader has no name for.
@@ -203,6 +207,7 @@ impl fmt::Display for Error {
             Self::InvalidLabel { context, label } => {
                 write!(f, "{context}: not a well-formed effect label: {label:?}")
             }
+            Self::Ownership { message } => write!(f, "{message}"),
             Self::UnknownPosture { class, posture } => write!(
                 f,
                 "{class}: unknown posture {posture:?}; add it to the catalogue's defaults:"

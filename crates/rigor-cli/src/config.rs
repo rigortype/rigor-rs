@@ -2859,15 +2859,34 @@ fn coerce_effects_value(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure>
 }
 
 /// `Effects::Label.valid?` over an `Array(value).map(&:to_s)` list — the
-/// `/\A[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)*\z/` grammar.
+/// `/\A[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*)*\z/`
+/// grammar (vocabulary 2 allows a hyphen inside a segment).
 fn check_effect_labels_where(value: &serde_yaml::Value, where_: &str) -> Result<(), LoadFailure> {
     for label in ruby_array_raw(value) {
         let l = ruby_to_s(&label);
-        // `/\A[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)*\z/` — a leading letter, then
-        // lowercase/digit segments, `.`-separated (a bare `""` fails).
+        // A leading letter, then lowercase/digit/hyphen runs where a hyphen
+        // sits inside a segment (no leading, trailing or doubled hyphen), and
+        // `.`-separated segments (a bare `""` fails).
         let seg_ok = |s: &str| {
-            s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            let bytes = s.as_bytes();
+            match bytes.first() {
+                Some(b) if b.is_ascii_lowercase() => {}
+                _ => return false,
+            }
+            let mut previous_hyphen = false;
+            for &b in &bytes[1..] {
+                if b == b'-' {
+                    if previous_hyphen {
+                        return false;
+                    }
+                    previous_hyphen = true;
+                } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                    previous_hyphen = false;
+                } else {
+                    return false;
+                }
+            }
+            !previous_hyphen
         };
         if !l.split('.').all(seg_ok) {
             return Err(usage_failure(format!(

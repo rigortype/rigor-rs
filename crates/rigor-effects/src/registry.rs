@@ -32,8 +32,7 @@ const SUGGESTION_DISTANCE_CAP: usize = 2;
 
 /// A retired spelling maps to its replacements, which YAML may spell as a
 /// scalar or as a list — the reference's `Array(replacements)`
-/// (`registry.rb:168`). Empty at vocabulary 1, so this is the mechanism, not
-/// data in use.
+/// (`registry.rb:168`). Vocabulary 2 carries 20 entries.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Replacements {
@@ -58,7 +57,7 @@ struct RawRegistry {
 }
 
 /// The shipped vocabulary, as a frozen value object.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Registry {
     vocabulary_version: u32,
     labels: Vec<String>,
@@ -82,18 +81,30 @@ impl Registry {
     /// [`Error::Yaml`] on unparseable YAML or an unexpected key.
     pub fn from_yaml_str(source: &str) -> Result<Self, Error> {
         let raw: RawRegistry = serde_yaml::from_str(source)?;
-        Ok(Self::new(
+        let retired = raw
+            .retired
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(spelling, replacements)| {
+                let replacements = match replacements {
+                    Replacements::One(one) => vec![one],
+                    Replacements::Many(many) => many,
+                };
+                (spelling, replacements)
+            })
+            .collect();
+        Ok(Self::from_parts(
             raw.vocabulary,
             raw.labels.unwrap_or_default(),
-            raw.retired.unwrap_or_default(),
+            retired,
             raw.descriptions.unwrap_or_default(),
         ))
     }
 
-    fn new(
+    fn from_parts(
         vocabulary_version: u32,
         labels: Vec<String>,
-        retired: BTreeMap<String, Replacements>,
+        retired: BTreeMap<String, Vec<String>>,
         descriptions: BTreeMap<String, String>,
     ) -> Self {
         // `labels.map(&:to_s).uniq.sort` — a BTreeSet gives both at once.
@@ -103,16 +114,6 @@ impl Registry {
             .iter()
             .filter(|candidate| label::parent(candidate).is_none())
             .cloned()
-            .collect();
-        let retired = retired
-            .into_iter()
-            .map(|(spelling, replacements)| {
-                let replacements = match replacements {
-                    Replacements::One(one) => vec![one],
-                    Replacements::Many(many) => many,
-                };
-                (spelling, replacements)
-            })
             .collect();
         // `text.to_s.gsub(/\s+/, " ").strip` (`registry.rb:86`) — a folded YAML
         // scalar arrives with its line breaks already joined, so this only
@@ -156,11 +157,123 @@ impl Registry {
     }
 
     /// The replacement labels for a retired spelling, or `None` when the
-    /// spelling was never retired. Empty at vocabulary 1: the mechanism is
-    /// present so a snapshot written by a NEWER Rigor still reads.
+    /// spelling was never retired. A rename or a removal bumps the vocabulary
+    /// version and records the old spelling here so a snapshot written by an
+    /// older Rigor still reads.
     #[must_use]
     pub fn retired(&self, label: &str) -> Option<&[String]> {
         self.retired.get(label).map(Vec::as_slice)
+    }
+
+    /// The retired spelling `label` is, or sits under, as
+    /// `(spelling, replacements)`; `None` when neither it nor an ancestor was
+    /// retired (`registry.rb:147`). `io.fs.s3` answers
+    /// `("io.fs", ["io.files"])` (ADR-103 WD21).
+    #[must_use]
+    pub fn retirement_of(&self, label: &str) -> Option<(&str, &[String])> {
+        if !label::valid(label) {
+            return None;
+        }
+        let mut candidates: Vec<&str> = vec![label];
+        candidates.extend(label::ancestors(label).into_iter().rev());
+        for candidate in candidates {
+            if let Some((spelling, replacements)) = self.retired.get_key_value(candidate) {
+                return Some((spelling.as_str(), replacements.as_slice()));
+            }
+        }
+        None
+    }
+
+    /// The vocabulary one run works in: the shipped registry plus whatever
+    /// `effects.labels:` opened (`registry.rb:99`). A label at or under a
+    /// retired spelling is left out here, one label at a time, so it un-names
+    /// nothing else; a failure degrades to the shipped vocabulary rather than
+    /// taking the run down.
+    #[must_use]
+    pub fn for_configuration(&self, labels: &[String]) -> Self {
+        let added: Vec<String> = labels
+            .iter()
+            .filter(|label| self.retirement_of(label).is_none())
+            .cloned()
+            .collect();
+        if added.is_empty() {
+            return self.clone();
+        }
+        self.with(&added, None).unwrap_or_else(|_| self.clone())
+    }
+
+    /// A new registry carrying `labels` on top of this one (`registry.rb:156`).
+    ///
+    /// `owner` is the identity opening a root: a plugin id, or a framework
+    /// root it owns. `None` is the project, which may open any root. Every
+    /// added label must be well-formed, not retired, and either descend from a
+    /// root this registry already knows or open a root equal to `owner`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidLabel`] or [`Error::Ownership`].
+    pub fn with(&self, labels: &[String], owner: Option<&str>) -> Result<Self, Error> {
+        for label in labels {
+            if !label::valid(label) {
+                return Err(Error::InvalidLabel {
+                    context: "effects.labels".to_string(),
+                    label: label.clone(),
+                });
+            }
+            self.check_ownership(label, owner)?;
+        }
+        let mut all = self.labels.clone();
+        all.extend(labels.iter().cloned());
+        Ok(Self::from_parts(
+            self.vocabulary_version,
+            all,
+            self.retired.clone(),
+            self.descriptions.clone(),
+        ))
+    }
+
+    fn check_ownership(&self, label: &str, owner: Option<&str>) -> Result<(), Error> {
+        self.check_not_retired(label, owner)?;
+        let Some(root) = label::root(label) else {
+            return Err(Error::InvalidLabel {
+                context: "effects.labels".to_string(),
+                label: label.to_string(),
+            });
+        };
+        if self.roots.iter().any(|existing| existing == root) {
+            return Ok(());
+        }
+        if owner.is_none() || owner == Some(root) {
+            return Ok(());
+        }
+        Err(Error::Ownership {
+            message: format!(
+                "{:?} may not open the effect-label root {:?} (from {:?}); a non-project \
+                 extender opens only the root it owns",
+                owner.unwrap_or(""), root, label
+            ),
+        })
+    }
+
+    /// ADR-103 WD21 — a retired spelling stays reserved: a label at or under
+    /// one would revive a spelling the vocabulary moved.
+    fn check_not_retired(&self, label: &str, owner: Option<&str>) -> Result<(), Error> {
+        let Some((node, replacement)) = self.retirement_of(label) else {
+            return Ok(());
+        };
+        let hint = if replacement.is_empty() {
+            "it names nothing now".to_string()
+        } else {
+            format!("write under {} instead", replacement.join(" or "))
+        };
+        Err(Error::Ownership {
+            message: format!(
+                "{} may not open {:?}: {:?} is a retired effect-label spelling ({hint})",
+                owner.unwrap_or("the project"),
+                label,
+                node
+            ),
+        })
     }
 
     /// The data file's `descriptions:` — one whitespace-normalised line per
@@ -241,44 +354,53 @@ mod tests {
 
     #[test]
     fn known_admits_a_declared_row() {
-        assert!(registry().known("global.read"));
-        assert!(registry().labels().iter().any(|l| l == "global.read"));
+        assert!(registry().known("reads-global"));
+        assert!(registry().labels().iter().any(|l| l == "reads-global"));
+        assert!(registry().known("writes-this"));
+        assert!(registry().known("writes-this.memo"));
     }
 
-    /// THE trap this slice exists to pin. `global`, `email`, `job` and `cache`
-    /// are roots that no row spells; they are recognised only because
-    /// `global.read` / `email.send` / `job.enqueue` / `cache.read` declare
-    /// descendants. `core.yml`'s `global` posture emits the bare `global`, so a
-    /// port validating against the 36 declared rows REJECTS the shipped
-    /// catalogue. Measured against the pinned loader in the slice-1 probe § 1a.
+    /// THE trap this slice exists to pin. `email`, `job` and `cache` are roots
+    /// that no row spells; they are recognised only because `email.send` /
+    /// `job.enqueue` / `cache.read` declare descendants. A port validating
+    /// against the declared rows alone REJECTS a bound naming an implied root.
     #[test]
-    fn known_admits_the_four_implied_roots() {
-        for implied in ["global", "email", "job", "cache"] {
+    fn known_admits_the_implied_roots() {
+        for implied in ["email", "job", "cache"] {
             assert!(registry().known(implied), "{implied:?} must be a recognised bound");
             assert!(
                 !registry().labels().iter().any(|l| l == implied),
                 "{implied:?} must NOT be a declared row — it is implied only"
             );
         }
+        assert_eq!(
+            registry().roots(),
+            [
+                "cache", "email", "exit", "failure", "ffi", "io", "job", "nondeterministic",
+                "reads-global", "sleep", "telemetry", "writes-args", "writes-global", "writes-this"
+            ]
+        );
     }
 
     #[test]
     fn known_rejects_a_plausible_label_nobody_registered() {
         assert!(!registry().known("io.smtp"));
         assert!(!registry().known("rails.activejob.enqueue"));
+        // A retired vocabulary-1 spelling is no longer known.
+        assert!(!registry().known("mutate.self"));
         // Not a label at all.
         assert!(!registry().known("IO"));
     }
 
     #[test]
     fn suggest_offers_a_registered_spelling_for_a_near_miss() {
-        assert_eq!(registry().suggest("nondet.tim"), Some("nondet.time"));
-        assert_eq!(registry().suggest("io.fs.writ"), Some("io.fs.write"));
+        assert_eq!(registry().suggest("nondeterministic.tim"), Some("nondeterministic.time"));
+        assert_eq!(registry().suggest("io.files.writ"), Some("io.files.write"));
     }
 
     #[test]
     fn suggest_declines_for_a_recognised_or_distant_spelling() {
-        assert_eq!(registry().suggest("io.fs.write"), None);
+        assert_eq!(registry().suggest("io.files.write"), None);
         assert_eq!(registry().suggest("completely.unrelated.spelling"), None);
         assert_eq!(registry().suggest("NOT A LABEL"), None);
     }
@@ -286,7 +408,7 @@ mod tests {
     #[test]
     fn descriptions_are_read_and_whitespace_normalised() {
         let descriptions = registry().descriptions();
-        assert_eq!(descriptions.len(), 11, "one line per root at v0.3.8");
+        assert_eq!(descriptions.len(), 14, "one line per root at v0.5.1");
         for root in registry().roots() {
             assert!(descriptions.contains_key(root), "{root:?} has no description");
         }
@@ -299,20 +421,52 @@ mod tests {
     }
 
     #[test]
-    fn retired_is_empty_at_vocabulary_one() {
-        assert_eq!(registry().vocabulary_version(), 1);
+    fn retired_at_vocabulary_two() {
+        assert_eq!(registry().vocabulary_version(), 2);
         for declared in registry().labels() {
             assert_eq!(registry().retired(declared), None, "{declared:?}");
         }
+        assert_eq!(registry().retired("mutate.self"), Some(["writes-this".to_string()].as_slice()));
+        assert_eq!(
+            registry().retired("nondet.time"),
+            Some(["nondeterministic.time".to_string()].as_slice())
+        );
+        assert_eq!(
+            registry().retired("io.signal"),
+            Some(["io.process.signal".to_string()].as_slice())
+        );
+        assert_eq!(
+            registry().retired("global"),
+            Some(["reads-global".to_string(), "writes-global".to_string()].as_slice())
+        );
+        assert_eq!(registry().retired("mutate.local"), Some([].as_slice()));
         assert_eq!(registry().retired("io.sql"), None);
     }
 
     #[test]
+    fn retirement_of_walks_ancestors_innermost_first() {
+        assert_eq!(
+            registry().retirement_of("io.fs.s3"),
+            Some(("io.fs", ["io.files".to_string()].as_slice()))
+        );
+        assert_eq!(
+            registry().retirement_of("mutate.self.memo"),
+            Some(("mutate.self.memo", ["writes-this.memo".to_string()].as_slice()))
+        );
+        assert_eq!(
+            registry().retirement_of("mutate.cache"),
+            Some((
+                "mutate",
+                ["writes-this".to_string(), "writes-args".to_string(), "writes-global".to_string()]
+                    .as_slice()
+            ))
+        );
+        assert_eq!(registry().retirement_of("writes-this"), None);
+    }
+
+    #[test]
     fn a_retired_scalar_and_a_retired_list_both_read() {
-        // The mechanism, exercised on synthetic bytes — the shipped table is
-        // empty, and an entry there without a `vocabulary:` bump would be a
-        // vocabulary-evolution violation.
-        let source = "vocabulary: 2\nlabels: [io.net]\nretired:\n  io.sql: io.db\n  io.old: [io.db.read, io.db.write]\n";
+        let source = "vocabulary: 2\nlabels: [io.network]\nretired:\n  io.sql: io.db\n  io.old: [io.db.read, io.db.write]\n";
         let parsed = super::Registry::from_yaml_str(source).expect("parses");
 
         assert_eq!(parsed.retired("io.sql"), Some(["io.db".to_string()].as_slice()));
@@ -320,7 +474,42 @@ mod tests {
             parsed.retired("io.old"),
             Some(["io.db.read".to_string(), "io.db.write".to_string()].as_slice())
         );
-        assert_eq!(parsed.retired("io.net"), None);
+        assert_eq!(parsed.retired("io.network"), None);
+    }
+
+    #[test]
+    fn for_configuration_leaves_a_label_under_a_retired_spelling_out_and_keeps_the_rest() {
+        let extended = registry().for_configuration(&[
+            "billing.charge".to_string(),
+            "mutate.cache".to_string(),
+        ]);
+        assert!(extended.known("billing.charge"));
+        assert!(!extended.known("mutate.cache"));
+        assert_eq!(
+            extended.retirement_of("mutate.cache"),
+            Some((
+                "mutate",
+                ["writes-this".to_string(), "writes-args".to_string(), "writes-global".to_string()]
+                    .as_slice()
+            ))
+        );
+        // The shipped vocabulary is untouched.
+        assert!(!registry().known("billing.charge"));
+    }
+
+    #[test]
+    fn a_retired_root_stays_reserved() {
+        let error = registry().with(&["mutate.foo".to_string()], None).expect_err("refuses");
+        assert!(matches!(error, crate::Error::Ownership { .. }), "{error}");
+        assert!(error.to_string().contains("mutate"), "{error}");
+        let error = registry().with(&["io.fs.s3".to_string()], None).expect_err("refuses");
+        assert!(error.to_string().contains("io.files"), "{error}");
+        // A non-project owner may not open a root it does not own.
+        let error = registry().with(&["billing.charge".to_string()], Some("rails"))
+            .expect_err("refuses");
+        assert!(error.to_string().contains("billing"), "{error}");
+        // …and the project (owner None) may.
+        assert!(registry().with(&["billing.charge".to_string()], None).is_ok());
     }
 
     #[test]

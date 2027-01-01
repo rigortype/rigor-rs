@@ -39,10 +39,10 @@ use crate::label;
 /// (`lib/rigor/effects/narrowing.rb:55`), vendored as NAMES only.
 ///
 /// Slice 1 validates a row's `narrow:` against this list — upstream rejects an
-/// unknown handler at load time rather than at call time — and implements none
-/// of the bodies. `core.yml` uses six of the seven across seven rows;
-/// `sql_verb` has no `core.yml` row at all and serves PLUGIN rows, which
-/// ADR-0043 puts out of scope.
+/// unknown handler at load time rather than at call time. `core.yml` at
+/// `v0.5.1` uses seven of the eight across fourteen rows (`path_resolution`
+/// joined at #3908); `sql_verb` has no `core.yml` row at all and serves PLUGIN
+/// rows, which ADR-0043 puts out of scope.
 pub const NARROWING_HANDLERS: &[&str] = &[
     "kernel_open",
     "file_open",
@@ -51,6 +51,7 @@ pub const NARROWING_HANDLERS: &[&str] = &[
     "random_new",
     "uri_open",
     "sql_verb",
+    "path_resolution",
 ];
 
 /// The mutator sets a class may name, by reference (upstream's
@@ -725,7 +726,7 @@ mod tests {
     #[test]
     fn the_singleton_side_is_a_separate_bucket() {
         assert_eq!(catalog().lookup_with("File", "write", true, true).expect("rowed").labels(), [
-            "io.fs.write"
+            "io.files.write"
         ]);
         // Kernel's singleton side is the `module_function` copy — a value
         // class, not the instance side's `world`.
@@ -763,7 +764,7 @@ mod tests {
         // `TCPSocket.new` has no row; the `net` posture answers, and slice 2's
         // origin key for it is still `catalogue:TCPSocket.new`.
         let entry = catalog().lookup_with("TCPSocket", "new", true, true).expect("posture");
-        assert_eq!(entry.labels(), ["io.net"]);
+        assert_eq!(entry.labels(), ["io.network"]);
         assert!(entry.posture());
     }
 
@@ -774,10 +775,10 @@ mod tests {
     #[test]
     fn a_narrowed_row_answers_its_unnarrowed_upper_bound() {
         // Upstream's own answer when handed no call node — the sound bound the
-        // handler degrades to. `File.open` narrows to `io.fs.read` /
-        // `io.fs.write` on a literal mode; unnarrowed it is `io.fs`.
+        // handler degrades to. `File.open` narrows to `io.files.read` /
+        // `io.files.write` on a literal mode; unnarrowed it is `io.files`.
         let entry = catalog().lookup_with("File", "open", true, true).expect("rowed");
-        assert_eq!(entry.labels(), ["io.fs"]);
+        assert_eq!(entry.labels(), ["io.files"]);
 
         let row = catalog()
             .class_entry("File")
@@ -802,6 +803,13 @@ mod tests {
             ("Random", "new", true),
             ("URI", "open", true),
             ("OpenURI", "open_uri", true),
+            ("File", "realpath", true),
+            ("File", "realdirpath", true),
+            ("File", "absolute_path", true),
+            ("File", "expand_path", true),
+            ("Pathname", "realpath", false),
+            ("Pathname", "realdirpath", false),
+            ("Pathname", "expand_path", false),
         ];
         for (owner, selector, singleton) in narrowed {
             let resolved = catalog()
@@ -812,7 +820,7 @@ mod tests {
             };
             assert!(row.narrow().is_some(), "{owner}.{selector} lost its narrow: handler");
         }
-        // …and exactly seven rows in the shipped catalogue carry one, so a
+        // …and exactly fourteen rows in the shipped catalogue carry one, so a
         // handler upstream ADDS fails here rather than in a corpus nobody runs.
         let with_handler = catalog()
             .class_names()
@@ -854,13 +862,13 @@ mod tests {
         // An EXPLICIT `mutates: receiver` row still reads.
         assert!(catalog().lookup("Array", "shuffle!").expect("rowed").mutates_receiver());
 
-        // Three classes name a set; nothing else expands one.
+        // Four classes name a set; nothing else expands one.
         let with_set: Vec<&str> = catalog()
             .class_names()
             .into_iter()
             .filter(|name| catalog().class_entry(name).expect("listed").mutator_set().is_some())
             .collect();
-        assert_eq!(with_set, ["Array", "Hash", "String"]);
+        assert_eq!(with_set, ["Array", "Hash", "Set", "String"]);
     }
 
     #[test]
@@ -911,24 +919,25 @@ mod tests {
     fn the_shipped_catalogue_has_the_shape_the_probe_measured() {
         let catalog = catalog();
         assert_eq!(catalog.schema(), 1);
-        assert_eq!(catalog.class_names().len(), 82);
+        assert_eq!(catalog.vocabulary(), Some(2));
+        assert_eq!(catalog.class_names().len(), 86);
         assert_eq!(catalog.universal().len(), 34);
         assert_eq!(
             ["value", "world", "fs", "net", "ipc", "http", "process", "signal", "global",
-             "nondet", "ffi", "stdout", "stderr", "stdin"]
+             "env", "nondet", "ffi", "stdout", "stderr", "stdin"]
                 .iter()
                 .filter(|name| catalog.posture_labels(name).is_some())
                 .count(),
-            14
+            15
         );
 
         let (instance, singleton) = catalog.class_names().iter().fold((0, 0), |acc, name| {
             let entry = catalog.class_entry(name).expect("listed");
             (acc.0 + entry.instance_methods().len(), acc.1 + entry.singleton_methods().len())
         });
-        // 420 at `v0.3.4`; `v0.3.8` adds four `Socket` singleton rows (#458)
-        // and two rowless `net`-posture classes, `Net::IMAP` / `Net::POP3` (#463).
-        assert_eq!((instance, singleton, instance + singleton), (216, 208, 424));
+        // 420 at `v0.3.4`; 424 at `v0.3.8`; `v0.5.1` (vocabulary 2) adds 4
+        // classes / 19 rows.
+        assert_eq!((instance, singleton, instance + singleton), (233, 210, 443));
     }
 
     #[test]
@@ -945,7 +954,7 @@ mod tests {
             })
             .filter(|row| row.labels().is_empty())
             .count();
-        assert_eq!(empty_rows, 77, "the ∅-row count the probe measured");
+        assert_eq!(empty_rows, 84, "the ∅-row count at v0.5.1");
     }
 
     #[test]
@@ -1042,12 +1051,16 @@ mod tests {
         // splice the row's mapping into the enclosing `methods:` map instead of
         // filing it under the selector. Four rows depend on this.
         assert_eq!(catalog().lookup("IO", "<<").expect("rowed").labels(), ["io"]);
-        assert_eq!(catalog().lookup("File", "<<").expect("rowed").labels(), ["io.fs.write"]);
+        assert_eq!(catalog().lookup("File", "<<").expect("rowed").labels(), ["io.files.write"]);
         assert_eq!(catalog().lookup("Logger", "<<").expect("rowed").labels(), [
             "io", "telemetry"
         ]);
         assert_eq!(catalog().lookup("SizedQueue", "<<").expect("rowed").labels(), ["io"]);
-        // …and exactly four rows carry it, so a loader that swallowed one
+        assert_eq!(
+            catalog().lookup("Thread::SizedQueue", "<<").expect("rowed").labels(),
+            ["io"]
+        );
+        // …and exactly five rows carry it, so a loader that swallowed one
         // silently would fail here rather than in a corpus nobody runs.
         let merge_rows = catalog()
             .class_names()
@@ -1058,6 +1071,6 @@ mod tests {
                     || entry.singleton_methods().contains_key("<<")
             })
             .count();
-        assert_eq!(merge_rows, 4);
+        assert_eq!(merge_rows, 5);
     }
 }
