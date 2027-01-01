@@ -462,10 +462,7 @@ pub(crate) fn widen_clause_entry(
     if writes.is_empty() {
         return None;
     }
-    let mut names = writes.repeated.clone();
-    for &node in clause {
-        collect_mentions(ast, node, &writes.names, &mut names);
-    }
+    let names = widened_clause_names(ast, writes, clause);
 
     let untyped = interner.untyped();
     let mut out = scope.clone();
@@ -488,6 +485,20 @@ pub(crate) fn widen_clause_entry(
         }
     }
     changed.then_some(out)
+}
+
+/// The names `ClauseWidening.widen` picks for `clause` against `writes`:
+/// every repeated write plus every name the clause mentions.
+pub(crate) fn widened_clause_names(
+    ast: &LoweredAst,
+    writes: &ClauseWrites,
+    clause: &[NodeId],
+) -> HashSet<String> {
+    let mut names = writes.repeated.clone();
+    for &node in clause {
+        collect_mentions(ast, node, &writes.names, &mut names);
+    }
+    names
 }
 
 fn collect_mentions(

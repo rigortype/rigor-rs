@@ -310,16 +310,6 @@ pub fn evaluate_program(
     evaluate_program_with_shadow(ast, typer, interner, true, true, true)
 }
 
-/// The plain-recording evaluation (risk 12): clauses record the
-/// `at_raise_edge_facts` entry, the widened pass runs unrecorded.
-pub(crate) fn evaluate_program_plain(
-    ast: &LoweredAst,
-    typer: &Typer<'_>,
-    interner: &mut Interner,
-) -> Evaluation {
-    evaluate_program_with_shadow(ast, typer, interner, true, true, false)
-}
-
 /// The production scope-reader evaluation under the S8 loop-consumer
 /// switch: the loop machine is on (S8 switched those consumers) but the
 /// exception machine stays dark — S9 is `Kind: neutral`, so a `begin` /
@@ -958,28 +948,37 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         {
             return;
         }
-        let (operands, record_node): (Vec<NodeId>, NodeId) = match self.ast.get(node).clone() {
-            Node::Return { values, .. } => (values, node),
+        let (operands, record_node): (Vec<NodeId>, NodeId) = match self.ast.get(node) {
+            Node::Return { values, .. } => (values.clone(), node),
             Node::Statements {
                 kind: StatementsKind::Jump(JumpKind::Next | JumpKind::Break),
                 body,
                 ..
-            } => (body, node),
+            } => (body.clone(), node),
             Node::AttrWrite {
                 receiver, value, ..
             } => (
-                receiver.into_iter().chain(std::iter::once(value)).collect(),
+                receiver
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(*value))
+                    .collect(),
                 node,
             ),
             Node::ClassDef {
                 superclass_expr: Some(superclass),
                 ..
-            } => (vec![superclass], superclass),
+            } => (vec![*superclass], *superclass),
             Node::Definition {
                 is_singleton_class: false,
                 receiver_expr: Some(receiver),
                 ..
-            } => (vec![receiver], receiver),
+            } => (vec![*receiver], *receiver),
+            Node::Definition {
+                is_singleton_class: true,
+                singleton_operand: Some(operand),
+                ..
+            } => (vec![*operand], *operand),
             Node::Call {
                 block_param_defaults,
                 ..
@@ -993,13 +992,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 span,
                 ..
             } if !body.is_empty()
-                && (self.ast.yield_spans().iter().any(|(s, _)| *s == span)
+                && (self.ast.yield_spans().iter().any(|(s, _)| *s == *span)
                     || self
                         .ast
                         .hand_off(node)
                         .is_some_and(|hand| hand.kind == rigor_parse::HandOffKind::Super)) =>
             {
-                (body, node)
+                (body.clone(), node)
             }
             _ => return,
         };
@@ -2070,6 +2069,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         );
         let mut rescue_chain = self.collect_rescue_chain_results(
             clauses,
+            main_body,
             &rescue_entry,
             edge.as_ref(),
             edge.is_some(),
@@ -2241,6 +2241,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         );
         let chain = self.collect_rescue_chain_results(
             clauses,
+            main_body,
             entry,
             edge,
             true,
@@ -2258,6 +2259,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     fn collect_rescue_chain_results(
         &mut self,
         clauses: &[rigor_parse::RescueClause],
+        main_body: &[NodeId],
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
         retried: bool,
@@ -2275,17 +2277,52 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.interner,
             )
         };
+        // Pin-safety floor: the v0.4.9 oracle's syntactic `ClauseWidening`
+        // census widens every entry-bound local/ivar the protected body
+        // writes and the clause mentions, plus every repeated write, at any
+        // depth short of a `def`/`class`/`module` (blocks, lambdas and dead
+        // branches included). Flooring those names here keeps the new
+        // raise-edge pass a zero-FP subset of the pin on shapes the v0.5.1
+        // edge is more precise about (shadowed block locals, dead writes,
+        // stored-block ivar writes). Nil under a retry edge, as in the pin.
+        let pin_writes = edge
+            .is_none()
+            .then(|| exception_flow::clause_writes(self.ast, main_body));
         let mut results = Vec::new();
         for clause in clauses {
-            let mut rescue_scope = self.bind_rescue_reference(clause, &entry);
+            let clause_entry = pin_writes
+                .as_ref()
+                .and_then(|writes| {
+                    exception_flow::widen_clause_entry(
+                        self.ast,
+                        &entry,
+                        Some(writes),
+                        &clause.body,
+                        self.interner,
+                    )
+                })
+                .unwrap_or_else(|| entry.clone());
+            let mut rescue_scope = self.bind_rescue_reference(clause, &clause_entry);
             if !exits::switch_on() {
                 if let Some(source) = legacy_guard_scope {
                     rescue_scope = rescue_scope.with_guard_evidence_from(source);
                 }
             }
-            let plain_scope = plain
-                .as_ref()
-                .map(|plain_entry| self.bind_rescue_reference(clause, plain_entry));
+            let plain_scope = plain.as_ref().map(|plain_entry| {
+                let widened = pin_writes
+                    .as_ref()
+                    .and_then(|writes| {
+                        exception_flow::widen_clause_entry(
+                            self.ast,
+                            plain_entry,
+                            Some(writes),
+                            &clause.body,
+                            self.interner,
+                        )
+                    })
+                    .unwrap_or_else(|| plain_entry.clone());
+                self.bind_rescue_reference(clause, &widened)
+            });
             // `retry_scope_recorder` (:3269): the entry scope of each `retry`
             // the chain reaches is a scope control carries back into the
             // primary body.
@@ -10726,7 +10763,9 @@ end
         let scope = evaluation.table.get(read).unwrap();
         assert!(has_constant_str(&interner, scope.local("x").unwrap(), "k"));
 
-        // A block's own local of the name is not floored.
+        // A block's own local of the name is still floored by the pin-safety
+        // ClauseWidening floor: the pin's syntactic write census counts the
+        // shadowed block-local write and widens the outer name.
         let (interner, ast, evaluation) = evaluate_source(
             "x = nil\nbegin\n  [1].each { |x| x = 2 }\nrescue ArgumentError\n  x\nend\n",
         );
@@ -10735,7 +10774,7 @@ end
             _ => None,
         }).last().unwrap();
         let scope = evaluation.table.get(read).unwrap();
-        assert!(has_nil(&interner, scope.local("x").unwrap()));
+        assert!(has_dynamic(&interner, scope.local("x").unwrap()));
     }
 
     #[test]

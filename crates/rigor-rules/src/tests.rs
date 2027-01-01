@@ -9510,16 +9510,12 @@ fn rescue_exception_designator_write_does_not_leak_to_continuation() {
     assert!(run(b"x = \"a\"; begin; raise; rescue; x = StandardError; end; x.w\n").is_empty());
     assert!(run(b"x = \"a\"; begin; raise; rescue (x = StandardError); end; x.upcase\n").is_empty());
 
-    // Phase 2.8 raise-edge recording drops the designator write from the
-    // clause entry, so the pre-begin pin of x survives both dead writes and
-    // the continuation call fires (matching the v0.5.1 oracle). A nested
-    // begin's designator write is still a raise source of the outer begin,
-    // which floors x before its rescue clause.
+    // ClauseWidening reads the protected body syntactically. It counts the
+    // two dead writes, and it counts a nested begin's designator write for an
+    // outer rescue that mentions the name. Neither continuation can pin x.
     let diags = run(b"x = \"a\"; begin; if false; x = 1; x = 2; end; raise; rescue (x = StandardError); end; x.w\n");
-    assert_eq!(diags.len(), 2, "expected the dead-branch warning and the continuation call, got {diags:?}");
+    assert_eq!(diags.len(), 1, "expected only the dead-branch warning, got {diags:?}");
     assert_eq!(diags[0].rule_id, "flow.unreachable-branch");
-    assert_eq!(diags[1].rule_id, CALL_UNDEFINED_METHOD);
-    assert_eq!(diags[1].message, "undefined method `w' for \"a\"");
     assert!(run(b"x = \"a\"; begin; begin; raise; rescue (x = StandardError); end; rescue; x.upcase; end; x.w\n").is_empty());
 
     // A heredoc interpolation is a structural child of the construct even

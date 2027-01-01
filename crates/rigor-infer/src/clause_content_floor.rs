@@ -627,11 +627,11 @@ fn may_touch_capture(ast: &LoweredAst, body: &[NodeId], scope: &Scope) -> bool {
                 if receiver.is_some() && MUTATOR_METHODS.contains(&method.as_str()) {
                     return true;
                 }
-                if matches!(
-                    method.as_str(),
-                    "send" | "public_send" | "__send__" | "instance_eval" | "instance_exec"
-                        | "instance_variable_set"
-                ) {
+                if method == "instance_variable_set"
+                    && !args.is_empty()
+                    && (receiver.is_none()
+                        || matches!(receiver, Some(r) if matches!(ast.get(*r), Node::SelfExpr { .. })))
+                {
                     return true;
                 }
                 if (receiver.is_none()

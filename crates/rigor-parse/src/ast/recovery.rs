@@ -245,6 +245,10 @@ fn collect_recoverable<'pr>(
         /// Depth of `while`/`until`/`for` bodies the walk is inside —
         /// see [`Recovered::inside_loop`].
         inside_loop: u32,
+        /// Depth of `rescue` MODIFIER operands the walk is inside: their
+        /// ivar writes are recovered so `eval_rescue_modifier` sees the
+        /// operand write (`(@x = "s") rescue nil`).
+        rescue_modifier: u32,
         /// Depth of constant-path write TARGETS the walk is inside
         /// (`(expr)::K = v`). The reference's def-attribution walk reaches
         /// a `def` in the dynamic base through the write's ordinary child
@@ -763,6 +767,7 @@ fn collect_recoverable<'pr>(
             // `evaluate`-only effect (a compound attribute write's
             // widening) lands inside either side (rigor-rs#343).
             let arm = node.rescue_expression();
+            self.rescue_modifier += 1;
             self.typed_subtree(|c| {
                 if rescue_arm_exits(&arm) && !c.arm_lands(&arm) {
                     c.visit(&node.expression());
@@ -771,6 +776,47 @@ fn collect_recoverable<'pr>(
                     c.under_join(|c2| ruby_prism::visit_rescue_modifier_node(c2, node));
                 }
             });
+            self.rescue_modifier -= 1;
+        }
+        fn visit_instance_variable_write_node(
+            &mut self,
+            node: &ruby_prism::InstanceVariableWriteNode<'pr>,
+        ) {
+            if self.rescue_modifier > 0 {
+                self.push(node.as_node());
+            } else {
+                ruby_prism::visit_instance_variable_write_node(self, node);
+            }
+        }
+        fn visit_instance_variable_operator_write_node(
+            &mut self,
+            node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>,
+        ) {
+            if self.rescue_modifier > 0 {
+                self.push(node.as_node());
+            } else {
+                ruby_prism::visit_instance_variable_operator_write_node(self, node);
+            }
+        }
+        fn visit_instance_variable_and_write_node(
+            &mut self,
+            node: &ruby_prism::InstanceVariableAndWriteNode<'pr>,
+        ) {
+            if self.rescue_modifier > 0 {
+                self.push(node.as_node());
+            } else {
+                ruby_prism::visit_instance_variable_and_write_node(self, node);
+            }
+        }
+        fn visit_instance_variable_or_write_node(
+            &mut self,
+            node: &ruby_prism::InstanceVariableOrWriteNode<'pr>,
+        ) {
+            if self.rescue_modifier > 0 {
+                self.push(node.as_node());
+            } else {
+                ruby_prism::visit_instance_variable_or_write_node(self, node);
+            }
         }
         // `and_or_with_edges`: the LEFT operand's scope feeds the right and
         // the final join — a left-side narrowing survives, so the left
@@ -1234,6 +1280,7 @@ fn collect_recoverable<'pr>(
         dead: u32::from(marks.dead),
         closure: u32::from(marks.closure),
         inside_loop: u32::from(marks.inside_loop),
+        rescue_modifier: 0,
         const_path_target: 0,
     };
     // Visit the wrapper's CHILDREN (not the wrapper itself), so we don't re-handle
