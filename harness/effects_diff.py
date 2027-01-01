@@ -461,8 +461,9 @@ EMPTY_REACH_NOTE = (
     "# `rigor effects update` prints the presets this project's plugins actually register.",
 )
 # `Summary::TRIVIAL_BOUND` (`summary.rb:37`) and `Snapshot::SYNTHESISED_ORIGINS`
-# (`snapshot.rb:286`).
-TRIVIAL_BOUND = ("mutate.local",)
+# (`snapshot.rb:286`). At `v0.5.1` the bound is `LabelSet::EMPTY` (vocabulary 2
+# dropped the `mutate.local` spelling), so only a label-less summary is trivial.
+TRIVIAL_BOUND = ()
 SYNTHESISED_ORIGINS = {"construct:attr-writer"}
 DEFAULT_SNAPSHOT_PATH = ".rigor-effects.yml"
 PORT_REGISTRY = os.path.join(REPO, "crates", "rigor-effects", "vendor", "effects", "registry.yml")
@@ -730,9 +731,15 @@ def _canonicalize(value):
     return value
 
 
+# `Identity::EDITOR_ONLY_KEYS` (`identity.rb:45`): effects sub-keys that decide
+# only whether the editor collects, never what a summary means, so they are
+# excluded from the digest (and from the snapshot header).
+EDITOR_ONLY_KEYS = ("lsp",)
+
+
 def config_digest(effects_block):
-    """`Snapshot.config_digest` / `Identity.config_digest` (`identity.rb:90-92`):
-    `SHA256(JSON.generate(canonicalize(configuration.effects || {})))`.
+    """`Snapshot.config_digest` / `Identity.config_digest` (`identity.rb:108-109`):
+    `SHA256(JSON.generate(canonicalize((configuration.effects || {}).except(*EDITOR_ONLY_KEYS))))`.
 
     Recomputed here rather than read from either engine. What it catches: a pin
     that changes the recipe, and a project whose `effects:` block the reference
@@ -743,7 +750,9 @@ def config_digest(effects_block):
     """
     # `JSON.generate` is compact and leaves non-ASCII as UTF-8; `separators` and
     # `ensure_ascii=False` are the matching spelling.
-    wire = json.dumps(_canonicalize(effects_block), separators=(",", ":"), ensure_ascii=False)
+    filtered = {key: value for key, value in (effects_block or {}).items()
+                if key not in EDITOR_ONLY_KEYS}
+    wire = json.dumps(_canonicalize(filtered), separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(wire.encode("utf-8")).hexdigest()
 
 
@@ -986,19 +995,25 @@ def snapshot_controls():
          len(compare_snapshot_headers({**header, "config_digest": "e"}, port_header)) == 1),
         # omit?, clause by clause, including the one issue #116 is about.
         ("a trivial row is omitted",
-         omit(True, True, {"construct:ivar-write"}, ["mutate.local"], [])),
+         omit(True, True, {"construct:ivar-write"}, ["writes-this"], [])),
         ("a taint-only row is omitted", omit(False, False, {}, [], [])),
-        ("a TAINTED `mutate.local` row is KEPT — the § 5a inversion, in one line",
-         not omit(False, False, {"construct:receiver-mutation"}, ["mutate.local"], [])),
+        ("a TAINTED `writes-this` row is KEPT — the § 5a inversion, in one line",
+         not omit(False, False, {"construct:receiver-mutation"}, ["writes-this"], [])),
         ("a synthesised attr-writer row is omitted",
-         omit(False, True, {"construct:attr-writer"}, ["mutate.self"], [])),
+         omit(False, True, {"construct:attr-writer"}, ["writes-this"], [])),
         ("a hand-written writer keeps its row",
-         not omit(False, True, {"construct:ivar-write"}, ["mutate.self"], [])),
+         not omit(False, True, {"construct:ivar-write"}, ["writes-this"], [])),
         # The label algebra is segment-aware, not a string prefix.
         ("`io` admits `io.net.http`", _admits(["io"], "io.net.http")),
         ("`io` does NOT admit `iota`", not _admits(["io"], "iota")),
-        ("`mutate.self` is outside the trivial bound",
-         not _subsumed_by(["mutate.self"], TRIVIAL_BOUND)),
+        ("a hyphenated label admits its dot child",
+         _admits(["writes-this"], "writes-this.memo")),
+        ("`writes-this` does NOT admit `writes-thisish`",
+         not _admits(["writes-this"], "writes-thisish")),
+        ("the empty proven set is inside the trivial bound",
+         _subsumed_by([], TRIVIAL_BOUND)),
+        ("`writes-this` is outside the trivial bound",
+         not _subsumed_by(["writes-this"], TRIVIAL_BOUND)),
         # The serialiser's three omissions and its JSON scalars.
         ("`declared:` is omitted when empty",
          "declared" not in render_tables({"A#a": row(["io"])}, {})),
@@ -1012,6 +1027,10 @@ def snapshot_controls():
         # project with no `effects:` block.
         ("an absent `effects:` block digests as sha256('{}')", config_digest({}) ==
          "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"),
+        ("`effects.lsp` is excluded from the digest",
+         config_digest({"lsp": True}) == config_digest({})),
+        ("a non-editor `effects:` key still moves the digest",
+         config_digest({"tolerated": ["io"]}) != config_digest({})),
     ]
     try:
         synthesise_port_methods({"A#a": {"effects": []}})

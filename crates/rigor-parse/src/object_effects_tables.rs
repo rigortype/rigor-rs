@@ -1,16 +1,16 @@
 //! GENERATED — do not hand-edit. `python3 harness/vendor_effects.py`
 //!
 //! Selector tables resolved from the reference's `Rigor::Effects::ObjectEffects`
-//! at tag `v0.5.1` (forward-staged while the pin is `v0.4.9`), over the
+//! at pin `v0.5.1` (39fb67d80), over the
 //! vendored `crates/rigor-effects/vendor/effects/object_effects.yml` and
 //! `projections.yml`. Every absent projection is present here, unconsumed, so a
 //! later slice wires a table rather than re-spelling selectors.
 
-/// sha256 of `vendor/effects/object_effects.yml` (v0.5.1 staged snapshot).
+/// sha256 of `vendor/effects/object_effects.yml` (v0.5.1 pin snapshot).
 pub const OBJECT_EFFECTS_SHA256: &str = "c961a00a325aae4800658d3742c18323d376ac3265fa428db1574e3968b34014";
 
 /// sha256 of `vendor/effects/projections.yml`.
-pub const PROJECTIONS_SHA256: &str = "d728b88772f5d9fb86c44b26e0a013250b432ed84fc9225e165c679586dc129a";
+pub const PROJECTIONS_SHA256: &str = "4c0cc65a09c43762c2400ac3fae9563ab5110809c17332e7d7dc7988a0643809";
 
 /// Every projection name, in the table's definition order.
 pub const PROJECTION_NAMES: &[&str] = &[

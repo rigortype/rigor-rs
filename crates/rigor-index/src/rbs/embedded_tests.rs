@@ -113,6 +113,49 @@ fn e59b_core_overlays_parse_and_hash_rbs3_is_excluded() {
     assert!(!idx.class_has_method("StringIO", "totally_bogus_name"));
 }
 
+/// The `v0.5.1` re-sync's four new `data/core_overlay/` files parse and load
+/// (`io.rbs`, `json.rbs`, `uri.rbs`, `range_percent.rbs`), the three changed
+/// files parse, and `hash_rbs3.rbs` stays out. The gate tables mirror the
+/// reference: `uri`/`json` are library supplements satisfied by
+/// `DEFAULT_LIBRARIES`, `enumerator`/`psych` load under rbs `< 4.3`, and
+/// `range_percent` under `>= 3.6` — all true on the pinned rbs 4.2.
+#[test]
+fn v051_core_overlays_parse_and_load() {
+    for name in [
+        "io.rbs",
+        "json.rbs",
+        "uri.rbs",
+        "range_percent.rbs",
+        "enumerator.rbs",
+        "psych.rbs",
+        "range.rbs",
+    ] {
+        let (_, contents) = EMBEDDED_RBS
+            .iter()
+            .find(|(p, _)| *p == format!("overlay/core_overlay/{name}"))
+            .unwrap_or_else(|| panic!("overlay/core_overlay/{name} not embedded"));
+        assert!(parse(contents).is_ok(), "{name} must parse");
+    }
+    assert!(
+        !EMBEDDED_RBS.iter().any(|(p, _)| p.ends_with("hash_rbs3.rbs")),
+        "hash_rbs3.rbs is gated to rbs < 4.0 upstream and must stay out"
+    );
+    let idx = CoreData::load();
+    // io.rbs: `IO#to_path` through RigorCoreOverlay::IOToPath.
+    assert!(idx.class_has_method("IO", "to_path"));
+    // uri.rbs: `URI::Generic#to_str` through UriGenericToStr.
+    assert!(idx.class_has_method("URI::Generic", "to_str"));
+    // json.rbs: `JSON::State#to_h` / `#to_hash`.
+    assert!(idx.class_has_method("JSON::State", "to_h"));
+    assert!(idx.class_has_method("JSON::State", "to_hash"));
+    // range_percent.rbs: `Range#%`.
+    assert!(idx.class_has_method("Range", "%"));
+    // Must-still-fire controls: genuine typos stay absent.
+    assert!(!idx.class_has_method("IO", "to_path_typo"));
+    assert!(!idx.class_has_method("URI::Generic", "to_str_typo"));
+    assert!(!idx.class_has_method("JSON::State", "to_h_typo"));
+}
+
 /// Step 1 (nilable-RBS-return): an `Optional` return (`String?`) is
 /// preserved as `(class, nilable=true)`; a plain return is `(class, false)`;
 /// and overloads that DISAGREE on nilability collapse to `None` (never

@@ -2,7 +2,7 @@
 #
 # Every `Rigor::Effects::ObjectEffects` projection of the vendored
 # `object_effects.yml`, resolved by asking the reference's own reader at
-# tag `v0.5.1` (forward-staged while the pin is `v0.4.9`), plus the
+# pin `v0.5.1` (39fb67d80), plus the
 # lowercase row-selector vocabulary the source ratchet reads. Never parsed
 # out of the Ruby source (invariant I12).
 schema: 1

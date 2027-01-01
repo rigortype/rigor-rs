@@ -76,15 +76,9 @@ pub use registry::Registry;
 // The vendored bytes, and their provenance anchors.
 // ---------------------------------------------------------------------------
 
-/// The reference pin the effects tree's `registry.yml` / `core.yml` bytes were
-/// taken at. Moves only with `UPSTREAM.md`'s pin, via
-/// `harness/vendor_effects.py`.
-pub const PIN: &str = "v0.4.9";
-
-/// The forward-staged tag `object_effects.yml` and `projections.yml` came
-/// from while [`PIN`] does not carry `data/effects/object_effects.yml`. Retired
-/// automatically at the pin bump that brings the file into the pin.
-pub const STAGED_OBJECT_EFFECTS_TAG: &str = "v0.5.1";
+/// The reference pin the effects tree's vendored files were taken at. Moves
+/// only with `UPSTREAM.md`'s pin, via `harness/vendor_effects.py`.
+pub const PIN: &str = "v0.5.1";
 
 /// `data/effects/registry.yml`, verbatim.
 pub const REGISTRY_YML: &str =
@@ -102,7 +96,7 @@ pub const MUTATORS_YML: &str =
 
 /// `sha256(registry.yml)` at [`PIN`], as recorded in `PROVENANCE.md`.
 pub const REGISTRY_SHA256: &str =
-    "4eefb74c3bbd9969ac5d600d83af050a3dde24aa4c781a1c997c7f8379d5af75";
+    "91d3e93a8219e477767013da680088ad1d1aa882f90227fec081de054a01cd8c";
 
 /// `sha256(core.yml)` at [`PIN`], as recorded in `PROVENANCE.md`.
 ///
@@ -111,11 +105,9 @@ pub const REGISTRY_SHA256: &str =
 /// provenance anchor and upstream's invalidation key are one value — see
 /// [`Catalog::identity`].
 pub const CORE_SHA256: &str =
-    "cbad6511fd1825bf770f5050eb36542cdc22271ac9bb373e0cf44b192fe367a3";
+    "511d9d61654fd9ba01a3c504656b1234a5e951d408b4ac650e51bd2dccfbbc27";
 
-/// `data/effects/object_effects.yml`, forward-staged verbatim from the pinned
-/// submodule's object store at [`STAGED_OBJECT_EFFECTS_TAG`] while the pin is
-/// `v0.4.9`.
+/// `data/effects/object_effects.yml`, verbatim from [`PIN`].
 pub const OBJECT_EFFECTS_YML: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/effects/object_effects.yml"));
 
@@ -130,13 +122,13 @@ pub const PROJECTIONS_YML: &str =
 pub const MUTATORS_SHA256: &str =
     "555648410601cdb44437523e306df85fe4e1f4f00d31c429a84d0471d40718bc";
 
-/// `sha256(object_effects.yml)` at [`STAGED_OBJECT_EFFECTS_TAG`].
+/// `sha256(object_effects.yml)` at [`PIN`].
 pub const OBJECT_EFFECTS_SHA256: &str =
     "c961a00a325aae4800658d3742c18323d376ac3265fa428db1574e3968b34014";
 
 /// `sha256(projections.yml)` as `harness/vendor_effects.py` renders it.
 pub const PROJECTIONS_SHA256: &str =
-    "d728b88772f5d9fb86c44b26e0a013250b432ed84fc9225e165c679586dc129a";
+    "4c0cc65a09c43762c2400ac3fae9563ab5110809c17332e7d7dc7988a0643809";
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     Registry::from_yaml_str(REGISTRY_YML).expect("vendored registry.yml must parse")
@@ -292,8 +284,8 @@ mod tests {
             sha256_hex(OBJECT_EFFECTS_YML.as_bytes()),
             OBJECT_EFFECTS_SHA256,
             "vendor/effects/object_effects.yml has been edited — it is a VERBATIM \
-             staged copy of the reference's data/effects/object_effects.yml at \
-             v0.5.1; re-run `python3 harness/vendor_effects.py` instead of hand-editing it"
+             copy of the reference's data/effects/object_effects.yml at v0.5.1; \
+             re-run `python3 harness/vendor_effects.py` instead of hand-editing it"
         );
         assert_eq!(
             sha256_hex(PROJECTIONS_YML.as_bytes()),
@@ -310,7 +302,7 @@ mod tests {
         // Ruby loader in the slice-1 probe § 1c.
         assert_eq!(
             catalog().identity(),
-            "1:cbad6511fd1825bf770f5050eb36542cdc22271ac9bb373e0cf44b192fe367a3"
+            "1:511d9d61654fd9ba01a3c504656b1234a5e951d408b4ac650e51bd2dccfbbc27"
         );
     }
 }

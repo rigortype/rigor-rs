@@ -3770,52 +3770,52 @@ end
 # OVER, and one that stopped reading rows would lose every label below.
 
 class Rowed
-  # File.delete: io.fs.write
+  # File.delete: io.files.write
   def r_file_delete
     File.delete
   end
 
-  # Dir.delete: io.fs.write
+  # Dir.delete: io.files.write
   def r_dir_delete
     Dir.delete
   end
 
-  # ENV#[]=: global.write
+  # ENV#[]=: writes-global.env
   def r_env_index_set
     ENV[0] = 1
   end
 
-  # ENV#store: global.write
+  # ENV#store: writes-global.env
   def r_env_store
     ENV.store
   end
 
-  # ENV#delete: global.write
+  # ENV#delete: writes-global.env
   def r_env_delete
     ENV.delete
   end
 
-  # ENV#update: global.write
+  # ENV#update: writes-global.env
   def r_env_update
     ENV.update
   end
 
-  # ENV#merge!: global.write
+  # ENV#merge!: writes-global.env
   def r_env_merge_bang
     ENV.merge!
   end
 
-  # ENV#replace: global.write
+  # ENV#replace: writes-global.env
   def r_env_replace
     ENV.replace
   end
 
-  # ENV#clear: global.write
+  # ENV#clear: writes-global.env
   def r_env_clear
     ENV.clear
   end
 
-  # Warning.[]=: global.write
+  # Warning.[]=: writes-global
   def r_warning_index_set
     Warning[0] = 1
   end
@@ -3835,35 +3835,35 @@ end
 # `mutate.local` beside it — a label the oracle does not prove, i.e. an OVER.
 
 class Suppressed
-  # ENV#[]= -> global.write (an object constant has no allocator)
+  # ENV#[]= -> writes-global.env (an object constant has no allocator)
   def s_env_index_set
     recv = ENV
     recv[0] = 1
     nil
   end
 
-  # Thread#[]= -> global.write (a provably-owned instance — the FATAL member)
+  # Thread#[]= -> writes-global (a provably-owned instance — the FATAL member)
   def s_thread_index_set
     recv = Thread.new
     recv[0] = 1
     nil
   end
 
-  # Warning#[]= -> global.write (a singleton row: the receiver is the class object)
+  # Warning#[]= -> writes-global (a singleton row: the receiver is the class object)
   def s_warning_index_set
     recv = Warning
     recv[0] = 1
     nil
   end
 
-  # Encoding#default_external= -> global.write (a singleton row: the receiver is the class object)
+  # Encoding#default_external= -> writes-global.encoding (a singleton row: the receiver is the class object)
   def s_encoding_default_external_set
     recv = Encoding
     recv.default_external = 1
     nil
   end
 
-  # Encoding#default_internal= -> global.write (a singleton row: the receiver is the class object)
+  # Encoding#default_internal= -> writes-global.encoding (a singleton row: the receiver is the class object)
   def s_encoding_default_internal_set
     recv = Encoding
     recv.default_internal = 1
