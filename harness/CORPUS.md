@@ -90,6 +90,32 @@ reference's own trees (`reference/rigor/examples`, `reference/rigor/lib/rigor/ty
 are not in the set; they move with the pin, so pass them by path when a change
 touches what the examples exercise.
 
+## Standing sweep-set baseline (2027-01-01, `v0.5.1`)
+
+Reference at `v0.5.1` (`39fb67d80`), release binary at PR #1515's head.
+**9,036 files, 0 FP candidates, 732 coverage gaps, 1614 / 2346 matched.**
+The v0.5.1 reference retracts some v0.4.9 rows (gitlab-foss 1503 → 1500); the
+port's new held/alias floors and `compact!` nil removal add 2 matched fixture
+rows (run.rb 1425 / 1591, 165 gaps) with 0 unregistered FP. Gaps by rule:
+`call.undefined-method` 481, `call.possible-nil-receiver` 135,
+`call.argument-type-mismatch` 59, `flow.always-truthy-condition` 37,
+`def.override-visibility-reduced` 13, `call.wrong-arity` 5,
+`flow.dead-assignment` 2. Effects gate: `effects_diff.py` normal exit 0,
+0 OVER / 0 DECLARED-MISMATCH (TOTAL MATCH=5852 UNDER=2264; snapshot
+MATCH=660 UNDER=385). Oracle-row corpus: exit 0, match=371 ref-only=87
+future-fp=21 gap=6 drift=0 fp=0 harness-error=0.
+
+| corpus | files | reference | matched | coverage gaps |
+|---|---|---|---|---|
+| mastodon/app | 1293 | 454 | 410 | 44 |
+| gitlab-foss/lib | 4892 | 1500 | 975 | 525 |
+| survey/mail | 196 | 28 | 16 | 12 |
+| survey/Ruby | 192 | 30 | 21 | 9 |
+| survey/dependabot-core | 1864 | 217 | 136 | 81 |
+| survey/concurrent-ruby | 345 | 58 | 11 | 47 |
+| survey/net-ssh | 202 | 53 | 41 | 12 |
+| survey/haml/lib | 52 | 6 | 4 | 2 |
+
 ## Standing sweep-set baseline (2026-12-25, `v0.4.9`)
 
 Reference at `v0.4.9` (`d4a04a505`), release binary at PR #1406's head.

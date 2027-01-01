@@ -31,11 +31,11 @@ re-time). Do not pull F1a/F1g issues piecemeal — the epic names the slices.
   and the retry-edge/break-arg rebinds (#393). Flag-on evidence: +5
   all-match issues (#406 #507 #511 #595 #596), #1032 0/3→2/3
   ([note](notes/20261206-s11a-indexed-narrowing-switch-off.md)).
-- **Pin `v0.4.9`** ([note](notes/20261225-repin-v049.md)). Both exception tables EMPTY — new entries are real findings (`UPSTREAM.md`; overlay/`sig/shims` trap). Reference cites `file.rb:NNN` into the ADR-116-split files are stale.
+- **Pin `v0.5.1`** ([note](notes/20270101-repin-v051.md), [ADR-0050](adr/0050-port-invariants-i1-i3.md)). Oracle stays Ruby 4.0.5 (`UPSTREAM.md` hazard 4); the pin PR is Draft `review:human`, human-merge only (issue #1514). Both exception tables EMPTY; oracle-row corpus exit 0 (fp 0, harness-error 0).
 
-State (2026-12-25, `v0.4.9`): **203 fixtures / 0 unregistered**; sweep
-**0 FP / 430**; effects gate 0 OVER. Clippy `-D warnings`, fresh
-`CARGO_TARGET_DIR`.
+State (2027-01-01, `v0.5.1`): **210 fixtures / 0 unregistered**; run.rb
+1425/1591 (165 gaps); sweep **0 FP / 732**; effects gate 0 OVER; oracle rows
+fp 0. Clippy `-D warnings`, fresh `CARGO_TARGET_DIR`.
 
 ## Standing conclusions (do not re-litigate without new evidence)
 - **Possible-nil / Tier B/C CLOSED, not deferred** — the closing slice deletes

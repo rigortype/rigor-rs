@@ -4680,18 +4680,6 @@ fn collect_held_and_foreign(
             Node::LocalVariableOpWrite { name, .. } => {
                 foreign.insert(name.clone());
             }
-            Node::MultiWrite { targets, .. } => {
-                let mut bound = Vec::new();
-                targets.collect_bound_names(&mut bound);
-                for (name, _) in bound {
-                    foreign.insert(name);
-                }
-            }
-            Node::Loop { index, .. } => {
-                for (name, _) in index {
-                    foreign.insert(name.clone());
-                }
-            }
             Node::Call {
                 receiver,
                 method,
