@@ -2015,7 +2015,9 @@ pub(crate) fn has_non_local_target(targets: &rigor_parse::MultiTargets) -> bool 
             rigor_parse::MultiTarget::Ignored { .. }
             | rigor_parse::MultiTarget::CallTarget { .. }
             | rigor_parse::MultiTarget::Index { .. }
-            | rigor_parse::MultiTarget::Ivar { .. } => true,
+            | rigor_parse::MultiTarget::Ivar { .. }
+            | rigor_parse::MultiTarget::ClassVariable { .. }
+            | rigor_parse::MultiTarget::GlobalVariable { .. } => true,
             rigor_parse::MultiTarget::Local { .. } => false,
             rigor_parse::MultiTarget::Nested(inner) => has_non_local_target(inner),
         }

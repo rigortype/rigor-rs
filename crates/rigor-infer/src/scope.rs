@@ -89,6 +89,24 @@ impl IndexedKey {
         }
     }
 
+    /// The receiver kind and name a literal local/ivar key addresses.
+    pub(crate) fn receiver_kind_name(&self) -> Option<(ChainReceiverKind, &str)> {
+        match &self.receiver {
+            Var::Local(name) => Some((ChainReceiverKind::Local, name)),
+            Var::Ivar(name) => Some((ChainReceiverKind::Ivar, name)),
+            Var::Cvar(_) | Var::Global(_) => None,
+        }
+    }
+
+    /// The literal index scalar of this key (`None` for a key-expression
+    /// presence guard, which carries no single literal spelling).
+    pub(crate) fn literal_key(&self) -> Option<&Scalar> {
+        match &self.index {
+            Index::Literal(scalar) => Some(scalar),
+            Index::KeyExpr { .. } => None,
+        }
+    }
+
     /// The root name (locals bare, ivars sigilled) this record attaches to.
     fn root_name(&self) -> Option<&str> {
         match &self.receiver {
@@ -506,6 +524,21 @@ impl Scope {
             .indexed_narrowings
             .get(&IndexedKey::new(receiver_kind, receiver_name, key))
             .copied()
+    }
+
+    /// The type of one indexed narrowing key, by exact key (the retry-slot
+    /// widening reads the entry, accumulator and post tables by key).
+    pub(crate) fn indexed_narrowing_by_key(&self, key: &IndexedKey) -> Option<TypeId> {
+        self.fields.indexed_narrowings.get(key).copied()
+    }
+
+    /// Snapshot of the indexed-narrowing table, for `RetrySlotWidening`.
+    pub(crate) fn indexed_narrowing_entries(&self) -> Vec<(IndexedKey, TypeId)> {
+        self.fields
+            .indexed_narrowings
+            .iter()
+            .map(|(key, &ty)| (key.clone(), ty))
+            .collect()
     }
 
     /// Snapshot of the ivar bindings, for the evaluator's `ran_edge` overlay

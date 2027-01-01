@@ -264,10 +264,17 @@ impl<'i> Typer<'i> {
             LoopKind::For => return true,
         };
         let p = *p;
+        // A post-condition body enters on the pre-loop scope joined with
+        // the predicate's continue edge (`post_condition_entry`), so it keeps
+        // the carrier only when that continue edge keeps it too.
+        let continue_edge = self.edge_effect(ast, p, local, ty, entry_truthy, interner);
         let entry = if begin_modifier {
-            Edge::Keep
+            match continue_edge {
+                Edge::Other => Edge::Other,
+                Edge::Keep | Edge::Empty => Edge::Keep,
+            }
         } else {
-            self.edge_effect(ast, p, local, ty, entry_truthy, interner)
+            continue_edge
         };
         match side {
             LoopSide::Body => entry == Edge::Keep,

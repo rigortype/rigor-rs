@@ -39,7 +39,7 @@ use crate::{
         Narrowing, PredicateEdges, has_opaque_write, type_of_in_scope,
         type_of_in_scope_with_operand_types, written_variables,
     },
-    scope::{ChainReceiverKind, ConstructionFact, Scope, combinator_union},
+    scope::{ChainReceiverKind, ConstructionFact, IndexedKey, Scope, combinator_union},
     version_guard,
 };
 
@@ -125,6 +125,22 @@ pub const ALIAS_FLOOR_SWITCH_DEFAULT: bool = true;
 /// F1 S13 (#1155): multi-assignment, compound writes and operand typing use
 /// the Scope evaluator's ordered bindings. Default ON per the slice contract.
 pub const SCOPE_BINDERS_SWITCH_DEFAULT: bool = true;
+
+/// Phase 2.9 (#1512) R1 pin-safe boundary: the v0.5.1
+/// `post_condition_entry` first-pass join (pre-loop scope joined with the
+/// continue edge into every pass of a `begin … end while/until`) emits
+/// v0.5.1-only rules at the pin (`4084-begin-while-first-pass-nope`,
+/// `4084-first-pass`). Default OFF at the pin: the continue edge alone is
+/// the body entry (the old loop-pass behavior), while the
+/// widening/retraction half lands.
+///
+/// Flipping this switch alone is NOT the exact v0.5.1 path: `single_pass`
+/// still enters a `begin … end while/until` first pass from `post_pred` (the
+/// v0.4.9 shape; v0.5.1 routes it through `loop_pass_entry`), and the gated
+/// branch keeps an extra `post_pred ⊔ (first ⊔ edge)` join on top of the
+/// reference's `first ⊔ edge`. The Phase 4 flip must also reroute
+/// `single_pass` and drop the extra `post_pred` join.
+pub const POST_CONDITION_ENTRY_PRECISION_DEFAULT: bool = false;
 
 /// F1 S12 (#1154): blocks, closures and def bodies on Scope. The evaluator
 /// enters a literal block under the reference's barrier/capture rules,
@@ -1387,7 +1403,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     self.defer(node, DeferredKind::NonLocalWrites);
                 }
                 for (name, ty) in self.typer.bind_multi_targets(&targets, rhs, self.interner) {
-                    if name.starts_with('@') {
+                    if name.starts_with("@@") {
+                        post = post.with_cvar(&name, ty);
+                    } else if name.starts_with('$') {
+                        post = post.with_global(&name, ty);
+                    } else if name.starts_with('@') {
                         post = post.with_ivar(&name, ty).without_ivar_guard(&name);
                     } else {
                         post = post.with_local(&name, ty);
@@ -2560,25 +2580,29 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         envelope: bool,
         weighed: &mut HashMap<String, HashSet<TypeId>>,
     ) -> Option<Scope> {
-        let (raise_scopes, retry_scopes, body_writes) = {
+        let (raise_scopes, retry_scopes, body_writes, retrying_arm_nodes) = {
             let edge = edge.borrow();
             (
                 edge.raise_scopes.clone(),
                 edge.retry_scopes.clone(),
                 edge.body_writes.clone(),
+                edge.retrying_arm_nodes.clone(),
             )
         };
         let mut widened = entry.clone();
         let mut changed = false;
+        let mut slot_weighed: HashMap<IndexedKey, HashSet<TypeId>> = HashMap::new();
         for scope in &retry_scopes {
             let (next, did) = self.absorb_retry_rebinds(
                 widened,
                 scope,
                 entry,
                 &body_writes,
+                &retrying_arm_nodes,
                 false,
                 envelope,
                 weighed,
+                &mut slot_weighed,
             );
             widened = next;
             changed |= did;
@@ -2589,9 +2613,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 scope,
                 entry,
                 &body_writes,
+                &retrying_arm_nodes,
                 true,
                 envelope,
                 weighed,
+                &mut slot_weighed,
             );
             widened = next;
             changed |= did;
@@ -2606,9 +2632,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         post_scope: &Scope,
         entry: &Scope,
         body_writes: &HashSet<String>,
+        retrying_arm_nodes: &[NodeId],
         bound_on_entry: bool,
         envelope: bool,
         weighed: &mut HashMap<String, HashSet<TypeId>>,
+        slot_weighed: &mut HashMap<IndexedKey, HashSet<TypeId>>,
     ) -> (Scope, bool) {
         let mut changed = false;
         let mut acc = self.absorb_retry_kind_rebinds(
@@ -2633,6 +2661,39 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             RetryKind::Ivar,
             &mut changed,
         );
+        let ast = self.ast;
+        let arms = if bound_on_entry {
+            None
+        } else {
+            Some(retrying_arm_nodes)
+        };
+        let unknown_slot = self.interner.untyped();
+        let (acc, slot_changed) = crate::retry_slot_widening::absorb(
+            acc,
+            post_scope,
+            entry,
+            arms,
+            ast,
+            unknown_slot,
+            |key, pre, current, post| {
+                let settled = !slot_weighed
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(post)
+                    || pre == post;
+                if settled || self.retry_binding_accepted(current, post) {
+                    None
+                } else {
+                    Some(self.retry_widened_type(
+                        Some(current),
+                        post,
+                        RetryKind::Local,
+                        envelope,
+                    ))
+                }
+            },
+        );
+        changed |= slot_changed;
         (acc, changed)
     }
 
@@ -3282,9 +3343,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut continuation = post_operands.clone();
         let captured = captured_block_rebind_names(self.ast, block_body, &post_operands, block_locals);
         let untyped = self.interner.untyped();
-        for name in &captured {
-            continuation = self.bind_capture(&continuation, name, untyped);
-        }
         let content_mutated = content_mutated_locals_in(self.ast, block_body);
         let mut content_captures: Vec<String> = content_mutated
             .iter()
@@ -3296,6 +3354,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .collect();
         content_captures.sort();
         content_captures.dedup();
+        // Issue #4098 — a `Kernel#loop` that reaches the real `loop` runs its
+        // block again after each pass, so body reads see the join of the
+        // pre-loop binding and a pass's exit. The fixpoint only re-records
+        // the body scopes; the continuation keeps the `:unknown` floor.
+        if self.reaches_kernel_loop(node, receiver, &post_operands) && !captured.is_empty() {
+            self.kernel_loop_fixpoint(
+                &entry,
+                block_body,
+                &captured,
+                &content_captures,
+                &jumps,
+                &post_operands,
+            );
+        }
+        for name in &captured {
+            continuation = self.bind_capture(&continuation, name, untyped);
+        }
         if !content_captures.is_empty() {
             self.defer(node, DeferredKind::ContentJoin);
             for name in &content_captures {
@@ -3329,6 +3404,265 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             || body
                 .iter()
                 .any(|&stmt| may_raise_stop_iteration(self.ast, stmt))
+    }
+
+    /// `BlockCallTiming.reaches_kernel_loop?` (upstream #2925): the call is
+    /// spelled to reach the private `Kernel#loop`, the project defines no
+    /// `loop` of its own (any def, macro, refinement or `pre_eval:` patch),
+    /// and no project signature declares `loop` on the receiver's class with
+    /// an owner outside the core roots. A project `loop` keeps one-pass.
+    fn reaches_kernel_loop(
+        &mut self,
+        node: NodeId,
+        receiver: Option<NodeId>,
+        scope: &Scope,
+    ) -> bool {
+        if !self.kernel_loop_receiver(receiver) {
+            return false;
+        }
+        if self.typer.project_defines_anywhere("loop") {
+            return false;
+        }
+        if self.typer.source.project_method_name_any("loop") {
+            return false;
+        }
+        let recv_ty = match receiver {
+            Some(r) => match self.ast.get(r) {
+                Node::SelfExpr { .. } => scope.self_type(),
+                Node::ConstantRead { name, .. }
+                    if name.trim_start_matches("::") == "Kernel" =>
+                {
+                    return true;
+                }
+                _ => Some(type_of_in_scope(self.ast, self.typer, r, scope, self.interner)),
+            },
+            None => scope.self_type(),
+        };
+        let Some(recv_ty) = recv_ty else {
+            // The def-body seed carries no `self_type`; the implicit receiver
+            // is the enclosing class/module, so ask the project signature for
+            // it by lexical prefix (the project-sig veto control).
+            let prefix = self
+                .typer
+                .enclosing_prefix_in(self.ast, self.ast.get(node).span());
+            if prefix.is_empty() {
+                return true;
+            }
+            let class_path = prefix.join("::");
+            return !self.project_sig_declares_loop_on_class(&class_path, true)
+                && !self.project_sig_declares_loop_on_class(&class_path, false);
+        };
+        !self.project_sig_declares_loop_on(recv_ty)
+    }
+
+    fn project_sig_declares_loop_on_class(&self, class_name: &str, singleton: bool) -> bool {
+        const ROOTS: &[&str] = &["Object", "Kernel", "BasicObject", "Class", "Module"];
+        let index = self.typer.index;
+        let class_name = class_name.strip_prefix("::").unwrap_or(class_name);
+        if ROOTS.contains(&class_name) {
+            return false;
+        }
+        let project_sig = index.is_project_sig_class(class_name)
+            || index.is_qualified_project_sig_class(class_name);
+        if !project_sig {
+            return false;
+        }
+        if singleton {
+            return index.singleton_declared_own(class_name, "loop");
+        }
+        if index.instance_declared_own(class_name, "loop") {
+            return true;
+        }
+        index.declaring_ancestor(class_name, "loop").is_some_and(|owner| {
+            let owner = owner.strip_prefix("::").unwrap_or(owner);
+            !ROOTS.contains(&owner)
+                && (index.is_project_sig_class(owner)
+                    || index.is_qualified_project_sig_class(owner)
+                    || self.typer.source.class_id(owner).is_some())
+        })
+    }
+
+    fn project_sig_declares_loop_on(&self, ty: TypeId) -> bool {
+        let visit = |class_name: String, singleton: bool| -> bool {
+            self.project_sig_declares_loop_on_class(&class_name, singleton)
+        };
+        let mut stack = vec![ty];
+        while let Some(ty) = stack.pop() {
+            match self.interner.get(ty).clone() {
+                Type::Nominal { class, .. } => {
+                    if let Some(name) = self.typer.index.class_name_for_id(class)
+                        .or_else(|| self.typer.source.class_name_for_id(class))
+                    {
+                        if visit(name.to_string(), false) {
+                            return true;
+                        }
+                    }
+                }
+                Type::Singleton(class) => {
+                    if let Some(name) = self.typer.index.class_name_for_id(class)
+                        .or_else(|| self.typer.source.class_name_for_id(class))
+                    {
+                        if visit(name.to_string(), true) {
+                            return true;
+                        }
+                    }
+                }
+                Type::Union(members) | Type::Intersection(members) => {
+                    stack.extend(members);
+                }
+                Type::Refined { base, .. } | Type::Difference { base, .. } => stack.push(base),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kernel_loop_fixpoint(
+        &mut self,
+        base_entry: &Scope,
+        block_body: &[NodeId],
+        captured: &[String],
+        content_captures: &[String],
+        jumps: &LoopJumps,
+        outer: &Scope,
+    ) {
+        let local_names: Vec<String> = captured
+            .iter()
+            .filter(|name| is_local_capture_name(name))
+            .cloned()
+            .collect();
+        let non_local_names: Vec<String> = captured
+            .iter()
+            .filter(|name| !is_local_capture_name(name))
+            .cloned()
+            .collect();
+        let _settled = if local_names.is_empty() || non_local_names.is_empty() {
+            self.kernel_loop_converge_subset(
+                base_entry,
+                block_body,
+                captured,
+                content_captures,
+                jumps,
+                outer,
+            )
+        } else {
+            let mut settled = self.kernel_loop_converge_subset(
+                base_entry,
+                block_body,
+                &local_names,
+                content_captures,
+                jumps,
+                outer,
+            );
+            let non_locals = self.kernel_loop_converge_subset(
+                base_entry,
+                block_body,
+                &non_local_names,
+                content_captures,
+                jumps,
+                outer,
+            );
+            settled.extend(non_locals);
+            let mut joint: Option<HashMap<String, TypeId>> = None;
+            let max_rounds = captured.len() + 2;
+            for _ in 0..max_rounds {
+                let exits = self.kernel_loop_check_exits(
+                    base_entry,
+                    block_body,
+                    captured,
+                    content_captures,
+                    jumps,
+                    &settled,
+                );
+                let mut moved = Vec::new();
+                for name in captured {
+                    let Some(&exit_ty) = exits.get(name) else { continue };
+                    let Some(&current) = settled.get(name) else { continue };
+                    if joint
+                        .as_ref()
+                        .is_some_and(|j| j.get(name).copied() == Some(current))
+                    {
+                        continue;
+                    }
+                    if combinator_union(self.interner, current, exit_ty) != current {
+                        moved.push(name.clone());
+                    }
+                }
+                if moved.is_empty() {
+                    break;
+                }
+                if joint.is_none() {
+                    let j = self.kernel_loop_converge_subset(
+                        base_entry,
+                        block_body,
+                        captured,
+                        content_captures,
+                        jumps,
+                        outer,
+                    );
+                    joint = Some(j);
+                }
+                let j = joint.as_ref().expect("joint fixpoint computed");
+                for name in moved {
+                    if let Some(&ty) = j.get(&name) {
+                        settled.insert(name, ty);
+                    }
+                }
+            }
+            settled
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kernel_loop_converge_subset(
+        &mut self,
+        base_entry: &Scope,
+        block_body: &[NodeId],
+        names: &[String],
+        content_captures: &[String],
+        jumps: &LoopJumps,
+        outer: &Scope,
+    ) -> HashMap<String, TypeId> {
+        let mut seed = HashMap::new();
+        for name in names {
+            if let Some(ty) = self.bound_type(outer, name) {
+                seed.insert(name.clone(), ty);
+            }
+        }
+        if names.is_empty() || seed.is_empty() {
+            return HashMap::new();
+        }
+        let mut machine = KernelLoopFixpointMachine {
+            evaluator: self,
+            base_entry: base_entry.clone(),
+            block_body: block_body.to_vec(),
+            jumps: jumps.clone(),
+            names: names.to_vec(),
+            content_captures: content_captures.to_vec(),
+        };
+        body_fixpoint::converge(&mut machine, names, &seed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kernel_loop_check_exits(
+        &mut self,
+        base_entry: &Scope,
+        block_body: &[NodeId],
+        names: &[String],
+        content_captures: &[String],
+        jumps: &LoopJumps,
+        bindings: &HashMap<String, TypeId>,
+    ) -> HashMap<String, TypeId> {
+        let mut machine = KernelLoopFixpointMachine {
+            evaluator: self,
+            base_entry: base_entry.clone(),
+            block_body: block_body.to_vec(),
+            jumps: jumps.clone(),
+            names: names.to_vec(),
+            content_captures: content_captures.to_vec(),
+        };
+        body_fixpoint::FixpointMachine::evaluate_body(&mut machine, bindings)
     }
 
     /// Dispatch the lowered loop forms. `while`/`until` share `eval_loop`;
@@ -3377,7 +3711,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         kind: LoopKind,
         scope: &Scope,
     ) -> (TypeId, Scope) {
-        let post_pred = self.loop_predicate_scope(node, predicate, body, scope);
+        let pre_loop = self.loop_entry_scope(node, body, scope);
+        let post_pred = self.loop_predicate_scope(node, predicate, body, &pre_loop);
         if body.is_empty() {
             return (
                 self.interner.nil(),
@@ -3387,14 +3722,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         let jumps = self.loop_jumps(body);
         let content_mutated = content_mutated_locals_in(self.ast, body);
-        let (body_scope, first_breaks, first_values) =
-            self.single_pass(node, predicate, body, kind, &post_pred, &jumps, &content_mutated);
+        let (body_scope, first_breaks, first_values) = self.single_pass(
+            node,
+            predicate,
+            body,
+            kind,
+            &post_pred,
+            &pre_loop,
+            &jumps,
+            &content_mutated,
+        );
         let base_scope = post_pred.join_with_nil_injection(&body_scope, self.interner);
         let (names, body_first) = self.loop_rebound_names(body, &post_pred);
 
         if names.is_empty() {
             let sites = crate::loop_store_sites::scan(self.ast, body);
-            let fast = self.loop_content_writeback(
+            let mut fast = self.loop_content_writeback(
                 body,
                 base_scope,
                 Some(&post_pred),
@@ -3402,18 +3745,33 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 &sites.stores,
                 &HashMap::new(),
             );
+            if matches!(
+                kind,
+                LoopKind::While { begin_modifier: true }
+                    | LoopKind::Until { begin_modifier: true }
+            ) {
+                fast = self.widen_post_condition_exit(
+                    predicate,
+                    kind,
+                    &post_pred,
+                    &pre_loop,
+                    &content_mutated,
+                    &fast,
+                );
+            }
             return (
                 self.loop_value(node, predicate, kind, first_values),
                 self.loop_exit(node, predicate, body, kind, &post_pred, &fast),
             );
         }
 
-        let (mut post_loop, values) = self.converged_loop_scope(
+        let (mut post_loop, values, arms) = self.converged_loop_scope(
             node,
             predicate,
             body,
             kind,
             &post_pred,
+            &pre_loop,
             &base_scope,
             &names,
             &body_first,
@@ -3430,35 +3788,54 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         ) {
             post_loop = self.join_break_scopes(&post_loop, &first_breaks, &names);
         }
+        if matches!(
+            kind,
+            LoopKind::While { begin_modifier: true }
+                | LoopKind::Until { begin_modifier: true }
+        ) {
+            post_loop = self.widen_post_condition_exit(
+                predicate,
+                kind,
+                &post_pred,
+                &pre_loop,
+                &content_mutated,
+                &post_loop,
+            );
+        }
+        let endless_names: Vec<String> = names
+            .iter()
+            .filter(|name| !body_first.contains(*name))
+            .cloned()
+            .collect();
+        post_loop = self.endless_loop_exit(node, post_loop, &arms, &endless_names);
         post_loop = self.loop_exit(node, predicate, body, kind, &post_pred, &post_loop);
         let mut all_values = first_values;
         all_values.extend(values);
         (self.loop_value(node, predicate, kind, all_values), post_loop)
     }
 
-    /// `loop_predicate_scope` (:3613) plus `widen_predicate_pins`. The LastLine
-    /// and guard-forgetting side tables are S11 machinery; where a bound `$_`
-    /// makes the first one observable, the missing step is explicit.
-    fn loop_predicate_scope(
-        &mut self,
-        node: NodeId,
-        predicate: NodeId,
-        body: &[NodeId],
-        scope: &Scope,
-    ) -> Scope {
-        // `loop_entry_scope` (statement_evaluator.rb:3604): a body that may
-        // set `$_` runs again after it ran, so neither the predicate nor any
-        // pass over the body reads a `$_` narrowing from before the loop. A
-        // `while gets` predicate narrows it afresh on its own edge.
-        let scope = if MATCH_FRAME_SWITCH_DEFAULT {
+    /// `loop_entry_scope` (:3604): the scope before the loop, after the
+    /// LastLine forget. The guard-forgetting side table is not ported.
+    fn loop_entry_scope(&mut self, node: NodeId, body: &[NodeId], scope: &Scope) -> Scope {
+        if MATCH_FRAME_SWITCH_DEFAULT {
             crate::match_rebinding::forget_if_set(self.ast, scope.clone(), &[body])
         } else {
             if scope.global("$_").is_some() {
                 self.defer(node, DeferredKind::ForgetLastLineFirst);
             }
             scope.clone()
-        };
-        let (_, post_pred) = self.evaluate(predicate, &scope);
+        }
+    }
+
+    /// `loop_predicate_scope` (:3613) plus `widen_predicate_pins`.
+    fn loop_predicate_scope(
+        &mut self,
+        _node: NodeId,
+        predicate: NodeId,
+        body: &[NodeId],
+        pre_loop: &Scope,
+    ) -> Scope {
+        let (_, post_pred) = self.evaluate(predicate, pre_loop);
         self.widen_predicate_pins(predicate, body, post_pred)
     }
 
@@ -3495,9 +3872,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         })
     }
 
-    /// `single_pass` (:3652). A begin-modifier body, and a body a `redo`
-    /// targets, enters once from the unnarrowed post-predicate scope; every
-    /// other pass enters on the predicate's loop-entry edge.
+    /// `single_pass` (:3652). A body a `redo` targets outside a post-condition
+    /// loop enters once from the post-predicate scope; every other pass enters
+    /// on the predicate's loop-entry edge (a post-condition loop joins the
+    /// pre-loop scope in `post_condition_entry`).
     #[allow(clippy::too_many_arguments)]
     fn single_pass(
         &mut self,
@@ -3506,6 +3884,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         body: &[NodeId],
         kind: LoopKind,
         post_pred: &Scope,
+        pre_loop: &Scope,
         jumps: &LoopJumps,
         content_mutated: &HashSet<String>,
     ) -> (Scope, Vec<Scope>, Vec<TypeId>) {
@@ -3526,6 +3905,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 kind,
                 body,
                 post_pred,
+                pre_loop,
                 &HashMap::new(),
                 &HashSet::new(),
                 jumps,
@@ -3621,12 +4001,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         body: &[NodeId],
         kind: LoopKind,
         post_pred: &Scope,
+        pre_loop: &Scope,
         base_scope: &Scope,
         names: &[String],
         body_first: &HashSet<String>,
         jumps: &LoopJumps,
         content_mutated: &HashSet<String>,
-    ) -> (Scope, Vec<TypeId>) {
+    ) -> (Scope, Vec<TypeId>, Vec<Scope>) {
         let sites = crate::loop_store_sites::scan(self.ast, body);
         let site_pass = if sites.has_assigned() {
             Some(crate::loop_store_sites::Pass::new(&sites, self.store_sites.as_ref()))
@@ -3639,6 +4020,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             body,
             kind,
             post_pred,
+            pre_loop,
             names,
             body_first,
             jumps,
@@ -3660,6 +4042,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             kind,
             body,
             post_pred,
+            pre_loop,
             &converged,
             body_first,
             jumps,
@@ -3711,13 +4094,18 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             body,
             kind,
             post_pred,
+            pre_loop,
             &converged,
             body_first,
             jumps,
             content_mutated,
             &break_pass,
         );
-        (self.join_break_scopes(&post_loop, &arms, names), values)
+        (
+            self.join_break_scopes(&post_loop, &arms, names),
+            values,
+            arms,
+        )
     }
 
     /// `loop_rebind_fixpoint` (:3928): seed pre-existing names from the
@@ -3731,6 +4119,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         body: &[NodeId],
         kind: LoopKind,
         post_pred: &Scope,
+        pre_loop: &Scope,
         names: &[String],
         body_first: &HashSet<String>,
         jumps: &LoopJumps,
@@ -3754,6 +4143,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             body: body.to_vec(),
             kind,
             post_pred: post_pred.clone(),
+            pre_loop: pre_loop.clone(),
             names: names.to_vec(),
             body_first: body_first.clone(),
             jumps: jumps.clone(),
@@ -3778,6 +4168,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         kind: LoopKind,
         body: &[NodeId],
         post_pred: &Scope,
+        pre_loop: &Scope,
         bindings: &HashMap<String, TypeId>,
         body_first: &HashSet<String>,
         jumps: &LoopJumps,
@@ -3799,6 +4190,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             LoopKind::Until { .. } => edges.falsey,
             LoopKind::For => unreachable!("for has no predicate-entry edge"),
         };
+        let edge = match kind {
+            LoopKind::While { begin_modifier: true }
+            | LoopKind::Until { begin_modifier: true } => {
+                self.post_condition_entry(post_pred, pre_loop, &edge, content_mutated)
+            }
+            _ => edge,
+        };
         // A redo re-enters without re-testing the predicate
         // (statement_evaluator.rb:4030), so a `$_` the predicate narrowed
         // does not hold there when the body may set it.
@@ -3806,6 +4204,206 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return crate::match_rebinding::forget_if_set(self.ast, edge, &[body]);
         }
         edge
+    }
+
+    /// `post_condition_entry` (upstream #1497): a `begin … end while/until`
+    /// body enters on the continue edge joined with the pre-loop scope. At
+    /// the pin this is gated off (the continue edge alone is the body entry);
+    /// the gated branch is a WIDEN-ONLY join with the old post-predicate
+    /// entry and still keeps that extra `post_pred` join, so it is not the
+    /// exact v0.5.1 `first ⊔ edge` (the Phase 4 flip must also reroute
+    /// `single_pass` through `loop_pass_entry` and drop the extra join).
+    fn post_condition_entry(
+        &mut self,
+        post_pred: &Scope,
+        pre_loop: &Scope,
+        edge: &Scope,
+        content_mutated: &HashSet<String>,
+    ) -> Scope {
+        if !POST_CONDITION_ENTRY_PRECISION_DEFAULT {
+            return edge.clone();
+        }
+        let first = pre_loop.with_declined_locals(content_mutated.iter());
+        let reference_entry = first.join_with_nil_injection(edge, self.interner);
+        post_pred.join_with_nil_injection(&reference_entry, self.interner)
+    }
+
+    /// The pin-safe retraction half of `post_condition_entry`: widen a
+    /// post-condition loop's continuation by the pre-loop scope joined with
+    /// the predicate's continue edge. Widening the exit can only drop facts
+    /// (the body-entry precision half is gated by
+    /// [`POST_CONDITION_ENTRY_PRECISION_DEFAULT`]).
+    fn widen_post_condition_exit(
+        &mut self,
+        predicate: NodeId,
+        kind: LoopKind,
+        post_pred: &Scope,
+        pre_loop: &Scope,
+        content_mutated: &HashSet<String>,
+        post_loop: &Scope,
+    ) -> Scope {
+        let entry = post_pred.with_declined_locals(content_mutated.iter());
+        let edges = self.predicate_edges(predicate, &entry);
+        let edge = match kind {
+            LoopKind::While { .. } => edges.truthy,
+            LoopKind::Until { .. } => edges.falsey,
+            LoopKind::For => return post_loop.clone(),
+        };
+        let first = pre_loop.with_declined_locals(content_mutated.iter());
+        let reference_entry = first.join_with_nil_injection(&edge, self.interner);
+        let mut widened = post_loop.join_with_nil_injection(&reference_entry, self.interner);
+        // `loop_content_writeback` recovered the element types of locals the
+        // body content-mutated (`out << s`, `buf << "y"`); the exit widening
+        // must not re-floor them with the pre-loop/continue-edge binding or
+        // its declined placeholder.
+        for name in content_mutated {
+            if let Some(ty) = post_loop.local(name) {
+                widened = widened.with_mutated_local(name, ty);
+            }
+            if post_loop.local_declined(name) {
+                widened = widened.with_declined_local(name);
+            } else {
+                widened = widened.without_declined_local(name);
+            }
+        }
+        widened
+    }
+
+    /// `endless_loop_exit` (upstream #1458), pin-safe: the reference replaces
+    /// each name with the union of its break arms when the predicate cannot
+    /// be falsey. At the pin the continuation is joined with the break union
+    /// instead (wider, never narrower), so no pin-silent row starts firing;
+    /// the narrowing half is a Phase 4 flip obligation.
+    fn endless_loop_exit(
+        &mut self,
+        node: NodeId,
+        post_loop: Scope,
+        breaks: &[Scope],
+        names: &[String],
+    ) -> Scope {
+        if breaks.is_empty() || !self.never_falsey_predicate(node) {
+            return post_loop;
+        }
+        let mut acc = post_loop;
+        for name in names {
+            let Some(current) = self.bound_type(&acc, name) else {
+                continue;
+            };
+            if self.untyped_type(current) {
+                continue;
+            }
+            let mut joined = current;
+            for break_scope in breaks {
+                let arm = self
+                    .bound_type(break_scope, name)
+                    .unwrap_or(current);
+                joined = combinator_union(self.interner, joined, arm);
+            }
+            acc = self.bind_capture(&acc, name, joined);
+        }
+        acc
+    }
+
+    /// `never_falsey_predicate?` (upstream #1458): a literal `while true` /
+    /// `until false` / `until nil`, or a `while` whose predicate is a
+    /// non-safe-navigation `readline` the port trusts. A predicate merely
+    /// typed never-falsey is not one.
+    fn never_falsey_predicate(&mut self, node: NodeId) -> bool {
+        let Node::Loop {
+            predicate: Some(predicate),
+            kind,
+            ..
+        } = self.ast.get(node)
+        else {
+            return false;
+        };
+        let predicate = *predicate;
+        let kind = *kind;
+        if self.endless_loop_predicate(predicate, kind) {
+            return true;
+        }
+        if matches!(kind, LoopKind::Until { .. }) {
+            return false;
+        }
+        let mut pred = predicate;
+        for _ in 0..8 {
+            let next = match self.ast.get(pred) {
+                Node::BeginRescue {
+                    body,
+                    clauses,
+                    ensure_body,
+                    has_else: false,
+                    ..
+                } if clauses.is_empty()
+                    && ensure_body.is_empty()
+                    && body.len() == 1
+                    && self.ast.is_paren_carrier(pred) =>
+                {
+                    Some(body[0])
+                }
+                Node::Statements {
+                    body,
+                    kind: StatementsKind::Sequence,
+                    ..
+                } if body.len() == 1 => Some(body[0]),
+                Node::LocalVariableWrite { value, .. } => Some(*value),
+                _ => None,
+            };
+            match next {
+                Some(node) => pred = node,
+                None => break,
+            }
+        }
+        let Node::Call {
+            receiver,
+            method,
+            block_body,
+            block_span,
+            safe_nav,
+            ..
+        } = self.ast.get(pred)
+        else {
+            return false;
+        };
+        if method != "readline"
+            || *safe_nav
+            || block_span.is_some()
+            || !block_body.is_empty()
+        {
+            return false;
+        }
+        if self.typer.project_defines_anywhere("readline")
+            || self.typer.source.project_method_name_any("readline")
+        {
+            return false;
+        }
+        let receiver = *receiver;
+        match receiver {
+            None => true,
+            Some(r) => match self.ast.get(r) {
+                Node::SelfExpr { .. } => true,
+                Node::VariableRead { name, .. } if name == "$stdin" || name == "$<" => true,
+                _ => {
+                    let ty = type_of_in_scope(
+                        self.ast,
+                        self.typer,
+                        r,
+                        &Scope::new(self.interner),
+                        self.interner,
+                    );
+                    match self.interner.get(ty) {
+                        Type::Nominal { class, .. } => self
+                            .typer
+                            .index
+                            .class_name_for_id(*class)
+                            .is_some_and(|name| {
+                                matches!(name, "IO" | "File" | "StringIO")
+                            }),
+                        _ => false,
+                    }
+                }
+            },
+        }
     }
 
     /// `loop_break_arms` (:3815): reuse the final pass's arms when that pass
@@ -3820,6 +4418,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         body: &[NodeId],
         kind: LoopKind,
         post_pred: &Scope,
+        pre_loop: &Scope,
         converged: &HashMap<String, TypeId>,
         body_first: &HashSet<String>,
         jumps: &LoopJumps,
@@ -3843,6 +4442,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             kind,
             body,
             post_pred,
+            pre_loop,
             converged,
             body_first,
             jumps,
@@ -4592,10 +5192,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     }
                 }
                 for (name, ty) in crate::multi_target_binder::bind(targets, element_type, self.interner) {
-                    scope = scope.with_local(&name, ty);
+                    if name.starts_with("@@") {
+                        scope = scope.with_cvar(&name, ty);
+                    } else if name.starts_with('$') {
+                        scope = scope.with_global(&name, ty);
+                    } else if name.starts_with('@') {
+                        scope = scope.with_ivar(&name, ty);
+                    } else {
+                        scope = scope.with_local(&name, ty);
+                    }
                 }
                 scope
             }
+            MultiTarget::ClassVariable { name, .. } => scope.with_cvar(name, element_type),
+            MultiTarget::GlobalVariable { name, .. } => scope.with_global(name, element_type),
             MultiTarget::Ivar { .. }
             | MultiTarget::Index { .. }
             | MultiTarget::Ignored { .. }
@@ -6793,7 +7403,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 extra.extend(captured.iter().cloned());
                 extra.extend(content_captures.iter().cloned());
                 for name in &extra {
-                    if entry.local(name).is_some() {
+                    if self.bound_type(&entry, name).is_some() {
                         entry = self.bind_capture(&entry, name, untyped);
                     }
                 }
@@ -6817,7 +7427,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 }
                 extra.extend(captured.iter().cloned());
                 for name in &extra {
-                    if continuation.local(name).is_some() {
+                    if self.bound_type(&continuation, name).is_some() {
                         continuation = self.bind_capture(&continuation, name, untyped);
                     }
                 }
@@ -6842,26 +7452,128 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             return continuation;
         }
 
-        let mut machine = BlockFixpointMachine {
-            evaluator: self,
-            node,
-            block_body: block_body.to_vec(),
-            block_params: block_params.to_vec(),
-            names: captured.clone(),
-            content_captures: content_captures.clone(),
-            outer: outer.clone(),
-            recv_ty,
-            method: method.to_string(),
-            jumps,
-            break_arms: Vec::new(),
+        // Reference `converge_captures_by_kind`: locals and non-locals
+        // (ivars + cvars) converge apart first, with the other kind at its
+        // pre-call binding; a check pass under the settled bindings catches
+        // a name reading the other kind, which then takes the joint
+        // fixpoint's answer.
+        let local_names: Vec<String> = captured
+            .iter()
+            .filter(|name| is_local_capture_name(name))
+            .cloned()
+            .collect();
+        let non_local_names: Vec<String> = captured
+            .iter()
+            .filter(|name| !is_local_capture_name(name))
+            .cloned()
+            .collect();
+        let (converged, break_arms) = if local_names.is_empty() || non_local_names.is_empty() {
+            self.converge_block_subset(
+                node,
+                block_body,
+                block_params,
+                outer,
+                recv_ty,
+                method,
+                &captured,
+                &content_captures,
+                &jumps,
+            )
+        } else {
+            let (mut settled, local_arms) = self.converge_block_subset(
+                node,
+                block_body,
+                block_params,
+                outer,
+                recv_ty,
+                method,
+                &local_names,
+                &content_captures,
+                &jumps,
+            );
+            let (non_locals, non_local_arms) = self.converge_block_subset(
+                node,
+                block_body,
+                block_params,
+                outer,
+                recv_ty,
+                method,
+                &non_local_names,
+                &content_captures,
+                &jumps,
+            );
+            settled.extend(non_locals);
+            let mut arms = if non_local_arms.is_empty() {
+                local_arms
+            } else {
+                non_local_arms
+            };
+            let mut joint: Option<HashMap<String, TypeId>> = None;
+            let max_rounds = captured.len() + 2;
+            for _ in 0..max_rounds {
+                let exits = self.block_capture_check_exits(
+                    node,
+                    block_body,
+                    block_params,
+                    outer,
+                    recv_ty,
+                    method,
+                    &captured,
+                    &content_captures,
+                    &jumps,
+                    &settled,
+                );
+                let mut moved = Vec::new();
+                for name in &captured {
+                    let Some(&exit_ty) = exits.get(name) else { continue };
+                    let Some(&current) = settled.get(name) else { continue };
+                    if joint
+                        .as_ref()
+                        .is_some_and(|j| j.get(name).copied() == Some(current))
+                    {
+                        continue;
+                    }
+                    if combinator_union(self.interner, current, exit_ty) != current {
+                        moved.push(name.clone());
+                    }
+                }
+                if moved.is_empty() {
+                    break;
+                }
+                if joint.is_none() {
+                    let (j, joint_arms) = self.converge_block_subset(
+                        node,
+                        block_body,
+                        block_params,
+                        outer,
+                        recv_ty,
+                        method,
+                        &captured,
+                        &content_captures,
+                        &jumps,
+                    );
+                    if !joint_arms.is_empty() {
+                        arms = joint_arms;
+                    }
+                    joint = Some(j);
+                }
+                let j = joint.as_ref().expect("joint fixpoint computed");
+                for name in moved {
+                    if let Some(&ty) = j.get(&name) {
+                        settled.insert(name, ty);
+                    }
+                }
+            }
+            (settled, arms)
         };
-        let converged = body_fixpoint::converge(&mut machine, &captured, &seed);
-        let break_arms = machine.break_arms;
         let mut entry = self.block_pass_entry(node, outer, block_params, recv_ty, method, &converged);
         entry = self.floor_entry_names(entry, &content_captures);
         let jumps = self.loop_jumps(block_body);
+        // Display re-record stays on the fixpoint's last pass (the reference
+        // records scopes from the pass under the pre-widening assumption);
+        // this continuation pass runs unrecorded.
         let (_, exit, record_breaks, _) =
-            self.loop_iteration(block_body, &entry, &jumps, true, false);
+            self.loop_iteration(block_body, &entry, &jumps, false, false);
         let breaks = if break_arms.is_empty() {
             record_breaks
         } else {
@@ -6875,6 +7587,75 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         continuation = self.write_back_content_captures(continuation, &exit, &content_captures);
         self.join_block_break_captures(continuation, &captured, &breaks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn converge_block_subset(
+        &mut self,
+        node: NodeId,
+        block_body: &[NodeId],
+        block_params: &[(String, BlockParamKind)],
+        outer: &Scope,
+        recv_ty: Option<TypeId>,
+        method: &str,
+        names: &[String],
+        content_captures: &[String],
+        jumps: &LoopJumps,
+    ) -> (HashMap<String, TypeId>, Vec<Scope>) {
+        let mut seed = HashMap::new();
+        for name in names {
+            if let Some(ty) = self.bound_type(outer, name) {
+                seed.insert(name.clone(), ty);
+            }
+        }
+        if names.is_empty() || seed.is_empty() {
+            return (HashMap::new(), Vec::new());
+        }
+        let mut machine = BlockFixpointMachine {
+            evaluator: self,
+            node,
+            block_body: block_body.to_vec(),
+            block_params: block_params.to_vec(),
+            names: names.to_vec(),
+            content_captures: content_captures.to_vec(),
+            outer: outer.clone(),
+            recv_ty,
+            method: method.to_string(),
+            jumps: jumps.clone(),
+            break_arms: Vec::new(),
+        };
+        let converged = body_fixpoint::converge(&mut machine, names, &seed);
+        (converged, machine.break_arms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_capture_check_exits(
+        &mut self,
+        node: NodeId,
+        block_body: &[NodeId],
+        block_params: &[(String, BlockParamKind)],
+        outer: &Scope,
+        recv_ty: Option<TypeId>,
+        method: &str,
+        names: &[String],
+        content_captures: &[String],
+        jumps: &LoopJumps,
+        bindings: &HashMap<String, TypeId>,
+    ) -> HashMap<String, TypeId> {
+        let mut machine = BlockFixpointMachine {
+            evaluator: self,
+            node,
+            block_body: block_body.to_vec(),
+            block_params: block_params.to_vec(),
+            names: names.to_vec(),
+            content_captures: content_captures.to_vec(),
+            outer: outer.clone(),
+            recv_ty,
+            method: method.to_string(),
+            jumps: jumps.clone(),
+            break_arms: Vec::new(),
+        };
+        body_fixpoint::FixpointMachine::evaluate_body(&mut machine, bindings)
     }
 
     fn block_entry_scope(
@@ -7602,6 +8383,7 @@ struct LoopFixpointMachine<'e, 'a, 'i> {
     body: Vec<NodeId>,
     kind: LoopKind,
     post_pred: Scope,
+    pre_loop: Scope,
     names: Vec<String>,
     body_first: HashSet<String>,
     jumps: LoopJumps,
@@ -7642,6 +8424,7 @@ impl body_fixpoint::FixpointMachine for LoopFixpointMachine<'_, '_, '_> {
             self.kind,
             &self.body,
             &self.post_pred,
+            &self.pre_loop,
             bindings,
             &self.body_first,
             &self.jumps,
@@ -7726,6 +8509,60 @@ impl body_fixpoint::FixpointMachine for BlockFixpointMachine<'_, '_, '_> {
     }
 }
 
+/// The `FixpointMachine` a `Kernel#loop` block's write-back passes expose to
+/// the shared BodyFixpoint port (upstream #2925).
+struct KernelLoopFixpointMachine<'e, 'a, 'i> {
+    evaluator: &'e mut Evaluator<'a, 'i>,
+    base_entry: Scope,
+    block_body: Vec<NodeId>,
+    jumps: LoopJumps,
+    names: Vec<String>,
+    content_captures: Vec<String>,
+}
+
+impl body_fixpoint::FixpointMachine for KernelLoopFixpointMachine<'_, '_, '_> {
+    fn union(&mut self, left: TypeId, right: TypeId) -> TypeId {
+        combinator_union(self.evaluator.interner, left, right)
+    }
+
+    fn widen_value_pinned(&mut self, ty: TypeId) -> TypeId {
+        self.evaluator
+            .typer
+            .widen_value_pinned(ty, self.evaluator.interner)
+    }
+
+    fn untyped(&mut self) -> TypeId {
+        self.evaluator.interner.untyped()
+    }
+
+    fn evaluate_body(&mut self, bindings: &HashMap<String, TypeId>) -> HashMap<String, TypeId> {
+        let mut entry = self.base_entry.clone();
+        for (name, &ty) in bindings {
+            if self.names.iter().any(|n| n == name) {
+                entry = self.evaluator.bind_capture(&entry, name, ty);
+            }
+        }
+        entry = self.evaluator.floor_entry_names(entry, &self.content_captures);
+        let (_, exit_scope, _, _) =
+            self.evaluator
+                .loop_iteration(&self.block_body, &entry, &self.jumps, true, false);
+        self.names
+            .iter()
+            .filter_map(|name| {
+                self.evaluator
+                    .bound_type(&exit_scope, name)
+                    .map(|ty| (name.clone(), ty))
+            })
+            .collect()
+    }
+}
+
+/// Whether a captured name is a local (reference `CapturedLocals.local_name?`):
+/// ivars, cvars and globals are the non-local kind.
+fn is_local_capture_name(name: &str) -> bool {
+    !name.starts_with('@') && !name.starts_with('$')
+}
+
 /// Captured outer names an unknown block rebinds, reduced to the binding
 /// kinds S7 tracks. Prism's `block_locals` already excludes a captured outer
 /// local, so any write to a name in that list is block-scoped rather than a
@@ -7749,6 +8586,11 @@ fn captured_block_rebind_names(
     }
     for name in loop_ivar_write_names(ast, body) {
         if base_scope.ivar(&name).is_some() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    for name in loop_cvar_write_names(ast, body) {
+        if base_scope.cvar(&name).is_some() && !out.contains(&name) {
             out.push(name);
         }
     }
@@ -8153,7 +8995,12 @@ fn loop_ivar_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
             Node::UnmodeledWrite {
                 ivar_write: Some(write),
                 ..
-            } => push(out, &write.name),
+            } if write.name.starts_with('@') && !write.name.starts_with("@@") => {
+                push(out, &write.name)
+            }
+            Node::MultiWrite { targets, .. } => {
+                collect_target_ivars(targets, &mut |name| push(out, name));
+            }
             _ => {}
         }
         for child in children_of(ast.get(node)) {
@@ -8166,6 +9013,84 @@ fn loop_ivar_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
         visit(ast, stmt, &mut out);
     }
     out
+}
+
+/// Class-variable writes under a loop/block body, in pre-order: plain
+/// `VariableWrite` (`@@x = v`), compound `UnmodeledWrite` (`@@x += v`),
+/// multi-assign targets, `rescue => @@x` references and `for @@x` indices.
+fn loop_cvar_write_names(ast: &LoweredAst, body: &[NodeId]) -> Vec<String> {
+    fn push(out: &mut Vec<String>, name: &str) {
+        if name.starts_with("@@") && !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+    }
+
+    fn visit(ast: &LoweredAst, node: NodeId, out: &mut Vec<String>) {
+        match ast.get(node) {
+            Node::VariableWrite { name, .. } => push(out, name),
+            Node::UnmodeledWrite {
+                ivar_write: Some(write),
+                ..
+            } => push(out, &write.name),
+            Node::MultiWrite { targets, .. } => {
+                let mut names = Vec::new();
+                targets.collect_non_local_names(&mut names);
+                for (name, _) in names {
+                    push(out, &name);
+                }
+            }
+            Node::BeginRescue { clauses, .. } => {
+                for clause in clauses {
+                    if let rigor_parse::RescueReference::Cvar(name) = &clause.reference {
+                        push(out, name);
+                    }
+                }
+            }
+            Node::Loop {
+                index_target: Some(MultiTarget::ClassVariable { name, .. }),
+                ..
+            } => push(out, name),
+            _ => {}
+        }
+        for child in children_of(ast.get(node)) {
+            visit(ast, child, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    for &stmt in body {
+        visit(ast, stmt, &mut out);
+    }
+    out
+}
+
+fn collect_target_ivars(targets: &rigor_parse::MultiTargets, push: &mut impl FnMut(&str)) {
+    fn visit(target: &MultiTarget, push: &mut impl FnMut(&str)) {
+        match target {
+            MultiTarget::Ivar { name, .. } => push(name),
+            MultiTarget::Nested(nested) => {
+                for target in &nested.lefts {
+                    visit(target, push);
+                }
+                if let Some(target) = nested.rest.as_deref() {
+                    visit(target, push);
+                }
+                for target in &nested.rights {
+                    visit(target, push);
+                }
+            }
+            _ => {}
+        }
+    }
+    for target in &targets.lefts {
+        visit(target, push);
+    }
+    if let Some(target) = targets.rest.as_deref() {
+        visit(target, push);
+    }
+    for target in &targets.rights {
+        visit(target, push);
+    }
 }
 
 /// Receiver roots of an `IndexWrite` (`h[:a] ||= v`) anywhere under `body`.
@@ -10820,6 +11745,96 @@ end
         }).last().unwrap();
         let scope = evaluation.table.get(read).unwrap();
         assert!(has_constant_int(&interner, scope.local("x").unwrap(), 1));
+    }
+
+    fn call_scope<'a>(ast: &LoweredAst, evaluation: &'a Evaluation, method: &str) -> &'a Scope {
+        let id = ast
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::Call { method: m, .. } if m == method => Some(id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no call to {method}"));
+        evaluation.table.get(id).expect("call scope recorded")
+    }
+
+    #[test]
+    fn post_condition_loop_exit_is_widened_on_an_unknown_guard() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "h = Array.new\nbegin\n  h.frob_m1\nend while h.is_a?(UnknownZzzClass)\nh\n",
+        );
+        let h = local_type(&evaluation, "h").expect("h bound");
+        assert!(
+            has_dynamic(&interner, h),
+            "the continue edge widens the post-condition exit (fixture 120:105 retraction)"
+        );
+    }
+
+    #[test]
+    fn endless_loop_exit_stays_declined_at_the_pin() {
+        for src in [
+            "x = nil\nwhile true\n  x = \"s\"\n  break\nend\nx\n",
+            "x = nil\nuntil false\n  x = \"s\"\n  break\nend\nx\n",
+            "x = nil\nwhile readline\n  x = \"s\"\n  break\nend\nx\n",
+        ] {
+            let (interner, _ast, evaluation) = evaluate_source(src);
+            let x = local_type(&evaluation, "x").expect("x bound");
+            assert!(has_constant_str(&interner, x, "s"), "{src}");
+            assert!(has_nil(&interner, x), "the pin keeps the join (no break-only narrowing): {src}");
+        }
+    }
+
+    #[test]
+    fn kernel_loop_body_pass_joins_captured_writes_but_continuation_stays_floored() {
+        let (interner, ast, evaluation) =
+            evaluate_source("x = 1\nloop do\n  x.upcase\n  x = \"s\"\nend\nx\n");
+        let body_scope = call_scope(&ast, &evaluation, "upcase");
+        let body_x = body_scope.local("x").expect("x bound in loop body");
+        assert!(has_constant_int(&interner, body_x, 1));
+        assert!(has_constant_str(&interner, body_x, "s"));
+        let x = local_type(&evaluation, "x").expect("x bound after loop");
+        assert!(has_dynamic(&interner, x), "the continuation keeps the unknown-block floor");
+    }
+
+    #[test]
+    fn kernel_loop_project_def_keeps_the_one_pass_reading() {
+        let (interner, ast, evaluation) = evaluate_source(
+            "def loop = yield\ndef f\n  x = 1\n  loop do\n    x.upcase\n    x = 2\n  end\nend\n",
+        );
+        let body_scope = call_scope(&ast, &evaluation, "upcase");
+        let body_x = body_scope.local("x").expect("x bound in loop body");
+        assert!(has_constant_int(&interner, body_x, 1));
+        assert!(!has_constant_int(&interner, body_x, 2), "a project `loop` is not Kernel#loop");
+    }
+
+    #[test]
+    fn block_cvar_writeback_joins_the_continuation() {
+        let (interner, _ast, evaluation) = evaluate_source(
+            "@@s = \"a\"\n[1].each { @@s = 1 }\n@@s\n",
+        );
+        let s = evaluation.exit.cvar("@@s").expect("@@s bound");
+        assert!(has_constant_str(&interner, s, "a"));
+        assert!(has_constant_int(&interner, s, 1));
+        // Globals stay `non_locals`-only: a block global write is not written
+        // back at the pin.
+        let (interner, _ast, evaluation) =
+            evaluate_source("$g = 0\n[1].each { $g = \"s\" }\n$g\n");
+        let g = evaluation.exit.global("$g").expect("$g bound");
+        assert!(has_constant_int(&interner, g, 0));
+    }
+
+    #[test]
+    fn multi_assign_binds_cvar_and_global_unsoftened() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("@@c1, @@c2 = (c ? [1, 2] : nil)\n@@c2\n");
+        let c2 = evaluation.exit.cvar("@@c2").expect("@@c2 bound");
+        assert!(has_nil(&interner, c2), "a cvar target carries no optimistic softening");
+        let (interner, _ast, evaluation) =
+            evaluate_source("$g = nil\n$g, @@c = \"1\", 1\n$g\n");
+        let g = evaluation.exit.global("$g").expect("$g bound");
+        assert!(has_constant_str(&interner, g, "1"));
+        let c = evaluation.exit.cvar("@@c").expect("@@c bound");
+        assert!(has_constant_int(&interner, c, 1));
     }
 
 }

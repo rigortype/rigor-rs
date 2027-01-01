@@ -29,6 +29,9 @@ pub(crate) struct RetryEdge {
     /// Prism identity is unavailable in the arena, and the builder truncates
     /// each clause span before its sibling, so the span is a stable key.
     pub(crate) retrying_arms: HashSet<Span>,
+    /// The root statement ids of every retrying rescue arm, for the
+    /// `RetrySlotWidening.arms_may_move?` local-receiver scan.
+    pub(crate) retrying_arm_nodes: Vec<NodeId>,
     pub(crate) frame: HashSet<NodeId>,
     pub(crate) body_writes: HashSet<String>,
     pub(crate) raise_scopes: Vec<Scope>,
@@ -41,6 +44,7 @@ impl RetryEdge {
         Rc::new(RefCell::new(Self {
             retries: edge.retries.clone(),
             retrying_arms: edge.retrying_arms.clone(),
+            retrying_arm_nodes: edge.retrying_arm_nodes.clone(),
             frame: edge.frame.clone(),
             body_writes: edge.body_writes.clone(),
             raise_scopes: Vec::new(),
@@ -133,6 +137,7 @@ pub(crate) fn retry_edge_for(
 ) -> Option<Rc<RefCell<RetryEdge>>> {
     let mut retries = HashSet::new();
     let mut retrying_arms = HashSet::new();
+    let mut retrying_arm_nodes = Vec::new();
     for clause in clauses {
         let mut found = HashSet::new();
         for &stmt in &clause.body {
@@ -141,6 +146,7 @@ pub(crate) fn retry_edge_for(
         if !found.is_empty() {
             retries.extend(found);
             retrying_arms.insert(clause.span);
+            retrying_arm_nodes.extend(clause.body.iter().copied());
         }
     }
     if retries.is_empty() {
@@ -155,6 +161,7 @@ pub(crate) fn retry_edge_for(
     Some(Rc::new(RefCell::new(RetryEdge {
         retries,
         retrying_arms,
+        retrying_arm_nodes,
         frame,
         body_writes,
         raise_scopes: Vec::new(),
