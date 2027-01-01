@@ -3921,7 +3921,7 @@ fn may_be_locals_at(ast: &LoweredAst, id: NodeId, depth: u32, out: &mut Vec<Stri
                 names.contains(&method.as_str())
                     && (*group == "always" || (*group == "with_block" && block_span.is_some()))
             }) || (block_span.is_some()
-                && matches!(method.as_str(), "then" | "yield_self"));
+                && (method == "then" || method == "yield_self"));
             if receiver_result {
                 may_be_locals_at(ast, *r, depth + 1, out);
             }
@@ -4629,11 +4629,31 @@ fn collect_held_and_foreign(
     Vec<rigor_parse::Span>,
     HashSet<String>,
 ) {
-    const REFLECTIVE: &[&str] = &[
-        "send", "public_send", "__send__", "instance_eval", "instance_exec",
-        "tap", "then", "yield_self", "itself", "method", "define_singleton_method",
-    ];
-    const FRAME_ANY: &[&str] = &["binding", "eval", "local_variable_get", "local_variable_set"];
+    fn reflective(method: &str) -> bool {
+        match method {
+            "send" => true,
+            "public_send" => true,
+            "__send__" => true,
+            "instance_eval" => true,
+            "instance_exec" => true,
+            "tap" => true,
+            "then" => true,
+            "yield_self" => true,
+            "itself" => true,
+            "method" => true,
+            "define_singleton_method" => true,
+            _ => false,
+        }
+    }
+    fn frame_any(method: &str) -> bool {
+        match method {
+            "binding" => true,
+            "eval" => true,
+            "local_variable_get" => true,
+            "local_variable_set" => true,
+            _ => false,
+        }
+    }
     let program_span = ast.get(ast.root()).span();
     let defs: Vec<rigor_parse::Span> = ast
         .iter()
@@ -4703,7 +4723,7 @@ fn collect_held_and_foreign(
                     }
                     let _ = bs;
                 }
-                if REFLECTIVE.contains(&method.as_str()) {
+                if reflective(method) {
                     if let Some(r) = receiver {
                         if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
                             let mut names = HashSet::new();
@@ -4712,7 +4732,7 @@ fn collect_held_and_foreign(
                         }
                     }
                 }
-                if FRAME_ANY.contains(&method.as_str())
+                if frame_any(method)
                     || (method == "instance_variable_set" && receiver.is_none())
                 {
                     let scope = defs

@@ -1428,6 +1428,8 @@
 {"method_type":"(::Array[untyped] headers, ::Array[untyped] fields, ?header_row: bool) -> void"}
 {"method_type":"(::Array[untyped] opts, ?::Proc block) -> [ untyped, untyped, untyped, untyped, untyped ]"}
 {"method_type":"(::Array[untyped] | ::CSV::Row row) -> void"}
+{"method_type":"(::BasicObject? n) -> ::Enumerator[untyped, self]"}
+{"method_type":"(::BasicObject? n) { (untyped element) -> void } -> self"}
 {"method_type":"(::BigDecimal x, ::Numeric prec) -> ::BigDecimal"}
 {"method_type":"(::BigDecimal) -> ::BigDecimal"}
 {"method_type":"(::BigDecimal) -> ::Complex"}
@@ -1875,7 +1877,9 @@
 {"method_type":"(::Numeric b) -> ::BigDecimal"}
 {"method_type":"(::Numeric limit) -> ::Enumerator[::Integer, self]"}
 {"method_type":"(::Numeric limit) { (::Integer) -> void } -> ::Integer"}
+{"method_type":"(::Numeric n) -> ::Enumerator[untyped, self]"}
 {"method_type":"(::Numeric n) -> ::Numeric"}
+{"method_type":"(::Numeric n) { (untyped element) -> void } -> self"}
 {"method_type":"(::Numeric n, ::int prec) -> ::BigDecimal"}
 {"method_type":"(::Numeric n, ?::Integer mode) -> ::BigDecimal"}
 {"method_type":"(::Numeric other) -> ::Integer"}
@@ -3272,6 +3276,7 @@
 {"method_type":"(?::Integer n) { ([ untyped, untyped ] arg0) -> untyped } -> ::NilClass"}
 {"method_type":"(?::Integer n) { (untyped arg0) -> untyped } -> ::NilClass"}
 {"method_type":"(?::Integer number) -> ::Integer"}
+{"method_type":"(?::Integer offset) -> ::Enumerator::Lazy[[ E, ::Integer ], R]"}
 {"method_type":"(?::Integer offset) -> ::Enumerator[[ ::Array[E], ::Integer ], ::Enumerator::Product[E]]"}
 {"method_type":"(?::Integer offset) -> ::Enumerator[[ ::Numeric, ::Integer ], void]"}
 {"method_type":"(?::Integer offset) -> ::Enumerator[[ E, ::Integer ], R]"}
@@ -3280,6 +3285,7 @@
 {"method_type":"(?::Integer offset) { (::Numeric arg0, ::Integer arg1) -> untyped } -> void"}
 {"method_type":"(?::Integer offset) { (E arg0, ::Integer arg1) -> untyped } -> R"}
 {"method_type":"(?::Integer offset) { (E arg0, ::Integer arg1) -> untyped } -> void"}
+{"method_type":"(?::Integer offset) { (E, ::Integer) -> untyped } -> ::Enumerator::Lazy[E, R]"}
 {"method_type":"(?::Integer offset, ?::Integer length, ?::Encoding encoding) -> ::String"}
 {"method_type":"(?::Integer perm) -> ::Integer"}
 {"method_type":"(?::Integer pid) -> ::Integer"}
