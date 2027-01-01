@@ -4,8 +4,8 @@
 use crate::ruby_prism::{self, Node as PrismNode};
 
 use super::{
-    collect_recoverable_children, constant_string, integer_value, span_of, Recovered, ScopeMarks,
-    Span,
+    collect_recoverable_children, constant_string, integer_value, span_of, Node, Recovered,
+    ScopeMarks, Span,
 };
 
 /// `IndexedNarrowing.stable_key` (`indexed_narrowing.rb` `STABLE_KEY_NODES`)
@@ -63,6 +63,12 @@ pub enum MultiTarget {
     /// An instance-variable target (`@value`). It binds in Scope but is not
     /// a local-variable target for block/def writeback analysis.
     Ivar { name: String, name_span: Span },
+    /// A class-variable target (`@@value`). Binds through `Scope#with_cvar`
+    /// unsoftened and unmarked; kept out of [`Self::collect_bound_names`].
+    ClassVariable { name: String, name_span: Span },
+    /// A global-variable target (`$value`). Binds through `Scope#with_global`
+    /// unsoftened and unmarked; kept out of [`Self::collect_bound_names`].
+    GlobalVariable { name: String, name_span: Span },
     /// A nested multi-target (`(b, c)` in `a, (b, c) = …`). The binder recurses
     /// with this slot's type as the new right-hand side.
     Nested(MultiTargets),
@@ -98,7 +104,10 @@ impl MultiTarget {
     /// The byte span of this target slot.
     pub fn span(&self) -> Span {
         match self {
-            MultiTarget::Local { name_span, .. } | MultiTarget::Ivar { name_span, .. } => *name_span,
+            MultiTarget::Local { name_span, .. }
+            | MultiTarget::Ivar { name_span, .. }
+            | MultiTarget::ClassVariable { name_span, .. }
+            | MultiTarget::GlobalVariable { name_span, .. } => *name_span,
             MultiTarget::Nested(t) => t.span,
             MultiTarget::Index { span, .. }
             | MultiTarget::Ignored { span, .. }
@@ -110,6 +119,7 @@ impl MultiTarget {
     pub fn sets_last_line(&self) -> bool {
         match self {
             MultiTarget::Ignored { last_line, .. } => *last_line,
+            MultiTarget::GlobalVariable { name, .. } => name == "$_",
             MultiTarget::Nested(targets) => targets.sets_last_line(),
             _ => false,
         }
@@ -119,6 +129,7 @@ impl MultiTarget {
     pub fn sets_match_data(&self) -> bool {
         match self {
             MultiTarget::Ignored { match_data, .. } => *match_data,
+            MultiTarget::GlobalVariable { name, .. } => name == "$~",
             MultiTarget::Nested(targets) => targets.sets_match_data(),
             _ => false,
         }
@@ -132,6 +143,27 @@ impl MultiTarget {
             MultiTarget::Local { name, name_span } => out.push((name.clone(), *name_span)),
             MultiTarget::Nested(t) => t.collect_bound_names(out),
             MultiTarget::Ivar { .. }
+            | MultiTarget::ClassVariable { .. }
+            | MultiTarget::GlobalVariable { .. }
+            | MultiTarget::Index { .. }
+            | MultiTarget::Ignored { .. }
+            | MultiTarget::CallTarget { .. } => {}
+        }
+    }
+
+    /// Push every class-variable or global target's `(sigilled name, name
+    /// span)` onto `out` (reference `Result#non_locals`). Kept separate from
+    /// [`Self::collect_bound_names`] so local shadow/rebind tables never see
+    /// a non-local.
+    pub fn collect_non_local_names(&self, out: &mut Vec<(String, Span)>) {
+        match self {
+            MultiTarget::ClassVariable { name, name_span }
+            | MultiTarget::GlobalVariable { name, name_span } => {
+                out.push((name.clone(), *name_span));
+            }
+            MultiTarget::Nested(t) => t.collect_non_local_names(out),
+            MultiTarget::Local { .. }
+            | MultiTarget::Ivar { .. }
             | MultiTarget::Index { .. }
             | MultiTarget::Ignored { .. }
             | MultiTarget::CallTarget { .. } => {}
@@ -159,6 +191,8 @@ impl MultiTarget {
             MultiTarget::Nested(t) => t.collect_index_writes(out),
             MultiTarget::Local { .. }
             | MultiTarget::Ivar { .. }
+            | MultiTarget::ClassVariable { .. }
+            | MultiTarget::GlobalVariable { .. }
             | MultiTarget::Ignored { .. }
             | MultiTarget::CallTarget { .. } => {}
         }
@@ -211,6 +245,27 @@ impl MultiTargets {
         }
     }
 
+    /// Every class-variable or global target's `(sigilled name, span)` in
+    /// source order (reference `Result#non_locals`).
+    pub fn collect_non_local_names(&self, out: &mut Vec<(String, Span)>) {
+        for t in &self.lefts {
+            t.collect_non_local_names(out);
+        }
+        if let Some(r) = &self.rest {
+            r.collect_non_local_names(out);
+        }
+        for t in &self.rights {
+            t.collect_non_local_names(out);
+        }
+    }
+
+    /// Convenience: the non-local target names of this target tree.
+    pub fn non_local_names(&self) -> Vec<(String, Span)> {
+        let mut out = Vec::new();
+        self.collect_non_local_names(&mut out);
+        out
+    }
+
     /// Whether any slot has non-local effects the def-local replay must track:
     /// an ivar / cvar / gvar / constant / attribute / const-path target, an
     /// implicit rest, or an anonymous `*` ([`MultiTarget::Ignored`]). Scope
@@ -220,6 +275,8 @@ impl MultiTargets {
         let slot = |t: &MultiTarget| match t {
             MultiTarget::Ignored { .. }
             | MultiTarget::Ivar { .. }
+            | MultiTarget::ClassVariable { .. }
+            | MultiTarget::GlobalVariable { .. }
             | MultiTarget::CallTarget { .. } => true,
             MultiTarget::Nested(n) => n.has_unmodeled_target(),
             MultiTarget::Local { .. } | MultiTarget::Index { .. } => false,
@@ -320,6 +377,18 @@ fn lower_multi_target<'pr>(
     }
     if let Some(t) = node.as_instance_variable_target_node() {
         return MultiTarget::Ivar {
+            name: constant_string(t.name().as_slice()),
+            name_span: span_of(&t.location()),
+        };
+    }
+    if let Some(t) = node.as_class_variable_target_node() {
+        return MultiTarget::ClassVariable {
+            name: constant_string(t.name().as_slice()),
+            name_span: span_of(&t.location()),
+        };
+    }
+    if let Some(t) = node.as_global_variable_target_node() {
+        return MultiTarget::GlobalVariable {
             name: constant_string(t.name().as_slice()),
             name_span: span_of(&t.location()),
         };
@@ -596,6 +665,28 @@ pub(crate) fn for_index_writes(
         let (names, writes) = (targets.bound_names(), targets.index_writes());
         return (names, writes, Some(MultiTarget::Nested(targets)));
     }
+    if let Some(t) = index.as_class_variable_target_node() {
+        let name_span = span_of(&t.location());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Some(MultiTarget::ClassVariable {
+                name: constant_string(t.name().as_slice()),
+                name_span,
+            }),
+        );
+    }
+    if let Some(t) = index.as_global_variable_target_node() {
+        let name_span = span_of(&t.location());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Some(MultiTarget::GlobalVariable {
+                name: constant_string(t.name().as_slice()),
+                name_span,
+            }),
+        );
+    }
     if let Some(t) = index.as_index_target_node() {
         let key = index_target_key(&t);
         return (
@@ -666,5 +757,18 @@ pub(crate) fn rescue_reference_index_writes(reference: &PrismNode<'_>) -> IndexW
                 .collect()
         }
         None => Vec::new(),
+    }
+}
+
+
+impl Node {
+    /// The class-variable/global target names of a `MultiWrite`, if this node
+    /// is one (used by the legacy check-env sigilled-write census without
+    /// adding a `Node::MultiWrite` pattern at the call site).
+    pub fn multi_write_non_local_targets(&self) -> Option<Vec<(String, Span)>> {
+        match self {
+            Node::MultiWrite { targets, .. } => Some(targets.non_local_names()),
+            _ => None,
+        }
     }
 }

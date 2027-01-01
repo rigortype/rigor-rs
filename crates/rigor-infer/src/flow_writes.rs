@@ -710,6 +710,18 @@ pub(crate) fn sigilled_flow_writes(ast: &LoweredAst) -> Vec<(rigor_parse::Span, 
     let scopes = toplevel_scope_spans(ast);
     let mut out = Vec::new();
     for (_, n) in ast.iter() {
+        if let Some(names) = n.multi_write_non_local_targets() {
+            let span = n.span();
+            if !scopes.covers(span)
+                && !ast.in_inert_carrier(span)
+                && !ast.in_blocked_carrier(span)
+            {
+                for (name, _) in names {
+                    out.push((span, name));
+                }
+            }
+            continue;
+        }
         let (name, span) = match n {
             Node::InstanceVariableWrite { name, span, .. } | Node::VariableWrite { name, span, .. } => {
                 (name, *span)
@@ -4196,6 +4208,8 @@ fn multi_target_alias_links(
                 }
             }
             rigor_parse::MultiTarget::Ivar { .. }
+            | rigor_parse::MultiTarget::ClassVariable { .. }
+            | rigor_parse::MultiTarget::GlobalVariable { .. }
             | rigor_parse::MultiTarget::Index { .. }
             | rigor_parse::MultiTarget::Ignored { .. }
             | rigor_parse::MultiTarget::CallTarget { .. } => {}

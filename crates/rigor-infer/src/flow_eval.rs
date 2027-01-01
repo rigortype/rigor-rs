@@ -1064,15 +1064,27 @@ impl<'i> Typer<'i> {
         // non-constant member declines the whole write.
         const UNION_FOLD_INPUT_LIMIT: usize = 32;
         const UNION_FOLD_OUTPUT_LIMIT: usize = 8;
-        let v_scalar = match interner.get(v_ty) {
-            Type::Constant(a) => a.clone(),
+        let v_scalars: Vec<Scalar> = match interner.get(v_ty) {
+            Type::Constant(a) => vec![a.clone()],
+            Type::Union(ms) => {
+                let mut scalars = Vec::with_capacity(ms.len());
+                for &member in ms {
+                    match interner.get(member) {
+                        Type::Constant(a) => scalars.push(a.clone()),
+                        _ => return None,
+                    }
+                }
+                scalars
+            }
             _ => return None,
         };
         let members: Vec<TypeId> = match interner.get(entry) {
             Type::Union(ms) => ms.clone(),
             _ => vec![entry],
         };
-        if members.len() > UNION_FOLD_INPUT_LIMIT {
+        if members.len() > UNION_FOLD_INPUT_LIMIT
+            || members.len().saturating_mul(v_scalars.len()) > UNION_FOLD_INPUT_LIMIT
+        {
             return None;
         }
         let mut folded: Vec<Scalar> = Vec::new();
@@ -1082,40 +1094,42 @@ impl<'i> Typer<'i> {
                 Type::Constant(r) => r.clone(),
                 _ => return None,
             };
-            match crate::folding::fold_outcome(&r, opname, std::slice::from_ref(&v_scalar)) {
-                crate::folding::FoldOutcome::Value(sc) => {
-                    if !folded.contains(&sc) {
-                        if folded.len() >= UNION_FOLD_OUTPUT_LIMIT {
-                            return None;
+            for v_scalar in &v_scalars {
+                match crate::folding::fold_outcome(&r, opname, std::slice::from_ref(v_scalar)) {
+                    crate::folding::FoldOutcome::Value(sc) => {
+                        if !folded.contains(&sc) {
+                            if folded.len() >= UNION_FOLD_OUTPUT_LIMIT {
+                                return None;
+                            }
+                            folded.push(sc.clone());
                         }
-                        folded.push(sc.clone());
+                        let f = interner.intern(Type::Constant(sc));
+                        acc = Some(match acc {
+                            None => f,
+                            Some(a) => rigor_types::Algebra::join(interner, a, f),
+                        });
                     }
-                    let f = interner.intern(Type::Constant(sc));
-                    acc = Some(match acc {
-                        None => f,
-                        Some(a) => rigor_types::Algebra::join(interner, a, f),
-                    });
+                    // `build_constant_type`'s `WidenedResult` partition:
+                    // a member fold past `INTEGER_FOLD_BIT_LIMIT` joins
+                    // its `Nominal[cls]` into the union, it does not
+                    // count toward the output cap and it does not
+                    // decline the whole write (rigor-rs#694) —
+                    // `x = c ? 1 : 2; x <<= 13605` answers
+                    // `<literal> | Integer` on the oracle.
+                    crate::folding::FoldOutcome::Widened(class) => {
+                        let n = self.nominal_or_untyped(class, interner);
+                        acc = Some(match acc {
+                            None => n,
+                            Some(a) => rigor_types::Algebra::join(interner, a, n),
+                        });
+                    }
+                    // An op-write (`x /= y`) never asks for a Tuple
+                    // or an unrepresentable carrier — treat either as
+                    // a decline, same as `invoke`'s nil.
+                    crate::folding::FoldOutcome::Tuple(_)
+                    | crate::folding::FoldOutcome::Unrepresentable
+                    | crate::folding::FoldOutcome::Declined => return None,
                 }
-                // `build_constant_type`'s `WidenedResult` partition:
-                // a member fold past `INTEGER_FOLD_BIT_LIMIT` joins
-                // its `Nominal[cls]` into the union, it does not
-                // count toward the output cap and it does not
-                // decline the whole write (rigor-rs#694) —
-                // `x = c ? 1 : 2; x <<= 13605` answers
-                // `<literal> | Integer` on the oracle.
-                crate::folding::FoldOutcome::Widened(class) => {
-                    let n = self.nominal_or_untyped(class, interner);
-                    acc = Some(match acc {
-                        None => n,
-                        Some(a) => rigor_types::Algebra::join(interner, a, n),
-                    });
-                }
-                // An op-write (`x /= y`) never asks for a Tuple
-                // or an unrepresentable carrier — treat either as
-                // a decline, same as `invoke`'s nil.
-                crate::folding::FoldOutcome::Tuple(_)
-                | crate::folding::FoldOutcome::Unrepresentable
-                | crate::folding::FoldOutcome::Declined => return None,
             }
         }
         acc
@@ -11329,7 +11343,9 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
     fn add_target(target: &rigor_parse::MultiTarget, names: &mut HashSet<String>) {
         match target {
             rigor_parse::MultiTarget::Local { name, .. }
-            | rigor_parse::MultiTarget::Ivar { name, .. } => {
+            | rigor_parse::MultiTarget::Ivar { name, .. }
+            | rigor_parse::MultiTarget::ClassVariable { name, .. }
+            | rigor_parse::MultiTarget::GlobalVariable { name, .. } => {
                 names.insert(name.clone());
             }
             rigor_parse::MultiTarget::Nested(targets) => {
@@ -12174,6 +12190,11 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
                 for (name, _) in bound {
                     note_write(census, &name, inner);
                 }
+                let mut non_locals = Vec::new();
+                targets.collect_non_local_names(&mut non_locals);
+                for (name, _) in non_locals {
+                    note_write(census, &name, inner);
+                }
             }
             N::UnmodeledWrite {
                 names, ivar_write, ..
@@ -12270,6 +12291,9 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
                 let mut bound = Vec::new();
                 targets.collect_bound_names(&mut bound);
                 out.extend(bound.into_iter().map(|(name, _)| name));
+                let mut non_locals = Vec::new();
+                targets.collect_non_local_names(&mut non_locals);
+                out.extend(non_locals.into_iter().map(|(name, _)| name));
                 collect_closure_writes(ast, *value, out);
                 for &target_expr in target_exprs {
                     collect_closure_writes(ast, target_expr, out);
@@ -12460,9 +12484,6 @@ impl CheckFlow {
                 .floor_names_by_def
                 .get(&def)
                 .is_some_and(|names| names.contains(&name));
-            if !mutation_name && !floor_name && scopes.names.contains(&name) {
-                continue;
-            }
             if floor_name {
                 // The Phase 2.5 floors keep the class: serve their result
                 // (and locals derived from it) despite the nominal bar.
@@ -12485,6 +12506,10 @@ impl CheckFlow {
                         rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
                     ) => continue,
                     rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
+                    rigor_types::Type::Union(members)
+                        if members
+                            .iter()
+                            .all(|&m| matches!(interner.get(m), rigor_types::Type::Constant(_))) => {}
                     _ => continue,
                 }
             }
@@ -12496,14 +12521,15 @@ impl CheckFlow {
         // locals — so a conditional write the join drops stays absent.
         if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
             for (name, ty) in scope.ivar_entries() {
-                if !scopes.binder_names.contains(&name) {
-                    continue;
-                }
                 match interner.get(ty) {
                     rigor_types::Type::Constant(
                         rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
                     ) => continue,
                     rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
+                    rigor_types::Type::Union(members)
+                        if members
+                            .iter()
+                            .all(|&m| matches!(interner.get(m), rigor_types::Type::Constant(_))) => {}
                     _ => continue,
                 }
                 env.insert(std::rc::Rc::from(name.as_str()), ty);

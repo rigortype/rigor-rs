@@ -86,6 +86,7 @@ mod narrowing;
 mod optimistic_origin;
 mod raise_sources;
 mod reach;
+mod retry_slot_widening;
 mod range_fold;
 mod record_guards;
 mod reach_index;

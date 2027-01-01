@@ -598,7 +598,10 @@ fn collect_multi_target_writes(target: &MultiTarget, out: &mut HashSet<ChainWrit
                 Name::from(reader),
             ));
         }
-        MultiTarget::Ignored { .. } | MultiTarget::CallTarget { receiver: None, .. } => {}
+        MultiTarget::Ignored { .. }
+        | MultiTarget::ClassVariable { .. }
+        | MultiTarget::GlobalVariable { .. }
+        | MultiTarget::CallTarget { receiver: None, .. } => {}
     }
 }
 

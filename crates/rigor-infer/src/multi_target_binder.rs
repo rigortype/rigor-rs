@@ -73,9 +73,36 @@ pub fn bind_with_carrier_rules(
         interner,
         &conversion_free,
         &array_decomposition,
+        true,
         &mut out,
     );
+    // Reference `bind_marked`: a class-variable or global target carries no
+    // optimistic mark, so it is always bound unsoftened, by a second walk
+    // that only a multi-write naming one pays for (upstream #3122).
+    if out.iter().any(|(name, _)| is_non_local_name(name)) {
+        let mut unsoftened = Vec::new();
+        visit(
+            targets,
+            rhs_type,
+            interner,
+            &conversion_free,
+            &array_decomposition,
+            false,
+            &mut unsoftened,
+        );
+        for (name, ty) in &mut out {
+            if is_non_local_name(name) {
+                if let Some((_, raw)) = unsoftened.iter().find(|(n, _)| n == name) {
+                    *ty = *raw;
+                }
+            }
+        }
+    }
     out
+}
+
+fn is_non_local_name(name: &str) -> bool {
+    name.starts_with("@@") || name.starts_with('$')
 }
 
 /// Reference `visit`: split the RHS into per-slot types, then bind each slot.
@@ -85,6 +112,7 @@ fn visit(
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
     array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
+    soften: bool,
     out: &mut Vec<(String, TypeId)>,
 ) {
     // Reference `visit_union`: a union RHS distributes — every member walks
@@ -93,7 +121,15 @@ fn visit(
     // conversion-free scalar member independently.
     if let Type::Union(members) = interner.get(rhs_type) {
         let members = members.clone();
-        return visit_union(node, &members, interner, conversion_free, array_decomposition, out);
+        return visit_union(
+            node,
+            &members,
+            interner,
+            conversion_free,
+            array_decomposition,
+            soften,
+            out,
+        );
     }
 
     let (fronts, rest_type, backs) = decompose(
@@ -104,15 +140,16 @@ fn visit(
         interner,
         conversion_free,
         array_decomposition,
+        soften,
     );
     for (t, ty) in node.lefts.iter().zip(fronts) {
-        bind_target(t, ty, interner, conversion_free, array_decomposition, out);
+        bind_target(t, ty, interner, conversion_free, array_decomposition, soften, out);
     }
     if let (Some(rest), Some(ty)) = (node.rest.as_deref(), rest_type) {
         bind_rest_target(rest, ty, out);
     }
     for (t, ty) in node.rights.iter().zip(backs) {
-        bind_target(t, ty, interner, conversion_free, array_decomposition, out);
+        bind_target(t, ty, interner, conversion_free, array_decomposition, soften, out);
     }
 }
 
@@ -128,6 +165,7 @@ fn visit_union(
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
     array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
+    soften: bool,
     out: &mut Vec<(String, TypeId)>,
 ) {
     let mut walks = Vec::with_capacity(members.len());
@@ -139,6 +177,7 @@ fn visit_union(
             interner,
             conversion_free,
             array_decomposition,
+            soften,
             &mut member_out,
         );
         walks.push(member_out);
@@ -167,7 +206,7 @@ fn visit_union(
             })
             .collect();
         if types.len() == walks.len() {
-            let joined = join_member_bindings(&types, interner);
+            let joined = join_member_bindings(&types, interner, soften);
             out.push((name, joined));
         }
     }
@@ -175,14 +214,14 @@ fn visit_union(
 
 /// Reference `join_member_bindings` (with `soften_slots: true`, the only mode
 /// the statement-level multi-write uses today).
-fn join_member_bindings(types: &[TypeId], interner: &mut Interner) -> TypeId {
+fn join_member_bindings(types: &[TypeId], interner: &mut Interner, soften: bool) -> TypeId {
     let untyped = interner.untyped();
     if types.contains(&untyped) {
         return untyped;
     }
     let nil = interner.nil();
     let firm: Vec<TypeId> = types.iter().copied().filter(|&ty| ty != nil).collect();
-    let selected = if firm.is_empty() || firm.len() == types.len() {
+    let selected = if !soften || firm.is_empty() || firm.len() == types.len() {
         types
     } else {
         firm.as_slice()
@@ -204,9 +243,10 @@ fn decompose(
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
     array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
+    soften: bool,
 ) -> (Vec<TypeId>, Option<TypeId>, Vec<TypeId>) {
     if let Type::Tuple(elements) = interner.get(rhs_type).clone() {
-        return decompose_tuple(&elements, front_count, back_count, rest_present, interner);
+        return decompose_tuple(&elements, front_count, back_count, rest_present, interner, soften);
     }
     if let Some((element, array)) = array_decomposition(interner, rhs_type) {
         return decompose_array(element, array, front_count, back_count, rest_present);
@@ -216,7 +256,7 @@ fn decompose(
     // Keep the wrap exact — the caller's predicate is the same
     // conversion-freedom proof the reference's RBS dispatch makes.
     if conversion_free(interner, rhs_type) {
-        return decompose_tuple(&[rhs_type], front_count, back_count, rest_present, interner);
+        return decompose_tuple(&[rhs_type], front_count, back_count, rest_present, interner, soften);
     }
     decompose_default(front_count, back_count, rest_present, interner)
 }
@@ -247,9 +287,10 @@ fn decompose_tuple(
     back_count: usize,
     rest_present: bool,
     interner: &mut Interner,
+    soften: bool,
 ) -> (Vec<TypeId>, Option<TypeId>, Vec<TypeId>) {
     let fronts: Vec<TypeId> =
-        (0..front_count).map(|i| slot_type(elements, i, interner)).collect();
+        (0..front_count).map(|i| slot_type(elements, i, interner, soften)).collect();
     if rest_present {
         let middle_end =
             std::cmp::max(elements.len() as isize - back_count as isize, front_count as isize)
@@ -263,11 +304,11 @@ fn decompose_tuple(
         };
         let rest_type = interner.intern(Type::Tuple(middle));
         let backs: Vec<TypeId> =
-            (0..back_count).map(|i| slot_type(elements, middle_end + i, interner)).collect();
+            (0..back_count).map(|i| slot_type(elements, middle_end + i, interner, soften)).collect();
         (fronts, Some(rest_type), backs)
     } else {
         let backs: Vec<TypeId> =
-            (0..back_count).map(|i| slot_type(elements, front_count + i, interner)).collect();
+            (0..back_count).map(|i| slot_type(elements, front_count + i, interner, soften)).collect();
         (fronts, None, backs)
     }
 }
@@ -292,10 +333,16 @@ fn decompose_default(
 /// Reference `slot_type`: a MISSING slot is `Constant[nil]` (the runtime value
 /// of an over-destructured positional); a PRESENT slot is FP-softened by
 /// [`soften_optional_slot`].
-fn slot_type(elements: &[TypeId], index: usize, interner: &mut Interner) -> TypeId {
+fn slot_type(elements: &[TypeId], index: usize, interner: &mut Interner, soften: bool) -> TypeId {
     match elements.get(index) {
         None => interner.intern(Type::Constant(Scalar::Nil)),
-        Some(&element) => soften_optional_slot(element, interner),
+        Some(&element) => {
+            if soften {
+                soften_optional_slot(element, interner)
+            } else {
+                element
+            }
+        }
     }
 }
 
@@ -343,14 +390,18 @@ fn bind_target(
     interner: &mut Interner,
     conversion_free: &impl Fn(&Interner, TypeId) -> bool,
     array_decomposition: &impl Fn(&mut Interner, TypeId) -> Option<(TypeId, TypeId)>,
+    soften: bool,
     out: &mut Vec<(String, TypeId)>,
 ) {
     match target {
-        MultiTarget::Local { name, .. } | MultiTarget::Ivar { name, .. } => {
+        MultiTarget::Local { name, .. }
+        | MultiTarget::Ivar { name, .. }
+        | MultiTarget::ClassVariable { name, .. }
+        | MultiTarget::GlobalVariable { name, .. } => {
             out.push((name.clone(), ty));
         }
         MultiTarget::Nested(inner) => {
-            visit(inner, ty, interner, conversion_free, array_decomposition, out);
+            visit(inner, ty, interner, conversion_free, array_decomposition, soften, out);
         }
         MultiTarget::Index { .. }
         | MultiTarget::Ignored { .. }
@@ -362,7 +413,11 @@ fn bind_target(
 /// splat binds. An anonymous `*`, an implicit rest, and other splat targets
 /// are skipped; a nested multi-target is not recursed into.
 fn bind_rest_target(rest: &MultiTarget, ty: TypeId, out: &mut Vec<(String, TypeId)>) {
-    if let MultiTarget::Local { name, .. } | MultiTarget::Ivar { name, .. } = rest {
+    if let MultiTarget::Local { name, .. }
+    | MultiTarget::Ivar { name, .. }
+    | MultiTarget::ClassVariable { name, .. }
+    | MultiTarget::GlobalVariable { name, .. } = rest
+    {
         out.push((name.clone(), ty));
     }
 }
@@ -648,5 +703,46 @@ mod tests {
         };
         let out = bind(&t, rhs, &mut i);
         assert_eq!(out.last().unwrap().1, b);
+    }
+
+    #[test]
+    fn cvar_and_global_targets_bind_apart_from_bound_names() {
+        let mut i = Interner::new();
+        let (one, two) = (i.int(1), i.int(2));
+        let rhs = i.intern(Type::Tuple(vec![one, two]));
+        let t = targets("@@a, $b = [1, 2]\n");
+        assert!(t.bound_names().is_empty(), "non-locals stay out of collect_bound_names");
+        let out = bind(&t, rhs, &mut i);
+        assert_eq!(names(&out), ["@@a", "$b"]);
+        assert_eq!(out[0].1, one);
+        assert_eq!(out[1].1, two);
+    }
+
+    #[test]
+    fn cvar_targets_are_bound_unsoftened() {
+        let mut i = Interner::new();
+        let one = i.int(1);
+        let two = i.int(2);
+        let tuple = i.intern(Type::Tuple(vec![one, two]));
+        let nil = i.nil();
+        let rhs = Algebra::join(&mut i, tuple, nil);
+        // `@@c1, @@c2 = (c ? [1, 2] : nil)` — a non-local target keeps the nil.
+        let t = targets("@@c1, @@c2 = x\n");
+        let out = bind_with_conversion(&t, rhs, &mut i, |_, ty| ty == nil);
+        assert_eq!(names(&out), ["@@c1", "@@c2"]);
+        fn has_nil(i: &Interner, ty: TypeId) -> bool {
+            match i.get(ty) {
+                Type::Union(ms) => ms.iter().any(|&m| i.get(m) == &Type::Constant(Scalar::Nil)),
+                other => other == &Type::Constant(Scalar::Nil),
+            }
+        }
+        assert!(has_nil(&i, out[0].1), "c1 keeps nil");
+        assert!(has_nil(&i, out[1].1), "c2 keeps nil");
+        // A local target keeps the ADR-57 softening as the control.
+        let t = targets("a, b = x\n");
+        let out = bind_with_conversion(&t, rhs, &mut i, |_, ty| ty == nil);
+        assert_eq!(names(&out), ["a", "b"]);
+        assert!(!has_nil(&i, out[0].1), "local a is softened");
+        assert!(!has_nil(&i, out[1].1), "local b is softened");
     }
 }
