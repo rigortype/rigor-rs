@@ -3921,7 +3921,7 @@ fn may_be_locals_at(ast: &LoweredAst, id: NodeId, depth: u32, out: &mut Vec<Stri
                 names.contains(&method.as_str())
                     && (*group == "always" || (*group == "with_block" && block_span.is_some()))
             }) || (block_span.is_some()
-                && (method == "then" || method == "yield_self"));
+                && matches!(method.as_str(), "then" | "yield_self"));
             if receiver_result {
                 may_be_locals_at(ast, *r, depth + 1, out);
             }
@@ -4629,27 +4629,13 @@ type HeldAndForeign = (
 );
 
 fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
-    fn reflective(method: &str) -> bool {
-        if method == "send" { return true; }
-        if method == "public_send" { return true; }
-        if method == "__send__" { return true; }
-        if method == "instance_eval" { return true; }
-        if method == "instance_exec" { return true; }
-        if method == "tap" { return true; }
-        if method == "then" { return true; }
-        if method == "yield_self" { return true; }
-        if method == "itself" { return true; }
-        if method == "method" { return true; }
-        if method == "define_singleton_method" { return true; }
-        false
-    }
-    fn frame_any(method: &str) -> bool {
-        if method == "binding" { return true; }
-        if method == "eval" { return true; }
-        if method == "local_variable_get" { return true; }
-        if method == "local_variable_set" { return true; }
-        false
-    }
+    const REFLECTIVE_CALLS: &[&str] = &[
+        "send", "public_send", "__send__", "instance_eval", "instance_exec",
+        "tap", "then", "yield_self", "itself", "method", "define_singleton_method",
+    ];
+    const FRAME_ANY: &[&str] = &[
+        "binding", "eval", "local_variable_get", "local_variable_set",
+    ];
     let program_span = ast.get(ast.root()).span();
     let defs: Vec<rigor_parse::Span> = ast
         .iter()
@@ -4696,6 +4682,18 @@ fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
             Node::LocalVariableOpWrite { name, .. } => {
                 foreign.insert(name.clone());
             }
+            Node::MultiWrite { targets, .. } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                for (name, _) in bound {
+                    foreign.insert(name);
+                }
+            }
+            Node::Loop { index, .. } => {
+                for (name, _) in index {
+                    foreign.insert(name.clone());
+                }
+            }
             Node::Call {
                 receiver,
                 method,
@@ -4719,7 +4717,7 @@ fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
                     }
                     let _ = bs;
                 }
-                if reflective(method) {
+                if REFLECTIVE_CALLS.contains(&method.as_str()) {
                     if let Some(r) = receiver {
                         if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
                             let mut names = HashSet::new();
@@ -4728,7 +4726,7 @@ fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
                         }
                     }
                 }
-                if frame_any(method)
+                if FRAME_ANY.contains(&method.as_str())
                     || (method == "instance_variable_set" && receiver.is_none())
                 {
                     let scope = defs

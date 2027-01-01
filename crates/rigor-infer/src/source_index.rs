@@ -651,6 +651,10 @@ pub struct SourceIndex {
     >,
     /// Per-owner `every_name?` memo for the class-mixed mark.
     class_mixed_every: std::sync::OnceLock<std::sync::Mutex<HashMap<String, bool>>>,
+    /// #3887 `BotProposalGuard#overridden?` census: `(owner, method,
+    /// singleton)` pairs another project definition shadows in some class's
+    /// instance or singleton ancestor chain, computed lazily once per run.
+    bot_guard_overridden: std::sync::OnceLock<HashSet<(String, String, bool)>>,
     /// PROJECT-WIDE toplevel method names, for `call.unresolved-toplevel` (ref
     /// ADR-34). A name is here iff SOME analyzed file declares it OUTSIDE any
     /// class/module — a toplevel `def foo` (Object private method), or an

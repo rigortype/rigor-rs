@@ -3076,7 +3076,15 @@ impl<'i> Typer<'i> {
                     .iter()
                     .map(|(id, _)| (ast.get(id).span(), id))
                     .collect();
-                spans.sort_by_key(|(span, _)| span.0);
+                // The table is a HashMap: equal-start spans must be ordered by
+                // containment depth, not left to hash iteration. Both
+                // `scope_at` and `scope_inside_closure` scan backward and take
+                // the first hit, so the INNERMOST entry (larger start, then
+                // smaller end, then later pre-order id) must come last. Without
+                // the tie-break an `if` and its single-statement body share a
+                // start offset and the query flips between the pre-guard and
+                // narrowed scopes across processes.
+                spans.sort_by_key(|(span, id)| (span.0, std::cmp::Reverse(span.1), *id));
                 // S11c: the mutation names join the splice ONLY when no
                 // legacy gate already turned the table on for this file.
                 // Where loops, exceptions, indexed writes or specials own

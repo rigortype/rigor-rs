@@ -38,7 +38,10 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/evaluator.rs", 6),
     ("crates/rigor-infer/src/expr_type.rs", 13),
     ("crates/rigor-infer/src/flow_eval.rs", 6),
-    ("crates/rigor-infer/src/flow_writes.rs", 7),
+    // RemoverHolderScan REFLECTIVE_CALLS and the then/yield_self
+    // receiver-result arm (#3838/#3848 alias floor): the reference spells
+    // these in RemoverHolderScan, not as an object-effects projection.
+    ("crates/rigor-infer/src/flow_writes.rs", 9),
     // Constant<Regexp> reader names (#1400); not an object-effects projection.
     ("crates/rigor-infer/src/folding.rs", 27),
     ("crates/rigor-infer/src/loop_edges.rs", 4),
@@ -801,7 +804,7 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 191, "the pinned ratchet total moved");
+    assert_eq!(total, 193, "the pinned ratchet total moved");
     assert_eq!(measured.len(), 43, "the pinned ratchet file count moved");
 }
 

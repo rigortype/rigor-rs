@@ -149,7 +149,7 @@ pub fn cmd_effects(args: &[String]) -> ExitCode {
         Switch::new("format", &[("format", false)], ArgStyle::Required, ValueKind::Exact(&["text", "json"]), "--format", "=FORMAT", &["Output format: text (default) or json"]),
         Switch::new("full", &[("full", false)], ArgStyle::Flag, ValueKind::Raw, "--full", "", &["List every method, including the ones with nothing to say"]),
         Switch::new("label", &[("label", false)], ArgStyle::Required, ValueKind::Raw, "--label", "=LABEL", &["Only methods carrying LABEL (or a label under it), in either lane"]),
-        Switch::new("pure", &[("pure", false)], ArgStyle::Flag, ValueKind::Raw, "--pure", "", &["Only methods proven to do nothing — the %a{pure} set"]),
+        Switch::new("pure", &[("pure", false)], ArgStyle::Flag, ValueKind::Raw, "--pure", "", &["Only methods proven to have no effect — the %a{pure} set"]),
         Switch::new("limit", &[("limit", false)], ArgStyle::Required, ValueKind::Int, "--limit", "=N", &["Print at most N methods"]),
         Switch::new("why", &[("why", false)], ArgStyle::Flag, ValueKind::Raw, "--why", "", &["Expand each method's unresolved reasons and declared-lane sources"]),
         Switch::new("list-labels", &[("list-labels", false)], ArgStyle::Flag, ValueKind::Raw, "--list-labels", "", &["Print the effect vocabulary this project can name, and exit"]),
@@ -312,7 +312,7 @@ fn help() -> String {
            --format=FORMAT      Output format: text (default) or json\n  \
            --full               List every method, including the ones with nothing to say\n  \
            --label=LABEL        Only methods carrying LABEL (or a label under it), in either lane\n  \
-           --pure               Only methods proven to do nothing\n  \
+           --pure               Only methods proven to have no effect\n  \
            --limit=N            Print at most N methods\n  \
            --why                Expand each method's unresolved reasons and declared-lane sources\n  \
            --list-labels        Print the effect vocabulary this project can name, and exit\n\n\

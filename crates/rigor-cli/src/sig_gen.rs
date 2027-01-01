@@ -2486,7 +2486,12 @@ fn nominal_core(
 /// `BotProposalGuard#overridden?`, which counts `define_method` overrides; the
 /// port's guard is not ported, a narrower widening — coverage, not an FP).
 fn method_is_overridden(typer: &Typer, class_name: &str, sig: &MethodSig<'_>) -> bool {
-    !class_name.is_empty() && typer.source().method_overridden(class_name, sig.name, sig.singleton)
+    if class_name.is_empty() {
+        return false;
+    }
+    let source = typer.source();
+    source.method_overridden(class_name, sig.name, sig.singleton)
+        || source.bot_guard_overridden(class_name, sig.name, sig.singleton)
 }
 
 /// Classify + render one method (instance or singleton), or `None` when skipped
