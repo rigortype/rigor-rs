@@ -597,6 +597,7 @@ fn def_site(ast: &LoweredAst, id: NodeId) -> (usize, usize) {
     (start, ast.line_index().line(start))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_def(
     cx: &DefCx,
     name: Option<&str>,

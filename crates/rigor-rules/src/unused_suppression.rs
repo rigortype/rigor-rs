@@ -53,7 +53,7 @@ pub fn unused_suppression_diagnostics_for_file(
     if rows.is_empty() {
         return rows;
     }
-    let arms = dead_arm_spans(ast, &process_runtime());
+    let arms = dead_arm_spans(ast, process_runtime());
     if arms.is_empty() {
         return rows;
     }

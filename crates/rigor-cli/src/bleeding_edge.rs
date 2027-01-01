@@ -223,27 +223,19 @@ pub fn cmd_show_bleedingedge(args: &[String]) -> ExitCode {
     let selector = cfg.bleeding_edge_selector();
     println!("Bleeding-edge overlay (ADR-50 § WD2)");
     println!();
-    if FEATURES.is_empty() {
-        println!("The overlay is empty in this release — no features are queued for");
-        println!("the next major. The `bleeding_edge:` mechanism is wired and ready;");
-        println!("there is simply nothing to adopt yet.");
-    } else {
-        println!("{} feature(s) queued for the next major:", FEATURES.len());
-        println!();
-        for f in FEATURES {
-            println!("  {} [{}]", f.id, f.kind);
-            println!("    {}", f.summary);
-            for (rule, sev) in f.severity_overrides {
-                println!("    severity: {rule} → :{sev}");
-            }
+    println!("{} feature(s) queued for the next major:", FEATURES.len());
+    println!();
+    for f in FEATURES {
+        println!("  {} [{}]", f.id, f.kind);
+        println!("    {}", f.summary);
+        for (rule, sev) in f.severity_overrides {
+            println!("    severity: {rule} → :{sev}");
         }
     }
-    if !GRADUATED.is_empty() {
-        println!();
-        println!("Graduated — on by default, no longer selectable:");
-        for id in GRADUATED {
-            println!("  {id}");
-        }
+    println!();
+    println!("Graduated — on by default, no longer selectable:");
+    for id in GRADUATED {
+        println!("  {id}");
     }
     println!();
     let adopted: Vec<&str> =

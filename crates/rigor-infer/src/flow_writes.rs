@@ -4622,13 +4622,15 @@ pub(crate) fn collect_indexed_flow(ast: &LoweredAst) -> IndexedFlow {
 /// alias-floor slice: the locals handed to another holder (closure captures,
 /// container elements, reflective receivers, frame calls) and the locals that
 /// may hold an object from elsewhere (non-fresh writes, block parameters).
-fn collect_held_and_foreign(
-    ast: &LoweredAst,
-) -> (
+type HeldAndForeign = (
     Vec<(rigor_parse::Span, Vec<String>)>,
     Vec<rigor_parse::Span>,
     HashSet<String>,
-) {
+);
+
+#[allow(clippy::type_complexity)]
+fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
+    #[allow(clippy::match_like_matches_macro)]
     fn reflective(method: &str) -> bool {
         match method {
             "send" => true,
@@ -4645,6 +4647,7 @@ fn collect_held_and_foreign(
             _ => false,
         }
     }
+    #[allow(clippy::match_like_matches_macro)]
     fn frame_any(method: &str) -> bool {
         match method {
             "binding" => true,

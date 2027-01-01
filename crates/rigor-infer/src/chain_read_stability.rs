@@ -74,7 +74,7 @@ pub(crate) fn stable_read(
 }
 
 fn typer_source<'a>(typer: &'a Typer<'_>) -> &'a crate::SourceIndex {
-    &typer.source
+    typer.source
 }
 
 /// Whether the project answers the core reader `class#name` itself: a project
