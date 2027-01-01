@@ -7228,13 +7228,16 @@ fn issue_309_union_converging_arms_still_fire_end_to_end() {
         1,
         "expected the converged carrier to fire, got {diags:?}"
     );
+    // The rescue-grown carrier row is a v0.5.1 retraction: the raise edge
+    // floors `b` to `Dynamic[top]` so the call is silent (the v0.4.9 pin
+    // reported `Array[1 | 2 | 3 | Dynamic[top] | Integer]`).
     let diags = run(
         b"def f\n  b = [1, 2, 3]\n  begin\n    b.unshift(5)\n  rescue\n    nil\n  end\n  b.push(6)\n  b.frobnicate_zzz\nend\n",
     );
     assert_eq!(
         diags.iter().filter(|d| d.rule_id == CALL_UNDEFINED_METHOD).count(),
-        1,
-        "expected the rescue-grown carrier to fire, got {diags:?}"
+        0,
+        "expected the rescue-floored carrier to be silent at v0.5.1, got {diags:?}"
     );
 }
 
@@ -16896,4 +16899,77 @@ fn issue1484_dynamic_facet_dispatch_after_floor() {
     let diags = run(b"b = binding\nb.irb\n");
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].message, "undefined method `irb' for Binding");
+}
+
+// --- v0.5.1 Phase 2.8 (ADR-139 E1/E2) — raise-edge identity probes and
+// statement-level rescue / rescue-modifier controls -------------------------
+
+fn raise_edge_errors(src: &[u8]) -> Vec<String> {
+    run(src)
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.rule_id,
+                CALL_UNDEFINED_METHOD | CALL_POSSIBLE_NIL_RECEIVER | CALL_ARGUMENT_TYPE_MISMATCH
+            )
+        })
+        .map(|d| format!("{}: {}", d.rule_id, d.message))
+        .collect()
+}
+
+#[test]
+fn raise_edge_identity_probes_and_controls() {
+    // I-1: a same-value rewrite floors (always-stamp), silent like the pin.
+    assert!(raise_edge_errors(
+        b"x = 1\nbegin\n  x = 1\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n"
+    )
+    .is_empty());
+    // I-2: shared Constant[nil] recovery is a recorded coverage loss vs
+    // v0.5.1 (the pin is silent); always-stamp keeps the port silent.
+    assert!(raise_edge_errors(
+        b"x = nil\nbegin\n  x = nil\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n"
+    )
+    .is_empty());
+    // I-3: an unbound / guarded binding stays silent.
+    assert!(raise_edge_errors(
+        b"x = c ? 1 : nil\nbegin\n  return unless x\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n"
+    )
+    .is_empty());
+    // I-4: must-still-fire control (unmoved binding keeps its type).
+    assert_eq!(
+        raise_edge_errors(
+            b"x = 1\nbegin\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n"
+        ),
+        vec!["call.undefined-method: undefined method `upcase' for 1"]
+    );
+    assert_eq!(
+        raise_edge_errors(
+            b"x = nil\nbegin\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n"
+        ),
+        vec!["call.undefined-method: undefined method `upcase' for nil"]
+    );
+    // A binding the body leaves alone keeps its type in the clause.
+    assert!(raise_edge_errors(
+        b"x = \"k\"\nbegin\n  y = 1\nrescue ArgumentError\n  x.upcase\nend\n"
+    )
+    .is_empty());
+    // A rescue arm's own write is not floored.
+    assert_eq!(
+        raise_edge_errors(b"begin\n  raise\nrescue\n  x = nil\nend\nx.upcase\n"),
+        vec!["call.undefined-method: undefined method `upcase' for nil"]
+    );
+    // Same-value modifier control: the port floors where the pin reports
+    // (disclosed coverage loss at the pin; silent at v0.5.1).
+    assert!(raise_edge_errors(b"w = \"s\"; (w = \"s\") rescue nil; w.frob\n").is_empty());
+    // A moved modifier binding is withheld.
+    assert!(raise_edge_errors(b"w = \"s\"; (w = 1) rescue nil; w.frob\n").is_empty());
+    // Operand-position rescue readers stay silent.
+    assert!(raise_edge_errors(
+        b"x = nil; y = [((x = \"s\"; Integer(\"x\")) rescue x)]; y.first.upcase\n"
+    )
+    .is_empty());
+    assert!(raise_edge_errors(
+        b"x = nil; y = [begin; x = \"s\"; Integer(\"x\"); rescue ArgumentError; x; end]; y.first.upcase\n"
+    )
+    .is_empty());
 }

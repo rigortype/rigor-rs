@@ -14,6 +14,7 @@ use rigor_parse::{JumpKind, LoweredAst, Node, NodeId, Span, StatementsKind};
 use rigor_types::{Interner, Type, TypeId};
 
 use crate::evaluator::children_of;
+use crate::raise_sources::Collector;
 use crate::scope::Scope;
 
 /// What one pass over a `begin` whose rescue chain retries collects
@@ -66,55 +67,47 @@ impl RetryEdge {
 }
 
 /// One active raise-point frame (`with_raise_frame`): a retry edge, which
-/// carries every rebind a retry can re-enter with, or a `BodyRaiseScopes`,
-/// which the clause entry's fact filter (`raise_fact_filtered`, issue #2691)
-/// intersects over.
+/// carries every rebind a retry can re-enter with, or a
+/// `RaiseSources::Collector`, which `Scope#at_raise_edge` folds.
 #[derive(Clone)]
 pub(crate) enum RaiseFrame {
     Retry(Rc<RefCell<RetryEdge>>),
-    Body(Rc<RefCell<BodyRaiseScopes>>),
+    Collector(Rc<RefCell<Collector>>),
 }
 
 impl RaiseFrame {
-    fn contains(&self, node: NodeId) -> bool {
-        match self {
-            Self::Retry(edge) => edge.borrow().frame.contains(&node),
-            Self::Body(collector) => collector.borrow().frame.contains(&node),
-        }
-    }
-
-    fn record(&self, scope: &Scope) {
-        match self {
-            Self::Retry(edge) => edge.borrow_mut().raise_scopes.push(scope.clone()),
-            Self::Body(collector) => collector.borrow_mut().raise_scopes.push(scope.clone()),
-        }
-    }
-
     fn retry_edge(&self) -> Option<Rc<RefCell<RetryEdge>>> {
         match self {
             Self::Retry(edge) => Some(Rc::clone(edge)),
-            Self::Body(_) => None,
+            Self::Collector(_) => None,
         }
     }
 }
 
-/// Raise-point collection independent of retry widening
-/// (`BodyRaiseScopes`, statement_evaluator.rb:3128): the post-scope of each
-/// statement of the primary body's frame plus the scope it ends with, the
-/// set `clause_fact_scope` intersects the rescue entry's indexed and
-/// method-chain facts over.
-#[derive(Debug)]
-pub(crate) struct BodyRaiseScopes {
-    pub(crate) frame: HashSet<NodeId>,
-    pub(crate) raise_scopes: Vec<Scope>,
-}
-
 /// Record `scope` as a raise point of `stmt` in every active frame that owns
-/// the node (`record_raise_points`, statement_evaluator.rb:3255).
+/// the node (`record_raise_points`, statement_evaluator.rb:3255): a retry
+/// edge's frame and a collector's frame both record the statement post-scope.
 pub(crate) fn record_raise_points(frames: &[RaiseFrame], stmt: NodeId, scope: &Scope) {
     for frame in frames {
-        if frame.contains(stmt) {
-            frame.record(scope);
+        match frame {
+            RaiseFrame::Retry(edge) => {
+                if edge.borrow().frame.contains(&stmt) {
+                    edge.borrow_mut().raise_scopes.push(scope.clone());
+                }
+            }
+            RaiseFrame::Collector(collector) => {
+                collector.borrow_mut().record(stmt, scope);
+            }
+        }
+    }
+}
+
+/// Record `scope` as the scope `node` is entered with in every active
+/// collector (`record_raise_source`, statement_evaluator.rb:3336).
+pub(crate) fn record_raise_source(frames: &[RaiseFrame], node: NodeId, scope: &Scope) {
+    for frame in frames {
+        if let RaiseFrame::Collector(collector) = frame {
+            collector.borrow_mut().record(node, scope);
         }
     }
 }
@@ -469,10 +462,7 @@ pub(crate) fn widen_clause_entry(
     if writes.is_empty() {
         return None;
     }
-    let mut names = writes.repeated.clone();
-    for &node in clause {
-        collect_mentions(ast, node, &writes.names, &mut names);
-    }
+    let names = widened_clause_names(ast, writes, clause);
 
     let untyped = interner.untyped();
     let mut out = scope.clone();
@@ -495,6 +485,20 @@ pub(crate) fn widen_clause_entry(
         }
     }
     changed.then_some(out)
+}
+
+/// The names `ClauseWidening.widen` picks for `clause` against `writes`:
+/// every repeated write plus every name the clause mentions.
+pub(crate) fn widened_clause_names(
+    ast: &LoweredAst,
+    writes: &ClauseWrites,
+    clause: &[NodeId],
+) -> HashSet<String> {
+    let mut names = writes.repeated.clone();
+    for &node in clause {
+        collect_mentions(ast, node, &writes.names, &mut names);
+    }
+    names
 }
 
 fn collect_mentions(

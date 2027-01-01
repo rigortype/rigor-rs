@@ -2048,7 +2048,9 @@ def x10(c); a = 1; begin; c.x; rescue; 0; else; a = 2; end; a; end
     assert!(!rows.contains_key("x2"), "x2 must decline: {rows:?}");
     assert_eq!(rows["x3"], r##"def x3: (untyped) -> (1 | 2)"##);
     assert_eq!(rows["x4"], r##"def x4: (untyped) -> (1 | 2)"##);
-    assert!(!rows.contains_key("x5"), "x5 must decline: {rows:?}");
+    // ADR-139 R2 plain recording (v0.5.1 #3992): the clause keeps the entry's
+    // `a = 1`, so the join is `1 | 2` — byte-identical to the reference.
+    assert_eq!(rows["x5"], r##"def x5: (untyped) -> (1 | 2)"##);
     assert!(!rows.contains_key("x6"), "x6 must decline: {rows:?}");
     assert!(!rows.contains_key("x7"), "x7 must decline: {rows:?}");
     assert!(!rows.contains_key("x8"), "x8 must decline: {rows:?}");

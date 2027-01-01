@@ -18,6 +18,8 @@ use crate::optimistic_origin::{
 use crate::LocalKey as Name;
 
 mod field_policy;
+mod raise_edge;
+pub(crate) use raise_edge::raised_entries;
 
 type Bindings<K = Name> = HashMap<K, TypeId>;
 type StampMap<K = Name> = HashMap<K, WriteStamp>;
@@ -39,7 +41,7 @@ impl WriteStamp {
     const INITIAL: Self = Self(0);
 
     /// Mint a fresh stamp for one write transition.
-    fn next() -> Self {
+    pub(super) fn next() -> Self {
         Self(NEXT_STAMP.fetch_add(1, AtomicOrdering::Relaxed))
     }
 }
@@ -73,7 +75,7 @@ enum Index {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct IndexedKey {
+pub(crate) struct IndexedKey {
     receiver: Var,
     index: Index,
 }
@@ -120,7 +122,7 @@ pub(crate) fn indexed_narrowing_key(name: &str, key: &rigor_types::ShapeKey) -> 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ChainKey {
+pub(crate) struct ChainKey {
     receiver: Var,
     method: Name,
 }
@@ -144,7 +146,7 @@ impl ChainReceiverKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum GuardKey {
+pub(crate) enum GuardKey {
     Ivar(Name),
     Global(Name),
     Constant(Name),
@@ -211,7 +213,7 @@ struct Fact {
     stability: Name,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct DeclarationMarks {
     sourced: HashSet<Var>,
     gradual_narrowings: HashSet<Name>,
@@ -378,6 +380,7 @@ struct ScopeFields {
     local_origins_stamp: WriteStamp,
     ivar_origins_stamp: WriteStamp,
     guard_records_stamp: WriteStamp,
+    guard_record_stamps: StampMap<GuardKey>,
     construction_facts_stamp: WriteStamp,
 }
 
@@ -571,8 +574,11 @@ impl Scope {
         let mut fields = (*self.fields).clone();
         for (name, ty) in bindings {
             let name = Name::from(name.as_str());
+            let unchanged = fields.locals.get(&name) == Some(ty);
             fields.locals.insert(name.clone(), *ty);
-            fields.local_stamps.insert(name, WriteStamp::next());
+            if !unchanged {
+                fields.local_stamps.insert(name, WriteStamp::next());
+            }
         }
         Self {
             interner_uid: self.interner_uid,
@@ -769,6 +775,9 @@ impl Scope {
                     .guard_records
                     .insert(GuardKey::Ivar(name.clone()), pre_guard);
                 fields.guard_records_stamp = WriteStamp::next();
+                fields
+                    .guard_record_stamps
+                    .insert(GuardKey::Ivar(name.clone()), WriteStamp::next());
             }
         }
         fields.ivars.insert(name.clone(), ty);
@@ -810,6 +819,7 @@ impl Scope {
             .is_some()
         {
             fields.guard_records_stamp = WriteStamp::next();
+            fields.guard_record_stamps.remove(&GuardKey::Global(name.clone()));
         }
         fields
             .bot_guard_classes
@@ -1087,7 +1097,87 @@ impl Scope {
         }
         let mut fields = (*self.fields).clone();
         fields.guard_records.remove(&key);
+        fields.guard_record_stamps.remove(&key);
         fields.guard_records_stamp = WriteStamp::next();
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// `Scope#entering_opaque_block` (scope.rb:753): a block whose `self`
+    /// the yielding call may rebind enters with the opaque mark; the raise
+    /// edge's ivar abstention reads it.
+    pub(crate) fn entering_opaque_block(&self) -> Self {
+        if self.fields.opaque_block_self {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.opaque_block_self = true;
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// `Scope#opaque_block_self?` (field read by `RaiseSources::Collector#silent?`).
+    pub(crate) fn opaque_block_self(&self) -> bool {
+        self.fields.opaque_block_self
+    }
+
+    /// The scope's `self_type`, compared by value at the raise edge
+    /// (`RaiseSources::Collector#silent?`).
+    pub(crate) fn self_type(&self) -> Option<TypeId> {
+        self.fields.self_type
+    }
+
+    /// Scope object identity (`Scope#equal?`): the fields table is the shared
+    /// handle every unchanged clone carries.
+    pub(crate) fn same_object(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.fields, &other.fields)
+    }
+
+    /// `Scope#without_constant_narrowing` (`scope.rb:1252`): drop one
+    /// constant narrowing, its guard record and its bot-guard class.
+    pub(crate) fn without_constant_narrowing(&self, key: &str) -> Self {
+        let name: Name = key.into();
+        if !self.fields.constant_narrowings.contains_key(&name) {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.constant_narrowings.remove(&name);
+        fields.constant_narrowing_stamps.remove(&name);
+        let guard = GuardKey::Constant(name.clone());
+        if fields.guard_records.remove(&guard).is_some() {
+            fields.guard_records_stamp = WriteStamp::next();
+            fields.guard_record_stamps.remove(&guard);
+        }
+        fields
+            .bot_guard_classes
+            .remove(&BotGuardKey::Guard(GuardKey::Constant(name)));
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// Drop one method-chain narrowing entry (used by `keep_raised_chains`).
+    pub(crate) fn without_method_chain_narrowing(
+        &self,
+        receiver_kind: ChainReceiverKind,
+        receiver_name: &str,
+        method_name: &str,
+    ) -> Self {
+        let key = ChainKey {
+            receiver: receiver_kind.var(receiver_name),
+            method: method_name.into(),
+        };
+        if !self.fields.method_chain_narrowings.contains_key(&key) {
+            return self.clone();
+        }
+        let mut fields = (*self.fields).clone();
+        fields.method_chain_narrowings.remove(&key);
+        fields.method_chain_narrowing_stamps.remove(&key);
         Self {
             interner_uid: self.interner_uid,
             fields: Rc::new(fields),
@@ -1140,6 +1230,7 @@ impl Scope {
             }
         }
         fields.guard_records.clear();
+        fields.guard_record_stamps.clear();
         fields.guard_records_stamp = WriteStamp::next();
         Self {
             interner_uid: self.interner_uid,
@@ -1171,9 +1262,11 @@ impl Scope {
             if !fields.guard_records.contains_key(&key) {
                 fields.guard_records.insert(key.clone(), pre_guard);
                 fields.guard_records_stamp = WriteStamp::next();
+                fields.guard_record_stamps.insert(key.clone(), WriteStamp::next());
             }
         } else if fields.guard_records.remove(&key).is_some() {
             fields.guard_records_stamp = WriteStamp::next();
+            fields.guard_record_stamps.remove(&key);
         }
         fields
             .bot_guard_classes
@@ -1195,6 +1288,7 @@ impl Scope {
         if !fields.guard_records.contains_key(&guard) {
             fields.guard_records.insert(guard.clone(), pre_guard);
             fields.guard_records_stamp = WriteStamp::next();
+            fields.guard_record_stamps.insert(guard.clone(), WriteStamp::next());
         }
         fields
             .bot_guard_classes
@@ -1806,48 +1900,6 @@ impl Scope {
         }
     }
 
-    /// Whether the scope carries any indexed or method-chain narrowing fact —
-    /// the `begin_fact_collector` gate (statement_evaluator.rb:3043): no facts,
-    /// no raise-point filtering to do.
-    pub(crate) fn has_indexed_or_chain_facts(&self) -> bool {
-        !self.fields.indexed_narrowings.is_empty() || !self.fields.method_chain_narrowings.is_empty()
-    }
-
-    /// `clause_fact_scope` (statement_evaluator.rb:3028, issue #2691): a fact
-    /// the entry scope holds survives into a rescue clause only where EVERY
-    /// scope the body can raise from still binds the identical type. TypeId
-    /// equality is the interned analogue of the reference's `equal?` — a
-    /// re-narrowed or re-joined fact is a new object and drops, the
-    /// conservative side.
-    pub(crate) fn raise_fact_filtered(&self, raise_scopes: &[Scope]) -> Self {
-        if !self.has_indexed_or_chain_facts() {
-            return self.clone();
-        }
-        let mut fields = (*self.fields).clone();
-        fields.indexed_narrowings.retain(|key, ty| {
-            raise_scopes
-                .iter()
-                .all(|point| point.fields.indexed_narrowings.get(key) == Some(ty))
-        });
-        fields.method_chain_narrowings.retain(|key, ty| {
-            raise_scopes
-                .iter()
-                .all(|point| point.fields.method_chain_narrowings.get(key) == Some(ty))
-        });
-        let kept_indexed = &fields.indexed_narrowings;
-        fields
-            .indexed_narrowing_stamps
-            .retain(|key, _| kept_indexed.contains_key(key));
-        let kept_chains = &fields.method_chain_narrowings;
-        fields
-            .method_chain_narrowing_stamps
-            .retain(|key, _| kept_chains.contains_key(key));
-        Self {
-            interner_uid: self.interner_uid,
-            fields: Rc::new(fields),
-        }
-    }
-
     /// ADR-0038's decline bit. S4 sets it when evaluation reaches a construct
     /// outside the straight-line/branch core rather than inventing its edges.
     pub(crate) fn with_declined(&self) -> Self {
@@ -2019,9 +2071,11 @@ impl ScopeFields {
             &other.method_chain_narrowing_stamps,
             types,
         );
-        let guard_records = join_guard_records(
+        let (guard_records, guard_record_stamps) = join_guard_records(
             &self.guard_records,
+            &self.guard_record_stamps,
             &other.guard_records,
+            &other.guard_record_stamps,
             types,
             |key| match key {
                 GuardKey::Ivar(name) => ivars.contains_key(name),
@@ -2157,6 +2211,7 @@ impl ScopeFields {
             local_origins_stamp: joined_stamp(self.local_origins_stamp, other.local_origins_stamp),
             ivar_origins_stamp: joined_stamp(self.ivar_origins_stamp, other.ivar_origins_stamp),
             guard_records_stamp: joined_stamp(self.guard_records_stamp, other.guard_records_stamp),
+            guard_record_stamps,
             construction_facts_stamp: joined_stamp(
                 self.construction_facts_stamp,
                 other.construction_facts_stamp,
@@ -2278,7 +2333,7 @@ impl DeclarationMarks {
     /// scope.rb:3028–3066. Inferred-param taint unions independently of
     /// ordinary/gradual marks, which intersect. A global copy on only one
     /// path revokes even an otherwise-shared local declaration mark.
-    fn join(&self, other: &Self) -> Self {
+    pub(super) fn join(&self, other: &Self) -> Self {
         let mut sourced = intersect_set(&self.sourced, &other.sourced);
         let mut global_copies = HashMap::new();
         for (name, copies) in &self.global_copies {
@@ -2319,7 +2374,7 @@ impl BlockSelfUnknown {
     }
 }
 
-fn union_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> HashSet<T> {
+pub(super) fn union_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> HashSet<T> {
     if left.ptr_eq(right) {
         left.clone()
     } else {
@@ -2327,7 +2382,7 @@ fn union_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> Has
     }
 }
 
-fn intersect_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> HashSet<T> {
+pub(super) fn intersect_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> HashSet<T> {
     if left.ptr_eq(right) {
         left.clone()
     } else {
@@ -2335,7 +2390,7 @@ fn intersect_set<T: Clone + Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) ->
     }
 }
 
-fn ordered_union<T: Clone + Eq + Hash>(left: &Vector<T>, right: &Vector<T>) -> Vector<T> {
+pub(super) fn ordered_union<T: Clone + Eq + Hash>(left: &Vector<T>, right: &Vector<T>) -> Vector<T> {
     if left.ptr_eq(right) || right.is_empty() {
         return left.clone();
     }
@@ -2353,7 +2408,7 @@ fn ordered_union<T: Clone + Eq + Hash>(left: &Vector<T>, right: &Vector<T>) -> V
     out
 }
 
-fn intersect_map<K: Clone + Eq + Hash, V: Clone>(
+pub(super) fn intersect_map<K: Clone + Eq + Hash, V: Clone>(
     left: &HashMap<K, V>,
     right: &HashMap<K, V>,
     mut on_both: impl FnMut(&V, &V) -> Option<V>,
@@ -2403,7 +2458,7 @@ fn join_bindings<K: Clone + Eq + Hash>(
 
 /// A mark table's join keeps its stamp where both edges hold the same table;
 /// a freshly built join table gets a fresh stamp.
-fn joined_stamp(left: WriteStamp, right: WriteStamp) -> WriteStamp {
+pub(super) fn joined_stamp(left: WriteStamp, right: WriteStamp) -> WriteStamp {
     if left == right {
         left
     } else {
@@ -2424,26 +2479,36 @@ fn join_facts(left: &Vector<Rc<Fact>>, right: &Vector<Rc<Fact>>) -> Vector<Rc<Fa
 
 /// scope.rb:2666. A missing record adds nothing to the restore type. Drop
 /// even a two-sided record when the corresponding joined binding is gone.
-fn join_guard_records(
+pub(super) fn join_guard_records(
     left: &Bindings<GuardKey>,
+    left_stamps: &StampMap<GuardKey>,
     right: &Bindings<GuardKey>,
+    right_stamps: &StampMap<GuardKey>,
     types: &mut Interner,
     kept: impl Fn(&GuardKey) -> bool,
-) -> Bindings<GuardKey> {
+) -> (Bindings<GuardKey>, StampMap<GuardKey>) {
     let mut joined = left.clone();
+    let mut stamps = left_stamps.clone();
     joined.retain(|key, _| kept(key));
+    stamps.retain(|key, _| kept(key));
     if !left.ptr_eq(right) {
         for (key, &rhs) in right.iter().filter(|(key, _)| kept(key)) {
+            let stamp = match (left.get(key), left_stamps.get(key), right_stamps.get(key)) {
+                (Some(&lhs), Some(&ls), Some(&rs)) if lhs == rhs && ls == rs => ls,
+                (None, _, Some(&rs)) => rs,
+                _ => WriteStamp::next(),
+            };
             let ty = joined.get(key).map_or(rhs, |&lhs| union(types, lhs, rhs));
             joined.insert(key.clone(), ty);
+            stamps.insert(key.clone(), stamp);
         }
     }
-    joined
+    (joined, stamps)
 }
 
 /// scope.rb:2974 and optimistic_origin.rb:85. An identical mark keeps its
 /// recorded miss answer; otherwise the stronger cause wins with no answer.
-fn join_optimistic_marks(
+pub(super) fn join_optimistic_marks(
     left: &HashMap<Name, OptimisticMark>,
     right: &HashMap<Name, OptimisticMark>,
 ) -> HashMap<Name, OptimisticMark> {
@@ -2456,7 +2521,7 @@ fn join_optimistic_marks(
 
 /// scope.rb:2984–3005. Intersect names, then facts, except that `grown`
 /// survives if either edge reports it for a name both sides still track.
-fn join_construction_facts(
+pub(super) fn join_construction_facts(
     left: &HashMap<Name, HashSet<ConstructionFact>>,
     right: &HashMap<Name, HashSet<ConstructionFact>>,
 ) -> HashMap<Name, HashSet<ConstructionFact>> {

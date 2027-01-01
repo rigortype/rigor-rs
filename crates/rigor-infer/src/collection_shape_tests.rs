@@ -747,19 +747,18 @@ fn coll_exception_carried_receivers_yield_to_scope() {
     assert_eq!(snap(src, "zark"), Some("Array"));
 }
 
-/// A mutation AFTER the rescued `begin` widens the joined union memberwise
-/// (`widen_union`, mutation_widening.rb:316): the literal arm grows to the
-/// same nominal the mutated arm holds, the union collapses, and the use
-/// fires — `begin; b.unshift(5); rescue; nil; end; b.push(6)` fires on the
-/// reference.
+/// A mutation inside the rescued `begin` floors the binding at the raise
+/// edge (ADR-139 R2 / upstream #3992): `begin; b.unshift(5); rescue; nil;
+/// end; b.push(6)` is silent at v0.5.1 (a disclosed coverage loss at the
+/// pin, the #337 row).
 #[test]
-fn coll_rescue_mutation_then_later_mutation_fires() {
+fn coll_rescue_mutation_then_later_mutation_is_floored() {
     assert_eq!(
         snap(
             b"def f\n  b = [1, 2, 3]\n  begin\n    b.unshift(5)\n  rescue\n    nil\n  end\n  b.push(6)\n  b.frobnicate_zzz\nend\n",
             "frobnicate_zzz",
         ),
-        Some("Array"),
+        None,
     );
     // … while a member the arms do NOT converge on keeps the union — silent.
     assert_eq!(

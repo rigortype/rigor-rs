@@ -163,7 +163,7 @@ fn kernel_spelled(ast: &LoweredAst, receiver: Option<NodeId>) -> bool {
 
 /// `StoredBlockCall.stores_block?` (stored_block_call.rb:31): the call keeps
 /// its literal block to run later instead of running it before returning.
-fn stores_block(ast: &LoweredAst, node: NodeId) -> bool {
+pub(crate) fn stores_block(ast: &LoweredAst, node: NodeId) -> bool {
     let Node::Call {
         receiver,
         method,

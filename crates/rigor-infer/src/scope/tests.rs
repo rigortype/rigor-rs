@@ -1345,3 +1345,258 @@ fn join_keeps_identical_entry_stamps_and_freshens_a_union() {
         b.fields.local_stamps.get("x")
     );
 }
+// --- ADR-139 R2 raise edge (raise_edge_spec.rb) ---------------------------
+
+fn raise_edge_clause(
+    entry: &Scope,
+    source: &Scope,
+    interner: &mut Interner,
+    in_block: bool,
+) -> Scope {
+    use rigor_parse::{lower, parse, Node};
+    let ast = lower(&parse(b"xs.each { |x| run }"));
+    let body = match ast.get(ast.root()) {
+        Node::Program { body, .. } => body.clone(),
+        _ => Vec::new(),
+    };
+    let mut collector = crate::raise_sources::collector(&ast, &body, entry);
+    if in_block {
+        let run = ast
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::Call { method, .. } if method == "run" => Some(id),
+                _ => None,
+            })
+            .expect("block body call");
+        collector.record(run, source);
+    } else {
+        collector.push(source);
+    }
+    entry.at_raise_edge(&collector, false, None, interner)
+}
+
+#[test]
+fn raise_edge_marks_intersect_and_hide_block_locals() {
+    let mut t = Interner::new();
+    let string = {
+        let class = rigor_index::CoreIndex::new().class_id("String").unwrap();
+        t.intern(Type::Nominal { class, args: vec![] })
+    };
+    let empty = Scope::new(&t);
+    let bound = empty
+        .with_local("x", string)
+        .with_local("y", string)
+        .with_ivar("@x", string);
+    let mut marked = bound.clone();
+    {
+        let fields = fields_mut(&mut marked);
+        fields
+            .declaration_sourced
+            .sourced
+            .insert(Var::Local("x".into()));
+        fields.declaration_sourced_stamp = WriteStamp::next();
+    }
+    let marked = marked.with_construction_fact("x", ConstructionFact::Synthesised);
+    let entered = raise_edge_clause(&marked, &bound, &mut t, false);
+    assert!(entered.fields.declaration_sourced.sourced.is_empty());
+    assert!(!entered.construction_fact("x", ConstructionFact::Synthesised));
+    let kept = raise_edge_clause(&marked, &marked, &mut t, false);
+    assert!(kept.construction_fact("x", ConstructionFact::Synthesised));
+
+    let optimistic = bound.with_optimistic_local("x", Some(OptimisticCause::Copied), None);
+    let entered = raise_edge_clause(&bound, &optimistic, &mut t, false);
+    assert!(entered.optimistic_local("x").is_some());
+
+    let source = bound
+        .with_optimistic_local("x", Some(OptimisticCause::Copied), None)
+        .with_optimistic_local("y", Some(OptimisticCause::Copied), None);
+    let entered = raise_edge_clause(&marked, &source, &mut t, true);
+    assert_eq!(
+        entered.fields.declaration_sourced.sourced,
+        marked.fields.declaration_sourced.sourced
+    );
+    assert!(entered.construction_fact("x", ConstructionFact::Synthesised));
+    assert!(entered.optimistic_local("x").is_none());
+    assert!(entered.optimistic_local("y").is_some());
+}
+
+#[test]
+fn raise_edge_keeps_and_drops_fact_sets() {
+    let mut t = Interner::new();
+    let string = {
+        let class = rigor_index::CoreIndex::new().class_id("String").unwrap();
+        t.intern(Type::Nominal { class, args: vec![] })
+    };
+    let one = t.int(1);
+    let bound = Scope::new(&t)
+        .with_local("x", string)
+        .with_local("y", string)
+        .with_ivar("@x", string);
+    let fact = Rc::new(Fact {
+        bucket: FactBucket::Relational,
+        targets: vector![FactTarget::Variable(Var::Local("x".into()))],
+        predicate: "<".into(),
+        payload: Some(FactPayload::Type(one)),
+        positive: true,
+        stability: "stable".into(),
+    });
+    let mut entry = bound.clone();
+    {
+        let fields = fields_mut(&mut entry);
+        fields.fact_store = vector![fact];
+        fields.bot_guard_classes = hashmap![
+            BotGuardKey::Local("x".into()) => vector!["Integer".into()]
+        ];
+        fields.struct_fold_safe_locals = hashset!["x".into()];
+    }
+    let entered = raise_edge_clause(&entry, &entry.with_local("z", string), &mut t, false);
+    assert_eq!(entered.fields.fact_store.len(), 1);
+    assert_eq!(
+        entered.fields.bot_guard_classes.get(&BotGuardKey::Local("x".into())),
+        Some(&vector!["Integer".into()])
+    );
+    assert_eq!(entered.fields.struct_fold_safe_locals, hashset!["x".into()]);
+    let dropped = raise_edge_clause(&entry, &bound, &mut t, false);
+    assert!(dropped.fields.fact_store.is_empty());
+    assert!(dropped.fields.bot_guard_classes.is_empty());
+    assert!(dropped.fields.struct_fold_safe_locals.is_empty());
+}
+
+#[test]
+fn raise_edge_drops_the_ivar_guard_record_and_floors_unbound_names() {
+    let mut t = Interner::new();
+    let string = {
+        let class = rigor_index::CoreIndex::new().class_id("String").unwrap();
+        t.intern(Type::Nominal { class, args: vec![] })
+    };
+    let nil = t.nil();
+    let three = t.int(3);
+    let bound = Scope::new(&t)
+        .with_local("x", string)
+        .with_ivar("@x", string);
+    let guarded = bound.with_guarded_ivar("@x", string, nil);
+    let moved = guarded.with_ivar("@x", three);
+    let entered = raise_edge_clause(&guarded, &moved, &mut t, false);
+    let untyped = t.untyped();
+    assert_eq!(entered.forget_guard_narrowings(&mut t).ivar("@x"), Some(untyped));
+
+    let matched = bound.with_global("$~", string);
+    let entered = raise_edge_clause(&matched, &matched.forget_match_globals(), &mut t, false);
+    assert_eq!(entered.global("$~"), Some(untyped));
+}
+
+#[test]
+fn raise_edge_keeps_a_constant_narrowing_under_the_same_guard_record() {
+    let mut t = Interner::new();
+    let string = {
+        let class = rigor_index::CoreIndex::new().class_id("String").unwrap();
+        t.intern(Type::Nominal { class, args: vec![] })
+    };
+    let nil = t.nil();
+    let before_guard = Algebra::union(&mut t, &[string, nil]);
+    let entry = Scope::new(&t).with_constant_narrowing("LIMIT", string, before_guard);
+    let narrower = t.intern(Type::Constant(Scalar::Str("a".to_string())));
+    let source = entry.with_constant_narrowing("LIMIT", narrower, before_guard);
+    let entered = raise_edge_clause(&entry, &source, &mut t, false);
+    assert_eq!(entered.constant_narrowing("LIMIT"), Some(string));
+
+    let rebound = entry.without_constant_narrowing("LIMIT");
+    let other = t.intern(Type::Constant(Scalar::Str("a".to_string())));
+    let source = rebound.with_constant_narrowing("LIMIT", other, other);
+    let entered = raise_edge_clause(&rebound, &source, &mut t, false);
+    assert_eq!(entered.constant_narrowing("LIMIT"), None);
+    let entered = raise_edge_clause(&rebound, &rebound, &mut t, false);
+    assert_eq!(entered.constant_narrowing("LIMIT"), None);
+}
+
+#[test]
+fn guard_record_stamps_track_per_entry_identity() {
+    let mut t = Interner::new();
+    let string = t.intern(Type::Constant(Scalar::Str("s".to_string())));
+    let narrower = t.intern(Type::Constant(Scalar::Str("a".to_string())));
+    let nil = t.nil();
+    let base = Scope::new(&t);
+    let narrowed = base.with_constant_narrowing("LIMIT", string, nil);
+    let same_guard = narrowed.with_constant_narrowing("LIMIT", narrower, nil);
+    let key = GuardKey::Constant("LIMIT".into());
+    assert_eq!(
+        narrowed.fields.guard_record_stamps.get(&key),
+        same_guard.fields.guard_record_stamps.get(&key),
+        "the same guard record keeps its per-entry stamp"
+    );
+    assert_ne!(
+        narrowed.fields.constant_narrowing_stamps.get("LIMIT"),
+        same_guard.fields.constant_narrowing_stamps.get("LIMIT")
+    );
+    let different = base.with_constant_narrowing("LIMIT", string, nil);
+    let changed = different
+        .without_constant_narrowing("LIMIT")
+        .with_constant_narrowing("LIMIT", string, nil);
+    assert_ne!(
+        different.fields.guard_record_stamps.get(&key),
+        changed.fields.guard_record_stamps.get(&key),
+        "a removed and re-added guard record is a fresh record"
+    );
+}
+
+#[test]
+fn with_rejoined_locals_preserves_the_stamp_of_an_unchanged_type() {
+    let mut t = Interner::new();
+    let one = t.int(1);
+    let two = t.int(2);
+    let base = Scope::new(&t).with_local("x", one);
+    let stamp = base.fields.local_stamps.get("x").copied();
+    let rejoined = base.with_rejoined_locals(&[("x".to_string(), one)]);
+    assert_eq!(rejoined.fields.local_stamps.get("x").copied(), stamp);
+    let changed = base.with_rejoined_locals(&[("x".to_string(), two)]);
+    assert_ne!(changed.fields.local_stamps.get("x").copied(), stamp);
+}
+
+#[test]
+fn raise_edge_or_write_abstention_respects_falsey_admission() {
+    use crate::raise_sources::{ChainWrite, Collector, RaiseView};
+    let mut t = Interner::new();
+    let index = rigor_index::CoreIndex::new();
+    let class = index.class_id("String").unwrap();
+    let string = t.intern(Type::Nominal { class, args: vec![] });
+    let nil = t.nil();
+    let maybe = Algebra::union(&mut t, &[string, nil]);
+    let typer = crate::Typer::new(&index);
+    let key = Scalar::Sym("k".into());
+
+    let entry = Scope::new(&t)
+        .with_ivar("@h", t.untyped())
+        .with_indexed_narrowing(ChainReceiverKind::Ivar, "@h", &key, string);
+    let source = entry.with_indexed_narrowing(ChainReceiverKind::Ivar, "@h", &key, string);
+    let view = Rc::new(RaiseView {
+        locals: std::collections::HashSet::new(),
+        writes: std::collections::HashSet::from([ChainWrite::IndexOr(ChainReceiverKind::Ivar, "@h".into())]),
+    });
+    let collector = Collector {
+        frame: std::collections::HashMap::from([(NodeId(1), Some(Rc::clone(&view)))]),
+        entry: entry.clone(),
+        scopes: vec![entry.clone(), source.clone()],
+        views: vec![None, Some(view.clone())],
+    };
+    let kept = entry.at_raise_edge_facts(&collector, Some(&typer), &mut t);
+    assert_eq!(
+        kept.indexed_narrowing(ChainReceiverKind::Ivar, "@h", &key),
+        Some(string)
+    );
+
+    let entry_maybe = Scope::new(&t)
+        .with_ivar("@h", t.untyped())
+        .with_indexed_narrowing(ChainReceiverKind::Ivar, "@h", &key, maybe);
+    let source_maybe = entry_maybe.with_indexed_narrowing(ChainReceiverKind::Ivar, "@h", &key, string);
+    let collector = Collector {
+        frame: std::collections::HashMap::from([(NodeId(1), Some(view))]),
+        entry: entry_maybe.clone(),
+        scopes: vec![entry_maybe.clone(), source_maybe],
+        views: vec![None, None],
+    };
+    let dropped = entry_maybe.at_raise_edge_facts(&collector, Some(&typer), &mut t);
+    assert_eq!(
+        dropped.indexed_narrowing(ChainReceiverKind::Ivar, "@h", &key),
+        None
+    );
+}

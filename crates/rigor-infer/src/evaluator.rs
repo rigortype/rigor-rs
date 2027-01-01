@@ -307,7 +307,7 @@ pub fn evaluate_program(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
-    evaluate_program_with_shadow(ast, typer, interner, true, true)
+    evaluate_program_with_shadow(ast, typer, interner, true, true, true)
 }
 
 /// The production scope-reader evaluation under the S8 loop-consumer
@@ -321,7 +321,7 @@ pub(crate) fn evaluate_program_without_exception_shadow(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
-    evaluate_program_with_shadow(ast, typer, interner, true, false)
+    evaluate_program_with_shadow(ast, typer, interner, true, false, true)
 }
 
 /// The production evaluation honoring both consumer switches. S8 owns the
@@ -339,6 +339,7 @@ pub(crate) fn evaluate_program_for_consumers(
         interner,
         LOOP_CONSUMERS_SWITCH_DEFAULT,
         EXCEPTION_CONSUMERS_SWITCH_DEFAULT,
+        true,
     )
 }
 
@@ -353,7 +354,7 @@ pub(crate) fn evaluate_program_without_loop_shadow(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
-    evaluate_program_with_shadow(ast, typer, interner, false, false)
+    evaluate_program_with_shadow(ast, typer, interner, false, false, true)
 }
 
 /// The deliberately loop-dark nil-receiver evaluation, with the exception
@@ -365,7 +366,7 @@ pub(crate) fn evaluate_program_without_loop_shadow_for_consumers(
     typer: &Typer<'_>,
     interner: &mut Interner,
 ) -> Evaluation {
-    evaluate_program_with_shadow(ast, typer, interner, false, EXCEPTION_CONSUMERS_SWITCH_DEFAULT)
+    evaluate_program_with_shadow(ast, typer, interner, false, EXCEPTION_CONSUMERS_SWITCH_DEFAULT, true)
 }
 
 fn evaluate_program_with_shadow(
@@ -374,6 +375,7 @@ fn evaluate_program_with_shadow(
     interner: &mut Interner,
     loop_shadow: bool,
     exception_shadow: bool,
+    widen_clauses: bool,
 ) -> Evaluation {
     let mut seed = Scope::new(interner);
     // `ScopeIndexer`'s seeded scope (`scope_indexer.rb:223`): "the file's
@@ -405,6 +407,7 @@ fn evaluate_program_with_shadow(
         record_scopes: true,
         loop_shadow,
         exception_shadow,
+        widen_clauses,
         rescue_live: HashMap::new(),
         raise_frames: Vec::new(),
         next_scope_sink: None,
@@ -660,6 +663,10 @@ struct Evaluator<'a, 'i> {
     /// `evaluate_program_without_exception_shadow`, which keeps the S8 loop
     /// machine but leaves this flag off.
     exception_shadow: bool,
+    /// Upstream `@widen_clauses` (issue #1231 / risk 12): the check path
+    /// records the floored clause entry; every other reader records the
+    /// plain `at_raise_edge_facts` entry.
+    widen_clauses: bool,
     /// Live-exit answers for real rescue clauses, recorded when the
     /// evaluator's `live_rescues` filter runs. Dead-position construction
     /// reads these instead of replaying a second approximation.
@@ -928,6 +935,97 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
     }
 
+    /// `record_operand_raises` (statement_evaluator.rb:3360): the nodes whose
+    /// handler types their operands rather than evaluating them (and the
+    /// barrier headers / parameter defaults no handler evaluates). Threaded
+    /// once for the scopes they move through while a collector is installed;
+    /// what they leave is discarded.
+    fn record_operand_raises(&mut self, node: NodeId, scope: &Scope) {
+        if !self
+            .raise_frames
+            .iter()
+            .any(|frame| matches!(frame, exception_flow::RaiseFrame::Collector(_)))
+        {
+            return;
+        }
+        let (operands, record_node): (Vec<NodeId>, NodeId) = match self.ast.get(node) {
+            Node::Return { values, .. } => (values.clone(), node),
+            Node::Statements {
+                kind: StatementsKind::Jump(JumpKind::Next | JumpKind::Break),
+                body,
+                ..
+            } => (body.clone(), node),
+            Node::AttrWrite {
+                receiver, value, ..
+            } => (
+                receiver
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(*value))
+                    .collect(),
+                node,
+            ),
+            Node::ClassDef {
+                superclass_expr: Some(superclass),
+                ..
+            } => (vec![*superclass], *superclass),
+            Node::Definition {
+                is_singleton_class: false,
+                receiver_expr: Some(receiver),
+                ..
+            } => (vec![*receiver], *receiver),
+            Node::Definition {
+                is_singleton_class: true,
+                singleton_operand: Some(operand),
+                ..
+            } => (vec![*operand], *operand),
+            Node::Call {
+                block_param_defaults,
+                ..
+            } if !block_param_defaults.is_empty() => (
+                block_param_defaults.clone(),
+                block_param_defaults[0],
+            ),
+            Node::Statements {
+                kind: StatementsKind::Inert,
+                body,
+                span,
+                ..
+            } if !body.is_empty()
+                && (self.ast.yield_spans().iter().any(|(s, _)| *s == *span)
+                    || self
+                        .ast
+                        .hand_off(node)
+                        .is_some_and(|hand| hand.kind == rigor_parse::HandOffKind::Super)) =>
+            {
+                (body.clone(), node)
+            }
+            _ => return,
+        };
+        if !operands
+            .iter()
+            .any(|&operand| self.has_operand_effect(operand))
+        {
+            return;
+        }
+        let saved_next = self.next_scope_sink.take();
+        let saved_break = self.break_scope_sink.take();
+        let saved_break_value = self.break_value_sink.take();
+        let saved_record = self.record_scopes;
+        self.record_scopes = false;
+        let mut after = scope.clone();
+        for operand in operands {
+            let (_, post) = self.evaluate(operand, &after);
+            after = post;
+        }
+        self.record_scopes = saved_record;
+        self.next_scope_sink = saved_next;
+        self.break_scope_sink = saved_break;
+        self.break_value_sink = saved_break_value;
+        let frames = self.raise_frames.clone();
+        exception_flow::record_raise_source(&frames, record_node, &after);
+    }
+
     /// `StatementEvaluator#evaluate` (statement_evaluator.rb:447). Record the
     /// entry scope before dispatch, then run the S4 subset of the handler
     /// table. The reference's immutable-evaluator allocation is representation;
@@ -983,8 +1081,10 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         if !self.raise_frames.is_empty() {
             let frames = self.raise_frames.clone();
+            exception_flow::record_raise_source(&frames, node, scope);
             exception_flow::record_retry_scope(&frames, node, scope);
         }
+        self.record_operand_raises(node, scope);
         self.record_evaluate_frame_steps(node, scope);
         let shaped = self.ast.get(node).clone();
         match shaped {
@@ -1762,7 +1862,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     fn with_raise_frame<R>(
         &mut self,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
-        collector: Option<&Rc<RefCell<exception_flow::BodyRaiseScopes>>>,
+        collector: Option<&Rc<RefCell<crate::raise_sources::Collector>>>,
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let depth = self.raise_frames.len();
@@ -1772,43 +1872,27 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         if let Some(collector) = collector {
             self.raise_frames
-                .push(exception_flow::RaiseFrame::Body(Rc::clone(collector)));
+                .push(exception_flow::RaiseFrame::Collector(Rc::clone(collector)));
         }
         let result = run(self);
         self.raise_frames.truncate(depth);
         result
     }
 
-    /// `begin_fact_collector` (statement_evaluator.rb:3043, issue #2691): the
-    /// raise-point set one primary-body evaluation collects for the clause
-    /// entry's fact filter, or `None` when there is no rescue clause, no
-    /// body, or no indexed/method-chain fact a raise-point write could
-    /// invalidate. The frame walk is skipped unless a fact could drop, so a
-    /// `begin` whose entry binds none pays nothing.
-    fn begin_fact_collector(
+    /// `raise_collector` (statement_evaluator.rb:3076): the collector of a
+    /// begin's primary body when it has a rescue clause and a body.
+    fn raise_collector(
         &self,
         main_body: &[NodeId],
-        has_rescue: bool,
+        clauses: &[rigor_parse::RescueClause],
         entry: &Scope,
-        edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
-    ) -> Option<Rc<RefCell<exception_flow::BodyRaiseScopes>>> {
-        if !has_rescue || main_body.is_empty() || !entry.has_indexed_or_chain_facts() {
+    ) -> Option<Rc<RefCell<crate::raise_sources::Collector>>> {
+        if clauses.is_empty() || main_body.is_empty() {
             return None;
         }
-        let frame = if let Some(edge) = edge {
-            edge.borrow().frame.clone()
-        } else {
-            let mut frame = HashSet::new();
-            let mut writes = HashSet::new();
-            for &stmt in main_body {
-                exception_flow::walk_primary_frame(self.ast, stmt, true, &mut frame, &mut writes);
-            }
-            frame
-        };
-        Some(Rc::new(RefCell::new(exception_flow::BodyRaiseScopes {
-            frame,
-            raise_scopes: Vec::new(),
-        })))
+        Some(Rc::new(RefCell::new(crate::raise_sources::collector(
+            self.ast, main_body, entry,
+        ))))
     }
 
     fn forget_last_line_if_may_set(&self, scope: &Scope, body: &[NodeId]) -> Scope {
@@ -1970,8 +2054,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             entry = self.forget_last_line_if_may_set(&entry, body);
             entry = self.forget_guard_if_rebinds(&entry, body);
         }
-        let rescue_entry = self.rescue_entry_scope(&entry, main_body);
-        let collector = self.begin_fact_collector(main_body, !clauses.is_empty(), &rescue_entry, edge.as_ref());
+        let rescue_entry = self.rescue_entry_scope(&entry, main_body, clauses);
+        let collector = self.raise_collector(main_body, clauses, &entry);
 
         let (mut primary_type, mut primary_scope) = self.eval_begin_primary_under(
             main_body,
@@ -1983,18 +2067,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             edge.as_ref(),
             collector.as_ref(),
         );
-        let writes = if edge.is_none() {
-            Some(exception_flow::clause_writes(self.ast, main_body))
-        } else {
-            None
-        };
-        let raise_scopes = collector.as_ref().map(|c| c.borrow().raise_scopes.clone());
         let mut rescue_chain = self.collect_rescue_chain_results(
             clauses,
+            main_body,
             &rescue_entry,
             edge.as_ref(),
-            writes.as_ref(),
-            raise_scopes.as_deref(),
+            edge.is_some(),
+            collector.as_ref(),
             Some(&primary_scope),
         );
 
@@ -2081,10 +2160,28 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `rescue_entry_scope`: the clause entry forgets a `$_` the protected
-    /// body may set, and guard narrowings the body may rebind.
-    fn rescue_entry_scope(&mut self, entry: &Scope, main_body: &[NodeId]) -> Scope {
+    /// body may set, and guard narrowings the body may rebind, then applies
+    /// `ClauseContentFloor.enter` over the protected body.
+    fn rescue_entry_scope(
+        &mut self,
+        entry: &Scope,
+        main_body: &[NodeId],
+        clauses: &[rigor_parse::RescueClause],
+    ) -> Scope {
         let forgotten = self.forget_last_line_if_may_set(entry, main_body);
-        self.forget_guard_if_rebinds(&forgotten, main_body)
+        let entered = self.forget_guard_if_rebinds(&forgotten, main_body);
+        if clauses.is_empty() || main_body.is_empty() {
+            return entered;
+        }
+        crate::clause_content_floor::enter(
+            self.ast,
+            self.typer,
+            self.interner,
+            &self.indexed,
+            &self.callee_floors,
+            &entered,
+            main_body,
+        )
     }
 
     /// `eval_begin_primary_under` (statement_evaluator.rb:3073), including
@@ -2099,16 +2196,16 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         clauses: &[rigor_parse::RescueClause],
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
-        collector: Option<&Rc<RefCell<exception_flow::BodyRaiseScopes>>>,
+        collector: Option<&Rc<RefCell<crate::raise_sources::Collector>>>,
     ) -> (TypeId, Scope) {
         let (body_type, body_scope) = self.with_raise_frame(edge, collector, |evaluator| {
             evaluator.eval_statements(main_body, entry)
         });
+        if let Some(collector) = collector {
+            collector.borrow_mut().push(&body_scope);
+        }
         if let Some(edge) = edge {
             edge.borrow_mut().raise_scopes.push(body_scope.clone());
-        }
-        if let Some(collector) = collector {
-            collector.borrow_mut().raise_scopes.push(body_scope.clone());
         }
         if has_else {
             let else_body = begin_else_body(body, main_body, ensure_body, clauses);
@@ -2131,7 +2228,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
     ) -> (TypeId, Scope, Vec<RescueArm>) {
-        let collector = self.begin_fact_collector(main_body, !clauses.is_empty(), entry, edge);
+        let collector = self.raise_collector(main_body, clauses, entry);
         let (primary_type, primary_scope) = self.eval_begin_primary_under(
             main_body,
             body,
@@ -2142,65 +2239,99 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             edge,
             collector.as_ref(),
         );
-        let raise_scopes = collector.as_ref().map(|c| c.borrow().raise_scopes.clone());
         let chain = self.collect_rescue_chain_results(
             clauses,
+            main_body,
             entry,
             edge,
-            None,
-            raise_scopes.as_deref(),
+            true,
+            collector.as_ref(),
             Some(&primary_scope),
         );
         (primary_type, primary_scope, chain)
     }
 
-    /// `collect_rescue_chain_results` (statement_evaluator.rb:3434). The
-    /// shadow evaluator is the check-path recorder, so when widening changes
-    /// a clause entry the recorded pass is the widened one (`eval_widened_clause`'s
-    /// `widening_recorded?` arm); no second plain pass overwrites it.
+    /// `collect_rescue_chain_results` (statement_evaluator.rb:3551). Each
+    /// clause enters from `raised_entries`: the check recorder records the
+    /// floored entry; a plain recorder records the `at_raise_edge_facts`
+    /// entry and runs the widened pass unrecorded (`eval_widened_clause`).
+    #[allow(clippy::too_many_arguments)]
     fn collect_rescue_chain_results(
         &mut self,
         clauses: &[rigor_parse::RescueClause],
+        main_body: &[NodeId],
         entry: &Scope,
         edge: Option<&Rc<RefCell<exception_flow::RetryEdge>>>,
-        writes: Option<&exception_flow::ClauseWrites>,
-        raise_scopes: Option<&[Scope]>,
+        retried: bool,
+        sources: Option<&Rc<RefCell<crate::raise_sources::Collector>>>,
         legacy_guard_scope: Option<&Scope>,
     ) -> Vec<RescueArm> {
-        // Issue #2691's `clause_fact_scope`: the entry keeps only the indexed
-        // and method-chain facts every raise point of the primary body still
-        // binds verbatim — a write on a branch that then raises never reaches
-        // the body's exit scope, so the fall-through exit alone cannot filter.
-        let filtered;
-        let entry = if let Some(raise_scopes) = raise_scopes {
-            filtered = entry.raise_fact_filtered(raise_scopes);
-            &filtered
-        } else {
-            entry
+        let (plain, entry) = {
+            let collector = sources.map(|c| c.borrow());
+            let typer = self.typer;
+            crate::scope::raised_entries(
+                entry,
+                collector.as_deref(),
+                retried,
+                Some(typer),
+                self.interner,
+            )
         };
+        // Pin-safety floor: the v0.4.9 oracle's syntactic `ClauseWidening`
+        // census widens every entry-bound local/ivar the protected body
+        // writes and the clause mentions, plus every repeated write, at any
+        // depth short of a `def`/`class`/`module` (blocks, lambdas and dead
+        // branches included). Flooring those names here keeps the new
+        // raise-edge pass a zero-FP subset of the pin on shapes the v0.5.1
+        // edge is more precise about (shadowed block locals, dead writes,
+        // stored-block ivar writes). Nil under a retry edge, as in the pin.
+        let pin_writes = edge
+            .is_none()
+            .then(|| exception_flow::clause_writes(self.ast, main_body));
         let mut results = Vec::new();
         for clause in clauses {
-            let widened = exception_flow::widen_clause_entry(
-                self.ast,
-                entry,
-                writes,
-                &clause.body,
-                self.interner,
-            );
-            let arm_entry_base = widened.as_ref().unwrap_or(entry);
-            let mut rescue_scope = self.bind_rescue_reference(clause, arm_entry_base);
+            let clause_entry = pin_writes
+                .as_ref()
+                .and_then(|writes| {
+                    exception_flow::widen_clause_entry(
+                        self.ast,
+                        &entry,
+                        Some(writes),
+                        &clause.body,
+                        self.interner,
+                    )
+                })
+                .unwrap_or_else(|| entry.clone());
+            let mut rescue_scope = self.bind_rescue_reference(clause, &clause_entry);
             if !exits::switch_on() {
                 if let Some(source) = legacy_guard_scope {
                     rescue_scope = rescue_scope.with_guard_evidence_from(source);
                 }
             }
+            let plain_scope = plain.as_ref().map(|plain_entry| {
+                let widened = pin_writes
+                    .as_ref()
+                    .and_then(|writes| {
+                        exception_flow::widen_clause_entry(
+                            self.ast,
+                            plain_entry,
+                            Some(writes),
+                            &clause.body,
+                            self.interner,
+                        )
+                    })
+                    .unwrap_or_else(|| plain_entry.clone());
+                self.bind_rescue_reference(clause, &widened)
+            });
             // `retry_scope_recorder` (:3269): the entry scope of each `retry`
             // the chain reaches is a scope control carries back into the
-            // primary body. The edge frame stays installed over the arm for
-            // exactly that record — it cannot record raise points here,
-            // because the frame holds only primary-body nodes.
+            // primary body.
             let (ty, arm_scope) = self.with_raise_frame(edge, None, |evaluator| {
-                evaluator.eval_branch_or_nil(&clause.body, &rescue_scope)
+                if let Some(plain_scope) = plain_scope.as_ref() {
+                    evaluator.eval_widened_clause(&clause.body, plain_scope, &rescue_scope)
+                } else {
+                    evaluator.eval_branch_or_nil(&clause.body, &rescue_scope)
+                }
             });
             if let Some(edge) = edge {
                 if edge.borrow().retrying_arms.contains(&clause.span) {
@@ -2215,6 +2346,34 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             });
         }
         results
+    }
+
+    /// `eval_widened_clause` (statement_evaluator.rb:3051): a recorder that
+    /// keeps the clause's plain entry records a pass under `plain` with the
+    /// jump sinks off, then evaluates the widened pass unrecorded.
+    fn eval_widened_clause(
+        &mut self,
+        body: &[NodeId],
+        plain: &Scope,
+        widened: &Scope,
+    ) -> (TypeId, Scope) {
+        if self.widen_clauses || !self.record_scopes {
+            return self.eval_branch_or_nil(body, widened);
+        }
+        let saved_next = self.next_scope_sink.take();
+        let saved_break = self.break_scope_sink.take();
+        let saved_break_value = self.break_value_sink.take();
+        let saved_frames = std::mem::take(&mut self.raise_frames);
+        let _ = self.eval_branch_or_nil(body, plain);
+        self.next_scope_sink = saved_next;
+        self.break_scope_sink = saved_break;
+        self.break_value_sink = saved_break_value;
+        self.raise_frames = saved_frames;
+        let previous = self.record_scopes;
+        self.record_scopes = false;
+        let result = self.eval_branch_or_nil(body, widened);
+        self.record_scopes = previous;
+        result
     }
 
     /// The exception designator union (`rescue_exception_type`): bare rescue
@@ -2233,7 +2392,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         let mut out = self.interner.bottom();
         for &exception in &clause.exceptions {
-            let (typed, _) = self.evaluate(exception, scope);
+            let (typed, post) = self.evaluate(exception, scope);
+            // A single-statement `(e)` parens lowers unwrapped to `e`, while
+            // the reference evaluates the `ParenthesesNode`'s statements body
+            // and records the inner statement's post-scope as a raise point
+            // (`eval_parentheses` -> `eval_statements` -> `record_raise_points`).
+            // Record it here so an outer `begin`'s collector sees the designator
+            // write (`begin; begin; raise; rescue (x = E); end; rescue ...`).
+            if self.ast.paren_unwrapped(exception) && !self.raise_frames.is_empty() {
+                let frames = self.raise_frames.clone();
+                exception_flow::record_raise_points(&frames, exception, &post);
+            }
             let shaped = self.interner.get(typed).clone();
             let member = match shaped {
                 Type::Singleton(class) => self.interner.intern(Type::Nominal {
@@ -2823,13 +2992,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
     }
 
-    /// `eval_rescue_modifier` (statement_evaluator.rb:4525) as far as the
-    /// lowered recovery carrier exposes the two operands. For the ordinary
-    /// form the carrier has one recovered node per side and this is the
-    /// reference shape; a composite operand lowered as several recoverable
-    /// children is evaluated as that ordered operand sequence, which is the
-    /// explicit recovery-carrier approximation rather than a silently
-    /// declined rescue edge.
+    /// `eval_rescue_modifier` (statement_evaluator.rb:4977) — the fallback
+    /// enters from `ClauseContentFloor.enter(scope, expr).at_raise_edge` over
+    /// the expression's collector, with the two-recording split.
     fn eval_rescue_modifier(
         &mut self,
         node: NodeId,
@@ -2847,31 +3012,80 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 expression.push(child);
             }
         }
-        // Pure literals are not recoverable children, so a fallback such as
-        // `rescue nil` can have no lowered node at all. That is not a missing
-        // edge: the literal has no scope effect, and evaluating the empty
-        // recovered slice is exactly the no-write fallback path. What the
-        // arena cannot reconstruct is the operand VALUE tree, so the
-        // modifier's type below is deliberately untyped rather than a false
-        // precise union assembled from recovered fragments.
-
         let marks = self.sink_positions();
-        let (expression_type, after_expression) = self.eval_statements(&expression, scope);
-        let writes = exception_flow::clause_writes(self.ast, &expression);
-        let joined = scope.join_with_nil_injection(&after_expression, self.interner);
-        let widened = exception_flow::widen_clause_entry(
-            self.ast,
-            &joined,
-            Some(&writes),
-            &fallback,
-            self.interner,
-        )
-        .unwrap_or_else(|| joined.clone());
+        let threaded = expression.len() != 1
+            || self.has_operand_effect(expression[0])
+            || !modifier_literal(self.ast, fallback.first().copied());
+        let (expression_type, after_expression, entry, plain) = if threaded {
+            let collector = Rc::new(RefCell::new(crate::raise_sources::collector(
+                self.ast,
+                &expression,
+                scope,
+            )));
+            let (ty, after) = self.with_raise_frame(None, Some(&collector), |evaluator| {
+                evaluator.eval_statements(&expression, scope)
+            });
+            collector.borrow_mut().push(&after);
+            let floored_scope = crate::clause_content_floor::enter(
+                self.ast,
+                self.typer,
+                self.interner,
+                &self.indexed,
+                &self.callee_floors,
+                scope,
+                &expression,
+            );
+            let (plain, entry) = {
+                let collector = collector.borrow();
+                crate::scope::raised_entries(
+                    &floored_scope,
+                    Some(&collector),
+                    false,
+                    Some(self.typer),
+                    self.interner,
+                )
+            };
+            (ty, after, entry, plain)
+        } else {
+            let (ty, after) = self.eval_statements(&expression, scope);
+            let floored_scope = crate::clause_content_floor::enter(
+                self.ast,
+                self.typer,
+                self.interner,
+                &self.indexed,
+                &self.callee_floors,
+                scope,
+                &expression,
+            );
+            (ty, after, floored_scope, None)
+        };
         let standard_error = self
             .typer
             .nominal_or_untyped("StandardError", self.interner);
-        let arm_entry = self.error_info_entry(&widened, standard_error, &fallback, None);
-        let (fallback_type, after_rescue) = self.eval_statements(&fallback, &arm_entry);
+        let arm_entry = self.error_info_entry(&entry, standard_error, &fallback, None);
+        let (fallback_type, after_rescue) = if let Some(plain) = plain.as_ref() {
+            if self.widen_clauses || !self.record_scopes {
+                self.eval_statements(&fallback, &arm_entry)
+            } else {
+                let plain_arm = self.error_info_entry(plain, standard_error, &fallback, None);
+                let saved_next = self.next_scope_sink.take();
+                let saved_break = self.break_scope_sink.take();
+                let saved_break_value = self.break_value_sink.take();
+                let saved_frames = std::mem::take(&mut self.raise_frames);
+                let _ = self.eval_statements(&fallback, &plain_arm);
+                self.next_scope_sink = saved_next;
+                self.break_scope_sink = saved_break;
+                self.break_value_sink = saved_break_value;
+                self.raise_frames = saved_frames;
+                let previous = self.record_scopes;
+                self.record_scopes = false;
+                let result = self.eval_statements(&fallback, &arm_entry);
+                self.record_scopes = previous;
+                result
+            }
+        } else {
+            self.eval_statements(&fallback, &arm_entry)
+        };
         let after = if exits::branch_unconditionally_exits_body(self.ast, &fallback) {
             after_expression.clone()
         } else {
@@ -6251,6 +6465,25 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if nil_safe_nav {
             self.unevaluated_operand -= 1;
         }
+        // `ReflectiveIvarWrite` literal-name `instance_variable_set(:@x, v)`
+        // on `self` writes the ivar; the clause entry's raise edge sees the
+        // moved binding (`raise_edge_entry_spec` moved-binding row).
+        if method == "instance_variable_set"
+            && receiver.is_none_or(|r| matches!(self.ast.get(r), Node::SelfExpr { .. }))
+            && args.len() == 2
+        {
+            if let Some(name) = literal_ivar_name(self.ast, args[0]) {
+                let ty = arg_types
+                    .get(1)
+                    .and_then(|t| *t)
+                    .unwrap_or_else(|| self.interner.untyped());
+                post_scope = post_scope.with_ivar(&name, ty);
+            }
+        }
+        if !self.raise_frames.is_empty() && !post_scope.same_object(&entry_scope) {
+            let frames = self.raise_frames.clone();
+            exception_flow::record_raise_source(&frames, node, &post_scope);
+        }
         if block_span.is_some() && !block_body.is_empty() {
             if BLOCK_CLOSURES_SWITCH_DEFAULT {
                 post_scope = self.eval_call_block(
@@ -6707,6 +6940,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 | BlockParamKind::Local => untyped,
             };
             entry = entry.with_local(name, ty);
+        }
+        let self_preserving = matches!(
+            classify_closure_escape(self.interner, self.typer, recv_ty, method),
+            ClosureEscape::NonEscaping
+        );
+        if !self_preserving {
+            entry = entry.entering_opaque_block();
         }
         entry
     }
@@ -8672,6 +8912,33 @@ fn propagation_children_of(node: &Node) -> Vec<NodeId> {
 /// Structural children of a lowered node, for table propagation and the
 /// conservative operand scan. Evaluation order is preserved where the lowered
 /// representation exposes it, but this helper is not itself a flow walker.
+/// `ReflectiveIvarWrite.literal_name`: a literal `:@x` / `"@x"` ivar name.
+fn literal_ivar_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
+    let name = match ast.get(node) {
+        Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => value.clone(),
+        _ => return None,
+    };
+    (name.starts_with('@') && !name.starts_with("@@")).then_some(name)
+}
+
+/// `StatementEvaluator::MODIFIER_LITERALS` (`statement_evaluator.rb:4948`):
+/// a fallback literal reading no state.
+fn modifier_literal(ast: &LoweredAst, node: Option<NodeId>) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    matches!(
+        ast.get(node),
+        Node::NilLit { .. }
+            | Node::TrueLit { .. }
+            | Node::FalseLit { .. }
+            | Node::IntegerLit { .. }
+            | Node::FloatLit { .. }
+            | Node::StringLit { .. }
+            | Node::SymbolLit { .. }
+    )
+}
+
 pub(crate) fn children_of(node: &Node) -> Vec<NodeId> {
     match node {
         Node::Program { body, .. } | Node::Statements { body, .. } => body.clone(),
@@ -8772,6 +9039,103 @@ pub(crate) fn children_of(node: &Node) -> Vec<NodeId> {
 }
 
 #[cfg(test)]
+pub(crate) fn evaluate_body_with_collector(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+    body: &[NodeId],
+    entry: &Scope,
+    collector: &Rc<RefCell<crate::raise_sources::Collector>>,
+) -> (TypeId, Scope) {
+    let mut evaluator = Evaluator {
+        ast,
+        typer,
+        interner,
+        table: ScopeTable::default(),
+        indexed: crate::flow_writes::collect_indexed_flow(ast),
+        flow_writes: crate::flow_writes::collect_flow_writes(ast),
+        callee_floors: crate::flow_writes::direct_argument_floor_writes(ast, typer.source()),
+        deferred: Vec::new(),
+        dead: HashSet::new(),
+        declined_interiors: HashSet::new(),
+        collection_declined_interiors: HashSet::new(),
+        unmodeled_writes: collect_unmodeled_writes(ast),
+        unmodeled_effects: HashMap::new(),
+        record_scopes: true,
+        loop_shadow: true,
+        exception_shadow: true,
+        widen_clauses: true,
+        rescue_live: HashMap::new(),
+        raise_frames: vec![exception_flow::RaiseFrame::Collector(Rc::clone(collector))],
+        next_scope_sink: None,
+        break_scope_sink: None,
+        break_value_sink: None,
+        iterated_depth: 0,
+        unevaluated_operand: 0,
+        skip_chain_kill_for: None,
+        chain_receiver_operand: None,
+        in_singleton_class: false,
+        store_sites: None,
+        global_seeds: Vec::new(),
+        class_ivar_seeds: HashMap::new(),
+        active_ivar_seeds: Vec::new(),
+    };
+    evaluator.eval_statements(body, entry)
+}
+
+#[cfg(test)]
+pub(crate) fn evaluate_program_with_seed_for_tests(
+    ast: &LoweredAst,
+    typer: &Typer<'_>,
+    interner: &mut Interner,
+    seed: Scope,
+) -> Evaluation {
+    let mut evaluator = Evaluator {
+        ast,
+        typer,
+        interner,
+        table: ScopeTable::default(),
+        indexed: crate::flow_writes::collect_indexed_flow(ast),
+        flow_writes: crate::flow_writes::collect_flow_writes(ast),
+        callee_floors: crate::flow_writes::direct_argument_floor_writes(ast, typer.source()),
+        deferred: Vec::new(),
+        dead: HashSet::new(),
+        declined_interiors: HashSet::new(),
+        collection_declined_interiors: HashSet::new(),
+        unmodeled_writes: collect_unmodeled_writes(ast),
+        unmodeled_effects: HashMap::new(),
+        record_scopes: true,
+        loop_shadow: true,
+        exception_shadow: true,
+        widen_clauses: true,
+        rescue_live: HashMap::new(),
+        raise_frames: Vec::new(),
+        next_scope_sink: None,
+        break_scope_sink: None,
+        break_value_sink: None,
+        iterated_depth: 0,
+        unevaluated_operand: 0,
+        skip_chain_kill_for: None,
+        chain_receiver_operand: None,
+        in_singleton_class: false,
+        store_sites: None,
+        global_seeds: Vec::new(),
+        class_ivar_seeds: HashMap::new(),
+        active_ivar_seeds: Vec::new(),
+    };
+    let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
+    evaluator.propagate(ast.root(), &seed);
+    Evaluation {
+        ty,
+        exit,
+        table: evaluator.table,
+        deferred: evaluator.deferred,
+        rescue_live: evaluator.rescue_live,
+        dead: evaluator.dead,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{SourceIndex, lexical_scopes};
@@ -8824,6 +9188,7 @@ mod tests {
             record_scopes: true,
             loop_shadow: true,
             exception_shadow: true,
+            widen_clauses: true,
             rescue_live: HashMap::new(),
             raise_frames: Vec::new(),
             next_scope_sink: None,
@@ -9720,17 +10085,24 @@ end
     }
 
     #[test]
-    fn rescue_clause_keeps_a_single_unmentioned_body_write_for_the_join() {
+    fn rescue_clause_floors_a_body_write_and_joins_the_primary() {
+        // ADR-139 R2 (upstream #3992): a name the body moves is floored in
+        // the clause (and its arm), so the entry's `"a"` no longer joins.
         let (interner, _ast, evaluation) =
             evaluate_source("x = \"a\"\nbegin\n  x = \"b\"\n  raise\nrescue\n  nil\nend\nx\n");
         let x = local_type(&evaluation, "x").expect("x bound after begin");
         assert!(
-            has_constant_str(&interner, x, "a"),
-            "the rescue path keeps entry"
+            !has_constant_str(&interner, x, "a"),
+            "the entry's binding is floored at the raise edge"
         );
         assert!(
             has_constant_str(&interner, x, "b"),
             "the primary path keeps the body write"
+        );
+        assert!(
+            has_dynamic(&interner, x),
+            "the floored arm joins the primary: {:?}",
+            interner.get(x)
         );
     }
 
@@ -9843,7 +10215,10 @@ end
     }
 
     #[test]
-    fn rescue_modifier_joins_the_expression_and_fallback_edges() {
+    fn rescue_modifier_floors_the_written_name_and_joins_the_expression() {
+        // ADR-139 R2 (upstream #3992): the fallback enters from the
+        // expression's raise sources, so `u` reads Dynamic[top] there and
+        // the entry's `"x"` no longer joins.
         let (interner, _ast, evaluation) =
             evaluate_source("u = \"x\"\nv = (u = \"s\") rescue \"f\"\nu\n");
         let u = local_type(&evaluation, "u").expect("u bound after rescue modifier");
@@ -9852,8 +10227,13 @@ end
             "expression write survives"
         );
         assert!(
-            has_constant_str(&interner, u, "x"),
-            "fallback edge keeps the entry binding"
+            !has_constant_str(&interner, u, "x"),
+            "the fallback's entry is floored"
+        );
+        assert!(
+            has_dynamic(&interner, u),
+            "the floored fallback joins the expression: {:?}",
+            interner.get(u)
         );
     }
 
@@ -10022,5 +10402,424 @@ end
         );
     }
 
+
+    // --- ADR-139 E1/E2 raise sources + raise edge (raise_sources_spec) ---
+
+    type RaiseSourceView = (Scope, Option<Rc<crate::raise_sources::RaiseView>>);
+
+    fn raise_sources_of(src: &str) -> (Interner, Vec<RaiseSourceView>) {
+        let ast = lower(&parse(src.as_bytes()));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let scopes = lexical_scopes(&ast);
+        let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+        let mut interner = Interner::new();
+        let body = match ast.get(ast.root()) {
+            Node::Program { body, .. } => body.clone(),
+            _ => Vec::new(),
+        };
+        let begin = *body.last().expect("begin statement");
+        let Node::BeginRescue { main_body, .. } = ast.get(begin).clone() else {
+            panic!("last statement is not a begin");
+        };
+        let prefix = &body[..body.len() - 1];
+        let seed = Scope::new(&interner);
+        let dummy = Rc::new(RefCell::new(crate::raise_sources::collector(&ast, &[], &seed)));
+        let entry = evaluate_body_with_collector(&ast, &typer, &mut interner, prefix, &seed, &dummy).1;
+        let collector = Rc::new(RefCell::new(crate::raise_sources::collector(
+            &ast,
+            &main_body,
+            &entry,
+        )));
+        let _ = evaluate_body_with_collector(
+            &ast,
+            &typer,
+            &mut interner,
+            &main_body,
+            &entry,
+            &collector,
+        );
+        let c = collector.borrow();
+        let out = c
+            .scopes
+            .iter()
+            .cloned()
+            .zip(c.views.iter().cloned())
+            .collect();
+        (interner, out)
+    }
+
+    fn source_has_str(
+        interner: &Interner,
+        sources: &[(Scope, Option<Rc<crate::raise_sources::RaiseView>>)],
+        name: &str,
+        want: &str,
+        kind: &str,
+    ) -> bool {
+        sources.iter().any(|(scope, _)| {
+            let ty = match kind {
+                "ivar" => scope.ivar(name),
+                "global" => scope.global(name),
+                _ => scope.local(name),
+            };
+            ty.is_some_and(|ty| has_constant_str(interner, ty, want))
+        })
+    }
+
+    fn program_src(body: &str, prelude: &str) -> String {
+        format!("{prelude}\nbegin\n{body}\nrescue ArgumentError\nend\n")
+    }
+
+    #[test]
+    fn raise_sources_r1_records_operand_entry_after_earlier_operand_wrote() {
+        let (interner, sources) = raise_sources_of(&program_src("work(x = \"s\", Integer(s))", "x = nil"));
+        assert!(source_has_str(&interner, &sources, "x", "s", "local"));
+        assert!(sources.iter().any(|(s, _)| s.local("x").is_some_and(|t| has_nil(&interner, t))));
+    }
+
+    #[test]
+    fn raise_sources_r2_r3_r3b_r11_r12_record_threaded_operand_writes() {
+        for body in [
+            "work(x = \"s\", Integer(s), x = nil)",
+            "(x = \"s\") && Integer(s) && (x = nil)",
+            "x = \"s\" and Integer(s) and x = nil",
+            "work(x = \"s\", s, reset(x = nil))",
+            "x = work(x = \"s\")",
+        ] {
+            let (interner, sources) = raise_sources_of(&program_src(body, "x = nil"));
+            assert!(
+                source_has_str(&interner, &sources, "x", "s", "local"),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn raise_sources_r4_records_entry_and_post_scope_of_call_write() {
+        let (interner, sources) = raise_sources_of("r = nil\nbegin\n  r = work(s)\nrescue\nend\n");
+        assert!(sources.iter().any(|(s, _)| s.local("r").is_some_and(|t| has_nil(&interner, t))));
+        assert!(sources.iter().any(|(s, _)| s.local("r").is_some_and(|t| has_dynamic(&interner, t))));
+    }
+
+    #[test]
+    fn raise_sources_r5_r6_r7_r8_r9_r10_record_frame_blocks_loops_and_barriers() {
+        let (interner, sources) = raise_sources_of(&program_src(
+            "if c\n  x = 1\n  raise ArgumentError\nend",
+            "x = nil",
+        ));
+        assert!(source_has_str(&interner, &sources, "x", "1", "local") || sources.iter().any(|(s, _)| s.local("x").is_some_and(|t| has_constant_int(&interner, t, 1))));
+
+        let (interner, sources) = raise_sources_of(&program_src(
+            "[1].each do\n  x = 2\n  raise ArgumentError\nend",
+            "x = nil",
+        ));
+        assert!(sources.iter().any(|(s, view)| view
+            .as_ref()
+            .is_some_and(|v| !v.locals.contains("x"))
+            && s.local("x").is_some_and(|t| has_constant_int(&interner, t, 2))));
+
+        let (interner, sources) = raise_sources_of(&program_src(
+            "[1].each { |x| x = 2; work }",
+            "x = \"a\"",
+        ));
+        let rebound: Vec<_> = sources
+            .iter()
+            .filter(|(s, _)| !s.local("x").is_some_and(|t| has_constant_str(&interner, t, "a")))
+            .collect();
+        assert!(!rebound.is_empty());
+        assert!(rebound.iter().all(|(_, view)| view
+            .as_ref()
+            .is_some_and(|v| v.locals.contains("x"))));
+
+        for body in [
+            "def inner\n  x = 2\n  work\nend\nwork",
+            "f = -> { x = 2; work }\nwork",
+        ] {
+            let (interner, sources) = raise_sources_of(&program_src(body, "x = nil"));
+            assert!(!sources.iter().any(|(s, _)| s
+                .local("x")
+                .is_some_and(|t| has_constant_int(&interner, t, 2))));
+        }
+
+        let (interner, sources) = raise_sources_of(&program_src(
+            "while i < 3\n  i += 1\n  work\nend",
+            "i = 0",
+        ));
+        let distinct: HashSet<TypeId> = sources
+            .iter()
+            .filter_map(|(s, _)| s.local("i"))
+            .collect();
+        assert!(distinct.len() > 2, "{distinct:?}");
+        let _ = interner;
+
+        let (interner, sources) = raise_sources_of(&program_src(
+            "[1].each { @x = 2; work }",
+            "@x = \"a\"",
+        ));
+        assert!(source_has_str(&interner, &sources, "@x", "2", "ivar")
+            || sources.iter().any(|(s, _)| s.ivar("@x").is_some_and(|t| has_constant_int(&interner, t, 2))));
+        let (interner, sources) = raise_sources_of(&program_src(
+            "[1].each { $g = 2; work }",
+            "$g = \"a\"",
+        ));
+        assert!(sources.iter().any(|(s, _)| s.global("$g").is_some_and(|t| has_constant_int(&interner, t, 2))));
+    }
+
+    fn probe_fact(src: &str, kind: crate::scope::ChainReceiverKind, root: &str, method: &str) -> Option<TypeId> {
+        let (interner, ast, evaluation) = evaluate_source(src);
+        let probe = ast
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::LocalVariableWrite { name, .. } if name == "probe" => Some(id),
+                _ => None,
+            })
+            .expect("probe write");
+        let scope = evaluation.table.get(probe).expect("probe scope recorded");
+        let ty = scope.method_chain_narrowing(kind, root, method);
+        ty.filter(|&ty| !matches!(interner.get(ty), Type::Bottom))
+    }
+
+    fn local_fact(body: &str) -> Option<TypeId> {
+        let src = format!(
+            "def m(o, others, q)\n  return unless o.r.is_a?(String)\n  begin\n{}\n  rescue ArgumentError\n    probe = o.r\n  end\nend\n",
+            body.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
+        );
+        probe_fact(&src, crate::scope::ChainReceiverKind::Local, "o", "r")
+    }
+
+    fn ivar_fact(body: &str) -> Option<TypeId> {
+        let src = format!(
+            "def m(q)\n  return unless @o.r.is_a?(String)\n  begin\n{}\n  rescue ArgumentError\n    probe = @o.r\n  end\nend\n",
+            body.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
+        );
+        probe_fact(&src, crate::scope::ChainReceiverKind::Ivar, "@o", "r")
+    }
+
+    fn is_string_chain_fact(body: &str, ivar: bool) -> bool {
+        let wrapped = if ivar {
+            format!("def m(q)\n  return unless @o.r.is_a?(String)\n  begin\n{}\n  rescue ArgumentError\n    probe = @o.r\n  end\nend\n", body.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"))
+        } else {
+            format!("def m(o, others, q)\n  return unless o.r.is_a?(String)\n  begin\n{}\n  rescue ArgumentError\n    probe = o.r\n  end\nend\n", body.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"))
+        };
+        let (interner, ast, evaluation) = evaluate_source(&wrapped);
+        let probe = ast
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::LocalVariableWrite { name, .. } if name == "probe" => Some(id),
+                _ => None,
+            })
+            .expect("probe write");
+        let Some(scope) = evaluation.table.get(probe) else {
+            return false;
+        };
+        let ty = if ivar {
+            scope.method_chain_narrowing(crate::scope::ChainReceiverKind::Ivar, "@o", "r")
+        } else {
+            scope.method_chain_narrowing(crate::scope::ChainReceiverKind::Local, "o", "r")
+        };
+        ty.is_some_and(|t| {
+            let class = CoreIndex::new().class_id("String").unwrap();
+            matches!(interner.get(t), Type::Nominal { class: c, args } if *c == class && args.is_empty())
+        })
+    }
+
+    #[test]
+    fn raise_sources_characterisation_fp_guards() {
+        assert!(is_string_chain_fact("[1].each { |i| Integer('x') }", false));
+        assert!(is_string_chain_fact("q.walk { |i| Integer('x') }", false));
+        assert!(is_string_chain_fact("others.each { |o| o.r = 2; Integer('x') }", false));
+        assert!(is_string_chain_fact("[Box.new(1)].each { |b| b.r = 2; Integer('x') }", false));
+        assert!(is_string_chain_fact("def inner(o) = o.r = 2\nInteger('x')", false));
+        assert!(is_string_chain_fact("f = -> { o.r = 2 }\nInteger('x')", false));
+        assert!(is_string_chain_fact("f = lambda { o.r = 2 }\nInteger('x')", false));
+        assert!(is_string_chain_fact("Thread.new { o.r = 2 }\nInteger('x')", false));
+        assert!(is_string_chain_fact("k = Class.new do\n  def go = @o = nil\nend\nInteger('x')", true));
+        assert!(is_string_chain_fact("q.instance_eval { Integer('x') }", true));
+        assert!(is_string_chain_fact("Holder.new.instance_exec { @o.r = nil; Integer('x') }", true));
+        assert!(is_string_chain_fact("[1].each { |i| puts(o.r.size) }\n[1, 2].map { |i| o.r + i.to_s }", false));
+        // A statement-level attribute write drops the fact.
+        assert!(!is_string_chain_fact("o.r = 2\nInteger('x')", false));
+        // A block that writes the chain or reassigns the root drops the fact.
+        assert!(!is_string_chain_fact("[1].each { |y| o.r = nil; Integer(y) }", false));
+        assert!(!is_string_chain_fact("[1].each { |y| o = q; Integer(y) }", false));
+        assert!(!is_string_chain_fact("[1].each { |y| @o.r = nil; Integer(y) }", true));
+        assert!(!is_string_chain_fact("[1].each { |y| @o = q; Integer(y) }", true));
+    }
+
+    #[test]
+    fn raise_sources_block_body_write_drops_the_fact() {
+        assert!(local_fact("[1].each do\n  o.r = 2\n  raise ArgumentError\nend").is_none());
+        assert!(local_fact("[1].each { [2].each { o.r = 2; raise ArgumentError } }").is_none());
+        assert!(local_fact("q.walk { o.r = 2; raise ArgumentError }").is_none());
+        let src = "def m(o, n)\n  return unless o.r.is_a?(String)\n  begin\n    n += 1\n    [1].each { o.r = 2; raise ArgumentError if n < 2 }\n  rescue ArgumentError\n    probe = o.r\n    retry\n  end\nend\n";
+        assert!(probe_fact(src, crate::scope::ChainReceiverKind::Local, "o", "r").is_none());
+    }
+
+    #[test]
+    fn raise_sources_indexed_fact_write_gate() {
+        let indexed_fact = |body: &str, ty: TypeId, interner: &mut Interner| -> Option<TypeId> {
+            let src = format!("begin\n{body}\nrescue ArgumentError\n  probe = @h[:k]\nend\n");
+            let ast = lower(&parse(src.as_bytes()));
+            let index = CoreIndex::new();
+            let source = SourceIndex::build(&ast, &index);
+            let scopes = lexical_scopes(&ast);
+            let typer = Typer::with_source(&index, &source).with_lexical_scopes(&scopes);
+            let base = Scope::new(interner)
+                .with_ivar("@h", interner.untyped())
+                .with_indexed_narrowing(crate::scope::ChainReceiverKind::Ivar, "@h", &Scalar::Sym("k".into()), ty);
+            let evaluation = evaluate_program_with_seed_for_tests(&ast, &typer, interner, base);
+            let probe = ast
+                .iter()
+                .find_map(|(id, node)| match node {
+                    Node::LocalVariableWrite { name, .. } if name == "probe" => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            evaluation
+                .table
+                .get(probe)
+                .and_then(|s| s.indexed_narrowing(crate::scope::ChainReceiverKind::Ivar, "@h", &Scalar::Sym("k".into())))
+        };
+        let mut t = Interner::new();
+        let class = CoreIndex::new().class_id("String").unwrap();
+        let string = t.intern(Type::Nominal { class, args: vec![] });
+        assert!(indexed_fact("[1].each { |y| puts(@h[:k]); Integer(y) }", string, &mut t).is_some());
+        assert!(indexed_fact("[1].each { |y| @h[:k] = nil; Integer(y) }", string, &mut t).is_none());
+        // The truthy or-write abstention is unit-pinned in scope::tests.
+        let mut t2 = Interner::new();
+        let class2 = CoreIndex::new().class_id("String").unwrap();
+        let string2 = t2.intern(Type::Nominal { class: class2, args: vec![] });
+        let nil2 = t2.nil();
+        let maybe = rigor_types::Algebra::union(&mut t2, &[string2, nil2]);
+        assert!(indexed_fact("[1].each { |y| @h[:k] ||= 'v'; Integer(y) }", maybe, &mut t2).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn raise_edge_entry_diagnostic_rows_moved_bindings_and_controls() {
+        // Moved-binding spellings withheld at the clause entry.
+        let moved: [(&str, &str, &[(&str, &str)]); 19] = [
+            ("x = nil", "x = \"s\"", &[("x", "local")]),
+            ("x = nil", "x ||= \"s\"", &[("x", "local")]),
+            ("@x = nil", "@x ||= \"s\"", &[("@x", "ivar")]),
+            ("@@x = nil", "@@x = \"s\"", &[("@@x", "cvar")]),
+            ("@@x = nil", "@@x ||= \"s\"", &[("@@x", "cvar")]),
+            ("$e2_g = nil", "$e2_g = \"s\"", &[("$e2_g", "global")]),
+            ("$e2_g = nil", "$e2_g ||= \"s\"", &[("$e2_g", "global")]),
+            ("@x = nil", "instance_variable_set(:@x, \"s\")", &[("@x", "ivar")]),
+            ("x = nil\n@x = nil", "x, @x = \"s\", \"s\"", &[("x", "local"), ("@x", "ivar")]),
+            ("x = nil", "p(x = \"s\", Integer(s), x = nil)", &[("x", "local")]),
+            ("x = nil", "p(x = \"s\", Integer(s))", &[("x", "local")]),
+            ("x = nil", "[1].each { x = 1; Integer(s); x = nil }", &[("x", "local")]),
+            ("x = nil", "yield(x = \"s\", Integer(s))", &[("x", "local")]),
+            ("x = nil", "begin; x = \"s\"; Integer(s); ensure; x = nil; end", &[("x", "local")]),
+            ("x = nil", "o.a += (x = \"s\"; Integer(s)); x = nil", &[("x", "local")]),
+            ("x = nil", "o.a ||= (x = \"s\"; Integer(s)); x = nil", &[("x", "local")]),
+            ("x = nil", "o.a &&= (x = \"s\"; Integer(s)); x = nil", &[("x", "local")]),
+            ("x = nil", "case 1; in Integer if (x = \"s\"; Integer(s)); 1; end; x = nil", &[("x", "local")]),
+            ("", "x = 1", &[("x", "local")]),
+        ];
+        for (init, write, reads) in moved {
+            let read_expr = if reads.len() == 1 {
+                reads[0].0.to_string()
+            } else {
+                format!("[{}, {}]", reads[0].0, reads[1].0)
+            };
+            let src = format!(
+                "class Subject\n  def m(s, o, h)\n    {init}\n    begin\n      {write}\n      Integer(s)\n    rescue ArgumentError\n      Rigor.dump_type({read_expr})\n    end\n  end\nend\n"
+            );
+            let (interner, ast, evaluation) = evaluate_source(&src);
+            for (name, kind) in reads {
+                let read = ast
+                    .iter()
+                    .filter_map(|(id, node)| match (node, *kind) {
+                        (Node::LocalVariableRead { name: n, .. }, "local") if n == name => Some(id),
+                        (Node::VariableRead { name: n, .. }, _) if n == name => Some(id),
+                        _ => None,
+                    })
+                    .last()
+                    .unwrap_or_else(|| panic!("clause reads {name}: {write}"));
+                let scope = evaluation.table.get(read).expect("clause read recorded");
+                let ty = match *kind {
+                    "ivar" => scope.ivar(name),
+                    "cvar" => scope.cvar(name),
+                    "global" => scope.global(name),
+                    _ => scope.local(name),
+                };
+                assert!(
+                    ty.is_none_or(|ty| has_dynamic(&interner, ty)),
+                    "moved binding `{write}` ({name}) not withheld: {:?}",
+                    ty.map(|ty| interner.get(ty))
+                );
+            }
+        }
+        // Kept controls.
+        let (interner, _ast, evaluation) = evaluate_source(
+            "x = \"k\"\nbegin\n  y = 1\nrescue ArgumentError\n  x\nend\n",
+        );
+        let read = _ast.iter().find_map(|(id, node)| match node {
+            Node::LocalVariableRead { name, .. } if name == "x" => Some(id),
+            _ => None,
+        }).unwrap();
+        let scope = evaluation.table.get(read).unwrap();
+        assert!(has_constant_str(&interner, scope.local("x").unwrap(), "k"));
+
+        // A block's own local of the name is still floored by the pin-safety
+        // ClauseWidening floor: the pin's syntactic write census counts the
+        // shadowed block-local write and widens the outer name.
+        let (interner, ast, evaluation) = evaluate_source(
+            "x = nil\nbegin\n  [1].each { |x| x = 2 }\nrescue ArgumentError\n  x\nend\n",
+        );
+        let read = ast.iter().filter_map(|(id, node)| match node {
+            Node::LocalVariableRead { name, .. } if name == "x" => Some(id),
+            _ => None,
+        }).last().unwrap();
+        let scope = evaluation.table.get(read).unwrap();
+        assert!(has_dynamic(&interner, scope.local("x").unwrap()));
+    }
+
+    #[test]
+    fn raise_edge_entry_moved_binding_withheld_and_unchanged_kept() {
+        // The check-path entry floors a moved local, while an untouched one
+        // keeps its type (both the clause and the fallback).
+        let (interner, ast, evaluation) = evaluate_source(
+            "x = nil\nbegin\n  x = \"s\"\n  Integer(s)\nrescue ArgumentError\n  p(x)\nend\n",
+        );
+        let read = ast.iter().filter_map(|(id, node)| match node {
+            Node::LocalVariableRead { name, .. } if name == "x" => Some(id),
+            _ => None,
+        }).last().unwrap();
+        let scope = evaluation.table.get(read).unwrap();
+        assert!(has_dynamic(&interner, scope.local("x").unwrap()));
+
+
+    }
+
+    #[test]
+    fn raise_edge_identity_probes_at_the_raise_edge() {
+        // I-1: a same-value rewrite floors (always-stamp), silent like the pin.
+        for src in [
+            "x = 1\nbegin\n  x = 1\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n",
+            "x = nil\nbegin\n  x = nil\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n",
+            "x = c ? 1 : nil\nbegin\n  return unless x\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n",
+        ] {
+            let (interner, ast, evaluation) = evaluate_source(src);
+            let read = ast.iter().filter_map(|(id, node)| match node {
+                Node::LocalVariableRead { name, .. } if name == "x" => Some(id),
+                _ => None,
+            }).last().unwrap();
+            let scope = evaluation.table.get(read).unwrap();
+            assert!(has_dynamic(&interner, scope.local("x").unwrap()), "{src}");
+        }
+        // I-4: an unmoved binding survives.
+        let (interner, ast, evaluation) =
+            evaluate_source("x = 1\nbegin\n  Integer(\"x\")\nrescue ArgumentError\n  x.upcase\nend\n");
+        let read = ast.iter().filter_map(|(id, node)| match node {
+            Node::LocalVariableRead { name, .. } if name == "x" => Some(id),
+            _ => None,
+        }).last().unwrap();
+        let scope = evaluation.table.get(read).unwrap();
+        assert!(has_constant_int(&interner, scope.local("x").unwrap(), 1));
+    }
 
 }

@@ -82,6 +82,33 @@ fn static_range_compatible(left: &Scalar, right: &Scalar) -> bool {
         || (left.string_bytes().is_some() && right.string_bytes().is_some())
 }
 
+/// Pin-safety floor for a rescue clause's `TypeEnv` (`ClauseWidening.widen`):
+/// floor every entry-bound local/ivar the protected body writes that the
+/// clause mentions, plus every repeated write, including writes inside
+/// shadowed blocks, dead branches and stored blocks (which the flat replay's
+/// span-keyed `rebinds` table filters out).
+fn pin_floor_clause_env(
+    ast: &LoweredAst,
+    main_body: &[NodeId],
+    clause_body: &[NodeId],
+    env: &mut TypeEnv,
+    interner: &mut Interner,
+) {
+    let writes = crate::exception_flow::clause_writes(ast, main_body);
+    if writes.is_empty() {
+        return;
+    }
+    let names = crate::exception_flow::widened_clause_names(ast, &writes, clause_body);
+    let untyped = interner.untyped();
+    for name in names {
+        if let Some(current) = env.get_mut(name.as_str()) {
+            if *current != untyped {
+                *current = untyped;
+            }
+        }
+    }
+}
+
 /// The syntactic write/mention census `ClauseWidening` walks
 /// (`clause_widening.rb`): every local/ivar write under the statements,
 /// nested blocks included and nested `def`/`class`/`module` scopes excluded.
@@ -696,10 +723,12 @@ impl<'i> Typer<'i> {
                         self.replay_statements(ast, env, ensure_body, interner, returns);
                     }
                 } else {
-                    let mut stale = crate::def_local_marks::body_span(ast, main_body)
-                        .map(|sp| marks.changed_within(sp))
-                        .unwrap_or_default();
-                    stale.extend(self.rescue_entry_forgets(ast, stmt, env, interner));
+                    // ADR-139 R2 (upstream #3992) — the plain recording
+                    // (`at_raise_edge_facts`): a clause keeps the entry's
+                    // bindings (only the raise-entry forgets apply), the
+                    // check path's floored entry is served by the evaluator's
+                    // Scope splice.
+                    let stale = self.rescue_entry_forgets(ast, stmt, env, interner);
                     let error_info = Self::error_info(env);
                     let mut arms: Vec<(&[NodeId], &[String])> = vec![(main_body.as_slice(), &[])];
                     arms.extend(clauses.iter().map(|c| (c.body.as_slice(), stale.as_slice())));
@@ -4170,6 +4199,9 @@ impl<'i> Typer<'i> {
                             widen_clause_entry(
                                 &flow.effects.rebinds, region, &flow.indexed.scope_spans, env, interner,
                             );
+                        }
+                        if !has_retry {
+                            pin_floor_clause_env(ast, &main_body, &c.body, env, interner);
                         }
                         if has_retry {
                             for rs in clauses
@@ -10250,6 +10282,9 @@ impl<'i> Typer<'i> {
                         // stays silent on the oracle (rigor-rs#468).
                         if let Some(region) = body_region {
                             widen_clause_entry(rebinds, region, &indexed.scope_spans, &mut cenv, interner);
+                        }
+                        if !has_retry {
+                            pin_floor_clause_env(ast, &main_body, &c.body, &mut cenv, interner);
                         }
                         // …and a NON-retry sibling additionally reads the
                         // retrying arm's own writes as `Dynamic` — the
