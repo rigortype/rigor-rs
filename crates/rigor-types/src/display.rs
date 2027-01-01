@@ -13,7 +13,10 @@ use std::collections::{HashMap, HashSet};
 use crate::algebra::is_bool_pair;
 use crate::interner::Interner;
 use crate::ruby_print::{ruby_printable, ruby_symbol_printable, ruby_unicode_escape};
-use crate::ty::{ClassId, RangeScalar, RefinementId, Scalar, ShapeKey, ShapeMember, Type, TypeId};
+use crate::ty::{
+    ClassId, FloatRangeScalar, RangeScalar, RefinementId, Scalar, ShapeKey, ShapeMember, Type,
+    TypeId,
+};
 
 /// The user-facing type display — a faithful port of the reference's
 /// `Type#describe(:short)` (`lib/rigor/type/*.rb`).
@@ -95,6 +98,7 @@ fn named_node<'m>(
         }
 
         Type::IntegerRange { min, max } => named_integer_range(*min, *max),
+        Type::FloatRange(r) => named_float_range(r),
 
         Type::Union(members) => named_union(i, members, at),
 
@@ -454,6 +458,7 @@ fn expand_named_stream_node(
         Type::IntegerRange { min, max } => {
             push_owned(stack, named_integer_range(*min, *max));
         }
+        Type::FloatRange(r) => push_owned(stack, named_float_range(r)),
         Type::Union(members) => expand_named_union_stream(i, members, stack),
         Type::Difference { base, removed } => {
             expand_named_difference_stream(i, *base, *removed, resolve, stack);
@@ -668,6 +673,7 @@ fn expand_erase_stream_node(
         Type::HashShape(_, true) => push_text(stack, "Hash[top, top]"),
         Type::HashShape(members, false) => expand_erase_hash_shape_stream(i, members, resolve, stack),
         Type::IntegerRange { .. } => push_text(stack, "Integer"),
+        Type::FloatRange(_) => push_text(stack, "Float"),
         Type::Union(members) => {
             if members.len() == 1 {
                 stack.push(RenderTask::Node(members[0]));
@@ -791,6 +797,7 @@ fn expand_internal_stream_node(i: &Interner, id: TypeId, stack: &mut Vec<RenderT
             let hi = max.map(|v| v.to_string()).unwrap_or_default();
             push_owned(stack, format!("({lo}..{hi})"));
         }
+        Type::FloatRange(r) => push_owned(stack, internal_float_range(r)),
         Type::Refined { base, refinement } => {
             push_owned(stack, format!("[refine #{}]", refinement.0));
             stack.push(RenderTask::Node(*base));
@@ -943,6 +950,7 @@ fn erase_node<'m>(
         // A refined integer range generalizes to the nominal `Integer` (the RBS
         // has no `int<lo, hi>` spelling).
         Type::IntegerRange { .. } => "Integer".to_string(),
+        Type::FloatRange(_) => "Float".to_string(),
 
         Type::Union(members) => erase_union(members, at),
 
@@ -1497,6 +1505,49 @@ fn is_bare_record_key(s: &str) -> bool {
     rest.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+/// A `FloatRange` as the reference renders it: the two canonical aliases,
+/// else `Float[lo..hi]` with an infinite end elided where Ruby's literal can
+/// (reference `FloatRange#describe` + `generic_description`).
+fn named_float_range(r: &FloatRangeScalar) -> String {
+    if r.min_value() == f64::NEG_INFINITY && r.canonical_max() == f64::INFINITY {
+        return "non-nan-float".to_string();
+    }
+    if r.min_value() == -f64::MAX && r.canonical_max() == f64::MAX {
+        return "finite-float".to_string();
+    }
+    let op = if r.exclude_end() { "..." } else { ".." };
+    let lo = if r.min_value() == f64::NEG_INFINITY {
+        String::new()
+    } else {
+        float_range_bound(r.min_value())
+    };
+    let hi = if r.max_value() == f64::INFINITY && !r.exclude_end() {
+        String::new()
+    } else {
+        float_range_bound(r.max_value())
+    };
+    format!("Float[{lo}{op}{hi}]")
+}
+
+fn float_range_bound(value: f64) -> String {
+    if value == f64::INFINITY {
+        "Float::INFINITY".to_string()
+    } else if value == f64::NEG_INFINITY {
+        "-Float::INFINITY".to_string()
+    } else if value == f64::MAX {
+        "Float::MAX".to_string()
+    } else if value == -f64::MAX {
+        "-Float::MAX".to_string()
+    } else {
+        named_float(value)
+    }
+}
+
+fn internal_float_range(r: &FloatRangeScalar) -> String {
+    let op = if r.exclude_end() { "..." } else { ".." };
+    format!("({}{}{})", named_float(r.min_value()), op, named_float(r.max_value()))
+}
+
 /// An `IntegerRange` as the reference renders it: a named alias for the five
 /// canonical unbounded ranges, else `int<lo, hi>` with an open bound spelled
 /// `min`/`max` (reference `ALIAS_NAMES` + `generic_description`).
@@ -1672,6 +1723,7 @@ fn describe_node<'m>(i: &Interner, id: TypeId, at: &'m dyn Fn(TypeId) -> &'m str
             let hi = max.map(|v| v.to_string()).unwrap_or_default();
             format!("({lo}..{hi})")
         }
+        Type::FloatRange(r) => internal_float_range(r),
 
         Type::Refined { base, refinement } => {
             format!("{}[refine #{}]", at(*base), refinement.0)

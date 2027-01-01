@@ -196,6 +196,103 @@ impl Ord for RangeScalar {
     }
 }
 
+/// `Float#prev_float` (Ruby 4.0): the neighbouring double toward `-∞`.
+pub fn prev_float(f: f64) -> f64 {
+    if f.is_nan() || f == f64::NEG_INFINITY {
+        return f;
+    }
+    if f == 0.0 {
+        // `0.0.prev_float` is the smallest negative subnormal.
+        return f64::from_bits(0x8000_0000_0000_0001);
+    }
+    let bits = f.to_bits();
+    if f > 0.0 {
+        f64::from_bits(bits - 1)
+    } else {
+        f64::from_bits(bits + 1)
+    }
+}
+
+/// A bounded float range carrier (`Float[1.0..2.0]`), mirroring the
+/// reference's `Type::FloatRange` (ADR-109 WD4). Bounds are non-NaN doubles;
+/// `±Float::INFINITY` are ordinary bounds. The range may exclude its end
+/// (`0.0...1.0`) and never its beginning.
+#[derive(Clone, Copy, Debug)]
+pub struct FloatRangeScalar {
+    min: f64,
+    max: f64,
+    exclude_end: bool,
+}
+
+impl FloatRangeScalar {
+    /// Build a bounded float range, declining NaN bounds and an empty range
+    /// (`min > canonical_max`). `-0.0` and `0.0` normalize to one spelling.
+    pub fn new(min: f64, max: f64, exclude_end: bool) -> Option<Self> {
+        if min.is_nan() || max.is_nan() {
+            return None;
+        }
+        let min = if min == 0.0 { 0.0 } else { min };
+        let max = if max == 0.0 { 0.0 } else { max };
+        let range = Self { min, max, exclude_end };
+        (range.min <= range.canonical_max()).then_some(range)
+    }
+
+    pub fn min_value(&self) -> f64 {
+        self.min
+    }
+
+    pub fn max_value(&self) -> f64 {
+        self.max
+    }
+
+    pub fn exclude_end(&self) -> bool {
+        self.exclude_end
+    }
+
+    /// The greatest double the range contains: `max.prev_float` when the end
+    /// is excluded, else `max`.
+    pub fn canonical_max(&self) -> f64 {
+        if self.exclude_end {
+            prev_float(self.max)
+        } else {
+            self.max
+        }
+    }
+}
+
+impl PartialEq for FloatRangeScalar {
+    fn eq(&self, other: &Self) -> bool {
+        self.min.to_bits() == other.min.to_bits()
+            && self.max.to_bits() == other.max.to_bits()
+            && self.exclude_end == other.exclude_end
+    }
+}
+
+impl Eq for FloatRangeScalar {}
+
+impl std::hash::Hash for FloatRangeScalar {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.min.to_bits().hash(state);
+        self.max.to_bits().hash(state);
+        self.exclude_end.hash(state);
+    }
+}
+
+impl PartialOrd for FloatRangeScalar {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FloatRangeScalar {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.min
+            .total_cmp(&other.min)
+            .then_with(|| self.max.total_cmp(&other.max))
+            .then_with(|| self.exclude_end.cmp(&other.exclude_end))
+    }
+}
+
 /// A static Ruby `Regexp` value (`Regexp.new("a")` / `Regexp.new("a", 2)`),
 /// mirroring the reference's `Type::Constant<Regexp>` (`meta_introspection.rb`
 /// `regexp_new_lift`). The source is the pattern string as written (Ruby
@@ -588,6 +685,8 @@ pub enum Type {
     HashShape(Vec<ShapeMember>, bool),
     /// A bounded integer range. `None` bound means open in that direction.
     IntegerRange { min: Option<i64>, max: Option<i64> },
+    /// A bounded float range (`Float[1.0..2.0]`), ADR-109 stage 3.
+    FloatRange(FloatRangeScalar),
     /// A base type restricted by a refinement predicate.
     Refined { base: TypeId, refinement: RefinementId },
     /// Set difference `base - removed` (negative fact / complement display).
@@ -640,6 +739,7 @@ impl Type {
             Type::Instance => 17,
             Type::ClassType => 18,
             Type::Singleton(_) => 19,
+            Type::FloatRange(_) => 20,
         }
     }
 }

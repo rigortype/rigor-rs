@@ -1292,7 +1292,8 @@ impl<'i> Typer<'i> {
                 Type::Constant(_)
                 | Type::Tuple(_)
                 | Type::HashShape(_, _)
-                | Type::IntegerRange { .. } => false,
+                | Type::IntegerRange { .. }
+                | Type::FloatRange(_) => false,
                 Type::Nominal { class, .. } => match self.index.class_name_for_id(*class)? {
                     "NilClass" | "FalseClass" => true,
                     "String" | "Integer" | "Float" | "Symbol" | "Array" | "Hash" | "Range" | "Regexp"
@@ -1495,6 +1496,7 @@ impl<'i> Typer<'i> {
                 self.nominal_or_untyped(class, interner)
             }
             Type::IntegerRange { .. } => self.nominal_or_untyped("Integer", interner),
+            Type::FloatRange(_) => self.nominal_or_untyped("Float", interner),
             Type::Refined { base, .. } => {
                 let base = *base;
                 self.widen_value_pinned(base, interner)
@@ -5303,9 +5305,11 @@ impl<'i> Typer<'i> {
             // A String literal is mutable; every other literal scalar
             // (Integer, Symbol, nil, true/false) is not.
             Type::Constant(rigor_types::Scalar::Str(_) | rigor_types::Scalar::BrokenStr(_)) => true,
-            Type::Constant(_) | Type::IntegerRange { .. } | Type::Bottom | Type::Void => {
-                false
-            }
+            Type::Constant(_)
+            | Type::IntegerRange { .. }
+            | Type::FloatRange(_)
+            | Type::Bottom
+            | Type::Void => false,
             Type::Nominal { class, .. } => matches!(
                 self.index.class_name_for_id(*class),
                 Some("Array" | "Hash" | "Set" | "String")
@@ -7782,6 +7786,9 @@ impl<'i> Typer<'i> {
         if matches!(interner.get(ty), Type::IntegerRange { .. }) {
             return self.nominal_or_untyped("Integer", interner);
         }
+        if matches!(interner.get(ty), Type::FloatRange(_)) {
+            return self.nominal_or_untyped("Float", interner);
+        }
         ty
     }
 
@@ -7836,6 +7843,7 @@ impl<'i> Typer<'i> {
                 }
             }
             Type::IntegerRange { .. } => self.nominal_or_untyped("Integer", interner),
+            Type::FloatRange(_) => self.nominal_or_untyped("Float", interner),
             Type::Union(members) => {
                 let members = members.clone();
                 let elements: Vec<TypeId> = members

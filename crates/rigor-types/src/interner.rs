@@ -154,6 +154,7 @@ impl Interner {
                     Type::IntegerRange { min: amin, max: amax },
                     Type::IntegerRange { min: bmin, max: bmax },
                 ) => return amin.cmp(bmin).then(amax.cmp(bmax)),
+                (Type::FloatRange(x), Type::FloatRange(y)) => return x.cmp(y),
                 (
                     Type::Nominal { class: ac, args: aargs },
                     Type::Nominal { class: bc, args: bargs },
@@ -466,6 +467,7 @@ mod tests {
                 Type::IntegerRange { min: amin, max: amax },
                 Type::IntegerRange { min: bmin, max: bmax },
             ) => amin.cmp(bmin).then(amax.cmp(bmax)),
+            (Type::FloatRange(x), Type::FloatRange(y)) => x.cmp(y),
             (
                 Type::Nominal { class: ac, args: aargs },
                 Type::Nominal { class: bc, args: bargs },

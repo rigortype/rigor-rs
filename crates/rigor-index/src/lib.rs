@@ -1225,6 +1225,7 @@ impl CoreIndex {
             Type::Tuple(_) => Some("Array"),
             Type::HashShape(_, _) => Some("Hash"),
             Type::IntegerRange { .. } => Some("Integer"),
+            Type::FloatRange(_) => Some("Float"),
             // Refinement/difference carriers erase to their base nominal for
             // dispatch and witnessing (the reference's `erase_to_rbs` and
             // ShapeDispatch's base delegation): `decimal-int-string` and

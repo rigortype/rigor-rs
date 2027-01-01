@@ -7647,6 +7647,7 @@ fn receiver_class_name(interner: &Interner, typer: &Typer<'_>, ty: TypeId) -> Op
         Type::Tuple(_) => Some("Array".to_string()),
         Type::HashShape(_, _) => Some("Hash".to_string()),
         Type::IntegerRange { .. } => Some("Range".to_string()),
+        Type::FloatRange(_) => Some("Float".to_string()),
         Type::Constant(scalar) => match scalar {
             Scalar::Int(_) | Scalar::BigInt(_) => Some("Integer".to_string()),
             Scalar::Float(_) => Some("Float".to_string()),

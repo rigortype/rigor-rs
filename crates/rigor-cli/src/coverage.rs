@@ -2094,9 +2094,11 @@ fn classify_type(interner: &Interner, id: TypeId) -> Tier {
         Type::Top => Tier::Top,
         Type::Constant(_) => Tier::Constant,
         Type::Nominal { .. } | Type::Singleton(_) => Tier::Nominal,
-        Type::Tuple(_) | Type::HashShape(_, _) | Type::IntegerRange { .. } | Type::App { .. } => {
-            Tier::Shaped
-        }
+        Type::Tuple(_)
+        | Type::HashShape(_, _)
+        | Type::IntegerRange { .. }
+        | Type::FloatRange(_)
+        | Type::App { .. } => Tier::Shaped,
         // Internal markers are not reference `Refined` carriers: their display
         // erases to the base (`RBS_TRUTHY`/`RBS_FALSEY` over `Dynamic[top]`
         // render `Dynamic[top]`; `OPTIMISTIC_NIL_FREE` erases to its nominal),

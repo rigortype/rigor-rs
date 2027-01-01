@@ -551,7 +551,11 @@ impl<'i> Typer<'i> {
 
     fn is_constant_carrier(interner: &Interner, ty: TypeId) -> bool {
         match interner.get(ty) {
-            Type::Constant(_) | Type::Tuple(_) | Type::HashShape(_, _) | Type::IntegerRange { .. } => true,
+            Type::Constant(_)
+            | Type::Tuple(_)
+            | Type::HashShape(_, _)
+            | Type::IntegerRange { .. }
+            | Type::FloatRange(_) => true,
             Type::Union(ms) => ms.iter().all(|&m| Self::is_constant_carrier(interner, m)),
             _ => false,
         }
@@ -751,6 +755,29 @@ impl<'i> Typer<'i> {
 
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
+
+        // `Random.new.rand(...)` instance dispatch: the flat RBS return slot
+        // collapses the divergent `Random#rand` overloads, so select the
+        // overload by the argument shape (literal Range endpoints,
+        // Integer/Float argument classes). A source-range `Random` id is
+        // resolved through the source registry; a project `def rand` declines.
+        if method == "rand"
+            && args_plain_positional
+            && !self.source.project_defines_method_name(method)
+        {
+            let random_instance = match interner.get(recv_ty) {
+                Type::Nominal { class, args } if args.is_empty() => {
+                    self.index.class_name_of(interner, recv_ty) == Some("Random")
+                        || self.source.class_name_for_id(*class) == Some("Random")
+                }
+                _ => false,
+            };
+            if random_instance {
+                if let Some(ty) = self.random_instance_rand_type(ast, args, env, interner) {
+                    return ty;
+                }
+            }
+        }
 
         // Phase 2.4 pin-safe broken-String dispatch: the floor keeps a broken
         // String literal fully gradual behind `BROKEN_STRING_FLOOR` so the
@@ -1740,30 +1767,52 @@ impl<'i> Typer<'i> {
             {
                 return projected;
             }
-            // ADR-109 (rigor-rs#130): `i.clamp(1..9)` / `i.clamp(1, 9)`
-            // on a bare `Integer` / `Float` — #861's unbounded-clamp fold,
-            // or the RBS `(Range[A]) -> (self | A)` it falls back to
-            // (`Typer::clamp_range_type` / `clamp_pair_type`; the scalar-pair
-            // half answers only Integer receivers until a Float range carrier
-            // exists). A bounded or value-pinned receiver keeps its own folds
-            // upstream and is left alone here, and a project `def clamp` in
-            // any form declines the answer.
-            if method == "clamp" && args_plain_positional {
-                if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
-                    if type_args.is_empty() && !self.source.project_defines_method_name(method) {
-                        let folded = match args {
-                            [only] => {
-                                self.clamp_range_type(class_name, ast, *only, env, interner)
-                            }
-                            [lo, hi] => self.clamp_pair_type(
-                                class_name, ast, *lo, *hi, env, interner,
-                            ),
-                            _ => None,
-                        };
-                        if let Some(ty) = folded {
-                            return ty;
+            // ADR-109 (rigor-rs#130): `clamp` on a bare `Integer` / `Float`
+            // (`i.clamp(1..9)` / `i.clamp(1, 9)`), a bounded `IntegerRange` /
+            // `FloatRange` receiver (chained clamps), or a value-pinned
+            // receiver whose constant fold declined. The fold answers the
+            // bounded carrier; every declined bracket reaches the RBS
+            // `self | A | B` / `self | A` union (`clamp_fallback_type`). A
+            // project `def clamp` in any form declines the answer.
+            if method == "clamp"
+                && args_plain_positional
+                && !self.source.project_defines_method_name(method)
+            {
+                let folded = match interner.get(recv_ty).clone() {
+                    Type::Nominal { args: type_args, .. } if type_args.is_empty() => match args {
+                        [only] => self.clamp_range_type(class_name, ast, *only, env, interner),
+                        [lo, hi] => {
+                            self.clamp_pair_type(class_name, ast, *lo, *hi, env, interner)
                         }
-                    }
+                        _ => None,
+                    },
+                    Type::IntegerRange { min, max } => match args {
+                        [only] => {
+                            self.clamp_integer_range_range(min, max, ast, *only, env, interner)
+                        }
+                        [lo, hi] => self.clamp_integer_range_pair(
+                            min, max, ast, *lo, *hi, env, interner,
+                        ),
+                        _ => None,
+                    },
+                    Type::FloatRange(range) => match args {
+                        [only] => {
+                            self.clamp_float_range_range(range, ast, *only, env, interner)
+                        }
+                        [lo, hi] => {
+                            self.clamp_float_range_pair(range, ast, *lo, *hi, env, interner)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(ty) = folded {
+                    return ty;
+                }
+                if let Some(ty) =
+                    self.clamp_fallback_type(class_name, ast, args, env, interner)
+                {
+                    return ty;
                 }
             }
             // The instance twin of the singleton tuple arm above
@@ -3959,6 +4008,7 @@ impl<'i> Typer<'i> {
                     .collect(),
             ),
             Type::Refined { base, .. } => self.rbs_shape_for_type(*base, interner),
+            Type::FloatRange(_) => RbsConstantShape::ClassInstance("Float", Vec::new()),
             _ => RbsConstantShape::Unknown,
         }
     }
@@ -4410,6 +4460,16 @@ impl<'i> Typer<'i> {
                     // A non-negative `IntegerRange#abs` is the range itself
                     // (ShapeDispatch keeps the bounded carrier rather than
                     // widening to `Nominal[Integer]`).
+                    Some(recv_ty)
+                } else {
+                    None
+                }
+            }
+            Type::FloatRange(range) => {
+                // A non-negative `FloatRange#abs` is the range itself
+                // (`try_fold_unary_float_range`); other FloatRange unary folds
+                // decline to the RBS Float tier.
+                if method == "abs" && args.is_empty() && range.min_value() >= 0.0 {
                     Some(recv_ty)
                 } else {
                     None
@@ -4993,6 +5053,7 @@ impl<'i> Typer<'i> {
             // rigor-rs#1363: an `IntegerRange` is an `Integer` value, not a
             // `Range` instance (reference `value_class` maps it to `"Integer"`).
             Type::IntegerRange { .. } => self.index.instance_receiver_failed("Integer"),
+            Type::FloatRange(_) => self.index.instance_receiver_failed("Float"),
             Type::Singleton(class) => self
                 .index
                 .class_name_for_id(*class)
@@ -5035,7 +5096,8 @@ impl<'i> Typer<'i> {
             Type::Tuple(_)
             | Type::HashShape(_, _)
             | Type::Singleton(_)
-            | Type::IntegerRange { .. } => Some(false),
+            | Type::IntegerRange { .. }
+            | Type::FloatRange(_) => Some(false),
             Type::Union(members) => {
                 let mut saw_true = false;
                 let mut saw_false = false;
