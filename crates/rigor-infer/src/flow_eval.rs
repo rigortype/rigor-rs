@@ -3105,8 +3105,17 @@ impl<'i> Typer<'i> {
                 // call) must not be served from the evaluator's pre-floor
                 // binding when the legacy env has floored it.
                 let mut held_names: HashSet<String> = HashSet::new();
-                for (_, held) in &indexed.held_locals {
-                    held_names.extend(held.iter().cloned());
+                let has_shape_mutation = !indexed.alias_mutations.is_empty()
+                    || !indexed.held_mutations.is_empty()
+                    || !indexed.slot_mutations.is_empty()
+                    || !indexed.element_reads.is_empty()
+                    || ast.iter().any(|(_, n)| {
+                        matches!(n, Node::IndexWrite { .. } | Node::AttrWrite { .. })
+                    });
+                if has_shape_mutation {
+                    for (_, held) in &indexed.held_locals {
+                        held_names.extend(held.iter().cloned());
+                    }
                 }
                 for span in &indexed.held_all_spans {
                     for (_, n) in ast.iter() {
