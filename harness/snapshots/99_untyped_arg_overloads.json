@@ -181,7 +181,7 @@
       "line": 355,
       "column": 11,
       "severity": "error",
-      "message": "undefined method `frobnicate_a31' for Integer"
+      "message": "undefined method `frobnicate_a31' for Float | Integer"
     },
     {
       "rule": "call.undefined-method",

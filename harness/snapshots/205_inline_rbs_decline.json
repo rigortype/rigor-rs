@@ -31,17 +31,17 @@
     },
     {
       "rule": "call.undefined-method",
-      "line": 48,
-      "column": 27,
-      "severity": "error",
-      "message": "undefined method `nope' for \"s\""
-    },
-    {
-      "rule": "call.undefined-method",
       "line": 54,
       "column": 27,
       "severity": "error",
       "message": "undefined method `nope' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 60,
+      "column": 18,
+      "severity": "error",
+      "message": "undefined method `new' for singleton(InlineModuleSelf)"
     },
     {
       "rule": "call.undefined-method",

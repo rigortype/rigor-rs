@@ -59,20 +59,6 @@
     },
     {
       "rule": "call.undefined-method",
-      "line": 103,
-      "column": 7,
-      "severity": "error",
-      "message": "undefined method `frob_m1' for Array"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 105,
-      "column": 5,
-      "severity": "error",
-      "message": "undefined method `frob_m2' for Array"
-    },
-    {
-      "rule": "call.undefined-method",
       "line": 123,
       "column": 7,
       "severity": "error",

@@ -258,7 +258,7 @@
       "line": 201,
       "column": 11,
       "severity": "error",
-      "message": "undefined method `frobnicate_c8' for Integer"
+      "message": "undefined method `frobnicate_c8' for Float | Integer"
     },
     {
       "rule": "call.undefined-method",

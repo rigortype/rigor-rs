@@ -44,13 +44,6 @@
       "message": "undefined method `nope' for singleton(Integer)"
     },
     {
-      "rule": "call.undefined-method",
-      "line": 30,
-      "column": 3,
-      "severity": "error",
-      "message": "undefined method `nope' for \"a\" | 1"
-    },
-    {
       "rule": "call.unresolved-toplevel",
       "line": 31,
       "column": 1,

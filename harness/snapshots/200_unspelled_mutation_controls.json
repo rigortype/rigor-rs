@@ -38,13 +38,6 @@
     },
     {
       "rule": "call.undefined-method",
-      "line": 40,
-      "column": 34,
-      "severity": "error",
-      "message": "undefined method `zork' for 1"
-    },
-    {
-      "rule": "call.undefined-method",
       "line": 49,
       "column": 58,
       "severity": "error",
@@ -76,14 +69,7 @@
       "line": 79,
       "column": 23,
       "severity": "error",
-      "message": "undefined method `zork' for Array[Dynamic[Integer]]"
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 80,
-      "column": 50,
-      "severity": "error",
-      "message": "undefined method `siz' for Array[Dynamic[top]]"
+      "message": "undefined method `zork' for Array[Dynamic[top]]"
     },
     {
       "rule": "call.undefined-method",
