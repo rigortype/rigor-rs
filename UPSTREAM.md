@@ -15,8 +15,27 @@ submodule rather than tracked against a drifting local checkout.
 |---|---|
 | Upstream repo | `git@github.com:rigortype/rigor.git` |
 | Submodule path | `reference/rigor` |
-| **Pinned ref** | **`v0.4.9`** (2026-12-25) |
-| Commit | `d4a04a505` |
+| **Pinned ref** | **`v0.5.1`** (2026-12-21) |
+| Commit | `39fb67d80` |
+
+> **`v0.4.9 → v0.5.1` (2027-01-01): 1,875 commits, +154,593 / −13,776.**
+> Upstream ratified ADRs 133–141 and landed the first slices of each; the
+> check-visible families are the mutable-value floor (ADR-135), the raise-edge
+> identity kernel (ADR-139), the certainty gate (ADR-101 amendment), the
+> class-mixed mark, and the built-in inline-RBS reader (ADR-141, on by default
+> via `rbs` ≥ 4.1). rbs stays 4.2.0 / prism 1.9.0. The ritual moved: four new
+> and three changed `core_overlay/` files, the effects catalogue to vocabulary
+> 2 (`registry.yml` 95 → 142 lines, `core.yml` 860 → 904), and comment-only
+> changes to the ActiveSupport plugin sig; capability roles and the vendored
+> gem sigs are byte-identical. `object_effects.yml` and `projections.yml`
+> already matched (Phase 2.3 forward-staged them), so the staging branch in
+> `vendor_effects.py` is retired at this pin. The 210-fixture snapshot has
+> 1,591 error/warning rows (17 files change: +2 / −23 / 6 message drifts). The
+> pin PR carries the N7 effects-v2 port and default-on, `suppression.unused`,
+> config `lsp:`/`effects.lsp`/graduated bleeding-edge id, the CLI/explain text
+> flips, `sig-gen` #3887 + exit 64, the 2.13 flip ports (#3838/#3848), the
+> #3860 quarantine-row flip, and the snapshot re-baseline. See the
+> [note](docs/notes/20270101-repin-v051.md).
 
 > **`v0.4.8 → v0.4.9` (2026-12-25): 606 commits.** Nothing vendored moved and
 > every ritual check is a no-op; no check-rule message or rule ID changed.
@@ -361,6 +380,36 @@ submodule, run `git submodule update --init reference/rigor` there — never
 redirect the variable to another tree. (Failure is loud, not silent: it shows
 up as a red gate, so no past green result is suspect — but it can send you
 chasing a non-bug.)
+
+## Oracle invocation hazard 4: the v0.5.x `.tool-versions` (Ruby 4.0.10) and the inline-RBS host dependency
+
+The `v0.5.x` submodule carries `.tool-versions` / `.ruby-version` = `4.0.10`
+(upstream #3694), while the host oracle is Ruby `4.0.5` with `rbs 4.2.0`,
+`prism 1.9.0`, `language_server-protocol 3.17.0.6`, `bigdecimal 4.1.3`. On
+this host a bare `ruby` run with cwd inside a `v0.5.x` tree or archive made
+mise download and install Ruby 4.0.10 and re-point `ruby@4`, `ruby@4.0` and
+`ruby@latest` at it; that Ruby has none of the oracle's host gems. Run the
+oracle only with an explicit Ruby 4.0.5
+(`mise exec ruby@4.0.5 -- ruby …` or the absolute path
+`/Users/megurine/.local/share/mise/installs/ruby/4.0.5/bin/ruby`) from a cwd
+**outside** `reference/rigor` and any export; verify `ruby -v` afterwards.
+Also record: at `v0.4.9` the oracle's answer on inline annotations depended on
+whether the host had the `rbs-inline` gem (this host did not, so `v0.4.9` read
+none); from `v0.5.0` the built-in `rbs` ≥ 4.1 parser makes the inline reader
+default-on regardless of the host gem (`InlineRbsReader.reader_available?`).
+
+**Decision (pin `v0.5.1`, 2027-01-01):** keep the oracle at Ruby **4.0.5** for
+this pin. Moving to 4.0.10 is a separate host/toolchain change: it would
+require installing the oracle's gems into 4.0.10, re-deriving
+`conformance_load_set`/`unbuildable_classes` against that gem set, and
+re-checking the version-guard fixtures (the port bakes
+`HOST_RUBY_VERSION = "4.0.5"`, `crates/rigor-infer/src/version_guard.rs:101`,
+and fixture 103's live equality tests `RUBY_ENGINE`). Upstream judged ADR-139's
+edge matrix on Ruby **4.0.10**, so the CRuby tables of N5 and N6 name the Ruby
+they were generated with. Every harness script runs from the repo root
+(outside the submodule) as `mise exec ruby@4.0.5 -- ruby …` or
+`mise exec ruby@4.0.5 -- python3 …`; never run bare `ruby` with cwd inside
+`reference/rigor`.
 
 ## Bumping the pin (following upstream)
 
