@@ -100,6 +100,9 @@ pub fn cmd_mcp(args: &[String]) -> ExitCode {
 struct ServerContext {
     index: CoreIndex,
     disable: SuppressSet,
+    /// Issue #2545 — the catalogue ids that cannot report in this session,
+    /// for `suppression.unused`'s token filter.
+    inactive_rules: std::collections::HashSet<String>,
     /// ADR-17 — the session config's `pre_eval:` registry, as `check` builds it.
     pre_eval: Option<std::sync::Arc<rigor_infer::PreEvalPatches>>,
 }
@@ -125,6 +128,7 @@ fn run_stdio(config_path: Option<&str>) -> Result<(), String> {
             core_root.as_deref(),
         ),
         disable: cfg.disable_matcher(),
+        inactive_rules: crate::severity::inactive_suppression_rules(&cfg),
         pre_eval: crate::pre_eval::load(&cfg.pre_eval),
     };
 
@@ -358,17 +362,35 @@ fn tool_check(ctx: &ServerContext, args: &Value) -> Result<String, String> {
         // rigor-rs#328 — same stage ordering as `check`'s stage 3: the appended
         // `flow.shadowed-rescue-clause` rows slot in by `emission_stage`.
         diags.sort_by_key(|d| rigor_rules::emission_stage(d.rule_id));
+        let mut produced: Vec<(usize, &'static str)> = {
+            let lines = ast.line_index();
+            diags.iter().map(|d| (lines.line(d.start_offset), d.rule_id)).collect()
+        };
         // ADR-47 WD5 — dead version-guard arms, before `suppression.*` joins.
-        let diags = rigor_rules::filter_dead_version_guard_arms(diags, &ast);
-        Ok((diags, comments, ast.share_line_index()))
+        let mut diags = rigor_rules::filter_dead_version_guard_arms(diags, &ast);
+        let marker_rows = suppression_marker_diagnostics(&comments);
+        {
+            let lines = ast.line_index();
+            for row in &marker_rows {
+                produced.push((lines.line(row.start_offset), row.rule_id));
+            }
+        }
+        diags.extend(marker_rows);
+        let unused = rigor_rules::unused_suppression_diagnostics_for_file(
+            &ast,
+            &comments,
+            &produced,
+            Some(&ctx.inactive_rules),
+        );
+        Ok((diags, comments, unused, ast.share_line_index()))
     }))
     .map_err(|_| "internal error: analysis panicked on this source".to_string())??;
 
-    let (mut diags, comments, lines) = analysed;
-    diags.extend(suppression_marker_diagnostics(&comments));
+    let (diags, comments, unused, lines) = analysed;
     let with_lines: Vec<(usize, Diagnostic)> =
         diags.into_iter().map(|d| (lines.line(d.start_offset), d)).collect();
-    let kept = filter_suppressed(with_lines, &comments);
+    let mut kept = filter_suppressed(with_lines, &comments);
+    kept.extend(unused.into_iter().map(|d| (lines.line(d.start_offset), d)));
 
     let items: Vec<Value> = kept
         .into_iter()
@@ -417,17 +439,36 @@ fn tool_triage(ctx: &ServerContext, args: &Value) -> Result<String, String> {
         // rigor-rs#328 — same stage ordering as `check`'s stage 3: the appended
         // `flow.shadowed-rescue-clause` rows slot in by `emission_stage`.
         diags.sort_by_key(|d| rigor_rules::emission_stage(d.rule_id));
+        let mut produced: Vec<(usize, &'static str)> = {
+            let lines = ast.line_index();
+            diags.iter().map(|d| (lines.line(d.start_offset), d.rule_id)).collect()
+        };
         // ADR-47 WD5 — dead version-guard arms, before `suppression.*` joins.
-        let diags = rigor_rules::filter_dead_version_guard_arms(diags, &ast);
-        Ok((diags, comments, ast.share_line_index()))
+        let mut diags = rigor_rules::filter_dead_version_guard_arms(diags, &ast);
+        let marker_rows = suppression_marker_diagnostics(&comments);
+        {
+            let lines = ast.line_index();
+            for row in &marker_rows {
+                produced.push((lines.line(row.start_offset), row.rule_id));
+            }
+        }
+        diags.extend(marker_rows);
+        let unused = rigor_rules::unused_suppression_diagnostics_for_file(
+            &ast,
+            &comments,
+            &produced,
+            Some(&ctx.inactive_rules),
+        );
+        Ok((diags, comments, unused, ast.share_line_index()))
     }))
     .map_err(|_| "internal error: analysis panicked on this source".to_string())??;
 
-    let (mut diags, comments, lines) = analysed;
-    diags.extend(suppression_marker_diagnostics(&comments));
+    let (diags, comments, unused, lines) = analysed;
     let with_lines: Vec<(usize, Diagnostic)> =
         diags.into_iter().map(|d| (lines.line(d.start_offset), d)).collect();
-    let kept: Vec<Diagnostic> = filter_suppressed(with_lines, &comments)
+    let mut kept_pairs = filter_suppressed(with_lines, &comments);
+    kept_pairs.extend(unused.into_iter().map(|d| (lines.line(d.start_offset), d)));
+    let kept: Vec<Diagnostic> = kept_pairs
         .into_iter()
         .filter(|(_, d)| !ctx.disable.suppresses(d.rule_id))
         .map(|(_, d)| d)
@@ -566,6 +607,7 @@ mod tests {
         ServerContext {
             index: CoreIndex::new(),
             disable: Config::default().disable_matcher(),
+            inactive_rules: std::collections::HashSet::new(),
             pre_eval: None,
         }
     }

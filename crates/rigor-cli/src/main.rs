@@ -81,7 +81,7 @@ Commands:
   lens               Map a file's declarations with their types and provenance (experimental)
   trace              Replay how the engine typed FILE as a terminal animation
   type-scan          Report Scope#type_of coverage across PATHs
-  effects            Report each method's effect labels, and the committed effect snapshot (opt-in; effects update/check/diff/explain)
+  effects            Report each method's effect labels, and the committed effect snapshot (effects update/check/diff/explain)
   explain            Print the description of one or all CheckRules
   diff               Compare current diagnostics to a saved `rigor check --format=json` result
   baseline           Manage the baseline file (baseline generate/regenerate/dump/drift/prune)
@@ -695,25 +695,6 @@ fn cmd_plugin_deferred(args: &[String]) -> ExitCode {
         }
     };
     let verb = args.first().map(String::as_str);
-    if let Some(v @ ("list" | "path" | "print" | "root")) = verb {
-        let replacement = match v {
-            "list" => "rigor plugin --list",
-            "path" => "rigor plugin --path <name>",
-            "print" => "rigor plugin <name>",
-            _ => "rigor plugin --root",
-        };
-        eprintln!(
-            "rigor: `rigor plugin {v}` is deprecated and will be removed in the next minor release; \
-             use `{replacement}`."
-        );
-        return match v {
-            "path" | "print" => named(v, args.get(1).map(String::as_str)),
-            _ => {
-                eprintln!("{DEFERRED}");
-                ExitCode::from(2)
-            }
-        };
-    }
     if verb == Some("help") {
         print!("{PLUGIN_USAGE}");
         return ExitCode::SUCCESS;
@@ -2287,6 +2268,9 @@ fn analyze_files_impl<P: PathText>(
     let profile = cfg.severity_profile();
     let user_overrides = cfg.severity_overrides();
     let bleeding_overrides = bleeding_edge::severity_overrides_for(bleeding_edge);
+    // Issue #2545 — the catalogue ids that cannot report in this run, for
+    // `suppression.unused`'s token filter.
+    let inactive_suppression_rules = severity::inactive_suppression_rules(cfg);
     // The reference's memoised rule-activation gate (`runner.rb`): the
     // `static.value-use.void` collector runs only when the rule's RESOLVED
     // severity is not `:off` — authored `:warning`, every shipped profile
@@ -3028,17 +3012,35 @@ fn analyze_files_impl<P: PathText>(
                     &index,
                     &ruby_defined_leaves,
                 );
+                // Issue #2545 — every row produced for the file BEFORE the
+                // dead-arm filter (and the marker rows below) is what a marker
+                // is credited with.
+                let produced: Vec<(usize, &'static str)> = {
+                    let lines = p.ast.line_index();
+                    diags
+                        .iter()
+                        .map(|diag| (lines.line(diag.start_offset), diag.rule_id))
+                        .collect()
+                };
                 (
                     rigor_rules::filter_dead_version_guard_arms(diags, &p.ast),
                     demanded,
+                    produced,
                 )
             }));
             match result {
-                Ok((mut diags, definition_demanded)) => {
+                Ok((mut diags, definition_demanded, mut produced)) => {
                     // Suppression-marker surveillance (`suppression.unknown-rule` /
                     // `suppression.empty`) is produced into the SAME list BEFORE
                     // `filter_suppressed`, so a marker can suppress its own complaint.
-                    diags.extend(rigor_rules::suppression_marker_diagnostics(&p.comments));
+                    let marker_rows = rigor_rules::suppression_marker_diagnostics(&p.comments);
+                    {
+                        let lines = p.ast.line_index();
+                        for row in &marker_rows {
+                            produced.push((lines.line(row.start_offset), row.rule_id));
+                        }
+                    }
+                    diags.extend(marker_rows);
                     // The AST's line index (rigor-rs#642 / #636): every offset
                     // below resolves by binary search, not by an O(prefix) walk
                     // per diagnostic, and without a second file scan.
@@ -3047,10 +3049,22 @@ fn analyze_files_impl<P: PathText>(
                         .into_iter()
                         .map(|diag| (lines.line(diag.start_offset), diag))
                         .collect();
+                    let mut kept = rigor_rules::filter_suppressed(with_lines, &p.comments);
+                    // Issue #2545 — `suppression.unused` is joined AFTER the
+                    // filter, which a blanket token must not reach.
+                    let unused = rigor_rules::unused_suppression_diagnostics_for_file(
+                        &p.ast,
+                        &p.comments,
+                        &produced,
+                        Some(&inactive_suppression_rules),
+                    );
+                    kept.extend(
+                        unused
+                            .into_iter()
+                            .map(|diag| (lines.line(diag.start_offset), diag)),
+                    );
                     let mut local = Vec::new();
-                    for (_line, mut diag) in
-                        rigor_rules::filter_suppressed(with_lines, &p.comments)
-                    {
+                    for (_line, mut diag) in kept {
                         // Config `disable:` — drop diagnostics whose rule matches the
                         // expanded disable set (the internal-error sentinel never matches).
                         if disable_matcher.suppresses(diag.rule_id) {
@@ -3221,16 +3235,15 @@ fn analyze_files_impl<P: PathText>(
     }
 
     // Upstream #3837/#3860 — one run-level `rbs.coverage.quarantined-signature`
-    // row, emitted at the pin only when `signature_paths:` is declared and
-    // non-empty (`project_signature_paths?`) and the RBS environment is
-    // provably exact. Positioned before `definition-build-failed` and the
-    // `conforms-to` rows, matching the reference's row order.
-    if verb == "check"
-        && rbs_env_exact
-        && cfg
-            .explicit_signature_paths()
-            .is_some_and(|entries| !entries.is_empty())
-    {
+    // row, emitted when the project has a project signature root
+    // (`project_signature_roots`: explicit `signature_paths:` or the
+    // auto-discovered `sig/`) and the RBS environment is provably exact.
+    // Positioned before `definition-build-failed` and the `conforms-to` rows,
+    // matching the reference's row order.
+    let project_sig_roots = cfg.has_project_signature_roots(
+        &std::env::current_dir().unwrap_or_default(),
+    );
+    if verb == "check" && rbs_env_exact && project_sig_roots {
         if let Some(row) = cfg.config_display_path().and_then(|display| {
             quarantined_signature_row(
                 &index,
@@ -3560,8 +3573,8 @@ fn definition_build_advice(
 }
 
 /// Upstream #3837/#3860: build the one run-level
-/// `rbs.coverage.quarantined-signature` row at the pin's **v0.4.9** text (the
-/// pin bump flips it to #3860's text and the auto-discovered-`sig/` gate).
+/// `rbs.coverage.quarantined-signature` row with #3860's text and the
+/// auto-discovered-`sig/` gate (`project_signature_roots`).
 /// Declines when the quarantine list is empty or not provably complete (an
 /// unreadable signature file, a NUL byte, or `resolve-type-names`). The
 /// severity honours `severity_overrides:` and the
@@ -3591,11 +3604,12 @@ fn quarantined_signature_row(
         String::new()
     };
     let message = format!(
-        "{} RBS file(s) under `signature_paths:` were SKIPPED (unparseable, or duplicated \
-         against bundled RBS): {}{}. The rest of your RBS environment still loaded, but the \
-         types those files declare are absent — calls into them read `Dynamic[top]`, so this \
-         run is quieter than it should be, not cleaner. Fix the parse error(s) or remove the \
-         conflicting declaration(s) (`rbs validate`) to restore that coverage.",
+        "{} project RBS file(s) (under `signature_paths:` or the auto-discovered `sig/`) were \
+         SKIPPED (unparseable, or duplicated against bundled RBS): {}{}. The rest of your RBS \
+         environment still loaded, but the types those files declare are absent — calls into \
+         them read `Dynamic[top]`, so this run is quieter than it should be, not cleaner. Fix \
+         the parse error(s) or remove the conflicting declaration(s) (`rbs validate`) to \
+         restore that coverage.",
         quarantined.len(),
         sample.join(", "),
         suffix

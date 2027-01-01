@@ -1,6 +1,10 @@
 # Defer inline RBS — the reference delegates to the rbs-inline gem, no Ruby-free path yet
 
-Status: accepted
+Status: superseded by [ADR-0050](0050-port-invariants-i1-i3.md) at the `v0.5.1`
+pin (2027-01-01). Reason 1 below ("opt-in in the reference") no longer holds:
+from `v0.5.0` the built-in `rbs` ≥ 4.1 parser makes the inline reader
+default-on. Reasons 2 and 3 stand; the port keeps the N9 decline (coverage
+gaps, never false positives) until the reader lands with an rbs parser upgrade.
 
 [ADR-0007](0007-rbs-stdlib-shipping.md) names the analysis-time type environment
 as embedded stdlib RBS ⊕ project `sig/` ⊕ gem RBS ⊕ **inline RBS**.

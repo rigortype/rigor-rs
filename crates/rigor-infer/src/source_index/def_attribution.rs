@@ -195,6 +195,10 @@ pub(crate) struct DefTables {
     /// (`project_sidecar_owns_method?`, rigor-rs#735 / #186).
     pub(crate) module_function_singletons: HashMap<String, HashSet<String>>,
     pub(crate) def_sites: HashMap<String, HashMap<String, Vec<(usize, usize)>>>,
+    /// #3807 — `(owner, method) -> (def count, every def is a parameterless
+    /// one-statement instance-variable reader)`: the cross-file half of
+    /// `ChainReadStability.project_reader?`'s `SelfCallIvarWrites.sole_def`.
+    pub(crate) instance_reader_defs: HashMap<(String, String), (usize, bool)>,
     pub(crate) pending_aliases: Vec<(String, String, String, usize)>,
 }
 
@@ -377,12 +381,21 @@ pub(crate) fn walk_defs(
             receiver_def_name,
             singleton_name,
             def_receiver_path,
+            param_span,
+            body,
             ..
         } => {
             visited.insert(node);
             // A `def` leaf records under its effective owner and does NOT
             // descend: the reference's DefNode arm returns without walking the
             // body, so a `def` nested in a method body files nowhere.
+            let reader = param_span.is_none()
+                && body.len() == 1
+                && matches!(
+                    ast.get(body[0]),
+                    Node::VariableRead { name, .. }
+                        if name.starts_with('@') && !name.starts_with("@@")
+                );
             file_def(
                 cx,
                 name.as_deref(),
@@ -390,6 +403,7 @@ pub(crate) fn walk_defs(
                 singleton_name.as_deref(),
                 def_receiver_path.as_deref(),
                 def_site(ast, node),
+                Some(reader),
                 tables,
             );
         }
@@ -590,6 +604,7 @@ fn file_def(
     singleton_name: Option<&str>,
     def_receiver_path: Option<&str>,
     site: (usize, usize),
+    reader: Option<bool>,
     tables: &mut DefTables,
 ) {
     if cx.defs_side == DefsSide::Unnameable {
@@ -691,7 +706,15 @@ fn file_def(
             tables.singleton_methods.entry(owner_key).or_default().insert(nm.to_string());
         }
     }
-    let mut file_instance = |nm: &str| {
+    let mut file_instance = |nm: &str, reader: Option<bool>| {
+        if let Some(reader) = reader {
+            let entry = tables
+                .instance_reader_defs
+                .entry((key.clone(), nm.to_string()))
+                .or_insert((0, true));
+            entry.0 += 1;
+            entry.1 &= reader;
+        }
         // `def_names` — the name has a project `def` node, so it is per-file
         // only at the merge (`subtract_def_methods` drops it from the
         // cross-file `methods` seed; `file_methods` keeps it for THIS file).
@@ -717,11 +740,11 @@ fn file_def(
         }
     };
     if let Some(nm) = name {
-        file_instance(nm);
+        file_instance(nm, reader);
     }
     if !targets_self {
         if let Some(nm) = receiver_def_name {
-            file_instance(nm);
+            file_instance(nm, None);
         }
     }
 }
@@ -1738,11 +1761,20 @@ pub(crate) fn file_orphan_defs(
             receiver_def_name,
             singleton_name,
             def_receiver_path,
+            param_span,
+            body,
             ..
         } = ast.get(id)
         else {
             unreachable!("orphans only collects Definition nodes");
         };
+        let reader = param_span.is_none()
+            && body.len() == 1
+            && matches!(
+                ast.get(body[0]),
+                Node::VariableRead { name, .. }
+                    if name.starts_with('@') && !name.starts_with("@@")
+            );
         let dspan = ast.get(id).span();
         let mut enclosing: Vec<&(Span, DefFrame)> = frames
             .iter()
@@ -1869,6 +1901,7 @@ pub(crate) fn file_orphan_defs(
             singleton_name.as_deref(),
             def_receiver_path.as_deref(),
             def_site(ast, id),
+            Some(reader),
             tables,
         );
     }

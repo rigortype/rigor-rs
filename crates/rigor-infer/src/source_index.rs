@@ -526,6 +526,9 @@ pub struct Harvest {
     /// instance, `def self.x`, and receiver-bearing `def obj.x` — flattened
     /// with no owner. ⇒ `defined_method_names`.
     defined_method_names: HashSet<String>,
+    /// #3807 — `(owner, method) -> (instance def count, every def is a
+    /// parameterless one-statement ivar reader)`.
+    instance_reader_defs: HashMap<(String, String), (usize, bool)>,
     /// Pass 1e: method name -> mutated positional param indices ⇒ per-key union.
     mutated_params: HashMap<String, HashSet<usize>>,
     /// Stage 2b: the BARE name of every constant this file writes ⇒
@@ -706,6 +709,14 @@ pub struct SourceIndex {
     /// body on the reference (`bind_params_from_call_types` answers nil),
     /// so tier 4b declines it.
     instance_def_params: HashMap<(String, String), Vec<rigor_parse::ParamShape>>,
+    /// #3807 — cross-file instance def count + all-are-bare-ivar-readers flag.
+    instance_reader_defs: HashMap<(String, String), (usize, bool)>,
+    /// #3807 — project owners declared in more than one file (the reference's
+    /// `discovered_class_sources[owner].size > 1` rejection).
+    multi_file_declared: HashSet<String>,
+    /// #3807 — `(owner, method)` pairs any file introduces as a macro
+    /// (`define_method`/`attr_*`/alias/...), which makes the def bucket opaque.
+    macro_names: HashSet<(String, String)>,
     /// Positional-arg ranges the `<toplevel>` fold defs of each method name
     /// accept — populated only for the toplevel-owner rows (rigor-rs#462).
     toplevel_def_arities: HashMap<String, Vec<(usize, usize)>>,

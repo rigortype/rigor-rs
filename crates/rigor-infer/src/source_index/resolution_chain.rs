@@ -1921,6 +1921,60 @@ impl SourceIndex {
             || self.project_declares_method(None, q, method)
     }
 
+    /// Whether the project defines `method` on `class_name`'s instance chain
+    /// (`ProjectMethodOwnership.defines?`, #3807).
+    pub fn project_defines_instance_on_chain(&self, class_name: &str, method: &str) -> bool {
+        self.instance_closure_records(class_name, method)
+    }
+
+    /// #3807 — whether the one `def` every instance of `class_name` runs for
+    /// `method` is a parameterless single-instance-variable-read def, by the
+    /// project-wide census (`ChainReadStability.project_reader?` /
+    /// `SelfCallIvarWrites.sole_def`): one def row across the project, no
+    /// macro of the name, one declaring file, and no subclass defining it.
+    pub fn project_reader_sole_def(&self, class_name: &str, method: &str) -> bool {
+        if self.multi_file_declared.contains(class_name)
+            || self.def_node_superseded(class_name, method)
+            || self.macro_names.contains(&(class_name.to_string(), method.to_string()))
+        {
+            return false;
+        }
+        matches!(
+            self.instance_reader_defs
+                .get(&(class_name.to_string(), method.to_string())),
+            Some((1, true))
+        )
+    }
+
+    /// Whether a project subclass of `class_name` may define `method`
+    /// (`RefinedDispatch::OwnMethod.each_subclass`, #3807).
+    pub fn project_subclass_defines(&self, class_name: &str, method: &str) -> bool {
+        self.project_subclass_may_define(class_name, method)
+    }
+
+    /// Whether `class_name` is a plain project class: declared in source, with
+    /// no written superclass, include/prepend or extend (the conservative
+    /// gate for `ChainReadStability.project_reader?`).
+    pub fn project_class_is_plain(&self, class_name: &str) -> bool {
+        self.override_classes.get(class_name).is_some_and(|entry| {
+            entry.superclass.is_none() && entry.includes.is_empty() && entry.extends.is_empty()
+        })
+    }
+
+    /// Whether any `refine` block of the project defines `method` (or a
+    /// wildcard row) (`ChainReadStability.refined?`, #3807).
+    pub fn refinement_defines(&self, method: &str) -> bool {
+        if self.refinement_wildcard {
+            return true;
+        }
+        self.override_classes.values().any(|entry| {
+            entry
+                .refines
+                .iter()
+                .any(|row| row.names_wildcard || row.names.iter().any(|name| name == method))
+        })
+    }
+
     /// Whether `q` or a project ancestor on its instance chain records
     /// `method`. An extended module answers on the singleton chain with its
     /// whole instance closure (`extend self; include Q`, `extend M` where

@@ -420,17 +420,14 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: "effect.annotations-unchecked",
-        summary: "Effect annotations are present, but no `effects:` block enables anything that reads them.",
+        summary: "Retired in 0.5.0: effect collection is on by default, so effect annotations are checked unless `.rigor.yml` writes `effects: false` or `effects: {check: false}`.",
         fires_when: &[
-            "The project's own `signature_paths:` RBS carries a `%a{pure}` or `%a{rigor:v1:effect …}` annotation.",
-            "`.rigor.yml` carries no `effects:` block, so effect collection never runs and nothing checks those annotations. One diagnostic per run, positioned at the first such annotation.",
+            "Never, since 0.5.0. Before it, it fired once per run when the project's own signatures carried a `%a{pure}` or `%a{rigor:v1:effect …}` annotation and `.rigor.yml` carried no `effects:` block.",
         ],
         does_not_fire_when: &[
-            "An `effects:` block is present — including `effects: {}` and `effects: {check: false}`, both of which are deliberate answers to the question this asks.",
-            "No project-authored effect annotation exists.",
-            "The annotation is written only as an rbs-inline `# @rbs %a{…}` comment and this run did not already have an RBS environment at hand: detecting it would mean building one on a surface that must stay free, so the residual stays quiet rather than paying for an `:info`.",
+            "Any configuration, since 0.5.0. With no `effects:` key collection runs and `effect.envelope-exceeded` checks the annotations; `effects: false` and `effects: {check: false}` are deliberate opt-outs.",
         ],
-        suppression: "Add an `effects:` block (`effects: {}` enables collection), or `disable: [\"effect.annotations-unchecked\"]` in `.rigor.yml` to keep the annotations documentary.",
+        suppression: "Nothing to suppress. An existing `disable:` entry or `# rigor:disable` token naming the id still resolves and can be removed.",
         severity_authored: "info",
         severity_by_profile: [("lenient", "info"), ("balanced", "info"), ("strict", "info")],
         evidence_tier: None,
@@ -440,13 +437,13 @@ const ENTRIES: &[Entry] = &[
         id: "effect.envelope-exceeded",
         summary: "A method performs an effect its declared envelope does not admit.",
         fires_when: &[
-            "The project's `.rigor.yml` carries an `effects:` block and `effects.check` is on (it defaults to on when the block is present).",
+            "Effect collection is on — the default since v0.5.0, off only with a written `effects: false` — and `effects.check` is on (it defaults to on whenever collection is).",
             "The method's RBS carries an envelope — `%a{pure}` (the empty bound) or `%a{rigor:v1:effect <labels>}` — written on the method, or on its class / module and distributed to it.",
             "The method's PROVEN effect labels — its own body plus the transitive closure over the project methods it calls — include a label no member of the bound subsumes.",
         ],
         does_not_fire_when: &[
-            "No `effects:` block is configured, or `effects.check: false` is set — an annotation alone never turns the check on.",
-            "The exceeding label is `mutate.local`: mutating what the frame itself allocated and never let escape is tolerated by every envelope, `%a{pure}` included.",
+            "A written `effects: false` turns collection off, or `effects.check: false` is set — an annotation alone never turns the check on.",
+            "The method only mutates what its own frame allocated and never let escape: that carries no label at all, so no envelope, `%a{pure}` included, can be exceeded by it.",
             "The label is only suspected rather than proven — an unresolved or dynamic call taints the summary's exhaustiveness bit and contributes nothing to the proven lane, so \"possibly more\" never produces a finding.",
             "The envelope names a label the effect registry does not recognise (a typo, a retired spelling): the whole tag then reads as unbounded, which suppresses findings rather than inventing them.",
             "The envelope was written on a supertype rather than on this class — the inherited-bound (Liskov) reading is `effect.liskov-widened`.",
@@ -462,17 +459,17 @@ const ENTRIES: &[Entry] = &[
         id: "effect.liskov-widened",
         summary: "An override performs or declares an effect the envelope it inherits does not admit.",
         fires_when: &[
-            "The project's `.rigor.yml` carries an `effects:` block and `effects.check` is on (it defaults to on when the block is present).",
+            "Effect collection is on — the default since v0.5.0, off only with a written `effects: false` — and `effects.check` is on (it defaults to on whenever collection is).",
             "A method the project defines redefines a method of a SUPERCLASS, and that ancestor's definition carries an envelope — written on it, distributed from its class, or put there by an `effects.envelopes:` convention. The nearest enveloped ancestor wins.",
             "The override declares NO envelope of its own and its PROVEN effect labels — its body plus the transitive closure over the project methods it calls — include a label the inherited bound does not admit.",
             "Or the override declares its OWN envelope and that bound is wider than the inherited one. This half is proven-independent: two authored bounds, compared by subsumption.",
         ],
         does_not_fire_when: &[
-            "No `effects:` block is configured, or `effects.check: false` is set.",
+            "A written `effects: false` turns collection off, or `effects.check: false` is set.",
             "Nobody wrote an envelope on the overridden method. The check is both-sides-authored: an override alone can never produce it.",
             "The override is purer than the bound it inherits — that is the whole point of an upper bound, and a narrower envelope on an override is correct by construction.",
             "The relation is a module include rather than a subclass. An includer's own `def` sits AHEAD of the module's in Ruby's ancestry rather than under it, so the substitutability argument that licenses this check does not apply.",
-            "The exceeding label is `mutate.local`, or the label is only suspected rather than proven: an unresolved or dynamic call taints exhaustiveness and contributes nothing to the proven lane.",
+            "The override only mutates what its own frame allocated (no label), or the label is only suspected rather than proven: an unresolved or dynamic call taints exhaustiveness and contributes nothing to the proven lane.",
             "The ancestor's envelope names a label the registry does not recognise: the whole tag reads as unbounded, which suppresses findings rather than inventing them.",
         ],
         suppression: "`# rigor:disable effect.liskov-widened` on the override's Ruby `def` line, or `disable: [\"effect.liskov-widened\"]` in `.rigor.yml`. Widening the ancestor's envelope — or moving the effect out of the override — is the real fix.",
@@ -485,12 +482,12 @@ const ENTRIES: &[Entry] = &[
         id: "effect.unknown-label",
         summary: "An effect declaration names a label the registry does not recognise, so it bounds nothing.",
         fires_when: &[
-            "The project's `.rigor.yml` carries an `effects:` block and `effects.check` is on — the same gate as `effect.envelope-exceeded`, because opting into envelope enforcement is what turns on the diagnostic that says an envelope stopped enforcing.",
+            "Effect collection is on — the default since v0.5.0, off only with a written `effects: false` — and `effects.check` is on: the same gate as `effect.envelope-exceeded`. The diagnostic that says an envelope stopped enforcing fires only where envelopes are enforced.",
             "A `%a{rigor:v1:effect <labels>}` envelope — in `.rbs`, or written as an rbs-inline `# @rbs %a{…}` comment — names a token the effect registry does not know after plugin load, which makes the WHOLE tag read as unbounded (⊤), or an `effects.tolerated:` entry names one, which then tolerates nothing.",
             "Label intent is evident from one of four signals: the spelling is within two edits of a known label, another member of the same list is known, the token carries two or more dot-separated segments, or the registry's retired table names it.",
         ],
         does_not_fire_when: &[
-            "No `effects:` block is configured, or `effects.check: false` is set.",
+            "A written `effects: false` turns collection off, or `effects.check: false` is set.",
             "The unrecognised token is a lone far-off word (`database`): a vocabulary is open by design, so a bare word nothing resembles is as likely to be a label this project has not registered as it is a typo. The tag still reads ⊤ — silence here is about the diagnostic, never about the reading.",
             "The tag is malformed rather than unrecognised (`io/db`, an empty list): a grammar violation is a different condition, reported through the `RBS::Extended` conflict channel.",
             "The label is registered — by the shared registry, by `effects.labels:`, or by a plugin that owns its root.",
@@ -527,7 +524,7 @@ const ENTRIES: &[Entry] = &[
             "Predicate is NOT a syntactic literal (the literal-only `flow.unreachable-branch` rule covers those).",
         ],
         does_not_fire_when: &[
-            "Predicate sits inside a `WhileNode` / `UntilNode` / `ForNode` / `BlockNode` ancestor — Rigor's mutation tracking through loop bodies is incomplete enough that an inferred `Constant<bool>` can be a false positive.",
+            "Predicate sits inside a `WhileNode` / `UntilNode` / `ForNode` / `BlockNode` / `LambdaNode` ancestor — Rigor's mutation tracking through loop bodies is incomplete enough that an inferred `Constant<bool>` can be a false positive.",
             "Predicate is a defensive `.nil?` / `.empty?` / `.zero?` / `.any?` / `.none?` / `.all?` / `.respond_to?` call — these typically fire when the user is being more cautious than the RBS strict-on-returns sig admits.",
             "Predicate folds to a non-Constant type (Union / Nominal / Dynamic / etc.).",
         ],
@@ -583,7 +580,7 @@ const ENTRIES: &[Entry] = &[
             "The `return` is inside a plain block (`each do ... return ... end`) within the ensure body — a `return` there still exits the enclosing method.",
         ],
         does_not_fire_when: &[
-            "The `return` is inside a nested `def`, lambda (also `self.lambda`, `Kernel.lambda`, and `send(:lambda, …)` / `__send__(:lambda, …)` with a literal name on any receiver), or method-defining block (`define_method` / `define_singleton_method` with any receiver, also `send(:define_method, …)` with a literal name) inside the `ensure` — it exits that inner frame, not the one the `ensure` guards.",
+            "The `return` is inside a nested `def`, a lambda (`->` / `lambda`), or a method-defining block (`define_method` / `define_singleton_method` with any receiver) within the ensure body, or the block of `send` / `__send__` / `public_send` naming one by a literal — it exits that inner frame, not the one the `ensure` guards.",
             "The `ensure` body contains no explicit `return` (implicit last-expression values in `ensure` are discarded harmlessly and do not swallow exceptions).",
         ],
         suppression: "`# rigor:disable flow.return-in-ensure` on the `return` line.",
@@ -641,7 +638,7 @@ const ENTRIES: &[Entry] = &[
         does_not_fire_when: &[
             "The subject's type at case entry is `Dynamic` (disjointness is never provable under gradual `Dynamic`, preserving the gradual guarantee) or already `Bot` (dead code, not a clause error).",
             "A `when` condition is not a class / module constant — `when nil`, ranges, regexps, and arbitrary expressions are out of the WD1 scope.",
-            "The clause sits inside a `WhileNode` / `UntilNode` / `ForNode` / `BlockNode` (mutation tracking through those is incomplete), or its body is empty (no useful location).",
+            "The clause sits inside a `WhileNode` / `UntilNode` / `ForNode` / `BlockNode` / `LambdaNode` (mutation tracking through those is incomplete), or its body is empty (no useful location).",
         ],
         suppression: "`# rigor:disable unreachable-clause` on the dead-clause body line.",
         severity_authored: "warning",
@@ -812,6 +809,25 @@ const ENTRIES: &[Entry] = &[
         evidence_tier: Some("high"),
         since: "0.3.0",
     },
+    Entry {
+        id: "suppression.unused",
+        summary: "A `# rigor:disable[-file]` comment, or one rule in it, suppressed nothing in this run.",
+        fires_when: &[
+            "A `# rigor:disable` marker names a rule that reported nothing on the marker's line, or a `# rigor:disable-file` marker names one that reported nothing anywhere in the file.",
+            "When every rule in the marker is idle the comment is reported once; otherwise each idle rule is reported at its own column and the rules that did suppress something are not.",
+        ],
+        does_not_fire_when: &[
+            "The rule cannot report in this run: it is in `disable:`, resolved `:off` by the severity profile, `severity_overrides:` or `bleeding_edge:`, or (`call.deprecated-ruby2-keywords`) not run for the stated `target_ruby`.",
+            "The token is `all`, `pre-eval`, any `plugin.`-prefixed id, or a non-catalogue engine id, or a family with a member that cannot be judged per file: the `effect.*` and `rbs.contradicting-signature` rows (produced after per-file analysis), `call.self-undefined-method` (recorded only without a worker pool) and `suppression.unused` itself. An unknown token is `suppression.unknown-rule`'s.",
+            "The file was not analysed (a parse error, a crash) or the marker sits in a dead version-guard arm.",
+            "The marker matched a row that a later step dropped (a dead version-guard arm, deduplication, the severity profile, the baseline): matching happens where the marker is applied.",
+        ],
+        suppression: "Delete the idle rule or marker. Only a marker naming `suppression.unused` itself (on the line, or `# rigor:disable-file suppression.unused`) or `disable:` silences it; `all` and the `suppression` family do not.",
+        severity_authored: "info",
+        severity_by_profile: [("lenient", "info"), ("balanced", "info"), ("strict", "warning")],
+        evidence_tier: Some("high"),
+        since: "0.4.9",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -885,6 +901,18 @@ const SKIP_ENTRIES: &[SkipEntry] = &[
         summary: "The class is generic by an inline declaration, and sig-gen does not write type parameters.",
         explanation: "The class (or one it is nested in) takes type parameters from `# @rbs generic`, and `sig/` either does not declare it yet or declares it with differently named parameters. sig-gen would have to open it with a header that has no type parameters, which rbs rejects (`GenericParameterMismatchError`) — the class, and every class whose signature mentions it, would fail its definition build and read `Dynamic[top]` — or write members whose `T` the `sig/` declaration does not bind. The inline declaration still binds when the source is analysed.",
         next_step: "Declare the class in `sig/` with the same type parameters as the inline declaration (`class Box[T]` ... `end`) and re-run; sig-gen then writes the members into it.",
+    },
+    SkipEntry {
+        id: crate::sig_gen::SKIP_INLINE_NOT_READ,
+        summary: "The inline reader did not read an annotation written on the member or its class.",
+        explanation: "The built-in inline-RBS reader dropped the author's annotation here, and said why in a `source-rbs-annotation-not-honoured` notice; a signature inferred from the body would replace the type the author wrote.",
+        next_step: "Fix the annotation as the notice says, or set `reader: rbs-inline` in the rbs-inline plugin's config, then re-run.",
+    },
+    SkipEntry {
+        id: crate::sig_gen::SKIP_INLINE_IMPORT_UNRESOLVED,
+        summary: "The member names something a `# @rbs use` of its file may import, which sig-gen cannot resolve.",
+        explanation: "`sig/` has no import of its own, so sig-gen writes a name the file's `# @rbs use` imports as the absolute name it resolves to. A wildcard (`# @rbs use Ledger::*`) imports what the project declares under its namespace, and a run over some of the project's files does not see every such declaration, so a name it does not resolve may still be imported; written short, it would name another class in `sig/`. A `rigor:v1:` payload that quotes a literal under a `use` is not rewritten either.",
+        next_step: "Run `rigor sig-gen` over the whole project, or write the name absolute (`::Ledger::Kinds::Item`) in the annotation, then re-run.",
     },
     SkipEntry {
         id: crate::sig_gen::SKIP_GENERIC_REOPENING,
@@ -1401,9 +1429,9 @@ mod tests {
         assert!(resolve_skip("call.undefined-method").is_none());
         // The catalogue covers every `sig.skipped.*` id and keeps the
         // reference's insertion order (the index prints it unsorted).
-        assert_eq!(SKIP_ENTRIES.len(), 16);
+        assert_eq!(SKIP_ENTRIES.len(), 18);
         assert_eq!(SKIP_ENTRIES[0].id, crate::sig_gen::SKIP_UNTYPED_RETURN);
-        assert_eq!(SKIP_ENTRIES[15].id, crate::sig_gen::SKIP_PLATFORM_GUARDED);
+        assert_eq!(SKIP_ENTRIES[17].id, crate::sig_gen::SKIP_PLATFORM_GUARDED);
     }
 
     /// The skip-reason catalogue answers every id `sig_gen` can print (and no
@@ -1429,8 +1457,8 @@ mod tests {
     #[test]
     fn all_is_id_sorted_and_complete() {
         let ids: Vec<&str> = all().iter().map(|e| e.id).collect();
-        // 36 rules: the reference's full `ALL_RULES` catalogue.
-        assert_eq!(ids.len(), 36);
+        // 37 rules: the reference's full `ALL_RULES` catalogue.
+        assert_eq!(ids.len(), 37);
         // Sorted ascending by id.
         let mut sorted = ids.clone();
         sorted.sort_unstable();

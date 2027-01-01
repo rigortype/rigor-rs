@@ -60,6 +60,7 @@ mod callee_returns;
 mod loop_store_sites;
 mod call_dispatch;
 mod certainty_gate;
+mod chain_read_stability;
 mod class_narrowing;
 mod class_operand;
 mod clause_content_floor;

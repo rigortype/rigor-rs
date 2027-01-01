@@ -60,6 +60,7 @@ VENDOR = os.path.join(REPO, "crates/rigor-effects/vendor/effects")
 SOURCE = os.path.join(REPO, "reference/rigor/data/effects")
 REFERENCE = os.path.join(REPO, "reference/rigor")
 TABLE_RS = os.path.join(REPO, "crates/rigor-parse/src/object_effects_tables.rs")
+CHAIN_READ_RS = os.path.join(REPO, "crates/rigor-parse/src/chain_read_tables.rs")
 
 # The whole of upstream's `data/effects/`. Stated rather than globbed: a file
 # upstream ADDS must be a deliberate decision here, not a silent copy.
@@ -110,7 +111,9 @@ end
 
 reader = ARGV.fetch(0)
 require reader
+require "rigor/effects/catalog"
 table = Rigor::Effects::ObjectEffects::TABLE
+catalog = Rigor::Effects::Catalog.default
 
 def encode_value(shape, value)
   case shape
@@ -157,10 +160,26 @@ projections = table.projections.map do |name, spec|
   }
 end
 
+core_readers = []
+table.ancestry.keys.map(&:to_s).sort.each do |klass|
+  table.selectors(klass).map(&:to_s).sort.each do |selector|
+    row = table.row(klass, selector)
+    next unless row && row.values("receiver") == ["reads"]
+    next if row.owner == "Enumerable" && !table.positions.key?(klass)
+
+    entry = catalog.lookup(klass, selector)
+    next unless entry && entry.labels.empty? && !entry.mutates_receiver?
+
+    core_readers << [klass, selector, row.owner]
+  end
+end
+
 STDOUT.write(JSON.generate({
   "ruby_version" => RUBY_VERSION,
   "vocabulary" => vocabulary,
-  "projections" => projections
+  "projections" => projections,
+  "core_readers" => core_readers,
+  "positioned_carriers" => table.positions.keys.map(&:to_s).sort
 }))
 """
 
@@ -256,7 +275,13 @@ def dump_projections(ruby, export, temp):
     env["FORBIDDEN_EXPORT"] = export
     try:
         raw = subprocess.check_output(
-            [ruby, script, reader], cwd=temp, env=env
+            [
+                ruby,
+                "-I", os.path.join(REFERENCE, "lib"),
+                "-I", os.path.join(REFERENCE, "plugins", "rigor-rbs-inline", "lib"),
+                script, reader,
+            ],
+            cwd=temp, env=env
         )
     except subprocess.CalledProcessError as error:
         sys.exit(f"vendor_effects: projection dump failed: {error}")
@@ -567,6 +592,38 @@ def render_mutators(payload):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def render_chain_read_tables(payload):
+    """The deterministic `crates/rigor-parse/src/chain_read_tables.rs` bytes."""
+    lines = [
+        "//! GENERATED — do not hand-edit. `python3 harness/vendor_effects.py`",
+        "//!",
+        "//! The method-chain stability tables (#3807): the core readers the",
+        "//! object-effects table and the effect catalogue both clear, and the",
+        "//! carriers whose positions the table records. Resolved by asking the",
+        f"//! pinned reference at `{PIN_TAG}` ({PIN_COMMIT[:9]}). Never parsed out of",
+        "//! the Ruby source (invariant I12).",
+        "",
+        "/// `(class, selector, owning module)` for every core reader whose row",
+        "/// only reads its receiver and whose catalogue answer has no label and no",
+        "/// receiver mutation (`ChainReadStability.core_reader?`).",
+        "pub const CORE_READERS: &[(&str, &str, &str)] = &[",
+    ]
+    for klass, selector, owner in payload["core_readers"]:
+        lines.append(
+            f"    ({rust_str(klass)}, {rust_str(selector)}, {rust_str(owner)}),"
+        )
+    lines.extend([
+        "];",
+        "",
+        "/// The classes whose positions the object-effects table records.",
+        "pub const POSITIONED_CARRIERS: &[&str] = &[",
+    ])
+    for carrier in payload["positioned_carriers"]:
+        lines.append(f"    {rust_str(carrier)},")
+    lines.extend(["];", ""])
+    return "\n".join(lines).encode("utf-8")
+
+
 def check_source(source):
     if not os.path.isdir(source):
         sys.exit(
@@ -650,6 +707,8 @@ def main():
     object_effects_sha = sha256_bytes(object_effects)
     projections_sha = sha256_bytes(projections)
     rust = render_rust(payload, object_effects_sha, projections_sha)
+    chain_reads = render_chain_read_tables(payload)
+    chain_reads_rel = os.path.relpath(CHAIN_READ_RS, REPO)
 
     derived = {
         OBJECT_EFFECTS: object_effects,
@@ -663,6 +722,7 @@ def main():
         PROJECTIONS: PROJECTIONS,
         MUTATORS: MUTATORS,
         os.path.relpath(TABLE_RS, REPO): rust,
+        chain_reads_rel: chain_reads,
     }
 
     def source_bytes(name):
@@ -677,11 +737,12 @@ def main():
         mismatched = []
         for name in (
             "registry.yml", "core.yml", OBJECT_EFFECTS, PROJECTIONS, MUTATORS,
-            os.path.relpath(TABLE_RS, REPO),
+            os.path.relpath(TABLE_RS, REPO), chain_reads_rel,
         ):
             src = source_bytes(name)
             dst_path = (
                 TABLE_RS if name == os.path.relpath(TABLE_RS, REPO)
+                else CHAIN_READ_RS if name == chain_reads_rel
                 else os.path.join(VENDOR, name)
             )
             dst = open(dst_path, "rb").read() if os.path.isfile(dst_path) else None
@@ -689,7 +750,7 @@ def main():
             dst_digest = sha256_bytes(dst) if dst is not None else "ABSENT"
             status = "ok" if dst is not None and src_digest == dst_digest else "MISMATCH"
             label = "derived" if name in (PROJECTIONS, MUTATORS) else (
-                "generated" if name == os.path.relpath(TABLE_RS, REPO) else "pin"
+                "generated" if name in (os.path.relpath(TABLE_RS, REPO), chain_reads_rel) else "pin"
             )
             print(f"  {name:<48} {status}  ({label})")
             print(f"    source {src_digest}")
@@ -713,16 +774,22 @@ def main():
         handle.write(mutators)
     with open(TABLE_RS, "wb") as handle:
         handle.write(rust)
+    with open(CHAIN_READ_RS, "wb") as handle:
+        handle.write(chain_reads)
     carried = [n for n in CARRIED if os.path.isfile(os.path.join(VENDOR, n))]
     print(
-        f"WROTE:    {len(FILES) + 4} file(s)  "
+        f"WROTE:    {len(FILES) + 5} file(s)  "
         f"({', '.join(carried) or 'nothing'} carried over; update PROVENANCE.md by hand)"
     )
     for name in (
         "registry.yml", "core.yml", OBJECT_EFFECTS, PROJECTIONS, MUTATORS,
-        os.path.relpath(TABLE_RS, REPO),
+        os.path.relpath(TABLE_RS, REPO), chain_reads_rel,
     ):
-        path = TABLE_RS if name == os.path.relpath(TABLE_RS, REPO) else os.path.join(VENDOR, name)
+        path = (
+            TABLE_RS if name == os.path.relpath(TABLE_RS, REPO)
+            else CHAIN_READ_RS if name == chain_reads_rel
+            else os.path.join(VENDOR, name)
+        )
         print(f"  {name:<48} {sha256(path)}")
     return 0
 

@@ -319,7 +319,7 @@ see step 3 below.
 ```sh
 git submodule update --init reference/rigor
 # The reference is plain Ruby run in place — no build step:
-ruby -I reference/rigor/lib reference/rigor/exe/rigor --version   # -> rigor 0.4.9
+mise exec ruby@4.0.5 -- ruby -I reference/rigor/lib reference/rigor/exe/rigor --version   # -> rigor 0.5.1
 ```
 
 ## Oracle invocation hazard: stale-gem plugin hijack (issue rigortype/rigor#194)

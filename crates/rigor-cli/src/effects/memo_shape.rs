@@ -23,14 +23,6 @@ use rigor_parse::ruby_prism::{
     CallNode, DefinedNode, IfNode, Node, ReturnNode, StatementsNode, UnlessNode, Visit,
 };
 
-/// Whether `node` is an instance-variable write in any spelling.
-pub(super) fn is_ivar_write(node: &Node<'_>) -> bool {
-    node.as_instance_variable_write_node().is_some()
-        || node.as_instance_variable_operator_write_node().is_some()
-        || node.as_instance_variable_or_write_node().is_some()
-        || node.as_instance_variable_and_write_node().is_some()
-}
-
 /// The memoizing write nodes of one body, identified by source span.
 #[derive(Debug, Default)]
 pub(super) struct MemoShape {

@@ -1,7 +1,8 @@
 //! Upstream #3837/#3860 — the run-level `rbs.coverage.quarantined-signature`
-//! row at the v0.4.9 pin: parse / collision / unresolvable-`use` quarantine
-//! files, the pin's text and declared-`signature_paths:` gate, severity
-//! overrides, the first-5 sample, and the unreadable-file decline.
+//! row at the v0.5.1 pin: parse / collision / unresolvable-`use` quarantine
+//! files, #3860's text and `project_signature_roots` gate (explicit
+//! `signature_paths:` or the auto-discovered `sig/`), severity overrides, the
+//! first-5 sample, and the unreadable-file decline.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,8 +115,9 @@ fn parse_quarantine_row_v049_text_and_sample() {
         "authored warning; stdout:\n{stdout}"
     );
     let message = concat!(
-        "7 RBS file(s) under `signature_paths:` were SKIPPED (unparseable, or duplicated against ",
-        "bundled RBS): sig/a.rbs, sig/b.rbs, sig/c.rbs, sig/d.rbs, sig/e.rbs, and 2 more. ",
+        "7 project RBS file(s) (under `signature_paths:` or the auto-discovered `sig/`) were ",
+        "SKIPPED (unparseable, or duplicated against bundled RBS): sig/a.rbs, sig/b.rbs, ",
+        "sig/c.rbs, sig/d.rbs, sig/e.rbs, and 2 more. ",
         "The rest of your RBS environment still loaded, but the types those files declare are ",
         "absent — calls into them read `Dynamic[top]`, so this run is quieter than it should be, ",
         "not cleaner. Fix the parse error(s) or remove the conflicting declaration(s) ",
@@ -123,7 +125,7 @@ fn parse_quarantine_row_v049_text_and_sample() {
     );
     assert!(
         stdout.contains(message),
-        "expected v0.4.9 text with the first-5 sample; stdout:\n{stdout}"
+        "expected v0.5.1 text with the first-5 sample; stdout:\n{stdout}"
     );
 }
 
@@ -229,10 +231,10 @@ fn declines_when_signature_file_is_unreadable() {
 }
 
 #[test]
-fn declines_on_auto_discovered_sig_and_non_exact_environment() {
+fn fires_on_auto_discovered_sig_and_declines_on_non_exact_environment() {
     let home = home();
-    // Auto-discovered `sig/` with no declared `signature_paths:`: the v0.4.9
-    // gate is declared paths only, so no row.
+    // Auto-discovered `sig/` with no declared `signature_paths:`: the v0.5.1
+    // gate is `project_signature_roots`, which includes the auto-discovered dir.
     let dir = project(
         "auto-sig",
         None,
@@ -242,8 +244,22 @@ fn declines_on_auto_discovered_sig_and_non_exact_environment() {
     let (stdout, stderr, code) = check(dir.path(), home.path(), &["--format", "json", "app.rb"]);
     assert_eq!(code, 0, "stderr:\n{stderr}\nstdout:\n{stdout}");
     assert!(
+        stdout.contains("rbs.coverage.quarantined-signature"),
+        "auto-discovered sig/ is a project signature root at v0.5.1; stdout:\n{stdout}"
+    );
+
+    // An explicit empty `signature_paths: []` has no project root: no row.
+    let dir = project(
+        "empty-sig",
+        Some("paths: [lib]\nsignature_paths: []\n"),
+        &[("broken.rbs", "class Broken\n  def x: () ->\n")],
+        "x = 1\n",
+    );
+    let (stdout, stderr, code) = check(dir.path(), home.path(), &["--format", "json", "app.rb"]);
+    assert_eq!(code, 0, "stderr:\n{stderr}\nstdout:\n{stdout}");
+    assert!(
         !stdout.contains("rbs.coverage.quarantined-signature"),
-        "auto-discovered sig/ is not gated at the pin; stdout:\n{stdout}"
+        "an empty signature_paths: has no project signature root; stdout:\n{stdout}"
     );
 
     // A declared `libraries:` changes the reference's RBS environment; decline.

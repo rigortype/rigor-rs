@@ -180,6 +180,7 @@ const LENIENT: &[(&str, ResolvedSeverity)] = &[
     ("suppression.empty", ResolvedSeverity::Warning),
     ("suppression.unknown-marker", ResolvedSeverity::Warning),
     ("suppression.unknown-rule", ResolvedSeverity::Warning),
+    ("suppression.unused", ResolvedSeverity::Info),
 ];
 
 const BALANCED: &[(&str, ResolvedSeverity)] = &[
@@ -220,6 +221,7 @@ const BALANCED: &[(&str, ResolvedSeverity)] = &[
     ("suppression.empty", ResolvedSeverity::Warning),
     ("suppression.unknown-marker", ResolvedSeverity::Warning),
     ("suppression.unknown-rule", ResolvedSeverity::Warning),
+    ("suppression.unused", ResolvedSeverity::Info),
 ];
 
 const STRICT: &[(&str, ResolvedSeverity)] = &[
@@ -260,6 +262,7 @@ const STRICT: &[(&str, ResolvedSeverity)] = &[
     ("suppression.empty", ResolvedSeverity::Warning),
     ("suppression.unknown-marker", ResolvedSeverity::Warning),
     ("suppression.unknown-rule", ResolvedSeverity::Warning),
+    ("suppression.unused", ResolvedSeverity::Warning),
 ];
 
 /// Rule ids a dot-free family key does not reach (reference
@@ -384,15 +387,77 @@ pub fn resolve(
         .map_or(authored, |(_, sev)| *sev)
 }
 
+
+/// Issue #2545 — the catalogue ids that cannot report in a run under `cfg`:
+/// in `disable:`, resolved `:off` by the severity profile, `severity_overrides:`
+/// or the bleeding-edge overlay, or (`call.deprecated-ruby2-keywords`) not run
+/// for the stated `target_ruby`. Passed to
+/// [`rigor_rules::unused_suppression_diagnostics`].
+#[must_use]
+pub fn inactive_suppression_rules(cfg: &crate::Config) -> std::collections::HashSet<String> {
+    let mut disabled: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for token in cfg.disable_tokens() {
+        match rigor_rules::resolve_rule_token(token) {
+            None => {
+                disabled.insert("all".to_string());
+            }
+            Some(rules) if rules.is_empty() => {
+                disabled.insert(token.clone());
+            }
+            Some(rules) => {
+                for rule in rules {
+                    disabled.insert(rule.to_string());
+                }
+            }
+        }
+    }
+    let profile = cfg.severity_profile();
+    let user = cfg.severity_overrides();
+    let bleeding = crate::bleeding_edge::severity_overrides_for(&cfg.bleeding_edge_selector());
+    let deprecated_active = cfg
+        .stated_runtime_ruby()
+        .as_deref()
+        .is_some_and(ruby_version_at_least_4_1);
+    rigor_rules::all_canonical_rules()
+        .iter()
+        .filter(|rule| {
+            disabled.contains("all")
+                || disabled.contains(**rule)
+                || resolve(
+                    rule,
+                    ResolvedSeverity::Warning,
+                    profile,
+                    &user,
+                    &bleeding,
+                    rule,
+                    None,
+                ) == ResolvedSeverity::Off
+                || (**rule == "call.deprecated-ruby2-keywords" && !deprecated_active)
+        })
+        .map(|rule| (*rule).to_string())
+        .collect()
+}
+
+fn ruby_version_at_least_4_1(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return false;
+    };
+    (major, minor) >= (4, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn each_profile_table_has_37_rows() {
-        assert_eq!(LENIENT.len(), 37);
-        assert_eq!(BALANCED.len(), 37);
-        assert_eq!(STRICT.len(), 37);
+    fn each_profile_table_has_38_rows() {
+        assert_eq!(LENIENT.len(), 38);
+        assert_eq!(BALANCED.len(), 38);
+        assert_eq!(STRICT.len(), 38);
     }
 
     #[test]

@@ -1003,6 +1003,11 @@ impl CoreIndex {
         self.data.method_has_inferred_signature(class, method)
     }
 
+    /// Whether every overload of `class#method` carries `%a{pure}` (#3807).
+    pub fn method_all_overloads_pure(&self, class: &str, method: &str) -> bool {
+        self.data.method_all_overloads_pure(class, method)
+    }
+
     /// Per-overload positional shapes of the CLASS method `class.method`, or
     /// `None` if unknown on the singleton superclass chain.
     pub fn singleton_method_overloads(

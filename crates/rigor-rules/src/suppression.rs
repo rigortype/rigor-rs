@@ -9,7 +9,7 @@ use crate::{
     DEF_OVERRIDE_VISIBILITY_REDUCED, FLOW_ALWAYS_RAISES, FLOW_ALWAYS_TRUTHY_CONDITION,
     FLOW_DEAD_ASSIGNMENT, FLOW_DUPLICATE_HASH_KEY, FLOW_RETURN_IN_ENSURE,
     FLOW_SHADOWED_RESCUE_CLAUSE, FLOW_UNREACHABLE_BRANCH, STATIC_VALUE_USE_VOID, SUPPRESSION_EMPTY,
-    SUPPRESSION_UNKNOWN_MARKER, SUPPRESSION_UNKNOWN_RULE,
+    SUPPRESSION_UNKNOWN_MARKER, SUPPRESSION_UNKNOWN_RULE, SUPPRESSION_UNUSED,
 };
 
 // ---------------------------------------------------------------------------
@@ -62,6 +62,7 @@ const IMPLEMENTED_RULES: &[&str] = &[
     SUPPRESSION_UNKNOWN_RULE,
     SUPPRESSION_EMPTY,
     SUPPRESSION_UNKNOWN_MARKER,
+    SUPPRESSION_UNUSED,
     DEF_IVAR_WRITE_MISMATCH,
     STATIC_VALUE_USE_VOID,
 ];
@@ -109,6 +110,7 @@ const ALL_CANONICAL_RULES: &[&str] = &[
     "suppression.unknown-rule",
     "suppression.empty",
     "suppression.unknown-marker",
+    "suppression.unused",
     "static.value-use.void",
     // ADR-103 effect rules: vocabulary only, rigor-rs emits none of them yet.
     "effect.envelope-exceeded",
@@ -192,6 +194,41 @@ const LEGACY_ALIASES: &[(&str, &str)] = &[
 /// aliases by reversing it — one table, so the two cannot drift (rigor-rs#255).
 pub fn legacy_aliases() -> &'static [(&'static str, &'static str)] {
     LEGACY_ALIASES
+}
+
+/// Resolve a user-supplied rule token to the canonical ids it disables
+/// (reference `CheckRules.resolve_rule_token`): `None` for `"all"`, the
+/// canonical id for a legacy alias, the `pre-eval.*` ids for `pre-eval`, every
+/// catalogue id under a family wildcard, the id itself for a canonical id, and
+/// an empty vector for an unknown token.
+#[must_use]
+pub fn resolve_rule_token(token: &str) -> Option<Vec<&'static str>> {
+    if token == "all" {
+        return None;
+    }
+    if let Some(canonical) = legacy_alias(token) {
+        return Some(vec![canonical]);
+    }
+    if token == "pre-eval" {
+        return Some(PRE_EVAL_RULES.to_vec());
+    }
+    if RULE_FAMILIES.contains(&token) {
+        let prefix = format!("{token}.");
+        return Some(
+            ALL_CANONICAL_RULES
+                .iter()
+                .copied()
+                .filter(|rule| rule.starts_with(&prefix))
+                .collect(),
+        );
+    }
+    Some(
+        ALL_CANONICAL_RULES
+            .iter()
+            .copied()
+            .filter(|rule| *rule == token)
+            .collect(),
+    )
 }
 
 /// Maps a legacy short alias to its canonical id (reference

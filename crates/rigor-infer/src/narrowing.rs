@@ -4004,6 +4004,48 @@ impl SlotMask {
     };
 }
 
+/// Whether `narrow_truthy(ty)` is `Bot`: the fact admits no truthy value, so
+/// an and-write (`o.r &&= v`) cannot fire on it.
+pub(crate) fn narrow_truthy_is_bottom(
+    typer: Option<&crate::Typer<'_>>,
+    interner: &Interner,
+    ty: TypeId,
+) -> bool {
+    let class_name = |class: rigor_types::ClassId| -> Option<String> {
+        let typer = typer?;
+        typer
+            .index
+            .class_name_for_id(class)
+            .or_else(|| typer.source.class_name_for_id(class))
+            .map(str::to_string)
+    };
+    match interner.get(ty) {
+        Type::Constant(Scalar::Nil) | Type::Constant(Scalar::Bool(false)) => true,
+        Type::Constant(_) => false,
+        Type::Refined { refinement, .. }
+            if *refinement == rigor_types::RefinementId::RBS_TRUTHY
+                || *refinement == rigor_types::RefinementId::STATIC_TRUTHY =>
+        {
+            false
+        }
+        Type::Refined { refinement, .. }
+            if *refinement == rigor_types::RefinementId::RBS_FALSEY
+                || *refinement == rigor_types::RefinementId::STATIC_FALSEY =>
+        {
+            true
+        }
+        Type::Nominal { class, .. } => matches!(
+            class_name(*class).as_deref(),
+            Some("NilClass" | "FalseClass")
+        ),
+        Type::Union(members) => members
+            .iter()
+            .all(|&member| narrow_truthy_is_bottom(typer, interner, member)),
+        Type::Bottom => true,
+        _ => false,
+    }
+}
+
 /// `stable_chain_address` as a free helper so the evaluator's shadow
 /// expression-type shim can read the same table the analyser writes.
 /// Whether `Narrowing.narrow_falsey(ty)` is `Bot`: the fact's type admits no

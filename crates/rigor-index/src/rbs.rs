@@ -1292,6 +1292,9 @@ pub struct OverloadSignature {
     /// fully defaulted rbs-inline skeleton with no authored parameter contract
     /// (upstream #991). `call.wrong-arity` declines it.
     pub inferred_signature: bool,
+    /// `true` when the member or this overload carries the bare `%a{pure}`
+    /// annotation (`RbsExtended.pure_annotation?`, whitespace tolerated).
+    pub pure_annotation: bool,
 }
 
 /// Sentinel for a return type that is only knowable at the CALL SITE: a block
@@ -10875,6 +10878,13 @@ impl CoreData {
             .is_some_and(|overloads| overloads.iter().any(|ov| ov.inferred_signature))
     }
 
+    /// Whether every overload of `class_name#method` carries `%a{pure}`
+    /// (ChainReadStability.declared_pure?, #3807). False when absent or empty.
+    pub fn method_all_overloads_pure(&self, class_name: &str, method: &str) -> bool {
+        self.method_overloads(class_name, method)
+            .is_some_and(|overloads| !overloads.is_empty() && overloads.iter().all(|ov| ov.pure_annotation))
+    }
+
     /// The per-overload positional-parameter shapes of the CLASS METHOD
     /// `class_name.method` (`CGI.parse`, `Base64.decode64`), resolved down the
     /// singleton superclass chain — the class-method twin of
@@ -16696,6 +16706,7 @@ impl Builder {
             return_type: param.clone(),
             return_override: false,
             inferred_signature: false,
+            pure_annotation: false,
         };
         let tuple_ret = match ty {
             Node::TupleType(t) => Some(t.types().iter().map(|e| return_shape(&e, ctx)).collect()),
@@ -20881,6 +20892,12 @@ fn project_member_name(
 /// Whether an annotation string is the reference's `rigor:v1:return:`
 /// directive: the reference pattern requires whitespace after the colon and a
 /// non-empty payload (`\Arigor:v1:return:\s+(?<payload>\S(?:.*\S)?)\s*\z`).
+/// `RbsExtended.pure_annotation?`: the bare `%a{pure}` spelling, surrounding
+/// whitespace tolerated.
+fn is_pure_annotation(annotation: &str) -> bool {
+    annotation.trim() == "pure"
+}
+
 fn is_return_override_directive(annotation: &str) -> bool {
     let Some(rest) = annotation.strip_prefix("rigor:v1:return:") else {
         return false;
@@ -20928,6 +20945,9 @@ fn method_overloads(
             annotation,
             Node::Annotation(a) if a.string().as_str().trim() == "rigor:v1:inferred-signature"
         )
+    });
+    let member_pure = md.annotations().iter().any(|annotation| {
+        matches!(annotation, Node::Annotation(a) if is_pure_annotation(a.string().as_str()))
     });
     // Upstream #1430: `MethodParameterBinder#apply_rbs_overloads` returns early
     // unless every overload exposes `required_positionals`; `(?) -> untyped`
@@ -21035,6 +21055,10 @@ fn method_overloads(
             return_shape: retained_const_type(&ft.return_type(), ctx, enclosing, b),
             return_override,
             inferred_signature,
+            pure_annotation: member_pure
+                || ov.annotations().iter().any(|annotation| {
+                    matches!(annotation, Node::Annotation(a) if is_pure_annotation(a.string().as_str()))
+                }),
         });
     }
     out

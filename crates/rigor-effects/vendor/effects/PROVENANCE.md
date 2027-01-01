@@ -128,6 +128,12 @@ assertions below, and a drift against the source fails
   `PROJECTION_CONSTANTS`, digests, and the derived unions `SHAPE_MUTATORS` (72)
   and `CONTENT_ADDERS` (11). `sha256`
   `f4652bad40587058921de8c9bf3ddf2ed103a1d108f2c7d28e363356cd06c0c0`.
+  The same dump also renders `crates/rigor-parse/src/chain_read_tables.rs`
+  (`CORE_READERS`, 513 `(class, selector, owner)` pairs the object-effects table
+  and effect catalogue both clear for `ChainReadStability.core_reader?`, plus
+  `POSITIONED_CARRIERS`), resolved by asking the reference's own `Catalog` and
+  `ObjectEffects` through Ruby 4.0.5; `sha256`
+  `b2245eab363bdd3093623dd52c63b1e6ea938d18de56cf295e87e8f595002863`.
   `--check` compares its bytes too, so a hand-edit fails.
 
 ### `mutators.yml` — the by-reference mutator sets (GENERATED)
