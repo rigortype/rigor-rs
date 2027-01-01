@@ -126,12 +126,20 @@ pub const ALIAS_FLOOR_SWITCH_DEFAULT: bool = true;
 /// the Scope evaluator's ordered bindings. Default ON per the slice contract.
 pub const SCOPE_BINDERS_SWITCH_DEFAULT: bool = true;
 
-/// Phase 2.9 (#1512) R1 pin-safe boundary: the exact v0.5.1
-/// `post_condition_entry` (pre-loop scope joined with the continue edge into
-/// every pass of a `begin … end while/until`) emits v0.5.1-only rules at the
-/// pin (`4084-begin-while-first-pass-nope`, `4084-first-pass`). Default OFF
-/// at the pin: the continue edge alone is the body entry (the old loop-pass
-/// behavior), while the widening/retraction half lands. Phase 4 flips it.
+/// Phase 2.9 (#1512) R1 pin-safe boundary: the v0.5.1
+/// `post_condition_entry` first-pass join (pre-loop scope joined with the
+/// continue edge into every pass of a `begin … end while/until`) emits
+/// v0.5.1-only rules at the pin (`4084-begin-while-first-pass-nope`,
+/// `4084-first-pass`). Default OFF at the pin: the continue edge alone is
+/// the body entry (the old loop-pass behavior), while the
+/// widening/retraction half lands.
+///
+/// Flipping this switch alone is NOT the exact v0.5.1 path: `single_pass`
+/// still enters a `begin … end while/until` first pass from `post_pred` (the
+/// v0.4.9 shape; v0.5.1 routes it through `loop_pass_entry`), and the gated
+/// branch keeps an extra `post_pred ⊔ (first ⊔ edge)` join on top of the
+/// reference's `first ⊔ edge`. The Phase 4 flip must also reroute
+/// `single_pass` and drop the extra `post_pred` join.
 pub const POST_CONDITION_ENTRY_PRECISION_DEFAULT: bool = false;
 
 /// F1 S12 (#1154): blocks, closures and def bodies on Scope. The evaluator
@@ -4200,10 +4208,11 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
     /// `post_condition_entry` (upstream #1497): a `begin … end while/until`
     /// body enters on the continue edge joined with the pre-loop scope. At
-    /// the pin this is joined WIDEN-ONLY with the old post-predicate entry
-    /// (the reference's first-pass precision half is a Phase 4 flip
-    /// obligation); a widen-only join drops facts/declines and never adds a
-    /// pin diagnostic.
+    /// the pin this is gated off (the continue edge alone is the body entry);
+    /// the gated branch is a WIDEN-ONLY join with the old post-predicate
+    /// entry and still keeps that extra `post_pred` join, so it is not the
+    /// exact v0.5.1 `first ⊔ edge` (the Phase 4 flip must also reroute
+    /// `single_pass` through `loop_pass_entry` and drop the extra join).
     fn post_condition_entry(
         &mut self,
         post_pred: &Scope,
@@ -4242,7 +4251,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         };
         let first = pre_loop.with_declined_locals(content_mutated.iter());
         let reference_entry = first.join_with_nil_injection(&edge, self.interner);
-        post_loop.join_with_nil_injection(&reference_entry, self.interner)
+        let mut widened = post_loop.join_with_nil_injection(&reference_entry, self.interner);
+        // `loop_content_writeback` recovered the element types of locals the
+        // body content-mutated (`out << s`, `buf << "y"`); the exit widening
+        // must not re-floor them with the pre-loop/continue-edge binding or
+        // its declined placeholder.
+        for name in content_mutated {
+            if let Some(ty) = post_loop.local(name) {
+                widened = widened.with_mutated_local(name, ty);
+            }
+            if post_loop.local_declined(name) {
+                widened = widened.with_declined_local(name);
+            } else {
+                widened = widened.without_declined_local(name);
+            }
+        }
+        widened
     }
 
     /// `endless_loop_exit` (upstream #1458), pin-safe: the reference replaces
