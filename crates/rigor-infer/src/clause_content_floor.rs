@@ -634,14 +634,13 @@ fn may_touch_capture(ast: &LoweredAst, body: &[NodeId], scope: &Scope) -> bool {
                 ) {
                     return true;
                 }
-                if receiver.is_none()
-                    || matches!(receiver, Some(r) if matches!(ast.get(*r), Node::SelfExpr { .. }))
-                {
-                    if args.iter().any(|&arg| {
+                if (receiver.is_none()
+                    || matches!(receiver, Some(r) if matches!(ast.get(*r), Node::SelfExpr { .. })))
+                    && args.iter().any(|&arg| {
                         matches!(ast.get(arg), Node::LocalVariableRead { name, .. } if scope.local(name).is_some())
-                    }) {
-                        return true;
-                    }
+                    })
+                {
+                    return true;
                 }
             }
             _ => {}

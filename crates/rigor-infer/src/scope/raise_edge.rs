@@ -542,8 +542,12 @@ impl Scope {
             |x, y| Some(union_set(x, y)),
         );
         fields.widened_class_guards = union_set(&a.widened_class_guards, &b.widened_class_guards);
-        fields.declined = a.declined || b.declined;
-        fields.declined_locals = union_set(&a.declined_locals, &b.declined_locals);
+        // The port-internal poison bits are not reference fields: a body
+        // call's whole-scope decline does not poison the clause beyond the
+        // entry's own state (the reference has no such bit and keeps its
+        // clause facts).
+        fields.declined = a.declined;
+        fields.declined_locals = a.declined_locals.clone();
         fields.declaration_sourced_stamp = joined_stamp(a.declaration_sourced_stamp, b.declaration_sourced_stamp);
         fields.published_constant_sourced_stamp = joined_stamp(a.published_constant_sourced_stamp, b.published_constant_sourced_stamp);
         fields.repeated_or_writes_stamp = joined_stamp(a.repeated_or_writes_stamp, b.repeated_or_writes_stamp);

@@ -987,6 +987,20 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 block_param_defaults.clone(),
                 block_param_defaults[0],
             ),
+            Node::Statements {
+                kind: StatementsKind::Inert,
+                body,
+                span,
+                ..
+            } if !body.is_empty()
+                && (self.ast.yield_spans().iter().any(|(s, _)| *s == span)
+                    || self
+                        .ast
+                        .hand_off(node)
+                        .is_some_and(|hand| hand.kind == rigor_parse::HandOffKind::Super)) =>
+            {
+                (body, node)
+            }
             _ => return,
         };
         if !operands
@@ -6404,6 +6418,21 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if nil_safe_nav {
             self.unevaluated_operand -= 1;
         }
+        // `ReflectiveIvarWrite` literal-name `instance_variable_set(:@x, v)`
+        // on `self` writes the ivar; the clause entry's raise edge sees the
+        // moved binding (`raise_edge_entry_spec` moved-binding row).
+        if method == "instance_variable_set"
+            && receiver.is_none_or(|r| matches!(self.ast.get(r), Node::SelfExpr { .. }))
+            && args.len() == 2
+        {
+            if let Some(name) = literal_ivar_name(self.ast, args[0]) {
+                let ty = arg_types
+                    .get(1)
+                    .and_then(|t| *t)
+                    .unwrap_or_else(|| self.interner.untyped());
+                post_scope = post_scope.with_ivar(&name, ty);
+            }
+        }
         if !self.raise_frames.is_empty() && !post_scope.same_object(&entry_scope) {
             let frames = self.raise_frames.clone();
             exception_flow::record_raise_source(&frames, node, &post_scope);
@@ -8835,6 +8864,15 @@ fn propagation_children_of(node: &Node) -> Vec<NodeId> {
 /// Structural children of a lowered node, for table propagation and the
 /// conservative operand scan. Evaluation order is preserved where the lowered
 /// representation exposes it, but this helper is not itself a flow walker.
+/// `ReflectiveIvarWrite.literal_name`: a literal `:@x` / `"@x"` ivar name.
+fn literal_ivar_name(ast: &LoweredAst, node: NodeId) -> Option<String> {
+    let name = match ast.get(node) {
+        Node::SymbolLit { value, .. } | Node::StringLit { value, .. } => value.clone(),
+        _ => return None,
+    };
+    (name.starts_with('@') && !name.starts_with("@@")).then_some(name)
+}
+
 /// `StatementEvaluator::MODIFIER_LITERALS` (`statement_evaluator.rb:4948`):
 /// a fallback literal reading no state.
 fn modifier_literal(ast: &LoweredAst, node: Option<NodeId>) -> bool {
@@ -10319,7 +10357,9 @@ end
 
     // --- ADR-139 E1/E2 raise sources + raise edge (raise_sources_spec) ---
 
-    fn raise_sources_of(src: &str) -> (Interner, Vec<(Scope, Option<Rc<crate::raise_sources::RaiseView>>)>) {
+    type RaiseSourceView = (Scope, Option<Rc<crate::raise_sources::RaiseView>>);
+
+    fn raise_sources_of(src: &str) -> (Interner, Vec<RaiseSourceView>) {
         let ast = lower(&parse(src.as_bytes()));
         let index = CoreIndex::new();
         let source = SourceIndex::build(&ast, &index);
@@ -10356,7 +10396,7 @@ end
             .scopes
             .iter()
             .cloned()
-            .zip(c.views.iter().map(|v| v.clone()))
+            .zip(c.views.iter().cloned())
             .collect();
         (interner, out)
     }
@@ -10488,7 +10528,7 @@ end
             .expect("probe write");
         let scope = evaluation.table.get(probe).expect("probe scope recorded");
         let ty = scope.method_chain_narrowing(kind, root, method);
-        ty.map(|ty| ty).filter(|&ty| !matches!(interner.get(ty), Type::Bottom))
+        ty.filter(|&ty| !matches!(interner.get(ty), Type::Bottom))
     }
 
     fn local_fact(body: &str) -> Option<TypeId> {
@@ -10607,49 +10647,63 @@ end
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn raise_edge_entry_diagnostic_rows_moved_bindings_and_controls() {
         // Moved-binding spellings withheld at the clause entry.
-        let moved = [
-            ("x = nil", "x = \"s\""),
-            ("x = nil", "x ||= \"s\""),
-            ("@x = nil", "@x ||= \"s\""),
-            ("@@x = nil", "@@x = \"s\""),
-            ("@@x = nil", "@@x ||= \"s\""),
-            ("$e2_g = nil", "$e2_g = \"s\""),
-            ("$e2_g = nil", "$e2_g ||= \"s\""),
-            ("@x = nil", "instance_variable_set(:@x, \"s\")"),
-            ("x = nil\n@x = nil", "x, @x = \"s\", \"s\""),
-            ("x = nil", "p(x = \"s\", Integer(s), x = nil)"),
-            ("x = nil", "p(x = \"s\", Integer(s))"),
-            ("x = nil", "[1].each { x = 1; Integer(s); x = nil }"),
-            ("x = nil", "yield(x = \"s\", Integer(s))"),
-            ("x = nil", "begin; x = \"s\"; Integer(s); ensure; x = nil; end"),
-            ("x = nil", "o.a += (x = \"s\"; Integer(s)); x = nil"),
-            ("x = nil", "o.a ||= (x = \"s\"; Integer(s)); x = nil"),
-            ("x = nil", "o.a &&= (x = \"s\"; Integer(s)); x = nil"),
-            ("x = nil", "case 1; in Integer if (x = \"s\"; Integer(s)); 1; end; x = nil"),
-            ("", "x = 1"),
+        let moved: [(&str, &str, &[(&str, &str)]); 19] = [
+            ("x = nil", "x = \"s\"", &[("x", "local")]),
+            ("x = nil", "x ||= \"s\"", &[("x", "local")]),
+            ("@x = nil", "@x ||= \"s\"", &[("@x", "ivar")]),
+            ("@@x = nil", "@@x = \"s\"", &[("@@x", "cvar")]),
+            ("@@x = nil", "@@x ||= \"s\"", &[("@@x", "cvar")]),
+            ("$e2_g = nil", "$e2_g = \"s\"", &[("$e2_g", "global")]),
+            ("$e2_g = nil", "$e2_g ||= \"s\"", &[("$e2_g", "global")]),
+            ("@x = nil", "instance_variable_set(:@x, \"s\")", &[("@x", "ivar")]),
+            ("x = nil\n@x = nil", "x, @x = \"s\", \"s\"", &[("x", "local"), ("@x", "ivar")]),
+            ("x = nil", "p(x = \"s\", Integer(s), x = nil)", &[("x", "local")]),
+            ("x = nil", "p(x = \"s\", Integer(s))", &[("x", "local")]),
+            ("x = nil", "[1].each { x = 1; Integer(s); x = nil }", &[("x", "local")]),
+            ("x = nil", "yield(x = \"s\", Integer(s))", &[("x", "local")]),
+            ("x = nil", "begin; x = \"s\"; Integer(s); ensure; x = nil; end", &[("x", "local")]),
+            ("x = nil", "o.a += (x = \"s\"; Integer(s)); x = nil", &[("x", "local")]),
+            ("x = nil", "o.a ||= (x = \"s\"; Integer(s)); x = nil", &[("x", "local")]),
+            ("x = nil", "o.a &&= (x = \"s\"; Integer(s)); x = nil", &[("x", "local")]),
+            ("x = nil", "case 1; in Integer if (x = \"s\"; Integer(s)); 1; end; x = nil", &[("x", "local")]),
+            ("", "x = 1", &[("x", "local")]),
         ];
-        for (init, write) in moved {
+        for (init, write, reads) in moved {
+            let read_expr = if reads.len() == 1 {
+                reads[0].0.to_string()
+            } else {
+                format!("[{}, {}]", reads[0].0, reads[1].0)
+            };
             let src = format!(
-                "class Subject\n  def m(s, o, h)\n    {init}\n    begin\n      {write}\n      Integer(s)\n    rescue ArgumentError\n      Rigor.dump_type(x)\n    end\n  end\nend\n"
+                "class Subject\n  def m(s, o, h)\n    {init}\n    begin\n      {write}\n      Integer(s)\n    rescue ArgumentError\n      Rigor.dump_type({read_expr})\n    end\n  end\nend\n"
             );
             let (interner, ast, evaluation) = evaluate_source(&src);
-            let read = ast
-                .iter()
-                .filter_map(|(id, node)| match node {
-                    Node::LocalVariableRead { name, .. } if name == "x" => Some(id),
-                    _ => None,
-                })
-                .last()
-                .expect("clause reads x");
-            let scope = evaluation.table.get(read).expect("clause read recorded");
-            let ty = scope.local("x");
-            assert!(
-                ty.is_none_or(|ty| has_dynamic(&interner, ty)),
-                "moved binding `{write}` not withheld: {:?}",
-                ty.map(|ty| interner.get(ty))
-            );
+            for (name, kind) in reads {
+                let read = ast
+                    .iter()
+                    .filter_map(|(id, node)| match (node, *kind) {
+                        (Node::LocalVariableRead { name: n, .. }, "local") if n == name => Some(id),
+                        (Node::VariableRead { name: n, .. }, _) if n == name => Some(id),
+                        _ => None,
+                    })
+                    .last()
+                    .unwrap_or_else(|| panic!("clause reads {name}: {write}"));
+                let scope = evaluation.table.get(read).expect("clause read recorded");
+                let ty = match *kind {
+                    "ivar" => scope.ivar(name),
+                    "cvar" => scope.cvar(name),
+                    "global" => scope.global(name),
+                    _ => scope.local(name),
+                };
+                assert!(
+                    ty.is_none_or(|ty| has_dynamic(&interner, ty)),
+                    "moved binding `{write}` ({name}) not withheld: {:?}",
+                    ty.map(|ty| interner.get(ty))
+                );
+            }
         }
         // Kept controls.
         let (interner, _ast, evaluation) = evaluate_source(

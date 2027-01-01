@@ -167,6 +167,7 @@ impl Collector {
 
     /// Whether a source inside a block abstains on a fact keyed on the
     /// receiver `(kind, name)` (and `method` for a chain fact), for `ty`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn abstains(
         &self,
         scope: &Scope,
@@ -198,15 +199,15 @@ impl Collector {
                 if view.has_attr(kind, name, method) {
                     return false;
                 }
-                !(view.has_attr_or(kind, name, method)
-                    && !crate::narrowing::narrow_falsey_is_bottom(typer, interner, ty))
+                !view.has_attr_or(kind, name, method)
+                    || crate::narrowing::narrow_falsey_is_bottom(typer, interner, ty)
             }
             FactTable::Indexed => {
                 if view.has_index(kind, name) {
                     return false;
                 }
-                !(view.has_index_or(kind, name)
-                    && !crate::narrowing::narrow_falsey_is_bottom(typer, interner, ty))
+                !view.has_index_or(kind, name)
+                    || crate::narrowing::narrow_falsey_is_bottom(typer, interner, ty)
             }
         }
     }
