@@ -2355,7 +2355,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         let mut out = self.interner.bottom();
         for &exception in &clause.exceptions {
-            let (typed, _) = self.evaluate(exception, scope);
+            let (typed, post) = self.evaluate(exception, scope);
+            // A single-statement `(e)` parens lowers unwrapped to `e`, while
+            // the reference evaluates the `ParenthesesNode`'s statements body
+            // and records the inner statement's post-scope as a raise point
+            // (`eval_parentheses` -> `eval_statements` -> `record_raise_points`).
+            // Record it here so an outer `begin`'s collector sees the designator
+            // write (`begin; begin; raise; rescue (x = E); end; rescue ...`).
+            if self.ast.paren_unwrapped(exception) && !self.raise_frames.is_empty() {
+                let frames = self.raise_frames.clone();
+                exception_flow::record_raise_points(&frames, exception, &post);
+            }
             let shaped = self.interner.get(typed).clone();
             let member = match shaped {
                 Type::Singleton(class) => self.interner.intern(Type::Nominal {

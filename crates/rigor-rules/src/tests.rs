@@ -7228,13 +7228,16 @@ fn issue_309_union_converging_arms_still_fire_end_to_end() {
         1,
         "expected the converged carrier to fire, got {diags:?}"
     );
+    // The rescue-grown carrier row is a v0.5.1 retraction: the raise edge
+    // floors `b` to `Dynamic[top]` so the call is silent (the v0.4.9 pin
+    // reported `Array[1 | 2 | 3 | Dynamic[top] | Integer]`).
     let diags = run(
         b"def f\n  b = [1, 2, 3]\n  begin\n    b.unshift(5)\n  rescue\n    nil\n  end\n  b.push(6)\n  b.frobnicate_zzz\nend\n",
     );
     assert_eq!(
         diags.iter().filter(|d| d.rule_id == CALL_UNDEFINED_METHOD).count(),
-        1,
-        "expected the rescue-grown carrier to fire, got {diags:?}"
+        0,
+        "expected the rescue-floored carrier to be silent at v0.5.1, got {diags:?}"
     );
 }
 
@@ -9507,12 +9510,16 @@ fn rescue_exception_designator_write_does_not_leak_to_continuation() {
     assert!(run(b"x = \"a\"; begin; raise; rescue; x = StandardError; end; x.w\n").is_empty());
     assert!(run(b"x = \"a\"; begin; raise; rescue (x = StandardError); end; x.upcase\n").is_empty());
 
-    // ClauseWidening reads the protected body syntactically. It counts the
-    // two dead writes, and it counts a nested begin's designator write for an
-    // outer rescue that mentions the name. Neither continuation can pin x.
+    // Phase 2.8 raise-edge recording drops the designator write from the
+    // clause entry, so the pre-begin pin of x survives both dead writes and
+    // the continuation call fires (matching the v0.5.1 oracle). A nested
+    // begin's designator write is still a raise source of the outer begin,
+    // which floors x before its rescue clause.
     let diags = run(b"x = \"a\"; begin; if false; x = 1; x = 2; end; raise; rescue (x = StandardError); end; x.w\n");
-    assert_eq!(diags.len(), 1, "expected only the dead-branch warning, got {diags:?}");
+    assert_eq!(diags.len(), 2, "expected the dead-branch warning and the continuation call, got {diags:?}");
     assert_eq!(diags[0].rule_id, "flow.unreachable-branch");
+    assert_eq!(diags[1].rule_id, CALL_UNDEFINED_METHOD);
+    assert_eq!(diags[1].message, "undefined method `w' for \"a\"");
     assert!(run(b"x = \"a\"; begin; begin; raise; rescue (x = StandardError); end; rescue; x.upcase; end; x.w\n").is_empty());
 
     // A heredoc interpolation is a structural child of the construct even
