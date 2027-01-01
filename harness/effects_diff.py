@@ -658,10 +658,16 @@ def synthesise_port_methods(json_methods):
         if not isinstance(entry, dict) or "effects" not in entry or "exhaustive" not in entry:
             # Normalisation 6: there is no safe default for a missing lane here.
             raise SnapshotError(f"{key}: JSON row lacks `effects` or `exhaustive`")
-        proven = sorted(set(entry["effects"]))
         declared = sorted(set(entry.get("declared") or []))
         exhaustive = bool(entry["exhaustive"])
         bundles = entry.get("direct") or {}
+        # `build_methods` records `entry.direct.proven`: the union of the
+        # direct bundles. The port's `effects` lane applies the propagator's
+        # self-`unmemo` rewrite, so read the direct bundles when present.
+        if bundles:
+            proven = sorted({label for labels in bundles.values() for label in labels})
+        else:
+            proven = sorted(set(entry["effects"]))
         rendered = _excluding_subsumed_by(declared, proven)
         # ADR-0043 § 2, the writer rule, applied to clause 1 as well as clause 3:
         # the port's OWN taint bit never keeps a row. `Summary#trivial?` upstream

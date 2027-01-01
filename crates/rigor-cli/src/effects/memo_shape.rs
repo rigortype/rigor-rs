@@ -62,9 +62,11 @@ fn children<'pr>(node: &Node<'pr>) -> Vec<Node<'pr>> {
     struct Children<'pr> {
         depth: usize,
         out: Vec<Node<'pr>>,
+        entered_statements: bool,
     }
     impl<'pr> Visit<'pr> for Children<'pr> {
         fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            self.entered_statements = node.as_statements_node().is_some();
             if self.depth == 1 {
                 self.out.push(node);
             }
@@ -79,14 +81,34 @@ fn children<'pr>(node: &Node<'pr>) -> Vec<Node<'pr>> {
             if self.depth == 1 {
                 self.out.push(node);
             }
+            self.entered_statements = false;
             self.depth += 1;
         }
 
         fn visit_leaf_node_leave(&mut self) {
             self.depth -= 1;
         }
+
+        // `visit_if_node` and the other control nodes call this directly
+        // instead of `visit(&statements_node)`, so no enter/leave pair would
+        // reach us; wrap it so the StatementsNode appears as a child like the
+        // reference's `compact_child_nodes`.
+        fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+            if self.entered_statements {
+                self.entered_statements = false;
+                for child in &node.body() {
+                    self.visit(&child);
+                }
+                return;
+            }
+            self.visit_branch_node_enter(node.as_node());
+            for child in &node.body() {
+                self.visit(&child);
+            }
+            self.visit_branch_node_leave();
+        }
     }
-    let mut children = Children { depth: 0, out: Vec::new() };
+    let mut children = Children { depth: 0, out: Vec::new(), entered_statements: false };
     children.visit(node);
     children.out
 }
@@ -328,4 +350,60 @@ fn guard_name(predicate: &Node<'_>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod memo_shape_tests {
+    use super::*;
+    use rigor_parse::ruby_prism::DefNode;
+
+    fn shape_of(src: &str) -> (MemoShape, Vec<(usize, usize)>) {
+        let parsed = rigor_parse::parse(src.as_bytes());
+        let root = parsed.node();
+        fn find_def<'a>(node: &Node<'a>) -> Option<DefNode<'a>> {
+            if let Some(d) = node.as_def_node() {
+                return Some(d);
+            }
+            for ch in children(node) {
+                if let Some(d) = find_def(&ch) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        fn collect_or(node: &Node<'_>, out: &mut Vec<(usize, usize)>) {
+            if node.as_instance_variable_or_write_node().is_some() {
+                out.push(span(node));
+            }
+            for ch in children(node) {
+                collect_or(&ch, out);
+            }
+        }
+        let def = find_def(&root).unwrap();
+        let body = def.body().unwrap();
+        let shape = MemoShape::writes(Some(&body));
+        let mut spans = Vec::new();
+        collect_or(&body, &mut spans);
+        (shape, spans)
+    }
+
+    #[test]
+    fn modifier_if_and_unless_memo_writes_match_the_reference() {
+        for src in [
+            "class A\n  def x\n    @x ||= 1 if c\n  end\nend\n",
+            "class A\n  def x\n    @x ||= 1 unless c\n  end\nend\n",
+        ] {
+            let (shape, spans) = shape_of(src);
+            assert!(spans.iter().all(|sp| shape.writes.contains(sp)), "{src}");
+        }
+        // The reference's ancestor walk looks through a parenthesised write
+        // under a modifier (`(@x ||= 1) if c` is still memoizing), but a local
+        // assignment around the parentheses is not a statement use.
+        let (shape, spans) = shape_of("class A\n  def x\n    (@x ||= 1) if c\n  end\nend\n");
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|sp| shape.writes.contains(sp)));
+        let (shape, spans) = shape_of("class A\n  def x\n    y = (@x ||= 1)\n  end\nend\n");
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|sp| !shape.writes.contains(sp)));
+    }
 }

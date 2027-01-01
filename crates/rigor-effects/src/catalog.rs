@@ -416,6 +416,22 @@ impl Catalog {
         &self.universal
     }
 
+    /// Whether any catalogue class declares `selector` as a receiver mutation
+    /// (a `mutates: receiver` instance row or a class `mutators:` set member).
+    /// Used by the effects report to notice a possible `unknown-ownership`
+    /// taint when the port's syntax-only receiver projection cannot name the
+    /// class (e.g. `Time.now.utc`).
+    #[must_use]
+    pub fn selector_mutates_any_receiver(&self, selector: &str) -> bool {
+        self.classes.values().any(|class| {
+            class
+                .instance_methods
+                .get(selector)
+                .is_some_and(Row::mutates_receiver)
+                || class.in_mutator_set(selector)
+        })
+    }
+
     /// Whether `name` is a constant that names an OBJECT rather than a class.
     #[must_use]
     pub fn object_constant(&self, name: &str) -> bool {

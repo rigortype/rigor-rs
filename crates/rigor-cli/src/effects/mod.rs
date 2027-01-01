@@ -512,10 +512,35 @@ fn report_rows(
             if plugins && causes.is_empty() {
                 causes.push(("plugin-attribution".to_string(), None));
             }
+            // Propagator `seed` (#409): a method whose own summary carries
+            // `unknown-ownership` may mutate the object its memo write filled,
+            // so its proven `writes-this.memo` reads `writes-this`. The direct
+            // summary (the snapshot's `methods:`) keeps the memo label.
+            let mut effects = summary.proven();
+            if effects.iter().any(|label| label == "writes-this.memo") {
+                let unknown_ownership =
+                    causes.iter().any(|(cause, _)| cause == collect::UNKNOWN_OWNERSHIP);
+                if unknown_ownership || summary.untyped_mutating_call() {
+                    let mut rewritten = std::collections::BTreeSet::new();
+                    for label in effects {
+                        if label == "writes-this.memo" {
+                            // An exact `unknown-ownership` cause proves the
+                            // propagator's `unmemo` rewrite; an uncertain one
+                            // drops the label (UNDER, never an OVER).
+                            if unknown_ownership {
+                                rewritten.insert("writes-this".to_string());
+                            }
+                        } else {
+                            rewritten.insert(label);
+                        }
+                    }
+                    effects = rewritten.into_iter().collect();
+                }
+            }
             Row {
                 selected: selected_keys.contains(&key),
                 key,
-                effects: summary.proven(),
+                effects,
                 exhaustive,
                 causes,
                 direct: summary.bundles().clone(),

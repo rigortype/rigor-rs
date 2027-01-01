@@ -286,6 +286,12 @@ pub(super) struct Summary {
     /// Every selector this unit could contribute a project EDGE for. Resolved
     /// against the run's own unit set at report time — see the module docs.
     edge_selectors: BTreeSet<String>,
+    /// A call whose selector is a catalogue receiver mutation but whose
+    /// receiver class the syntax-only projection could not settle; upstream's
+    /// typer may classify it and record `unknown-ownership` (which unmemoes a
+    /// `writes-this.memo`). The report uses this to stay on the safe side of
+    /// the effects differential when that reading is uncertain.
+    untyped_mutating_call: bool,
 }
 
 impl Summary {
@@ -311,12 +317,19 @@ impl Summary {
         }
         self.causes.extend(other.causes);
         self.edge_selectors.extend(other.edge_selectors);
+        self.untyped_mutating_call |= other.untyped_mutating_call;
     }
 
     /// The flat proven lane — every origin's labels, sorted and de-duplicated.
     pub(super) fn proven(&self) -> Vec<String> {
         let flat: BTreeSet<&String> = self.bundles.values().flatten().collect();
         flat.into_iter().cloned().collect()
+    }
+
+    /// Whether a call could be a receiver mutation upstream's typer classifies
+    /// and this collector cannot settle.
+    pub(super) fn untyped_mutating_call(&self) -> bool {
+        self.untyped_mutating_call
     }
 
     /// `{origin => labels}`, for the report's ungraded `direct:` key.
@@ -1096,10 +1109,18 @@ impl<'pr> UnitScan<'pr> {
         // `classify_mutation`, exactly as upstream's does.
         let settled =
             node.receiver().as_ref().and_then(|receiver| self.settled_class(receiver));
+        let mut classified_mutation = false;
         if MutationClassifier::mutating(&selector, settled.as_deref())
             && !self.universal_row_declined(node, &selector)
         {
             self.classify_mutation(node.receiver().as_ref());
+            classified_mutation = true;
+        }
+        if !classified_mutation
+            && settled.is_none()
+            && rigor_effects::catalog().selector_mutates_any_receiver(&selector)
+        {
+            self.summary.untyped_mutating_call = true;
         }
         // `opaque-callable` is checked before `dynamic-receiver` because it is
         // the more specific reading of the same site. Upstream's last condition
