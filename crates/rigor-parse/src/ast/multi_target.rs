@@ -771,4 +771,19 @@ impl Node {
             _ => None,
         }
     }
+
+    /// The span of a `while`/`until`/`for` loop or a `Kernel#loop` call
+    /// (used by the def-body env to locate loop interiors without adding a
+    /// control-flow `Node` match in the legacy flow files).
+    pub fn loop_region_span(&self) -> Option<Span> {
+        match self {
+            Node::Loop { span, .. } => Some(*span),
+            Node::Call {
+                method,
+                block_span: Some(span),
+                ..
+            } if method == "loop" => Some(*span),
+            _ => None,
+        }
+    }
 }

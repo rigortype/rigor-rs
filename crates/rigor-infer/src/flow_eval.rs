@@ -3101,6 +3101,10 @@ impl<'i> Typer<'i> {
                     mutations_by_def = mutation_names_by_def.clone();
                     names.extend(mutation_names);
                 }
+                let loop_spans: Vec<rigor_parse::Span> = ast
+                    .iter()
+                    .filter_map(|(_, node)| node.loop_region_span())
+                    .collect();
                 Some(LoopScopes {
                     evaluation,
                     spans,
@@ -3130,7 +3134,7 @@ impl<'i> Typer<'i> {
                     closure_written: census.closure_written,
                     def_written_globals: census.def_written_globals,
                     closure_spans: census.closure_spans,
-                    loop_spans: census.loop_spans,
+                    loop_spans,
                 })
             } else {
                 None
@@ -11731,10 +11735,6 @@ struct LoopCensus {
     carried: std::collections::HashSet<String>,
     closure_written: std::collections::HashSet<String>,
     closure_spans: Vec<rigor_parse::Span>,
-    /// Spans of every `while`/`until`/`for` loop and `Kernel#loop` block, so
-    /// the def-body env can tell a site inside a loop from one merely sharing
-    /// a loop-carried name with a loop elsewhere in the file.
-    loop_spans: Vec<rigor_parse::Span>,
     def_written_globals: std::collections::HashSet<String>,
     has_loops: bool,
 }
@@ -12155,7 +12155,6 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
             } => {
                 census.has_loops = true;
                 subtree_has_loop = true;
-                census.loop_spans.push(ast.get(id).span());
                 // `index` names the raw target spellings, including `s[0]`-style
                 // element stores. Those do not rebind the local — they mutate
                 // through `[]=` — so they are indexed-narrowing side-table
@@ -12239,9 +12238,6 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
                 if kernel_loop_block_call(ast, node) {
                     census.has_loops = true;
                     subtree_has_loop = true;
-                    census
-                        .loop_spans
-                        .push(block_span.unwrap_or_else(|| node.span()));
                     for &stmt in block_body {
                         visit(ast, stmt, true, census);
                     }
@@ -12333,7 +12329,6 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
         carried: std::collections::HashSet::new(),
         closure_written: std::collections::HashSet::new(),
         closure_spans: Vec::new(),
-        loop_spans: Vec::new(),
         def_written_globals: std::collections::HashSet::new(),
         has_loops: false,
     };
@@ -12541,9 +12536,7 @@ impl CheckFlow {
         // locals — so a conditional write the join drops stays absent.
         if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
             for (name, ty) in scope.ivar_entries() {
-                if !scopes.binder_names.contains(&name)
-                    && !(in_loop_site && scopes.names.contains(&name))
-                {
+                if !scopes.binder_names.contains(&name) && !in_loop_site {
                     continue;
                 }
                 match interner.get(ty) {
