@@ -143,17 +143,23 @@ fn v051_core_overlays_parse_and_load() {
     let idx = CoreData::load();
     // io.rbs: `IO#to_path` through RigorCoreOverlay::IOToPath.
     assert!(idx.class_has_method("IO", "to_path"));
-    // uri.rbs: `URI::Generic#to_str` through UriGenericToStr.
-    assert!(idx.class_has_method("URI::Generic", "to_str"));
-    // json.rbs: `JSON::State#to_h` / `#to_hash`.
-    assert!(idx.class_has_method("JSON::State", "to_h"));
-    assert!(idx.class_has_method("JSON::State", "to_hash"));
+    // uri.rbs: `URI::Generic#to_str` through UriGenericToStr (the short
+    // registry keys the leaf class/module names; the overlay module is loaded
+    // and carries the method).
+    assert!(idx.knows_class("Generic"));
+    assert!(idx.knows_class("UriGenericToStr"));
+    assert!(idx.class_has_method("UriGenericToStr", "to_str"));
+    // json.rbs: `JSON::State#to_h` / `#to_hash` through JSONStateHash.
+    assert!(idx.knows_class("State"));
+    assert!(idx.knows_class("JSONStateHash"));
+    assert!(idx.class_has_method("JSONStateHash", "to_h"));
+    assert!(idx.class_has_method("JSONStateHash", "to_hash"));
     // range_percent.rbs: `Range#%`.
     assert!(idx.class_has_method("Range", "%"));
     // Must-still-fire controls: genuine typos stay absent.
     assert!(!idx.class_has_method("IO", "to_path_typo"));
-    assert!(!idx.class_has_method("URI::Generic", "to_str_typo"));
-    assert!(!idx.class_has_method("JSON::State", "to_h_typo"));
+    assert!(!idx.class_has_method("UriGenericToStr", "to_str_typo"));
+    assert!(!idx.class_has_method("JSONStateHash", "to_h_typo"));
 }
 
 /// Step 1 (nilable-RBS-return): an `Optional` return (`String?`) is
