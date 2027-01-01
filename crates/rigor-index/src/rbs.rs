@@ -18616,6 +18616,12 @@ fn collect_rbs_sources(
 /// `RbsLoader.project_sig_files` + `add_project_signatures` collect them —
 /// `Dir.glob(dir/**/*.rbs)` per existing directory, `File.expand_path`'d into
 /// a SET (a file reached twice loads once), added in SORTED order.
+///
+/// Issue #1510 (upstream #3967): a collection gem directory is read as rbs
+/// reads a library, so files below a `_`-prefixed directory relative to the
+/// gem root (`_test/`, `_scripts/`) are dropped (`RbsCollectionDiscovery.hidden_file?`).
+/// A `_`-prefixed file name still loads, a `_`-prefixed component above the
+/// gem root does not count, and project `signature_paths:` dirs are read whole.
 /// The project's signature files (`signature_paths:` and dependency dirs) by
 /// absolute path — the reference's sorted load order — and whether every
 /// name was readable as UTF-8 (`false` stands the `conforms-to` scan down).
@@ -18653,6 +18659,9 @@ fn project_sig_files(
             let root = ruby_glob_root_parts(dir, &mut roots);
             clean &= root.ascii_lettered && root.spelling.is_some();
             for f in found {
+                if phase == conformance::Phase::Collection && hidden_collection_file(dir, &f) {
+                    continue;
+                }
                 let keyed = match (&root.spelling, f.strip_prefix(dir).ok()) {
                     (Some(root), Some(rel)) => root.join(rel),
                     _ => f,
@@ -18679,6 +18688,26 @@ fn project_sig_files(
         }
     }
     (files, clean)
+}
+
+/// Whether `file` sits below a `_`-prefixed directory between the collection
+/// gem root `dir` and the file — the reference's
+/// `RbsCollectionDiscovery.hidden_file?(root, file)` (upstream #3030 / #3967):
+/// `relative.ascend.drop(1).any? { |part| part.basename.to_s.start_with?("_") }`.
+/// Only directory components count (a `_foo.rbs` file name is loaded), and the
+/// root itself is excluded (a `_`-prefixed root or component above it says
+/// nothing about the gem's own files).
+fn hidden_collection_file(dir: &std::path::Path, file: &std::path::Path) -> bool {
+    let Ok(rel) = file.strip_prefix(dir) else {
+        return false;
+    };
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    parent.components().any(|part| {
+        matches!(part, std::path::Component::Normal(name)
+            if name.to_str().is_some_and(|s| s.starts_with('_')))
+    })
 }
 
 /// Issue #170 — the type-parameter count of the FIRST declaration of each
@@ -21824,6 +21853,10 @@ mod non_ascii_identifier_tests;
 /// Issue #159: signature files keyed by Ruby's glob spelling.
 #[cfg(test)]
 mod glob_spelling_tests;
+
+/// Issue #1510: collection gem dirs skip files below `_`-prefixed directories.
+#[cfg(test)]
+mod hidden_collection_sig_tests;
 
 #[cfg(test)]
 mod overloading_reopen_tests;
