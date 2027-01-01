@@ -3130,6 +3130,7 @@ impl<'i> Typer<'i> {
                     closure_written: census.closure_written,
                     def_written_globals: census.def_written_globals,
                     closure_spans: census.closure_spans,
+                    loop_spans: census.loop_spans,
                 })
             } else {
                 None
@@ -11328,6 +11329,8 @@ pub(crate) struct LoopScopes {
     /// evaluate those interiors (S12), so a use site inside one must not
     /// read a propagated scope as though it were exact.
     closure_spans: Vec<rigor_parse::Span>,
+    /// Spans of every loop / `Kernel#loop` block in the file.
+    loop_spans: Vec<rigor_parse::Span>,
     /// Whether the S11b (#1150) frame-local-specials splice is active for
     /// this file — the syntactic census found a writer or reader of `$_`
     /// or the match globals.
@@ -11728,6 +11731,10 @@ struct LoopCensus {
     carried: std::collections::HashSet<String>,
     closure_written: std::collections::HashSet<String>,
     closure_spans: Vec<rigor_parse::Span>,
+    /// Spans of every `while`/`until`/`for` loop and `Kernel#loop` block, so
+    /// the def-body env can tell a site inside a loop from one merely sharing
+    /// a loop-carried name with a loop elsewhere in the file.
+    loop_spans: Vec<rigor_parse::Span>,
     def_written_globals: std::collections::HashSet<String>,
     has_loops: bool,
 }
@@ -12148,6 +12155,7 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
             } => {
                 census.has_loops = true;
                 subtree_has_loop = true;
+                census.loop_spans.push(ast.get(id).span());
                 // `index` names the raw target spellings, including `s[0]`-style
                 // element stores. Those do not rebind the local — they mutate
                 // through `[]=` — so they are indexed-narrowing side-table
@@ -12231,6 +12239,9 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
                 if kernel_loop_block_call(ast, node) {
                     census.has_loops = true;
                     subtree_has_loop = true;
+                    census
+                        .loop_spans
+                        .push(block_span.unwrap_or_else(|| node.span()));
                     for &stmt in block_body {
                         visit(ast, stmt, true, census);
                     }
@@ -12322,6 +12333,7 @@ fn loop_census(ast: &LoweredAst) -> LoopCensus {
         carried: std::collections::HashSet::new(),
         closure_written: std::collections::HashSet::new(),
         closure_spans: Vec::new(),
+        loop_spans: Vec::new(),
         def_written_globals: std::collections::HashSet::new(),
         has_loops: false,
     };
@@ -12468,6 +12480,10 @@ impl CheckFlow {
             .filter(|(block_span, _)| block_span.0 <= site.0 && site.1 <= block_span.1)
             .map(|(_, scope)| scope)
             .unwrap_or(scope);
+        let in_loop_site = scopes
+            .loop_spans
+            .iter()
+            .any(|&(start, end)| start <= site.0 && site.1 <= end);
         let mut env = TypeEnv::new();
         for (name, ty) in scope.local_entries() {
             if name.starts_with('@') || name.starts_with('$') || name.starts_with("@@") {
@@ -12484,6 +12500,9 @@ impl CheckFlow {
                 .floor_names_by_def
                 .get(&def)
                 .is_some_and(|names| names.contains(&name));
+            if !mutation_name && !floor_name && scopes.names.contains(&name) && !in_loop_site {
+                continue;
+            }
             if floor_name {
                 // The Phase 2.5 floors keep the class: serve their result
                 // (and locals derived from it) despite the nominal bar.
@@ -12507,9 +12526,10 @@ impl CheckFlow {
                     ) => continue,
                     rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
                     rigor_types::Type::Union(members)
-                        if members
-                            .iter()
-                            .all(|&m| matches!(interner.get(m), rigor_types::Type::Constant(_))) => {}
+                        if in_loop_site
+                            && members
+                                .iter()
+                                .all(|&m| matches!(interner.get(m), rigor_types::Type::Constant(_))) => {}
                     _ => continue,
                 }
             }
@@ -12521,15 +12541,21 @@ impl CheckFlow {
         // locals — so a conditional write the join drops stays absent.
         if crate::evaluator::SCOPE_BINDERS_SWITCH_DEFAULT {
             for (name, ty) in scope.ivar_entries() {
+                if !scopes.binder_names.contains(&name)
+                    && !(in_loop_site && scopes.names.contains(&name))
+                {
+                    continue;
+                }
                 match interner.get(ty) {
                     rigor_types::Type::Constant(
                         rigor_types::Scalar::Nil | rigor_types::Scalar::Bool(false),
                     ) => continue,
                     rigor_types::Type::Constant(_) | rigor_types::Type::Tuple(_) => {}
                     rigor_types::Type::Union(members)
-                        if members
-                            .iter()
-                            .all(|&m| matches!(interner.get(m), rigor_types::Type::Constant(_))) => {}
+                        if in_loop_site
+                            && members
+                                .iter()
+                                .all(|&m| matches!(interner.get(m), rigor_types::Type::Constant(_))) => {}
                     _ => continue,
                 }
                 env.insert(std::rc::Rc::from(name.as_str()), ty);
