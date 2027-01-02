@@ -5727,10 +5727,10 @@ impl crate::Typer<'_> {
     /// The formal parameters the call's positional count engages
     /// (`positional_params_for`): required first, then as many optionals as
     /// needed. Callers check arity first so the count is always `argc`.
-    fn overload_engaged_params<'a>(
-        ov: &'a OverloadSignature,
+    fn overload_engaged_params(
+        ov: &OverloadSignature,
         argc: usize,
-    ) -> Vec<&'a RetainedParamType> {
+    ) -> Vec<&RetainedParamType> {
         let needed = argc.saturating_sub(ov.required_positionals.len());
         ov.required_positionals
             .iter()
