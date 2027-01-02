@@ -1,0 +1,61 @@
+{
+  "fixture": "harness/corpus/210_interface_argument_rule.rb",
+  "diagnostics": [
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 9,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at `shut' on Window: expected _Closable, got 1"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 10,
+      "column": 21,
+      "severity": "error",
+      "message": "argument type mismatch at `shut_opt' on Window: expected _Closable?, got 1"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 11,
+      "column": 23,
+      "severity": "error",
+      "message": "argument type mismatch at `shut_union' on Window: expected _Closable | ::String, got 1"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 12,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at `shut' on Window: expected _Closable, got Object"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 13,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at `shut' on Window: expected _Closable, got \"s\""
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 21,
+      "column": 23,
+      "severity": "error",
+      "message": "argument type mismatch at `shut_multi' on Window: expected _Closable, got 1"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 22,
+      "column": 21,
+      "severity": "error",
+      "message": "argument type mismatch at `take_str' on Window: expected String, got 1"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 23,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at `shut' on Window: expected _Closable, got nil"
+    }
+  ]
+}
