@@ -425,9 +425,10 @@ pub(crate) fn collect_override_classes(
     ast: &LoweredAst,
     node: NodeId,
     prefix: &[String],
+    direct_includes: &[((usize, usize), Vec<String>)],
     out: &mut Vec<HarvestedOverrideClass>,
 ) {
-    walk_override_classes(ast, node, prefix, prefix, out);
+    walk_override_classes(ast, node, prefix, prefix, direct_includes, out);
 }
 
 /// [`collect_override_classes`]' walk. `prefix` is the DECLARATION-site
@@ -445,12 +446,13 @@ fn walk_override_classes(
     node: NodeId,
     prefix: &[String],
     lex_prefix: &[String],
+    direct_includes: &[((usize, usize), Vec<String>)],
     out: &mut Vec<HarvestedOverrideClass>,
 ) {
     match ast.get(node) {
         Node::Program { body, .. } | Node::Statements { body, .. } => {
             for &child in body {
-                walk_override_classes(ast, child, prefix, lex_prefix, out);
+                walk_override_classes(ast, child, prefix, lex_prefix, direct_includes, out);
             }
         }
         Node::ClassDef {
@@ -483,6 +485,12 @@ fn walk_override_classes(
             let qualified = qualify(base, name);
             let mut methods = methods.to_vec();
             methods.extend(alias_adopted_methods(ast, body, &methods));
+            let decl_span = ast.get(node).span();
+            let expanded_includes: Vec<String> = direct_includes
+                .iter()
+                .find(|(span, _)| *span == decl_span)
+                .map(|(_, names)| names.clone())
+                .unwrap_or_else(|| includes.to_vec());
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
                 decl_ns: decl_namespace(base, name),
@@ -490,7 +498,7 @@ fn walk_override_classes(
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
                 visibility_remarks: visibility_remarks.to_vec(),
-                includes: includes.to_vec(),
+                includes: expanded_includes,
                 extends: collect_body_extends(ast, body),
                 is_module: false,
                 refines: Vec::new(),
@@ -509,7 +517,7 @@ fn walk_override_classes(
                 p
             };
             for &child in body {
-                walk_override_classes(ast, child, &child_prefix, &child_lex, out);
+                walk_override_classes(ast, child, &child_prefix, &child_lex, direct_includes, out);
             }
         }
         Node::ModuleDef {
@@ -535,6 +543,12 @@ fn walk_override_classes(
             let qualified = qualify(base, name);
             let mut methods = methods.to_vec();
             methods.extend(alias_adopted_methods(ast, body, &methods));
+            let decl_span = ast.get(node).span();
+            let expanded_includes: Vec<String> = direct_includes
+                .iter()
+                .find(|(span, _)| *span == decl_span)
+                .map(|(_, names)| names.clone())
+                .unwrap_or_else(|| includes.to_vec());
             out.push(HarvestedOverrideClass {
                 qualified: qualified.clone(),
                 decl_ns: decl_namespace(base, name),
@@ -542,7 +556,7 @@ fn walk_override_classes(
                 methods,
                 method_visibilities: parent_visibilities(method_visibilities, module_function_visibilities),
                 visibility_remarks: visibility_remarks.to_vec(),
-                includes: includes.to_vec(),
+                includes: expanded_includes,
                 extends: collect_body_extends(ast, body),
                 is_module: true,
                 // Refined by [`super::refine_walk::scan_refinements`],
@@ -563,7 +577,7 @@ fn walk_override_classes(
                 p
             };
             for &child in body {
-                walk_override_classes(ast, child, &child_prefix, &child_lex, out);
+                walk_override_classes(ast, child, &child_prefix, &child_lex, direct_includes, out);
             }
         }
         // Any other node: a nested class/module only appears as a DIRECT body

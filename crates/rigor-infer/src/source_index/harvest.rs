@@ -15,6 +15,17 @@ use super::{
     HarvestedFoldDef, SourceIndex, WrittenChain,
 };
 
+/// The last segment of a qualified project name, when the name sits below the
+/// top level — the reference's `MixinConstantArguments.nested_segments`
+/// (`name[(separator + 2)..]` after the last `::`).
+fn record_nested_segment(segments: &mut HashSet<String>, name: &str) {
+    if let Some((_, segment)) = name.rsplit_once("::") {
+        if !segment.is_empty() {
+            segments.insert(segment.to_string());
+        }
+    }
+}
+
 impl SourceIndex {
     /// Build from a lowered AST against the core (RBS) index. Collects every
     /// `ClassDef`/`ModuleDef` (source structure) and registers an instance-class
@@ -105,7 +116,14 @@ impl SourceIndex {
         // the override-visibility rule free of the name-collision false
         // positives. Kept entirely separate from the collapsed `classes` map —
         // no other rule is affected.
-        collect_override_classes(ast, ast.root(), &[], &mut h.override_classes);
+        let facts_for_includes = ast.ancestry_facts();
+        collect_override_classes(
+            ast,
+            ast.root(),
+            &[],
+            &facts_for_includes.direct_mixin_includes,
+            &mut h.override_classes,
+        );
         h.header_nestings = crate::const_resolver::HeaderNestings::build(ast);
         h.def_node_candidates = super::literal_fold::collect_def_node_candidates(ast);
 
@@ -569,6 +587,64 @@ impl SourceIndex {
                 }
             }
         }
+
+        // Upstream v0.5.1 (#3698's review): `MixinConstantArguments.guard`
+        // (`scope_indexer.rb:6822-6824`) — a bound mixin argument whose
+        // reference's first segment is the last segment of any qualified name
+        // the project declares (`class_sources`) or writes
+        // (`constant_sources`) below the top level declines to the unnamed
+        // markers on the owner's include side, now that every file is folded.
+        let mut nested_segments: HashSet<String> = HashSet::new();
+        for (h, ast) in files {
+            let h = h.borrow();
+            for name in h.discovered_names.iter().chain(&h.discovered_decls) {
+                record_nested_segment(&mut nested_segments, name);
+            }
+            for oc in &h.override_classes {
+                record_nested_segment(&mut nested_segments, &oc.qualified);
+            }
+            for owner in h.def_names.keys() {
+                record_nested_segment(&mut nested_segments, owner);
+            }
+            for w in ast.const_writes() {
+                if w.is_path {
+                    if w.dynamic {
+                        if !w.self_anchored || w.self_anchored_nested {
+                            record_nested_segment(
+                                &mut nested_segments,
+                                &format!("*::{}", w.name),
+                            );
+                        }
+                    } else {
+                        record_nested_segment(&mut nested_segments, &w.name);
+                    }
+                } else if !w.uncertain_bare {
+                    record_nested_segment(
+                        &mut nested_segments,
+                        &qualify(&w.prefix, &w.name),
+                    );
+                }
+            }
+            let facts = ast.ancestry_facts();
+            for (owners, names) in &facts.receiver_mixins {
+                if names
+                    .iter()
+                    .any(|n| n != rigor_parse::MIXIN_WILDCARD && n != rigor_parse::MIXIN_UNNAMED)
+                {
+                    for owner in owners {
+                        record_nested_segment(&mut nested_segments, owner);
+                    }
+                }
+            }
+            for m in &facts.written_mixins {
+                if !m.names.is_empty() {
+                    for owner in &m.owners {
+                        record_nested_segment(&mut nested_segments, owner);
+                    }
+                }
+            }
+        }
+        idx.ancestry.guard_bound_mixins(&nested_segments);
 
         // rigor-rs#656: the plain-`=` constant-write census, joined
         // project-wide with every write's lexical-resolution candidates
