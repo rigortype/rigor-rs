@@ -274,6 +274,63 @@ const META_NEW_SELECTORS: &[(&str, &str)] = &[
 /// `meta_constant_receiver?` — a bare `Struct`/`Class`/`Module`/`Data` read,
 /// or the same name `::`-rooted (`::Struct.new` is a factory too); a
 /// `Foo::Struct` base is a different class entirely.
+/// `DeclarationWalk::Rules.meta_new_constant_rvalue?` for a call node:
+/// `Class.new` / `Module.new` / `Struct.new` (member args) /
+/// `Data.define` (member args), bare or `::`-rooted.
+fn meta_new_constant_call(call: &ruby_prism::CallNode<'_>) -> bool {
+    let name = constant_string(call.name().as_slice());
+    let Some(recv) = call.receiver() else {
+        return false;
+    };
+    match name.as_str() {
+        "new" if meta_new_receiver(&recv, "Class") || meta_new_receiver(&recv, "Module") => true,
+        "new" if meta_new_receiver(&recv, "Struct") => struct_new_call_args(call),
+        "define" if meta_new_receiver(&recv, "Data") => data_define_call_args(call),
+        _ => false,
+    }
+}
+
+fn meta_member_argument(node: &PrismNode<'_>) -> bool {
+    node.as_symbol_node().is_some() || node.as_splat_node().is_some()
+}
+
+fn struct_new_call_args(call: &ruby_prism::CallNode<'_>) -> bool {
+    let mut positional: Vec<PrismNode<'_>> =
+        call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    if positional
+        .last()
+        .is_some_and(|a| a.as_keyword_hash_node().is_some())
+    {
+        positional.pop();
+    }
+    if positional.is_empty() {
+        return false;
+    }
+    if positional
+        .first()
+        .is_some_and(|a| a.as_string_node().is_some())
+    {
+        positional.remove(0);
+    }
+    positional.iter().all(meta_member_argument)
+}
+
+fn data_define_call_args(call: &ruby_prism::CallNode<'_>) -> bool {
+    call.arguments()
+        .map(|a| a.arguments().iter().all(|n| meta_member_argument(&n)))
+        .unwrap_or(true)
+}
+
+/// `DeclarationWalk::Rules.freeze_tail?` — a receiverful, argument-less,
+/// block-less, non-safe-navigation `.freeze` call.
+fn freeze_tail_call(call: &ruby_prism::CallNode<'_>) -> bool {
+    constant_string(call.name().as_slice()) == "freeze"
+        && !call.is_safe_navigation()
+        && call.receiver().is_some()
+        && call.arguments().is_none()
+        && call.block().is_none()
+}
+
 fn meta_new_receiver(recv: &PrismNode<'_>, expected: &str) -> bool {
     if let Some(cr) = recv.as_constant_read_node() {
         return constant_string(cr.name().as_slice()) == expected;
@@ -476,12 +533,12 @@ pub struct ConstWrite {
     /// reference's `constant_path_write_name` resolves it against the
     /// enclosing `self` rather than the dynamic wildcard.
     pub self_anchored: bool,
-    /// The number of segments of a `self::`-anchored target's tail (`1` for
-    /// `self::X`, `2` for `self::A::B`); `0` for every other write.
-    pub self_anchored_tail_segments: usize,
-    /// A `self::`-anchored target written under an unnameable cref
-    /// (`class << self`), which the reference's constant-write census skips.
-    pub self_anchored_singleton: bool,
+    /// Whether the reference's `constant_path_write_name` key for this
+    /// `self::`-anchored write sits below the top level (contains `::`) —
+    /// `Foo.class_eval { self::X = … }` / `K = Class.new { self::X = … }` /
+    /// `OPAQUE_SELF` give a nested key, while top-level `self::X = …`,
+    /// `Object.class_eval` and `class << self` do not.
+    pub self_anchored_nested: bool,
     /// A bare write below a header whose cref this census cannot name reliably.
     pub uncertain_bare: bool,
     /// Compound and destructuring writes can veto publication but do not
@@ -633,10 +690,23 @@ fn const_write_hash_key(node: &PrismNode<'_>) -> Option<ConstWriteHashKey> {
 pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
     use ruby_prism::Visit;
 
+    #[derive(Clone, Debug)]
+    enum WriteSelf {
+        /// `self_owner` nil — the enclosing declaration.
+        Lexical,
+        /// `OPAQUE_SELF` — a self no name spells.
+        Opaque,
+        /// A rebound self named by this constant path.
+        Named(String),
+    }
+
     struct Census {
         out: Vec<ConstWrite>,
         prefix: Vec<String>,
         uncertain_cref: bool,
+        self_owner: WriteSelf,
+        meta_owner: Option<String>,
+        singleton_cref: bool,
     }
 
     impl Census {
@@ -648,8 +718,7 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                 rooted: false,
                 dynamic: false,
                 self_anchored: false,
-                self_anchored_tail_segments: 0,
-                self_anchored_singleton: false,
+                self_anchored_nested: false,
                 uncertain_bare: self.uncertain_cref,
                 plain,
                 literal,
@@ -661,6 +730,10 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
             let name = constant_path::qualified_name(header).unwrap_or_default();
             let pushed = !name.is_empty();
             let rooted = constant_path::rooted(header);
+            let child_cref = self.declaration_child_cref(header);
+            let saved_self = self.self_owner.clone();
+            let saved_meta = self.meta_owner.clone();
+            let saved_singleton = self.singleton_cref;
             // K4/K5 (#1184/#1185), behind `DECL_SITE_NESTING_CONST_SWITCH`
             // (ON with the read ladder): a `::`-rooted header RESETS the
             // census prefix (`Source::ConstantPath.declaration_prefix` / the
@@ -674,9 +747,11 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
             if crate::DECL_SITE_NESTING_CONST_SWITCH && rooted && pushed {
                 let saved_prefix = std::mem::replace(&mut self.prefix, vec![name]);
                 let saved_uncertain = std::mem::replace(&mut self.uncertain_cref, false);
+                self.enter_declaration_body(child_cref);
                 if let Some(body) = body {
                     self.visit(&body);
                 }
+                self.leave_declaration_body(saved_self, saved_meta, saved_singleton);
                 self.uncertain_cref = saved_uncertain;
                 self.prefix = saved_prefix;
                 return;
@@ -687,25 +762,188 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
             if pushed {
                 self.prefix.push(name);
             }
+            self.enter_declaration_body(child_cref);
             if let Some(body) = body {
                 self.visit(&body);
             }
+            self.leave_declaration_body(saved_self, saved_meta, saved_singleton);
             if pushed {
                 self.prefix.pop();
             }
             self.uncertain_cref = old;
         }
 
+        /// `walk_census_declaration`: a class/module body runs with `self`
+        /// reset to the declaration (or `OPAQUE_SELF` under an unnameable
+        /// cref), no inherited `meta_owner`, and the cref marker passed on.
+        fn enter_declaration_body(&mut self, child_cref: bool) {
+            self.self_owner = if child_cref {
+                WriteSelf::Opaque
+            } else {
+                WriteSelf::Lexical
+            };
+            self.meta_owner = None;
+            self.singleton_cref = child_cref;
+        }
+
+        fn leave_declaration_body(
+            &mut self,
+            saved_self: WriteSelf,
+            saved_meta: Option<String>,
+            saved_singleton: bool,
+        ) {
+            self.self_owner = saved_self;
+            self.meta_owner = saved_meta;
+            self.singleton_cref = saved_singleton;
+        }
+
+        /// `DeclarationWalk::Rules.unnameable_decl?` for the body the header
+        /// opens.
+        fn declaration_child_cref(&self, header: &PrismNode<'_>) -> bool {
+            let self_base = match (&self.meta_owner, &self.self_owner) {
+                (Some(meta), _) => Some(vec![meta.clone()]),
+                (None, WriteSelf::Named(owner)) => Some(vec![owner.clone()]),
+                (None, WriteSelf::Opaque) => Some(Vec::new()),
+                (None, WriteSelf::Lexical) => None,
+            };
+            let self_decl = self_base.and_then(|base| {
+                if !constant_path::self_anchored(header) {
+                    return None;
+                }
+                if base.is_empty() {
+                    return Some(Vec::new());
+                }
+                let tail = constant_path::qualified_name(header).unwrap_or_default();
+                let mut v = base;
+                v.extend(tail.split("::").filter(|s| !s.is_empty()).map(str::to_string));
+                Some(v)
+            });
+            match self_decl {
+                Some(v) if v.is_empty() => true,
+                Some(_) => false,
+                None => {
+                    self.singleton_cref
+                        && !(header.as_constant_read_node().is_none()
+                            && constant_path::qualified_name_or_nil(header).is_some())
+                }
+            }
+        }
+
+        /// `rebound_block_self`: the self a call's block runs under, or
+        /// `None` when the call opens no self-rebinding block.
+        fn rebound_block_self(&self, node: &ruby_prism::CallNode<'_>) -> Option<WriteSelf> {
+            node.block().and_then(|b| b.as_block_node())?;
+            let name = constant_string(node.name().as_slice());
+            if name == "define_method" {
+                return Some(WriteSelf::Opaque);
+            }
+            if meta_new_constant_call(node) {
+                return Some(match &self.meta_owner {
+                    Some(owner) => WriteSelf::Named(owner.clone()),
+                    None => WriteSelf::Opaque,
+                });
+            }
+            if !matches!(
+                name.as_str(),
+                "class_eval"
+                    | "module_eval"
+                    | "class_exec"
+                    | "module_exec"
+                    | "instance_eval"
+                    | "instance_exec"
+            ) {
+                return None;
+            }
+            self.eval_receiver_self(node.receiver().as_ref())
+        }
+
+        /// `eval_receiver_self` with the constant-write census's nil
+        /// `default_scope`: a constant receiver keeps its spelling, an
+        /// implicit/self receiver does not rebind, and anything else is
+        /// opaque.
+        fn eval_receiver_self(&self, receiver: Option<&PrismNode<'_>>) -> Option<WriteSelf> {
+            let receiver = receiver?;
+            if receiver.as_self_node().is_some() {
+                return None;
+            }
+            if constant_path::self_anchored(receiver) {
+                let prefix = match &self.self_owner {
+                    WriteSelf::Opaque => return Some(WriteSelf::Opaque),
+                    WriteSelf::Lexical => self.prefix.clone(),
+                    WriteSelf::Named(owner) => {
+                        owner.split("::").map(str::to_string).collect()
+                    }
+                };
+                let tail = constant_path::qualified_name(receiver).unwrap_or_default();
+                let mut segs = prefix;
+                segs.extend(tail.split("::").filter(|s| !s.is_empty()).map(str::to_string));
+                if segs.first().is_some_and(|s| s == "Object") {
+                    segs.remove(0);
+                }
+                return Some(WriteSelf::Named(segs.join("::")));
+            }
+            match constant_path::qualified_name_or_nil(receiver) {
+                Some(name) => Some(WriteSelf::Named(name)),
+                None => Some(WriteSelf::Opaque),
+            }
+        }
+
+        /// The reference's `self_write_name` key for a `self::`-anchored
+        /// path write, reduced to whether the key is nested below the top
+        /// level (`*::name` is the opaque fallback).
+        fn self_anchored_write_nested(&self, tail: &str) -> bool {
+            if self.singleton_cref {
+                return false;
+            }
+            let key = match &self.self_owner {
+                WriteSelf::Lexical => {
+                    if self.prefix.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{}::{}", self.prefix.join("::"), tail)
+                    }
+                }
+                WriteSelf::Opaque => return true,
+                WriteSelf::Named(owner) if owner == "Object" => tail.to_string(),
+                WriteSelf::Named(owner) => format!("{owner}::{tail}"),
+            };
+            key.contains("::")
+        }
+
+        /// `meta_new_block_owner` for a plain `ConstantWriteNode`: the
+        /// qualified name its meta-new block's `self` answers to.
+        fn constant_write_child_meta(&self, node: &ruby_prism::ConstantWriteNode<'_>) -> Option<String> {
+            if self.singleton_cref {
+                return None;
+            }
+            let name = constant_string(node.name().as_slice());
+            if !meta_new_rvalue(&name, node.value()) {
+                return None;
+            }
+            Some(if self.prefix.is_empty() {
+                name
+            } else {
+                format!("{}::{}", self.prefix.join("::"), name)
+            })
+        }
+
         fn path(&mut self, target: &PrismNode<'_>, plain: bool, literal: Option<ConstWriteLiteral>) {
             let strict = constant_path::qualified_name_or_nil(target);
             let dynamic = strict.is_none();
             let self_anchored = constant_path::self_anchored(target);
-            let self_anchored_tail_segments = if self_anchored {
-                ConstPathChain::collect(target)
-                    .map(|chain| chain.segments().count())
-                    .unwrap_or(0)
+            let self_anchored_nested = if self_anchored {
+                let tail = ConstPathChain::collect(target)
+                    .map(|chain| {
+                        chain
+                            .segments()
+                            .map(|(segment, _)| segment)
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    })
+                    .unwrap_or_default();
+                self.self_anchored_write_nested(&tail)
             } else {
-                0
+                false
             };
             if let Some(name) = strict.or_else(|| constant_node_name(target)) {
                 self.out.push(ConstWrite {
@@ -715,8 +953,7 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                     rooted: constant_path::rooted(target),
                     dynamic,
                     self_anchored,
-                    self_anchored_tail_segments,
-                    self_anchored_singleton: self_anchored && self.uncertain_cref,
+                    self_anchored_nested,
                     uncertain_bare: false,
                     plain,
                     literal,
@@ -740,50 +977,99 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
         fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
             self.visit(&node.expression());
             let old = std::mem::replace(&mut self.uncertain_cref, true);
+            let saved_self = std::mem::replace(&mut self.self_owner, WriteSelf::Opaque);
+            let saved_singleton = std::mem::replace(&mut self.singleton_cref, true);
             if let Some(body) = node.body() {
                 self.visit(&body);
             }
+            self.singleton_cref = saved_singleton;
+            self.self_owner = saved_self;
             self.uncertain_cref = old;
+        }
+
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let saved_self = self.self_owner.clone();
+            let saved_meta = self.meta_owner.clone();
+            let rebound = self.rebound_block_self(node);
+            let next_meta = if freeze_tail_call(node) {
+                self.meta_owner.clone()
+            } else {
+                None
+            };
+            self.meta_owner = next_meta;
+            if let Some(receiver) = node.receiver() {
+                self.visit(&receiver);
+            }
+            if let Some(arguments) = node.arguments() {
+                self.visit(&arguments.as_node());
+            }
+            if let Some(block) = node.block() {
+                if block.as_block_node().is_some() {
+                    if let Some(owner) = rebound {
+                        self.self_owner = owner;
+                    }
+                }
+                self.visit(&block);
+            }
+            self.self_owner = saved_self;
+            self.meta_owner = saved_meta;
         }
 
         fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
             self.bare(node.name(), true, ConstWriteLiteral::from_prism(&node.value()));
+            let old_meta = self.meta_owner.clone();
+            self.meta_owner = self.constant_write_child_meta(node);
             ruby_prism::visit_constant_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
             self.path(&node.target().as_node(), true, ConstWriteLiteral::from_prism(&node.value()));
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_path_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
             self.bare(node.name(), false, None);
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_or_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
             self.bare(node.name(), false, None);
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_and_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_operator_write_node(&mut self, node: &ruby_prism::ConstantOperatorWriteNode<'pr>) {
             self.bare(node.name(), false, None);
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_operator_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
             self.path(&node.target().as_node(), false, None);
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_path_or_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_path_and_write_node(&mut self, node: &ruby_prism::ConstantPathAndWriteNode<'pr>) {
             self.path(&node.target().as_node(), false, None);
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_path_and_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_path_operator_write_node(&mut self, node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) {
             self.path(&node.target().as_node(), false, None);
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_path_operator_write_node(self, node);
+            self.meta_owner = old_meta;
         }
 
         fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
@@ -797,16 +1083,24 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                 self.out.push(ConstWrite {
                     prefix: Vec::new(), name: constant_string(name.as_slice()),
                     is_path: true, rooted: false, dynamic: true,
-                    self_anchored: false, self_anchored_tail_segments: 0,
-                    self_anchored_singleton: false, uncertain_bare: false,
-                    plain: false, literal: None,
+                    self_anchored: false, self_anchored_nested: false,
+                    uncertain_bare: false, plain: false, literal: None,
                 });
             }
+            let old_meta = self.meta_owner.take();
             ruby_prism::visit_constant_path_target_node(self, node);
+            self.meta_owner = old_meta;
         }
     }
 
-    let mut census = Census { out: Vec::new(), prefix: Vec::new(), uncertain_cref: false };
+    let mut census = Census {
+        out: Vec::new(),
+        prefix: Vec::new(),
+        uncertain_cref: false,
+        self_owner: WriteSelf::Lexical,
+        meta_owner: None,
+        singleton_cref: false,
+    };
     census.visit(root);
     census.out
 }

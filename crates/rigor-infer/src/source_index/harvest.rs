@@ -609,13 +609,12 @@ impl SourceIndex {
             for w in ast.const_writes() {
                 if w.is_path {
                     if w.dynamic {
-                        if w.self_anchored
-                            && (w.self_anchored_singleton
-                                || (w.prefix.is_empty() && w.self_anchored_tail_segments <= 1))
-                        {
-                            continue;
+                        if !w.self_anchored || w.self_anchored_nested {
+                            record_nested_segment(
+                                &mut nested_segments,
+                                &format!("*::{}", w.name),
+                            );
                         }
-                        record_nested_segment(&mut nested_segments, &format!("*::{}", w.name));
                     } else {
                         record_nested_segment(&mut nested_segments, &w.name);
                     }
@@ -624,6 +623,24 @@ impl SourceIndex {
                         &mut nested_segments,
                         &qualify(&w.prefix, &w.name),
                     );
+                }
+            }
+            let facts = ast.ancestry_facts();
+            for (owners, names) in &facts.receiver_mixins {
+                if names
+                    .iter()
+                    .any(|n| n != rigor_parse::MIXIN_WILDCARD && n != rigor_parse::MIXIN_UNNAMED)
+                {
+                    for owner in owners {
+                        record_nested_segment(&mut nested_segments, owner);
+                    }
+                }
+            }
+            for m in &facts.written_mixins {
+                if !m.names.is_empty() {
+                    for owner in &m.owners {
+                        record_nested_segment(&mut nested_segments, owner);
+                    }
                 }
             }
         }
