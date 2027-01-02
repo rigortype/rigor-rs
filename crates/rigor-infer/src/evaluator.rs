@@ -293,6 +293,9 @@ pub struct Evaluation {
     pub rescue_live: HashMap<rigor_parse::Span, bool>,
     /// Roots of arms the evaluator folded dead.
     pub dead: HashSet<NodeId>,
+    /// `(branch span, name)` of every local `ExitedArmLocals.bind` bound in an
+    /// `if` / `unless` / `case` merge, for the def-body nil splice.
+    pub exited_locals: Vec<(rigor_parse::Span, String)>,
 }
 
 /// Evaluate `ast`'s root in shadow from an empty S3 scope. `typer` is the
@@ -423,6 +426,7 @@ fn evaluate_program_with_shadow(
         global_seeds,
         class_ivar_seeds,
         active_ivar_seeds: Vec::new(),
+        exited_locals: Vec::new(),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -433,6 +437,7 @@ fn evaluate_program_with_shadow(
         deferred: evaluator.deferred,
         rescue_live: evaluator.rescue_live,
         dead: evaluator.dead,
+        exited_locals: evaluator.exited_locals,
     }
 }
 
@@ -727,6 +732,10 @@ struct Evaluator<'a, 'i> {
     /// evaluated, exposed to `case` subject resolution only (not seeded into
     /// the method's general `Scope`).
     active_ivar_seeds: Vec<(String, TypeId)>,
+    /// `(branch span, name)` of every local `ExitedArmLocals.bind` bound
+    /// (upstream #3118 / #4091), carried out on [`Evaluation`] for the
+    /// def-body check-env splice.
+    exited_locals: Vec<(Span, String)>,
 }
 
 /// `BlockCallTiming.kernel_loop?` on the lowered receiver, exposed for the
@@ -5941,13 +5950,38 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         joined.with_rejoined_locals(&replacements)
     }
 
+    /// Issue #3118 / #4091 — `StatementEvaluator#bind_exited`
+    /// (`ExitedArmLocals.bind`) onto the evaluator [`Scope`], recording the
+    /// newly bound names for the def-body check-env splice.
+    fn bind_exited_scope(
+        &mut self,
+        continuation: Scope,
+        exited: &Scope,
+        arm: &[NodeId],
+        branch: NodeId,
+        certain: bool,
+    ) -> Scope {
+        let typer = self.typer;
+        let ast = self.ast;
+        let (scope, bound) = crate::exited_arm_locals::bind_scope(
+            typer, ast, branch, arm, &continuation, exited, certain, self.interner,
+        );
+        if !bound.is_empty() {
+            let span = ast.get(branch).span();
+            for name in bound {
+                self.exited_locals.push((span, name));
+            }
+        }
+        scope
+    }
+
     /// `eval_if` / `eval_unless` (statement_evaluator.rb:2289/:2331). The
     /// branch-join mechanics are ported, `eval_with_edges` supplies S5's
     /// truthy/falsey entries, and the post-join untyped rejoin is the small
     /// local-only correction the reference applies at the same merge.
     fn eval_if(
         &mut self,
-        _node: NodeId,
+        node: NodeId,
         predicate: NodeId,
         then_body: &[NodeId],
         else_body: &[NodeId],
@@ -6024,6 +6058,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } else {
                 falsey_scope
             };
+            let certain = exits::branch_certainly_exits_body(self.typer, self.ast, then_body);
+            let continuation =
+                self.bind_exited_scope(continuation, &then_scope, then_body, node, certain);
             return (result_type, continuation);
         }
 
@@ -6044,11 +6081,17 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let legacy_early2 = legacy_gate
             && !else_body.is_empty()
             && (certain_exit || (!exits::switch_on() && unconditional_exit));
+        let else_certain = reference_early1
+            && exits::branch_certainly_exits_body(self.typer, self.ast, else_body);
         if reference_early1 && legacy_early1 {
-            return (result_type, then_scope);
+            let scope =
+                self.bind_exited_scope(then_scope, &else_scope, else_body, node, else_certain);
+            return (result_type, scope);
         }
         if reference_early2 && legacy_early2 {
-            return (result_type, else_scope);
+            let scope =
+                self.bind_exited_scope(else_scope, &then_scope, then_body, node, true);
+            return (result_type, scope);
         }
 
         let joined = then_scope.join_with_nil_injection(&else_scope, self.interner);
@@ -6059,9 +6102,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             .collect();
         let untyped_joined = self.untyped_rejoin(&joined, &post_pred, &arms);
         let reference_scope = if reference_early1 {
-            then_scope.clone()
+            self.bind_exited_scope(
+                then_scope.clone(),
+                &else_scope,
+                else_body,
+                node,
+                else_certain,
+            )
         } else if reference_early2 {
-            else_scope.clone()
+            self.bind_exited_scope(else_scope.clone(), &then_scope, then_body, node, true)
         } else {
             untyped_joined.clone()
         };
@@ -6456,6 +6505,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     }
                 }
             }
+        }
+        // Issue #3118 / #4091 — `join_case_branch_scopes` binds the locals
+        // only an exited clause declares (`ExitedArmLocals.bind`).
+        let ast = self.ast;
+        for (i, (ty, scope)) in results.iter().enumerate() {
+            if !matches!(self.interner.get(*ty), Type::Bottom) {
+                continue;
+            }
+            let (arm, certain) = if i < branches.len() {
+                let body = crate::exited_arm_locals::clause_body(ast, branches[i]);
+                let certain = exits::branch_certainly_exits_body(self.typer, ast, body);
+                (body, certain)
+            } else {
+                let certain = exits::branch_certainly_exits_body(self.typer, ast, else_body);
+                (else_body, certain)
+            };
+            joined = self.bind_exited_scope(joined, scope, arm, node, certain);
         }
         if saw_pattern {
             joined = joined.with_declined();
@@ -10090,6 +10156,7 @@ pub(crate) fn evaluate_body_with_collector(
         global_seeds: Vec::new(),
         class_ivar_seeds: HashMap::new(),
         active_ivar_seeds: Vec::new(),
+        exited_locals: Vec::new(),
     };
     evaluator.eval_statements(body, entry)
 }
@@ -10134,6 +10201,7 @@ pub(crate) fn evaluate_program_with_seed_for_tests(
         global_seeds: Vec::new(),
         class_ivar_seeds: HashMap::new(),
         active_ivar_seeds: Vec::new(),
+        exited_locals: Vec::new(),
     };
     let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
     evaluator.propagate(ast.root(), &seed);
@@ -10144,6 +10212,7 @@ pub(crate) fn evaluate_program_with_seed_for_tests(
         deferred: evaluator.deferred,
         rescue_live: evaluator.rescue_live,
         dead: evaluator.dead,
+        exited_locals: evaluator.exited_locals,
     }
 }
 
@@ -10216,6 +10285,7 @@ mod tests {
             global_seeds: Vec::new(),
             class_ivar_seeds: HashMap::new(),
             active_ivar_seeds: Vec::new(),
+            exited_locals: Vec::new(),
         };
         let (ty, exit) = evaluator.evaluate(ast.root(), &seed);
         evaluator.propagate(ast.root(), &seed);
@@ -10224,6 +10294,7 @@ mod tests {
             deferred,
             rescue_live,
             dead,
+            exited_locals,
             ..
         } = evaluator;
         (
@@ -10236,6 +10307,7 @@ mod tests {
                 deferred,
                 rescue_live,
                 dead,
+                exited_locals,
             },
         )
     }

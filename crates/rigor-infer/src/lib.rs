@@ -73,6 +73,7 @@ mod deferred_capture_writes;
 mod evaluator;
 mod exception_flow;
 mod exits;
+mod exited_arm_locals;
 mod expr_type;
 mod flow_eval;
 mod flow_writes;

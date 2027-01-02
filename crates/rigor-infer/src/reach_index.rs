@@ -111,6 +111,10 @@ pub(crate) type ReachIndexCache = Option<((usize, usize), Rc<ReachIndex>)>;
 pub(crate) struct ReachIndex {
     /// Span-sorted candidates for block jumps and per-element fold declines.
     pub(crate) block_folds: BlockFoldSites,
+    /// The `if` / `unless` / `case` nodes outside every loop, retrying
+    /// `begin` and `redo`-holding block of their frame
+    /// (`ReentrantBranches.straight?`, upstream #4091).
+    pub(crate) straight_branches: HashSet<NodeId>,
     /// [`unevaluated_case_clause_spans`] — computed once instead of per call.
     pub(crate) case_clauses: Vec<Span>,
     /// Every `def` span, in arena order.
@@ -828,6 +832,7 @@ impl ReachIndex {
         block_folds.sort();
         ReachIndex {
             block_folds,
+            straight_branches: crate::exited_arm_locals::scan_straight_branches(ast),
             case_clauses: unevaluated_case_clause_spans(ast),
             by_start,
             sections: RefCell::new(HashMap::new()),
