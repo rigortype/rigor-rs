@@ -16867,7 +16867,7 @@ fn issue1484_dynamic_facet_dispatch_after_floor() {
         ),
         (
             b"a = [1]\na.frob!\na.each_slice(1).to_a.nope\n".as_slice(),
-            "undefined method `nope' for Array",
+            "undefined method `nope' for Array[Array[Dynamic[top]]]",
         ),
         (
             b"h = { a: 1 }\nh.frob!\nh.default.nope\n".as_slice(),

@@ -2005,6 +2005,27 @@ impl<'i> Typer<'i> {
         if matches!(interner.get(recv_ty), Type::Constant(_)) {
             let multi_arg = args.iter().any(|&a| self.arg_reach(ast, a).multi);
             if multi_arg {
+                // A block-free `Range` call is not constant-folded by the
+                // reference: its `RbsDispatch` distributes the union argument
+                // across the overloads and answers the selected structured
+                // return (`(1..10).step(flag ? 2 : 0.5)` is still an
+                // `Enumerator[Dynamic[top], Range]`, rigor-rs#1534).
+                if Self::is_constant_range_receiver(interner, recv_ty)
+                    && let Some(ty) = self.block_free_enumerator_return(
+                        "Range",
+                        method,
+                        recv_ty,
+                        ast,
+                        args,
+                        args_plain_positional,
+                        args_static_kwhash_tail,
+                        args_unknown_correspondence,
+                        env,
+                        interner,
+                    )
+                {
+                    return ty;
+                }
                 return interner.untyped();
             }
         }
@@ -2145,16 +2166,24 @@ impl<'i> Typer<'i> {
                 return self.intern_rbs_tuple(shapes, interner);
             }
             // A block-free `Range` call that selects an `Enumerator[...]`
-            // return overload (`select`/`find_all`/`filter`/`map`/`each`/…):
-            // the reference's `RbsDispatch` translates the overload's generic
+            // return overload (`select`/`find_all`/`filter`/`map`/`each`/
+            // `step`/`%`/…): the reference's `RbsDispatch` runs
+            // `OverloadSelector` over the call's argument types, then
+            // translates the selected overload's generic
             // `Enumerator[E, Array[E]]` / `Enumerator[E, self]` return, with
-            // the unbound `E` erased to `Dynamic[top]` (rigor-rs#1259). The
-            // flat/block-free slots only carry the bare head class, so answer
-            // the structured return here.
+            // an unbound `E` erased to `Dynamic[top]` (rigor-rs#1259,
+            // rigor-rs#1534). The flat/block-free slots only carry the bare
+            // head class, so answer the structured return here.
             if let Some(ty) = self.block_free_enumerator_return(
                 class_name,
                 method,
+                recv_ty,
+                ast,
+                selection_args,
                 selection_plain,
+                selection_static_kwhash_tail,
+                selection_unknown,
+                env,
                 interner,
             ) {
                 return ty;
@@ -2199,11 +2228,18 @@ impl<'i> Typer<'i> {
                 // `[]` / `fetch` `V`, `to_a` `Array[[K, V]]`. The flat return
                 // slot erased them to a bare head, so reuse the block-free
                 // overload selector/translator (it binds the receiver's class
-                // type parameters). A receiver with no type arguments keeps the
-                // existing flat answer.
-                if class_name == "Hash"
-                    && matches!(interner.get(recv_ty), Type::Nominal { args, .. } if args.len() == 2)
-                {
+                // type parameters). The same receiver-descriptor translation
+                // applies to an `Enumerator[E, R]` receiver
+                // (`(1..10).step(2).to_a` -> `Array[Dynamic[top]]`). A receiver
+                // with no type arguments keeps the existing flat answer.
+                let generic_receiver = match interner.get(recv_ty) {
+                    Type::Nominal { args, .. } => {
+                        (class_name == "Hash" && args.len() == 2)
+                            || (class_name == "Enumerator" && !args.is_empty())
+                    }
+                    _ => false,
+                };
+                if generic_receiver {
                     if let Some(ty) = self.block_free_overload_return(
                         class_name,
                         recv_ty,
@@ -5941,66 +5977,507 @@ impl crate::Typer<'_> {
         ConstantRangeUnionFold::Folded(self.union_members(results, interner))
     }
 
+    /// Reference `ImpreciseArgument.imprecise?` over a rigor-rs carrier: the
+    /// bare `Dynamic[top]` (or a `Dynamic` whose facet holds it), or a union
+    /// holding one. A `Dynamic` with a concrete static facet still
+    /// discriminates, so the selector keeps its strict pass for it.
+    fn arg_type_imprecise(ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Dynamic(facet) => {
+                matches!(interner.get(*facet), Type::Top)
+                    || Self::arg_type_imprecise(*facet, interner)
+            }
+            Type::Union(members) => members
+                .iter()
+                .any(|&m| Self::arg_type_imprecise(m, interner)),
+            _ => false,
+        }
+    }
+
+    /// Reference `ProvenOverload.applies?`'s per-argument test: a `Constant`
+    /// or a `Nominal` with no type arguments.
+    fn arg_is_plain_value(ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Constant(_) => true,
+            Type::Nominal { args, .. } => args.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Reference `OverloadSelector.engages_block_shape?` for a block-free call:
+    /// skip an overload that requires a block or a keyword the call cannot
+    /// supply.
+    fn overload_engages_block_free(ov: &OverloadSignature) -> bool {
+        !ov.block_required && !ov.has_required_keywords
+    }
+
+    /// Reference `OverloadSelector.arity_compatible?` over the retained
+    /// positional shape. Trailing positionals are unreadable in the retained
+    /// shape and a spilled rest positional has no retained param type, so an
+    /// overload that would engage either declines.
+    fn overload_arity_matches_block_free(ov: &OverloadSignature, argc: usize) -> bool {
+        if ov.has_trailing_positionals {
+            return false;
+        }
+        let max = ov.required_positionals.len() + ov.optional_positionals.len();
+        if ov.has_rest_positionals && argc > max {
+            return false;
+        }
+        argc >= ov.required_positionals.len() && argc <= max
+    }
+
+    /// The formal parameters the call's positional count engages
+    /// (`positional_params_for`): required first, then as many optionals as
+    /// needed. Callers check arity first so the count is always `argc`.
+    fn overload_engaged_params(
+        ov: &OverloadSignature,
+        argc: usize,
+    ) -> Vec<&RetainedParamType> {
+        let needed = argc.saturating_sub(ov.required_positionals.len());
+        ov.required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter().take(needed))
+            .collect()
+    }
+
+    /// Reference `OverloadSelector.alias_or_interface_param?`: an alias,
+    /// interface, intersection or explicit `untyped` parameter is not strict
+    /// (Optional/Union recurse; every other retained shape is strict).
+    fn retained_param_strict(param: &RetainedParamType) -> bool {
+        match param {
+            RetainedParamType::Alias(..)
+            | RetainedParamType::Interface(..)
+            | RetainedParamType::Intersection(_) => false,
+            RetainedParamType::Other(written) if written.trim() == "untyped" => false,
+            RetainedParamType::Optional(inner) => Self::retained_param_strict(inner),
+            RetainedParamType::Union(members) => {
+                members.iter().all(Self::retained_param_strict)
+            }
+            _ => true,
+        }
+    }
+
+    /// Reference `Acceptance.accepts` for one retained formal against an
+    /// argument carrier. A union argument is accepted only when every member
+    /// is (`accepts_union_other`'s strict AND); a `Dynamic` gradually accepts
+    /// every boundary. Class-head acceptance uses the port's
+    /// `param_accepts_arg_class` (accept-by-default on unknown classes).
+    fn arg_type_accepts_param(
+        &self,
+        param: &RetainedParamType,
+        arg_ty: TypeId,
+        interner: &Interner,
+    ) -> bool {
+        match interner.get(arg_ty) {
+            Type::Dynamic(_) | Type::Top | Type::Bottom => true,
+            Type::Union(members) => members
+                .iter()
+                .all(|&m| self.arg_type_accepts_param(param, m, interner)),
+            Type::Intersection(members) => members
+                .iter()
+                .any(|&m| self.arg_type_accepts_param(param, m, interner)),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.arg_type_accepts_param(param, *base, interner)
+            }
+            Type::Constant(scalar) => self
+                .index
+                .param_accepts_arg_class(param, folding::scalar_class(scalar)),
+            Type::Nominal { class, .. } => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))
+                .is_none_or(|name| self.index.param_accepts_arg_class(param, name)),
+            Type::Tuple(_) => self.index.param_accepts_arg_class(param, "Array"),
+            Type::HashShape(_, _) => self.index.param_accepts_arg_class(param, "Hash"),
+            Type::IntegerRange { .. } => {
+                self.index.param_accepts_arg_class(param, "Integer")
+            }
+            Type::FloatRange(_) => self.index.param_accepts_arg_class(param, "Float"),
+            // Singleton and other shape carriers stay accept-by-default, like
+            // `param_accepts_arg_class`'s conservative fallback.
+            _ => true,
+        }
+    }
+
+    /// Reference `AliasStrictNominals.strict_nominal_names_for`: the closed
+    /// nominal set a formal reduces to in the alias-resolved pass. `None` when
+    /// the shape is not a plain class, a known core alias, or an
+    /// Optional/Union of them.
+    fn retained_param_alias_strict_nominals(
+        param: &RetainedParamType,
+    ) -> Option<Vec<&'static str>> {
+        match param {
+            RetainedParamType::ClassInstance(name, _) => Some(vec![*name]),
+            RetainedParamType::Alias(name, _) => match name.strip_prefix("::").unwrap_or(name) {
+                "int" => Some(vec!["Integer"]),
+                "string" | "path" => Some(vec!["String"]),
+                "interned" => Some(vec!["Symbol", "String"]),
+                "io" => Some(vec!["IO"]),
+                "encoding" => Some(vec!["Encoding", "String"]),
+                "boolean" => Some(vec!["TrueClass", "FalseClass"]),
+                "range" => Some(vec!["Range"]),
+                _ => None,
+            },
+            RetainedParamType::Optional(inner) => {
+                Self::retained_param_alias_strict_nominals(inner)
+            }
+            RetainedParamType::Union(members) => {
+                let mut out = Vec::new();
+                for member in members {
+                    out.extend(Self::retained_param_alias_strict_nominals(member)?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn alias_param_accepts_arg_type(
+        &self,
+        param: &RetainedParamType,
+        arg_ty: TypeId,
+        interner: &Interner,
+    ) -> bool {
+        let Some(names) = Self::retained_param_alias_strict_nominals(param) else {
+            return false;
+        };
+        names.iter().any(|name| {
+            let nominal = RetainedParamType::ClassInstance(name, Vec::new());
+            self.arg_type_accepts_param(&nominal, arg_ty, interner)
+        })
+    }
+
+    /// Whether one overload engages the block-free call, matches its positional
+    /// arity, and accepts every engaged argument under the gradual acceptance
+    /// table.
+    fn overload_accepts_arg_types(
+        &self,
+        ov: &OverloadSignature,
+        arg_types: &[TypeId],
+        interner: &Interner,
+    ) -> bool {
+        let argc = arg_types.len();
+        if !Self::overload_engages_block_free(ov)
+            || !Self::overload_arity_matches_block_free(ov, argc)
+        {
+            return false;
+        }
+        Self::overload_engaged_params(ov, argc)
+            .iter()
+            .zip(arg_types.iter())
+            .all(|(param, &arg)| self.arg_type_accepts_param(param, arg, interner))
+    }
+
+    fn overload_strictly_typed(ov: &OverloadSignature, argc: usize) -> bool {
+        Self::overload_engaged_params(ov, argc)
+            .iter()
+            .all(|param| Self::retained_param_strict(param))
+    }
+
+    /// Port the reference `OverloadSelector` for a block-free call with plain
+    /// positional arguments (`OverloadSelector.select` / `select_candidates`
+    /// with `block_required: false`):
+    ///
+    /// 1. Pass 0 (`ProvenOverload`): with every argument a plain value, the
+    ///    first declared overload the arguments do not rule out wins when its
+    ///    every engaged parameter names its argument's own class and every
+    ///    earlier overload is proven disjoint.
+    /// 2. Pass 1 (strict): the first receiver-affinity-ordered overload whose
+    ///    engaged parameters are all strictly typed and accept the arguments.
+    ///    Skipped when any argument is imprecise (`Dynamic[top]` / a union
+    ///    holding one).
+    /// 3. Pass 1.5 (alias-resolved): the first overload whose every engaged
+    ///    parameter reduces to a closed nominal set accepting the arguments.
+    /// 4. Pass 2 (gradual): the first accepting overload, or every accepting
+    ///    overload when an argument is imprecise (the reference's #521 join).
+    /// 5. No-match fallback: the first overload that does not require a block
+    ///    in receiver-affinity order, else the first declared.
+    ///
+    /// Returns `None` only when the method declares no overloads at all.
+    fn select_block_free_overloads<'o>(
+        &self,
+        class_name: &str,
+        overloads: &'o [OverloadSignature],
+        arg_types: &[TypeId],
+        interner: &Interner,
+    ) -> Option<Vec<&'o OverloadSignature>> {
+        if overloads.is_empty() {
+            return None;
+        }
+        let argc = arg_types.len();
+        let imprecise = arg_types
+            .iter()
+            .any(|&ty| Self::arg_type_imprecise(ty, interner));
+        // The vendored `rbs_shims/enumerable.rbs` overlay adds an unreadable
+        // `(2)` overload beside the real one (`each_slice`); prefer the
+        // overloads whose engaged positional parameters are readable shapes,
+        // as `block_free_overload_return` does.
+        let readable = |ov: &OverloadSignature| {
+            Self::overload_engaged_params(ov, argc)
+                .iter()
+                .all(|param| !matches!(param, RetainedParamType::Other(_)))
+        };
+        let has_readable = overloads.iter().any(|ov| {
+            Self::overload_engages_block_free(ov)
+                && Self::overload_arity_matches_block_free(ov, argc)
+                && readable(ov)
+        });
+        let skip_unreadable = |ov: &OverloadSignature| {
+            has_readable
+                && Self::overload_engages_block_free(ov)
+                && Self::overload_arity_matches_block_free(ov, argc)
+                && !readable(ov)
+        };
+
+        // Pass 0 — proven overload, in declared order.
+        if !arg_types.is_empty()
+            && arg_types
+                .iter()
+                .all(|&ty| Self::arg_is_plain_value(ty, interner))
+        {
+            let mut arg_classes: Vec<String> = Vec::with_capacity(argc);
+            let mut classes_ok = true;
+            for &ty in arg_types {
+                let class = match interner.get(ty) {
+                    Type::Constant(scalar) => {
+                        Some(folding::scalar_class(scalar).to_string())
+                    }
+                    Type::Nominal { class, args } if args.is_empty() => self
+                        .index
+                        .class_name_for_id(*class)
+                        .or_else(|| self.source.class_name_for_id(*class))
+                        .map(str::to_string),
+                    _ => None,
+                };
+                match class {
+                    Some(class) => arg_classes.push(class),
+                    None => {
+                        classes_ok = false;
+                        break;
+                    }
+                }
+            }
+            if classes_ok
+                && let Some(index) = overloads.iter().position(|ov| {
+                    !skip_unreadable(ov)
+                        && self.overload_accepts_arg_types(ov, arg_types, interner)
+                })
+            {
+                let first = &overloads[index];
+                let named = Self::overload_engaged_params(first, argc)
+                    .iter()
+                    .zip(arg_classes.iter())
+                    .all(|(param, class)| Self::names_arg_class(param, class));
+                let strictly = Self::overload_strictly_typed(first, argc);
+                let uncontested = overloads[..index]
+                    .iter()
+                    .all(|ov| self.overload_proven_out(ov, &arg_classes));
+                if named && strictly && uncontested {
+                    return Some(vec![first]);
+                }
+            }
+        }
+
+        let ordered = self.receiver_affinity_order(overloads, class_name);
+
+        // Pass 1 — strict.
+        if !imprecise {
+            for ov in &ordered {
+                if !skip_unreadable(ov)
+                    && self.overload_accepts_arg_types(ov, arg_types, interner)
+                    && Self::overload_strictly_typed(ov, argc)
+                {
+                    return Some(vec![*ov]);
+                }
+            }
+            // Pass 1.5 — alias-resolved.
+            for ov in &ordered {
+                if skip_unreadable(ov)
+                    || !Self::overload_engages_block_free(ov)
+                    || !Self::overload_arity_matches_block_free(ov, argc)
+                {
+                    continue;
+                }
+                if Self::overload_engaged_params(ov, argc)
+                    .iter()
+                    .zip(arg_types.iter())
+                    .all(|(param, &arg)| {
+                        self.alias_param_accepts_arg_type(param, arg, interner)
+                    })
+                {
+                    return Some(vec![*ov]);
+                }
+            }
+        }
+
+        // Pass 2 — gradual. With an imprecise argument every match is a
+        // candidate (the reference joins their returns); otherwise the first
+        // match keeps the historical single-winner answer.
+        let mut matches = Vec::new();
+        for ov in &ordered {
+            if !skip_unreadable(ov)
+                && self.overload_accepts_arg_types(ov, arg_types, interner)
+            {
+                matches.push(*ov);
+                if !imprecise {
+                    break;
+                }
+            }
+        }
+        if !matches.is_empty() {
+            return Some(matches);
+        }
+        // `no_match_fallback`: the first overload that does not require a
+        // block (receiver-affinity order), else the first declared.
+        let fallback = ordered
+            .iter()
+            .find(|ov| !ov.block_required)
+            .or_else(|| ordered.first())?;
+        Some(vec![*fallback])
+    }
+
+    /// Translate the selected block-free overloads' returns and join them as
+    /// the reference `ReturnTranslation.join_candidate_returns` does: one
+    /// return as-is, differing returns wrapped in `Dynamic[union]`. Returns
+    /// `None` unless every selected return is an `Enumerator[...]` /
+    /// `Enumerator::Lazy[...]` carrier.
+    fn join_selected_enumerator_returns(
+        &self,
+        selected: &[&OverloadSignature],
+        class_name: &str,
+        recv_ty: TypeId,
+        method: &str,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let params: &[&'static str] =
+            self.index.class_type_param_names(class_name).unwrap_or(&[]);
+        let receiver_args = self.dispatch_receiver_args(interner, recv_ty);
+        let mut returns: Vec<TypeId> = Vec::new();
+        for ov in selected {
+            match &ov.return_type {
+                RetainedParamType::ClassInstance(name, _)
+                    if *name == "Enumerator" || *name == "Enumerator::Lazy" => {}
+                _ => return None,
+            }
+            let method_vars: Vec<(&'static str, RbsConstantShape)> = ov
+                .type_param_names
+                .iter()
+                .map(|name| (*name, RbsConstantShape::Unknown))
+                .collect();
+            let ty = self.translate_block_free_return(
+                &ov.return_type,
+                ov,
+                class_name,
+                recv_ty,
+                method,
+                params,
+                &receiver_args,
+                &method_vars,
+                interner,
+                0,
+            )?;
+            if !returns.contains(&ty) {
+                returns.push(ty);
+            }
+        }
+        if returns.is_empty() {
+            return None;
+        }
+        if returns.len() == 1 {
+            return Some(returns[0]);
+        }
+        let joined = rigor_types::Algebra::union(interner, &returns);
+        Some(interner.intern(Type::Dynamic(joined)))
+    }
+
     /// Reference `RbsDispatch` after the range-union fold exceeds
     /// `UNION_FOLD_OUTPUT_LIMIT`: each `Constant<Range>` member erases to the
     /// `Range` class with no receiver type arguments, so the method's declared
     /// return translates with an unbound `E` erased to `Dynamic[top]` (e.g.
     /// `to_s` -> `String`, `size` -> `Float | Integer | nil`, `begin`/`end` ->
-    /// `Dynamic[top]`). Only the block-free no-arg overload qualifies,
-    /// mirroring `block_free_enumerator_return`.
+    /// `Dynamic[top]`). The overload is chosen through the same selector as
+    /// `block_free_enumerator_return` (an arity-0 call), not by assuming a
+    /// unique block-free no-required-parameter overload.
     fn range_union_rbs_fallback(
         &self,
         method: &str,
         interner: &mut Interner,
     ) -> Option<TypeId> {
         let overloads = self.index.method_overloads("Range", method)?;
-        let mut block_free = overloads.iter().filter(|ov| {
-            !ov.block_required
-                && !ov.has_required_keywords
-                && !ov.has_trailing_positionals
-                && ov.required_positionals.is_empty()
-        });
-        let ov = block_free.next()?;
-        if block_free.next().is_some() {
+        let selected = self.select_block_free_overloads(
+            "Range",
+            &overloads,
+            &[],
+            interner,
+        )?;
+        let mut returns: Vec<TypeId> = Vec::new();
+        for ov in selected {
+            let ty = self.translate_retained_return(&ov.return_type, "Range", interner)?;
+            if !returns.contains(&ty) {
+                returns.push(ty);
+            }
+        }
+        if returns.is_empty() {
             return None;
         }
-        self.translate_retained_return(&ov.return_type, "Range", interner)
+        if returns.len() == 1 {
+            return Some(returns[0]);
+        }
+        let joined = rigor_types::Algebra::union(interner, &returns);
+        Some(interner.intern(Type::Dynamic(joined)))
     }
 
-    /// A block-free `Range` call whose unique matching overload returns an
-    /// `Enumerator[...]` (`select`/`find_all`/`filter`/`map`/`collect`/
-    /// `reject`/`each`/`each_with_index`): translate the retained return shape
-    /// as the reference's `RbsDispatch` does. An unbound type variable (`E`)
-    /// erases to `Dynamic[top]`; `self` resolves to the receiver's erased
-    /// class (`Range`); `Array[E]` becomes `Array[Dynamic[top]]`. Returns
-    /// `None` for every other receiver/method/return shape (rigor-rs#1259).
+    /// A block-free `Range` call that selects an `Enumerator[...]` return
+    /// overload (`select`/`find_all`/`filter`/`map`/`collect`/`reject`/`each`/
+    /// `each_with_index`/`step`/`%`/…): select the overloads through the
+    /// reference `OverloadSelector` passes over the call's argument types, then
+    /// translate the retained return shape as the reference's `RbsDispatch`
+    /// does. An unbound type variable (`E`) erases to `Dynamic[top]`; `self`
+    /// resolves to the receiver's widened type (`Range[Elem]` keeps its
+    /// argument); `Array[E]` becomes `Array[Dynamic[top]]`. Returns `None` for
+    /// every other receiver/method/return shape (rigor-rs#1259, #1534).
+    #[allow(clippy::too_many_arguments)]
     fn block_free_enumerator_return(
         &self,
         class_name: &str,
         method: &str,
+        recv_ty: TypeId,
+        ast: &LoweredAst,
+        args: &[NodeId],
         args_plain_positional: bool,
+        args_static_kwhash_tail: bool,
+        args_unknown_correspondence: bool,
+        env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
-        if class_name != "Range" || !args_plain_positional {
+        if class_name != "Range"
+            || !args_plain_positional
+            || args_static_kwhash_tail
+            || args_unknown_correspondence
+        {
             return None;
         }
         let overloads = self.index.method_overloads(class_name, method)?;
-        let mut block_free = overloads.iter().filter(|ov| {
-            !ov.block_required
-                && !ov.has_required_keywords
-                && !ov.has_trailing_positionals
-                && ov.required_positionals.is_empty()
-        });
-        let ov = block_free.next()?;
-        if block_free.next().is_some() {
+        if overloads.is_empty()
+            || overloads.iter().any(|ov| {
+                ov.return_override || ov.inferred_signature || ov.has_untyped_overload
+            })
+        {
             return None;
         }
-        match &ov.return_type {
-            RetainedParamType::ClassInstance(name, _)
-                if *name == "Enumerator" || *name == "Enumerator::Lazy" => {}
-            _ => return None,
-        }
-        self.translate_retained_return(&ov.return_type, class_name, interner)
+        let arg_types: Vec<TypeId> = args
+            .iter()
+            .map(|&arg| self.type_of(ast, arg, env, interner))
+            .collect();
+        let selected =
+            self.select_block_free_overloads(class_name, &overloads, &arg_types, interner)?;
+        self.join_selected_enumerator_returns(
+            &selected,
+            class_name,
+            recv_ty,
+            method,
+            interner,
+        )
     }
 
     /// Translate a retained RBS return type into a rigor-rs carrier for

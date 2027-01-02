@@ -1975,6 +1975,148 @@ fn range_constant_consumers_match_reference_1259() {
     }
 }
 
+/// rigor-rs#1534 — the v0.5.1 `Range#step` / `Range#%` overlay arms are
+/// selected through the reference `OverloadSelector` passes (strict/alias/
+/// gradual/fallback), not a unique-block-free-overload filter. The selected
+/// `Enumerator[...]` return translates with the receiver's class type
+/// arguments, and an `Enumerator[E, R]` receiver's `to_a` keeps its element.
+#[test]
+fn range_step_percent_enumerator_selection_matches_reference_1534() {
+    let index = CoreIndex::new();
+    let typer = Typer::new(&index);
+    let x_of = |src: &str, name: &str| {
+        let ast = lower_src(src.as_bytes());
+        let mut i = Interner::new();
+        let env = typer.build_toplevel_check_env(&ast, &mut i);
+        let ty = *env
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} unbound in {src}"));
+        rigor_types::describe_named(&i, ty, &|c| index.class_name_for_id(c).map(str::to_string))
+    };
+    for (src, want) in [
+        // Issue rows: explicit step, bare step, `%`, the `.to_a` chain, and
+        // the union-index read that consumes the structured Enumerator.
+        (
+            "x = (0..).step(2)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10).step",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10) % 0.5",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10).step(2).to_a",
+            "Array[Dynamic[top]]",
+        ),
+        (
+            "h = rand(2) == 0 ? [1] : [2]; x = h[(0..).step(2)]",
+            "1 | 2",
+        ),
+        (
+            "h = rand(2) == 0 ? [1] : [2]; x = h[(0..1).step(1)]",
+            "1 | 2",
+        ),
+        // Controls: nonzero/negative/float steps, `%`, string/float ranges,
+        // and an imprecise/union step argument all answer the same Enumerator.
+        (
+            "x = (0..).step(3)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (0..).step(-2)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (0..).step(0.5)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10).step(0.5)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10).step(nil)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10) % 2",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10) % \"a\"",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (\"a\"..\"e\").step",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (\"a\"..\"e\").step(\"a\")",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1.0..2.0).step(0.5)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "s = rand(2) == 0 ? 2 : 0.5; x = (1..10).step(s)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "s = rand(2) == 0 ? 2 : \"a\"; x = (1..10).step(s)",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        // Block-free Enumerator controls keep matching.
+        (
+            "x = (1..10).each",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..3).to_a",
+            "[1, 2, 3]",
+        ),
+        (
+            "x = (1..6).each_slice(2)",
+            "Enumerator[Array[Dynamic[top]], Range]",
+        ),
+        (
+            "x = (1..3).each_with_index",
+            "Enumerator[[Dynamic[top], Integer], Range]",
+        ),
+        (
+            "s = rand(2) == 0 ? 2 : 3; x = (1..6).each_slice(s)",
+            "Enumerator[Array[Dynamic[top]], Range]",
+        ),
+        (
+            "x = (1..10).step(2).map",
+            "Enumerator[Dynamic[top], Array[Dynamic[top]]]",
+        ),
+        (
+            "x = (1..10).step(2).each",
+            "Enumerator[Dynamic[top], Range]",
+        ),
+        (
+            "x = (1..10).step(2).each_slice(2)",
+            "Enumerator[Array[Dynamic[top]], Enumerator[Dynamic[top], Range]]",
+        ),
+        // Generic `Enumerator[E, R]` receiver type arguments on `.to_a`.
+        (
+            "x = [1, 2].each.to_a",
+            "Array[1 | 2]",
+        ),
+        (
+            "x = [1, 2].each_slice(2).to_a",
+            "Array[Array[1 | 2]]",
+        ),
+    ] {
+        assert_eq!(x_of(src, "x"), want, "{src}");
+    }
+}
+
 /// rigor-rs#1273 — `Array(v)` residual shapes and the range-union output cap:
 /// every `Array(v)` element type is `Array[E]` (never a one-element tuple),
 /// `Array[E]#first`/`#last` bind `E` (and `Array[E]` for the count form), and
