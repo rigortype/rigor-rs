@@ -111,6 +111,86 @@ fn constant_receiver_declines_under_a_multi_value_argument() {
     );
 }
 
+/// Issue #1520 (upstream #3959 / #3975): the `LiteralSend` rung asks the
+/// top-level-def rung for a literal `send` / `__send__` / `public_send`
+/// target, on an implicit or an explicit receiver, ahead of the dispatcher.
+#[test]
+fn literal_send_target_asks_toplevel_def_rung() {
+    let ty_of_last_call = |src: &[u8]| -> String {
+        let ast = lower(&parse(src));
+        let index = CoreIndex::new();
+        let source = SourceIndex::build(&ast, &index);
+        let typer = Typer::with_source(&index, &source);
+        let mut i = Interner::new();
+        let env = TypeEnv::new();
+        let call_id = ast
+            .iter()
+            .filter_map(|(id, n)| matches!(n, Node::Call { .. }).then_some(id))
+            .last()
+            .unwrap();
+        let ty = typer.type_of(&ast, call_id, &env, &mut i);
+        rigor_types::describe(&i, ty)
+    };
+    // Implicit self: all three send spellings reach the top-level def.
+    assert_eq!(
+        ty_of_last_call(b"def format(x) = 1\nsend(:format, \"x\")\n"),
+        "Constant[1]"
+    );
+    assert_eq!(
+        ty_of_last_call(b"def format(x) = 1\n__send__(:format, \"x\")\n"),
+        "Constant[1]"
+    );
+    assert_eq!(
+        ty_of_last_call(b"def format(x) = 1\npublic_send(:format, \"x\")\n"),
+        "Constant[1]"
+    );
+    // Explicit receiver: send / __send__ bind the top-level def; public_send
+    // cannot reach the private top-level def and stays out.
+    assert_eq!(
+        ty_of_last_call(b"def fmt(x) = 1\n\"s\".send(:fmt, 1)\n"),
+        "Constant[1]"
+    );
+    assert_eq!(
+        ty_of_last_call(b"def fmt(x) = 1\n\"s\".__send__(:fmt, 1)\n"),
+        "Constant[1]"
+    );
+    assert_eq!(
+        ty_of_last_call(b"def fmt(x) = 1\n\"s\".public_send(:fmt, 1)\n"),
+        "Dynamic[top]"
+    );
+    // Own `def send` on the receiver keeps precedence.
+    assert_eq!(
+        ty_of_last_call(b"class C\n  def send(x) = 1\nend\nC.new.send(:foo)\n"),
+        "Constant[1]"
+    );
+    // A bound top-level def shadows the dispatcher even when the literal
+    // tail does not fold (`return`), and a dynamic selector / block declines.
+    assert_eq!(
+        ty_of_last_call(b"def fmt(x)\n  return 1\nend\n\"s\".send(:fmt, 1)\n"),
+        "Dynamic[top]"
+    );
+    assert_eq!(
+        ty_of_last_call(b"def fmt(x) = 1\n\"s\".send(:fmt.to_s, 1)\n"),
+        "Dynamic[top]"
+    );
+    assert_eq!(
+        ty_of_last_call(b"def fmt(x) = 1\n\"s\".send(:fmt, 1) { }\n"),
+        "Dynamic[top]"
+    );
+    // The explicit receiver's own method answers ahead of the top-level def.
+    assert_eq!(
+        ty_of_last_call(b"def upcase\n  return 1\nend\n\"s\".send(:upcase)\n"),
+        "Constant[\"S\"]"
+    );
+    // A BasicObject descendant's MRO never reaches Object's private def.
+    assert_eq!(
+        ty_of_last_call(
+            b"def fmt(x) = 1\nclass B < BasicObject; end\nB.new.send(:fmt, 1)\n"
+        ),
+        "Dynamic[top]"
+    );
+}
+
 /// Issue #121 — a class-GUARDED parameter is refused by the untyped
 /// allow-list, but a NILABLE return still gives up the flat slot for it: the
 /// reference cannot fold a guarded parameter, so its join keeps the nil arm.

@@ -6111,6 +6111,24 @@ impl<'i> Typer<'i> {
                 }
             }
         }
+        // The reference `CallLadder::LiteralSend` rung sits above the
+        // top-level-def and dispatcher rungs of an implicit-self call:
+        // `send(:name, …)` / `__send__(:name, …)` / `public_send(:name, …)`
+        // with a literal selector types as the target, asking the
+        // top-level-def rung for it (#3959, #3975).
+        if !explicit_self && !has_block {
+            if let Some(site) = span {
+                if let Some(ty) = self.implicit_literal_send_target_type(
+                    ast,
+                    site,
+                    method,
+                    args,
+                    interner,
+                ) {
+                    return Some(ty);
+                }
+            }
+        }
         // A bare `e` resolves to the enclosing scope's own method — the
         // reference's implicit-self RBS/literal dispatch (rigor-rs#553,
         // rigor-rs#1311: positional arguments and blocks participate in the
