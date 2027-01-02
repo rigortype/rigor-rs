@@ -576,6 +576,14 @@ impl ReachIndex {
                 } if block_span.is_some() || !block_body.is_empty() => {
                     env_sensitive_starts.push(span.0);
                 }
+                // `Regexp.last_match` and `Regexp.last_match[key]` fold
+                // through the frame's `$~` binding and group slots
+                // (`RegexpFolding.fold_last_match` / `MatchDataFolding`), so
+                // their answer reads `env` even when the receiver is a bare
+                // `Regexp` constant.
+                Node::Call { span, method, .. } if method == "last_match" => {
+                    env_sensitive_starts.push(span.0);
+                }
                 _ => {}
             }
             match n {
