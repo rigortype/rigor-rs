@@ -1149,6 +1149,11 @@ impl CoreIndex {
         self.data.param_accepts_arg_class(t, arg_class)
     }
 
+    /// [`Self::param_accepts_arg_class`] over a retained constant shape.
+    pub fn shape_accepts_arg_class(&self, bound: &RbsConstantShape, arg_class: &str) -> bool {
+        self.data.shape_accepts_arg_class(bound, arg_class)
+    }
+
     /// The name-keyed twin of [`Self::param_accepts_arg_class`]'s class head
     /// (rigor-rs#812).
     pub fn param_name_accepts_arg_class(&self, param_name: &str, arg_class: &str) -> bool {
