@@ -201,7 +201,7 @@ pub(crate) fn own_names(ast: &LoweredAst, arm: &[NodeId]) -> HashSet<String> {
 
 /// The body a `case` clause's exit is read from: a `when` / `in` clause's
 /// statements (`in`'s lowered carrier holds the pattern first).
-pub(crate) fn clause_body<'a>(ast: &'a LoweredAst, arm: NodeId) -> &'a [NodeId] {
+pub(crate) fn clause_body(ast: &LoweredAst, arm: NodeId) -> &[NodeId] {
     match ast.get(arm) {
         Node::When { body, .. } => body.as_slice(),
         Node::BeginRescue { body, .. } => body.get(1..).unwrap_or(&[]),
