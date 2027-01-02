@@ -414,6 +414,19 @@ fn invocation_argument_nodes<'pr>(inv: &Invocation<'pr>) -> Option<Vec<PrismNode
     Some(args[offset..].iter().map(node_copy).collect())
 }
 
+/// The reflective spelling's method name and the arguments the target receives
+/// (`Source::ReflectiveCall.invocation` + `.argument_nodes`, with the
+/// reference's `NO_ARGUMENTS` fallback when a splat hides the offset), for the
+/// constant-edit census of `MixinConstantArguments`. `None` when `call` is no
+/// reflective invocation.
+pub(super) fn reflective_method_and_arguments<'pr>(
+    call: &ruby_prism::CallNode<'pr>,
+) -> Option<(Option<String>, Vec<PrismNode<'pr>>)> {
+    let inv = reflective_invocation(call)?;
+    let args = invocation_argument_nodes(&inv).unwrap_or_default();
+    Some((inv.method_name, args))
+}
+
 fn block_pass_invocation<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Invocation<'pr>> {
     let block = call.block()?;
     let ba = block.as_block_argument_node()?;

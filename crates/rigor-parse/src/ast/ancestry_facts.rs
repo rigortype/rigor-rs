@@ -58,7 +58,7 @@
 //!
 //! Everything here can only make a reader DECLINE; nothing here makes one fire.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ruby_prism::{self, Node as PrismNode, Visit};
 
@@ -148,6 +148,19 @@ pub struct WrittenMixin {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AncestryFacts {
     pub unpositioned: Vec<UnpositionedMixin>,
+    /// Upstream v0.5.1 (#3698, `MixinAccumulator::BOUND` side): the first
+    /// segments of the constant references a lexical `include` / `prepend`
+    /// argument was rewritten to by [`MixinConstantArguments`], per owner
+    /// candidate list. `ResolutionChain`'s cross-file guard declines an
+    /// owner's include side when the project declares a nested name with one
+    /// of these last segments (the reference's
+    /// `MixinConstantArguments.guard`, `scope_indexer.rb:6822-6824`).
+    pub bound_mixins: Vec<(Vec<String>, Vec<String>)>,
+    /// Upstream v0.5.1 (#3698): per DIRECT declaration node span, the flat
+    /// expanded names of its direct receiverless `include` / `prepend`
+    /// statements (the reference's `discovered_includes` for the declaration),
+    /// feeding the lowered override index's include table.
+    pub direct_mixin_includes: Vec<((usize, usize), Vec<String>)>,
     pub possible_methods: Vec<(String, String)>,
     pub contested_visibilities: Vec<(String, String)>,
     pub dirty_owners: Vec<String>,
@@ -1280,8 +1293,401 @@ struct Frame {
     opaque: bool,
 }
 
+/// Upstream v0.5.1 (#3582/#3583/#3698) — the reference's
+/// `MixinConstantArguments` (`mixin_constant_arguments.rb`): a lexical
+/// `include` / `prepend` argument that names a constant the call's own body
+/// bound earlier to a module reference (or, for a splat, to a frozen array
+/// literal of constant references) is rewritten to those references before
+/// the walk records the edge. Every condition below mirrors the reference's:
+/// the write is a plain `NAME = …` statement of the SAME body ahead of the
+/// call, the file writes `NAME` exactly once and passes it to no `const_set` /
+/// `remove_const`, the rvalue is a constant reference (or `[A, B].freeze` for
+/// `*NAME`), the reference is not `::`-rooted, and no enclosing declaration
+/// (or, at top level, statement between the write and the call) declares or
+/// writes the rvalue's first segment.
+struct MixinConstantArguments<'pr> {
+    program: PrismNode<'pr>,
+    census: Option<ConstantArgumentCensus>,
+    enclosing: Option<HashMap<(usize, usize), Vec<PrismNode<'pr>>>>,
+}
+
+#[derive(Default)]
+struct ConstantArgumentCensus {
+    writes: HashMap<String, usize>,
+    edited: HashSet<String>,
+    edited_any: bool,
+}
+
+impl<'pr> MixinConstantArguments<'pr> {
+    fn new(program: PrismNode<'pr>) -> Self {
+        Self {
+            program,
+            census: None,
+            enclosing: None,
+        }
+    }
+
+    /// `expand(call, arguments, body)` — `(Some(written), roots)` when any
+    /// argument was rewritten (`written` is the new argument list, which may
+    /// be empty for an empty frozen array), `(None, [])` when none was.
+    fn expand(
+        &mut self,
+        call: &PrismNode<'pr>,
+        arguments: &[PrismNode<'pr>],
+        body: Option<&PrismNode<'pr>>,
+    ) -> (Option<Vec<PrismNode<'pr>>>, Vec<String>) {
+        let Some(body) = body else {
+            return (None, Vec::new());
+        };
+        let Some(statements) = body.as_statements_node() else {
+            return (None, Vec::new());
+        };
+        let statements: Vec<PrismNode<'pr>> = statements.body().iter().collect();
+        let call_key = span_key(call);
+        let Some(index) = statements.iter().position(|s| span_key(s) == call_key) else {
+            return (None, Vec::new());
+        };
+        let earlier = &statements[..index];
+        let mut expanded: Vec<Option<Vec<PrismNode<'pr>>>> = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            expanded.push(self.references(argument, earlier, body));
+        }
+        if expanded.iter().all(Option::is_none) {
+            return (None, Vec::new());
+        }
+        let mut written: Vec<PrismNode<'pr>> = Vec::new();
+        for (references, argument) in expanded.iter().zip(arguments) {
+            match references {
+                Some(list) => written.extend(list.iter().map(node_copy)),
+                None => written.push(node_copy(argument)),
+            }
+        }
+        let mut roots: Vec<String> = Vec::new();
+        for reference in expanded.iter().flatten().flatten() {
+            let root = root_segment(reference).unwrap_or_default();
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        (Some(written), roots)
+    }
+
+    fn references(
+        &mut self,
+        argument: &PrismNode<'pr>,
+        earlier: &[PrismNode<'pr>],
+        body: &PrismNode<'pr>,
+    ) -> Option<Vec<PrismNode<'pr>>> {
+        if let Some(read) = argument.as_constant_read_node() {
+            let name = constant_string(read.name().as_slice());
+            return self.bound(&name, earlier, body, |rvalue| {
+                constant_reference(rvalue).then(|| vec![node_copy(rvalue)])
+            });
+        }
+        let splat = argument.as_splat_node()?;
+        let expression = splat.expression()?;
+        let read = expression.as_constant_read_node()?;
+        let name = constant_string(read.name().as_slice());
+        self.bound(&name, earlier, body, frozen_references)
+    }
+
+    /// `bound(name, earlier, body)` — the one write of `name` among `earlier`,
+    /// when the file writes `name` nowhere else and nothing between the write
+    /// and the include (or in an enclosing declaration) rebinds the rvalue's
+    /// first segment.
+    fn bound<F>(
+        &mut self,
+        name: &str,
+        earlier: &[PrismNode<'pr>],
+        body: &PrismNode<'pr>,
+        rvalue_answer: F,
+    ) -> Option<Vec<PrismNode<'pr>>>
+    where
+        F: FnOnce(&PrismNode<'pr>) -> Option<Vec<PrismNode<'pr>>>,
+    {
+        let position = earlier.iter().rposition(|statement| {
+            statement
+                .as_constant_write_node()
+                .is_some_and(|w| constant_string(w.name().as_slice()) == name)
+        })?;
+        {
+            let census = self.census();
+            if census.writes.get(name).copied().unwrap_or(0) != 1 {
+                return None;
+            }
+            if census.edited_any || census.edited.contains(name) {
+                return None;
+            }
+        }
+        let rvalue = earlier[position].as_constant_write_node()?.value();
+        let answer = rvalue_answer(&rvalue)?;
+        let mut roots: Vec<String> = Vec::with_capacity(answer.len());
+        for reference in &answer {
+            roots.push(root_segment(reference)?);
+        }
+        if self.redirected(&roots, body, &earlier[position + 1..]) {
+            return None;
+        }
+        Some(answer)
+    }
+
+    /// `redirected?(roots, body, between)`: a declaration enclosing the
+    /// include rebinds a root anywhere in its body, or — for a top-level
+    /// include no declaration encloses — a statement between the write and
+    /// the include does.
+    fn redirected(
+        &mut self,
+        roots: &[String],
+        body: &PrismNode<'pr>,
+        between: &[PrismNode<'pr>],
+    ) -> bool {
+        let declarations = self.enclosing(body);
+        if declarations.is_empty() {
+            return between.iter().any(|statement| rebinds(statement, roots));
+        }
+        declarations.iter().any(|declaration| {
+            let body = if let Some(c) = declaration.as_class_node() {
+                c.body()
+            } else {
+                declaration.as_module_node().and_then(|m| m.body())
+            };
+            body.is_some_and(|b| rebinds(&b, roots))
+        })
+    }
+
+    fn enclosing(&mut self, body: &PrismNode<'pr>) -> &[PrismNode<'pr>] {
+        if self.enclosing.is_none() {
+            let mut table: HashMap<(usize, usize), Vec<PrismNode<'pr>>> = HashMap::new();
+            let mut stack: Vec<PrismNode<'pr>> = Vec::new();
+            index_declarations(&self.program, &mut stack, &mut table);
+            self.enclosing = Some(table);
+        }
+        self.enclosing
+            .as_ref()
+            .and_then(|table| table.get(&span_key(body)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn census(&mut self) -> &ConstantArgumentCensus {
+        if self.census.is_none() {
+            let mut census = ConstantArgumentCensus::default();
+            scan_constant_argument_census(&self.program, &mut census);
+            self.census = Some(census);
+        }
+        self.census.as_ref().expect("census")
+    }
+}
+
+fn scan_constant_argument_census(node: &PrismNode<'_>, census: &mut ConstantArgumentCensus) {
+    if is_constant_write_node(node) {
+        if let Some(segment) = declared_segment(node) {
+            *census.writes.entry(segment).or_insert(0) += 1;
+        }
+    }
+    if let Some(call) = node.as_call_node() {
+        if let Some(arguments) = constant_edit_arguments(&call) {
+            match arguments.first().and_then(constant_edit_name_literal) {
+                Some(name) => {
+                    census.edited.insert(name);
+                }
+                None => census.edited_any = true,
+            }
+        }
+    }
+    for child in compact_children(node) {
+        scan_constant_argument_census(&child, census);
+    }
+}
+
+/// The arguments a `const_set` / `remove_const` call passes, its own or those
+/// of a reflective spelling naming it by a literal; `None` for any other call.
+fn constant_edit_arguments<'pr>(
+    call: &ruby_prism::CallNode<'pr>,
+) -> Option<Vec<PrismNode<'pr>>> {
+    let name = constant_string(call.name().as_slice());
+    if name == "const_set" || name == "remove_const" {
+        return Some(
+            call.arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default(),
+        );
+    }
+    let (method_name, arguments) = super::mixin_marks::reflective_method_and_arguments(call)?;
+    let method_name = method_name?;
+    (method_name == "const_set" || method_name == "remove_const").then_some(arguments)
+}
+
+fn constant_edit_name_literal(node: &PrismNode<'_>) -> Option<String> {
+    if let Some(s) = node.as_symbol_node() {
+        return Some(String::from_utf8_lossy(s.unescaped()).into_owned());
+    }
+    if let Some(s) = node.as_string_node() {
+        return Some(String::from_utf8_lossy(s.unescaped()).into_owned());
+    }
+    None
+}
+
+fn constant_reference(node: &PrismNode<'_>) -> bool {
+    (node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some())
+        && constant_path::qualified_name(node).is_some()
+}
+
+/// `frozen_references(rvalue)` — the elements of `[A, B].freeze` when every
+/// one is a constant reference (an empty one answers an empty list, which the
+/// walk reads as a call naming nothing).
+fn frozen_references<'pr>(rvalue: &PrismNode<'pr>) -> Option<Vec<PrismNode<'pr>>> {
+    let call = rvalue.as_call_node()?;
+    if constant_string(call.name().as_slice()) != "freeze" {
+        return None;
+    }
+    let array = call.receiver()?;
+    let array = array.as_array_node()?;
+    let elements: Vec<PrismNode<'pr>> = array.elements().iter().collect();
+    elements.iter().all(constant_reference).then_some(elements)
+}
+
+/// The first segment a reference is looked up by, or `None` for a `::`-rooted
+/// one (and for `self::` / dynamic bases), which the caller declines.
+fn root_segment(reference: &PrismNode<'_>) -> Option<String> {
+    if let Some(read) = reference.as_constant_read_node() {
+        return Some(constant_string(read.name().as_slice()));
+    }
+    let chain = ConstPathChain::collect(reference)?;
+    let base = chain.base?;
+    let read = base.as_constant_read_node()?;
+    Some(constant_string(read.name().as_slice()))
+}
+
+fn rebinds(node: &PrismNode<'_>, roots: &[String]) -> bool {
+    if binder(node) {
+        if let Some(segment) = declared_segment(node) {
+            if roots.iter().any(|root| root == &segment) {
+                return true;
+            }
+        }
+    }
+    compact_children(node).iter().any(|child| rebinds(child, roots))
+}
+
+fn binder(node: &PrismNode<'_>) -> bool {
+    is_constant_write_node(node)
+        || node.as_class_node().is_some()
+        || node.as_module_node().is_some()
+}
+
+fn is_constant_write_node(node: &PrismNode<'_>) -> bool {
+    node.as_constant_write_node().is_some()
+        || node.as_constant_or_write_node().is_some()
+        || node.as_constant_and_write_node().is_some()
+        || node.as_constant_operator_write_node().is_some()
+        || node.as_constant_target_node().is_some()
+        || node.as_constant_path_write_node().is_some()
+        || node.as_constant_path_or_write_node().is_some()
+        || node.as_constant_path_and_write_node().is_some()
+        || node.as_constant_path_operator_write_node().is_some()
+        || node.as_constant_path_target_node().is_some()
+}
+
+/// The last segment a write or a declaration binds (`declared_segment`).
+fn declared_segment(node: &PrismNode<'_>) -> Option<String> {
+    if let Some(c) = node.as_class_node() {
+        return node_last_segment(&c.constant_path());
+    }
+    if let Some(m) = node.as_module_node() {
+        return node_last_segment(&m.constant_path());
+    }
+    if let Some(w) = node.as_constant_write_node() {
+        return Some(constant_string(w.name().as_slice()));
+    }
+    if let Some(w) = node.as_constant_or_write_node() {
+        return Some(constant_string(w.name().as_slice()));
+    }
+    if let Some(w) = node.as_constant_and_write_node() {
+        return Some(constant_string(w.name().as_slice()));
+    }
+    if let Some(w) = node.as_constant_operator_write_node() {
+        return Some(constant_string(w.name().as_slice()));
+    }
+    if let Some(w) = node.as_constant_target_node() {
+        return Some(constant_string(w.name().as_slice()));
+    }
+    if let Some(w) = node.as_constant_path_write_node() {
+        return node_last_segment(&w.target().as_node());
+    }
+    if let Some(w) = node.as_constant_path_or_write_node() {
+        return node_last_segment(&w.target().as_node());
+    }
+    if let Some(w) = node.as_constant_path_and_write_node() {
+        return node_last_segment(&w.target().as_node());
+    }
+    if let Some(w) = node.as_constant_path_operator_write_node() {
+        return node_last_segment(&w.target().as_node());
+    }
+    if let Some(t) = node.as_constant_path_target_node() {
+        return t.name().map(|n| constant_string(n.as_slice()));
+    }
+    None
+}
+
+fn node_last_segment(node: &PrismNode<'_>) -> Option<String> {
+    if let Some(read) = node.as_constant_read_node() {
+        return Some(constant_string(read.name().as_slice()));
+    }
+    if let Some(path) = node.as_constant_path_node() {
+        return path.name().map(|n| constant_string(n.as_slice()));
+    }
+    if let Some(target) = node.as_constant_path_target_node() {
+        return target.name().map(|n| constant_string(n.as_slice()));
+    }
+    None
+}
+
+/// `enclosing(body)` — the class and module declarations whose body holds
+/// `body`, innermost last, built over the file once.
+fn index_declarations<'pr>(
+    node: &PrismNode<'pr>,
+    stack: &mut Vec<PrismNode<'pr>>,
+    table: &mut HashMap<(usize, usize), Vec<PrismNode<'pr>>>,
+) {
+    let is_declaration = node.as_class_node().is_some() || node.as_module_node().is_some();
+    if is_declaration {
+        stack.push(node_copy(node));
+        let body = if let Some(c) = node.as_class_node() {
+            c.body()
+        } else {
+            node.as_module_node().and_then(|m| m.body())
+        };
+        if let Some(body) = body {
+            table.insert(
+                span_key(&body),
+                stack.iter().map(node_copy).collect(),
+            );
+        }
+    }
+    for child in compact_children(node) {
+        index_declarations(&child, stack, table);
+    }
+    if is_declaration {
+        stack.pop();
+    }
+}
+
 struct Census<'pr> {
     out: AncestryFacts,
+    /// The file's program root, kept for [`MixinConstantArguments`]'s one
+    /// census / enclosing-declaration build.
+    program: PrismNode<'pr>,
+    /// `MixinAccumulator#statement_bodies` — `{call span => StatementsNode}`
+    /// for each direct-statement call of the program or a direct declaration
+    /// body, the body [`MixinConstantArguments#expand`] reads earlier
+    /// statements from.
+    statement_bodies: HashMap<(usize, usize), PrismNode<'pr>>,
+    /// Lazily built on the first direct mixin argument that needs expansion.
+    constant_arguments: Option<MixinConstantArguments<'pr>>,
+    /// Per enclosing DIRECT declaration node span, the expanded receiverless
+    /// include/prepend names collected for [`AncestryFacts::direct_mixin_includes`].
+    declaration_frames: Vec<((usize, usize), Vec<String>)>,
     /// The lexical class/module prefix (constant resolution only).
     prefix: Vec<String>,
     frames: Vec<Frame>,
@@ -1510,12 +1916,35 @@ impl<'pr> Census<'pr> {
         self.in_def == 0 && self.direct.contains(&span_key(n))
     }
 
-    fn mark_direct_body(&mut self, body: Option<&PrismNode<'_>>) {
-        if let Some(stmts) = body.and_then(|b| b.as_statements_node()) {
-            for s in stmts.body().iter() {
-                self.direct.insert(span_key(&s));
+    fn mark_direct_body(&mut self, body: Option<&PrismNode<'pr>>) {
+        let Some(body) = body else { return };
+        let Some(stmts) = body.as_statements_node() else { return };
+        let body_node = node_copy(body);
+        for s in stmts.body().iter() {
+            let key = span_key(&s);
+            self.direct.insert(key);
+            if s.as_call_node().is_some() {
+                self.statement_bodies.insert(key, node_copy(&body_node));
             }
         }
+    }
+
+    /// `MixinAccumulator#bound_arguments` — a direct statement call's
+    /// arguments with each constant its own body bound earlier rewritten to
+    /// its references, plus the first segments of the references written.
+    fn expand_mixin_arguments(
+        &mut self,
+        n: &PrismNode<'pr>,
+        args: &[PrismNode<'pr>],
+    ) -> (Option<Vec<PrismNode<'pr>>>, Vec<String>) {
+        let Some(body) = self.statement_bodies.get(&span_key(n)).map(node_copy) else {
+            return (None, Vec::new());
+        };
+        let program = node_copy(&self.program);
+        let helper = self
+            .constant_arguments
+            .get_or_insert_with(|| MixinConstantArguments::new(program));
+        helper.expand(n, args, Some(&body))
     }
 
     fn unpositioned(&mut self, owners: Vec<String>, side: MixinSide, names: Vec<String>) {
@@ -2098,8 +2527,19 @@ impl<'pr> Census<'pr> {
             self_base: if declines { None } else { Some(qualified.clone()) },
             opaque: false,
         });
+        let pushed_direct_frame = direct && body.is_some();
+        if pushed_direct_frame {
+            self.declaration_frames.push((span_key(n), Vec::new()));
+        }
         if let Some(b) = &body {
             self.visit(b);
+        }
+        if pushed_direct_frame {
+            if let Some((span, list)) = self.declaration_frames.pop() {
+                if !list.is_empty() {
+                    self.out.direct_mixin_includes.push((span, list));
+                }
+            }
         }
         self.frames.pop();
         self.unnameable = saved_unnameable;
@@ -2201,7 +2641,15 @@ impl<'pr> Census<'pr> {
             // nothing: `2.unknown_thing` still fires, and `helper`'s own
             // `unresolved-toplevel` is not excused by the include
             // (oracle-measured). No WILDCARD is pushed.
-            self.out.toplevel_includes.extend(names.iter().cloned());
+            let (expanded, _) = self.expand_mixin_arguments(n, &args);
+            let chosen: Vec<String> = match &expanded {
+                Some(active) => active
+                    .iter()
+                    .filter_map(constant_path::qualified_name_or_nil)
+                    .collect(),
+                None => names.clone(),
+            };
+            self.out.toplevel_includes.extend(chosen);
             return;
         }
         if lexical_self {
@@ -2212,6 +2660,7 @@ impl<'pr> Census<'pr> {
                 _ => MixinSide::Include,
             };
             let owner = self.self_owner();
+            let mut bound_roots: Vec<String> = Vec::new();
             // `self` as an argument names the owner itself. Upstream v0.4.8
             // `singleton_mixin_recorded?` + `record_extend_targets` (#2995):
             // a lexical-self call in ANY spelling records its constant
@@ -2249,6 +2698,24 @@ impl<'pr> Census<'pr> {
                 }
                 (names, complete)
             } else {
+                // Issues #3582/#3583/#3698 — a lexical `include` / `prepend`
+                // reads its constant arguments through the body's earlier
+                // constant writes (`MixinAccumulator#bound_arguments`).
+                let (expanded, roots) = self.expand_mixin_arguments(n, &args);
+                bound_roots = roots;
+                let active: &[PrismNode<'pr>] = match &expanded {
+                    Some(written) => written,
+                    None => &args,
+                };
+                if side == MixinSide::Include && self.is_direct(n) {
+                    if let Some((_, list)) = self.declaration_frames.last_mut() {
+                        list.extend(active.iter().filter_map(constant_path::qualified_name));
+                    }
+                }
+                let targets: Vec<Option<String>> =
+                    active.iter().map(constant_path::qualified_name_or_nil).collect();
+                let complete = !targets.is_empty() && targets.iter().all(Option::is_some);
+                let names: Vec<String> = targets.into_iter().flatten().collect();
                 (names, complete)
             };
             let Some(owner) = owner else { return };
@@ -2308,6 +2775,11 @@ impl<'pr> Census<'pr> {
                     });
                 }
                 self.unpositioned(owner.clone(), side, names);
+            }
+            if !bound_roots.is_empty() && side == MixinSide::Include {
+                // `MixinAccumulator#bind` — the first segments of the
+                // references written, for the cross-file guard.
+                self.out.bound_mixins.push((owner.clone(), bound_roots));
             }
             if !complete {
                 // `note(complete: false)` → `taint(unnamed: true)`: the
@@ -3467,10 +3939,16 @@ fn attr_envelope_names(name: &str, args: &[PrismNode<'_>]) -> Option<(bool, bool
 }
 
 impl<'pr> Visit<'pr> for Census<'pr> {    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
-        for s in node.statements().body().iter() {
-            self.direct.insert(span_key(&s));
+        let statements = node.statements();
+        let statements_node = statements.as_node();
+        for s in statements.body().iter() {
+            let key = span_key(&s);
+            self.direct.insert(key);
+            if s.as_call_node().is_some() {
+                self.statement_bodies.insert(key, node_copy(&statements_node));
+            }
         }
-        self.main_self = collect_main_self_calls(&node.statements().as_node());
+        self.main_self = collect_main_self_calls(&statements_node);
         ruby_prism::visit_program_node(self, node);
     }
 
@@ -5430,9 +5908,13 @@ fn literal_name(node: &PrismNode<'_>) -> Option<String> {
 }
 
 /// Collect the [`AncestryFacts`] of one file.
-pub(crate) fn collect_ancestry_facts(root: &PrismNode<'_>) -> AncestryFacts {
+pub(crate) fn collect_ancestry_facts<'pr>(root: &PrismNode<'pr>) -> AncestryFacts {
     let mut c = Census {
         out: AncestryFacts::default(),
+        program: node_copy(root),
+        statement_bodies: HashMap::new(),
+        constant_arguments: None,
+        declaration_frames: Vec::new(),
         prefix: Vec::new(),
         frames: vec![Frame {
             owner: None,
@@ -5529,6 +6011,164 @@ mod tests {
         ];
         for src in no {
             assert!(scan(src).is_empty(), "{}", String::from_utf8_lossy(src));
+        }
+    }
+
+    fn ancestry_of(src: &str) -> super::AncestryFacts {
+        let result = crate::parse(src.as_bytes());
+        super::collect_ancestry_facts(&result.node())
+    }
+
+    /// Upstream v0.5.1 #3698 — a lexical `include` / `prepend` argument bound
+    /// by a once-written constant of the same body expands to the references
+    /// it stands for; every other shape keeps the argument.
+    #[test]
+    fn mixin_constant_arguments_expand_through_a_once_written_constant() {
+        let facts = ancestry_of(
+            "module Helper; def help = 1; end\nclass Inc\n  HELPER = Helper\n  include HELPER\n  def m = help.upcase\nend\n",
+        );
+        assert_eq!(
+            facts.direct_mixins,
+            vec![("Inc".to_string(), false, vec!["Helper".to_string()])],
+            "bound={:?} unpos={:?} written={:?}",
+            facts.bound_mixins,
+            facts.unpositioned,
+            facts.written_mixins
+        );
+        assert_eq!(
+            facts.bound_mixins,
+            vec![(vec!["Inc".to_string()], vec!["Helper".to_string()])]
+        );
+
+        let facts = ancestry_of(
+            "module Loud; def shout = 1; end\nclass Inc\n  MODS = [Loud].freeze\n  include(*MODS)\n  def m = shout.upcase\nend\n",
+        );
+        assert_eq!(
+            facts.direct_mixins,
+            vec![("Inc".to_string(), false, vec!["Loud".to_string()])],
+            "G2 bound={:?} unpos={:?} written={:?}",
+            facts.bound_mixins,
+            facts.unpositioned,
+            facts.written_mixins
+        );
+
+        let facts = ancestry_of(
+            "module A2; def a = 1; end\nmodule B2; def b = 2; end\nclass Inc\n  MODS = [A2, B2].freeze\n  include(*MODS)\n  def m = a.upcase\nend\n",
+        );
+        assert_eq!(
+            facts.direct_mixins,
+            vec![(
+                "Inc".to_string(),
+                false,
+                vec!["A2".to_string(), "B2".to_string()]
+            )],
+            "G3 bound={:?} unpos={:?} written={:?}",
+            facts.bound_mixins,
+            facts.unpositioned,
+            facts.written_mixins
+        );
+        assert_eq!(
+            facts.bound_mixins,
+            vec![(
+                vec!["Inc".to_string()],
+                vec!["A2".to_string(), "B2".to_string()]
+            )]
+        );
+
+        let facts = ancestry_of(
+            "module Helper; def a = 1; end\nclass Inc\n  H = Helper\n  include(H)\n  def m = a.upcase\nend\n",
+        );
+        assert_eq!(
+            facts.direct_mixins,
+            vec![("Inc".to_string(), false, vec!["Helper".to_string()])],
+            "G4 bound={:?} unpos={:?} written={:?}",
+            facts.bound_mixins,
+            facts.unpositioned,
+            facts.written_mixins
+        );
+
+        // `self.include H` and `send(:include, H)` are the same lexical call.
+        for src in [
+            "module Helper; end\nclass Inc\n  H = Helper\n  self.include H\nend\n",
+            "module Helper; end\nclass Inc\n  H = Helper\n  send(:include, H)\nend\n",
+        ] {
+            let facts = ancestry_of(src);
+            assert_eq!(
+                facts.direct_mixins,
+                vec![("Inc".to_string(), false, vec!["Helper".to_string()])],
+                "{src}"
+            );
+        }
+    }
+
+    /// The reference's decline conditions: a constant not written once, a
+    /// non-frozen / non-literal splat, a `::`-rooted reference, an edited
+    /// constant, and an enclosing declaration rebinding the first segment
+    /// all keep the argument as written.
+    #[test]
+    fn mixin_constant_arguments_decline_every_other_shape() {
+        let declined: &[(&str, &str)] = &[
+            (
+                "double assigned",
+                "module Helper; end\nclass Inc\n  H = Helper\n  H = Helper\n  include H\nend\n",
+            ),
+            (
+                "non-frozen array",
+                "module Loud; end\nclass Inc\n  MODS = [Loud]\n  include(*MODS)\nend\n",
+            ),
+            (
+                "assigned after include",
+                "module Helper; end\nclass Inc\n  include H\n  H = Helper\nend\n",
+            ),
+            (
+                "non-constant rvalue",
+                "class Inc\n  H = 42\n  include H\nend\n",
+            ),
+            (
+                "rooted reference",
+                "module Helper; end\nclass Inc\n  H = ::Helper\n  include H\nend\n",
+            ),
+            (
+                "splat of a non-array",
+                "module Helper; end\nclass Inc\n  H = Helper\n  include(*H)\nend\n",
+            ),
+            (
+                "array with a non-constant element",
+                "module Loud; end\nclass Inc\n  MODS = [Loud, x].freeze\n  include(*MODS)\nend\n",
+            ),
+            (
+                "const_set of the name",
+                "module Helper; end\nclass Inc\n  H = Helper\n  const_set(:H, Object)\n  include H\nend\n",
+            ),
+            (
+                "reflective remove_const of the name",
+                "module Helper; end\nclass Inc\n  H = Helper\n  send(:remove_const, :H)\n  include H\nend\n",
+            ),
+            (
+                "computed const_set name",
+                "module Helper; end\nclass Inc\n  H = Helper\n  const_set(name, Object)\n  include H\nend\n",
+            ),
+            (
+                "enclosing declaration rebinds the first segment",
+                "module Helper; end\nclass Inc\n  class Helper; end\n  H = Helper\n  include H\nend\n",
+            ),
+            (
+                "outer enclosing declaration rebinds the first segment",
+                "module Helper; end\nmodule Outer\n  class Helper; end\n  class Inc\n    H = Helper\n    include H\n  end\nend\n",
+            ),
+            (
+                "or-write is not a plain write",
+                "module Helper; end\nclass Inc\n  H ||= Helper\n  include H\nend\n",
+            ),
+        ];
+        for (label, src) in declined {
+            let facts = ancestry_of(src);
+            let expanded = facts
+                .direct_mixins
+                .iter()
+                .any(|(_, _, names)| names.iter().any(|n| n == "Helper" || n == "Loud"));
+            assert!(!expanded, "{label} must not expand: {:?}", facts.direct_mixins);
+            assert!(facts.bound_mixins.is_empty(), "{label} must not bind");
         }
     }
 

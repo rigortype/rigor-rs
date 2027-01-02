@@ -3664,3 +3664,40 @@ fn k5_ladder_nested_string_under_rooted_header() {
         Some("Rooted::String")
     );
 }
+
+
+#[test]
+fn mixin_constant_arguments_expand_the_override_includes_table() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"module Helper; def help = 1; end\nclass Inc\n  HELPER = Helper\n  include HELPER\n  def m = help.upcase\nend\n",
+        &core,
+    );
+    assert_eq!(
+        idx.override_classes.get("Inc").unwrap().includes,
+        vec!["Helper".to_string()]
+    );
+    assert_eq!(idx.override_ancestor_names("Inc"), vec!["Helper".to_string()]);
+    assert!(!idx.unnamed_mixin_on_chain("Inc"));
+}
+
+#[test]
+fn mixin_constant_arguments_guard_declines_a_nested_first_segment() {
+    let core = CoreIndex::new();
+    let a = lower_src(
+        b"module Helper; def help = 1; end\nclass Inc\n  HELPER = Helper\n  include HELPER\n  def m = help.upcase\nend\n",
+    );
+    let top = lower_src(b"module Helper2; end\n");
+    let nested = lower_src(b"module Inc; class Helper; end; end\n");
+    let nested_write = lower_src(b"module Other; Helper = 1; end\n");
+
+    let ok = SourceIndex::build_project(&[&a, &top], &core);
+    assert!(!ok.unnamed_mixin_on_chain("Inc"));
+    assert_eq!(ok.override_ancestor_names("Inc"), vec!["Helper".to_string()]);
+
+    let guarded = SourceIndex::build_project(&[&a, &nested], &core);
+    assert!(guarded.unnamed_mixin_on_chain("Inc"));
+
+    let guarded_write = SourceIndex::build_project(&[&a, &nested_write], &core);
+    assert!(guarded_write.unnamed_mixin_on_chain("Inc"));
+}
