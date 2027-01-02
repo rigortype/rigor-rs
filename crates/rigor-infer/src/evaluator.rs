@@ -126,22 +126,6 @@ pub const ALIAS_FLOOR_SWITCH_DEFAULT: bool = true;
 /// the Scope evaluator's ordered bindings. Default ON per the slice contract.
 pub const SCOPE_BINDERS_SWITCH_DEFAULT: bool = true;
 
-/// Phase 2.9 (#1512) R1 pin-safe boundary: the v0.5.1
-/// `post_condition_entry` first-pass join (pre-loop scope joined with the
-/// continue edge into every pass of a `begin … end while/until`) emits
-/// v0.5.1-only rules at the pin (`4084-begin-while-first-pass-nope`,
-/// `4084-first-pass`). Default OFF at the pin: the continue edge alone is
-/// the body entry (the old loop-pass behavior), while the
-/// widening/retraction half lands.
-///
-/// Flipping this switch alone is NOT the exact v0.5.1 path: `single_pass`
-/// still enters a `begin … end while/until` first pass from `post_pred` (the
-/// v0.4.9 shape; v0.5.1 routes it through `loop_pass_entry`), and the gated
-/// branch keeps an extra `post_pred ⊔ (first ⊔ edge)` join on top of the
-/// reference's `first ⊔ edge`. The Phase 4 flip must also reroute
-/// `single_pass` and drop the extra `post_pred` join.
-pub const POST_CONDITION_ENTRY_PRECISION_DEFAULT: bool = false;
-
 /// F1 S12 (#1154): blocks, closures and def bodies on Scope. The evaluator
 /// enters a literal block under the reference's barrier/capture rules,
 /// writes captured locals back through [`body_fixpoint`] for a `:non_escaping`
@@ -3742,7 +3726,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
 
         if names.is_empty() {
             let sites = crate::loop_store_sites::scan(self.ast, body);
-            let mut fast = self.loop_content_writeback(
+            let fast = self.loop_content_writeback(
                 body,
                 base_scope,
                 Some(&post_pred),
@@ -3750,20 +3734,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 &sites.stores,
                 &HashMap::new(),
             );
-            if matches!(
-                kind,
-                LoopKind::While { begin_modifier: true }
-                    | LoopKind::Until { begin_modifier: true }
-            ) {
-                fast = self.widen_post_condition_exit(
-                    predicate,
-                    kind,
-                    &post_pred,
-                    &pre_loop,
-                    &content_mutated,
-                    &fast,
-                );
-            }
             return (
                 self.loop_value(node, predicate, kind, first_values),
                 self.loop_exit(node, predicate, body, kind, &post_pred, &fast),
@@ -3792,20 +3762,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             }
         ) {
             post_loop = self.join_break_scopes(&post_loop, &first_breaks, &names);
-        }
-        if matches!(
-            kind,
-            LoopKind::While { begin_modifier: true }
-                | LoopKind::Until { begin_modifier: true }
-        ) {
-            post_loop = self.widen_post_condition_exit(
-                predicate,
-                kind,
-                &post_pred,
-                &pre_loop,
-                &content_mutated,
-                &post_loop,
-            );
         }
         let endless_names: Vec<String> = names
             .iter()
@@ -3901,7 +3857,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 begin_modifier: true
             }
         );
-        let entry = if begin_modifier || jumps.redoes {
+        let entry = if jumps.redoes && !begin_modifier {
             post_pred.clone()
         } else {
             self.loop_pass_entry(
@@ -4198,7 +4154,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let edge = match kind {
             LoopKind::While { begin_modifier: true }
             | LoopKind::Until { begin_modifier: true } => {
-                self.post_condition_entry(post_pred, pre_loop, &edge, content_mutated)
+                self.post_condition_entry(pre_loop, &edge, content_mutated)
             }
             _ => edge,
         };
@@ -4212,73 +4168,22 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     }
 
     /// `post_condition_entry` (upstream #1497): a `begin … end while/until`
-    /// body enters on the continue edge joined with the pre-loop scope. At
-    /// the pin this is gated off (the continue edge alone is the body entry);
-    /// the gated branch is a WIDEN-ONLY join with the old post-predicate
-    /// entry and still keeps that extra `post_pred` join, so it is not the
-    /// exact v0.5.1 `first ⊔ edge` (the Phase 4 flip must also reroute
-    /// `single_pass` through `loop_pass_entry` and drop the extra join).
+    /// body enters on the first-iteration scope (the pre-loop scope with the
+    /// pass's content widening) joined with the predicate's continue edge.
     fn post_condition_entry(
         &mut self,
-        post_pred: &Scope,
         pre_loop: &Scope,
         edge: &Scope,
         content_mutated: &HashSet<String>,
     ) -> Scope {
-        if !POST_CONDITION_ENTRY_PRECISION_DEFAULT {
-            return edge.clone();
-        }
         let first = pre_loop.with_declined_locals(content_mutated.iter());
-        let reference_entry = first.join_with_nil_injection(edge, self.interner);
-        post_pred.join_with_nil_injection(&reference_entry, self.interner)
+        first.join_with_nil_injection(edge, self.interner)
     }
 
-    /// The pin-safe retraction half of `post_condition_entry`: widen a
-    /// post-condition loop's continuation by the pre-loop scope joined with
-    /// the predicate's continue edge. Widening the exit can only drop facts
-    /// (the body-entry precision half is gated by
-    /// [`POST_CONDITION_ENTRY_PRECISION_DEFAULT`]).
-    fn widen_post_condition_exit(
-        &mut self,
-        predicate: NodeId,
-        kind: LoopKind,
-        post_pred: &Scope,
-        pre_loop: &Scope,
-        content_mutated: &HashSet<String>,
-        post_loop: &Scope,
-    ) -> Scope {
-        let entry = post_pred.with_declined_locals(content_mutated.iter());
-        let edges = self.predicate_edges(predicate, &entry);
-        let edge = match kind {
-            LoopKind::While { .. } => edges.truthy,
-            LoopKind::Until { .. } => edges.falsey,
-            LoopKind::For => return post_loop.clone(),
-        };
-        let first = pre_loop.with_declined_locals(content_mutated.iter());
-        let reference_entry = first.join_with_nil_injection(&edge, self.interner);
-        let mut widened = post_loop.join_with_nil_injection(&reference_entry, self.interner);
-        // `loop_content_writeback` recovered the element types of locals the
-        // body content-mutated (`out << s`, `buf << "y"`); the exit widening
-        // must not re-floor them with the pre-loop/continue-edge binding or
-        // its declined placeholder.
-        for name in content_mutated {
-            if let Some(ty) = post_loop.local(name) {
-                widened = widened.with_mutated_local(name, ty);
-            }
-            if post_loop.local_declined(name) {
-                widened = widened.with_declined_local(name);
-            } else {
-                widened = widened.without_declined_local(name);
-            }
-        }
-        widened
-    }
-
-    /// `endless_loop_exit` (upstream #1458), pin-safe: the reference replaces
-    /// each name with the union of its break arms when the predicate cannot
-    /// be falsey. At the pin the continuation is joined with the break union
-    /// instead (wider, never narrower), so no pin-silent row starts firing;
-    /// the narrowing half is a Phase 4 flip obligation.
+    /// `endless_loop_exit` (upstream #1458): a loop whose predicate cannot be
+    /// falsey leaves only through a `break`, so each name the body rebinds is
+    /// the union of what its targeting break arms leave it with; an arm that
+    /// does not bind the name falls back to the current binding.
     fn endless_loop_exit(
         &mut self,
         node: NodeId,
@@ -4297,11 +4202,15 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             if self.untyped_type(current) {
                 continue;
             }
-            let mut joined = current;
-            for break_scope in breaks {
-                let arm = self
-                    .bound_type(break_scope, name)
-                    .unwrap_or(current);
+            let arms: Vec<TypeId> = breaks
+                .iter()
+                .map(|break_scope| self.bound_type(break_scope, name).unwrap_or(current))
+                .collect();
+            let Some((&first_arm, rest)) = arms.split_first() else {
+                continue;
+            };
+            let mut joined = first_arm;
+            for &arm in rest {
                 joined = combinator_union(self.interner, joined, arm);
             }
             acc = self.bind_capture(&acc, name, joined);
@@ -11945,12 +11854,12 @@ end
         let h = local_type(&evaluation, "h").expect("h bound");
         assert!(
             has_dynamic(&interner, h),
-            "the continue edge widens the post-condition exit (fixture 120:105 retraction)"
+            "the first-pass join widens the post-condition body and its exit (fixture 120:103/105 retraction)"
         );
     }
 
     #[test]
-    fn endless_loop_exit_stays_declined_at_the_pin() {
+    fn endless_loop_exit_narrows_to_the_break_arms() {
         for src in [
             "x = nil\nwhile true\n  x = \"s\"\n  break\nend\nx\n",
             "x = nil\nuntil false\n  x = \"s\"\n  break\nend\nx\n",
@@ -11959,8 +11868,55 @@ end
             let (interner, _ast, evaluation) = evaluate_source(src);
             let x = local_type(&evaluation, "x").expect("x bound");
             assert!(has_constant_str(&interner, x, "s"), "{src}");
-            assert!(has_nil(&interner, x), "the pin keeps the join (no break-only narrowing): {src}");
+            assert!(
+                !has_nil(&interner, x),
+                "an endless loop leaves only its break arms, not the pre-loop nil: {src}"
+            );
         }
+    }
+
+    #[test]
+    fn begin_end_while_top_level_first_pass_joins_pre_loop_with_continue_edge() {
+        let (interner, ast, evaluation) = evaluate_source(
+            "x = 1\nbegin\n  x.succ\n  x = nil\nend while x.nil?\n",
+        );
+        let body_scope = call_scope(&ast, &evaluation, "succ");
+        let body_x = body_scope.local("x").expect("x bound in the first pass");
+        assert!(has_constant_int(&interner, body_x, 1), "pre-loop value joins");
+        assert!(has_nil(&interner, body_x), "the continue edge contributes nil");
+
+        let (interner, ast, evaluation) = evaluate_source(
+            "x = 1\nbegin\n  x.upcase\n  x = \"s\"\nend while x.nil?\n",
+        );
+        let body_scope = call_scope(&ast, &evaluation, "upcase");
+        let body_x = body_scope.local("x").expect("x bound in the first pass");
+        assert!(
+            has_constant_int(&interner, body_x, 1),
+            "the first pass reads the pre-loop value: {:?}",
+            type_leaves(&interner, body_x)
+        );
+    }
+
+    #[test]
+    fn begin_end_while_method_body_first_pass_reads_the_joined_entry() {
+        let (interner, ast, evaluation) = evaluate_source(
+            "def h\n  x = 1\n  begin\n    x.succ\n    x = nil\n  end while x.nil?\nend\n",
+        );
+        let body_scope = call_scope(&ast, &evaluation, "succ");
+        let body_x = body_scope.local("x").expect("x bound in the method loop body");
+        assert!(has_constant_int(&interner, body_x, 1));
+        assert!(has_nil(&interner, body_x));
+
+        let (interner, ast, evaluation) = evaluate_source(
+            "def k(line)\n  begin\n    key = $1\n    key.upcase\n  end until line !~ /(a)/\nend\n",
+        );
+        let body_scope = call_scope(&ast, &evaluation, "upcase");
+        let key = body_scope.local("key").expect("key bound in the method loop body");
+        assert!(
+            has_dynamic(&interner, key),
+            "$1 stays Dynamic in the port, so the method-body k row remains a coverage gap: {:?}",
+            type_leaves(&interner, key)
+        );
     }
 
     #[test]

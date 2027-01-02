@@ -1249,6 +1249,21 @@ pub struct OverloadSignature {
     /// parameter that shadows a module/class parameter stays a raw variable
     /// (rigor-rs#1367).
     pub type_param_names: Vec<&'static str>,
+    /// The method type parameters whose occurrences RBS's layer/ancestor
+    /// substitution grew (rigor-rs#1517, upstream #4077): the overload
+    /// declares `name` for itself, but an ancestor's type argument substituted
+    /// into this overload's body also mentions it (`[T] (T) -> X` built as
+    /// `[T] (T) -> T` when `X` maps to the class's `T`). Such a name may stand
+    /// for either the method's own variable or the class parameter, so the
+    /// call-site translator maps it to `Dynamic[top]` instead of shadowing or
+    /// binding it. Empty for an unsubstituted overload.
+    pub captured_type_params: Vec<&'static str>,
+    /// `true` when this overload's BLOCK return type is a bare method type
+    /// parameter (or a `nil`/`false`-armed union/optional of one) declared by
+    /// the overload. The reference's `compose_block_type_vars` binds that
+    /// variable before `compose_arg_type_vars`, so a block call does not bind
+    /// the same method variable from its arguments (#1361 Round 1 finding 2).
+    pub block_return_method_var: bool,
     /// `true` when THIS overload carries core RBS's
     /// `%a{implicitly-returns-nil}` annotation. The return type is still the
     /// deliberate non-nil reading (`Array#first: () -> E`); the bit exists so
@@ -1556,9 +1571,20 @@ struct ClassEntry {
     /// names in `inner_context`, `environment.rb:608`). Read only by the
     /// qualified return-lookup path; the short `includes` list is unchanged.
     includes_written: Vec<(&'static str, Vec<&'static str>)>,
+    /// The type ARGUMENTS written on each `include`, parallel to
+    /// [`Self::includes_written`]. RBS substitutes a module's type parameters
+    /// with them in the methods the include contributes (`include M[T]`).
+    includes_args: Vec<Vec<RetainedParamType>>,
     /// The [`Self::prepends`] twin carrying the reference AS WRITTEN plus the
     /// INNER lexical context, exactly as `includes_written` does.
     prepends_written: Vec<(&'static str, Vec<&'static str>)>,
+    /// The type ARGUMENTS written on each `prepend`, parallel to
+    /// [`Self::prepends_written`].
+    prepends_args: Vec<Vec<RetainedParamType>>,
+    /// The type ARGUMENTS written on the `< Super` clause, if any. RBS
+    /// substitutes the superclass's type parameters with them in inherited
+    /// methods (`class Box < Base[Integer]`).
+    superclass_args: Vec<RetainedParamType>,
     /// A `module` declaration's SELF-TYPE constraints as WRITTEN
     /// (`module PPMethods : _PPMethodsRequired`, `module Kernel : BasicObject`),
     /// paired with the INNER lexical context — RBS's
@@ -2012,6 +2038,12 @@ pub struct CoreData {
     /// return/arity/overloads/etc., so an alias resolved through a module
     /// self-type that names an interface carries the original signature.
     interface_members: HashMap<&'static str, Arc<InterfaceMembers>>,
+    /// Issue #1522 (upstream #3597) — interface names whose EVERY ingested
+    /// declaration came from a project `signature_paths:` file (the reference
+    /// `Environment::ProjectAuthoredInterfaces`). Built, plugin, collection
+    /// and (declined) inline declarations are excluded. Read by
+    /// [`Self::project_authored_interface`].
+    project_authored_interfaces: HashSet<&'static str>,
     /// ADR-0042 Slice 1: the qualified-key registry — `"ERB::Util"` and
     /// `"CGI::Util"` are DISTINCT entries here, unlike `classes` where both
     /// collapse onto the shared short key `"Util"`. PURELY ADDITIVE: no
@@ -2704,6 +2736,7 @@ impl CoreData {
             constant_types,
             type_names,
             synthesized_type_names,
+            project_authored_interfaces,
         ) = builder.finish();
         // 4) Neutralise the classes whose definition the REFERENCE cannot build
         //    (see `UNBUILDABLE_DEFINITIONS`). Applied LAST, after project `sig/`
@@ -2819,6 +2852,7 @@ impl CoreData {
                 type_alias_params,
                 interface_method_names,
                 interface_members,
+                project_authored_interfaces,
                 qualified,
                 short_to_qualified,
                 object_constants,
@@ -5051,6 +5085,7 @@ impl CoreData {
                 receiver_type_args,
                 Some(ov),
                 arg_classes,
+                arg_shapes,
                 arg_binding_permitted,
             );
             let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
@@ -5126,6 +5161,7 @@ impl CoreData {
                     receiver_type_args,
                     Some(ov),
                     arg_classes,
+                    arg_shapes,
                     arg_binding_permitted,
                 );
                 let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
@@ -5206,6 +5242,7 @@ impl CoreData {
                 receiver_type_args,
                 Some(ov),
                 arg_classes,
+                arg_shapes,
                 arg_binding_permitted,
             );
             let evidence = self.shape_evidence(&ov.return_shape, &vars);
@@ -5268,6 +5305,7 @@ impl CoreData {
                 receiver_type_args,
                 Some(ov),
                 arg_classes,
+                arg_shapes,
                 arg_binding_permitted,
             );
             let this = if Self::shape_needs_exact_translation(&ov.return_shape) {
@@ -5335,6 +5373,7 @@ impl CoreData {
                 receiver_type_args,
                 Some(ov),
                 arg_classes,
+                arg_shapes,
                 arg_binding_permitted,
             );
             let evidence = self.shape_evidence(&ov.return_shape, &vars);
@@ -5417,15 +5456,17 @@ impl CoreData {
     }
 
     /// The type-variable bindings in scope for one overload: the receiver
-    /// class's declared type parameters zipped with its type arguments, plus
-    /// any method type parameter bound directly from a positional argument's
-    /// class (`[X] (X) -> ...` called with `nil`).
+    /// class's declared type parameters zipped with its type arguments, after
+    /// the reference's `receiver_variables_shadowed` (#4027), plus any method
+    /// type parameter bound directly from a positional argument's type
+    /// (`[X] (X) -> ...` called with `nil`).
     fn shape_type_vars(
         &self,
         class_name: &str,
         receiver_type_args: &[RbsConstantShape],
         overload: Option<&OverloadSignature>,
         arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
         arg_binding_permitted: bool,
     ) -> Vec<(&'static str, RbsConstantShape)> {
         let mut vars: Vec<(&'static str, RbsConstantShape)> = Vec::new();
@@ -5443,7 +5484,23 @@ impl CoreData {
                 vars.push((*name, arg.clone()));
             }
         }
-        let receiver_bound = vars.len();
+        // `receiver_variables_shadowed` (upstream #4077): a method type
+        // parameter spelled like a receiver class parameter shadows it. Its
+        // own name leaves the map so the argument/block positions can bind it
+        // (an unbound variable then translates to `Dynamic[top]`); a name the
+        // ancestor substitution captured reads `Dynamic[top]` and is not bound
+        // from an argument either. The class's other names stay.
+        if let Some(ov) = overload {
+            for name in &ov.type_param_names {
+                if let Some(pos) = vars.iter().position(|(n, _)| n == name) {
+                    if ov.captured_type_params.contains(name) {
+                        vars[pos].1 = RbsConstantShape::Unknown;
+                    } else {
+                        vars.remove(pos);
+                    }
+                }
+            }
+        }
         if !arg_binding_permitted {
             return vars;
         }
@@ -5452,15 +5509,21 @@ impl CoreData {
                 .required_positionals
                 .iter()
                 .chain(ov.optional_positionals.iter());
-            for (param, class) in params.zip(classes) {
+            for (idx, (param, class)) in params.zip(classes).enumerate() {
                 if let RetainedParamType::Variable(name) = param {
-                    if vars[..receiver_bound].iter().any(|(n, _)| *n == *name) {
+                    // Only the method's OWN declared type parameters bind from
+                    // arguments (the reference's `variable_param_name`); a
+                    // captured name is already pinned to `Dynamic[top]`.
+                    if !ov.type_param_names.contains(name)
+                        || ov.captured_type_params.contains(name)
+                    {
                         continue;
                     }
-                    let bound = Self::arg_class_shape(class);
-                    if let Some(entry) =
-                        vars[receiver_bound..].iter_mut().find(|(n, _)| *n == *name)
-                    {
+                    let bound = arg_shapes
+                        .and_then(|shapes| shapes.get(idx))
+                        .cloned()
+                        .unwrap_or_else(|| Self::arg_class_shape(class));
+                    if let Some(entry) = vars.iter_mut().find(|(n, _)| *n == *name) {
                         entry.1 = RbsConstantShape::union_of([entry.1.clone(), bound]);
                     } else {
                         vars.push((*name, bound));
@@ -6864,6 +6927,21 @@ impl CoreData {
                 return Some((target.owner, state.overloads, target.via_alias, true));
             }
         }
+        // A project-sig receiver reads its layer-substituted overloads too
+        // (`include M[T]`, `< Base[Integer]`); core chains keep the single
+        // stored slot.
+        if qualified
+            && (self.is_project_sig_class(receiver)
+                || self.is_qualified_project_sig_class(receiver))
+        {
+            if let InstanceStateOutcome::Found(state) =
+                self.resolve_instance_state(receiver, method)
+            {
+                if !state.overloads.is_empty() {
+                    return Some((target.owner, state.overloads, target.via_alias, false));
+                }
+            }
+        }
         let overloads = self.resolved_overloads(target)?.to_vec();
         Some((target.owner, overloads, target.via_alias, false))
     }
@@ -7764,7 +7842,7 @@ impl CoreData {
             return;
         }
         // Included modules in written order (later include wins).
-        for (w, ctx) in &entry.includes_written {
+        for (idx, (w, ctx)) in entry.includes_written.iter().enumerate() {
             if self.is_interface_include(w, ctx) {
                 continue;
             }
@@ -7783,7 +7861,16 @@ impl CoreData {
                 *ok = false;
                 return;
             }
-            self.push_define_instance_layers(m, &[], layers, stack, ok);
+            let args: Vec<RetainedParamType> = entry
+                .includes_args
+                .get(idx)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.substitute_vars(subst))
+                .collect();
+            let include_subst = Self::module_subst(mentry, &args);
+            self.push_define_instance_layers(m, &include_subst, layers, stack, ok);
             if !*ok {
                 stack.remove(key);
                 return;
@@ -7816,7 +7903,7 @@ impl CoreData {
         });
         // Prepended modules are imported after the own members (later prepend
         // wins; a prepended module sits ahead of the entry in RBS's MRO).
-        for (w, ctx) in &entry.prepends_written {
+        for (idx, (w, ctx)) in entry.prepends_written.iter().enumerate() {
             let Some(m) = self.resolve_written_ref(w, ctx) else {
                 stack.remove(key);
                 *ok = false;
@@ -7832,7 +7919,16 @@ impl CoreData {
                 *ok = false;
                 return;
             }
-            self.push_define_instance_layers(m, &[], layers, stack, ok);
+            let args: Vec<RetainedParamType> = entry
+                .prepends_args
+                .get(idx)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.substitute_vars(subst))
+                .collect();
+            let prepend_subst = Self::module_subst(mentry, &args);
+            self.push_define_instance_layers(m, &prepend_subst, layers, stack, ok);
             if !*ok {
                 stack.remove(key);
                 return;
@@ -7895,7 +7991,18 @@ impl CoreData {
                     *ok = false;
                     return;
                 }
-                self.push_instance_definition(s, &[], layers, stack, false, ok);
+                let args: Vec<RetainedParamType> = entry
+                    .superclass_args
+                    .iter()
+                    .cloned()
+                    .map(|a| a.substitute_vars(subst))
+                    .collect();
+                let sup_subst = self
+                    .qualified
+                    .get(s)
+                    .map(|se| Self::module_subst(se, &args))
+                    .unwrap_or_default();
+                self.push_instance_definition(s, &sup_subst, layers, stack, false, ok);
                 if !*ok {
                     stack.remove(key);
                     return;
@@ -8769,7 +8876,55 @@ impl CoreData {
             .iter()
             .map(|(name, bound)| (*name, bound.substitute_vars(&subst)))
             .collect();
+        // rigor-rs#1517 (upstream #4077): a method type parameter whose
+        // occurrence count grew under the ancestor substitution was captured
+        // from the class/module parameter it shares a name with. The counts
+        // compare the overload as declared with the substituted copy, exactly
+        // as `declared_overload` / `variable_count` do on the reference.
+        let mut captured = out.captured_type_params.clone();
+        for &name in &ov.type_param_names {
+            if Self::overload_variable_count(&out, name)
+                != Self::overload_variable_count(ov, name)
+                && !captured.contains(&name)
+            {
+                captured.push(name);
+            }
+        }
+        out.captured_type_params = captured;
         out
+    }
+
+    /// Occurrences of `name` in every retained type of one overload.
+    ///
+    /// The retained fields include `type_param_bounds`, which the reference's
+    /// `variable_count` (over `MethodType#each_type`) does not walk. Counting
+    /// them errs conservative — a bound rewritten to mention the name reads as
+    /// captured (`Dynamic[top]`), a coverage loss, never an FP.
+    fn overload_variable_count(ov: &OverloadSignature, name: &str) -> usize {
+        let mut count = 0;
+        for p in ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter())
+        {
+            count += retained_variable_count(p, name);
+        }
+        for (_, p) in ov
+            .required_keywords
+            .iter()
+            .chain(ov.optional_keywords.iter())
+        {
+            count += retained_variable_count(p, name);
+        }
+        if let Some(p) = &ov.rest_keyword {
+            count += retained_variable_count(p, name);
+        }
+        count += retained_variable_count(&ov.return_type, name);
+        count += const_shape_variable_count(&ov.return_shape, name);
+        for (_, bound) in &ov.type_param_bounds {
+            count += retained_variable_count(bound, name);
+        }
+        count
     }
 
     fn target_flat_return(
@@ -9202,6 +9357,19 @@ impl CoreData {
         let (_, complete) = self.qualified_ancestors(qname);
         if !complete {
             return None;
+        }
+        // Project-sig classes resolve through the chronological instance
+        // layers so an ancestor's type arguments substitute into the overloads
+        // it contributes (`include M[T]`, `< Base[Integer]`), recording the
+        // method type parameters that substitution captured (rigor-rs#1517).
+        if self.is_project_sig_class(qname) || self.is_qualified_project_sig_class(qname) {
+            if let InstanceStateOutcome::Found(state) =
+                self.resolve_instance_state(qname, method)
+            {
+                if !state.overloads.is_empty() {
+                    return Some(state.overloads);
+                }
+            }
         }
         let (&key, _) = self.qualified.get_key_value(qname)?;
         let target = self.resolve_method_on_key(MethodTable::Qualified, key, method)?;
@@ -11171,6 +11339,15 @@ impl CoreData {
             .map(|v| v.as_slice())
     }
 
+    /// Issue #1522 (upstream #3597) — whether `name` is a project-authored
+    /// interface: every declaration of it came from a file under the project's
+    /// configured `signature_paths:` (never a collection gem directory, a
+    /// bundled or plugin signature, or an inline RBS buffer the port declines).
+    pub fn project_authored_interface(&self, name: &str) -> bool {
+        self.project_authored_interfaces
+            .contains(name.strip_prefix("::").unwrap_or(name))
+    }
+
     // -- ATM shared-substrate acceptance walk (Slice 2) ------------------------
     //
     // The two argument-compatibility predicates the `call.argument-type-mismatch`
@@ -11309,6 +11486,13 @@ impl CoreData {
     ///   (the reference `else`).
     pub fn param_accepts_arg_class(&self, t: &RetainedParamType, arg_class: &str) -> bool {
         self.param_accepts_arg_class_depth(t, arg_class, 0)
+    }
+
+    /// [`Self::param_accepts_arg_class`] over a retained constant shape (the
+    /// receiver's class type-argument binding the overload selector substitutes
+    /// for a method type variable of the same name).
+    pub fn shape_accepts_arg_class(&self, bound: &RbsConstantShape, arg_class: &str) -> bool {
+        self.param_accepts_arg_class(&shape_to_retained(bound), arg_class)
     }
 
     /// The name-keyed twin of [`Self::param_accepts_arg_class`]'s
@@ -12759,13 +12943,16 @@ impl CoreData {
                     // (the qualified return-lookup path needs the real embedded
                     // RBS); empty keeps that path inert under the fallback.
                     superclass_written: None,
+                    superclass_args: Vec::new(),
                     // The stub records no member-level type references (the
                     // missing-type stub pass needs the real embedded RBS).
                     referenced_type_names: Vec::new(),
                     includes_written: Vec::new(),
+                    includes_args: Vec::new(),
                     // The stub models no `prepend` directives.
                     prepends: Vec::new(),
                     prepends_written: Vec::new(),
+                    prepends_args: Vec::new(),
                     // The stub declares no module self types.
                     self_types_written: Vec::new(),
                     member_ctxs: Vec::new(),
@@ -13022,6 +13209,7 @@ impl CoreData {
             type_alias_params: HashMap::new(),
             interface_method_names: HashMap::new(),
             interface_members: HashMap::new(),
+            project_authored_interfaces: HashSet::new(),
             // ADR-0042 Slice 1: the stub models no qualified registry either —
             // empty keeps the new accessors conservatively inert (never
             // falsely `true`), same as the other ATM-substrate maps above.
@@ -13266,6 +13454,7 @@ type BuiltData = (
     HashMap<&'static str, RbsConstantShape>,
     HashSet<&'static str>,
     HashSet<&'static str>,
+    HashSet<&'static str>,
 );
 
 /// The signature-bearing half of a flattened interface definition: the same
@@ -13458,6 +13647,13 @@ struct Builder {
     /// leaf keys, first write wins). Flattened over included interfaces by
     /// [`Self::finish`] into [`CoreData::interface_method_names`].
     interface_raw: HashMap<&'static str, RawInterface>,
+    /// Issue #1522 (upstream #3597) — the qualified names of interfaces with
+    /// at least one declaration from a project `signature_paths:` file, and
+    /// with at least one declaration from any other source (bundled, plugin,
+    /// collection). `finish` hands the difference to
+    /// [`CoreData::project_authored_interfaces`].
+    interface_project_declared: HashSet<&'static str>,
+    interface_non_project_declared: HashSet<&'static str>,
     /// ADR-0042 Slice 1: the NEW qualified-key registry, keyed by
     /// [`qualified_name`] instead of the short leaf. Populated ALONGSIDE
     /// `classes` (every class/module ingest writes to BOTH); PURELY ADDITIVE —
@@ -16359,6 +16555,11 @@ impl Builder {
             return;
         };
         let qual = qualified_name(enclosing, &i.name());
+        if self.conformance.current_is_project() {
+            self.interface_project_declared.insert(qual);
+        } else {
+            self.interface_non_project_declared.insert(qual);
+        }
         let child_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
@@ -16511,6 +16712,13 @@ impl Builder {
             superclass_written,
             ..Default::default()
         };
+        if let Some(sc) = c.super_class() {
+            entry.superclass_args = sc
+                .args()
+                .iter()
+                .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
+                .collect();
+        }
         entry.decl_type_params.push(c.type_params().iter().count());
         entry.type_param_required = Some(required_type_params(c.type_params()));
         entry.type_param_names = type_param_names(c.type_params());
@@ -16700,6 +16908,8 @@ impl Builder {
             has_block: false,
             type_param_bounds: Vec::new(),
             type_param_names: Vec::new(),
+            captured_type_params: Vec::new(),
+            block_return_method_var: false,
             return_form: return_form.clone(),
             return_shape: retained_return_shape.clone(),
             implicitly_returns_nil: false,
@@ -17261,7 +17471,13 @@ impl Builder {
                         }
                         let pair = (w, enclosing.to_vec());
                         if !entry.includes_written.contains(&pair) {
+                            let args: Vec<RetainedParamType> = inc
+                                .args()
+                                .iter()
+                                .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
+                                .collect();
                             entry.includes_written.push(pair);
+                            entry.includes_args.push(args);
                         }
                         if let Some(q) = qual {
                             let file = self.current_definition_file();
@@ -17313,7 +17529,13 @@ impl Builder {
                         }
                         let pair = (w, enclosing.to_vec());
                         if !entry.prepends_written.contains(&pair) {
+                            let args: Vec<RetainedParamType> = pre
+                                .args()
+                                .iter()
+                                .map(|arg| retained_param_type(&arg, code, ctx, enclosing, self))
+                                .collect();
                             entry.prepends_written.push(pair);
+                            entry.prepends_args.push(args);
                         }
                         if let Some(q) = qual {
                             let file = self.current_definition_file();
@@ -17723,17 +17945,29 @@ impl Builder {
             // slot (both come from the same `< X` clause), so the two stay
             // first-write-paired.
             slot.superclass_written = entry.superclass_written;
+            slot.superclass_args = entry.superclass_args;
         }
         // ADR-0042 Slice 5: written include refs and member contexts union
-        // across reopens, deduped (a reopen re-ingests the same pair).
-        for pair in entry.includes_written {
+        // across reopens, deduped (a reopen re-ingests the same pair). Their
+        // type arguments ride the same index.
+        for (pair, args) in entry
+            .includes_written
+            .into_iter()
+            .zip(entry.includes_args.into_iter().chain(std::iter::repeat_with(Vec::new)))
+        {
             if !slot.includes_written.contains(&pair) {
                 slot.includes_written.push(pair);
+                slot.includes_args.push(args);
             }
         }
-        for pair in entry.prepends_written {
+        for (pair, args) in entry
+            .prepends_written
+            .into_iter()
+            .zip(entry.prepends_args.into_iter().chain(std::iter::repeat_with(Vec::new)))
+        {
             if !slot.prepends_written.contains(&pair) {
                 slot.prepends_written.push(pair);
+                slot.prepends_args.push(args);
             }
         }
         for pair in entry.self_types_written {
@@ -18538,6 +18772,11 @@ impl Builder {
             .chain(self.class_alias_targets.keys().copied())
             .collect();
         let (interface_method_names, interface_members) = self.flattened_interface_data();
+        let project_authored_interfaces: HashSet<&'static str> = self
+            .interface_project_declared
+            .difference(&self.interface_non_project_declared)
+            .copied()
+            .collect();
         (
             self.classes,
             self.toplevel_classes,
@@ -18551,6 +18790,7 @@ impl Builder {
             self.constant_types,
             type_names,
             self.synthesized_type_names,
+            project_authored_interfaces,
         )
     }
 
@@ -20919,6 +21159,116 @@ fn overload_implicitly_returns_nil(
     })
 }
 
+/// Occurrences of the type variable `name` inside a retained parameter type.
+fn retained_variable_count(t: &RetainedParamType, name: &str) -> usize {
+    match t {
+        RetainedParamType::Variable(v) => usize::from(*v == name),
+        RetainedParamType::ClassInstance(_, args)
+        | RetainedParamType::Alias(_, args)
+        | RetainedParamType::Interface(_, args)
+        | RetainedParamType::Union(args)
+        | RetainedParamType::Intersection(args)
+        | RetainedParamType::Tuple(args) => args
+            .iter()
+            .map(|a| retained_variable_count(a, name))
+            .sum(),
+        RetainedParamType::Optional(inner) => retained_variable_count(inner, name),
+        RetainedParamType::Record(fields) => fields
+            .iter()
+            .map(|(_, ty, _)| retained_variable_count(ty, name))
+            .sum(),
+        RetainedParamType::Bool
+        | RetainedParamType::Singleton(_)
+        | RetainedParamType::Proc(_)
+        | RetainedParamType::Literal(_)
+        | RetainedParamType::Other(_) => 0,
+    }
+}
+
+/// Occurrences of the type variable `name` inside a retained constant shape.
+fn const_shape_variable_count(shape: &RbsConstantShape, name: &str) -> usize {
+    match shape {
+        RbsConstantShape::Variable(v) => usize::from(*v == name),
+        RbsConstantShape::ClassInstance(_, args)
+        | RbsConstantShape::Alias(_, args)
+        | RbsConstantShape::Union(args)
+        | RbsConstantShape::Intersection(args)
+        | RbsConstantShape::Tuple(args) => args
+            .iter()
+            .map(|a| const_shape_variable_count(a, name))
+            .sum(),
+        RbsConstantShape::Optional(inner) => const_shape_variable_count(inner, name),
+        RbsConstantShape::Record(fields) => fields
+            .iter()
+            .map(|(_, ty, _)| const_shape_variable_count(ty, name))
+            .sum(),
+        RbsConstantShape::ClassSingleton(_)
+        | RbsConstantShape::Literal(_)
+        | RbsConstantShape::Proc
+        | RbsConstantShape::Nil
+        | RbsConstantShape::Bool
+        | RbsConstantShape::SelfType
+        | RbsConstantShape::InstanceType
+        | RbsConstantShape::Top
+        | RbsConstantShape::Bot
+        | RbsConstantShape::Unknown => 0,
+    }
+}
+
+/// Whether `mt`'s block clause returns a bare method type parameter declared
+/// by the overload (or `nil`/`false`-armed union/optional of one) — the
+/// reference `method_type_block_return_variable` shape.
+fn block_returns_method_var(
+    mt: &ruby_rbs::node::MethodTypeNode,
+    method_params: &[&'static str],
+) -> bool {
+    let Some(block) = mt.block() else {
+        return false;
+    };
+    let Node::FunctionType(bf) = block.type_() else {
+        return false;
+    };
+    let var_name = match bf.return_type() {
+        Node::VariableType(v) => Some(v.name()),
+        Node::OptionalType(o) => match o.type_() {
+            Node::VariableType(v) => Some(v.name()),
+            _ => None,
+        },
+        Node::UnionType(u) => {
+            let mut found = None;
+            let mut saw_nil = false;
+            for member in u.types().iter() {
+                match member {
+                    Node::VariableType(v) => {
+                        if found.is_some() {
+                            return false;
+                        }
+                        found = Some(v.name());
+                    }
+                    Node::NilType(_) => saw_nil = true,
+                    Node::LiteralType(l) => {
+                        if !matches!(l.literal(), Node::Bool(b) if !b.value()) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            if saw_nil {
+                found
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    var_name.is_some_and(|name| {
+        method_params
+            .iter()
+            .any(|param| *param == intern(name.as_str()))
+    })
+}
+
 /// Retain the per-overload positional-parameter shapes of a method definition —
 /// the ATM substrate (Slice 1). Unlike [`method_signature`], which collapses all
 /// overloads into a single `(min, max)` arity envelope, this keeps every overload
@@ -21048,7 +21398,9 @@ fn method_overloads(
             block_required: mt.block().is_some_and(|b| b.required()),
             has_block: mt.block().is_some(),
             type_param_bounds: bounds,
+            block_return_method_var: block_returns_method_var(&mt, &method_params),
             type_param_names: method_params,
+            captured_type_params: Vec::new(),
             implicitly_returns_nil: overload_implicitly_returns_nil(&ov),
             return_type: retained_param_type(&ft.return_type(), code, ctx, enclosing, b),
             return_form: normalized_written_form(&ft.return_type(), code, out.len()),
@@ -21908,3 +22260,7 @@ mod collection_shape_stage2_tests;
 /// rigor-rs#286: RBS attribute members type their generated methods.
 #[cfg(test)]
 mod attr_member_type_tests;
+
+/// Issue #1522 (upstream #3597): per-interface declaration provenance.
+#[cfg(test)]
+mod project_authored_interface_tests;

@@ -74,6 +74,11 @@ pub fn analyze_with_source_and_folder(
         .with_lexical_scopes(&scopes)
         .with_file_key(ast.file_key());
     let env = ScopedEnv::build(&typer, ast, interner);
+    // The refinement declines (ADR-121 WD7, rigor-rs#446). Computed here
+    // because `call.argument-type-mismatch`'s interface rule asks
+    // `call.undefined-method`'s question of a synthetic call site and must
+    // apply the same post-pass declines (issue #1522).
+    let regions = refinement_regions(ast, source, index, &scopes);
     // ADR-0047 S14: the class-narrowing and collection-shape readers now use
     // the evaluator's Scope table directly; their transitional env walkers
     // are gone. The earlier nilable/always-truthy readers retain their dark
@@ -305,6 +310,7 @@ pub fn analyze_with_source_and_folder(
             &typer,
             interner,
             index,
+            &regions,
         ) {
             main_rows.push((call_span, 3, diag));
         }
@@ -596,7 +602,6 @@ pub fn analyze_with_source_and_folder(
     // `call.argument-type-mismatch`) decline where the receiver's own
     // lookup cannot be proven to answer first
     // (`RefinedDispatch::OwnMethod`).
-    let regions = refinement_regions(ast, source, index, &scopes);
     if !regions.is_empty() {
         out.retain(|d| !refinement_declined(index, source, &regions, d));
     }
@@ -700,7 +705,7 @@ fn call_rule_slot(rule_id: &str) -> u8 {
 
 /// The `Integer` methods the vendored prime signatures (`integer-extension.rbs`)
 /// declare, instance and singleton.
-const PRIME_INTEGER_METHODS: &[&str] =
+pub(crate) const PRIME_INTEGER_METHODS: &[&str] =
     &["prime?", "prime_division", "each_prime", "from_prime_division"];
 
 /// The rules the reference withholds where an unreadable refinement is in
@@ -719,7 +724,7 @@ const REFINEMENT_DECLINED_RULES: &[&str] = &[
 /// One refinement activation region — the four kinds
 /// `in_effect_refinements.rb` records, each carrying what the decline
 /// questions need of it.
-enum RefineRegion {
+pub(crate) enum RefineRegion {
     /// `opaque_in?` — an unreadable module is in effect: a `using` of a
     /// name neither the project nor core/stdlib declares, a `.refined`
     /// argument of the same kind, an expansion that met one, a `refine`
@@ -775,7 +780,7 @@ fn receiver_arms(d: &Diagnostic) -> Vec<(String, bool)> {
 
 /// Whether the refinement regions covering `d`'s site decline it — the
 /// `refined_method_in_effect?` / `refined_redefinition_in_effect?` reads.
-fn refinement_declined(
+pub(crate) fn refinement_declined(
     index: &CoreIndex,
     source: &rigor_infer::SourceIndex,
     regions: &[(usize, usize, RefineRegion)],

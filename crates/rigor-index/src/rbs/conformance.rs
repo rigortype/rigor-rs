@@ -593,6 +593,13 @@ impl ConformanceBuilder {
         }
     }
 
+    /// Issue #1522 (upstream #3597) — whether the source being ingested is a
+    /// file under a configured project `signature_paths:` directory (not a
+    /// collection gem, a bundled/plugin signature, or an inline buffer).
+    pub(super) fn current_is_project(&self) -> bool {
+        matches!(self.current, Some(Origin::Project(_)))
+    }
+
     /// Walk one parsed source's directives and declarations.
     pub(super) fn walk(&mut self, code: &str, directives: NodeList<'_>, decls: NodeList<'_>) {
         self.code.clear();

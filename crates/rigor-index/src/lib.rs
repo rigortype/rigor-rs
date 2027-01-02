@@ -361,6 +361,20 @@ impl CoreIndex {
         self.data.is_qualified_project_sig_class(qname)
     }
 
+    /// Issue #1522 (upstream #3597) — whether `name` is an RBS interface the
+    /// project's own `signature_paths:` files declare, with no bundled,
+    /// plugin or collection declaration. See
+    /// [`rbs::CoreData::project_authored_interface`].
+    pub fn project_authored_interface(&self, name: &str) -> bool {
+        self.data.project_authored_interface(name)
+    }
+
+    /// The flattened method names an RBS interface requires, or `None` when
+    /// unknown / unbuildable. Used by the interface-argument rule.
+    pub fn interface_methods(&self, name: &str) -> Option<&[&'static str]> {
+        self.data.interface_methods(name)
+    }
+
     /// upstream #2438 — `open_project_singleton?`'s member-less arm
     /// (`RbsLoader#memberless_project_class?`): every declaration of the
     /// qualified `qname` is the project's own `sig/` decl AND none declares
@@ -1147,6 +1161,11 @@ impl CoreIndex {
     /// first, so alias resolution never over-fires there).
     pub fn param_accepts_arg_class(&self, t: &RetainedParamType, arg_class: &str) -> bool {
         self.data.param_accepts_arg_class(t, arg_class)
+    }
+
+    /// [`Self::param_accepts_arg_class`] over a retained constant shape.
+    pub fn shape_accepts_arg_class(&self, bound: &RbsConstantShape, arg_class: &str) -> bool {
+        self.data.shape_accepts_arg_class(bound, arg_class)
     }
 
     /// The name-keyed twin of [`Self::param_accepts_arg_class`]'s class head
