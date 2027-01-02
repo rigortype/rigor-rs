@@ -11,12 +11,19 @@ interface _Closable
   def close: () -> void
 end
 
+interface _Sized
+  def size: () -> Integer
+end
+
 type closable = _Closable
 
 class Window
   def shut: (_Closable x) -> void
   def shut_opt: (_Closable? x) -> void
   def shut_union: (_Closable | String x) -> void
+  def shut_union_class_first: (String | _Closable x) -> void
+  def shut_union_project: (_Closable | _Sized x) -> void
+  def shut_opt_union: ((_Closable | _Sized)? x) -> void
   def shut_multi: (_Closable x) -> void
                 | (_Closable x, Integer n) -> void
   def shut_alias: (closable x) -> void
@@ -72,6 +79,22 @@ fn project_interface_parameter_fires_for_alone_optional_and_union() {
     assert_eq!(
         argument_mismatches("union", b"Window.new.shut_union(1)\n"),
         ["argument type mismatch at parameter `x' of `shut_union' on Window: expected _Closable | ::String, got 1"]
+    );
+}
+
+#[test]
+fn interface_labels_keep_the_leading_colons_after_the_first_union_member() {
+    assert_eq!(
+        argument_mismatches("union-class-first", b"Window.new.shut_union_class_first(1)\n"),
+        ["argument type mismatch at parameter `x' of `shut_union_class_first' on Window: expected String | ::_Closable, got 1"]
+    );
+    assert_eq!(
+        argument_mismatches("union-project", b"Window.new.shut_union_project(Object.new)\n"),
+        ["argument type mismatch at parameter `x' of `shut_union_project' on Window: expected _Closable | ::_Sized, got Object"]
+    );
+    assert_eq!(
+        argument_mismatches("opt-union", b"Window.new.shut_opt_union(Object.new)\n"),
+        ["argument type mismatch at parameter `x' of `shut_opt_union' on Window: expected (::_Closable | ::_Sized)?, got Object"]
     );
 }
 

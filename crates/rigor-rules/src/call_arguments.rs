@@ -328,11 +328,13 @@ fn render_tos_level(t: &RetainedParamType, level: usize) -> String {
                 )
             }
         }
-        // `Interface#to_s` prints the bare `_Name` (interfaces are never
-        // namespaced) with its args in brackets — `_Each[::Integer]`.
+        // `Interface#to_s` prints the absolute name `::_Name` with its args in
+        // brackets — `::_Each[::Integer]`; `render_retained_param` strips the
+        // one leading `::` of the whole label.
         RetainedParamType::Interface(name, args) => {
+            let name = format!("::{}", name.strip_prefix("::").unwrap_or(name));
             if args.is_empty() {
-                name.to_string()
+                name
             } else {
                 format!(
                     "{name}[{}]",
