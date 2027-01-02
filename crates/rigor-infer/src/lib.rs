@@ -192,6 +192,9 @@ mod meta_new_lift_tests;
 mod rbs_tuple_return_tests;
 
 #[cfg(test)]
+mod splat_arity_tests;
+
+#[cfg(test)]
 mod kernel_termination_tests;
 
 // ---------------------------------------------------------------------------
