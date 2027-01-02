@@ -502,6 +502,15 @@ pub enum Node {
         /// non-literal-empty double splat (`**kw`). The reference binds such a
         /// call without positional correspondence.
         args_unknown_correspondence: bool,
+        /// The array-literal operand of each `*splat` argument, as
+        /// `(argument_index, operand_node)`, when every argument is either a
+        /// plain positional expression or a splat whose operand is an array
+        /// literal or a parenthesised single-statement array literal (the
+        /// reference `SplatArity.tuple_operand`). Empty otherwise. The lowered
+        /// argument itself stays the untyped `Statements{Recovered}` carrier;
+        /// overload selection types the operand separately and spells the
+        /// splat out as its elements (`SplatArity.tuple_expansion`).
+        splat_operands: Vec<(usize, NodeId)>,
         /// `true` iff `args_plain_positional` AND the call carries no `&blk`
         /// block-pass — the same plain-positional test over all arguments
         /// (unlike `first_arg_nonplain`, which is first-only) plus Prism's

@@ -39,7 +39,7 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/dead.rs", 2),
     ("crates/rigor-infer/src/def_local_marks.rs", 2),
     ("crates/rigor-infer/src/evaluator.rs", 8),
-    ("crates/rigor-infer/src/expr_type.rs", 15),
+    ("crates/rigor-infer/src/expr_type.rs", 14),
     ("crates/rigor-infer/src/flow_eval.rs", 6),
     // RemoverHolderScan REFLECTIVE_CALLS and the then/yield_self
     // receiver-result arm (#3838/#3848 alias floor): the reference spells
@@ -810,7 +810,7 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 199, "the pinned ratchet total moved");
+    assert_eq!(total, 198, "the pinned ratchet total moved");
     assert_eq!(measured.len(), 45, "the pinned ratchet file count moved");
 }
 
