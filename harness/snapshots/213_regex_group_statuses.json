@@ -1,0 +1,243 @@
+{
+  "fixture": "harness/corpus/213_regex_group_statuses.rb",
+  "diagnostics": [
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 15,
+      "column": 5,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 33,
+      "column": 11,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 41,
+      "column": 11,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 51,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 81,
+      "column": 16,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 83,
+      "column": 8,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 84,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 85,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 86,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 87,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 88,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 89,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 92,
+      "column": 28,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 94,
+      "column": 14,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 95,
+      "column": 13,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 96,
+      "column": 13,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 99,
+      "column": 14,
+      "severity": "error",
+      "message": "possible nil receiver: `[]' is undefined on NilClass"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 20,
+      "column": 5,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 24,
+      "column": 9,
+      "severity": "error",
+      "message": "undefined method `upcase' for nil"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 31,
+      "column": 10,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 35,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 37,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 39,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 43,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 55,
+      "column": 9,
+      "severity": "error",
+      "message": "undefined method `nope' for nil"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 59,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 71,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 72,
+      "column": 8,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 74,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 86,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 87,
+      "column": 11,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 88,
+      "column": 12,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 95,
+      "column": 18,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 108,
+      "column": 24,
+      "severity": "error",
+      "message": "undefined method `nope' for String"
+    }
+  ]
+}

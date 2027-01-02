@@ -1112,6 +1112,23 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                 self.defer(node, DeferredKind::WriteProvenance);
                 let (rhs, post_rhs) = self.evaluate(value, scope);
                 let mut next = post_rhs.with_local(&name, rhs);
+                // `eval_local_write`'s `with_match_group_facts`
+                // (statement_evaluator.rb:1441): `m = str.match(re)` carries
+                // the pattern's group facts on the binding.
+                let match_env = post_rhs.type_env();
+                if let Some((source, extended)) = self.typer.match_call_pattern_node(
+                    self.ast,
+                    value,
+                    &match_env,
+                    self.interner,
+                ) {
+                    if let Some(analysis) = crate::regex_groups::analyze(&source, extended) {
+                        let facts = crate::match_facts::fact_strings(&analysis);
+                        if !facts.is_empty() {
+                            next = next.with_match_facts(&name, &facts, rhs);
+                        }
+                    }
+                }
                 let optimistic = crate::optimistic_origin::resolve(
                     self.ast,
                     value,

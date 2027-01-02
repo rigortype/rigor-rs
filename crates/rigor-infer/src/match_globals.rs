@@ -207,12 +207,7 @@ impl<'i> Typer<'i> {
         let pattern = match (ast.get(*recv), ast.get(*arg)) {
             (Node::RegexpLit { .. }, Node::RegexpLit { .. }) => return None,
             (Node::RegexpLit { source, extended, .. }, _)
-            | (_, Node::RegexpLit { source, extended, .. }) => {
-                if *extended {
-                    return None;
-                }
-                source
-            }
+            | (_, Node::RegexpLit { source, extended, .. }) => (source, *extended),
             _ => return None,
         };
         // `match_receiver_edges`: a regexp receiver keeps both edges; any
@@ -225,7 +220,7 @@ impl<'i> Typer<'i> {
                 return None;
             }
         }
-        Some((match_is_truthy, unconditional_capture_groups(pattern)))
+        Some((match_is_truthy, required_groups(pattern.0, pattern.1)))
     }
 
     /// Every member of `ty` is a String, a Symbol, nil, or untyped.
@@ -343,141 +338,18 @@ fn unwrap_parens(ast: &LoweredAst, mut id: NodeId) -> NodeId {
     id
 }
 
-/// `Narrowing#unconditional_capture_groups`: the 1-based indices of the
-/// capture groups present on every successful match of `source` — no
-/// optional quantifier (`?`, `*`, `{0…}`) on the group or an ancestor, and
-/// not inside an alternation branch. Once the pattern has a named group only
-/// named groups capture. A char scan, ported as the reference writes it.
+/// `RegexGroups.required_indices`: the 1-based indices of the capture groups
+/// present on every successful match of `source`.
 pub(crate) fn unconditional_capture_groups(source: &str) -> BTreeSet<i64> {
-    let src: Vec<char> = source.chars().collect();
-    let named = named_groups(&src);
-    let mut unconditional: BTreeSet<i64> = BTreeSet::new();
-    // One frame per open group, plus a virtual root:
-    // (group index, descendant indices, alternated).
-    let mut stack: Vec<(Option<i64>, Vec<i64>, bool)> = vec![(None, Vec::new(), false)];
-    let mut group_index = 0;
-    each_structural_char(&src, |pos, chr| match chr {
-        '(' => {
-            let mut idx = None;
-            if capturing_group(&src, pos, named) {
-                group_index += 1;
-                idx = Some(group_index);
-                unconditional.insert(group_index);
-            }
-            stack.push((idx, Vec::new(), false));
-        }
-        ')' => {
-            let optional = next_quantifier_optional(&src, pos + 1);
-            let frame = stack.pop();
-            finalize_frame(&mut unconditional, &mut stack, frame, optional);
-        }
-        '|' => {
-            if let Some(top) = stack.last_mut() {
-                top.2 = true;
-            }
-        }
-        _ => {}
-    });
-    let root = stack.pop();
-    finalize_frame(&mut unconditional, &mut stack, root, false);
-    unconditional
+    required_groups(source, false)
 }
 
-fn finalize_frame(
-    unconditional: &mut BTreeSet<i64>,
-    stack: &mut [(Option<i64>, Vec<i64>, bool)],
-    frame: Option<(Option<i64>, Vec<i64>, bool)>,
-    optional: bool,
-) {
-    let Some((idx, descendants, alternated)) = frame else { return };
-    let mut subtree = descendants.clone();
-    subtree.extend(idx);
-    if optional {
-        for i in &subtree {
-            unconditional.remove(i);
-        }
-    }
-    if alternated {
-        for i in &descendants {
-            unconditional.remove(i);
-        }
-    }
-    if let Some(parent) = stack.last_mut() {
-        parent.1.extend(subtree);
-    }
-}
-
-/// Each position outside a backslash escape and a character class.
-fn each_structural_char(src: &[char], mut f: impl FnMut(usize, char)) {
-    let mut pos = 0;
-    while pos < src.len() {
-        let chr = src[pos];
-        if chr == '\\' {
-            pos += 2;
-            continue;
-        }
-        if chr == '[' {
-            pos = skip_char_class(src, pos) + 1;
-            continue;
-        }
-        f(pos, chr);
-        pos += 1;
-    }
-}
-
-fn named_groups(src: &[char]) -> bool {
-    let mut found = false;
-    each_structural_char(src, |pos, chr| {
-        if chr == '(' && named_group(src, pos) {
-            found = true;
-        }
-    });
-    found
-}
-
-fn next_quantifier_optional(src: &[char], pos: usize) -> bool {
-    match src.get(pos) {
-        Some('?' | '*') => true,
-        Some('{') => src.get(pos + 1) == Some(&'0'),
-        _ => false,
-    }
-}
-
-fn capturing_group(src: &[char], pos: usize, named: bool) -> bool {
-    if src.get(pos + 1) != Some(&'?') {
-        return !named;
-    }
-    named_group(src, pos)
-}
-
-/// `(?<name>…)` / `(?'name'…)`; not lookbehind `(?<=…)` / `(?<!…)`.
-fn named_group(src: &[char], pos: usize) -> bool {
-    if src.get(pos + 1) != Some(&'?') {
-        return false;
-    }
-    if src.get(pos + 2) == Some(&'\'') {
-        return true;
-    }
-    src.get(pos + 2) == Some(&'<')
-        && src.get(pos + 3) != Some(&'=')
-        && src.get(pos + 3) != Some(&'!')
-}
-
-fn skip_char_class(src: &[char], start: usize) -> usize {
-    let mut pos = start + 1;
-    if src.get(pos) == Some(&'^') {
-        pos += 1;
-    }
-    if src.get(pos) == Some(&']') {
-        pos += 1;
-    }
-    while pos < src.len() {
-        if src[pos] == ']' {
-            return pos;
-        }
-        pos += if src[pos] == '\\' { 2 } else { 1 };
-    }
-    pos
+pub(crate) fn required_groups(source: &str, extended: bool) -> BTreeSet<i64> {
+    let analysis = crate::regex_groups::analyze(source, extended);
+    crate::regex_groups::required_indices(analysis.as_ref())
+        .into_iter()
+        .map(|index| index as i64)
+        .collect()
 }
 
 #[cfg(test)]
@@ -488,7 +360,7 @@ mod tests {
         v.iter().copied().collect()
     }
 
-    /// The reference's `unconditional_capture_groups` on its documented
+    /// The reference's `RegexGroups` required indices on its documented
     /// shapes: optional quantifiers, alternation, non-capturing and
     /// lookaround groups, character classes and named-group numbering.
     #[test]

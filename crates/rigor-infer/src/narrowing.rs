@@ -462,24 +462,26 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     /// failed before it, the entry where none ran, and the unknown-match
     /// edges of a condition that may be or run a Regexp.
     fn apply_when_regex_globals(&mut self, conditions: &[NodeId], scope: &Scope) -> Scope {
-        let regexes: Vec<String> = conditions
+        let regexes: Vec<(String, bool)> = conditions
             .iter()
-            .filter_map(|&condition| self.regexp_literal_source(condition))
+            .filter_map(|&condition| self.regexp_literal_pattern(condition))
             .collect();
         if regexes.is_empty() {
             return scope.clone();
         }
-        let unconditional = if let [only] = regexes.as_slice() {
-            crate::match_globals::unconditional_capture_groups(only)
+        let analysis = if let [(source, extended)] = regexes.as_slice() {
+            crate::regex_groups::analyze(source, *extended)
         } else {
-            std::collections::BTreeSet::new()
+            None
         };
-        let (truthy, falsey) = self.regex_match_predicate_scopes(scope, &unconditional);
+        let unconditional = crate::regex_groups::required_indices(analysis.as_ref());
+        let (truthy, falsey) =
+            self.regex_match_predicate_scopes(scope, &unconditional, analysis.as_ref());
         if regexes.len() == conditions.len() {
             return truthy;
         }
         let empty = std::collections::BTreeSet::new();
-        let (empty_truthy, empty_falsey) = self.regex_match_predicate_scopes(scope, &empty);
+        let (empty_truthy, empty_falsey) = self.regex_match_predicate_scopes(scope, &empty, None);
         let mut failed = scope.clone();
         let mut paths: Vec<Scope> = Vec::with_capacity(conditions.len());
         for &condition in conditions {
@@ -524,10 +526,10 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         }
     }
 
-    /// The pattern source of a regexp literal condition.
-    fn regexp_literal_source(&self, condition: NodeId) -> Option<String> {
+    /// The pattern source and extended flag of a regexp literal condition.
+    fn regexp_literal_pattern(&self, condition: NodeId) -> Option<(String, bool)> {
         match self.ast.get(condition) {
-            Node::RegexpLit { source, .. } => Some(source.clone()),
+            Node::RegexpLit { source, extended, .. } => Some((source.clone(), *extended)),
             _ => None,
         }
     }
@@ -690,7 +692,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
                 kind: StatementsKind::Recovered,
                 ..
             } if crate::match_rebinding::match_write_call(self.ast, node).is_some() => {
-                self.analyse_match_write(span, scope)
+                self.analyse_match_write(node, span, scope)
             }
             Node::Logical {
                 left,
@@ -921,8 +923,10 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         args: &[NodeId],
         scope: &Scope,
     ) -> Option<(Scope, Scope)> {
-        let unconditional = self.regex_match_groups(node, receiver, args)?;
-        let (match_edge, no_match) = self.regex_match_predicate_scopes(scope, &unconditional);
+        let analysis = self.regex_match_groups(node, receiver, args)?;
+        let required = crate::regex_groups::required_indices(analysis.as_ref());
+        let (match_edge, no_match) =
+            self.regex_match_predicate_scopes(scope, &required, analysis.as_ref());
         let forgotten = scope.forget_match_globals();
         match self.match_receiver_gate(node, receiver, scope) {
             MatchEdges::Both => Some((match_edge, no_match)),
@@ -936,29 +940,24 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     /// literal patterns only — the reference's `Constant[Regexp]` operand
     /// pin (`regex_operand_from_constant`, narrowing.rb:2031) has no lowered
     /// equivalent, so a constant operand declines the edge (coverage only,
-    /// never an invention). `//x` declines: a comment may hold a literal
-    /// `(` the char-scan would miscount.
+    /// never an invention). `//x` is read through `RegexGroups::analyze`,
+    /// which drops extended-mode whitespace and comments.
     fn regex_match_groups(
         &self,
         _node: NodeId,
         receiver: NodeId,
         args: &[NodeId],
-    ) -> Option<std::collections::BTreeSet<i64>> {
+    ) -> Option<Option<crate::regex_groups::Analysis>> {
         let [arg] = args else {
             return None;
         };
-        let pattern = match (self.ast.get(receiver), self.ast.get(*arg)) {
+        let (source, extended) = match (self.ast.get(receiver), self.ast.get(*arg)) {
             (Node::RegexpLit { .. }, Node::RegexpLit { .. }) => return None,
             (Node::RegexpLit { source, extended, .. }, _)
-            | (_, Node::RegexpLit { source, extended, .. }) => {
-                if *extended {
-                    return None;
-                }
-                source
-            }
+            | (_, Node::RegexpLit { source, extended, .. }) => (source, *extended),
             _ => return None,
         };
-        Some(crate::match_globals::unconditional_capture_groups(pattern))
+        Some(crate::regex_groups::analyze(source, extended))
     }
 
     /// `regex_match_predicate_scopes` (narrowing.rb:2063): both edges start
@@ -967,11 +966,15 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     /// and `$&`/`` $` ``/`$'` to a `String`, the falsey edge binds each to
     /// `nil`, and the unconditional numbered groups and `$+` follow the same
     /// pair (an optional or alternation-reachable group stays unbound: Ruby
-    /// reads `nil` for it even on a successful match).
+    /// reads `nil` for it even on a successful match). A group inside a
+    /// negative lookaround reads `nil` on the match edge, and each group
+    /// index/name of a pattern the walk counted gets a `$~[key]` slot (and
+    /// `$~()` the count) for `MatchData#[]` folding.
     fn regex_match_predicate_scopes(
         &mut self,
         scope: &Scope,
-        unconditional: &std::collections::BTreeSet<i64>,
+        unconditional: &std::collections::BTreeSet<usize>,
+        analysis: Option<&crate::regex_groups::Analysis>,
     ) -> (Scope, Scope) {
         let match_data = self.nominal_or_untyped("MatchData");
         let string = self.nominal_or_untyped("String");
@@ -980,6 +983,7 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
         let mut falsey = truthy.clone();
         truthy = truthy.with_global("$~", match_data);
         falsey = falsey.with_global("$~", nil);
+        truthy = self.bind_group_slots(truthy, analysis);
         for name in ["$&", "$`", "$'"] {
             truthy = truthy.with_global(name, string);
             falsey = falsey.with_global(name, nil);
@@ -989,6 +993,9 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             truthy = truthy.with_global(&name, string);
             falsey = falsey.with_global(&name, nil);
         }
+        for index in crate::regex_groups::never_indices(analysis) {
+            truthy = truthy.with_global(&format!("${index}"), nil);
+        }
         // `$+` is the LAST matched group: nil on a success whose groups are
         // all optional or absent, so it narrows only when some group is
         // guaranteed to participate (#177) — the same gate `$N` uses.
@@ -997,6 +1004,40 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
             falsey = falsey.with_global("$+", nil);
         }
         (truthy, falsey)
+    }
+
+    /// `bind_group_slots` (regex_match.rb:385): the match edge records how
+    /// many groups the pattern numbers in `$~()` and each group index/name's
+    /// status in its `$~[key]` slot — `String` for a group every match sets,
+    /// `nil` for one no match ever sets (inside a negative lookaround), and
+    /// `String | nil` for one a match may leave unset.
+    fn bind_group_slots(
+        &mut self,
+        scope: Scope,
+        analysis: Option<&crate::regex_groups::Analysis>,
+    ) -> Scope {
+        let Some(analysis) = analysis else {
+            return scope;
+        };
+        let Some(count) = analysis.count else {
+            return scope;
+        };
+        let string = self.nominal_or_untyped("String");
+        let nil = self.interner.nil();
+        let maybe = rigor_types::Algebra::union(self.interner, &[string, nil]);
+        let mut scope = scope.with_global(
+            "$~()",
+            self.interner.intern(Type::Constant(Scalar::Int(count as i64))),
+        );
+        for (key, status) in &analysis.statuses {
+            let ty = match status {
+                crate::regex_groups::Status::Required => string,
+                crate::regex_groups::Status::Never => nil,
+                crate::regex_groups::Status::Optional => maybe,
+            };
+            scope = scope.with_global(&Self::group_slot(key), ty);
+        }
+        scope
     }
 
     /// `match_receiver_edges` (narrowing.rb:1860): which edges of
@@ -1081,24 +1122,92 @@ impl<'a, 'i, 'm> Narrowing<'a, 'i, 'm> {
     }
 
     /// `analyse_match_write` (narrowing.rb:1292): the wrapped `=~` of a
-    /// `MatchWriteNode` — each named-capture target is `String` on the
-    /// truthy edge (the regex matched) and `nil` on the falsey one, with
-    /// the match globals forgotten on both (the match rebinds them and this
-    /// rule binds none, #1482). The reference's curated capture-body
-    /// refinements (`match_write_capture_refinements`, :1314) are not
-    /// ported — the `String` baseline is the v0.1.0 floor both engines
-    /// share for bodies outside the table.
-    fn analyse_match_write(&mut self, span: rigor_parse::Span, scope: &Scope) -> Analysis {
+    /// `MatchWriteNode` — each named-capture target is `String` (or its
+    /// refinement), `nil` where no match ever sets it (inside a negative
+    /// lookaround), and the set-or-nil union where a match may leave it
+    /// unset or the walk leaves it unstatused; the falsey edge binds every
+    /// capture to `nil`. Both edges forget the match globals (the match
+    /// rebinds them and this rule binds none, #1482). The reference's curated
+    /// capture-body refinements (`match_write_capture_refinements`, :1314)
+    /// are part B; the `String` baseline stands here.
+    fn analyse_match_write(
+        &mut self,
+        node: NodeId,
+        span: rigor_parse::Span,
+        scope: &Scope,
+    ) -> Analysis {
         let targets = crate::match_rebinding::unmodeled_write_names_in(self.ast, span);
+        let statuses = self.match_write_name_status(node, &targets);
         let string = self.nominal_or_untyped("String");
         let nil = self.interner.nil();
+        let maybe = rigor_types::Algebra::union(self.interner, &[string, nil]);
         let mut truthy = scope.forget_match_globals();
         let mut falsey = truthy.clone();
         for name in targets {
-            truthy = truthy.with_local(&name, string);
+            let ty = match statuses.get(&name) {
+                Some(crate::regex_groups::Status::Never) => nil,
+                Some(crate::regex_groups::Status::Optional) => maybe,
+                _ => string,
+            };
+            truthy = truthy.with_local(&name, ty);
             falsey = falsey.with_local(&name, nil);
         }
         Analysis::Edges(truthy, falsey)
+    }
+
+    /// `match_write_name_status` (narrowing.rb:1096): the group status of
+    /// each named capture in the `MatchWriteNode`'s pattern, for names the
+    /// walk can status. A name the pattern carries but the walk leaves
+    /// unstatused reads `:optional` unless the pattern carries a
+    /// back-reference (#4058); an unreadable pattern returns empty and keeps
+    /// the `String` baseline.
+    fn match_write_name_status(
+        &self,
+        node: NodeId,
+        targets: &[String],
+    ) -> std::collections::HashMap<String, crate::regex_groups::Status> {
+        let Some(call) = crate::match_rebinding::match_write_call(self.ast, node) else {
+            return std::collections::HashMap::new();
+        };
+        let Some((source, extended)) = (match self.ast.get(call) {
+            Node::Call { receiver: Some(receiver), .. } => match self.ast.get(*receiver) {
+                Node::RegexpLit { source, extended, .. } => Some((source.as_str(), *extended)),
+                _ => None,
+            },
+            _ => None,
+        }) else {
+            return std::collections::HashMap::new();
+        };
+        let Some(analysis) = crate::regex_groups::analyze(source, extended) else {
+            return std::collections::HashMap::new();
+        };
+        let mut statused: std::collections::HashMap<String, crate::regex_groups::Status> =
+            analysis
+                .statuses
+                .iter()
+                .filter_map(|(key, status)| match key {
+                    crate::regex_groups::GroupKey::Name(name) => Some((name.clone(), *status)),
+                    _ => None,
+                })
+                .collect();
+        if !crate::regex_groups::backreference(source, extended) {
+            for name in targets {
+                statused
+                    .entry(name.clone())
+                    .or_insert(crate::regex_groups::Status::Optional);
+            }
+        }
+        statused
+    }
+
+    /// `RegexMatch.group_slot` (regex_match.rb:413): the match-frame slot
+    /// that records whether a match sets the group `key`, an Integer index
+    /// or a name, read by `$~[key]` and `Regexp.last_match(:name)`.
+    fn group_slot(key: &crate::regex_groups::GroupKey) -> String {
+        match key {
+            crate::regex_groups::GroupKey::Index(index) => format!("$~[{index}]"),
+            crate::regex_groups::GroupKey::Name(name) => format!("$~[{name}]"),
+        }
     }
 
     /// `x == lit` / `x != lit` on a bare local against a trusted literal
