@@ -1258,6 +1258,12 @@ pub struct OverloadSignature {
     /// call-site translator maps it to `Dynamic[top]` instead of shadowing or
     /// binding it. Empty for an unsubstituted overload.
     pub captured_type_params: Vec<&'static str>,
+    /// `true` when this overload's BLOCK return type is a bare method type
+    /// parameter (or a `nil`/`false`-armed union/optional of one) declared by
+    /// the overload. The reference's `compose_block_type_vars` binds that
+    /// variable before `compose_arg_type_vars`, so a block call does not bind
+    /// the same method variable from its arguments (#1361 Round 1 finding 2).
+    pub block_return_method_var: bool,
     /// `true` when THIS overload carries core RBS's
     /// `%a{implicitly-returns-nil}` annotation. The return type is still the
     /// deliberate non-nil reading (`Array#first: () -> E`); the bit exists so
@@ -16867,6 +16873,7 @@ impl Builder {
             type_param_bounds: Vec::new(),
             type_param_names: Vec::new(),
             captured_type_params: Vec::new(),
+            block_return_method_var: false,
             return_form: return_form.clone(),
             return_shape: retained_return_shape.clone(),
             implicitly_returns_nil: false,
@@ -21166,6 +21173,60 @@ fn const_shape_variable_count(shape: &RbsConstantShape, name: &str) -> usize {
     }
 }
 
+/// Whether `mt`'s block clause returns a bare method type parameter declared
+/// by the overload (or `nil`/`false`-armed union/optional of one) — the
+/// reference `method_type_block_return_variable` shape.
+fn block_returns_method_var(
+    mt: &ruby_rbs::node::MethodTypeNode,
+    method_params: &[&'static str],
+) -> bool {
+    let Some(block) = mt.block() else {
+        return false;
+    };
+    let Node::FunctionType(bf) = block.type_() else {
+        return false;
+    };
+    let var_name = match bf.return_type() {
+        Node::VariableType(v) => Some(v.name()),
+        Node::OptionalType(o) => match o.type_() {
+            Node::VariableType(v) => Some(v.name()),
+            _ => None,
+        },
+        Node::UnionType(u) => {
+            let mut found = None;
+            let mut saw_nil = false;
+            for member in u.types().iter() {
+                match member {
+                    Node::VariableType(v) => {
+                        if found.is_some() {
+                            return false;
+                        }
+                        found = Some(v.name());
+                    }
+                    Node::NilType(_) => saw_nil = true,
+                    Node::LiteralType(l) => {
+                        if !matches!(l.literal(), Node::Bool(b) if !b.value()) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            if saw_nil {
+                found
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    var_name.is_some_and(|name| {
+        method_params
+            .iter()
+            .any(|param| *param == intern(name.as_str()))
+    })
+}
+
 /// Retain the per-overload positional-parameter shapes of a method definition —
 /// the ATM substrate (Slice 1). Unlike [`method_signature`], which collapses all
 /// overloads into a single `(min, max)` arity envelope, this keeps every overload
@@ -21295,6 +21356,7 @@ fn method_overloads(
             block_required: mt.block().is_some_and(|b| b.required()),
             has_block: mt.block().is_some(),
             type_param_bounds: bounds,
+            block_return_method_var: block_returns_method_var(&mt, &method_params),
             type_param_names: method_params,
             captured_type_params: Vec::new(),
             implicitly_returns_nil: overload_implicitly_returns_nil(&ov),

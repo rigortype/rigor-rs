@@ -578,7 +578,8 @@ impl<'i> Typer<'i> {
                 ) {
                     if selected.len() == 1 {
                         let arg_binding_permitted =
-                            self.arg_binding_permitted(name, method, DefKind::Singleton);
+                            self.arg_binding_permitted(name, method, DefKind::Singleton)
+                                && !selected[0].block_return_method_var;
                         let vars = self.singleton_shape_type_vars(
                             name,
                             &selected[0],
@@ -677,8 +678,21 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
+            let selected_for_binding = self.index.select_instance_overloads_for_call(
+                class_name,
+                method,
+                plain_arg_count,
+                true,
+                arg_classes,
+                arg_shapes,
+            );
+            let block_binds_var = selected_for_binding
+                .as_ref()
+                .is_some_and(|ovs| ovs.iter().any(|ov| ov.block_return_method_var));
             let arg_binding_permitted =
-                self.arg_binding_permitted(class_name, method, DefKind::Instance);
+                self.arg_binding_permitted(class_name, method, DefKind::Instance)
+                    && selected_for_binding.is_some()
+                    && !block_binds_var;
             let own_def =
                 self.source.project_declares_method(self.file_key, class_name, method);
             if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
