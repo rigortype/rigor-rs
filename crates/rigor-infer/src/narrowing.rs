@@ -4199,12 +4199,7 @@ pub(crate) fn type_of_in_scope_with_operand_types(
     // back on. Mark the exactness while this env is typed so the fold can
     // trust the pin; the memo keys the bit separately from flat-env answers.
     let prior = typer.scope_flow_exact.replace(true);
-    let ty = match operand_types {
-        Some(types) if !types.is_empty() => {
-            typer.type_of_with_operand_types(ast, node, &env, types, interner)
-        }
-        _ => typer.type_of(ast, node, &env, interner),
-    };
+    let ty = typer.type_of_scoped(ast, node, &env, scope, operand_types, interner);
     typer.scope_flow_exact.set(prior);
     if let Some(cause) = typer.optimistic_call_cause(ast, node) {
         scope.record_optimistic_origin(node, cause);

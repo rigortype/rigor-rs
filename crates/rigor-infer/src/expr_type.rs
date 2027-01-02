@@ -687,6 +687,356 @@ impl<'i> Typer<'i> {
         ty
     }
 
+    /// Scope-aware value typing for the two nodes whose v0.5.1 rule asks the
+    /// certainty gate: `Logical` (dead-operand side) and `AttrWrite`
+    /// (compound attribute write). The threaded `Scope` supplies the
+    /// optimistic-origin marks the gate reads; every other node delegates to
+    /// the ordinary [`Self::type_of`].
+    pub(crate) fn type_of_scoped(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        scope: &crate::Scope,
+        operand_types: Option<&std::collections::HashMap<NodeId, TypeId>>,
+        interner: &mut Interner,
+    ) -> TypeId {
+        match ast.get(id) {
+            Node::Logical {
+                left,
+                right,
+                is_and,
+                ..
+            } => self.logical_value_type(
+                ast,
+                id,
+                *left,
+                *right,
+                *is_and,
+                env,
+                Some(scope),
+                operand_types,
+                interner,
+            ),
+            Node::AttrWrite {
+                receiver: Some(receiver),
+                read_name,
+                compound,
+                value,
+                safe_nav,
+                ..
+            } => self.attr_write_value_type(
+                ast,
+                id,
+                *receiver,
+                read_name,
+                compound,
+                *value,
+                *safe_nav,
+                env,
+                Some(scope),
+                interner,
+            ),
+            _ => match operand_types {
+                Some(types) if !types.is_empty() => {
+                    self.type_of_with_operand_types(ast, id, env, types, interner)
+                }
+                _ => self.type_of(ast, id, env, interner),
+            },
+        }
+    }
+
+    fn type_of_operand(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        env: &TypeEnv,
+        operand_types: Option<&std::collections::HashMap<NodeId, TypeId>>,
+        interner: &mut Interner,
+    ) -> TypeId {
+        if let Some(ty) = operand_types.and_then(|types| types.get(&id)) {
+            return *ty;
+        }
+        self.type_of(ast, id, env, interner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn logical_value_type(
+        &self,
+        ast: &LoweredAst,
+        _id: NodeId,
+        left: NodeId,
+        right: NodeId,
+        is_and: bool,
+        env: &TypeEnv,
+        scope: Option<&crate::Scope>,
+        operand_types: Option<&std::collections::HashMap<NodeId, TypeId>>,
+        interner: &mut Interner,
+    ) -> TypeId {
+        let lt = self.type_of_operand(ast, left, env, operand_types, interner);
+        let rt = self.type_of_operand(ast, right, env, operand_types, interner);
+        let skipped = if is_and {
+            self.narrow_falsey(lt, interner)
+        } else {
+            self.narrow_truthy(lt, interner)
+        };
+        if self.stmt_never_completes(ast, right) {
+            return skipped;
+        }
+        match self.dead_operand_side(ast, left, lt, is_and, env, scope, interner) {
+            Some(crate::certainty_gate::DeadOperandSide::Left) => skipped,
+            Some(crate::certainty_gate::DeadOperandSide::Right) => rt,
+            None => self.union_members(vec![skipped, rt], interner),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dead_operand_side(
+        &self,
+        ast: &LoweredAst,
+        left: NodeId,
+        left_type: TypeId,
+        is_and: bool,
+        env: &TypeEnv,
+        scope: Option<&crate::Scope>,
+        interner: &mut Interner,
+    ) -> Option<crate::certainty_gate::DeadOperandSide> {
+        let side = crate::certainty_gate::operand_side_by_type(
+            is_and,
+            left_type,
+            self,
+            interner,
+        )?;
+        match scope {
+            Some(scope) => {
+                if crate::certainty_gate::doubtful(
+                    ast,
+                    left,
+                    scope,
+                    crate::certainty_gate::DeclinesOn::AnyDoubt,
+                    self,
+                    interner,
+                ) {
+                    return None;
+                }
+            }
+            None => {
+                if self.subtree_has_optimistic_call(ast, left) {
+                    return None;
+                }
+            }
+        }
+        if !self.dead_operand_proven(ast, left, left_type, env, scope, interner) {
+            return None;
+        }
+        Some(side)
+    }
+
+    fn dead_operand_proven(
+        &self,
+        ast: &LoweredAst,
+        left: NodeId,
+        left_type: TypeId,
+        env: &TypeEnv,
+        scope: Option<&crate::Scope>,
+        interner: &mut Interner,
+    ) -> bool {
+        if matches!(interner.get(left_type), Type::Constant(_)) {
+            return true;
+        }
+        if crate::certainty_gate::bare_variable_read(ast, left) {
+            return false;
+        }
+        self.proof_carrying_call(ast, left, env, scope, interner)
+    }
+
+    fn proof_carrying_call(
+        &self,
+        ast: &LoweredAst,
+        node: NodeId,
+        env: &TypeEnv,
+        scope: Option<&crate::Scope>,
+        interner: &mut Interner,
+    ) -> bool {
+        let Some(mut current) = crate::certainty_gate::unwrap_value_node(ast, node) else {
+            return false;
+        };
+        let Node::Call {
+            receiver: Some(receiver),
+            method,
+            has_block,
+            ..
+        } = ast.get(current).clone()
+        else {
+            return false;
+        };
+        if crate::certainty_gate::setter_call_name(&method)
+            || matches!(method.as_str(), "fetch" | "store")
+            || (has_block && matches!(method.as_str(), "delete" | "class_eval" | "module_exec"))
+        {
+            return false;
+        }
+        let receiver_type = match scope {
+            Some(scope) => crate::narrowing::type_of_in_scope(
+                ast, self, receiver, scope, interner,
+            ),
+            None => self.type_of(ast, receiver, env, interner),
+        };
+        let Some((class_name, singleton)) =
+            crate::certainty_gate::receiver_class_and_side(self, interner, receiver_type)
+        else {
+            return false;
+        };
+        if singleton && method == "new" {
+            return false;
+        }
+        if !crate::certainty_gate::declared_call_on(self, &class_name, singleton, &method) {
+            return false;
+        }
+        loop {
+            let Node::Call {
+                receiver,
+                method,
+                safe_nav,
+                ..
+            } = ast.get(current).clone()
+            else {
+                break;
+            };
+            if scope.is_none() && self.optimistic_call_cause(ast, current).is_some() {
+                return false;
+            }
+            let Some(receiver) = receiver else {
+                return false;
+            };
+            if safe_nav {
+                return false;
+            }
+            if crate::certainty_gate::nil_answers_for_proof(self, &method) {
+                return false;
+            }
+            let Some(next) = crate::certainty_gate::unwrap_value_node(ast, receiver) else {
+                return false;
+            };
+            current = next;
+        }
+        !crate::certainty_gate::container_or_write_node(ast, current)
+    }
+
+    fn subtree_has_optimistic_call(&self, ast: &LoweredAst, node: NodeId) -> bool {
+        if matches!(ast.get(node), Node::Call { .. })
+            && self.optimistic_call_cause(ast, node).is_some()
+        {
+            return true;
+        }
+        crate::evaluator::children_of(ast.get(node))
+            .into_iter()
+            .any(|child| self.subtree_has_optimistic_call(ast, child))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attr_write_value_type(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        receiver: NodeId,
+        read_name: &str,
+        compound: &Compound,
+        value: NodeId,
+        safe_nav: bool,
+        env: &TypeEnv,
+        scope: Option<&crate::Scope>,
+        interner: &mut Interner,
+    ) -> TypeId {
+        // rigor-rs#499: `&&=` reads its current as a user-facing call,
+        // so the nilable String lookup declines (`s.index &&= 1`): the
+        // flat `Integer` the write-value read keeps collapses under
+        // `narrow_falsey` to `1`, where the oracle keeps
+        // `Integer | nil` and stays silent downstream. `||=` keeps the
+        // write-value read (#178): `narrow_truthy` is sound on it.
+        let current = if matches!(compound, Compound::And) {
+            self.type_call(
+                ast,
+                receiver,
+                read_name,
+                &[],
+                true,
+                false,
+                false,
+                false,
+                false,
+                env,
+                interner,
+                None,
+            )
+        } else {
+            self.type_call_for_write_value(ast, receiver, read_name, &[], env, interner)
+        };
+        let rhs = self.type_of(ast, value, env, interner);
+        let doubtful = match scope {
+            Some(scope) => crate::certainty_gate::doubtful(
+                ast,
+                id,
+                scope,
+                crate::certainty_gate::DeclinesOn::AnyDoubt,
+                self,
+                interner,
+            ),
+            None => self.subtree_has_optimistic_call(ast, id),
+        };
+        let result = match compound {
+            Compound::Or => {
+                if matches!(interner.get(current), Type::Constant(_))
+                    && crate::narrowing::narrow_falsey_is_bottom(
+                        Some(self),
+                        interner,
+                        current,
+                    )
+                    && !doubtful
+                {
+                    self.narrow_truthy(current, interner)
+                } else {
+                    let truthy = self.narrow_truthy(current, interner);
+                    rigor_types::Algebra::join(interner, truthy, rhs)
+                }
+            }
+            Compound::And => {
+                if matches!(interner.get(current), Type::Constant(_)) && !doubtful {
+                    if crate::narrowing::narrow_falsey_is_bottom(
+                        Some(self),
+                        interner,
+                        current,
+                    ) {
+                        rhs
+                    } else if crate::narrowing::narrow_truthy_is_bottom(
+                        Some(self),
+                        interner,
+                        current,
+                    ) {
+                        self.narrow_falsey(current, interner)
+                    } else {
+                        let falsey = self.narrow_falsey(current, interner);
+                        rigor_types::Algebra::join(interner, falsey, rhs)
+                    }
+                } else {
+                    let falsey = self.narrow_falsey(current, interner);
+                    rigor_types::Algebra::join(interner, falsey, rhs)
+                }
+            }
+            Compound::Op(_) => interner.untyped(),
+        };
+        // `recv&.attr ||= v` — `with_compound_write_safe_nav`
+        // (`expression_typer.rb:2102`): the `&.` skips the whole write
+        // on a nil receiver, so `nil` unions into the result
+        // unconditionally (rigor-rs#862 — same nil-arm drop as
+        // `x&.m`).
+        if safe_nav {
+            let nil_ty = interner.intern(Type::Constant(Scalar::Nil));
+            return rigor_types::Algebra::join(interner, result, nil_ty);
+        }
+        result
+    }
+
     fn type_of_uncached(
         &self,
         ast: &LoweredAst,
@@ -1317,39 +1667,17 @@ impl<'i> Typer<'i> {
             // (`statement_evaluator.rb:4386`): the result is
             // `narrow_falsey(l) | r` for `&&` / `narrow_truthy(l) | r`
             // for `||` (`[1] || {b: 2}` → `[1] | { b: 2 }`, `nil || 2` →
-            // `2`), narrowed to the skipped fragment alone when the right
-            // operand is dead (`right_operand_dead?` — only a CONSTANT
-            // left decides: `1 || 2` → `1`, `nil && 2` → `nil`) or when it
-            // never completes (`"a" or raise` → `"a"`; `union_members`
-            // folds a `Bot`-typed right away either way). The reference
-            // also refuses the dead-operand elision on an
-            // optimistic-origin mark; the port has no OptimisticOrigin
-            // channel, and the mark only rides predicate folds a literal
-            // `Constant` left cannot reach — a literal left is unmarked on
-            // both sides. The right operand is typed under the UN-narrowed
-            // env: `eval_and_or` narrows it by the left edge, a precision
-            // that only ever widens the join — the safe side.
-            Node::Logical { left, right, is_and, .. } => {
-                let lt = self.type_of(ast, *left, env, interner);
-                let rt = self.type_of(ast, *right, env, interner);
-                let skipped = if *is_and {
-                    self.narrow_falsey(lt, interner)
-                } else {
-                    self.narrow_truthy(lt, interner)
-                };
-                let right_dead = match interner.get(lt) {
-                    Type::Constant(s) => {
-                        let truthy = !matches!(s, Scalar::Nil | Scalar::Bool(false));
-                        if *is_and { !truthy } else { truthy }
-                    }
-                    _ => false,
-                };
-                if right_dead || self.stmt_never_completes(ast, *right) {
-                    skipped
-                } else {
-                    self.union_members(vec![skipped, rt], interner)
-                }
-            }
+            // `2`), narrowed to the proven operand alone
+            // (`StatementEvaluator#dead_operand_side` — a genuine Constant
+            // left, or a proof-carrying call chain; a bare variable read
+            // excluded, and any doubt declines) or when the right operand
+            // never completes (`"a" or raise` → `"a"`). The right operand is
+            // typed under the UN-narrowed env: `eval_and_or` narrows it by
+            // the left edge, a precision that only ever widens the join —
+            // the safe side.
+            Node::Logical { left, right, is_and, .. } => self.logical_value_type(
+                ast, id, *left, *right, *is_and, env, None, None, interner,
+            ),
             // An `if`/`unless`/ternary AS AN EXPRESSION evaluates to the union of
             // its branch values (reference `type_of_if`): each branch's tail
             // value, with a missing `else` contributing `nil`. A KNOWN-polarity
@@ -1469,56 +1797,9 @@ impl<'i> Typer<'i> {
                 value,
                 safe_nav,
                 ..
-            } => {
-                let (r, read_name, compound, value, safe_nav) =
-                    (*r, read_name.clone(), compound.clone(), *value, *safe_nav);
-                // rigor-rs#499: `&&=` reads its current as a user-facing call,
-                // so the nilable String lookup declines (`s.index &&= 1`): the
-                // flat `Integer` the write-value read keeps collapses under
-                // `narrow_falsey` to `1`, where the oracle keeps
-                // `Integer | nil` and stays silent downstream. `||=` keeps the
-                // write-value read (#178): `narrow_truthy` is sound on it.
-                let current = if matches!(compound, Compound::And) {
-                    self.type_call(
-                        ast,
-                        r,
-                        &read_name,
-                        &[],
-                        true,
-                        false,
-                        false,
-                        false,
-                        false,
-                        env,
-                        interner,
-                        None,
-                    )
-                } else {
-                    self.type_call_for_write_value(ast, r, &read_name, &[], env, interner)
-                };
-                let rhs = self.type_of(ast, value, env, interner);
-                let result = match compound {
-                    Compound::Or => {
-                        let truthy = self.narrow_truthy(current, interner);
-                        rigor_types::Algebra::join(interner, truthy, rhs)
-                    }
-                    Compound::And => {
-                        let falsey = self.narrow_falsey(current, interner);
-                        rigor_types::Algebra::join(interner, falsey, rhs)
-                    }
-                    Compound::Op(_) => interner.untyped(),
-                };
-                // `recv&.attr ||= v` — `with_compound_write_safe_nav`
-                // (`expression_typer.rb:2102`): the `&.` skips the whole write
-                // on a nil receiver, so `nil` unions into the result
-                // unconditionally (rigor-rs#862 — same nil-arm drop as
-                // `x&.m`).
-                if safe_nav {
-                    let nil_ty = interner.intern(Type::Constant(Scalar::Nil));
-                    return rigor_types::Algebra::join(interner, result, nil_ty);
-                }
-                result
-            }
+            } => self.attr_write_value_type(
+                ast, id, *r, read_name, compound, *value, *safe_nav, env, None, interner,
+            ),
             // A jump node in VALUE position — `return`, `break`, `next`,
             // `redo`, `retry` — produces no value for the containing
             // expression, so the reference's `type_of_jump`
