@@ -28,6 +28,8 @@ pub struct Feature {
     pub id: &'static str,
     /// A one-line description of what it changes.
     pub summary: &'static str,
+    /// `severity` or `behaviour` (reference `BleedingEdge::KINDS`).
+    pub kind: &'static str,
     /// Canonical rule id → the severity the feature imposes (rendered by
     /// `show-bleedingedge`; the engine gate reads only [`Feature::id`]).
     pub severity_overrides: &'static [(&'static str, &'static str)],
@@ -37,6 +39,7 @@ pub struct Feature {
 pub const FEATURES: &[Feature] = &[
     Feature {
         id: "reject-unparseable-signatures",
+        kind: "severity",
         summary: "A broken `signature_paths:` RBS set fails the run instead of degrading it \
                   silently. An unparseable `.rbs` is otherwise skipped with a warning; a \
                   duplicate-declaration conflict (a file that parses fine but collides on resolve \
@@ -52,6 +55,7 @@ pub const FEATURES: &[Feature] = &[
     },
     Feature {
         id: "use-of-void-value",
+        kind: "severity",
         summary: "Using a value recovered from an author-declared `-> void` return in value \
                   context (an assignment right-hand side, a call receiver, or an argument) \
                   becomes a `:warning`. An explicit `-> void` is the strongest possible \"do not \
@@ -61,7 +65,68 @@ pub const FEATURES: &[Feature] = &[
                   change (ADR-100 WD2).",
         severity_overrides: &[("static.value-use.void", "warning")],
     },
+    Feature {
+        id: "plugin-api-surface",
+        kind: "severity",
+        summary: "In plugin source (code inside a class that inherits `Rigor::Plugin::Base`), a call on a value \
+                  typed by a `Rigor::Plugin` interface (`_Scope`, `_Environment`, `_Services`, ...) to a member \
+                  the interface does not declare becomes a `:warning` (`plugin.api-surface`). The engine object \
+                  answers such a call today, so it is not `call.undefined-method`; it is outside the plugin API \
+                  Rigor promises to keep (ADR-128).",
+        severity_overrides: &[("plugin.api-surface", "warning")],
+    },
+    Feature {
+        id: "discovery-seeded-mutation-sites",
+        kind: "behaviour",
+        summary: "`rigor coverage --protection --mutation` (Tier 2) measures against the same cross-file \
+                  project discovery Tier 1 already seeds, instead of an empty scope — both when picking the \
+                  sites and when re-analysing each breakage to decide whether it was caught. A call whose \
+                  receiver is a project class declared in a *sibling* file (`Post.where`, \
+                  `Rigor::Protection::Mutator.new`) then resolves to the type it really has rather than \
+                  `Dynamic`, so the site is measured instead of dropped — and a breakage there can actually \
+                  be caught. This makes the two tiers judge a site \
+                  by one standard, but it ADDS sites to the denominator, so the reported effectiveness ratio \
+                  goes DOWN on the same code — and `--threshold=RATIO` exits 1 when that ratio falls below a \
+                  number pinned in CI. Off by default for that reason: it is a queued change for the next \
+                  major, not a fix you should be opted into mid-release.",
+        severity_overrides: &[],
+    },
+    Feature {
+        id: "dependent-closure-kill-oracle",
+        kind: "behaviour",
+        summary: "`rigor coverage --protection --mutation` (Tier 2) decides a breakage was caught when the \
+                  diagnostic appears anywhere in the mutated file OR the files that depend on it, instead of \
+                  in the mutated file alone. Changing what a method returns is caught in its *callers* — the \
+                  cross-file reach the analyzer exists for — and that catch is scored as a miss today. The \
+                  measurement re-analyses the dependent closure (ADR-46's dependency graph) against the \
+                  mutated bytes, so those catches count. It can only ADD kills, never remove one, so the \
+                  reported ratio moves up or not at all; a recorded ratio nonetheless stops being comparable \
+                  with one measured without it. It costs roughly a third more wall time per mutant, and on \
+                  the two corpora measured so far (Rigor's own `lib`, redmine `app/models`) it added no \
+                  kills — every surviving breakage there is one the analyzer reports nowhere at all, not one \
+                  it reports in a caller.",
+        severity_overrides: &[],
+    },
 ];
+
+/// ADR-50 § WD7 — the ids that have already graduated to default-on.
+pub const GRADUATED: &[&str] = &["effects-on-by-default"];
+
+/// Feature ids named by a selector that are NOT in the overlay (typo /
+/// graduated / from a newer gem). Surfaced by `rigor show-bleedingedge` as a
+/// hint; never an error.
+#[must_use]
+pub fn unknown_selected_ids(selector: &BleedingEdgeSelector) -> Vec<&str> {
+    let named: Vec<&str> = match selector {
+        BleedingEdgeSelector::List(ids) => ids.iter().map(String::as_str).collect(),
+        BleedingEdgeSelector::All { except } => except.iter().map(String::as_str).collect(),
+        BleedingEdgeSelector::None => Vec::new(),
+    };
+    named
+        .into_iter()
+        .filter(|id| !FEATURES.iter().any(|feature| feature.id == *id))
+        .collect()
+}
 
 /// The merged severity-override map the ACTIVE features impose for a selector
 /// (reference `BleedingEdge.severity_overrides_for`) — composed BELOW the
@@ -161,11 +226,16 @@ pub fn cmd_show_bleedingedge(args: &[String]) -> ExitCode {
     println!("{} feature(s) queued for the next major:", FEATURES.len());
     println!();
     for f in FEATURES {
-        println!("  {}", f.id);
+        println!("  {} [{}]", f.id, f.kind);
         println!("    {}", f.summary);
         for (rule, sev) in f.severity_overrides {
             println!("    severity: {rule} → :{sev}");
         }
+    }
+    println!();
+    println!("Graduated — on by default, no longer selectable:");
+    for id in GRADUATED {
+        println!("  {id}");
     }
     println!();
     let adopted: Vec<&str> =
@@ -174,6 +244,13 @@ pub fn cmd_show_bleedingedge(args: &[String]) -> ExitCode {
         println!("Your configuration adopts: (none)");
     } else {
         println!("Your configuration adopts: {}", adopted.join(", "));
+    }
+    let unknown = unknown_selected_ids(&selector);
+    if !unknown.is_empty() {
+        println!(
+            "Selected but not in this overlay (ignored): {}",
+            unknown.join(", ")
+        );
     }
     ExitCode::SUCCESS
 }

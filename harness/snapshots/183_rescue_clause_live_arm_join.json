@@ -66,13 +66,6 @@
     },
     {
       "rule": "call.undefined-method",
-      "line": 138,
-      "column": 3,
-      "severity": "error",
-      "message": "undefined method `w' for \"a\" | \"b\""
-    },
-    {
-      "rule": "call.undefined-method",
       "line": 199,
       "column": 3,
       "severity": "error",

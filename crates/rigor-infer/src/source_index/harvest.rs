@@ -228,6 +228,7 @@ impl SourceIndex {
         h.toplevel_nil_q = tables.toplevel_nil_q;
         h.macro_methods = std::mem::take(&mut tables.macro_methods);
         h.def_names = std::mem::take(&mut tables.def_names);
+        h.instance_reader_defs = std::mem::take(&mut tables.instance_reader_defs);
         // `record_def_node`'s later-wins slot: the last writer per name.
         h.def_sites = std::mem::take(&mut tables.def_sites)
             .into_iter()
@@ -647,9 +648,26 @@ impl SourceIndex {
         // `subtract_def_methods` barrier, so the union collects both tables
         // first and subtracts once (order-free either way).
         let mut union_def_names: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut class_file_counts: HashMap<String, usize> = HashMap::new();
         for (i, (h, ast)) in files.iter().enumerate() {
             let h = h.borrow();
             idx.file_index.insert(ast.file_key().clone(), i);
+            for (key, (count, all_reader)) in &h.instance_reader_defs {
+                let entry = idx.instance_reader_defs.entry(key.clone()).or_insert((0, true));
+                entry.0 += *count;
+                entry.1 &= *all_reader;
+            }
+            for (owner, methods) in &h.macro_methods {
+                for method in methods {
+                    idx.macro_names.insert((owner.clone(), method.clone()));
+                }
+            }
+            let mut seen_decl: HashSet<&str> = HashSet::new();
+            for owner in &h.discovered_decls {
+                if seen_decl.insert(owner.as_str()) {
+                    *class_file_counts.entry(owner.clone()).or_default() += 1;
+                }
+            }
             idx.toplevel_defs.extend(h.toplevel_defs.iter().cloned());
             idx.toplevel_nil_q |= h.toplevel_nil_q;
             idx.meta_member_layouts.extend(h.meta_member_layouts.iter().cloned());
@@ -706,6 +724,11 @@ impl SourceIndex {
             // not shadow a bare `::M` operand.
             idx.discovered_decls.extend(h.discovered_decls.iter().cloned());
             idx.discovered_meta_new.extend(h.discovered_names.iter().cloned());
+        }
+        for (owner, count) in class_file_counts {
+            if count > 1 {
+                idx.multi_file_declared.insert(owner);
+            }
         }
         // #904's write tables resolve namespaces against the RAW declaration
         // seed (`discovered_decls` + meta-new writes), which the loop above has

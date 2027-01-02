@@ -28,89 +28,99 @@ use rigor_effects::{CORE_YML, REGISTRY_YML, catalog, label, registry};
 // registry_data_spec.rb — the shipped vocabulary
 // ===========================================================================
 
-/// Steins' v1 set, verbatim. Shared vocabulary: a policy naming these must read
-/// the same against a PHP service and a Rails app.
-const STEINS_V1: &[&str] = &[
+/// PHPStan 2.4's names (`PHPStan\Reflection\SideEffects`), shared with Steins
+/// (ADR-103 WD21).
+const PHPSTAN_NAMES: &[&str] = &[
     "exit",
-    "ffi",
-    "global.read",
-    "global.write",
     "io",
     "io.db",
-    "io.fs",
-    "io.fs.read",
-    "io.fs.write",
-    "io.input",
-    "io.ipc",
-    "io.net",
-    "io.net.http",
+    "io.files",
+    "io.network",
     "io.output",
-    "io.output.buffer",
-    "io.output.header",
-    "io.output.stdout",
-    "io.output.stderr",
     "io.process",
-    "io.signal",
-    "mutate",
-    "mutate.local",
-    "nondet",
-    "nondet.random",
-    "nondet.time",
+    "nondeterministic",
+    "nondeterministic.random",
+    "nondeterministic.time",
+    "reads-global",
+    "sleep",
+    "writes-args",
+    "writes-global",
+    "writes-global.headers",
+    "writes-this",
 ];
 
-/// Ruby's `mutate` leaves (Steins ADR-0055's names, ADR-103 WD14): no
-/// `mutate.arg`.
-const RUBY_LEAVES: &[&str] = &["mutate.self", "mutate.instance", "mutate.static"];
+/// Children finer than upstream's names (Steins ADR-0107 § 5), and WD20's memo
+/// write.
+const FINER_CHILDREN: &[&str] = &[
+    "io.files.read",
+    "io.files.write",
+    "io.input",
+    "io.network.http",
+    "io.output.buffer",
+    "io.output.stdout",
+    "io.output.stderr",
+    "io.process.ipc",
+    "io.process.signal",
+    "writes-this.memo",
+];
 
 /// Proposed shared core leaves, to raise with Steins.
 const PROPOSED_SHARED: &[&str] = &["io.db.read", "io.db.write", "io.db.transaction"];
 
-/// Steins' own family (its ADR-0042), registered at `v0.3.5` and never
-/// produced: it names why a failure arm exists rather than what a method does,
-/// and exists so a Steins-authored policy parses here (ADR-103 WD16).
-const STEINS_SIDE_UNPRODUCED: &[&str] =
-    &["failure", "failure.environment", "failure.input", "failure.resource"];
+/// Extension roots upstream has no label for. `failure.*` is Steins' own
+/// family (its ADR-0042), registered here and never produced.
+const EXTENSIONS: &[&str] =
+    &["ffi", "failure", "failure.environment", "failure.input", "failure.resource"];
 
 /// The small set of application-meaning roots a policy actually names.
-/// Rigor-owned and proposed to Steins, which holds ecosystem labels outside
-/// its builtin set (ADR-103 WD16).
 const APPLICATION_MEANING: &[&str] =
     &["telemetry", "email.send", "job.enqueue", "cache.read", "cache.write"];
 
+/// Named global-state cells (ADR-103 WD22): Steins' `env`, `timezone`,
+/// `encoding` and `locale`, PHPStan's `session`, and Rigor's `cwd`, each under
+/// both global roots.
+const GLOBAL_CELLS: &[&str] = &[
+    "reads-global.cwd",
+    "reads-global.encoding",
+    "reads-global.env",
+    "reads-global.locale",
+    "reads-global.session",
+    "reads-global.timezone",
+    "writes-global.cwd",
+    "writes-global.encoding",
+    "writes-global.env",
+    "writes-global.locale",
+    "writes-global.session",
+    "writes-global.timezone",
+];
+
 #[test]
-fn registry_carries_vocabulary_version_one() {
-    assert_eq!(registry().vocabulary_version(), 1);
+fn registry_carries_vocabulary_version_two() {
+    assert_eq!(registry().vocabulary_version(), 2);
 }
 
 #[test]
-fn registry_declares_exactly_the_five_groups_and_nothing_else() {
-    let expected: BTreeSet<&str> = STEINS_V1
+fn registry_declares_exactly_the_six_groups_and_nothing_else() {
+    let expected: BTreeSet<&str> = PHPSTAN_NAMES
         .iter()
-        .chain(RUBY_LEAVES)
+        .chain(FINER_CHILDREN)
+        .chain(GLOBAL_CELLS)
         .chain(PROPOSED_SHARED)
-        .chain(STEINS_SIDE_UNPRODUCED)
+        .chain(EXTENSIONS)
         .chain(APPLICATION_MEANING)
         .copied()
         .collect();
     let declared: BTreeSet<&str> = registry().labels().iter().map(String::as_str).collect();
 
     assert_eq!(declared, expected);
-    assert_eq!(declared.len(), 40);
+    assert_eq!(declared.len(), 51);
 }
 
 #[test]
-fn registry_carries_steins_v1_verbatim() {
-    for label in STEINS_V1 {
+fn registry_carries_phpstan_names() {
+    for label in PHPSTAN_NAMES {
         assert!(registry().labels().iter().any(|l| l == label), "{label:?} is not declared");
     }
-}
-
-#[test]
-fn registry_spells_the_mutate_leaves_as_wd14_fixed_them() {
-    for leaf in RUBY_LEAVES {
-        assert!(registry().labels().iter().any(|l| l == leaf), "{leaf:?} is not declared");
-    }
-    assert!(!registry().labels().iter().any(|l| l == "mutate.arg"));
 }
 
 #[test]
@@ -121,27 +131,41 @@ fn registry_declares_every_label_in_the_grammar() {
 }
 
 #[test]
-fn registry_ships_an_empty_retired_table_at_vocabulary_one() {
-    // Nothing has been renamed or removed yet; an entry here without a version
-    // bump would be a vocabulary-evolution violation.
+fn registry_retires_every_vocabulary_one_spelling_that_moved() {
     for declared in registry().labels() {
         assert_eq!(registry().retired(declared), None, "{declared:?}");
     }
+    assert_eq!(registry().retired("mutate.self"), Some(["writes-this".to_string()].as_slice()));
+    assert_eq!(
+        registry().retired("nondet.time"),
+        Some(["nondeterministic.time".to_string()].as_slice())
+    );
+    assert_eq!(
+        registry().retired("io.signal"),
+        Some(["io.process.signal".to_string()].as_slice())
+    );
+    assert_eq!(
+        registry().retired("global"),
+        Some(["reads-global".to_string(), "writes-global".to_string()].as_slice())
+    );
+    assert_eq!(registry().retired("mutate.local"), Some([].as_slice()));
     assert_eq!(registry().retired("io.sql"), None);
 }
 
 #[test]
 fn registry_opens_only_the_roots_the_layers_name() {
     assert_eq!(registry().roots(), [
-        "cache", "email", "exit", "failure", "ffi", "global", "io", "job", "mutate", "nondet", "telemetry"
+        "cache", "email", "exit", "failure", "ffi", "io", "job", "nondeterministic",
+        "reads-global", "sleep", "telemetry", "writes-args", "writes-global", "writes-this"
     ]);
 }
 
 #[test]
 fn registry_recognises_the_interior_nodes_a_bound_may_name() {
-    for bound in
-        ["io", "io.db", "io.fs", "io.net", "io.output", "mutate", "nondet", "email", "job", "cache"]
-    {
+    for bound in [
+        "io", "io.db", "io.files", "io.network", "io.output", "io.process", "nondeterministic",
+        "email", "job", "cache",
+    ] {
         assert!(registry().known(bound), "expected {bound:?} to be a recognised bound");
     }
 }
@@ -154,19 +178,14 @@ fn registry_does_not_recognise_a_plausible_label_nobody_registered() {
 
 #[test]
 fn registry_suggests_a_registered_spelling_for_a_near_miss() {
-    assert_eq!(registry().suggest("nondet.tim"), Some("nondet.time"));
-    assert_eq!(registry().suggest("io.fs.writ"), Some("io.fs.write"));
+    assert_eq!(registry().suggest("nondeterministic.tim"), Some("nondeterministic.time"));
+    assert_eq!(registry().suggest("io.files.writ"), Some("io.files.write"));
 }
 
 #[test]
 fn registry_is_embedded_in_the_binary() {
-    // Upstream asserts the file is in the gemspec's `files` list, because
-    // `Registry.default` degrades to an empty vocabulary when the data file is
-    // missing and the omission would be silent at runtime. The port's analogue
-    // is that the bytes are `include_str!`d — there is no packaging step that
-    // can drop them — and that they are non-empty at the pin.
-    assert!(REGISTRY_YML.contains("vocabulary: 1"));
-    assert_eq!(REGISTRY_YML.lines().count(), 95);
+    assert!(REGISTRY_YML.contains("vocabulary: 2"));
+    assert_eq!(REGISTRY_YML.lines().count(), 142);
     assert!(!registry().labels().is_empty());
 }
 
@@ -227,10 +246,10 @@ fn catalog_spells_every_label_in_the_grammar_and_in_the_shared_vocabulary() {
         assert!(label::valid(&label), "{label:?} is not a well-formed label");
         assert!(registry().known(&label), "{label:?} is not in the shared vocabulary");
     }
-    assert_eq!(seen, 22, "the distinct-label count the slice-1 probe measured");
+    assert_eq!(seen, 27, "the distinct-label count at v0.5.1");
 
-    // …and the sweep really did walk all 420 rows.
-    assert_eq!(rows().len(), 424);
+    // …and the sweep really did walk all 443 rows.
+    assert_eq!(rows().len(), 443);
 }
 
 /// Every distinct label the catalogue can put on a summary.
@@ -246,8 +265,8 @@ fn every_emitted_label() -> BTreeSet<String> {
     }
     // Every `defaults:` posture, including any no class currently names.
     for posture in
-        ["value", "world", "fs", "net", "ipc", "http", "process", "signal", "global", "nondet",
-         "ffi", "stdout", "stderr", "stdin"]
+        ["value", "world", "fs", "net", "ipc", "http", "process", "signal", "global", "env",
+         "nondet", "ffi", "stdout", "stderr", "stdin"]
     {
         labels.extend(
             catalog().posture_labels(posture).expect("declared").iter().cloned(),
@@ -256,19 +275,17 @@ fn every_emitted_label() -> BTreeSet<String> {
     labels
 }
 
-/// THE trap, at the catalogue level: exactly one label the catalogue emits is
-/// not a declared registry row. A port validating the catalogue against the 36
-/// declared rows alone rejects the shipped catalogue.
+/// The catalogue's whole emitted label set is now declared: vocabulary 2 has no
+/// implied-only label left in `core.yml`.
 #[test]
-fn catalog_emits_exactly_one_label_no_row_declares() {
+fn catalog_emits_no_label_no_row_declares() {
     let declared: BTreeSet<&str> = registry().labels().iter().map(String::as_str).collect();
     let implied_only: Vec<String> = every_emitted_label()
         .into_iter()
         .filter(|label| !declared.contains(label.as_str()))
         .collect();
 
-    assert_eq!(implied_only, ["global"]);
-    assert!(registry().known("global"), "the bare `global` must be a recognised bound");
+    assert!(implied_only.is_empty(), "{implied_only:?}");
 }
 
 /// The universal selectors are the third thing the catalogue answers with, and
@@ -324,9 +341,10 @@ fn catalog_names_only_narrowing_handlers_narrowing_implements() {
         })
         .collect();
 
-    // Seven rows across six of the seven handlers; `sql_verb` has no `core.yml`
-    // row at all and serves PLUGIN rows, which ADR-0043 puts out of scope.
-    assert_eq!(narrowed.len(), 7);
+    // Fourteen rows across seven of the eight handlers; `sql_verb` has no
+    // `core.yml` row at all and serves PLUGIN rows, which ADR-0043 puts out of
+    // scope.
+    assert_eq!(narrowed.len(), 14);
 }
 
 /// A narrowed row's own `effects:` is the answer a caller with no call node
@@ -355,7 +373,7 @@ fn catalog_gives_every_narrowed_row_a_non_empty_unnarrowed_fallback() {
 /// three classes name the three sets, by the names upstream resolves, and no
 /// other class names one.
 #[test]
-fn catalog_names_the_three_mutator_sets_by_reference() {
+fn catalog_names_the_four_mutator_sets_by_reference() {
     let named: Vec<(&str, &str)> = catalog()
         .class_names()
         .into_iter()
@@ -364,7 +382,12 @@ fn catalog_names_the_three_mutator_sets_by_reference() {
         })
         .collect();
 
-    assert_eq!(named, [("Array", "array"), ("Hash", "hash"), ("String", "string")]);
+    assert_eq!(named, [
+        ("Array", "array"),
+        ("Hash", "hash"),
+        ("Set", "set"),
+        ("String", "string")
+    ]);
     for (_, set) in named {
         assert!(rigor_effects::catalog::MUTATOR_SETS.contains(&set));
     }
@@ -416,23 +439,52 @@ fn catalog_keeps_io_net_for_resolution_and_for_the_rest_of_the_socket_surface() 
     let labels = |owner: &str, selector: &str, singleton: bool| {
         catalog().lookup_with(owner, selector, singleton, true).expect("posture").labels().to_vec()
     };
-    assert_eq!(labels("Socket", "gethostbyname", true), ["io.net"]);
-    assert_eq!(labels("Socket", "getaddrinfo", true), ["io.net"]);
-    assert_eq!(labels("Socket", "connect", false), ["io.net"]);
-    assert_eq!(labels("Addrinfo", "foreach", true), ["io.net"]);
+    assert_eq!(labels("Socket", "gethostbyname", true), ["io.network"]);
+    assert_eq!(labels("Socket", "getaddrinfo", true), ["io.network"]);
+    assert_eq!(labels("Socket", "connect", false), ["io.network"]);
+    assert_eq!(labels("Addrinfo", "foreach", true), ["io.network"]);
 }
 
 #[test]
 fn catalog_gives_random_rand_a_nondet_random_label() {
     // Even though the fold catalogue calls it `leaf`.
-    assert_eq!(catalog().lookup("Random", "rand").expect("rowed").labels(), ["nondet.random"]);
+    assert_eq!(
+        catalog().lookup("Random", "rand").expect("rowed").labels(),
+        ["nondeterministic.random"]
+    );
     assert!(catalog().lookup("Random", "rand").expect("rowed").mutates_receiver());
+}
+
+/// ADR-103 WD22 — the named global-state cells the core rows produce.
+#[test]
+fn catalog_places_global_state_in_its_cells() {
+    assert_eq!(catalog().lookup("ENV", "[]=").expect("rowed").labels(), ["writes-global.env"]);
+    assert_eq!(
+        catalog().lookup_with("Dir", "chdir", true, true).expect("rowed").labels(),
+        ["writes-global.cwd"]
+    );
+    assert_eq!(
+        catalog().lookup_with("Dir", "pwd", true, true).expect("rowed").labels(),
+        ["reads-global.cwd"]
+    );
+    assert_eq!(catalog().lookup("Time", "localtime").expect("rowed").labels(), [
+        "reads-global.env"
+    ]);
+    assert_eq!(
+        catalog().lookup_with("Encoding", "default_external=", true, true).expect("rowed").labels(),
+        ["writes-global.encoding"]
+    );
+}
+
+#[test]
+fn catalog_reads_mutex_sleep_as_the_sleep_root() {
+    assert_eq!(catalog().lookup("Mutex", "sleep").expect("rowed").labels(), ["sleep"]);
 }
 
 #[test]
 fn catalog_is_embedded_in_the_binary() {
     // Upstream's gemspec-packaging assertion; see the registry twin.
     assert!(CORE_YML.contains("schema: 1"));
-    assert_eq!(CORE_YML.lines().count(), 860);
+    assert_eq!(CORE_YML.lines().count(), 904);
     assert!(!catalog().class_names().is_empty());
 }

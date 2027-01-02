@@ -83,7 +83,7 @@
       "line": 40,
       "column": 28,
       "severity": "error",
-      "message": "undefined method `zork' for Array[Dynamic[Integer]]"
+      "message": "undefined method `zork' for Array[Dynamic[top]]"
     },
     {
       "rule": "call.unresolved-toplevel",

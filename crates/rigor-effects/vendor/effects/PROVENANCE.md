@@ -2,10 +2,10 @@
 
 This tree holds the reference's `data/effects/` pin surface for the port
 ([ADR-0043](../../../../docs/adr/0043-effect-system-port-parity-model.md)):
-`registry.yml` (the label vocabulary) and `core.yml` (the per-method catalogue)
-copied VERBATIM from the pinned submodule, `object_effects.yml` copied VERBATIM
-as a forward-staged snapshot from tag `v0.5.1` (absent at the pin), plus two
-GENERATED files — `projections.yml` (the reference's own
+`registry.yml` (the label vocabulary), `core.yml` (the per-method catalogue)
+and `object_effects.yml` copied VERBATIM from the pinned submodule (the
+`v0.5.1` pin carries `object_effects.yml`; the `v0.4.9` forward-staging branch
+is retired), plus two GENERATED files — `projections.yml` (the reference's own
 `Rigor::Effects::ObjectEffects` projection dump) and `mutators.yml` (the
 compatibility view of `core.yml`'s `mutators:` names). The first four are
 embedded byte-for-byte with `include_str!` from `crates/rigor-effects/src/lib.rs`
@@ -23,32 +23,37 @@ assertions below, and a drift against the source fails
 
 - **Source path:** `reference/rigor/data/effects/registry.yml` — **the PINNED
   submodule**, not a local checkout.
-- **Vendored:** 2026-09-09 at the `v0.3.8` pin (`ffb456b0`); was 2026-08-26 at
-  `v0.3.4` (`b10bd5df`, sha256 `bb0eb3f0…`, 67 lines, 36 labels).
-- **`sha256`** `4eefb74c3bbd9969ac5d600d83af050a3dde24aa4c781a1c997c7f8379d5af75`
-  (95 lines, 4,115 bytes). Unchanged at the `v0.4.9` pin (`d4a04a50`).
-- **What it is:** `vocabulary: 1`, **40 declared labels** in five commented
-  groups (Steins v1 verbatim 25, Ruby's `mutate` leaves 3, proposed shared
-  `io.db` leaves 3, Steins' `failure` / `failure.{environment,input,resource}` 4
-  — registered at `v0.3.5` so a Steins policy parses, never produced, ADR-103
-  WD16 — and application-meaning roots 5), an 11-root `descriptions:` block
-  (new at `v0.3.5`, read only by `rigor effects --list-labels`), and an EMPTY
-  `retired:` table — the rename/removal compatibility mechanism, present and
-  unused at vocabulary 1. Loaded upstream by `Rigor::Effects::Registry.load_file`
+- **Vendored:** 2027-01-01 at the `v0.5.1` pin (`39fb67d80`); was 2026-09-09 at
+  the `v0.3.8` pin (`ffb456b0`); was 2026-08-26 at `v0.3.4` (`b10bd5df`, sha256
+  `bb0eb3f0…`, 67 lines, 36 labels).
+- **`sha256`** `91d3e93a8219e477767013da680088ad1d1aa882f90227fec081de054a01cd8c`
+  (142 lines). Was `4eefb74c…` at the `v0.4.9` pin (`d4a04a50`).
+- **What it is:** `vocabulary: 2` (ADR-103 WD21), **51 declared labels** in
+  PHPStan 2.4 / Steins names plus Rigor extensions (`writes-this`,
+  `writes-args`, `writes-global`, `reads-global`, `nondeterministic`, `io.files`,
+  `io.network`, `sleep`, cells `reads-global.{cwd,encoding,env,locale,session,timezone}`
+  and `writes-global.{cwd,encoding,env,locale,session,timezone}`,
+  `writes-this.memo`), a 14-root `descriptions:` block, and a **20-entry
+  `retired:` map** from vocabulary-1 spellings to replacements (`mutate.local`
+  maps to `[]`). A retired spelling reports `effect.unknown-label` naming its
+  replacement. Loaded upstream by `Rigor::Effects::Registry.load_file`
   (`lib/rigor/effects/registry.rb:71`).
 
   **The load-bearing subtlety:** `Registry#known?` is the declared rows ∪ every
-  ANCESTOR of a declared row (`registry.rb:161`). Four of the ten roots —
-  `global`, `email`, `job`, `cache` — exist ONLY as implied ancestors; no row
-  spells them. `core.yml`'s `global` posture emits the bare `global`, so a
-  reader that validates the catalogue against the 40 declared rows alone
-  **rejects the shipped catalogue.**
+  ANCESTOR of a declared row (`registry.rb:161`). Implied roots such as
+  `global`, `email`, `job` and `cache` exist ONLY as implied ancestors; no row
+  spells them. A reader that validates the catalogue against the declared rows
+  alone **rejects the shipped catalogue.**
 
 ### `core.yml` — the per-method catalogue
 
 - **Source path:** `reference/rigor/data/effects/core.yml` — the PINNED
   submodule.
-- **Vendored:** 2026-09-25 at the upstream-master pin (`e59b7b89`); the delta
+- **Vendored:** 2027-01-01 at the `v0.5.1` pin (`39fb67d80`): `vocabulary: 2`
+  with renamed labels, new rows (`require`/`sleep`/`rand`/`srand`/`extend`/
+  `define_method`/`attr_*`, …), the new `path_resolution` narrow handler and
+  `mutators: set`; 86 classes / 443 rows (233 instance, 210 singleton), 904
+  lines. Was 2026-09-25 at the upstream-master pin (`e59b7b89`); the delta
   from `v0.3.8` is three `why:` strings only (the `Object#instance_variable_set`
   ownership note, and the `Hash` / `String` postures citing the new
   `MutationClassifier::HASH_MUTATORS` / `StringMutation::MUTATORS` owners) — no
@@ -60,18 +65,18 @@ assertions below, and a drift against the source fails
   `gethostname` / `getifaddrs` / `ip_address_list` from the `net` posture's
   `io.net` to plain `io` (#458 — a hostname lookup is not network traffic), and
   `Net::IMAP` / `Net::POP3` are new `net`-posture classes (#463).
-- **`sha256`** `cbad6511fd1825bf770f5050eb36542cdc22271ac9bb373e0cf44b192fe367a3`
-  (860 lines, 54,263 bytes). Unchanged at the `v0.4.9` pin (`d4a04a50`).
-- **Upstream's own identity anchor:** `1:cbad6511fd1825bf770f5050eb36542cdc22271ac9bb373e0cf44b192fe367a3`
+- **`sha256`** `511d9d61654fd9ba01a3c504656b1234a5e951d408b4ac650e51bd2dccfbbc27`
+  (904 lines). Was `cbad6511…` at the `v0.4.9` pin (`d4a04a50`).
+- **Upstream's own identity anchor:** `1:511d9d61654fd9ba01a3c504656b1234a5e951d408b4ac650e51bd2dccfbbc27`
   (measured through the pinned Ruby loader, `Catalog.default.identity`).
   Upstream's effects cache keys on `Catalog#identity` = `schema:sha256(core.yml)`
   (`lib/rigor/effects/catalog.rb:158`) — i.e. **upstream already treats this
   file's digest as the catalogue's identity**, so the provenance anchor and
   upstream's invalidation key are one number. `Catalog::identity()` reproduces
   it, and a test asserts the string.
-- **What it is:** `schema: 1`, `vocabulary: 1`, **14 `defaults:` postures**, a
-  **34-name `universal:` list**, and **82 classes / 424 rows** (216 instance,
-  208 singleton). Loaded upstream by `Rigor::Effects::Catalog.load_file`
+- **What it is:** `schema: 1`, `vocabulary: 2`, **15 `defaults:` postures**, a
+  **34-name `universal:` list**, and **86 classes / 443 rows** (233 instance,
+  210 singleton). Loaded upstream by `Rigor::Effects::Catalog.load_file`
   (`catalog.rb:122`).
 
   Two spellings a reader must not normalise away: an explicit `effects: []` (77
@@ -80,17 +85,11 @@ assertions below, and a drift against the source fails
   which a resolving loader would splice into the enclosing `methods:` map. Four
   rows depend on it (`IO`, `File`, `SizedQueue`, `Logger`).
 
-### `object_effects.yml` — the object-effects table (FORWARD-STAGED)
+### `object_effects.yml` — the object-effects table
 
-- **Source tag:** `v0.5.1` in the pinned submodule's own object store — annotated
-  tag object `baf2d416365b20b19be61cb36e4dd594e7dfade5`, commit
-  `39fb67d80b97d044312c47961a9985a312dd8eba` (2026-12-21), path
-  `data/effects/object_effects.yml`.
-- **Why staged:** the pin stays `v0.4.9` (`d4a04a505a2e4534492027e9726c08bac9cfc3f5`);
-  `data/effects/object_effects.yml` first lands between `v0.4.9` and `v0.5.0`
-  (#3717). The oracle is never redirected to another checkout (`UPSTREAM.md`
-  hazard 3), so the file is read with `git -C reference/rigor show` / `git
-  archive` from the submodule's own store at `v0.5.1`.
+- **Source:** `reference/rigor/data/effects/object_effects.yml` at the `v0.5.1`
+  pin (commit `39fb67d80b97d044312c47961a9985a312dd8eba`). The `v0.4.9`
+  forward-staging branch is retired: the pin carries the file itself.
 - **`sha256`** `c961a00a325aae4800658d3742c18323d376ac3265fa428db1574e3968b34014`
   (1,072 lines, 72,907 bytes).
 - **What it is:** `schema: 1`; `samples:` (`oracle`, `hand`); `ancestry:`;
@@ -98,17 +97,13 @@ assertions below, and a drift against the source fails
   + 9 singleton rows**; and the `projections:` definitions whose resolved values
   are `projections.yml`. The contract is upstream
   `docs/internal-spec/effect-summaries.md` § "The object-effects table".
-- **Retiring the staging:** at the pin bump that brings `object_effects.yml`
-  into `reference/rigor/data/effects/`, `harness/vendor_effects.py` switches to
-  the pin automatically for this file and `projections.yml`; delete the staging
-  note here and update `lib.rs`'s `STAGED_OBJECT_EFFECTS_TAG`.
 
 ### `projections.yml` — `ObjectEffects` projections (GENERATED)
 
 - **How it is resolved (I12):** never by parsing Ruby or YAML source. The
   generator exports `lib/rigor/effects/object_effects.rb` and
-  `data/effects/object_effects.yml` at `v0.5.1` into a temporary directory
-  outside the submodule, then runs the reference's own
+  `data/effects/object_effects.yml` at the `v0.5.1` pin into a temporary
+  directory outside the submodule, then runs the reference's own
   `Rigor::Effects::ObjectEffects::TABLE` with an **explicit Ruby 4.0.5**
   (`/Users/megurine/.local/share/mise/installs/ruby/4.0.5/bin/ruby` in this
   environment; `RUBY=` overrides), from a fresh cwd outside `reference/rigor`
@@ -124,14 +119,21 @@ assertions below, and a drift against the source fails
   `set`, 17 `array`, 5 `by_class_set`, 3 `by_class`, 2 `by_class_indexed`, 1
   `groups`, 1 `indexed`, 1 `arities`** (85 total). The dump records
   `ruby_version: "4.0.5"`.
-- **`sha256`** `d728b88772f5d9fb86c44b26e0a013250b432ed84fc9225e165c679586dc129a`
-  (1,473 lines, 30,014 bytes).
+- **`sha256`** `4c0cc65a09c43762c2400ac3fae9563ab5110809c17332e7d7dc7988a0643809`
+  (1,473 lines; the digest moved from `d728b887…` only because the generated
+  header wording changed at the pin bump — the values are unchanged).
 - **Generated Rust tables:** `crates/rigor-parse/src/object_effects_tables.rs`
   is rendered from this dump — one `pub const` per projection (all 85, including
   absent/unconsumed ones), `SELECTOR_VOCABULARY`, `PROJECTION_NAMES`,
   `PROJECTION_CONSTANTS`, digests, and the derived unions `SHAPE_MUTATORS` (72)
   and `CONTENT_ADDERS` (11). `sha256`
-  `e227b5ec49b13bbbcb9fccd9637cf36d3d5543a4c82f0b522c1d76fb31798caa`.
+  `f4652bad40587058921de8c9bf3ddf2ed103a1d108f2c7d28e363356cd06c0c0`.
+  The same dump also renders `crates/rigor-parse/src/chain_read_tables.rs`
+  (`CORE_READERS`, 513 `(class, selector, owner)` pairs the object-effects table
+  and effect catalogue both clear for `ChainReadStability.core_reader?`, plus
+  `POSITIONED_CARRIERS`), resolved by asking the reference's own `Catalog` and
+  `ObjectEffects` through Ruby 4.0.5; `sha256`
+  `b2245eab363bdd3093623dd52c63b1e6ea938d18de56cf295e87e8f595002863`.
   `--check` compares its bytes too, so a hand-edit fails.
 
 ### `mutators.yml` — the by-reference mutator sets (GENERATED)
@@ -150,13 +152,10 @@ assertions below, and a drift against the source fails
   **string 42**, **set 19** — each with its projection + upstream constant in
   `from:`. Selectors are quoted: `<<`, `[]=`, `!` and the bang family are not
   plain YAML scalars.
-- **Note on `set` at the pin:** `Catalog::MUTATOR_SETS` gains `"set"` and
-  `mutators.yml` carries it, which is neutral at `v0.4.9` because the pin's
-  `core.yml` names no `set` mutator set and no inference seam reads it. The
-  port does **not** add `Some("Set")` to `ownership.rs` or a Set mutation seam
-  in `rigor-infer`: reference `v0.4.9` has no `when "Set"` arm, so proving Set
-  mutations would risk an effects OVER (I15). Wiring Set behavior waits for the
-  pin bump.
+- **Note on `set` at the pin:** `Catalog::MUTATOR_SETS` carries `"set"` and
+  `mutators.yml` carries it. At `v0.5.1` the pin's `core.yml` names `mutators:
+  set` on `Set`, so the port wires `Some("Set")` in the effects ownership
+  classifier (N7).
 - **Historical extraction hazard (retired):** the old generator parsed Ruby
   `%i[…]` literals; `[]=` spells a balanced `[` `]` inside the literal, and a
   regex stopping at the first `]` truncated `ARRAY_MUTATORS` at `fill`. The
@@ -213,12 +212,11 @@ python3 harness/vendor_effects.py           # re-vendor + regenerate all derived
 RUBY=/path/to/ruby-4.0.5/bin/ruby python3 harness/vendor_effects.py --check
 ```
 
-At the `v0.4.9` pin `--check` verifies `registry.yml` / `core.yml` against the
-pin (`d4a04a50`) and `object_effects.yml` / `projections.yml` against the staged
-`v0.5.1` tag (an absent tag is a loud failure, never a skip), then re-renders
-`mutators.yml` and `crates/rigor-parse/src/object_effects_tables.rs` in memory
-and compares bytes. Once the pin carries `data/effects/object_effects.yml` the
-staging branch retires and all files compare against the pin.
+At the `v0.5.1` pin `--check` verifies `registry.yml` / `core.yml` /
+`object_effects.yml` against the pin (`39fb67d80`), asks the reference's own
+reader for `projections.yml`, then re-renders `mutators.yml` and
+`crates/rigor-parse/src/object_effects_tables.rs` in memory and compares bytes.
+The `v0.4.9` forward-staging branch is retired.
 
 Then read the diff as a **semantic** change, not a copy. `retired:` gaining an
 entry and a `vocabulary:` bumping are the two that can invalidate a committed

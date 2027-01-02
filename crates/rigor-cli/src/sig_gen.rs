@@ -91,7 +91,7 @@ use rigor_parse::{
     lower, parse_bounded, ConstName, LoweredAst, Node, NodeId, ParamShape, Visibility,
     constant_path::{declaration_prefix_of, LoweredConstantPath},
 };
-use rigor_types::{ClassId, Interner, Type, TypeId};
+use rigor_types::{ClassId, Interner, Scalar, Type, TypeId};
 
 mod meta_class;
 mod generics;
@@ -602,6 +602,9 @@ pub(crate) const SKIP_ABSTRACT_METHOD: &str = "sig.skipped.abstract-method";
 pub(crate) const SKIP_TEMPLATE_METHOD: &str = "sig.skipped.template-method";
 pub(crate) const SKIP_INLINE_DECLARED: &str = "sig.skipped.inline-declared";
 pub(crate) const SKIP_INLINE_GENERIC_CLASS: &str = "sig.skipped.inline-generic-class";
+pub(crate) const SKIP_INLINE_NOT_READ: &str = "sig.skipped.inline-not-read";
+pub(crate) const SKIP_INLINE_IMPORT_UNRESOLVED: &str =
+    "sig.skipped.inline-import-unresolved";
 pub(crate) const SKIP_GENERIC_REOPENING: &str = "sig.skipped.generic-reopening";
 pub(crate) const SKIP_INLINE_DIFFERS: &str = "sig.skipped.inline-differs";
 pub(crate) const SKIP_TOP_LEVEL_DEF: &str = "sig.skipped.top-level-def";
@@ -624,6 +627,8 @@ pub(crate) const SKIP_IDS: &[&str] = &[
     SKIP_TEMPLATE_METHOD,
     SKIP_INLINE_DECLARED,
     SKIP_INLINE_GENERIC_CLASS,
+    SKIP_INLINE_NOT_READ,
+    SKIP_INLINE_IMPORT_UNRESOLVED,
     SKIP_GENERIC_REOPENING,
     SKIP_INLINE_DIFFERS,
     SKIP_TOP_LEVEL_DEF,
@@ -2389,6 +2394,106 @@ fn sig_of<'a>(
     MethodSig { name, body, params, param_shape, has_explicit_return, singleton, module_function, offset }
 }
 
+/// #3887 — a literal return (`false`, `1`, `[1, :a]`) of an overridden method
+/// is only the default the overrides replace, so each literal widens to its
+/// class (`false` → `false | true`, `1` → `Integer`). Mirrors the reference's
+/// `Generator#widen_value_literals`.
+fn widen_value_literals(interner: &mut Interner, index: &CoreIndex, ty: TypeId) -> TypeId {
+    match interner.get(ty).clone() {
+        Type::Constant(scalar) => match scalar {
+            Scalar::Bool(_) => {
+                let t = interner.intern(Type::Constant(Scalar::Bool(true)));
+                let f = interner.intern(Type::Constant(Scalar::Bool(false)));
+                rigor_types::Algebra::union(interner, &[t, f])
+            }
+            Scalar::Int(_) | Scalar::BigInt(_) => nominal_core(interner, index, "Integer", ty),
+            Scalar::Str(_) | Scalar::BrokenStr(_) => nominal_core(interner, index, "String", ty),
+            Scalar::Sym(_) => nominal_core(interner, index, "Symbol", ty),
+            _ => ty,
+        },
+        Type::Union(members) => {
+            let widened: Vec<TypeId> = members
+                .iter()
+                .map(|&m| widen_value_literals(interner, index, m))
+                .collect();
+            if widened == members {
+                ty
+            } else {
+                rigor_types::Algebra::union(interner, &widened)
+            }
+        }
+        Type::Tuple(elements) => {
+            let widened: Vec<TypeId> = elements
+                .iter()
+                .map(|&e| widen_value_literals(interner, index, e))
+                .collect();
+            if widened == elements {
+                ty
+            } else {
+                interner.intern(Type::Tuple(widened))
+            }
+        }
+        Type::HashShape(members, open) => {
+            let widened: Vec<rigor_types::ShapeMember> = members
+                .iter()
+                .map(|member| rigor_types::ShapeMember {
+                    key: member.key.clone(),
+                    value: widen_value_literals(interner, index, member.value),
+                    optional: member.optional,
+                })
+                .collect();
+            if widened == members {
+                ty
+            } else {
+                interner.intern(Type::HashShape(widened, open))
+            }
+        }
+        Type::Nominal { class, args } => {
+            let name = index.class_name_for_id(class).unwrap_or("");
+            if !matches!(name, "Array" | "Hash" | "Set" | "Range" | "Enumerator")
+                || args.is_empty()
+            {
+                return ty;
+            }
+            let widened: Vec<TypeId> = args
+                .iter()
+                .map(|&arg| widen_value_literals(interner, index, arg))
+                .collect();
+            if widened == args {
+                ty
+            } else {
+                interner.intern(Type::Nominal { class, args: widened })
+            }
+        }
+        _ => ty,
+    }
+}
+
+fn nominal_core(
+    interner: &mut Interner,
+    index: &CoreIndex,
+    class_name: &str,
+    fallback: TypeId,
+) -> TypeId {
+    match index.class_id(class_name) {
+        Some(class) => interner.intern(Type::Nominal { class, args: Vec::new() }),
+        None => fallback,
+    }
+}
+
+/// Whether the method is overridden in the analysed project — the engine's
+/// `overridden_in_project?` reading (the reference also asks #3029's
+/// `BotProposalGuard#overridden?`, which counts `define_method` overrides; the
+/// port's guard is not ported, a narrower widening — coverage, not an FP).
+fn method_is_overridden(typer: &Typer, class_name: &str, sig: &MethodSig<'_>) -> bool {
+    if class_name.is_empty() {
+        return false;
+    }
+    let source = typer.source();
+    source.method_overridden(class_name, sig.name, sig.singleton)
+        || source.bot_guard_overridden(class_name, sig.name, sig.singleton)
+}
+
 /// Classify + render one method (instance or singleton), or `None` when skipped
 /// (private/protected without `--include-private`, a non-simple parameter shape,
 /// `initialize`, or an `untyped` / `Dynamic[top]` / low-confidence return).
@@ -2568,6 +2673,28 @@ fn method_candidate(
         .any(|&m| matches!(interner.get(m), Type::Top | Type::Dynamic(_)))
     {
         return row(Some(SKIP_UNTYPED_RETURN));
+    }
+
+    // #3887 — a literal return of an overridden method widens to its class
+    // (or `false | true` for a bool literal) before classification and render.
+    if method_is_overridden(typer, class_name, sig) {
+        let mut widened: Vec<TypeId> = Vec::new();
+        for &m in &members {
+            let w = widen_value_literals(interner, index, m);
+            let flat: Vec<TypeId> = match interner.get(w) {
+                Type::Union(ms) => ms.clone(),
+                _ => vec![w],
+            };
+            for member in flat {
+                if !widened.contains(&member) {
+                    widened.push(member);
+                }
+            }
+        }
+        members = widened;
+        if members.iter().any(|&m| composite_holds_unsound(interner, index, m)) {
+            return row(None);
+        }
     }
 
     // Sort by the DESCRIBE string (reference `sort_members` — `describe(:short)`,
@@ -4007,7 +4134,7 @@ fn cmd_write(
             continue;
         }
         if target.exists() {
-            results.push(update_existing(
+            match update_existing(
                 source,
                 &target,
                 target_str,
@@ -4018,7 +4145,13 @@ fn cmd_write(
                 &merged.params,
                 overwrite,
                 dry_run,
-            ));
+            ) {
+                Ok(result) => results.push(result),
+                Err(message) => {
+                    eprintln!("rigor sig-gen: {message}");
+                    return ExitCode::from(64);
+                }
+            }
             continue;
         }
         let content = render_new_file(&group, &shells, &merged);
@@ -4042,11 +4175,14 @@ fn cmd_write(
         }
         if !dry_run {
             if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    eprintln!("rigor sig-gen: {}", write_error(&target, &error));
+                    return ExitCode::from(64);
+                }
             }
-            if std::fs::write(&target, content).is_err() {
-                eprintln!("sig-gen: failed to write {target_str}");
-                return ExitCode::from(1);
+            if let Err(error) = std::fs::write(&target, content) {
+                eprintln!("rigor sig-gen: {}", write_error(&target, &error));
+                return ExitCode::from(64);
             }
         }
         results.push(WriteResult {
@@ -4734,18 +4870,10 @@ fn update_existing(
     params: &HashMap<String, String>,
     overwrite: bool,
     dry_run: bool,
-) -> WriteResult {
-    let Ok(bytes) = std::fs::read(target) else {
-        return WriteResult {
-            source: source_path,
-            target: target_str,
-            action: "noop",
-            applied: Vec::new(),
-            skipped: Vec::new(),
-            error: None,
-            replaced: Vec::new(),
-        repaired: Vec::new(),
-        };
+) -> Result<WriteResult, String> {
+    let bytes = match std::fs::read(target) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(write_error(target, &error)),
     };
     // v0.4.7 (#2480/#2587): an existing target that is not UTF-8, or does not
     // parse as RBS, is REFUSED (left untouched, the run exits 1), not a
@@ -4761,13 +4889,13 @@ fn update_existing(
         repaired: Vec::new(),
     };
     let Ok(source) = String::from_utf8(bytes) else {
-        return refused("skipped_invalid_encoding", format!("{target_str} is not valid UTF-8"));
+        return Ok(refused("skipped_invalid_encoding", format!("{target_str} is not valid UTF-8")));
     };
     if let Some(detail) = rbs_parse_error::parsing_error_message(&target_str, &source) {
-        return refused(
+        return Ok(refused(
             "skipped_unparseable",
             format!("{target_str} does not parse as RBS: {detail}"),
-        );
+        ));
     }
 
     // Shell injection on the MERGE path is deferred: when a file already exists,
@@ -4782,13 +4910,15 @@ fn update_existing(
     // rather than leave the consumer's `rigor check` to quarantine the file.
     if action == "updated" {
         if let Some(detail) = rbs_parse_error::parsing_error_message("(rigor sig-gen)", &merged) {
-            return refused("skipped_invalid_rbs", detail);
+            return Ok(refused("skipped_invalid_rbs", detail));
         }
         if !dry_run {
-            let _ = std::fs::write(target, &merged);
+            if let Err(error) = std::fs::write(target, &merged) {
+                return Err(write_error(target, &error));
+            }
         }
     }
-    WriteResult {
+    Ok(WriteResult {
         source: source_path,
         target: target_str,
         action,
@@ -4797,7 +4927,16 @@ fn update_existing(
         skipped,
         error: None,
         repaired,
-    }
+    })
+}
+
+/// `Writer::WriteError` (#3127/#4049): one stderr line `cannot write TARGET:
+/// REASON` and exit 64. The reason strips the platform error suffix the way
+/// Ruby's `error.message.sub(/ @ .*\z/m, '')` does.
+fn write_error(target: &Path, error: &std::io::Error) -> String {
+    let text = error.to_string();
+    let reason = text.split(" (os error ").next().unwrap_or(&text);
+    format!("cannot write {}: {reason}", target.display())
 }
 
 /// The pure result of merging a candidate group into an existing `.rbs` source

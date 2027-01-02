@@ -608,6 +608,15 @@ impl SourceIndex {
             .contains(&(class.to_string(), method.to_string()))
     }
 
+    /// Whether the analysed project overrides `class#method` on `kind`'s side
+    /// (the reference's `overridden_in_project?`): a project class or module
+    /// distinct from `class` that is related to it redefines the method.
+    pub fn method_overridden(&self, class: &str, method: &str, singleton: bool) -> bool {
+        let kind = if singleton { DefKind::Singleton } else { DefKind::Instance };
+        let mut closures = AncestorClosures::new();
+        self.overridden_in_project(class, method, kind, &mut closures)
+    }
+
     /// rigor-rs#202: the parameter list of each harvested instance `def`
     /// site of `class#method` (empty when none was harvested).
     pub(crate) fn instance_def_params(&self, class: &str, method: &str) -> &[rigor_parse::ParamShape] {

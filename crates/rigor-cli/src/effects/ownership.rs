@@ -13,15 +13,16 @@
 //!    passes a class only where the SYNTAX named it (a constant-path receiver),
 //!    never a typer's projection.
 //! 2. **Who owns the receiver?** [`MutationClassifier::label_for`]. `self` and
-//!    its ivars are `mutate.self` (`mutate.static` in singleton context), a
-//!    class variable is `mutate.static`, a parameter is `mutate.instance`, a
-//!    frame-owned local is `mutate.local`, and so is a receiver that is itself
-//!    an allocation (`{}.compare_by_identity`, `raw.dup.force_encoding(e)`) by
-//!    the local rule's own witness ([`allocation`]). **Anything else answers
-//!    None**, and the caller records an `unknown-ownership` taint rather
-//!    than a proven bare `mutate`: Ruby's ownership is a dataflow question,
-//!    and a proven parent label on a fresh-but-unproven receiver would put
-//!    findings on correct code.
+//!    its ivars are `writes-this` (`writes-global` in singleton context), a
+//!    class variable is `writes-global`, a parameter is `writes-args`, a
+//!    frame-owned local earns NO label (ADR-103 WD21: a write into an object
+//!    the frame allocated is no effect), and neither does a receiver that is
+//!    itself an allocation (`{}.compare_by_identity`,
+//!    `raw.dup.force_encoding(e)`) by the local rule's own witness
+//!    ([`allocation`]). **Anything else answers None**, and the caller records
+//!    an `unknown-ownership` taint rather than a proven bare label: Ruby's
+//!    ownership is a dataflow question, and a proven parent label on a
+//!    fresh-but-unproven receiver would put findings on correct code.
 //!
 //! [`ownership_facts`] is deliberately **flow-insensitive and whole-body**: a local
 //! that escapes anywhere disqualifies, even if the escape happens after the
@@ -44,7 +45,7 @@ pub(super) fn copying_selector(name: &[u8]) -> bool {
         .any(|selector| selector.as_bytes() == name)
 }
 
-/// The `mutate.*` label an ownership answer earns.
+/// The label an ownership answer earns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ownership {
     /// `self` or an `@ivar` in an instance unit.
@@ -53,17 +54,19 @@ pub(super) enum Ownership {
     Static,
     /// A parameter: the caller holds the same object.
     Instance,
-    /// A frame-owned local: no caller can observe the mutation.
+    /// A frame-owned local: no caller can observe the mutation — NO label.
     Local,
 }
 
 impl Ownership {
-    pub(super) fn label(self) -> &'static str {
+    /// The vocabulary-2 label, or None for a frame-owned write (ADR-103 WD21:
+    /// a write into an object the frame allocated is no effect).
+    pub(super) fn label(self) -> Option<&'static str> {
         match self {
-            Self::SelfState => "mutate.self",
-            Self::Static => "mutate.static",
-            Self::Instance => "mutate.instance",
-            Self::Local => "mutate.local",
+            Self::SelfState => Some("writes-this"),
+            Self::Static => Some("writes-global"),
+            Self::Instance => Some("writes-args"),
+            Self::Local => None,
         }
     }
 }
@@ -112,6 +115,7 @@ impl MutationClassifier {
             Some("Array") => "array",
             Some("Hash") => "hash",
             Some("String") => "string",
+            Some("Set") => "set",
             _ => return false,
         };
         rigor_effects::mutators().set(Some(set)).contains(selector)
@@ -136,9 +140,9 @@ impl MutationClassifier {
             return self.owned_locals.contains(&name).then_some(Ownership::Local);
         }
         // Upstream's `else` arm (`mutation_classifier.rb:88`): a receiver that
-        // is itself an allocation earns `mutate.local` — each evaluation is a
-        // new object no caller holds yet (`{}.compare_by_identity`,
-        // `raw.dup.force_encoding(e)`).
+        // is itself an allocation is frame-owned and earns NO label — each
+        // evaluation is a new object no caller holds yet
+        // (`{}.compare_by_identity`, `raw.dup.force_encoding(e)`).
         allocation(receiver, self.singleton).then_some(Ownership::Local)
     }
 
@@ -591,5 +595,9 @@ mod tests {
         assert!(MutationClassifier::mutating("store", Some("Hash")));
         assert!(!MutationClassifier::mutating("map", Some("Array")));
         assert!(!MutationClassifier::mutating("push", Some("Integer")));
+        // Set's mutator set (mutators: set, v0.5.1).
+        assert!(MutationClassifier::mutating("add", Some("Set")));
+        assert!(MutationClassifier::mutating("compare_by_identity", Some("Set")));
+        assert!(!MutationClassifier::mutating("map", Some("Set")));
     }
 }

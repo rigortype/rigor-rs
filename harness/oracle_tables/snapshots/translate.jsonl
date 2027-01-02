@@ -1428,6 +1428,8 @@
 {"method_type":"(::Array[untyped] headers, ::Array[untyped] fields, ?header_row: bool) -> void","translated":"(Array[Dynamic[top]] headers, Array[Dynamic[top]] fields, ?header_row: bool) -> top"}
 {"method_type":"(::Array[untyped] opts, ?::Proc block) -> [ untyped, untyped, untyped, untyped, untyped ]","translated":"(Array[Dynamic[top]] opts, ?Proc block) -> [Dynamic[top], Dynamic[top], Dynamic[top], Dynamic[top], Dynamic[top]]"}
 {"method_type":"(::Array[untyped] | ::CSV::Row row) -> void","translated":"(Array[Dynamic[top]] | CSV::Row row) -> top"}
+{"method_type":"(::BasicObject? n) -> ::Enumerator[untyped, self]","translated":"(BasicObject? n) -> Enumerator[Dynamic[top], Dynamic[top]]"}
+{"method_type":"(::BasicObject? n) { (untyped element) -> void } -> self","translated":"(BasicObject? n) -> Dynamic[top] { (Dynamic[top] element) -> top }"}
 {"method_type":"(::BigDecimal x, ::Numeric prec) -> ::BigDecimal","translated":"(BigDecimal x, Numeric prec) -> BigDecimal"}
 {"method_type":"(::BigDecimal) -> ::BigDecimal","translated":"(BigDecimal) -> BigDecimal"}
 {"method_type":"(::BigDecimal) -> ::Complex","translated":"(BigDecimal) -> Complex"}
@@ -1875,7 +1877,9 @@
 {"method_type":"(::Numeric b) -> ::BigDecimal","translated":"(Numeric b) -> BigDecimal"}
 {"method_type":"(::Numeric limit) -> ::Enumerator[::Integer, self]","translated":"(Numeric limit) -> Enumerator[Integer, Dynamic[top]]"}
 {"method_type":"(::Numeric limit) { (::Integer) -> void } -> ::Integer","translated":"(Numeric limit) -> Integer { (Integer) -> top }"}
+{"method_type":"(::Numeric n) -> ::Enumerator[untyped, self]","translated":"(Numeric n) -> Enumerator[Dynamic[top], Dynamic[top]]"}
 {"method_type":"(::Numeric n) -> ::Numeric","translated":"(Numeric n) -> Numeric"}
+{"method_type":"(::Numeric n) { (untyped element) -> void } -> self","translated":"(Numeric n) -> Dynamic[top] { (Dynamic[top] element) -> top }"}
 {"method_type":"(::Numeric n, ::int prec) -> ::BigDecimal","translated":"(Numeric n, Dynamic[top] prec) -> BigDecimal"}
 {"method_type":"(::Numeric n, ?::Integer mode) -> ::BigDecimal","translated":"(Numeric n, ?Integer mode) -> BigDecimal"}
 {"method_type":"(::Numeric other) -> ::Integer","translated":"(Numeric other) -> Integer"}
@@ -3272,6 +3276,7 @@
 {"method_type":"(?::Integer n) { ([ untyped, untyped ] arg0) -> untyped } -> ::NilClass","translated":"(?Integer n) -> NilClass { ([Dynamic[top], Dynamic[top]] arg0) -> Dynamic[top] }"}
 {"method_type":"(?::Integer n) { (untyped arg0) -> untyped } -> ::NilClass","translated":"(?Integer n) -> NilClass { (Dynamic[top] arg0) -> Dynamic[top] }"}
 {"method_type":"(?::Integer number) -> ::Integer","translated":"(?Integer number) -> Integer"}
+{"method_type":"(?::Integer offset) -> ::Enumerator::Lazy[[ E, ::Integer ], R]","translated":"(?Integer offset) -> Enumerator::Lazy[[Dynamic[top], Integer], Dynamic[top]]"}
 {"method_type":"(?::Integer offset) -> ::Enumerator[[ ::Array[E], ::Integer ], ::Enumerator::Product[E]]","translated":"(?Integer offset) -> Enumerator[[Array[Dynamic[top]], Integer], Enumerator::Product[Dynamic[top]]]"}
 {"method_type":"(?::Integer offset) -> ::Enumerator[[ ::Numeric, ::Integer ], void]","translated":"(?Integer offset) -> Enumerator[[Numeric, Integer], top]"}
 {"method_type":"(?::Integer offset) -> ::Enumerator[[ E, ::Integer ], R]","translated":"(?Integer offset) -> Enumerator[[Dynamic[top], Integer], Dynamic[top]]"}
@@ -3280,6 +3285,7 @@
 {"method_type":"(?::Integer offset) { (::Numeric arg0, ::Integer arg1) -> untyped } -> void","translated":"(?Integer offset) -> top { (Numeric arg0, Integer arg1) -> Dynamic[top] }"}
 {"method_type":"(?::Integer offset) { (E arg0, ::Integer arg1) -> untyped } -> R","translated":"(?Integer offset) -> Dynamic[top] { (Dynamic[top] arg0, Integer arg1) -> Dynamic[top] }"}
 {"method_type":"(?::Integer offset) { (E arg0, ::Integer arg1) -> untyped } -> void","translated":"(?Integer offset) -> top { (Dynamic[top] arg0, Integer arg1) -> Dynamic[top] }"}
+{"method_type":"(?::Integer offset) { (E, ::Integer) -> untyped } -> ::Enumerator::Lazy[E, R]","translated":"(?Integer offset) -> Enumerator::Lazy[Dynamic[top], Dynamic[top]] { (Dynamic[top], Integer) -> Dynamic[top] }"}
 {"method_type":"(?::Integer offset, ?::Integer length, ?::Encoding encoding) -> ::String","translated":"(?Integer offset, ?Integer length, ?Encoding encoding) -> String"}
 {"method_type":"(?::Integer perm) -> ::Integer","translated":"(?Integer perm) -> Integer"}
 {"method_type":"(?::Integer pid) -> ::Integer","translated":"(?Integer pid) -> Integer"}

@@ -13,7 +13,7 @@
 //! literal does not settle the question it returns the row's parent label"
 //! (`narrowing.rb:19-21`). That is sound for upstream and an **over-claim
 //! here**: ADR-0043 § 2 grades the proven lane as a raw STRING-set subset, so
-//! `io.fs` where the oracle proved `io.fs.read` is an `OVER`, not a coarser
+//! `io.files` where the oracle proved `io.files.read` is an `OVER`, not a coarser
 //! truth. Every handler below therefore answers upstream's answer EXACTLY where
 //! it can — which is everywhere the literal is in the call node, and the call
 //! node is all any of them reads — and the caller's fallback for anything this
@@ -41,9 +41,10 @@ pub(super) fn apply(handler: &str, node: &CallNode<'_>) -> Option<Vec<String>> {
         "kernel_open" => kernel_open(node),
         "file_open" => mode_labels(node, 1),
         "pathname_open" => mode_labels(node, 0),
-        "time_new" => zero_arg(node, "nondet.time"),
-        "random_new" => zero_arg(node, "nondet.random"),
+        "time_new" => zero_arg(node, "nondeterministic.time"),
+        "random_new" => zero_arg(node, "nondeterministic.random"),
         "uri_open" => uri_open(node),
+        "path_resolution" => path_resolution(node),
         _ => return None,
     })
 }
@@ -75,13 +76,13 @@ fn uri_open(node: &CallNode<'_>) -> Vec<String> {
         return labels(&["io"]);
     };
     if target.starts_with("http://") || target.starts_with("https://") {
-        labels(&["io.net.http"])
+        labels(&["io.network.http"])
     } else if target.starts_with("file://") {
-        labels(&["io.fs.read"])
+        labels(&["io.files.read"])
     } else if target.contains("://") {
         labels(&["io"])
     } else {
-        labels(&["io.fs.read"])
+        labels(&["io.files.read"])
     }
 }
 
@@ -97,6 +98,108 @@ fn zero_arg(node: &CallNode<'_>, label: &str) -> Vec<String> {
     if positional(node).is_empty() { labels(&[label]) } else { Vec::new() }
 }
 
+/// `File.expand_path(path, dir)` and kin (#3908) — an absolute path or dir (or
+/// `__dir__`) never consults the process CWD, and `$HOME` is read only when a
+/// `~` can reach the call: a literal headed by one, an argument nothing
+/// proves, or an unproven `Pathname` receiver. The filesystem read of
+/// `realpath`/`realdirpath` stays whatever the arguments are. A `Pathname`
+/// receiver's own path counts only when it is the literal argument of a
+/// `Pathname.new(...)` construction; any other receiver's path is unproven —
+/// never settled, but a `~` may reach through it.
+fn path_resolution<'pr>(node: &CallNode<'pr>) -> Vec<String> {
+    let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
+    let mut paths: Vec<Node<'pr>> = positional(node);
+    paths.extend(receiver_paths(node));
+    let mut labels: Vec<&str> = Vec::new();
+    if name == "realpath" || name == "realdirpath" {
+        labels.push("io.files.read");
+    }
+    if !paths.iter().any(settled_absolute) {
+        labels.push("reads-global.cwd");
+    }
+    if name == "expand_path"
+        && (paths.iter().any(tilde_possible) || unproven_receiver(node))
+    {
+        labels.push("reads-global.env");
+    }
+    labels.iter().map(|label| (*label).to_string()).collect()
+}
+
+/// A path argument that proves no CWD is consulted: an absolute literal (head,
+/// for an interpolated string) or `__dir__`. `__FILE__` does NOT settle: it is
+/// the path as invoked, relative under common invocations, and a relative dir
+/// is still resolved against the CWD.
+fn settled_absolute(node: &Node<'_>) -> bool {
+    if let Some(literal) = node.as_string_node() {
+        return literal.unescaped().starts_with(b"/");
+    }
+    if let Some(call) = node.as_call_node() {
+        if call.name().as_slice() == b"__dir__" && call.receiver().is_none() {
+            return true;
+        }
+    }
+    literal_prefix(Some(node)).is_some_and(|head| head.starts_with('/'))
+}
+
+/// Whether a `~` may reach the call through this argument: a literal headed by
+/// one, or anything nothing settles — a computed string can hold one. A
+/// settled literal, `__dir__`, `__FILE__` or an explicit nil dir cannot.
+fn tilde_possible(node: &Node<'_>) -> bool {
+    if let Some(literal) = node.as_string_node() {
+        return literal.unescaped().starts_with(b"~");
+    }
+    if node.as_interpolated_string_node().is_some() {
+        return match literal_prefix(Some(node)) {
+            Some(head) => head.starts_with('~'),
+            None => true,
+        };
+    }
+    if node.as_source_file_node().is_some() || node.as_nil_node().is_some() {
+        return false;
+    }
+    if let Some(call) = node.as_call_node() {
+        return !(call.name().as_slice() == b"__dir__" && call.receiver().is_none());
+    }
+    true
+}
+
+/// Whether the receiver may carry a path nothing proves: anything but no
+/// receiver (the File/Dir singleton rows, whose constant receiver is not a
+/// path) and not a literal `Pathname.new(...)`.
+fn unproven_receiver(node: &CallNode<'_>) -> bool {
+    let Some(receiver) = node.receiver() else { return false };
+    if receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some() {
+        return false;
+    }
+    !receiver.as_call_node().is_some_and(|call| {
+        call.name().as_slice() == b"new"
+            && call.receiver().is_some_and(|inner| pathname_constant(&inner))
+    })
+}
+
+/// The path a `Pathname` receiver carries, when it is a literal
+/// `Pathname.new(path)` argument; any other receiver contributes nothing — its
+/// path is unproven, never settled.
+fn receiver_paths<'pr>(node: &CallNode<'pr>) -> Vec<Node<'pr>> {
+    let Some(receiver) = node.receiver() else { return Vec::new() };
+    let Some(call) = receiver.as_call_node() else { return Vec::new() };
+    if call.name().as_slice() != b"new" {
+        return Vec::new();
+    }
+    if !call.receiver().is_some_and(|inner| pathname_constant(&inner)) {
+        return Vec::new();
+    }
+    positional(&call).into_iter().take(1).collect()
+}
+
+fn pathname_constant(node: &Node<'_>) -> bool {
+    if let Some(read) = node.as_constant_read_node() {
+        return read.name().as_slice() == b"Pathname";
+    }
+    node.as_constant_path_node()
+        .is_some_and(|path| path.name().is_some_and(|name| name.as_slice() == b"Pathname"))
+}
+
 /// The direction a mode argument proves. Three states, and the middle one is
 /// the reason this is not a two-way test: **absent** is Ruby's `"r"` default,
 /// **present but unreadable** is genuinely unknown and answers the subsystem
@@ -109,18 +212,18 @@ fn mode_labels(node: &CallNode<'_>, index: usize) -> Vec<String> {
         .into_iter()
         .nth(index)
         .or_else(|| keyword_argument(node, "mode"));
-    let Some(mode) = mode else { return labels(&["io.fs.read"]) };
+    let Some(mode) = mode else { return labels(&["io.files.read"]) };
 
     let Some(canonical) = string_literal(&mode).and_then(|literal| canonical_mode(&literal)) else {
-        return labels(&["io.fs"]);
+        return labels(&["io.files"]);
     };
     if !WRITE_MODES.contains(&canonical.as_str()) {
-        return labels(&["io.fs.read"]);
+        return labels(&["io.files.read"]);
     }
     if canonical.ends_with('+') {
-        labels(&["io.fs.read", "io.fs.write"])
+        labels(&["io.files.read", "io.files.write"])
     } else {
-        labels(&["io.fs.write"])
+        labels(&["io.files.write"])
     }
 }
 
@@ -198,20 +301,20 @@ mod tests {
     #[test]
     fn file_open_reads_the_mode_literal() {
         // Every row measured against the pinned oracle in the probe's § 4c.
-        assert_eq!(narrow("file_open", "File.open(p)").unwrap(), ["io.fs.read"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, "r")"#).unwrap(), ["io.fs.read"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, "w")"#).unwrap(), ["io.fs.write"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, "a")"#).unwrap(), ["io.fs.write"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, "wb")"#).unwrap(), ["io.fs.write"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, "r:UTF-8")"#).unwrap(), ["io.fs.read"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, mode: "w")"#).unwrap(), ["io.fs.write"]);
+        assert_eq!(narrow("file_open", "File.open(p)").unwrap(), ["io.files.read"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, "r")"#).unwrap(), ["io.files.read"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, "w")"#).unwrap(), ["io.files.write"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, "a")"#).unwrap(), ["io.files.write"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, "wb")"#).unwrap(), ["io.files.write"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, "r:UTF-8")"#).unwrap(), ["io.files.read"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, mode: "w")"#).unwrap(), ["io.files.write"]);
         assert_eq!(narrow("file_open", r#"File.open(p, "r+")"#).unwrap(), [
-            "io.fs.read",
-            "io.fs.write"
+            "io.files.read",
+            "io.files.write"
         ]);
         assert_eq!(narrow("file_open", r#"File.open(p, "a+")"#).unwrap(), [
-            "io.fs.read",
-            "io.fs.write"
+            "io.files.read",
+            "io.files.write"
         ]);
     }
 
@@ -219,16 +322,16 @@ mod tests {
     fn a_mode_the_call_computes_answers_the_subsystem_parent() {
         // The three-state middle: PRESENT but unreadable. `File::RDWR` is an
         // integer flag the scan deliberately does not resolve.
-        assert_eq!(narrow("file_open", "File.open(p, mode)").unwrap(), ["io.fs"]);
-        assert_eq!(narrow("file_open", "File.open(p, File::RDWR)").unwrap(), ["io.fs"]);
-        assert_eq!(narrow("file_open", r#"File.open(p, "x")"#).unwrap(), ["io.fs"]);
+        assert_eq!(narrow("file_open", "File.open(p, mode)").unwrap(), ["io.files"]);
+        assert_eq!(narrow("file_open", "File.open(p, File::RDWR)").unwrap(), ["io.files"]);
+        assert_eq!(narrow("file_open", r#"File.open(p, "x")"#).unwrap(), ["io.files"]);
     }
 
     #[test]
     fn pathname_open_reads_the_same_shape_one_argument_left() {
-        assert_eq!(narrow("pathname_open", "p.open").unwrap(), ["io.fs.read"]);
-        assert_eq!(narrow("pathname_open", r#"p.open("w")"#).unwrap(), ["io.fs.write"]);
-        assert_eq!(narrow("pathname_open", "p.open(mode)").unwrap(), ["io.fs"]);
+        assert_eq!(narrow("pathname_open", "p.open").unwrap(), ["io.files.read"]);
+        assert_eq!(narrow("pathname_open", r#"p.open("w")"#).unwrap(), ["io.files.write"]);
+        assert_eq!(narrow("pathname_open", "p.open(mode)").unwrap(), ["io.files"]);
     }
 
     #[test]
@@ -237,8 +340,8 @@ mod tests {
         // The leading literal RUN of an interpolated string counts — the pipe
         // is written out even when the command is not.
         assert_eq!(narrow("kernel_open", r##"open("|#{cmd}")"##).unwrap(), ["io.process"]);
-        assert_eq!(narrow("kernel_open", r#"open("f.txt")"#).unwrap(), ["io.fs.read"]);
-        assert_eq!(narrow("kernel_open", r#"open("f.txt", "w")"#).unwrap(), ["io.fs.write"]);
+        assert_eq!(narrow("kernel_open", r#"open("f.txt")"#).unwrap(), ["io.files.read"]);
+        assert_eq!(narrow("kernel_open", r#"open("f.txt", "w")"#).unwrap(), ["io.files.write"]);
         // A non-literal target is genuinely unknown: file, pipe or URI.
         assert_eq!(narrow("kernel_open", "open(t)").unwrap(), ["io"]);
         assert_eq!(narrow("kernel_open", r##"open("#{t}")"##).unwrap(), ["io"]);
@@ -246,22 +349,68 @@ mod tests {
 
     #[test]
     fn uri_open_splits_on_the_scheme() {
-        assert_eq!(narrow("uri_open", r#"URI.open("https://x/y")"#).unwrap(), ["io.net.http"]);
-        assert_eq!(narrow("uri_open", r#"URI.open("http://x/y")"#).unwrap(), ["io.net.http"]);
-        assert_eq!(narrow("uri_open", r#"URI.open("file:///tmp/x")"#).unwrap(), ["io.fs.read"]);
+        assert_eq!(narrow("uri_open", r#"URI.open("https://x/y")"#).unwrap(), ["io.network.http"]);
+        assert_eq!(narrow("uri_open", r#"URI.open("http://x/y")"#).unwrap(), ["io.network.http"]);
+        assert_eq!(narrow("uri_open", r#"URI.open("file:///tmp/x")"#).unwrap(), ["io.files.read"]);
         assert_eq!(narrow("uri_open", r#"URI.open("ftp://x/y")"#).unwrap(), ["io"]);
-        assert_eq!(narrow("uri_open", r#"URI.open("/tmp/x")"#).unwrap(), ["io.fs.read"]);
+        assert_eq!(narrow("uri_open", r#"URI.open("/tmp/x")"#).unwrap(), ["io.files.read"]);
         assert_eq!(narrow("uri_open", "URI.open(u)").unwrap(), ["io"]);
     }
 
     #[test]
     fn time_and_random_read_zero_positional_arguments() {
-        assert_eq!(narrow("time_new", "Time.new").unwrap(), ["nondet.time"]);
+        assert_eq!(narrow("time_new", "Time.new").unwrap(), ["nondeterministic.time"]);
         assert!(narrow("time_new", "Time.new(2020, 1, 1)").unwrap().is_empty());
         // Keyword arguments are grep_v'd out of the count: still now.
-        assert_eq!(narrow("time_new", r#"Time.new(in: "+09:00")"#).unwrap(), ["nondet.time"]);
-        assert_eq!(narrow("random_new", "Random.new").unwrap(), ["nondet.random"]);
+        assert_eq!(narrow("time_new", r#"Time.new(in: "+09:00")"#).unwrap(), ["nondeterministic.time"]);
+        assert_eq!(narrow("random_new", "Random.new").unwrap(), ["nondeterministic.random"]);
         assert!(narrow("random_new", "Random.new(42)").unwrap().is_empty());
+    }
+
+    #[test]
+    fn path_resolution_reads_absolute_tilde_and_realpath() {
+        // The probe rows of #3908.
+        assert_eq!(
+            narrow("path_resolution", r#"File.expand_path("x")"#).unwrap(),
+            ["reads-global.cwd"]
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"File.expand_path("/abs/x")"#).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"File.expand_path("~/x")"#).unwrap(),
+            ["reads-global.cwd", "reads-global.env"]
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"File.expand_path("x", __dir__)"#).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"File.absolute_path("x")"#).unwrap(),
+            ["reads-global.cwd"]
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"File.realpath("x")"#).unwrap(),
+            ["io.files.read", "reads-global.cwd"]
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"File.realdirpath("/abs")"#).unwrap(),
+            ["io.files.read"]
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"Pathname.new("/abs").expand_path"#).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            narrow("path_resolution", r#"Pathname.new("~").expand_path"#).unwrap(),
+            ["reads-global.cwd", "reads-global.env"]
+        );
+        // An unproven receiver's path is never settled, and a `~` may reach.
+        assert_eq!(
+            narrow("path_resolution", "p.expand_path").unwrap(),
+            ["reads-global.cwd", "reads-global.env"]
+        );
     }
 
     #[test]

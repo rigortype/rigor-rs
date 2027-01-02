@@ -3076,7 +3076,15 @@ impl<'i> Typer<'i> {
                     .iter()
                     .map(|(id, _)| (ast.get(id).span(), id))
                     .collect();
-                spans.sort_by_key(|(span, _)| span.0);
+                // The table is a HashMap: equal-start spans must be ordered by
+                // containment depth, not left to hash iteration. Both
+                // `scope_at` and `scope_inside_closure` scan backward and take
+                // the first hit, so the INNERMOST entry (larger start, then
+                // smaller end, then later pre-order id) must come last. Without
+                // the tie-break an `if` and its single-statement body share a
+                // start offset and the query flips between the pre-guard and
+                // narrowed scopes across processes.
+                spans.sort_by_key(|(span, id)| (span.0, std::cmp::Reverse(span.1), *id));
                 // S11c: the mutation names join the splice ONLY when no
                 // legacy gate already turned the table on for this file.
                 // Where loops, exceptions, indexed writes or specials own
@@ -3101,6 +3109,38 @@ impl<'i> Typer<'i> {
                     mutations_by_def = mutation_names_by_def.clone();
                     names.extend(mutation_names);
                 }
+                // A held local (closure capture / container element / frame
+                // call) must not be served from the evaluator's pre-floor
+                // binding when the legacy env has floored it.
+                let mut held_names: HashSet<String> = HashSet::new();
+                let has_shape_mutation = !indexed.alias_mutations.is_empty()
+                    || !indexed.held_mutations.is_empty()
+                    || !indexed.slot_mutations.is_empty()
+                    || !indexed.element_reads.is_empty()
+                    || ast.iter().any(|(_, n)| {
+                        matches!(n, Node::IndexWrite { .. } | Node::AttrWrite { .. })
+                    });
+                if has_shape_mutation {
+                    for (_, held) in &indexed.held_locals {
+                        held_names.extend(held.iter().cloned());
+                    }
+                }
+                for span in &indexed.held_all_spans {
+                    for (_, n) in ast.iter() {
+                        let nspan = n.span();
+                        if span.0 <= nspan.0 && nspan.1 <= span.1 {
+                            match n {
+                                Node::LocalVariableRead { name, .. }
+                                | Node::LocalVariableWrite { name, .. } => {
+                                    held_names.insert(name.clone());
+                                    names.insert(name.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
                 let loop_spans: Vec<rigor_parse::Span> = ast
                     .iter()
                     .filter_map(|(_, node)| node.loop_region_span())
@@ -3109,6 +3149,7 @@ impl<'i> Typer<'i> {
                     evaluation,
                     spans,
                     names,
+                    held_names,
                     mutation_names: served_mutations,
                     mutation_names_by_def: mutations_by_def,
                     floor_names_by_def,
@@ -3627,6 +3668,13 @@ impl<'i> Typer<'i> {
                 binding
             };
             let Some(ty) = ty else { continue };
+            if loop_scopes.held_names.contains(name)
+                && env.get(name.as_str()).copied().is_some_and(|legacy| {
+                    matches!(interner.get(legacy), Type::Dynamic(_) | Type::Top)
+                })
+            {
+                continue;
+            }
             if env.get(name.as_str()).copied() != Some(ty) {
                 env.insert(std::rc::Rc::from(name.as_str()), ty);
                 touched.push(name.as_str());
@@ -9396,6 +9444,56 @@ impl<'i> Typer<'i> {
                     env,
                     interner,
                 );
+                if indexed.foreign_names.contains(&am.name)
+                    || indexed
+                        .held_all_spans
+                        .iter()
+                        .any(|s| s.0 <= am.span.0 && am.span.1 <= s.1)
+                {
+                    self.floor_held_locals(indexed, am.span, env, interner);
+                }
+            }
+        }
+        for (mspan, _method) in &indexed.held_mutations {
+            if mspan.0 >= span.0 && mspan.1 <= span.1 {
+                self.floor_held_locals(indexed, *mspan, env, interner);
+            }
+        }
+    }
+
+    /// Upstream `AliasMutationFloor`'s held-local floor: a shape mutation on
+    /// a receiver that may be another local's object floors every held local
+    /// whose hand-off may have run first; a frame call (`binding` / `eval` /
+    /// a frame-name call) aliases every local in its scope.
+    fn floor_held_locals(
+        &self,
+        indexed: &IndexedFlow,
+        mutation_span: rigor_parse::Span,
+        env: &mut TypeEnv,
+        interner: &mut Interner,
+    ) {
+        let untyped = interner.untyped();
+        if indexed
+            .held_all_spans
+            .iter()
+            .any(|s| s.0 <= mutation_span.0 && mutation_span.1 <= s.1)
+        {
+            let names: Vec<crate::LocalKey> = env.keys().cloned().collect();
+            for name in names {
+                if !name.starts_with('@') && !name.starts_with('$') {
+                    env.insert(name, untyped);
+                }
+            }
+            return;
+        }
+        for (hspan, names) in &indexed.held_locals {
+            if hspan.0 > mutation_span.0 {
+                continue;
+            }
+            for name in names {
+                if env.contains_key(name.as_str()) {
+                    env.insert(Rc::from(name.as_str()), untyped);
+                }
             }
         }
     }
@@ -11274,6 +11372,10 @@ pub(crate) struct LoopScopes {
     /// is S12 machinery the evaluator does not run for those blocks, so the
     /// legacy floor is the more truthful answer there.
     names: std::collections::HashSet<String>,
+    /// Locals the alias/held floor may floor (closure captures, container
+    /// elements, frame-call scopes): the evaluator's pre-floor binding must
+    /// not override a floored legacy binding at the splice.
+    held_names: std::collections::HashSet<String>,
     /// S11c (#1151): the mutation-content names inside `names` — served at
     /// splice sites only when the evaluator binding carries content evidence
     /// ([`crate::Typer::content_evidenced`]). Empty when the switch is off or
@@ -11911,9 +12013,10 @@ fn collect_statement_mutations(
                         .unwrap_or_else(|| method.clone());
                     if is_shape_mutator(&effective) {
                         if let Some(name) = crate::evaluator::root_local_name(ast, *receiver) {
-                            names.insert(name.clone());
                             if let Some(def) = def {
                                 by_def.entry(def).or_default().insert(name);
+                            } else {
+                                names.insert(name);
                             }
                         }
                     }
@@ -11923,9 +12026,10 @@ fn collect_statement_mutations(
                     ..
                 } => {
                     if let Some(name) = crate::evaluator::root_local_name(ast, *receiver) {
-                        names.insert(name.clone());
                         if let Some(def) = def {
                             by_def.entry(def).or_default().insert(name);
+                        } else {
+                            names.insert(name);
                         }
                     }
                 }

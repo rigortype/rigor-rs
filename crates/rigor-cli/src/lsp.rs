@@ -595,6 +595,9 @@ struct SeverityStamp {
     /// The merged overrides of the ACTIVE bleeding-edge features
     /// (`bleeding_edge::severity_overrides_for`), composed below the user's.
     bleeding_overrides: Vec<(&'static str, severity::ResolvedSeverity)>,
+    /// Issue #2545 — the catalogue ids that cannot report in this run, for
+    /// `suppression.unused`'s token filter.
+    inactive_rules: std::collections::HashSet<String>,
     /// The reference's memoised rule-activation gate: `static.value-use.void` runs
     /// only when its RESOLVED severity is not `:off` (authored `:warning`, every
     /// shipped profile `:off`, promoted by the `use-of-void-value` feature OR by a
@@ -624,7 +627,8 @@ impl SeverityStamp {
             rigor_rules::STATIC_VALUE_USE_VOID,
             None,
         ) != severity::ResolvedSeverity::Off;
-        Self { profile, user_overrides, bleeding_overrides, void_rule_active }
+        let inactive_rules = severity::inactive_suppression_rules(cfg);
+        Self { profile, user_overrides, bleeding_overrides, inactive_rules, void_rule_active }
     }
 
     /// Re-stamp `diag`'s severity from the profile + overrides, returning `false`
@@ -1153,9 +1157,6 @@ fn document_file_key(canonical: Option<&Path>) -> FileKey {
 /// right answer for a file that was deleted.
 fn lower_one(path: &str) -> Option<LoweredAst> {
     let source = std::fs::read(path).ok()?;
-    if rigor_parse::looks_like_erb_template(&source) {
-        return None;
-    }
     // Issue #102: the held AST carries the file's canonical-path identity, the
     // same one a buffer's lowering of that file gets — so the REPLACE swap in
     // `overlay_source_index` preserves the per-file constant gate's answer.
@@ -2986,14 +2987,6 @@ fn compute_diagnostics(
         return (Vec::new(), None, None);
     }
     let bytes = text.as_bytes().to_vec();
-    // Skip ERB templates (matches `check` + the reference's ErbTemplateDetector):
-    // Prism's error recovery over a `<%= … %>` template yields a garbage AST.
-    // `check` runs the same `rigor_parse::looks_like_erb_template` on the file's
-    // bytes; the LSP runs it on the BUFFER's, which is the same predicate over the
-    // content the user is actually editing.
-    if rigor_parse::looks_like_erb_template(&bytes) {
-        return (Vec::new(), None, None);
-    }
     let analysed = panic::catch_unwind(AssertUnwindSafe(|| {
         // Past the depth bound (rigor-rs#412) the buffer is not analysed; it
         // publishes the `internal-error` refusal `check` reports for the file.
@@ -3042,21 +3035,44 @@ fn compute_diagnostics(
         // `static.value-use.void` / `flow.shadowed-rescue-clause` rows slot in
         // by `emission_stage`, not at the tail.
         diags.sort_by_key(|d| rigor_rules::emission_stage(d.rule_id));
+        // Issue #2545 — the rows produced BEFORE the dead-arm filter (and the
+        // marker rows below) are what a suppression marker is credited with.
+        let mut produced: Vec<(usize, &'static str)> = {
+            let lines = ast.line_index();
+            diags
+                .iter()
+                .map(|diag| (lines.line(diag.start_offset), diag.rule_id))
+                .collect()
+        };
         // ADR-47 WD5 (upstream #627) — the dead arm of a decidable version guard
         // reports nothing. Same position as `check`'s stage 3: after every
         // type/flow rule, before `suppression.*` joins the list.
-        let diags = rigor_rules::filter_dead_version_guard_arms(diags, &ast);
+        let mut diags = rigor_rules::filter_dead_version_guard_arms(diags, &ast);
+        let marker_rows = rigor_rules::suppression_marker_diagnostics(&comments);
+        {
+            let lines = ast.line_index();
+            for row in &marker_rows {
+                produced.push((lines.line(row.start_offset), row.rule_id));
+            }
+        }
+        diags.extend(marker_rows);
+        let unused = rigor_rules::unused_suppression_diagnostics_for_file(
+            &ast,
+            &comments,
+            &produced,
+            Some(&project.stamp.inactive_rules),
+        );
         // The cache's payload rides back beside the guard's sample and on the
         // SAME condition: a guard-off dispatch built the single-file index
         // hover/completion already build per request, so caching it would buy
         // nothing and cost staleness (probe §4 — this is the one gate that keeps
         // the fallback posture literally unchanged).
         let project_index = overlay_build.is_some().then(|| Arc::clone(&source));
-        Ok(Some((diags, comments, overlay_build, project_index, ast.share_line_index())))
+        Ok(Some((diags, comments, unused, overlay_build, project_index, ast.share_line_index())))
     }));
 
-    let (mut diags, comments, overlay_build, project_index, lines) = match analysed {
-        Ok(Ok(Some(quint))) => quint,
+    let (diags, comments, unused, overlay_build, project_index, lines) = match analysed {
+        Ok(Ok(Some(sextuple))) => sextuple,
         Ok(Err(msg)) => {
             let skipped = crate::depth_refusal_diag(msg);
             let lines = LineIndex::new(text.as_bytes());
@@ -3064,9 +3080,6 @@ fn compute_diagnostics(
         }
         Ok(Ok(None)) | Err(_) => return (Vec::new(), None, None),
     };
-    // Suppression-marker surveillance, before `filter_suppressed` (self-suppressible).
-    diags.extend(rigor_rules::suppression_marker_diagnostics(&comments));
-
     // Inline `# rigor:disable` suppression (same as `check`): key each diag on its
     // 1-based line, filter, then drop config-`disable:`d rules.
     let with_lines: Vec<(usize, rigor_rules::Diagnostic)> = diags
@@ -3081,7 +3094,14 @@ fn compute_diagnostics(
     // suppression that ran after it would be deciding on a re-stamped severity.
     // (`check` then applies the ADR-22 baseline after the stamp; the LSP has no
     // baseline — see the stage-3-parity note.)
-    let out = filter_suppressed(with_lines, &comments)
+    let mut kept = filter_suppressed(with_lines, &comments);
+    // Issue #2545 — `suppression.unused` joins AFTER the filter.
+    kept.extend(
+        unused
+            .into_iter()
+            .map(|diag| (lines.line(diag.start_offset), diag)),
+    );
+    let out = kept
         .into_iter()
         .filter(|(_, d)| !project.disable.suppresses(d.rule_id))
         .filter_map(|(_, mut d)| {

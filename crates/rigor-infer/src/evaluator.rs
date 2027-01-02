@@ -431,6 +431,7 @@ fn evaluate_program_with_shadow(
         break_value_sink: None,
         iterated_depth: 0,
         unevaluated_operand: 0,
+        operand_value_depth: 0,
         skip_chain_kill_for: None,
         chain_receiver_operand: None,
         in_singleton_class: false,
@@ -711,6 +712,9 @@ struct Evaluator<'a, 'i> {
     /// must not write the rebuilt carrier: the argument never ran
     /// (rigor-rs#993).
     unevaluated_operand: u32,
+    /// Depth of OPERAND positions (call receiver/arguments, block-pass) where
+    /// a write is another expression's operand (#3848).
+    operand_value_depth: u32,
     /// Receiver-read node of a live chain address whose root mention must
     /// not invalidate the chain fact it reads (legacy `f11`).
     skip_chain_kill_for: Option<NodeId>,
@@ -1497,7 +1501,8 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             } if self.loop_shadow && SCOPE_BINDERS_SWITCH_DEFAULT => {
                 let ty = type_of_in_scope(self.ast, self.typer, node, scope, self.interner);
                 if !(evaluated || closure_evaluated) {
-                    (ty, scope.clone())
+                    let post = self.operand_chain_after(node, scope.clone());
+                    (ty, post)
                 } else {
                     let mut post = scope.clone();
                     if let Some(receiver) = receiver {
@@ -6996,6 +7001,194 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         if is_and { !truthy } else { truthy }
     }
 
+    /// The stable local/ivar root of a receiver node.
+    fn stable_chain_root(&self, node: NodeId) -> Option<(ChainReceiverKind, String)> {
+        match self.ast.get(node) {
+            Node::LocalVariableRead { name, .. } => {
+                Some((ChainReceiverKind::Local, name.clone()))
+            }
+            Node::VariableRead { name, .. }
+                if name.starts_with('@') && !name.starts_with("@@") =>
+            {
+                Some((ChainReceiverKind::Ivar, name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `value` reads or writes the chain attribute `(kind, root, attr)`
+    /// itself (then the scope before the expression types it; keep the fact).
+    fn operand_value_reads_attribute(
+        &self,
+        value: NodeId,
+        kind: ChainReceiverKind,
+        root: &str,
+        attr: &str,
+    ) -> bool {
+        let span = self.ast.get(value).span();
+        self.ast.iter().any(|(_, node)| {
+            let node_span = node.span();
+            if node_span.0 < span.0 || node_span.1 > span.1 {
+                return false;
+            }
+            let Node::Call { receiver: Some(receiver), method, .. } = node else {
+                return false;
+            };
+            method == attr && self.stable_chain_root(*receiver) == Some((kind, root.to_string()))
+        })
+    }
+
+    fn fact_admits_gradual(&self, fact: TypeId, ty: TypeId) -> bool {
+        if let Type::Union(members) = self.interner.get(ty) {
+            if members
+                .iter()
+                .any(|&member| matches!(self.interner.get(member), Type::Dynamic(_)))
+            {
+                return true;
+            }
+        }
+        self.gradual_accepts(fact, ty)
+    }
+
+    /// #3848 `OperandChainEffects.after`: the scope past an expression that
+    /// writes an attribute of a stable root in operand position, dropping only
+    /// the written attribute's fact when the value written does not admit it.
+    fn operand_chain_after(&mut self, node: NodeId, scope: Scope) -> Scope {
+        let (receiver, attribute, value, compound) = match self.ast.get(node) {
+            Node::Call {
+                receiver: Some(receiver),
+                method,
+                args,
+                attribute_write,
+                ..
+            } => {
+                let attr = if *attribute_write {
+                    let Some(attr) = method.strip_suffix('=') else { return scope };
+                    attr.to_string()
+                } else if let Some(sent) =
+                    crate::flow_writes::literal_send_target(self.ast, self.ast.get(node))
+                {
+                    if args.len() != 2 {
+                        return scope;
+                    }
+                    let Some(attr) = sent.strip_suffix('=') else { return scope };
+                    attr.to_string()
+                } else {
+                    return scope;
+                };
+                (*receiver, attr, args.last().copied(), None)
+            }
+            Node::AttrWrite {
+                receiver: Some(receiver),
+                read_name,
+                compound,
+                value,
+                ..
+            } => (*receiver, read_name.clone(), Some(*value), Some(compound.clone())),
+            _ => return scope,
+        };
+        let Some((kind, root)) = self.stable_chain_root(receiver) else { return scope };
+        let Some(fact) = scope.method_chain_narrowing(kind, &root, &attribute) else {
+            return scope;
+        };
+        if let Some(Compound::Or) = compound {
+            if crate::narrowing::narrow_falsey_is_bottom(Some(self.typer), self.interner, fact) {
+                return scope;
+            }
+        }
+        if let Some(Compound::And) = compound {
+            if crate::narrowing::narrow_truthy_is_bottom(Some(self.typer), self.interner, fact) {
+                return scope;
+            }
+        }
+        let Some(value) = value else { return scope };
+        if self.operand_value_reads_attribute(value, kind, &root, &attribute) {
+            return scope;
+        }
+        let value_ty =
+            crate::narrowing::type_of_in_scope(self.ast, self.typer, value, &scope, self.interner);
+        let after = match compound {
+            None => value_ty,
+            Some(Compound::Or) => {
+                let truthy = self.typer.narrow_truthy(fact, self.interner);
+                rigor_types::Algebra::union(self.interner, &[truthy, value_ty])
+            }
+            Some(Compound::And) => {
+                let falsey = self.typer.narrow_falsey(fact, self.interner);
+                rigor_types::Algebra::union(self.interner, &[falsey, value_ty])
+            }
+            Some(Compound::Op(op)) => {
+                let env = scope.type_env();
+                let op_kind = rigor_parse::OpWriteKind::Operator(op);
+                self.typer.op_write_result(
+                    self.ast,
+                    node,
+                    fact,
+                    &op_kind,
+                    value,
+                    value_ty,
+                    &env,
+                    self.interner,
+                )
+            }
+        };
+        if self.fact_admits_gradual(fact, after) {
+            scope
+        } else {
+            scope.without_method_chain_narrowing(kind, &root, &attribute)
+        }
+    }
+
+    /// `IndexedNarrowing.invalidate_chain_after_call` (#3807/#3848): drop the
+    /// root's chain facts after a call on it, except a proven repeatable read
+    /// or a write that is another expression's operand (which drops only the
+    /// written attribute).
+    fn chain_after_call(
+        &mut self,
+        node: NodeId,
+        receiver: NodeId,
+        method: &str,
+        post_scope: Scope,
+        call_in_operand: bool,
+    ) -> Scope {
+        if call_in_operand {
+            let is_attr_write = matches!(
+                self.ast.get(node),
+                Node::Call { attribute_write: true, .. }
+            ) || crate::flow_writes::literal_send_target(self.ast, self.ast.get(node))
+                .is_some_and(|sent| sent.ends_with('='));
+            if is_attr_write {
+                return self.operand_chain_after(node, post_scope);
+            }
+            return post_scope;
+        }
+        let Some((kind, name)) = self.stable_chain_root(receiver) else {
+            return post_scope;
+        };
+        let dropped = post_scope.without_method_chain_narrowings_for(kind, &name);
+        let has_facts = !dropped.same_object(&post_scope);
+        if kind == ChainReceiverKind::Local {
+            let live_address =
+                post_scope.method_chain_narrowing(ChainReceiverKind::Local, &name, method).is_some();
+            let receiver_read = live_address && self.chain_receiver_operand == Some(node);
+            if receiver_read {
+                return post_scope;
+            }
+        }
+        if has_facts
+            && crate::chain_read_stability::stable_read(
+                self.ast,
+                self.typer,
+                node,
+                &post_scope,
+                self.interner,
+            )
+        {
+            return post_scope;
+        }
+        dropped
+    }
+
     /// The operand-order half of `eval_call`. What this arm must not leave
     /// unordered is the call's own receiver/argument evaluation — retry
     /// re-runs those writes in source order on every pass. Literal block
@@ -7019,6 +7212,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         let mut post_scope = scope.clone();
         let mut operand_types = HashMap::new();
         let mut operand_has_effect = false;
+        let call_in_operand = self.operand_value_depth > 0;
         let recv_ty = if let Some(receiver) = receiver {
             let prev_skip = self.skip_chain_kill_for;
             let prev_receiver_operand = self.chain_receiver_operand;
@@ -7031,7 +7225,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     self.skip_chain_kill_for = Some(receiver);
                 }
             }
+            self.operand_value_depth += 1;
             let (ty, post) = self.evaluate(receiver, &post_scope);
+            self.operand_value_depth -= 1;
             self.skip_chain_kill_for = prev_skip;
             self.chain_receiver_operand = prev_receiver_operand;
             operand_types.insert(receiver, ty);
@@ -7055,7 +7251,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
         let mut arg_types = Vec::with_capacity(args.len());
         for &arg in args {
+            self.operand_value_depth += 1;
             let (ty, post) = self.evaluate(arg, &post_scope);
+            self.operand_value_depth -= 1;
             operand_types.insert(arg, ty);
             operand_has_effect |= self.has_operand_effect(arg);
             arg_types.push(Some(ty));
@@ -7066,7 +7264,9 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // expression is an operand of the call and evaluates after `args`.
         if block_span.is_none() {
             for &expr in block_body {
+                self.operand_value_depth += 1;
                 let (ty, post) = self.evaluate(expr, &post_scope);
+                self.operand_value_depth -= 1;
                 operand_types.insert(expr, ty);
                 operand_has_effect |= self.has_operand_effect(expr);
                 post_scope = post;
@@ -7119,28 +7319,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // has happened by this point; later reads cannot keep a chain fact
         // derived through the same stable root.
         if let Some(receiver) = receiver {
-            match self.ast.get(receiver) {
-                Node::LocalVariableRead { name, .. } => {
-                    let live_address = post_scope
-                        .method_chain_narrowing(ChainReceiverKind::Local, name, method)
-                        .is_some();
-                    let receiver_read =
-                        live_address && self.chain_receiver_operand == Some(node);
-                    if !receiver_read {
-                        post_scope = post_scope
-                            .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
-                    }
+            post_scope = self.chain_after_call(node, receiver, method, post_scope, call_in_operand);
+            if !call_in_operand {
+                if let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) {
                     if crate::flow_writes::MUTATOR_METHODS.contains(&method) {
                         post_scope = post_scope.without_narrowed_class_fact(name);
                     }
                 }
-                Node::VariableRead { name, .. }
-                    if name.starts_with('@') && !name.starts_with("@@") =>
-                {
-                    post_scope = post_scope
-                        .without_method_chain_narrowings_for(ChainReceiverKind::Ivar, name);
-                }
-                _ => {}
             }
             if let Some(name) = root_variable_name(self.ast, receiver) {
                 let span = self.ast.get(node).span();
@@ -7997,28 +8182,19 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             ..
         } = self.ast.get(node)
         {
-            match self.ast.get(*receiver) {
-                Node::LocalVariableRead { name, .. } => {
-                    let live_address = post_scope
-                        .method_chain_narrowing(ChainReceiverKind::Local, name, method)
-                        .is_some();
-                    let receiver_read =
-                        live_address && self.chain_receiver_operand == Some(node);
-                    if !receiver_read {
-                        post_scope = post_scope
-                            .without_method_chain_narrowings_for(ChainReceiverKind::Local, name);
-                    }
-                    if crate::flow_writes::MUTATOR_METHODS.contains(&method.as_str()) {
-                        post_scope = post_scope.without_narrowed_class_fact(name);
-                    }
+            let receiver = *receiver;
+            let dropped = self.chain_after_call(
+                node,
+                receiver,
+                method.as_str(),
+                post_scope.clone(),
+                false,
+            );
+            post_scope = dropped;
+            if let Node::LocalVariableRead { name, .. } = self.ast.get(receiver) {
+                if crate::flow_writes::MUTATOR_METHODS.contains(&method.as_str()) {
+                    post_scope = post_scope.without_narrowed_class_fact(name);
                 }
-                Node::VariableRead { name, .. }
-                    if name.starts_with('@') && !name.starts_with("@@") =>
-                {
-                    post_scope = post_scope
-                        .without_method_chain_narrowings_for(ChainReceiverKind::Ivar, name);
-                }
-                _ => {}
             }
         }
         // Receiver mutation is a scope effect even though the rest of
@@ -9997,6 +10173,7 @@ pub(crate) fn evaluate_body_with_collector(
         break_value_sink: None,
         iterated_depth: 0,
         unevaluated_operand: 0,
+        operand_value_depth: 0,
         skip_chain_kill_for: None,
         chain_receiver_operand: None,
         in_singleton_class: false,
@@ -10040,6 +10217,7 @@ pub(crate) fn evaluate_program_with_seed_for_tests(
         break_value_sink: None,
         iterated_depth: 0,
         unevaluated_operand: 0,
+        operand_value_depth: 0,
         skip_chain_kill_for: None,
         chain_receiver_operand: None,
         in_singleton_class: false,
@@ -10121,6 +10299,7 @@ mod tests {
             break_value_sink: None,
             iterated_depth: 0,
             unevaluated_operand: 0,
+            operand_value_depth: 0,
             skip_chain_kill_for: None,
             chain_receiver_operand: None,
             in_singleton_class: false,

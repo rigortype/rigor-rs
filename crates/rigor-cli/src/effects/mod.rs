@@ -81,6 +81,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod collect;
+mod memo_shape;
 mod narrowing;
 mod ownership;
 
@@ -148,7 +149,7 @@ pub fn cmd_effects(args: &[String]) -> ExitCode {
         Switch::new("format", &[("format", false)], ArgStyle::Required, ValueKind::Exact(&["text", "json"]), "--format", "=FORMAT", &["Output format: text (default) or json"]),
         Switch::new("full", &[("full", false)], ArgStyle::Flag, ValueKind::Raw, "--full", "", &["List every method, including the ones with nothing to say"]),
         Switch::new("label", &[("label", false)], ArgStyle::Required, ValueKind::Raw, "--label", "=LABEL", &["Only methods carrying LABEL (or a label under it), in either lane"]),
-        Switch::new("pure", &[("pure", false)], ArgStyle::Flag, ValueKind::Raw, "--pure", "", &["Only methods proven to do nothing beyond mutate.local — the %a{pure} set"]),
+        Switch::new("pure", &[("pure", false)], ArgStyle::Flag, ValueKind::Raw, "--pure", "", &["Only methods proven to have no effect — the %a{pure} set"]),
         Switch::new("limit", &[("limit", false)], ArgStyle::Required, ValueKind::Int, "--limit", "=N", &["Print at most N methods"]),
         Switch::new("why", &[("why", false)], ArgStyle::Flag, ValueKind::Raw, "--why", "", &["Expand each method's unresolved reasons and declared-lane sources"]),
         Switch::new("list-labels", &[("list-labels", false)], ArgStyle::Flag, ValueKind::Raw, "--list-labels", "", &["Print the effect vocabulary this project can name, and exit"]),
@@ -311,7 +312,7 @@ fn help() -> String {
            --format=FORMAT      Output format: text (default) or json\n  \
            --full               List every method, including the ones with nothing to say\n  \
            --label=LABEL        Only methods carrying LABEL (or a label under it), in either lane\n  \
-           --pure               Only methods proven to do nothing beyond mutate.local\n  \
+           --pure               Only methods proven to have no effect\n  \
            --limit=N            Print at most N methods\n  \
            --why                Expand each method's unresolved reasons and declared-lane sources\n  \
            --list-labels        Print the effect vocabulary this project can name, and exit\n\n\
@@ -472,7 +473,7 @@ impl Row {
     /// report now omits rows; the differential always passes `--full`.
     #[cfg(test)]
     fn trivial(&self) -> bool {
-        self.exhaustive && self.effects.iter().all(|label| label == "mutate.local")
+        self.exhaustive && self.effects.is_empty()
     }
 }
 
@@ -511,10 +512,35 @@ fn report_rows(
             if plugins && causes.is_empty() {
                 causes.push(("plugin-attribution".to_string(), None));
             }
+            // Propagator `seed` (#409): a method whose own summary carries
+            // `unknown-ownership` may mutate the object its memo write filled,
+            // so its proven `writes-this.memo` reads `writes-this`. The direct
+            // summary (the snapshot's `methods:`) keeps the memo label.
+            let mut effects = summary.proven();
+            if effects.iter().any(|label| label == "writes-this.memo") {
+                let unknown_ownership =
+                    causes.iter().any(|(cause, _)| cause == collect::UNKNOWN_OWNERSHIP);
+                if unknown_ownership || summary.untyped_mutating_call() {
+                    let mut rewritten = std::collections::BTreeSet::new();
+                    for label in effects {
+                        if label == "writes-this.memo" {
+                            // An exact `unknown-ownership` cause proves the
+                            // propagator's `unmemo` rewrite; an uncertain one
+                            // drops the label (UNDER, never an OVER).
+                            if unknown_ownership {
+                                rewritten.insert("writes-this".to_string());
+                            }
+                        } else {
+                            rewritten.insert(label);
+                        }
+                    }
+                    effects = rewritten.into_iter().collect();
+                }
+            }
             Row {
                 selected: selected_keys.contains(&key),
                 key,
-                effects: summary.proven(),
+                effects,
                 exhaustive,
                 causes,
                 direct: summary.bundles().clone(),
@@ -537,9 +563,6 @@ fn printed(row: &Row, full: bool) -> bool {
 fn scan_file(path: &str) -> std::collections::BTreeMap<String, Summary> {
     let empty = std::collections::BTreeMap::new();
     let Ok(source) = std::fs::read(path) else { return empty };
-    if rigor_parse::looks_like_erb_template(&source) {
-        return empty;
-    }
     let Ok(result) = rigor_parse::parse_bounded(&source) else { return empty };
     if result.errors().next().is_some() {
         return empty;
@@ -746,7 +769,7 @@ mod tests {
         assert!(annotation_hint("%a{ pure }"));
         assert!(annotation_hint("  %a{rigor:v1:effect io.db}"));
         assert!(annotation_hint("%a{rigor:v1:effect}"));
-        assert!(annotation_hint("  # @rbs %a{rigor:v1:effect io.db, nondet.time}"));
+        assert!(annotation_hint("  # @rbs %a{rigor:v1:effect io.db, nondeterministic.time}"));
         // …and nothing else. A near-miss must NOT suppress the whole report.
         assert!(!annotation_hint("%a{purely}"));
         assert!(!annotation_hint("%a{rigor:v1:effects io.db}"));
@@ -771,9 +794,9 @@ mod tests {
 
     #[test]
     fn trivial_reads_the_taint_bit_and_is_reachable_from_slice_3() {
-        assert!(!row("C#m", &["mutate.local"], false, &[("dynamic-receiver", None)]).trivial());
-        assert!(row("C#m", &["mutate.local"], true, &[]).trivial());
-        assert!(!row("C#m", &["io.fs.read"], true, &[]).trivial(), "a real label is never trivial");
+        assert!(!row("C#m", &[], false, &[("dynamic-receiver", None)]).trivial());
+        assert!(row("C#m", &[], true, &[]).trivial());
+        assert!(!row("C#m", &["io.files.read"], true, &[]).trivial(), "a real label is never trivial");
     }
 
     #[test]
@@ -781,22 +804,22 @@ mod tests {
         let rows = vec![Row {
             selected: true,
             key: "C#m".to_string(),
-            effects: vec!["io.fs.read".to_string()],
+            effects: vec!["io.files.read".to_string()],
             exhaustive: false,
             causes: vec![("unresolved-self-call".to_string(), Some("helper".to_string()))],
-            direct: [("catalogue:File.read".to_string(), ["io.fs.read".to_string()].into())]
+            direct: [("catalogue:File.read".to_string(), ["io.files.read".to_string()].into())]
                 .into_iter()
                 .collect(),
         }];
         let payload: serde_json::Value =
             serde_json::from_str(&render_json(&rows, true, "", false)).expect("valid JSON");
         let entry = &payload["methods"]["C#m"];
-        assert_eq!(entry["effects"], serde_json::json!(["io.fs.read"]));
+        assert_eq!(entry["effects"], serde_json::json!(["io.files.read"]));
         assert_eq!(entry["declared"], serde_json::json!([]));
         assert_eq!(entry["exhaustive"], serde_json::json!(false));
         // Upstream's `causes` spelling exactly, `port-incomplete` retired.
         assert_eq!(entry["causes"], serde_json::json!([["unresolved-self-call", "helper"]]));
-        assert_eq!(entry["direct"]["catalogue:File.read"], serde_json::json!(["io.fs.read"]));
+        assert_eq!(entry["direct"]["catalogue:File.read"], serde_json::json!(["io.files.read"]));
 
         // A cause with no detail renders `null`, not the string "null".
         let bare = vec![row("C#n", &[], false, &[("dynamic-send", None)])];
@@ -970,14 +993,14 @@ mod tests {
 
         std::fs::write(
             &config_path,
-            b"paths:\n  - lib\neffects:\n  attribution:\n    \"Gem::Client#call\": [io.net]\n",
+            b"paths:\n  - lib\neffects:\n  attribution:\n    \"Gem::Client#call\": [io.network]\n",
         )
         .unwrap();
         assert!(carries_effect_annotations(&cfg, &config_path, &files, &root));
 
         // An `effects:` block with no `attribution:` is not a declared-lane
         // producer and must not suppress.
-        std::fs::write(&config_path, b"paths:\n  - lib\neffects:\n  tolerated: [io.fs]\n").unwrap();
+        std::fs::write(&config_path, b"paths:\n  - lib\neffects:\n  tolerated: [io.files]\n").unwrap();
         assert!(!carries_effect_annotations(&cfg, &config_path, &files, &root));
 
         // …and a config neither loader can read refuses to report at all:
@@ -1021,7 +1044,7 @@ mod tests {
         // THE MUST-STILL-FIRE CONTROL: an `effects:` block carrying neither
         // producer key, no `plugins:`, no annotation — this project must still
         // be reported, and must still produce its method with its real label.
-        std::fs::write(&config_path, b"paths:\n  - lib\neffects:\n  tolerated: [io.fs]\n").unwrap();
+        std::fs::write(&config_path, b"paths:\n  - lib\neffects:\n  tolerated: [io.files]\n").unwrap();
         assert!(!carries_effect_annotations(&cfg, &config_path, &files, &root));
         let rows = report_rows(&files, &all_files(&files), false);
         assert_eq!(rows.len(), 1, "the control project must report its method");

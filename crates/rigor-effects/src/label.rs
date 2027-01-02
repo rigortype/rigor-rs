@@ -3,24 +3,28 @@
 //! Ported from the reference's `lib/rigor/effects/label.rb` (ADR-103 WD1;
 //! normative upstream in `docs/type-specification/effect-labels.md`).
 //!
-//! A label is a dot-path of lowercase segments — `io`, `io.net.http`,
-//! `nondet.time`. The relation that matters is **segment-aware prefix
-//! subsumption**: `io` admits `io.net.http` and rejects `iota`. Every function
-//! here is pure and total; a malformed input is answered, never panicked on, so
-//! a caller can ask [`valid`] and the rest in either order.
+//! A label is a dot-path of lowercase segments — `io`, `io.network.http`,
+//! `nondeterministic.time`, `writes-this.memo`. The relation that matters is
+//! **segment-aware prefix subsumption**: `io` admits `io.network.http` and
+//! rejects `iota`. Every function here is pure and total; a malformed input is
+//! answered, never panicked on, so a caller can ask [`valid`] and the rest in
+//! either order.
 
 const SEPARATOR: char = '.';
 
 /// Whether `label` is a well-formed label.
 ///
-/// The grammar is `label = segment { "." segment }`, `segment = [a-z][a-z0-9]*`
-/// — the reference's `Label::PATTERN` (`label.rb:16`), hand-matched rather than
-/// compiled, so a crate whose whole point is having no dependencies does not
-/// acquire `regex` for one production. Deliberately narrow: no underscores, no
-/// hyphens, no uppercase, no empty segment, no trailing dot. Upstream anchors
-/// with `\A`/`\z` and not `^`/`$` — an envelope reader must not accept a
-/// smuggled newline — which falls out here because `\n` is not an admitted
-/// byte in any position.
+/// The grammar is `label = segment { "." segment }`,
+/// `segment = [a-z][a-z0-9]*(?:-[a-z0-9]+)*` — the reference's
+/// `Label::PATTERN` (`label.rb:19`), hand-matched rather than compiled, so a
+/// crate whose whole point is having no dependencies does not acquire `regex`
+/// for one production. A hyphen sits INSIDE a segment, between alphanumerics,
+/// so PHPStan 2.4's names spell as it spells them (`writes-global`,
+/// `writes-this.memo`); it never joins segments. Deliberately narrow: no
+/// underscores, no uppercase, no leading/trailing/doubled hyphen, no empty
+/// segment, no trailing dot. Upstream anchors with `\A`/`\z` and not `^`/`$` —
+/// an envelope reader must not accept a smuggled newline — which falls out here
+/// because `\n` is not an admitted byte in any position.
 ///
 /// The reference additionally answers `false` for a non-String; Rust's type
 /// system carries that, so the port takes `&str`.
@@ -30,18 +34,31 @@ pub fn valid(label: &str) -> bool {
         return false;
     }
     label.split(SEPARATOR).all(|segment| {
-        let mut chars = segment.chars();
-        match chars.next() {
+        let bytes = segment.as_bytes();
+        match bytes.first() {
             Some(first) if first.is_ascii_lowercase() => {}
             _ => return false,
         }
-        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        let mut previous_hyphen = false;
+        for &byte in &bytes[1..] {
+            if byte == b'-' {
+                if previous_hyphen {
+                    return false;
+                }
+                previous_hyphen = true;
+            } else if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+                previous_hyphen = false;
+            } else {
+                return false;
+            }
+        }
+        !previous_hyphen
     })
 }
 
-/// The label's segments, outermost first: `"io.net.http"` -> `["io", "net",
-/// "http"]`. A malformed label yields an empty vector rather than a partial
-/// parse.
+/// The label's segments, outermost first: `"io.network.http"` -> `["io",
+/// "network", "http"]`. A malformed label yields an empty vector rather than a
+/// partial parse.
 #[must_use]
 pub fn segments(label: &str) -> Vec<&str> {
     if !valid(label) {
@@ -112,14 +129,30 @@ mod tests {
     #[test]
     fn valid_accepts_a_single_segment_and_a_dot_path() {
         assert!(valid("io"));
-        assert!(valid("io.net.http"));
-        assert!(valid("nondet.time"));
+        assert!(valid("io.network.http"));
+        assert!(valid("nondeterministic.time"));
     }
 
     #[test]
     fn valid_accepts_digits_after_the_first_character_of_a_segment() {
         assert!(valid("io.s3"));
         assert!(valid("h2"));
+    }
+
+    #[test]
+    fn valid_accepts_a_hyphen_inside_a_segment() {
+        assert!(valid("writes-this"));
+        assert!(valid("writes-this.memo"));
+        assert!(valid("reads-global.stat-cache"));
+        assert!(valid("a-b-c"));
+        assert!(valid("a1-b2.c3-d4"));
+    }
+
+    #[test]
+    fn valid_rejects_a_hyphen_outside_the_segment_grammar() {
+        for candidate in ["-io", "io-", "io--net", "a.b-", "a.-b", "io.-net", "io.net-"] {
+            assert!(!valid(candidate), "expected {candidate:?} to be rejected");
+        }
     }
 
     #[test]
@@ -131,7 +164,7 @@ mod tests {
 
     #[test]
     fn valid_rejects_separators_the_grammar_does_not_have() {
-        for candidate in ["io-net", "io_net", "io/net", "io net", "email:send"] {
+        for candidate in ["io_net", "io/net", "io net", "email:send", "writes_args"] {
             assert!(!valid(candidate), "expected {candidate:?} to be rejected");
         }
     }
@@ -150,14 +183,15 @@ mod tests {
 
     #[test]
     fn subsumes_admits_a_descendant() {
-        assert!(subsumes("io", "io.net.http"));
-        assert!(subsumes("io.net", "io.net.http"));
+        assert!(subsumes("io", "io.network.http"));
+        assert!(subsumes("io.network", "io.network.http"));
+        assert!(subsumes("writes-this", "writes-this.memo"));
     }
 
     #[test]
     fn subsumes_is_reflexive() {
         assert!(subsumes("io", "io"));
-        assert!(subsumes("io.net.http", "io.net.http"));
+        assert!(subsumes("io.network.http", "io.network.http"));
     }
 
     #[test]
@@ -165,13 +199,14 @@ mod tests {
         // The whole point of the relation: a string-prefix test says true here.
         assert!(!subsumes("io", "iota"));
         assert!(!subsumes("cache", "cachet.read"));
-        assert!(!subsumes("mutate.self", "mutate.selfish"));
+        assert!(!subsumes("writes-this", "writes-thisish"));
+        assert!(!subsumes("writes", "writes-this"));
     }
 
     #[test]
     fn subsumes_does_not_run_upwards() {
-        assert!(!subsumes("io.net.http", "io.net"));
-        assert!(!subsumes("io.net", "io"));
+        assert!(!subsumes("io.network.http", "io.network"));
+        assert!(!subsumes("io.network", "io"));
     }
 
     #[test]

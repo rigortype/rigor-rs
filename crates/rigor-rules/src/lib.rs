@@ -48,6 +48,7 @@ mod scope;
 mod shadowed_rescue;
 mod suppression;
 mod suppression_markers;
+pub mod unused_suppression;
 mod void_value_use;
 
 pub use dead_version_guard::{
@@ -62,15 +63,19 @@ pub use rule_catalog::{
     FLOW_ALWAYS_TRUTHY_CONDITION, FLOW_DEAD_ASSIGNMENT, FLOW_DUPLICATE_HASH_KEY,
     FLOW_RETURN_IN_ENSURE, FLOW_SHADOWED_RESCUE_CLAUSE, FLOW_UNREACHABLE_BRANCH,
     STATIC_VALUE_USE_VOID, SUPPRESSION_EMPTY, SUPPRESSION_UNKNOWN_MARKER, SUPPRESSION_UNKNOWN_RULE,
+    SUPPRESSION_UNUSED,
 };
 pub use shadowed_rescue::shadowed_rescue_diagnostics;
 pub use suppression::{
     all_canonical_rules, config_disables_plugin_row, config_disables_pre_eval, filter_suppressed,
     implemented_rules, is_effective_disable_token, is_inert_builtin_token, is_non_check_engine_token,
-    known_suppression_token, legacy_alias as legacy_rule_alias, legacy_aliases, rule_families,
-    SuppressSet,
+    known_suppression_token, legacy_alias as legacy_rule_alias, legacy_aliases,
+    resolve_rule_token, rule_families, SuppressSet,
 };
 pub use suppression_markers::suppression_marker_diagnostics;
+pub use unused_suppression::{
+    unused_suppression_diagnostics, unused_suppression_diagnostics_for_file,
+};
 pub use void_value_use::void_value_use_diagnostics;
 
 // Crate-internal names the sibling modules reach as `crate::NAME` (the rule

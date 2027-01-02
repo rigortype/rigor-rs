@@ -2,7 +2,7 @@
 #
 # Source: crates/rigor-effects/vendor/effects/core.yml — the VENDORED catalogue,
 # i.e. the bytes the measured binary compiles in.
-# schema 1, vocabulary 1, 82 classes.
+# schema 1, vocabulary 2, 86 classes.
 #
 # The POSTURE-TIER over-claim gate (issue #106). Upstream gates a class's
 # default `posture:` on the receiver's typing — `posture_allowed?` refuses it
@@ -22,7 +22,7 @@
 
 # --- the posture tier, isolated ----------------------------------------------
 #
-# One method per class carrying a `posture:` (82 of 82).
+# One method per class carrying a `posture:` (86 of 86).
 # `zz_uncatalogued_zz` is rowed by no class and is not a universal name, so a
 # proven label here can only have come from the class default. A class whose
 # posture resolves to ∅ is included anyway: it is an exhaustiveness probe for
@@ -89,7 +89,7 @@ class Posture
     Dir.zz_uncatalogued_zz
   end
 
-  # posture: global
+  # posture: env
   def c_env
     ENV.zz_uncatalogued_zz
   end
@@ -405,6 +405,26 @@ class Posture
   end
 
   # posture: value
+  def c_thread__conditionvariable
+    Thread::ConditionVariable.zz_uncatalogued_zz
+  end
+
+  # posture: value
+  def c_thread__mutex
+    Thread::Mutex.zz_uncatalogued_zz
+  end
+
+  # posture: value
+  def c_thread__queue
+    Thread::Queue.zz_uncatalogued_zz
+  end
+
+  # posture: value
+  def c_thread__sizedqueue
+    Thread::SizedQueue.zz_uncatalogued_zz
+  end
+
+  # posture: value
   def c_time
     Time.zz_uncatalogued_zz
   end
@@ -448,62 +468,62 @@ end
 # constant it cannot resolve. These must stay MATCH.
 
 class Row
-  # Date: nondet.time
+  # Date: nondeterministic.time
   def r_date
     Date.today
   end
 
-  # DateTime: nondet.time
+  # DateTime: nondeterministic.time
   def r_datetime
     DateTime.now
   end
 
-  # Dir: global.write
+  # Dir: writes-global.cwd
   def r_dir
     Dir.chdir
   end
 
-  # ENV: global.write
+  # ENV: writes-global.env
   def r_env
     ENV.clear
   end
 
-  # Encoding: global.read
+  # Encoding: reads-global.encoding
   def r_encoding
     Encoding.default_external
   end
 
-  # File: io.fs.read
+  # File: io.files.read
   def r_file
     File.atime
   end
 
-  # FileUtils: global.write
+  # FileUtils: writes-global.cwd
   def r_fileutils
     FileUtils.cd
   end
 
-  # GC: global.write
+  # GC: writes-global
   def r_gc
     GC.compact
   end
 
-  # IO: io.fs.read
+  # IO: io.files.read
   def r_io
     IO.binread
   end
 
-  # Net::HTTP: io.net.http
+  # Net::HTTP: io.network.http
   def r_net__http
     Net::HTTP.get
   end
 
-  # ObjectSpace: global.read
+  # ObjectSpace: reads-global
   def r_objectspace
     ObjectSpace.count_objects
   end
 
-  # Pathname: global.read
+  # Pathname: reads-global.cwd
   def r_pathname
     Pathname.getwd
   end
@@ -513,32 +533,32 @@ class Row
     Process.abort
   end
 
-  # Random: nondet.random
+  # Random: nondeterministic.random
   def r_random
     Random.bytes
   end
 
-  # SecureRandom: nondet.random
+  # SecureRandom: nondeterministic.random
   def r_securerandom
     SecureRandom.alphanumeric
   end
 
-  # Signal: io.signal
+  # Signal: io.process.signal
   def r_signal
     Signal.trap
   end
 
-  # Socket: io.net
+  # Socket: io.network
   def r_socket
     Socket.gethostbyname
   end
 
-  # Tempfile: io.fs.write
+  # Tempfile: io.files.write
   def r_tempfile
     Tempfile.create
   end
 
-  # Time: global.read
+  # Time: reads-global.env
   def r_time
     Time.local
   end

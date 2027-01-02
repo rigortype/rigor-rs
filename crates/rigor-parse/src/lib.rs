@@ -18,6 +18,7 @@ pub use depth::{parse_bounded, TooDeep, ANALYSIS_STACK_BYTES, MAX_NESTING_DEPTH}
 pub mod mutators;
 /// Generated selector tables resolved from the reference's
 /// `Rigor::Effects::ObjectEffects` projections (`harness/vendor_effects.py`).
+pub mod chain_read_tables;
 pub mod object_effects_tables;
 /// ADR-17 — the `pre_eval:` scanner (`ProjectPatchedScanner`'s walk).
 pub mod pre_eval;

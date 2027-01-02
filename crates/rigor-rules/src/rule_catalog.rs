@@ -154,6 +154,13 @@ pub fn catalog(rule_id: &str) -> Option<&'static RuleEntry> {
             evidence_tier: "high",
             documentation_url: "https://rigor.typedduck.fail/manual/04-diagnostics/#rule-static-value-use-void",
         }),
+        SUPPRESSION_UNUSED => Some(&RuleEntry {
+            // Issue #2545 — an idle marker is clutter, not a defect: authored
+            // :info, a notch up under strict via the profile.
+            default_severity: Severity::Info,
+            evidence_tier: "high",
+            documentation_url: "https://rigor.typedduck.fail/manual/04-diagnostics/#rule-suppression-unused",
+        }),
         SUPPRESSION_UNKNOWN_MARKER => Some(&RuleEntry {
             // Oracle: warning across ALL profiles / high — the marker word is
             // present and provably outside the suppression grammar; the prose
@@ -312,6 +319,12 @@ pub const SUPPRESSION_EMPTY: &str = "suppression.empty";
 /// produced BEFORE `filter_suppressed`, so it is itself suppressible.
 pub const SUPPRESSION_UNKNOWN_MARKER: &str = "suppression.unknown-marker";
 
+/// `suppression.unused` (#2545): a `# rigor:disable[-file]` marker, or one rule
+/// token in it, that suppressed nothing in the run that read it. Joined AFTER
+/// `filter_suppressed`; only a marker naming `suppression.unused` itself (or
+/// `disable:`) silences it.
+pub const SUPPRESSION_UNUSED: &str = "suppression.unused";
+
 /// `static.value-use.void` (ADR-100, v0.3.0 RC): a value recovered from an
 /// author-declared `-> void` return, used in VALUE context (an assignment RHS,
 /// a call receiver, or a positional argument). An explicit `-> void` is the
@@ -419,6 +432,7 @@ pub fn emission_stage(rule_id: &str) -> u8 {
         FLOW_RETURN_IN_ENSURE => 9,
         // (10 would be the `RubyDeprecations` stream — unported.)
         SUPPRESSION_UNKNOWN_RULE | SUPPRESSION_EMPTY | SUPPRESSION_UNKNOWN_MARKER => 11,
+        SUPPRESSION_UNUSED => 12,
         // Ruleless rows (parse/path/internal errors) position elsewhere — the
         // main-pass rank keeps any straggler at the head, the safe side.
         _ => 0,

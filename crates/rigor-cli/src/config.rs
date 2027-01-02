@@ -151,6 +151,17 @@ pub struct Config {
     #[serde(default)]
     #[allow(dead_code)]
     pub severity_overrides: serde_yaml::Value,
+    /// Issue #2727 — `lsp:` presentation switches: `inlay_hints:` maps each
+    /// kind to a Boolean. Validated at load ([`coerce_lsp_value`]); only the
+    /// language server reads it.
+    #[serde(default)]
+    pub lsp: serde_yaml::Value,
+    /// ADR-103 WD13 / WD15 — the `effects:` block. Since v0.5.0 collection is
+    /// on by default (an absent key reads as `effects: {}`); `effects: false`
+    /// opts out. [`Self::effects_written`] distinguishes a written block from
+    /// the default.
+    #[serde(default)]
+    pub effects: serde_yaml::Value,
     /// ADR-0036: rigor-rs-SPECIFIC config, namespaced so it stays transparent to
     /// the pure-Ruby reference (which ignores unknown keys) — the same `.rigor.yml`
     /// feeds both. Reference-schema keys stay top-level; rigor-rs-only knobs live
@@ -318,6 +329,8 @@ impl Default for Config {
             bleeding_edge: serde_yaml::Value::Null,
             severity_profile: serde_yaml::Value::Null,
             severity_overrides: serde_yaml::Value::Null,
+            lsp: serde_yaml::Value::Null,
+            effects: serde_yaml::Value::Null,
             signature_paths: default_signature_paths(),
             libraries: Vec::new(),
             rbs_collection: RbsCollectionConfig::default(),
@@ -871,7 +884,7 @@ impl Config {
     /// the did-you-mean dictionary. `rigor_rs` is the reserved namespace (ADR-99
     /// / ADR-0036) — known by construction, so the reserved-namespace exemption
     /// is inherent.
-    pub const KNOWN_KEYS: [&'static str; 25] = [
+    pub const KNOWN_KEYS: [&'static str; 26] = [
         "target_ruby",
         "core_root",
         "paths",
@@ -880,6 +893,7 @@ impl Config {
         "disable",
         "libraries",
         "signature_paths",
+        "lsp",
         "pre_eval",
         "baseline",
         "fold_platform_specific_paths",
@@ -942,6 +956,95 @@ impl Config {
             }
             _ => BleedingEdgeSelector::None,
         }
+    }
+
+    /// ADR-47 WD5 amendment (#1692) — `target_ruby:` read as a user statement
+    /// about the runtime: the configured version when the user set it
+    /// explicitly, `None` when it is the default or `"latest"`.
+    #[must_use]
+    pub fn stated_runtime_ruby(&self) -> Option<String> {
+        if !self.present_keys.contains("target_ruby") || self.target_ruby.is_null() {
+            return None;
+        }
+        let value = self.coerced_target_ruby()?;
+        (value != "latest").then_some(value)
+    }
+
+    /// Issue #2727 — the `lsp.inlay_hints:` switches, keyed by the wire kind
+    /// name (`variable_types` -> `variableTypes`), only the kinds the file set.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn lsp_inlay_hints(&self) -> std::collections::BTreeMap<String, bool> {
+        let mut out = std::collections::BTreeMap::new();
+        let serde_yaml::Value::Mapping(section) = &self.lsp else { return out };
+        let Some(serde_yaml::Value::Mapping(hints)) =
+            section.get(serde_yaml::Value::String("inlay_hints".into()))
+        else {
+            return out;
+        };
+        for (kind, enabled) in hints {
+            let Some(kind) = kind.as_str() else { continue };
+            let Some(enabled) = enabled.as_bool() else { continue };
+            let mut parts = kind.split('_');
+            let head = parts.next().unwrap_or_default();
+            let mut wire = head.to_string();
+            for part in parts {
+                let mut chars = part.chars();
+                if let Some(first) = chars.next() {
+                    wire.extend(first.to_uppercase());
+                    wire.extend(chars);
+                }
+            }
+            out.insert(wire, enabled);
+        }
+        out
+    }
+
+    /// ADR-103 WD13 / WD15 — whether effect collection runs. Since v0.5.0 an
+    /// absent `effects:` key reads as `effects: {}` (on); only a written
+    /// `effects: false` turns it off.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn effects_enabled(&self) -> bool {
+        !matches!(self.effects, serde_yaml::Value::Bool(false))
+    }
+
+    /// Whether the configuration writes an `effects:` block itself (any body
+    /// but `false`), as opposed to collecting only because the key is absent
+    /// and the default filled it (#3676).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn effects_written(&self) -> bool {
+        self.present_keys.contains("effects")
+            && !matches!(self.effects, serde_yaml::Value::Bool(false))
+    }
+
+    /// ADR-103 WD16 item 4 — whether the editor (`rigor lsp`) collects
+    /// effects; false unless the `effects:` block writes `lsp: true`.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn effects_lsp(&self) -> bool {
+        let serde_yaml::Value::Mapping(effects) = &self.effects else { return false };
+        matches!(
+            effects.get(serde_yaml::Value::String("lsp".into())),
+            Some(serde_yaml::Value::Bool(true))
+        )
+    }
+
+    /// ADR-103 WD14 / #383 — whether author-declared effect envelopes are
+    /// checked. Defaults to true whenever collection is on; `check: false`
+    /// disables it.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn effects_check(&self) -> bool {
+        if !self.effects_enabled() {
+            return false;
+        }
+        let serde_yaml::Value::Mapping(effects) = &self.effects else { return true };
+        !matches!(
+            effects.get(serde_yaml::Value::String("check".into())),
+            Some(serde_yaml::Value::Bool(false))
+        )
     }
 
     /// The coerced `severity_profile:` value (ADR-8, reference
@@ -1081,6 +1184,18 @@ impl Config {
     pub fn explicit_signature_paths(&self) -> Option<&[String]> {
         (self.present_keys.contains("signature_paths") && !self.signature_paths_null)
             .then_some(self.signature_paths.as_slice())
+    }
+
+    /// Whether the project has at least one project signature root
+    /// (`Environment.project_signature_roots`): the explicit `signature_paths:`
+    /// when given and non-nil, else the auto-detected `<root>/sig` when that
+    /// directory exists.
+    #[must_use]
+    pub fn has_project_signature_roots(&self, root: &Path) -> bool {
+        if let Some(entries) = self.explicit_signature_paths() {
+            return !entries.is_empty();
+        }
+        root.join("sig").is_dir()
     }
 
     /// The explicitly-configured `rbs_collection.lockfile` path, if any. `None`
@@ -2743,6 +2858,79 @@ fn coerce_bleeding_edge_value(merged: &serde_yaml::Mapping) -> Result<(), LoadFa
     }
 }
 
+/// Issue #2727 — `Configuration#coerce_lsp_inlay_hints`: the `lsp:` block
+/// must be a mapping, `inlay_hints:` a mapping, its keys the four known
+/// kinds, and each value strictly `true` or `false`. A misspelled kind loaded
+/// as its default would leave on the hints the project meant to switch off, so
+/// this rejects rather than fails soft (tier 2, exit 64).
+fn coerce_lsp_value(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure> {
+    let Some(raw) = merged.get("lsp") else { return Ok(()) };
+    let section = match untag(raw) {
+        serde_yaml::Value::Null => return Ok(()),
+        serde_yaml::Value::Mapping(section) => section,
+        other => {
+            return Err(usage_failure(format!(
+                "lsp must be a mapping, got {}",
+                ruby_inspect(other)
+            )))
+        }
+    };
+    reject_unknown_keys("lsp", section, &["inlay_hints"])?;
+    let hints = match section.get("inlay_hints") {
+        None | Some(serde_yaml::Value::Null) => return Ok(()),
+        Some(raw) => match untag(raw) {
+            serde_yaml::Value::Mapping(hints) => hints,
+            other => {
+                return Err(usage_failure(format!(
+                    "lsp.inlay_hints must be a mapping, got {}",
+                    ruby_inspect(other)
+                )))
+            }
+        },
+    };
+    const KINDS: &[&str] =
+        &["variable_types", "block_parameter_types", "return_types", "parameter_names"];
+    reject_unknown_keys("lsp.inlay_hints", hints, KINDS)?;
+    for (kind, enabled) in hints {
+        let kind = ruby_to_s(kind);
+        if !matches!(untag(enabled), serde_yaml::Value::Bool(_)) {
+            return Err(usage_failure(format!(
+                "lsp.inlay_hints.{kind} must be true or false, got {}",
+                ruby_inspect(enabled)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `reject_unknown_keys` — `"<section> has unknown key(s) [...]; known keys: [...]"`.
+fn reject_unknown_keys(
+    section_name: &str,
+    section: &serde_yaml::Mapping,
+    known: &[&str],
+) -> Result<(), LoadFailure> {
+    let unknown: Vec<String> = section
+        .keys()
+        .map(ruby_to_s)
+        .filter(|key| !known.contains(&key.as_str()))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let render = |items: &[String]| {
+        format!(
+            "[{}]",
+            items.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let known: Vec<String> = known.iter().map(|s| (*s).to_string()).collect();
+    Err(usage_failure(format!(
+        "{section_name} has unknown key(s) {}; known keys: {}",
+        render(&unknown),
+        render(&known)
+    )))
+}
+
 /// `coerce_effects` + `coerce_effects_snapshot` + `coerce_effects_policy`:
 /// only a Hash `effects:` value validates (any other shape folds to `{}` — a
 /// present `effects: 5` is silently the empty block upstream). The sub-key
@@ -2859,15 +3047,34 @@ fn coerce_effects_value(merged: &serde_yaml::Mapping) -> Result<(), LoadFailure>
 }
 
 /// `Effects::Label.valid?` over an `Array(value).map(&:to_s)` list — the
-/// `/\A[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)*\z/` grammar.
+/// `/\A[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*)*\z/`
+/// grammar (vocabulary 2 allows a hyphen inside a segment).
 fn check_effect_labels_where(value: &serde_yaml::Value, where_: &str) -> Result<(), LoadFailure> {
     for label in ruby_array_raw(value) {
         let l = ruby_to_s(&label);
-        // `/\A[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)*\z/` — a leading letter, then
-        // lowercase/digit segments, `.`-separated (a bare `""` fails).
+        // A leading letter, then lowercase/digit/hyphen runs where a hyphen
+        // sits inside a segment (no leading, trailing or doubled hyphen), and
+        // `.`-separated segments (a bare `""` fails).
         let seg_ok = |s: &str| {
-            s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            let bytes = s.as_bytes();
+            match bytes.first() {
+                Some(b) if b.is_ascii_lowercase() => {}
+                _ => return false,
+            }
+            let mut previous_hyphen = false;
+            for &b in &bytes[1..] {
+                if b == b'-' {
+                    if previous_hyphen {
+                        return false;
+                    }
+                    previous_hyphen = true;
+                } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                    previous_hyphen = false;
+                } else {
+                    return false;
+                }
+            }
+            !previous_hyphen
         };
         if !l.split('.').all(seg_ok) {
             return Err(usage_failure(format!(
@@ -3167,6 +3374,7 @@ fn validate_config_values(merged: &serde_yaml::Mapping) -> Result<(), LoadFailur
     coerce_plugin_entries(merged)?;
     coerce_core_root(merged)?;
     coerce_bleeding_edge_value(merged)?;
+    coerce_lsp_value(merged)?;
     coerce_effects_value(merged)?;
     coerce_cache_max_bytes(merged)?;
     coerce_plugins_isolation(merged)?;
@@ -5594,6 +5802,44 @@ mod severity_config_tests {
         std::fs::write(dir.join("empty.yml"), "").unwrap();
         let cfg = parsed(&dir.join("empty.yml"));
         assert_eq!(cfg.paths, vec!["lib"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// v0.5.1 (#2727 / ADR-103 WD16): the `lsp:` block validates with the
+    /// reference's exact tier-2 messages, and `effects.lsp` / `effects_written`
+    /// distinguish a written block from the default-on state.
+    #[test]
+    fn lsp_block_and_effects_written_match_v051() {
+        let dir = cfg_dir("lspv051");
+        std::fs::write(dir.join("ok.yml"), "lsp:\n  inlay_hints:\n    variable_types: false\n").unwrap();
+        let cfg = parsed(&dir.join("ok.yml"));
+        assert!(cfg.unknown_keys().is_empty(), "lsp is a known key");
+        assert_eq!(cfg.lsp_inlay_hints().get("variableTypes"), Some(&false));
+
+        for (yaml, want) in [
+            ("lsp:\n  bogus: true\n", "lsp has unknown key(s) [\"bogus\"]; known keys: [\"inlay_hints\"]"),
+            ("lsp:\n  inlay_hints:\n    variable_types: \"no\"\n", "lsp.inlay_hints.variable_types must be true or false, got \"no\""),
+            ("lsp: 5\n", "lsp must be a mapping, got 5"),
+            ("lsp:\n  inlay_hints: 5\n", "lsp.inlay_hints must be a mapping, got 5"),
+        ] {
+            let f = fatal(&dir, yaml);
+            assert_eq!(f.code, 64, "{yaml}");
+            assert_eq!(f.message, want, "{yaml}");
+        }
+
+        std::fs::write(dir.join("effects.yml"), "effects:\n  lsp: true\n").unwrap();
+        let effects = parsed(&dir.join("effects.yml"));
+        assert!(effects.effects_written());
+        assert!(effects.effects_lsp());
+
+        std::fs::write(dir.join("false.yml"), "effects: false\n").unwrap();
+        let off = parsed(&dir.join("false.yml"));
+        assert!(!off.effects_written());
+        assert!(!off.effects_lsp());
+
+        let absent = parsed(&dir.join("ok.yml"));
+        assert!(!absent.effects_written());
+        assert!(!absent.effects_lsp());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

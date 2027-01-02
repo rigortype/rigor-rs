@@ -67,19 +67,33 @@ ingested by `CoreData::load()` (`src/rbs.rs`) when `RIGOR_RBS_CORE_DIR` is unset
 
 - `overlay/` — **not from the rbs gem**. The reference's own supplementary
   signatures, copied from `reference/rigor/data/`:
-  - `overlay/core_overlay/` ⇐ `data/core_overlay/` (9 files) — reopens core
+  - `overlay/core_overlay/` ⇐ `data/core_overlay/` (28 files) — reopens core
     classes to add methods upstream RBS omits but every concrete value answers
     (`Numeric#to_f`, `Pathname`, `CSV`, `Psych`, `StringScanner`, `Resolv`;
     since the `e59b7b89` pin also `StringIO` including `Enumerable[String]`,
     `Enumerable#detect(ifnone)`'s fallback overloads, and the
-    `Enumerator::Lazy` methods CRuby redefines to chain lazily).
+    `Enumerator::Lazy` methods CRuby redefines to chain lazily). The `v0.5.1`
+    pin added `io.rbs` (`RigorCoreOverlay::IOToPath` — `IO#to_path`, #3846),
+    `json.rbs` (`RigorCoreOverlay::JSONStateHash` — `JSON::State#to_h` /
+    `#to_hash`, #3846), `uri.rbs` (`RigorCoreOverlay::UriGenericToStr` —
+    `URI::Generic#to_str`, #3846) and `range_percent.rbs` (`Range#%` yields
+    untyped elements, #1712); it changed `enumerator.rbs` (`Enumerator::Lazy`
+    notes + `with_index`, #3800), `psych.rbs` (comments only) and `range.rbs`
+    (`Range#step` explicit-step arms). The three new classes account for the
+    `RBS classes available` 1381 → 1384.
     **`hash_rbs3.rbs` is deliberately EXCLUDED**: the reference gates it to
     the rbs `< 4.0` line (`RbsLoader::RBS_LINE_CORE_OVERLAYS`, checked against
     the running `RBS::VERSION`), and this tree emulates rbs 4.2, which declares
     those `Hash#transform_keys` overloads upstream — the file's `| ...`
     continuation would load a second copy of them. rigor-rs loads every
     embedded overlay file unconditionally, so the gate is applied at copy time.
-    Revisit only if the vendored rbs ever drops below 4.0.
+    Revisit only if the vendored rbs ever drops below 4.0. The other
+    `RBS_LINE_CORE_OVERLAYS` rows are all satisfied on pinned rbs 4.2:
+    `enumerator.rbs` and `psych.rbs` load under `< 4.3`, `range_percent.rbs`
+    under `>= 3.6`. `LIBRARY_SUPPLEMENT_CORE_OVERLAYS` adds `uri.rbs` ⇒ `uri`
+    and `json.rbs` ⇒ `json` (plus `resolv`/`strscan`/`bigdecimal`); every one
+    of those libraries is in `DEFAULT_LIBRARIES` and in this tree, so the
+    unconditional load is the oracle's set.
   - `overlay/vendored_gem_sigs/<gem>/` ⇐ `data/vendored_gem_sigs/<gem>/`
     (12 gems) — signatures for gems whose own RBS is missing or incomplete
     (`ast bcrypt bundler cgi did_you_mean idn-ruby mysql2 nokogiri pg racc redis

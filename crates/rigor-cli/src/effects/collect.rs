@@ -6,7 +6,7 @@
 //!
 //! The construct origins do not survive lowering: `@@x = v` and `$x = v` both
 //! become a nameless `Node::VariableWrite` and carry OPPOSITE labels
-//! (`mutate.static` vs `global.write`); all three variable READS collapse into
+//! (`writes-global` vs `writes-global`); all three variable READS collapse into
 //! one `VariableRead`, which makes `FRAME_LOCAL_GLOBALS` impossible; and
 //! backticks, `alias`, `undef` and `@x ||=` fall to `Node::Other`. Widening the
 //! lowered node set to fix that would change what every structural rule walk
@@ -166,6 +166,7 @@ use rigor_effects::catalog::Resolution;
 use rigor_parse::constant_path;
 use rigor_parse::ruby_prism::{self, CallNode, DefNode, Node, ParametersNode, Visit};
 
+use super::memo_shape::MemoShape;
 use super::narrowing;
 use super::ownership::{
     name_of, ownership_facts, Assign, AssignClass, MutationClassifier, copying_selector,
@@ -183,17 +184,17 @@ const DECLARATION_MACROS: &[&str] =
     &["include", "prepend", "attr_reader", "attr_writer", "attr_accessor", "define_method"];
 
 /// `$~` and `$_` are frame-local, not global state: a read of one is not
-/// `global.read`, and a write binds only the running body's special-variable
+/// `reads-global`, and a write binds only the running body's special-variable
 /// slot, so it earns no label — except in a `define_method` body, which runs
 /// on the slot of the body that defined it (`shared_slot`; `unit_scan.rb:40-48`).
 const FRAME_LOCAL_GLOBALS: &[&str] = &["$~", "$_"];
 
 /// `$!` and `$@` are the rescued exception and its backtrace: a read reaches
 /// the dynamically enclosing rescue clause rather than program state, so it is
-/// not `global.read`; a write stays `global.write` (`unit_scan.rb:50-57`).
+/// not `reads-global`; a write stays `writes-global` (`unit_scan.rb:50-57`).
 const RESCUED_EXCEPTION_GLOBALS: &[&str] = &["$!", "$@"];
 
-// The globals whose read is not `global.read` are the union of the two sets
+// The globals whose read is not `reads-global` are the union of the two sets
 // above — upstream's `UNCOLOURED_READS` (`unit_scan.rb:59`), tested at the
 // read arm below rather than spelled as a third constant. The rest of the
 // match family (`$&`, `` $` ``, `$'`, `$+`, `$1`…) needs no entry: Prism
@@ -247,7 +248,7 @@ pub(super) type Cause = (String, Option<String>);
 ///
 /// Upstream reaches `ENV#[]=` / `Thread#[]=` through the typer for a receiver
 /// this collector cannot name (`thread[:k] = v` on a parameter), and those rows
-/// say `global.write` and *not* a receiver mutation — an OVER if the
+/// say `writes-global` and *not* a receiver mutation — an OVER if the
 /// uncatalogued judgment classified there. So the judgment runs for these
 /// selectors only where the projection SETTLED (the row then claims through
 /// `catalog_target` before it) or cannot be a row's class at all; the shapes in
@@ -285,6 +286,12 @@ pub(super) struct Summary {
     /// Every selector this unit could contribute a project EDGE for. Resolved
     /// against the run's own unit set at report time — see the module docs.
     edge_selectors: BTreeSet<String>,
+    /// A call whose selector is a catalogue receiver mutation but whose
+    /// receiver class the syntax-only projection could not settle; upstream's
+    /// typer may classify it and record `unknown-ownership` (which unmemoes a
+    /// `writes-this.memo`). The report uses this to stay on the safe side of
+    /// the effects differential when that reading is uncertain.
+    untyped_mutating_call: bool,
 }
 
 impl Summary {
@@ -310,12 +317,19 @@ impl Summary {
         }
         self.causes.extend(other.causes);
         self.edge_selectors.extend(other.edge_selectors);
+        self.untyped_mutating_call |= other.untyped_mutating_call;
     }
 
     /// The flat proven lane — every origin's labels, sorted and de-duplicated.
     pub(super) fn proven(&self) -> Vec<String> {
         let flat: BTreeSet<&String> = self.bundles.values().flatten().collect();
         flat.into_iter().cloned().collect()
+    }
+
+    /// Whether a call could be a receiver mutation upstream's typer classifies
+    /// and this collector cannot settle.
+    pub(super) fn untyped_mutating_call(&self) -> bool {
+        self.untyped_mutating_call
     }
 
     /// `{origin => labels}`, for the report's ungraded `direct:` key.
@@ -353,7 +367,7 @@ pub(super) fn selector_of(key: &str) -> &str {
 /// value at every accessor on the same side (`scanner.rb:60-61`).
 fn writer_summary(singleton: bool) -> Summary {
     let mut summary = Summary::default();
-    summary.add(ATTR_WRITER, [if singleton { "mutate.static" } else { "mutate.self" }]);
+    summary.add(ATTR_WRITER, [if singleton { "writes-global" } else { "writes-this" }]);
     summary
 }
 
@@ -672,6 +686,7 @@ impl Scanner {
             facts.owned,
             class_name,
             facts.assignments,
+            body,
         );
         if let Some(body) = body {
             scan.visit(body);
@@ -729,7 +744,7 @@ impl Scanner {
     }
 
     /// `attr_reader` / `attr_writer` / `attr_accessor` — synthesised: a reader
-    /// is ∅, a writer is `mutate.self` (`mutate.static` on the singleton side,
+    /// is ∅, a writer is `writes-this` (`writes-global` on the singleton side,
     /// `scanner.rb:60-61`). Without them a caller's edge into an accessor
     /// would read as unresolved.
     fn synthesize_accessors(
@@ -829,7 +844,7 @@ struct UnitScan<'pr> {
     /// `class <<` body or a rebinding call's block (`for_child`).
     ctx: BodyCtx,
     /// `unit_scan.rb:197` — see [`NestedUnit::shared_slot`]. A write to a
-    /// {`FRAME_LOCAL_GLOBALS`} name stays `global.write` when set.
+    /// {`FRAME_LOCAL_GLOBALS`} name stays `writes-global` when set.
     shared_slot: bool,
     /// The unit's OWN selector, which is the one thing a `super` in its body
     /// names (`unit_scan.rb:249` reads `@method_name` for exactly this). It is
@@ -848,6 +863,7 @@ struct UnitScan<'pr> {
     /// `universal_row_declined`.
     assignments: BTreeMap<String, Vec<Assign>>,
     mutation: MutationClassifier,
+    memo: MemoShape,
     summary: Summary,
     nested: Vec<NestedUnit<'pr>>,
 }
@@ -863,6 +879,7 @@ impl<'pr> UnitScan<'pr> {
         owned: BTreeSet<String>,
         class_name: &str,
         assignments: BTreeMap<String, Vec<Assign>>,
+        body: Option<&Node<'pr>>,
     ) -> Self {
         let singleton = ctx.singleton();
         Self {
@@ -874,6 +891,7 @@ impl<'pr> UnitScan<'pr> {
             class_name: class_name.to_string(),
             assignments,
             mutation: MutationClassifier::new(singleton, parameters, owned),
+            memo: MemoShape::writes(body),
             summary: Summary::default(),
             nested: Vec::new(),
         }
@@ -934,7 +952,7 @@ impl<'pr> UnitScan<'pr> {
             if !FRAME_LOCAL_GLOBALS.contains(&name.as_str())
                 && !RESCUED_EXCEPTION_GLOBALS.contains(&name.as_str())
             {
-                self.summary.add(GVAR_READ, ["global.read"]);
+                self.summary.add(GVAR_READ, ["reads-global"]);
             }
             return;
         }
@@ -942,33 +960,39 @@ impl<'pr> UnitScan<'pr> {
             // `!@shared_slot && FRAME_LOCAL_GLOBALS.include?` verbatim
             // (`unit_scan.rb:378`).
             if self.shared_slot || !FRAME_LOCAL_GLOBALS.contains(&name.as_str()) {
-                self.summary.add(GVAR_WRITE, ["global.write"]);
+                self.summary.add(GVAR_WRITE, ["writes-global"]);
             }
             return;
         }
         if node.as_class_variable_read_node().is_some() {
-            return self.summary.add(CVAR_READ, ["global.read"]);
+            return self.summary.add(CVAR_READ, ["reads-global"]);
         }
         if node.as_class_variable_write_node().is_some()
             || node.as_class_variable_operator_write_node().is_some()
             || node.as_class_variable_or_write_node().is_some()
             || node.as_class_variable_and_write_node().is_some()
         {
-            return self.summary.add(CVAR_WRITE, ["mutate.static"]);
+            return self.summary.add(CVAR_WRITE, ["writes-global"]);
         }
         if node.as_instance_variable_write_node().is_some()
             || node.as_instance_variable_operator_write_node().is_some()
             || node.as_instance_variable_or_write_node().is_some()
             || node.as_instance_variable_and_write_node().is_some()
         {
-            let label = if self.singleton { "mutate.static" } else { "mutate.self" };
+            let label = if self.singleton {
+                "writes-global"
+            } else if self.memo.is_memo(node) {
+                "writes-this.memo"
+            } else {
+                "writes-this"
+            };
             return self.summary.add(IVAR_WRITE, [label]);
         }
         if node.as_alias_method_node().is_some() || node.as_alias_global_variable_node().is_some() {
-            return self.summary.add(ALIAS, ["mutate.static"]);
+            return self.summary.add(ALIAS, ["writes-global"]);
         }
         if node.as_undef_node().is_some() {
-            return self.summary.add(UNDEF, ["mutate.static"]);
+            return self.summary.add(UNDEF, ["writes-global"]);
         }
         if node.as_super_node().is_some() || node.as_forwarding_super_node().is_some() {
             return self.visit_super();
@@ -1058,7 +1082,7 @@ impl<'pr> UnitScan<'pr> {
     /// What is left when the catalogue said nothing — `visit_uncatalogued`
     /// (`unit_scan.rb:433`), arm for arm and in upstream's order. The mutation
     /// judgment runs first and independently of the taints (`params[:x] = 1` on
-    /// an untyped `params` is a proven `mutate.instance` *and* a
+    /// an untyped `params` is a proven `writes-args` *and* a
     /// `dynamic-receiver` taint), and the last two arms are where the port's
     /// blanket conservatism lives: upstream reads the typer's `dynamic` and
     /// `resolved` bits, this collector has neither, so every site that reaches
@@ -1085,10 +1109,18 @@ impl<'pr> UnitScan<'pr> {
         // `classify_mutation`, exactly as upstream's does.
         let settled =
             node.receiver().as_ref().and_then(|receiver| self.settled_class(receiver));
+        let mut classified_mutation = false;
         if MutationClassifier::mutating(&selector, settled.as_deref())
             && !self.universal_row_declined(node, &selector)
         {
             self.classify_mutation(node.receiver().as_ref());
+            classified_mutation = true;
+        }
+        if !classified_mutation
+            && settled.is_none()
+            && rigor_effects::catalog().selector_mutates_any_receiver(&selector)
+        {
+            self.summary.untyped_mutating_call = true;
         }
         // `opaque-callable` is checked before `dynamic-receiver` because it is
         // the more specific reading of the same site. Upstream's last condition
@@ -1174,7 +1206,11 @@ impl<'pr> UnitScan<'pr> {
     /// the uncatalogued judgment below wherever it is not declined.
     fn classify_mutation(&mut self, receiver: Option<&Node<'pr>>) {
         match self.mutation.label_for(receiver) {
-            Some(ownership) => self.summary.add(RECEIVER_MUTATION, [ownership.label()]),
+            Some(ownership) => {
+                if let Some(label) = ownership.label() {
+                    self.summary.add(RECEIVER_MUTATION, [label]);
+                }
+            }
             None => self.taint(UNKNOWN_OWNERSHIP, None),
         }
     }
@@ -1216,7 +1252,7 @@ impl<'pr> UnitScan<'pr> {
     ///
     /// Measured rows behind each arm (#629): `{}[k] = v` / `[][0] = v` →
     /// `mutate.local` (a literal settles, and no row claims it);
-    /// `Thread.new[k] = v` → `global.write` (the row claims through the
+    /// `Thread.new[k] = v` → `writes-global` (the row claims through the
     /// settled `Thread`); `Time.new[k] = v` → `mutate.local` (settled, but
     /// no row); `ENV.new[k] = v` → `mutate.local` (new on an OBJECT
     /// constant cannot resolve, so the claim never fires); implicit `new` on
@@ -1362,7 +1398,7 @@ impl<'pr> Visit<'pr> for UnitScan<'pr> {
 
     /// A nested `def` is recorded and NOT descended into: its body belongs to
     /// its own summary, and the enclosing method gets nothing — a nested def is
-    /// deliberately not `mutate.static` (`unit_scan.rb:176`). One the
+    /// deliberately not `writes-global` (`unit_scan.rb:176`). One the
     /// `DefinitionContext` cannot place belongs to NO summary (`def_keyed_singleton`).
     fn visit_def_node(&mut self, node: &DefNode<'pr>) {
         let Some(ctx) = self.ctx.def_body(node.receiver().as_ref()) else { return };
@@ -1390,12 +1426,12 @@ impl<'pr> Visit<'pr> for UnitScan<'pr> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         // A `define_method` with a literal name is a unit boundary: the block
         // is the new method's body, and the enclosing method gains only the
-        // `mutate.static` of having defined it.
+        // `writes-global` of having defined it.
         if let Some((name, body, parameters)) = define_method_unit(node) {
             // …but only where `self` is a class object: `module_call_body` is
             // nil on an instance body, and the reference files NO unit for
             // `def m; define_method(:x) { … }` (`unit_scan.rb:359`,
-            // `definition_context.rb:103`). The `mutate.static` lands either
+            // `definition_context.rb:103`). The `writes-global` lands either
             // way.
             if let Some(ctx) = self.ctx.module_call() {
                 self.nested.push(NestedUnit {
@@ -1406,7 +1442,7 @@ impl<'pr> Visit<'pr> for UnitScan<'pr> {
                     shared_slot: true,
                 });
             }
-            self.summary.add(DEFINE_METHOD, ["mutate.static"]);
+            self.summary.add(DEFINE_METHOD, ["writes-global"]);
             return;
         }
         if !self.claimed_by_catalogue(node) {
@@ -1655,15 +1691,15 @@ mod tests {
     fn a_nested_def_is_its_own_unit_and_the_encloser_gains_nothing() {
         let found = summaries("class C\n def outer\n  def inner\n   @x = 1\n  end\n end\nend");
         assert_eq!(found.keys().collect::<Vec<_>>(), ["C#inner", "C#outer"]);
-        assert!(found["C#outer"].is_empty(), "a nested def is NOT mutate.static");
-        assert_eq!(found["C#inner"], ["mutate.self"]);
+        assert!(found["C#outer"].is_empty(), "a nested def is NOT writes-global");
+        assert_eq!(found["C#inner"], ["writes-this"]);
     }
 
     #[test]
     fn define_method_in_a_class_body_is_a_unit_and_the_body_is_not() {
         let found = summaries("class C\n define_method(:lit) { @x = 1 }\nend");
         assert_eq!(found.keys().collect::<Vec<_>>(), ["C#lit"]);
-        assert_eq!(found["C#lit"], ["mutate.self"]);
+        assert_eq!(found["C#lit"], ["writes-this"]);
     }
 
     #[test]
@@ -1671,11 +1707,11 @@ mod tests {
         // MEASURED against the oracle: `define_method` is a call on `self`,
         // and an instance method's `self` is no class —
         // `DefinitionContext#module_call_body` is nil there, so the block
-        // belongs to no summary (`unit_scan.rb:359`). The `mutate.static` of
+        // belongs to no summary (`unit_scan.rb:359`). The `writes-global` of
         // performing the definition still lands on the enclosing unit.
         let found = summaries("class C\n def build\n  define_method(:lit) { @x = 1 }\n end\nend");
         assert_eq!(found.keys().collect::<Vec<_>>(), ["C#build"]);
-        assert_eq!(found["C#build"], ["mutate.static"]);
+        assert_eq!(found["C#build"], ["writes-global"]);
     }
 
     #[test]
@@ -1685,8 +1721,8 @@ mod tests {
         // (`definition_context.rb:103`).
         let found = summaries("class C\n def self.build\n  define_method(:lit) { @x = 1 }\n end\nend");
         assert_eq!(found.keys().collect::<Vec<_>>(), ["C#lit", "C.build"]);
-        assert_eq!(found["C#lit"], ["mutate.self"]);
-        assert_eq!(found["C.build"], ["mutate.static"]);
+        assert_eq!(found["C#lit"], ["writes-this"]);
+        assert_eq!(found["C.build"], ["writes-global"]);
     }
 
     #[test]
@@ -1695,7 +1731,7 @@ mod tests {
         // enclosing method by containment.
         let found = summaries("class C\n def build(n)\n  define_method(n) { @x = 1 }\n end\nend");
         assert_eq!(found.keys().collect::<Vec<_>>(), ["C#build"]);
-        assert_eq!(found["C#build"], ["mutate.self"]);
+        assert_eq!(found["C#build"], ["writes-this"]);
     }
 
     #[test]
@@ -1704,8 +1740,8 @@ mod tests {
         assert_eq!(found.keys().collect::<Vec<_>>(), ["C#ro", "C#rw", "C#rw=", "C#wo="]);
         assert!(found["C#ro"].is_empty());
         assert!(found["C#rw"].is_empty());
-        assert_eq!(found["C#wo="], ["mutate.self"]);
-        assert_eq!(found["C#rw="], ["mutate.self"]);
+        assert_eq!(found["C#wo="], ["writes-this"]);
+        assert_eq!(found["C#rw="], ["writes-this"]);
     }
 
     #[test]
@@ -1753,7 +1789,7 @@ mod tests {
     #[test]
     fn a_reopening_joins_rather_than_replacing() {
         let found = summaries("class C\n def m\n  @x = 1\n end\nend\nclass C\n def m\n  $g = 1\n end\nend");
-        assert_eq!(found["C#m"], ["global.write", "mutate.self"]);
+        assert_eq!(found["C#m"], ["writes-global", "writes-this"]);
     }
 
     // -----------------------------------------------------------------------
@@ -1770,23 +1806,46 @@ mod tests {
     fn every_construct_origin_reads() {
         assert_eq!(one("  `echo hi`"), ["io.process"]);
         assert_eq!(one("  %x{echo hi}"), ["io.process"]);
-        assert_eq!(one("  $LOAD_PATH"), ["global.read"]);
-        assert_eq!(one("  $x = 1"), ["global.write"]);
-        assert_eq!(one("  $x ||= 1"), ["global.write"]);
-        assert_eq!(one("  $x += 1"), ["global.write"]);
-        assert_eq!(one("  @@x"), ["global.read"]);
-        assert_eq!(one("  @@x = 1"), ["mutate.static"]);
-        assert_eq!(one("  @@x ||= 1"), ["mutate.static"]);
-        assert_eq!(one("  @x = 1"), ["mutate.self"]);
-        assert_eq!(one("  @x ||= 1"), ["mutate.self"]);
-        assert_eq!(one("  @x += 1"), ["mutate.self"]);
-        assert_eq!(one("  alias a b"), ["mutate.static"]);
+        assert_eq!(one("  $LOAD_PATH"), ["reads-global"]);
+        assert_eq!(one("  $x = 1"), ["writes-global"]);
+        assert_eq!(one("  $x ||= 1"), ["writes-global"]);
+        assert_eq!(one("  $x += 1"), ["writes-global"]);
+        assert_eq!(one("  @@x"), ["reads-global"]);
+        assert_eq!(one("  @@x = 1"), ["writes-global"]);
+        assert_eq!(one("  @@x ||= 1"), ["writes-global"]);
+        assert_eq!(one("  @x = 1"), ["writes-this"]);
+        assert_eq!(one("  @x ||= 1"), ["writes-this.memo"]);
+        assert_eq!(one("  @x += 1"), ["writes-this"]);
+        assert_eq!(one("  alias a b"), ["writes-global"]);
         // MEASURED against the oracle: the alias TARGETS are GlobalVariableReadNodes
         // and the walk descends into them, so upstream proves the read too.
-        assert_eq!(one("  alias $a $b"), ["global.read", "mutate.static"]);
-        assert_eq!(one("  undef a"), ["mutate.static"]);
+        assert_eq!(one("  alias $a $b"), ["reads-global", "writes-global"]);
+        assert_eq!(one("  undef a"), ["writes-global"]);
         // An ivar READ produces nothing; only writes do.
         assert!(one("  @x").is_empty());
+    }
+
+    #[test]
+    fn memo_shape_labels_only_unconditionally_memoizing_ivars() {
+        assert_eq!(one("  @x ||= 1"), ["writes-this.memo"]);
+        assert_eq!(one("  @x = 1 unless @x"), ["writes-this.memo"]);
+        assert_eq!(one("  @x = 1 unless defined?(@x)"), ["writes-this.memo"]);
+        assert_eq!(one("  return @x if @x\n  @x = 1"), ["writes-this.memo"]);
+        assert_eq!(one("  return @x if defined?(@x)\n  @x = 1"), ["writes-this.memo"]);
+        // A second, unguarded write to the same ivar disqualifies ALL its writes.
+        assert_eq!(one("  @x ||= 1\n  @x = 2"), ["writes-this"]);
+        assert_eq!(one("  @x ||= 1\n  @x += 1"), ["writes-this"]);
+        // A flag literal value is not a memo.
+        assert_eq!(one("  @x ||= true"), ["writes-this"]);
+        // A value that escapes into a mutation (`(@d ||= []) << x`) keeps the
+        // write `writes-this`.
+        assert_eq!(one("  (@d ||= []) << 1"), ["writes-this"]);
+        // A read-method receiver (`@x ||= x.dup`) is still a memo.
+        assert_eq!(one("  @x ||= x.dup"), ["writes-this.memo"]);
+        // `instance_variable_set` on self is not itself a labelled origin, but
+        // it IS a write to `@x` for the memo test — it disqualifies the ivar.
+        assert!(one("  instance_variable_set(:@x, 1)").is_empty());
+        assert_eq!(one("  @x ||= 1\n  instance_variable_set(:@x, 2)"), ["writes-this"]);
     }
 
     #[test]
@@ -1798,25 +1857,25 @@ mod tests {
         for special in ["$~", "$_", "$!", "$@", "$&", "$`", "$'", "$+", "$1"] {
             assert!(one(&format!("  {special}")).is_empty(), "{special} read as global state");
         }
-        assert_eq!(one("  $stdout"), ["global.read"]);
-        assert_eq!(one("  $?"), ["global.read"]);
-        assert_eq!(one("  $LAST_MATCH_INFO"), ["global.read"]);
+        assert_eq!(one("  $stdout"), ["reads-global"]);
+        assert_eq!(one("  $?"), ["reads-global"]);
+        assert_eq!(one("  $LAST_MATCH_INFO"), ["reads-global"]);
 
         // Writes: only `$~` and `$_` are frame-local. `$@ =` / `$! =` keep
-        // `global.write` — the write changes the exception the rescuing
+        // `writes-global` — the write changes the exception the rescuing
         // frame observes (`unit_scan.rb:54`).
         assert!(one("  $_ = nil").is_empty());
         assert!(one("  $~ = nil").is_empty());
         assert!(one("  $_ ||= 1").is_empty());
         assert!(one("  $~ += 1").is_empty());
-        assert_eq!(one("  $@ = bt"), ["global.write"]);
-        assert_eq!(one("  $! = e"), ["global.write"]);
-        assert_eq!(one("  $x = nil"), ["global.write"]);
+        assert_eq!(one("  $@ = bt"), ["writes-global"]);
+        assert_eq!(one("  $! = e"), ["writes-global"]);
+        assert_eq!(one("  $x = nil"), ["writes-global"]);
 
         // A gvar TARGET is a write too — a `for` variable or a multiple
         // assignment (`unit_scan.rb:376`) — and the same pair suppresses.
-        assert_eq!(one("  for $g in list\n  end"), ["global.write"]);
-        assert_eq!(one("  $h, x = list"), ["global.write"]);
+        assert_eq!(one("  for $g in list\n  end"), ["writes-global"]);
+        assert_eq!(one("  $h, x = list"), ["writes-global"]);
         assert!(one("  for $_ in list\n  end").is_empty());
         assert!(one("  $_, x = list").is_empty());
     }
@@ -1826,9 +1885,9 @@ mod tests {
         // Upstream's `shared_slot` (`unit_scan.rb:378`): a `define_method`
         // block runs on the special-variable slot of the body that defined
         // it — shared with every sibling defined there — so `$_`/`$~`
-        // writes stay `global.write`, while a nested `def`'s go quiet.
+        // writes stay `writes-global`, while a nested `def`'s go quiet.
         let found = summaries("class C\n define_method(:lit) { $_ = nil; $x = nil }\nend");
-        assert_eq!(found["C#lit"], ["global.write"]);
+        assert_eq!(found["C#lit"], ["writes-global"]);
         let nested = summaries("class C\n define_method(:lit) { def inner\n  $_ = nil\n end }\nend");
         assert!(nested["C#inner"].is_empty());
     }
@@ -1836,9 +1895,9 @@ mod tests {
     #[test]
     fn an_ivar_write_in_a_singleton_unit_is_mutate_static() {
         let found = summaries("class C\n def self.m\n  @x = 1\n end\nend");
-        assert_eq!(found["C.m"], ["mutate.static"]);
+        assert_eq!(found["C.m"], ["writes-global"]);
         let inner = summaries("class C\n class << self\n  def m\n   @x = 1\n  end\n end\nend");
-        assert_eq!(inner["C.m"], ["mutate.static"]);
+        assert_eq!(inner["C.m"], ["writes-global"]);
     }
 
     // -----------------------------------------------------------------------
@@ -1847,17 +1906,17 @@ mod tests {
 
     #[test]
     fn a_constant_path_receiver_reads_the_catalogue() {
-        assert_eq!(one("  File.read(path)"), ["io.fs.read"]);
-        assert_eq!(one("  File.write(path, payload)"), ["io.fs.write"]);
-        assert_eq!(one("  Time.now"), ["nondet.time"]);
+        assert_eq!(one("  File.read(path)"), ["io.files.read"]);
+        assert_eq!(one("  File.write(path, payload)"), ["io.files.write"]);
+        assert_eq!(one("  Time.now"), ["nondeterministic.time"]);
         // An `object` constant keys as the INSTANCE row.
-        assert_eq!(one(r#"  ENV["HOME"]"#), ["global.read"]);
+        assert_eq!(one(r#"  ENV["HOME"]"#), ["reads-global.env"]);
     }
 
     #[test]
     fn an_implicit_self_call_reads_a_kernel_row_and_never_the_posture() {
         assert_eq!(one(r#"  puts "hello""#), ["io.output.stdout"]);
-        assert_eq!(one("  rand(10)"), ["nondet.random"]);
+        assert_eq!(one("  rand(10)"), ["nondeterministic.random"]);
         // …but a project method of the same shape must stay ∅. Upstream refuses
         // `Kernel`'s `world` posture for implicit self (else every unqualified
         // call in a project body would read `io`); this port refuses the tier
@@ -1868,12 +1927,12 @@ mod tests {
 
     #[test]
     fn a_narrowed_row_narrows_rather_than_answering_its_parent() {
-        // The probe's § 2c trap: `io.fs` where the oracle proves `io.fs.read`
+        // The probe's § 2c trap: `io.fs` where the oracle proves `io.files.read`
         // is an OVER, not a coarser truth.
-        assert_eq!(one("  File.open(path)"), ["io.fs.read"]);
-        assert_eq!(one(r#"  File.open(path, "w")"#), ["io.fs.write"]);
+        assert_eq!(one("  File.open(path)"), ["io.files.read"]);
+        assert_eq!(one(r#"  File.open(path, "w")"#), ["io.files.write"]);
         assert!(one("  Time.new(2020, 1, 1)").is_empty());
-        assert_eq!(one("  Time.new"), ["nondet.time"]);
+        assert_eq!(one("  Time.new"), ["nondeterministic.time"]);
         assert!(one("  Random.new(42)").is_empty());
     }
 
@@ -1913,10 +1972,10 @@ mod tests {
         // may not cost either. `Net::HTTP.get` is the sharp case — a row on one
         // of the eight classes the oracle cannot resolve, which the oracle
         // still proves, so an over-corrected fix reads as a missing label here.
-        assert_eq!(one("  Net::HTTP.get(uri)"), ["io.net.http"]);
-        assert_eq!(one("  Net::HTTP.post_form(uri, data)"), ["io.net.http"]);
-        assert_eq!(one("  File.read(path)"), ["io.fs.read"]);
-        assert_eq!(one(r#"  ENV["HOME"]"#), ["global.read"]);
+        assert_eq!(one("  Net::HTTP.get(uri)"), ["io.network.http"]);
+        assert_eq!(one("  Net::HTTP.post_form(uri, data)"), ["io.network.http"]);
+        assert_eq!(one("  File.read(path)"), ["io.files.read"]);
+        assert_eq!(one(r#"  ENV["HOME"]"#), ["reads-global.env"]);
         // The universal list answers ∅ — and it is what keeps `File.class` at ∅
         // rather than `io.fs` for any tier consulted after it.
         assert!(one("  File.class").is_empty());
@@ -1929,12 +1988,12 @@ mod tests {
 
     #[test]
     fn ownership_decides_the_mutate_label_of_an_attribute_write() {
-        assert_eq!(one("  self.name = 1"), ["mutate.self"]);
-        assert_eq!(one("  @x.name = 1"), ["mutate.self"]);
+        assert_eq!(one("  self.name = 1"), ["writes-this"]);
+        assert_eq!(one("  @x.name = 1"), ["writes-this"]);
         // The cvar READ is an origin of its own — measured against the oracle.
-        assert_eq!(one("  @@x.name = 1"), ["global.read", "mutate.static"]);
-        assert_eq!(one("  list.name = 1"), ["mutate.instance"]);
-        assert_eq!(one("  b = []\n  b.name = 1\n  nil"), ["mutate.local"]);
+        assert_eq!(one("  @@x.name = 1"), ["reads-global", "writes-global"]);
+        assert_eq!(one("  list.name = 1"), ["writes-args"]);
+        assert_eq!(one("  b = []\n  b.name = 1\n  nil"), Vec::<String>::new());
     }
 
     #[test]
@@ -1950,10 +2009,10 @@ mod tests {
         // These never reach the catalogue on either side — upstream's `visit`
         // calls `classify_mutation` from the node type itself — so the reading
         // is pure syntax and EXACTLY upstream's.
-        assert_eq!(one("  @x[0] += 1"), ["mutate.self"]);
-        assert_eq!(one("  list[0] ||= 1"), ["mutate.instance"]);
-        assert_eq!(one("  @x.count += 1"), ["mutate.self"]);
-        assert_eq!(one("  b = []\n  b[0] &&= 1\n  nil"), ["mutate.local"]);
+        assert_eq!(one("  @x[0] += 1"), ["writes-this"]);
+        assert_eq!(one("  list[0] ||= 1"), ["writes-args"]);
+        assert_eq!(one("  @x.count += 1"), ["writes-this"]);
+        assert_eq!(one("  b = []\n  b[0] &&= 1\n  nil"), Vec::<String>::new());
     }
 
     #[test]
@@ -1978,22 +2037,22 @@ mod tests {
         }
         // …but on a singleton body bare `new` IS `Class#new`.
         let found = summaries("class C\n def self.s\n  o = new\n  o.x = 1\n  nil\n end\nend");
-        assert_eq!(found["C.s"], ["mutate.local"]);
+        assert_eq!(found["C.s"], Vec::<String>::new());
         // …and a constant path or a `x.class` receiver always names one.
-        assert_eq!(one("  o = Thing.new\n  o.x = 1\n  nil"), ["mutate.local"]);
-        assert_eq!(one("  o = other.class.new\n  o.x = 1\n  nil"), ["mutate.local"]);
+        assert_eq!(one("  o = Thing.new\n  o.x = 1\n  nil"), Vec::<String>::new());
+        assert_eq!(one("  o = other.class.new\n  o.x = 1\n  nil"), Vec::<String>::new());
     }
 
     #[test]
     fn a_receiver_that_is_itself_an_allocation_is_mutate_local() {
         // Upstream's `else` arm (`mutation_classifier.rb:88`): each evaluation
         // is a new object no caller holds yet.
-        assert_eq!(one("  {}.x = 1"), ["mutate.local"]);
-        assert_eq!(one("  Thing.new.x = 1"), ["mutate.local"]);
-        assert_eq!(one("  other.dup.x = 1"), ["mutate.local"]);
+        assert_eq!(one("  {}.x = 1"), Vec::<String>::new());
+        assert_eq!(one("  Thing.new.x = 1"), Vec::<String>::new());
+        assert_eq!(one("  other.dup.x = 1"), Vec::<String>::new());
         // …and bare `new` allocates only where `self` is a class.
         let found = summaries("class C\n def self.s\n  new.x = 1\n end\nend");
-        assert_eq!(found["C.s"], ["mutate.local"]);
+        assert_eq!(found["C.s"], Vec::<String>::new());
         // Negative controls: a non-class `new` receiver, a bare `new` on an
         // instance body, and a plain constant receiver all taint
         // `unknown-ownership` instead of proving `mutate.local`.
@@ -2011,11 +2070,11 @@ mod tests {
         // proves `mutate.local` there. A parameter or an untyped local
         // claims nothing: `n << 2` is a bit shift and `io << "x"` is output,
         // so `<<` where no class settles claims nothing either.
-        assert_eq!(one("  b = []\n  b << 1\n  nil"), ["mutate.local"]);
-        assert_eq!(one("  [] << 1"), ["mutate.local"]);
-        assert_eq!(one("  {}.merge!(k: 1)"), ["mutate.local"]);
-        assert_eq!(one("  s = \"x\"\n  s.upcase!\n  nil"), ["mutate.local"]);
-        assert_eq!(one("  Array.new.push(1)"), ["mutate.local"]);
+        assert_eq!(one("  b = []\n  b << 1\n  nil"), Vec::<String>::new());
+        assert_eq!(one("  [] << 1"), Vec::<String>::new());
+        assert_eq!(one("  {}.merge!(k: 1)"), Vec::<String>::new());
+        assert_eq!(one("  s = \"x\"\n  s.upcase!\n  nil"), Vec::<String>::new());
+        assert_eq!(one("  Array.new.push(1)"), Vec::<String>::new());
         // An `Integer`-settled receiver is in none of the per-class sets.
         assert!(one("  n = 5\n  n << 1\n  nil").is_empty());
         // The untyped shapes stay silent.
@@ -2030,22 +2089,21 @@ mod tests {
         // `[]=` reaches `classify_mutation` wherever the projection settles
         // (or proves no row can claim it), so the ownership judgment answers
         // what the blanket suppression used to swallow.
-        assert_eq!(one("  Thing.new[1] = 2"), ["mutate.local"]);
-        assert_eq!(one("  {}[:k] = 1"), ["mutate.local"]);
-        assert_eq!(one("  [][0] = 1"), ["mutate.local"]);
-        assert_eq!(one("  b = []\n  b[0] = 1\n  nil"), ["mutate.local"]);
-        assert_eq!(one("  h = {}\n  h[:k] = 1\n  nil"), ["mutate.local"]);
+        assert_eq!(one("  Thing.new[1] = 2"), Vec::<String>::new());
+        assert_eq!(one("  {}[:k] = 1"), Vec::<String>::new());
+        assert_eq!(one("  [][0] = 1"), Vec::<String>::new());
+        assert_eq!(one("  b = []\n  b[0] = 1\n  nil"), Vec::<String>::new());
+        assert_eq!(one("  h = {}\n  h[:k] = 1\n  nil"), Vec::<String>::new());
         assert_eq!(one("  x = Time.new\n  x[1] = 2\n  nil"), [
-            "mutate.local",
-            "nondet.time",
+            "nondeterministic.time",
         ]);
         // Bare `new` on a singleton body is `Class#new` on the owner.
         let found = summaries("class C\n def self.s\n  new[1] = 2\n end\nend");
-        assert_eq!(found["C.s"], ["mutate.local"]);
+        assert_eq!(found["C.s"], Vec::<String>::new());
         // An OBJECT constant's `new` cannot resolve, so no row claims it. The
         // reference also proves `global` there — ENV's POSTURE on a named
         // constant — which the posture-off design declines (issue #106).
-        assert_eq!(one("  ENV.new[1] = 2"), ["mutate.local"]);
+        assert_eq!(one("  ENV.new[1] = 2"), Vec::<String>::new());
         // An unprovably-owned receiver is the taint, never a label.
         let (_, causes) = taint("  foo[1] = 2");
         assert!(causes.contains(&cause(UNKNOWN_OWNERSHIP, None)), "{causes:?}");
@@ -2059,21 +2117,20 @@ mod tests {
         // MEASURED: where the projection settles to the row's own class, the
         // catalogued path answers the row and never classifies — `Thread.new`
         // settles `Thread`, and `Thread#[]=` is a non-mutating row.
-        assert_eq!(one("  Thread.new[1] = 2"), ["global.write"]);
-        assert_eq!(one("  t = Thread.new\n  t[:k] = 1\n  nil"), ["global.write"]);
+        assert_eq!(one("  Thread.new[1] = 2"), ["writes-global"]);
+        assert_eq!(one("  t = Thread.new\n  t[:k] = 1\n  nil"), ["writes-global"]);
         // `Array#[]=` has no row, so the settled `Array` classifies.
-        assert_eq!(one("  Array.new[0] = 1"), ["mutate.local"]);
+        assert_eq!(one("  Array.new[0] = 1"), Vec::<String>::new());
         // `Time` settles but no `[]=` row answers, so it classifies beside
-        // the `nondet.time` of the constructor's own row.
-        assert_eq!(one("  Time.new[1] = 2"), ["mutate.local", "nondet.time"]);
+        // the `nondeterministic.time` of the constructor's own row.
+        assert_eq!(one("  Time.new[1] = 2"), ["nondeterministic.time"]);
         // `Encoding`'s writers are SINGLETON rows; an instance settles to the
         // rowless instance side, so the judgment runs (measured).
-        assert_eq!(one("  Encoding.new.default_internal = \"x\""), ["mutate.local"]);
+        assert_eq!(one("  Encoding.new.default_internal = \"x\""), Vec::<String>::new());
         // A MIXED pair of settled classes claims no row either way
         // (`union_descriptor` keeps disagreeing arms claimless).
         assert_eq!(one("  x = Thread.new\n  x = Time.new\n  x[1] = 2\n  nil"), [
-            "mutate.local",
-            "nondet.time",
+            "nondeterministic.time",
         ]);
     }
 
@@ -2085,14 +2142,14 @@ mod tests {
         // proven label here would be the OVER.
         assert!(one("  list[0] = 1").is_empty(), "a parameter, which a signature may type");
         assert!(one("  @x[0] = 1").is_empty(), "an ivar, which another unit types");
-        // …the cvar READ is still its own `global.read` origin; the decline
-        // drops only the `mutate.static` the judgment would have added.
-        assert_eq!(one("  @@x[0] = 1"), ["global.read"]);
+        // …the cvar READ is still its own `reads-global` origin; the decline
+        // drops only the `writes-global` the judgment would have added.
+        assert_eq!(one("  @@x[0] = 1"), ["reads-global"]);
         assert!(one("  other.dup[0] = 1").is_empty(), "the dup's inner receiver types");
         assert!(one("  y = other.dup\n  y[0] = 1\n  nil").is_empty());
         // …but a CONSTANT receiver reads the row itself, both its label and
         // its deliberate non-mutation.
-        assert_eq!(one(r#"  ENV["k"] = "v""#), ["global.write"]);
+        assert_eq!(one(r#"  ENV["k"] = "v""#), ["writes-global.env"]);
         // And the decline set itself is DERIVED from the catalogue; a new row
         // changes it.
         assert_eq!(
@@ -2263,7 +2320,7 @@ mod tests {
         // A `define_method` block is the DEFINED method's body — but only
         // where `self` is a class object: inside an INSTANCE method the
         // oracle's `module_call_body` is nil and no unit exists, so `m` keeps
-        // its `mutate.static` and nothing carries the `super`. Inside
+        // its `writes-global` and nothing carries the `super`. Inside
         // `def self.m` the unit exists and owns the taint.
         let unplaceable = bits("class C\n def m\n  define_method(:d) { super }\n end\nend");
         assert_eq!(unplaceable["C#m"], (true, vec![]));
@@ -2278,7 +2335,7 @@ mod tests {
         // The taint runs on the ENTER hook and the walk still descends, so the
         // origins inside `super`'s arguments and block are collected exactly as
         // upstream's `walk` collects them.
-        assert_eq!(one("  super(File.read(path))"), ["io.fs.read"]);
+        assert_eq!(one("  super(File.read(path))"), ["io.files.read"]);
         assert_eq!(one(r#"  super { puts "ran" }"#), ["io.output.stdout"]);
         assert_eq!(one(r#"  "v3:#{super(`id`)}""#), ["io.process"]);
     }
@@ -2315,7 +2372,7 @@ mod tests {
         );
         // A provable owner produces the label and no ownership taint.
         assert_eq!(taint("  @x[0] += 1"), (true, vec![]));
-        assert_eq!(taint("  list[0] += 1"), (true, vec![]), "a parameter is mutate.instance");
+        assert_eq!(taint("  list[0] += 1"), (true, vec![]), "a parameter is writes-args");
         assert_eq!(taint("  b = []\n  b[0] += 1\n  nil"), (true, vec![]), "a frame-owned local");
     }
 

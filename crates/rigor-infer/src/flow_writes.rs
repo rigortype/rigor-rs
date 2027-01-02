@@ -43,8 +43,9 @@ pub(crate) use rigor_parse::mutators::{
 // The derived `SHAPE_MUTATORS` union and `CENSUS_RECEIVER_RESULTS` projection
 // from the generated object-effects tables (the reference's projections).
 pub(crate) use rigor_parse::object_effects_tables::{
-    CENSUS_RECEIVER_RESULTS as ALIAS_SELF_RETURNERS, SHAPE_MUTATORS as MUTATOR_METHODS,
+    SHAPE_MUTATORS as MUTATOR_METHODS,
 };
+use rigor_parse::object_effects_tables::{ARGUMENT_RESULTS, RECEIVER_RESULTS};
 
 /// The REBIND half of [`collect_flow_writes`] — local assignments only, with the
 /// in-place-mutation entries left out. The collection-shape pass needs the two
@@ -2243,6 +2244,25 @@ pub(crate) fn toplevel_argument_floor(
     let (scopes, _) = toplevel_scope_filters(ast);
     let mut out = argument_floor_writes(ast, source);
     out.retain(|(w, _)| !scopes.covers(*w));
+    // A call inside a block or lambda floors its captured top-level locals
+    // at the enclosing top-level statement (upstream #2400): the block may
+    // run before the continuation reads them, and the flat replay applies
+    // rebinds at statement boundaries.
+    let top_stmts: Vec<rigor_parse::Span> = match ast.get(ast.root()) {
+        Node::Program { body, .. } => body.iter().map(|&id| ast.get(id).span()).collect(),
+        _ => Vec::new(),
+    };
+    let outer_of = |span: rigor_parse::Span| -> rigor_parse::Span {
+        top_stmts
+            .iter()
+            .filter(|b| b.0 <= span.0 && span.1 <= b.1)
+            .min_by_key(|b| b.1 - b.0)
+            .copied()
+            .unwrap_or(span)
+    };
+    for (span, _) in &mut out {
+        *span = outer_of(*span);
+    }
     drop_inert_writes(ast, &mut out);
     out
 }
@@ -3884,9 +3904,27 @@ fn may_be_locals_at(ast: &LoweredAst, id: NodeId, depth: u32, out: &mut Vec<Stri
         Node::Call {
             receiver: Some(r),
             method,
+            args,
+            block_span,
             ..
-        } if ALIAS_SELF_RETURNERS.contains(&method.as_str()) => {
-            may_be_locals_at(ast, *r, depth + 1, out);
+        } => {
+            if let Some((_, indices)) =
+                ARGUMENT_RESULTS.iter().find(|(name, _)| *name == method.as_str())
+            {
+                for &index in *indices {
+                    if let Some(&arg) = args.get(index) {
+                        may_be_locals_at(ast, arg, depth + 1, out);
+                    }
+                }
+            }
+            let receiver_result = RECEIVER_RESULTS.iter().any(|(group, names)| {
+                names.contains(&method.as_str())
+                    && (*group == "always" || (*group == "with_block" && block_span.is_some()))
+            }) || (block_span.is_some()
+                && matches!(method.as_str(), "then" | "yield_self"));
+            if receiver_result {
+                may_be_locals_at(ast, *r, depth + 1, out);
+            }
         }
         Node::If {
             then_body, else_body, ..
@@ -4352,6 +4390,19 @@ pub(crate) struct IndexedFlow {
     /// `slot_mutations` tables' filters do not apply to a mutation whose
     /// receiver is a block- or def-local bound to a shared object.
     pub alias_mutations: Vec<AliasMutation>,
+    /// Any shape-mutator call span and effective method (the held-local
+    /// floor triggers on these too, even when the receiver names no local).
+    pub held_mutations: Vec<(rigor_parse::Span, String)>,
+    /// Locals handed to another holder at a site (`(site span, names)`):
+    /// deferred-closure captures, container-literal elements, reflective
+    /// receivers, write values. Upstream `AliasMutationFloor`'s `held`.
+    pub held_locals: Vec<(rigor_parse::Span, Vec<String>)>,
+    /// Scopes whose body calls `binding` / `eval` / a frame-name call: every
+    /// local is aliased (`held = ALL`).
+    pub held_all_spans: Vec<rigor_parse::Span>,
+    /// Locals whose binding may hold an object from elsewhere (a non-fresh
+    /// value, an operator/multi write, a block/lambda parameter).
+    pub foreign_names: HashSet<String>,
     /// Spans whose `[]=` mark must NOT floor aliased copies: the compound
     /// index writes (`h[k] ||= v` / `&&=` / `op=` — every [`Node::IndexWrite`]
     /// is one; a plain `h[k] = v` stays a `[]=` [`Node::Call`]). Upstream's
@@ -4544,6 +4595,8 @@ pub(crate) fn collect_indexed_flow(ast: &LoweredAst) -> IndexedFlow {
                         steps: steps.to_vec(),
                         method: effective.clone(),
                     });
+                } else {
+                    flow.held_mutations.push((*span, effective.clone()));
                 }
             }
             Node::Definition { span, .. }
@@ -4558,7 +4611,161 @@ pub(crate) fn collect_indexed_flow(ast: &LoweredAst) -> IndexedFlow {
     flow.element_reads.sort_by_key(|m| m.span);
     flow.alias_links = toplevel_alias_links(ast);
     flow.alias_link_index = AliasLinkIndex::build(&flow.alias_links);
+    let (held_locals, held_all_spans, foreign_names) = collect_held_and_foreign(ast);
+    flow.held_locals = held_locals;
+    flow.held_all_spans = held_all_spans;
+    flow.foreign_names = foreign_names;
     flow
+}
+
+/// Upstream `RemoverHolderScan` / `AliasMutationFloor::ForeignLocals`'s
+/// alias-floor slice: the locals handed to another holder (closure captures,
+/// container elements, reflective receivers, frame calls) and the locals that
+/// may hold an object from elsewhere (non-fresh writes, block parameters).
+type HeldAndForeign = (
+    Vec<(rigor_parse::Span, Vec<String>)>,
+    Vec<rigor_parse::Span>,
+    HashSet<String>,
+);
+
+fn collect_held_and_foreign(ast: &LoweredAst) -> HeldAndForeign {
+    const REFLECTIVE_CALLS: &[&str] = &[
+        "send", "public_send", "__send__", "instance_eval", "instance_exec",
+        "tap", "then", "yield_self", "itself", "method", "define_singleton_method",
+    ];
+    const FRAME_ANY: &[&str] = &[
+        "binding", "eval", "local_variable_get", "local_variable_set",
+    ];
+    let program_span = ast.get(ast.root()).span();
+    let defs: Vec<rigor_parse::Span> = ast
+        .iter()
+        .filter_map(|(_, n)| match n {
+            Node::Definition { span, .. } | Node::Lambda { span, .. } => Some(*span),
+            _ => None,
+        })
+        .collect();
+    let mut held: Vec<(rigor_parse::Span, Vec<String>)> = Vec::new();
+    let mut held_all: Vec<rigor_parse::Span> = Vec::new();
+    let mut foreign: HashSet<String> = HashSet::new();
+    let mut push_held = |span: rigor_parse::Span, names: &HashSet<String>| {
+        if !names.is_empty() {
+            let mut names: Vec<String> = names.iter().cloned().collect();
+            names.sort();
+            held.push((span, names));
+        }
+    };
+    for (_, n) in ast.iter() {
+        match n {
+            Node::LocalVariableWrite { name, value, .. } => {
+                let fresh = matches!(
+                    ast.get(*value),
+                    Node::ArrayLit { .. }
+                        | Node::HashLit { .. }
+                        | Node::StringLit { .. }
+                        | Node::InterpolatedString { .. }
+                        | Node::IntegerLit { .. }
+                        | Node::FloatLit { .. }
+                        | Node::RationalLit { .. }
+                        | Node::ImaginaryLit { .. }
+                        | Node::SymbolLit { .. }
+                        | Node::InterpolatedSymbol { .. }
+                        | Node::NilLit { .. }
+                        | Node::TrueLit { .. }
+                        | Node::FalseLit { .. }
+                        | Node::Range { .. }
+                        | Node::RegexpLit { .. }
+                );
+                if !fresh {
+                    foreign.insert(name.clone());
+                }
+            }
+            Node::LocalVariableOpWrite { name, .. } => {
+                foreign.insert(name.clone());
+            }
+            Node::MultiWrite { targets, .. } => {
+                let mut bound = Vec::new();
+                targets.collect_bound_names(&mut bound);
+                for (name, _) in bound {
+                    foreign.insert(name);
+                }
+            }
+            Node::Loop { index, .. } => {
+                for (name, _) in index {
+                    foreign.insert(name.clone());
+                }
+            }
+            Node::Call {
+                receiver,
+                method,
+                args: _,
+                block_body,
+                block_span,
+                block_locals,
+                span,
+                ..
+            } => {
+                for name in block_locals {
+                    foreign.insert(name.clone());
+                }
+                if let Some(bs) = block_span {
+                    if crate::deferred_capture_writes::deferred_block(method) {
+                        let mut names = HashSet::new();
+                        for &id in block_body {
+                            names.extend(crate::evaluator::local_read_names_in(ast, id));
+                        }
+                        push_held((0, 0), &names);
+                    }
+                    let _ = bs;
+                }
+                if REFLECTIVE_CALLS.contains(&method.as_str()) {
+                    if let Some(r) = receiver {
+                        if let Node::LocalVariableRead { name, .. } = ast.get(*r) {
+                            let mut names = HashSet::new();
+                            names.insert(name.clone());
+                            push_held((span.0, span.0), &names);
+                        }
+                    }
+                }
+                if FRAME_ANY.contains(&method.as_str())
+                    || (method == "instance_variable_set" && receiver.is_none())
+                {
+                    let scope = defs
+                        .iter()
+                        .copied()
+                        .filter(|d| d.0 <= span.0 && span.1 <= d.1)
+                        .min_by_key(|d| d.1 - d.0)
+                        .unwrap_or(program_span);
+                    held_all.push(scope);
+                }
+            }
+            Node::Lambda { body, locals, .. } => {
+                for name in locals {
+                    foreign.insert(name.clone());
+                }
+                let mut names = HashSet::new();
+                for &id in body {
+                    names.extend(crate::evaluator::local_read_names_in(ast, id));
+                }
+                push_held((0, 0), &names);
+            }
+            Node::ArrayLit { elements, span } => {
+                let mut names = HashSet::new();
+                for &e in elements {
+                    names.extend(crate::evaluator::local_read_names_in(ast, e));
+                }
+                push_held((span.0, span.0), &names);
+            }
+            Node::HashLit { elements, span, .. } => {
+                let mut names = HashSet::new();
+                for &e in elements {
+                    names.extend(crate::evaluator::local_read_names_in(ast, e));
+                }
+                push_held((span.0, span.0), &names);
+            }
+            _ => {}
+        }
+    }
+    (held, held_all, foreign)
 }
 
 /// `(mutation span, name) -> reach` — see [`IndexedFlow::alias_reach_memo`].

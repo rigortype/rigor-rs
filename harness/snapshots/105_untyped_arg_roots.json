@@ -27,7 +27,7 @@
       "line": 163,
       "column": 15,
       "severity": "error",
-      "message": "undefined method `frobnicate_q5' for Integer"
+      "message": "undefined method `frobnicate_q5' for Float | Integer"
     },
     {
       "rule": "call.undefined-method",

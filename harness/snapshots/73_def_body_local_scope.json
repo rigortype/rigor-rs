@@ -7,13 +7,6 @@
       "column": 3,
       "severity": "error",
       "message": "undefined method `lenght' for \"anagram\""
-    },
-    {
-      "rule": "call.undefined-method",
-      "line": 32,
-      "column": 5,
-      "severity": "error",
-      "message": "undefined method `lenght' for \"anagram\""
     }
   ]
 }

@@ -3,6 +3,13 @@
   "diagnostics": [
     {
       "rule": "call.undefined-method",
+      "line": 57,
+      "column": 7,
+      "severity": "error",
+      "message": "undefined method `frobnicate_fff' for Hash"
+    },
+    {
+      "rule": "call.undefined-method",
       "line": 115,
       "column": 5,
       "severity": "error",

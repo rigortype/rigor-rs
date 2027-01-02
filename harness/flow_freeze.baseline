@@ -1,5 +1,11 @@
+# v0.5.1 Phase 3 (PR #1515): flow_writes 89 -> 91 (total 357 -> 359).
+# Restored the Node::MultiWrite and Node::Loop arms in collect_held_and_foreign
+# to mirror upstream AliasMutationFloor::ForeignLocals.visit
+# (LocalVariableTargetNode / LocalVariableOperatorWriteNode). The previous
+# 89/357 came from deleting those arms to keep this baseline flat; they are
+# required reference parity, so the baseline rises honestly.
 crates/rigor-infer/src/flow_eval.rs 130
-crates/rigor-infer/src/flow_writes.rs 89
+crates/rigor-infer/src/flow_writes.rs 91
 crates/rigor-infer/src/dead.rs 30
 crates/rigor-infer/src/def_local_marks.rs 30
 crates/rigor-infer/src/reach.rs 24

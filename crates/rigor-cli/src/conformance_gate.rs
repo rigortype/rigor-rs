@@ -250,7 +250,7 @@ fn array_strings(node: &Node) -> Option<Vec<&str>> {
 /// (`KNOWN_KEYS`: its `DEFAULTS`, `includes`, the reserved `rigor_rs`).
 const REFERENCE_KNOWN_KEYS: &[&str] = &[
     "target_ruby", "paths", "exclude", "plugins", "disable", "libraries", "signature_paths",
-    "pre_eval", "baseline", "fold_platform_specific_paths", "parameter_inference", "effects",
+    "lsp", "pre_eval", "baseline", "fold_platform_specific_paths", "parameter_inference", "effects",
     "cache", "plugins_isolation", "plugins_io", "severity_profile", "severity_overrides",
     "bleeding_edge", "dependencies", "parallel", "bundler", "rbs_collection", "includes",
     "rigor_rs",

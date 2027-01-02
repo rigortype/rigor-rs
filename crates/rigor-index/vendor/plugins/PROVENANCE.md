@@ -22,7 +22,12 @@ embedded core RBS, is the zero-false-positive keystone of plugin parity.
   `activesupport-core-ext`).
 - **Source path:** `reference/rigor/plugins/rigor-activesupport-core-ext/sig/active_support/core_ext.rbs`
   — **the PINNED submodule**, not a local checkout.
-- **Vendored:** 2026-11-05 at the `v0.4.7` pin (`f7595e28`), `shasum`
+- **Vendored:** 2027-01-01 at the `v0.5.1` pin (`39fb67d80`), `shasum`
+  `82a6706f015d69ff02a56e85993f4c8f75680cce` — 16 changed lines, **comments
+  only**: effect-label spellings move to vocabulary 2 (`nondet.time` →
+  `nondeterministic.time`, `global.read` → `reads-global.timezone`,
+  `global.write` → `writes-global.timezone`); no declaration changed. Was
+  2026-11-05 at the `v0.4.7` pin (`f7595e28`), `shasum`
   `81d212e6a41aaa33f16b81c7a768208f6c3acbd9`. `v0.4.7` (#2424, #2433) widens
   `symbolize_keys` / `to_options` keys to `untyped`, gives the bang re-keyers and
   `deep_merge` their result hash instead of `self`, and lets `deep_transform_keys`

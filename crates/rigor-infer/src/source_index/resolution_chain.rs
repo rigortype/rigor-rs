@@ -1921,6 +1921,60 @@ impl SourceIndex {
             || self.project_declares_method(None, q, method)
     }
 
+    /// Whether the project defines `method` on `class_name`'s instance chain
+    /// (`ProjectMethodOwnership.defines?`, #3807).
+    pub fn project_defines_instance_on_chain(&self, class_name: &str, method: &str) -> bool {
+        self.instance_closure_records(class_name, method)
+    }
+
+    /// #3807 — whether the one `def` every instance of `class_name` runs for
+    /// `method` is a parameterless single-instance-variable-read def, by the
+    /// project-wide census (`ChainReadStability.project_reader?` /
+    /// `SelfCallIvarWrites.sole_def`): one def row across the project, no
+    /// macro of the name, one declaring file, and no subclass defining it.
+    pub fn project_reader_sole_def(&self, class_name: &str, method: &str) -> bool {
+        if self.multi_file_declared.contains(class_name)
+            || self.def_node_superseded(class_name, method)
+            || self.macro_names.contains(&(class_name.to_string(), method.to_string()))
+        {
+            return false;
+        }
+        matches!(
+            self.instance_reader_defs
+                .get(&(class_name.to_string(), method.to_string())),
+            Some((1, true))
+        )
+    }
+
+    /// Whether a project subclass of `class_name` may define `method`
+    /// (`RefinedDispatch::OwnMethod.each_subclass`, #3807).
+    pub fn project_subclass_defines(&self, class_name: &str, method: &str) -> bool {
+        self.project_subclass_may_define(class_name, method)
+    }
+
+    /// Whether `class_name` is a plain project class: declared in source, with
+    /// no written superclass, include/prepend or extend (the conservative
+    /// gate for `ChainReadStability.project_reader?`).
+    pub fn project_class_is_plain(&self, class_name: &str) -> bool {
+        self.override_classes.get(class_name).is_some_and(|entry| {
+            entry.superclass.is_none() && entry.includes.is_empty() && entry.extends.is_empty()
+        })
+    }
+
+    /// Whether any `refine` block of the project defines `method` (or a
+    /// wildcard row) (`ChainReadStability.refined?`, #3807).
+    pub fn refinement_defines(&self, method: &str) -> bool {
+        if self.refinement_wildcard {
+            return true;
+        }
+        self.override_classes.values().any(|entry| {
+            entry
+                .refines
+                .iter()
+                .any(|row| row.names_wildcard || row.names.iter().any(|name| name == method))
+        })
+    }
+
     /// Whether `q` or a project ancestor on its instance chain records
     /// `method`. An extended module answers on the singleton chain with its
     /// whole instance closure (`extend self; include Q`, `extend M` where
@@ -4096,6 +4150,112 @@ impl SourceIndex {
             }
         }
         false
+    }
+
+    /// #3887 `BotProposalGuard#overridden?`: whether the analysed project
+    /// overrides `class_name#method` on `singleton`'s side in the
+    /// project-definition census (including `define_method`/`attr_*`/aliases,
+    /// prepended modules and a subclass's extended modules). Built once per
+    /// run from the project's instance and singleton ancestor chains.
+    pub fn bot_guard_overridden(&self, class_name: &str, method: &str, singleton: bool) -> bool {
+        self.bot_guard_census().contains(&(class_name.to_string(), method.to_string(), singleton))
+    }
+
+    fn bot_guard_census(&self) -> &HashSet<(String, String, bool)> {
+        self.bot_guard_overridden.get_or_init(|| self.compute_bot_guard_census())
+    }
+
+    fn compute_bot_guard_census(&self) -> HashSet<(String, String, bool)> {
+        let mut out: HashSet<(String, String, bool)> = HashSet::new();
+        let mut classes: std::collections::BTreeSet<&str> =
+            self.override_classes.keys().map(String::as_str).collect();
+        for owner in self.discovered_methods.keys().chain(self.singleton_methods.keys()) {
+            classes.insert(owner.as_str());
+        }
+        for fd in &self.file_defs {
+            for owner in fd.methods.keys() {
+                classes.insert(owner.as_str());
+            }
+        }
+        for class in classes {
+            if let Some(chain) = self.instance_chain(class) {
+                let mut seen: HashSet<String> = HashSet::new();
+                for entry in chain.entries {
+                    let ChainEntry::Project(owner) = entry else { continue };
+                    for name in self.bot_guard_instance_names(&owner) {
+                        if !seen.insert(name.clone()) {
+                            out.insert((owner.clone(), name, false));
+                        }
+                    }
+                }
+            }
+            if let Some(chain) = self.singleton_chain(class) {
+                let mut seen: HashSet<String> = HashSet::new();
+                for entry in &chain.entries {
+                    let SingletonEntry::Project { name: owner, side } = entry else { continue };
+                    let singleton = matches!(side, SingletonSide::Singleton);
+                    let names = if singleton {
+                        self.bot_guard_singleton_names(owner)
+                    } else {
+                        self.bot_guard_instance_names(owner)
+                    };
+                    for name in names {
+                        if !seen.insert(name.clone()) {
+                            out.insert((owner.clone(), name, singleton));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn bot_guard_instance_names(&self, owner: &str) -> Vec<String> {
+        let mut names: HashSet<String> = HashSet::new();
+        if let Some(entry) = self.override_classes.get(owner) {
+            names.extend(entry.methods.iter().cloned());
+            names.extend(entry.method_visibilities.keys().cloned());
+        }
+        if let Some(methods) = self.discovered_methods.get(owner) {
+            names.extend(methods.iter().cloned());
+        }
+        for fd in &self.file_defs {
+            if let Some(methods) = fd.methods.get(owner) {
+                names.extend(methods.iter().cloned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn bot_guard_singleton_names(&self, owner: &str) -> Vec<String> {
+        let mut names: HashSet<String> = HashSet::new();
+        if let Some(methods) = self.singleton_methods.get(owner) {
+            names.extend(methods.iter().cloned());
+        }
+        if let Some(methods) = self.module_function_singletons.get(owner) {
+            names.extend(methods.iter().cloned());
+        }
+        // A bare `module_function` / `extend self` folds the module's own
+        // instance `def` nodes onto its singleton table. Upstream
+        // `BotProposalGuard#singleton_method_names` rejects a singleton def
+        // node equal to an extended module's instance def node, and excludes
+        // the copied name from the definer table; only a genuine singleton
+        // definition survives. Without this, the self-edge copy shadows the
+        // module's own instance row and wrongly marks every `module_function`
+        // row overridden.
+        if self.singleton_self_edges.contains(owner) {
+            let instance_names: HashSet<String> =
+                self.bot_guard_instance_names(owner).into_iter().collect();
+            names.retain(|name| {
+                if !instance_names.contains(name) {
+                    return true;
+                }
+                self.definers
+                    .get(&(name.clone(), DefKind::Singleton))
+                    .is_some_and(|owners| owners.iter().any(|o| o == owner))
+            });
+        }
+        names.into_iter().collect()
     }
 
     /// Upstream v0.4.5 (#2086, `RbsReceiverSurface.subclass_may_define?`) —
